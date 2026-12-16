@@ -385,6 +385,7 @@ async fn provision_makes_the_responders_durables(layout: Layout) {
             "{responder}"
         );
         let filter = if [
+            hgl_ai_proto::host::DEPLOY_SCHEDULE,
             hgl_ai_proto::FORGE_BACKUP_SCHEDULE,
             hgl_ai_proto::timer::SCHEDULE_FORGE_DOCTOR,
             SCHEDULE_RELEASE_BACK,

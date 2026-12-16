@@ -196,3 +196,143 @@ async fn single_account_control_does_not_isolate_the_reply_route() {
         assert!(stored(&admin, &target).await, "{target}");
     }
 }
+
+#[tokio::test]
+async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
+    use hgl_ai_proto::{
+        Event, EventKind, KV_HOSTS, LANDER_HEARTBEAT, TickEvent,
+        host::{DEPLOY_KEY, DEPLOY_SCHEDULE},
+    };
+    use serde_json::json;
+    let hub = Hub::accounts().unwrap();
+    let admin = hub.bus("hub-admin").await;
+    admin.provision().await.unwrap();
+    let deploy = hub.bus("deploy_chief").await;
+    let report = hgl_ai_proto::host::DeployRecord {
+        installed: Some("a".repeat(40)),
+        last_round: "20261205T041100Z".into(),
+        ..Default::default()
+    };
+    assert_eq!(deploy.deploy_record().await.unwrap(), (None, 0));
+    let rev = deploy.deploy_replace(&report, 0).await.unwrap();
+    assert_eq!(
+        deploy.deploy_record().await.unwrap(),
+        (Some(report.clone()), rev)
+    );
+    assert!(matches!(
+        deploy.deploy_replace(&report, 0).await,
+        Err(BusError::Conflict { .. })
+    ));
+    assert_eq!(
+        hub.bus("hub-coord").await.deploy_record().await.unwrap(),
+        (Some(report), rev)
+    );
+    let mut event = Event::new(
+        "tick-deploy-1".into(),
+        "20261205T041100Z".into(),
+        "scheduler".into(),
+        EventKind::Tick,
+    );
+    event.tick = Some(TickEvent {
+        schedule: DEPLOY_SCHEDULE.into(),
+        seq: 1,
+        due: "20261205T041000Z".into(),
+        not_after: "20261205T041500Z".into(),
+        manual: true,
+    });
+    hub.bus("scheduler")
+        .await
+        .publish_hub_event(&event)
+        .await
+        .unwrap();
+    let (_, js) = hub.js_of("deploy_chief").await;
+    let consumer = js
+        .get_consumer_from_stream(
+            hgl_ai_proto::responder_consumer(DEPLOY_SCHEDULE),
+            hgl_ai_proto::STREAM_EVENTS,
+        )
+        .await
+        .unwrap();
+    let batch = pull(&consumer, 1).await;
+    batch[0].double_ack().await.unwrap();
+    let note = Note::new(
+        seat(DEPLOY_SCHEDULE),
+        seat("chief"),
+        Kind::Note,
+        "check refused",
+    );
+    assert!(
+        !deploy
+            .send_with_id(&note, "deploy/fixture")
+            .await
+            .unwrap()
+            .duplicate
+    );
+    assert!(
+        deploy
+            .send_with_id(&note, "deploy/fixture")
+            .await
+            .unwrap()
+            .duplicate
+    );
+    let sha = "a".repeat(40);
+    let store = hub.admin_js().await.get_key_value(KV_HOSTS).await.unwrap();
+    let builder = json!({
+        "label":"lab", "running_commit":sha, "platform":"linux", "inbox":"builder-lab",
+        "executor":"local", "reachable":true, "state":"active", "busy":1, "slots":1,
+        "updated_at":"20261205T041100Z"
+    });
+    let bridge = json!({
+        "host":"lab", "bridge":{"id":"0123456789abcdef.abcdef0123456789",
+        "pid":1,"upgrading":false,"running_commit":sha}, "seats":[],
+        "memcap_gb":64, "work_root_free_gb":64, "updated_at":"20261205T041100Z"
+    });
+    store
+        .put("builder.lab", builder.to_string().into())
+        .await
+        .unwrap();
+    store
+        .put(
+            "bridge.lab.0123456789abcdef.abcdef0123456789",
+            bridge.to_string().into(),
+        )
+        .await
+        .unwrap();
+    assert!(!deploy.deploy_daemons("lab", &sha, 0, true).await.unwrap());
+    admin
+        .state_put(LANDER_HEARTBEAT, &json!({"running_commit":sha}).to_string())
+        .await
+        .unwrap();
+    assert!(deploy.deploy_daemons("lab", &sha, 0, true).await.unwrap());
+    assert!(
+        !deploy
+            .deploy_daemons("lab", &sha, i64::MAX, true)
+            .await
+            .unwrap()
+    );
+    let (c, mut rx) = spy(&hub, "alpha-host").await;
+    refuse_publishes(
+        &c,
+        &mut rx,
+        "host",
+        &[
+            local_subject(&format!("$KV.{BUCKET}.{DEPLOY_KEY}")),
+            local_subject("$JS.API.CONSUMER.INFO.HGL_EVENTS.ev-hub-deploy"),
+            "hgl.notes.chief".into(),
+        ],
+    )
+    .await;
+    let (c, mut rx) = spy(&hub, "deploy_chief").await;
+    refuse_publishes(
+        &c,
+        &mut rx,
+        "deploy",
+        &[
+            local_subject(&format!("$KV.{BUCKET}.host.alpha")),
+            local_subject("$JS.API.CONSUMER.INFO.HGL_ORDERS.host-alpha"),
+            local_subject("$KV.HGL_STATE.main"),
+            "hgl.notes.other".into(),
+        ],
+    )
+    .await;
+}

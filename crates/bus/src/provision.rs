@@ -93,6 +93,7 @@ impl Bus {
             let serial_ticks = matches!(
                 responder,
                 hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK
+                    | hgl_ai_proto::host::DEPLOY_SCHEDULE
                     | hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH
                     | hgl_ai_proto::timer::SCHEDULE_NIGHTLY
             );

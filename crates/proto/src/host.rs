@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 pub const BUCKET: &str = "HGL_MANAGEMENT";
 pub const ORDERS: &str = "HGL_ORDERS";
+pub const DEPLOY_KEY: &str = "deploy";
+pub const DEPLOY_SCHEDULE: &str = "hub-deploy";
 
 pub fn record(label: &str) -> String {
     format!("host.{label}")
@@ -125,5 +127,49 @@ impl SignedOrder {
             return Err("bad signature");
         }
         Ok(authority)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeployState {
+    #[default]
+    Idle,
+    Building,
+    Checking,
+    Installing,
+    Verifying,
+    RollingBack,
+    Restoring,
+    Broken,
+}
+
+/// HGL_MANAGEMENT/deploy. The last round is a protocol UTC stamp. The
+/// current stage's start is in Unix microseconds for systemd comparison.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeployRecord {
+    pub installed: Option<String>,
+    pub last_round: String,
+    pub state: DeployState,
+    pub work: Option<String>,
+    pub prior: Option<String>,
+    pub failed: std::collections::BTreeMap<String, String>,
+    pub seconds: std::collections::BTreeMap<String, u64>,
+    pub since_us: i64,
+    pub pending: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl DeployState {
+    pub fn stage(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Idle | Self::Broken => return None,
+            Self::Building => "build",
+            Self::Checking => "check",
+            Self::Installing => "install",
+            Self::Verifying => "verify",
+            Self::RollingBack => "rollback",
+            Self::Restoring => "verify_previous",
+        })
     }
 }

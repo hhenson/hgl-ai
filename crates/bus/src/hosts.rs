@@ -380,3 +380,118 @@ impl Registry for crate::Bus {
         crate::Bus::trees(self).await
     }
 }
+
+impl Bus {
+    /// The deployer has one management key and no bucket-wide read grant.
+    pub async fn deploy_record(&self) -> Result<(Option<hgl_ai_proto::host::DeployRecord>, u64)> {
+        use hgl_ai_proto::host::{BUCKET, DEPLOY_KEY};
+        let kv = self.scoped_kv(BUCKET, DEPLOY_KEY).await?;
+        match kv.get(DEPLOY_KEY).await? {
+            Some(m) if screen::is_put(&m) => {
+                let value =
+                    serde_json::from_slice(&m.payload).map_err(|_| BusError::Undecodable {
+                        key: DEPLOY_KEY.into(),
+                    })?;
+                Ok((Some(value), m.sequence))
+            }
+            Some(m) => Ok((None, m.sequence)),
+            None => Ok((None, 0)),
+        }
+    }
+
+    pub async fn deploy_replace(
+        &self,
+        value: &hgl_ai_proto::host::DeployRecord,
+        revision: u64,
+    ) -> Result<u64> {
+        use hgl_ai_proto::host::{BUCKET, DEPLOY_KEY};
+        let bytes = serde_json::to_vec(value).map_err(|e| nats("encoding deploy record", e))?;
+        check_value_size(DEPLOY_KEY, bytes.len())?;
+        self.scoped_kv(BUCKET, DEPLOY_KEY)
+            .await?
+            .update(DEPLOY_KEY, Publish::build().payload(bytes.into()), revision)
+            .await
+    }
+
+    /// Read live heartbeats directly. The outgoing bridge may still have work.
+    /// Do not consult projected power, gate or routing state here.
+    pub async fn deploy_daemons(
+        &self,
+        host: &str,
+        sha: &str,
+        since_us: i64,
+        lander: bool,
+    ) -> Result<bool> {
+        use hgl_ai_proto::{
+            LANDER_HEARTBEAT,
+            build::{BuilderRecord, builder_key},
+        };
+        Seat::new(host)?;
+        let fresh = |m: &jetstream::message::StreamMessage| {
+            screen::is_put(m) && m.time.unix_timestamp_nanos() / 1000 >= i128::from(since_us)
+        };
+        let key = builder_key(host);
+        let kv = self.scoped_kv(KV_HOSTS, &key).await?;
+        let Some(msg) = kv.get(&key).await?.filter(&fresh) else {
+            return Ok(false);
+        };
+        let rec: BuilderRecord =
+            serde_json::from_slice(&msg.payload).map_err(|e| nats("builder heartbeat", e))?;
+        if rec.label != host
+            || rec.running_commit.as_deref() != Some(sha)
+            || !rec.reachable
+            || rec.state != "active"
+        {
+            return Ok(false);
+        }
+        if lander {
+            let Some(msg) = kv
+                .with_bucket(KV_STATE)
+                .get(LANDER_HEARTBEAT)
+                .await?
+                .filter(&fresh)
+            else {
+                return Ok(false);
+            };
+            let rec: serde_json::Value =
+                serde_json::from_slice(&msg.payload).map_err(|e| nats("lander heartbeat", e))?;
+            if rec["running_commit"] != sha {
+                return Ok(false);
+            }
+        }
+        let prefix = format!("$KV.{KV_HOSTS}.");
+        let stream = self.scoped_kv(KV_HOSTS, &key).await?.stream().await?;
+        let mut subjects = stream
+            .info_with_subjects(format!("{prefix}bridge.{host}.>"))
+            .await
+            .map_err(|e| nats("listing bridges", e))?;
+        while let Some(entry) = subjects.next().await {
+            let (subject, _) = entry.map_err(|e| nats("listing bridges", e))?;
+            let Some(key) = subject.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some(msg) = self
+                .scoped_kv(KV_HOSTS, key)
+                .await?
+                .get(key)
+                .await?
+                .filter(&fresh)
+            else {
+                continue;
+            };
+            let rec: HostRecord =
+                serde_json::from_slice(&msg.payload).map_err(|e| nats("bridge heartbeat", e))?;
+            if rec.host == host
+                && rec.key() == key
+                && rec.bridge.is_some_and(|b| {
+                    !b.upgrading
+                        && b.draining_since.is_none()
+                        && b.running_commit.as_deref() == Some(sha)
+                })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}

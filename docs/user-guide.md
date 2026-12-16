@@ -394,16 +394,18 @@ Rules: [landing gates](owner.md#landing-gates).
 
 ### Deploy
 
-A landed change to `hgl-ai` is not live yet. The controller installs the new
-program from the merge commit, keeps the old one, restarts services host by host
-(hub last) and runs `doctor` on each. A failed `doctor` restores the old program.
-Nothing deploys itself.
+After [hub setup](install-profiles.md#hub-deployment), `hgl-ai host deploy`
+checks Forge main every five minutes. The controller can request an immediate
+look with `hgl-ai schedule trigger hub-deploy`. Only a descendant of the installed
+commit can advance. A newer landing during the build invalidates the candidate.
 
-Before it installs anything, `hgl-ai-deploy` runs the staged binary's
-`hgl-ai config check FILE` against every configuration on the host. A file the
-new binary would reject, or one missing a deployment value its checks need,
-stops the deploy before the old binary and its configuration are broken apart;
-the check prints each problem with its fix.
+The helper compares configuration and doctor results before installation.
+The daemons then restart themselves. Outgoing bridge and builder processes
+finish their work. The hub stays up. If verification fails, the deployer
+restores the previous set and verifies it. Check `HGL_MANAGEMENT/deploy` for
+the installed commit, work in progress, stage seconds and failed commits.
+Each failed commit is skipped on future ticks. A `broken` record stops
+deployment until the operator verifies and repairs the installation.
 
 When the active configuration reaches the same hub and a fresh capacity
 snapshot is available, `config check` warns if `[fleet.open_prs]` differs from

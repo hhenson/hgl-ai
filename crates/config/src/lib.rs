@@ -123,6 +123,14 @@ impl Power {
     }
 }
 
+/// Additional daemons present on the hub host. Both choices are explicit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubDeploy {
+    pub slack: bool,
+    pub lander: bool,
+}
+
 /// The whole file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -132,6 +140,8 @@ pub struct Config {
     /// Host agent trust roots, installed locally at bootstrap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_keys: Option<hgl_ai_proto::host::HostKeys>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_deploy: Option<HubDeploy>,
     /// Opt in to the attended macOS client and its restricted note intake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_user: Option<SingleUser>,
@@ -1321,6 +1331,7 @@ impl Config {
         Config {
             host: host.into(),
             host_keys: None,
+            hub_deploy: None,
             single_user: None,
             hub: Hub::default(),
             egress: Default::default(),

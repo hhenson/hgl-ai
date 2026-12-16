@@ -197,7 +197,7 @@ pub fn cred_path(config_dir: &Path, name: &str) -> PathBuf {
 /// User names: like host labels, `[a-z0-9][a-z0-9_-]{0,31}`.
 pub fn check_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
-        && (name.len() <= 32 || host_label(name).is_ok())
+        && (name.len() <= 32 || host_label(name).is_ok() || deploy_controller(name).is_some())
         && name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
@@ -272,7 +272,15 @@ impl Registry {
     pub fn register(&mut self, name: &str, role: Role, nkey: &str, rotate: bool) -> Result<()> {
         check_name(name)?;
         if role == Role::Host {
-            host_label(name)?;
+            if deploy_controller(name).is_some() {
+                if self.users.iter().any(|u| {
+                    u.role == Role::Host && u.name != name && deploy_controller(&u.name).is_some()
+                }) {
+                    return Err(other("a hub deploy user already exists"));
+                }
+            } else {
+                host_label(name)?;
+            }
         }
         check_public_key(nkey)?;
         if let Some(u) = self.get(name)
@@ -361,6 +369,13 @@ pub fn write_cred(sys: &dyn System, path: &Path, text: &str) -> Result<()> {
     }
     sys.write(path, text.as_bytes(), token::MODE)
         .map_err(io_at(path))
+}
+
+/// The underscore keeps this namespace disjoint from every LABEL-host.
+pub(crate) fn deploy_controller(name: &str) -> Option<hgl_ai_proto::Seat> {
+    hgl_ai_proto::Seat::new(name.strip_prefix("deploy_")?)
+        .ok()
+        .filter(|s| !s.is_reserved())
 }
 
 pub fn host_label(name: &str) -> Result<&str> {

@@ -434,7 +434,12 @@ since the epoch; the tick itself without one), and the periodic report for it st
 **Owner-only.** The controller escalates `[fleet] owner_only` and never does it.
 Default: specification and language rulings, release tags, force-merges of
 owner-authored PRs (prepare the exact command), installs and credentials, budget and
-mode changes, and deploys that need host sudo (the operator session's).
+mode changes, and manual deploys that need host sudo (the operator session's).
+After [hub deployment setup](install-profiles.md#hub-deployment) the dedicated
+account handles routine landed updates. The controller can trigger a check
+and receives failure notices. A failed rollback or unverified restoration
+leaves `HGL_MANAGEMENT/deploy` broken. The operator retains bootstrap, grant
+reloads, unit changes and recovery. The deployer never restarts the hub.
 
 **Fleet policy.** `[fleet]` holds what has no other home; the policy also renders
 `[github.implementor_pool]`, `[github.review_pools]`, the gates' family rules and

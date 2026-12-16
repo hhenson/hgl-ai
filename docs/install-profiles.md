@@ -211,6 +211,36 @@ an authorized `server user apply` and verification as that account.
 D3 verifies daemon commits and handles failed health checks. No routine
 deploy edits units or sudoers or restarts the hub.
 
+### Hub deployment
+
+Use the disabled unit and private account above. Install a stamped D3 build
+first. In that account's private configuration set `host` to the shared
+bridge and local builder label. Configure the hub URL, credential path,
+controller and Forge inventory for this repository. Give Git read-only
+access to its clone URL and install Rust, Cargo, chrt, ionice and busctl.
+Set both flags in `[hub_deploy]` explicitly. Use `slack = true` for the
+Slack adapter and `lander = true` when the lander is serving. Coordinator,
+console and scheduler are always checked. Allow read-only access to their
+system bus start timestamps and running states.
+
+1. Register `deploy_CONTROLLER` (replace CONTROLLER with the controller seat)
+   with role `host`. Keep its NKey private to this account. Apply the reviewed
+   L1 and D3 grants together as the server user. Run `hgl-ai init` as admin
+   to provision the tick durable. Verify the grants and a private main fetch.
+2. The controller registers `hgl-ai schedule add hub-deploy --every 5m`.
+   Enable the unit only after the helper verification and a scratch refusal
+   and rollback rehearsal. Check `hgl-ai --version` against landed main.
+3. Check `HGL_MANAGEMENT/deploy` after each of the first three landings.
+   Record landing and ready times, the version and heartbeat commits, unit
+   starts, and completion of a concurrent turn and gate. Compare five
+   overlapping and five separate Linux gates on one recipe and one Mac
+   before and after. A five-minute readiness failure starts rollback.
+4. On `broken`, stop the deploy unit, inspect helper status, complete the
+   recovery above and verify every daemon. Preserve the failure history.
+   As admin, after checking the installed full commit, update the record
+   at its observed revision to idle with that commit and no pending work
+   before re-enabling the unit.
+
 ### Auto-land: owner setup
 
 1. Create the dedicated service account named by `lander_user` in the install
@@ -635,7 +665,7 @@ hgl-ai server user ...`).
 | `review-recipe` | `HGL_BUILD/review-recipe.*` on the role-account layout, for supervised macOS bridges |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*`. Reads `HGL_TURNS` and reads `HGL_MANAGEMENT` by key on the role-account layout. Cannot publish host orders. |
 | `host-restart` | Publishes `hgl.host.*.restart` and reads `HGL_MANAGEMENT` by key on the role-account layout. No seat rights. |
-| `host` | One provisioned consumer `HGL_ORDERS/host-LABEL`, writes to `HGL_MANAGEMENT/host.LABEL` and `host.LABEL.result.ID`, its inbox and two canary reads |
+| `host` | LABEL-host has `HGL_ORDERS/host-LABEL` and writes `HGL_MANAGEMENT/host.LABEL` and `host.LABEL.result.ID`. The separate deploy_CONTROLLER has only the hub-deploy tick feed, deploy record, heartbeat reads and notes to CONTROLLER. Both have private inboxes and canary reads. |
 | `builder` | a seat's, the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15), `hgl.notes.builder.*`, and `HGL_BUILD/completion.>`; a builder starts only as this role (BUILD-16) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `HGL_BUILD/run.*` (build cancellation), `decisions.log`, the capability table `HGL_CAPS` and ordered task plans. Reads `HGL_TURNS`, and `HGL_SCREEN/rule.>` by key (no log or intake record, no stream info, no consumer; writes none). |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |

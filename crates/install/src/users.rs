@@ -2450,7 +2450,13 @@ mod tests {
                     | Role::Builder
                     | Role::Console
             );
-            assert_eq!(allows_hub(probe_ordinary_note), notes_writer, "{role}");
+            // HOST imports ordinary notes. Only deploy_CONTROLLER gets
+            // one recipient in its user allow list (access_host).
+            assert_eq!(
+                allows_hub(probe_ordinary_note),
+                notes_writer || role == Role::Host,
+                "{role}"
+            );
             let run_writer = matches!(
                 role,
                 Role::Seat
