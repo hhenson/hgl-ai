@@ -522,23 +522,34 @@ interface Heartbeat {
  *  compete by heartbeat stamp, since a lower revision can have a later stamp. */
 function chooseHeartbeat(a: Heartbeat | undefined, b: Heartbeat | undefined): Heartbeat | undefined {
   if (!a || !b) return a ?? b;
-  const winsTie = a.order === b.order ? a.watched || !b.watched : a.order > b.order;
+  // Match current_power on the server. Delivery order only breaks ties
+  // within one source or when a legacy row lacks source evidence.
+  const left = a.row.power_observation?.source;
+  const right = b.row.power_observation?.source;
+  const winsTie = left && right && left !== right ? left === "power"
+    : a.order === b.order ? a.watched || !b.watched : a.order > b.order;
   return preferHeartbeat(a.row, b.row, winsTie) ? a : b;
 }
 
 /** A purge and an aggregate omission are evidence even without a live row.
  *  Only compare revisions within the bucket that supplied the HTTP sample.
  *  An omission covers only reservations known to predate the scan. */
-function currentPower(history: PowerHistory | undefined, key: string, sample?: PowerObservation | null): boolean {
-  if (!history) return true;
-  if (!sample) return (history.legacyRemovals.get(key) ?? 0) <= history.http;
+function powerStatus(history: PowerHistory | undefined, key: string, sample?: PowerObservation | null): "current" | "superseded" | "omitted" {
+  if (!history) return "current";
+  if (!sample) return (history.legacyRemovals.get(key) ?? 0) <= history.http ? "current" : "superseded";
   if (sample.source === "power") {
     const member = history.members.get(key);
-    return member ? comparePower(sample, member.observation) >= 0 : sample.revision > (history.aggregate?.coveredThrough ?? 0);
+    // The aggregate keeps the highest revision per label. A surviving
+    // lower revision also proves the higher one was absent from the scan.
+    if (member && (!member.observation || sample.revision <= member.observation.revision)) {
+      return comparePower(sample, member.observation) >= 0 ? "current" : "superseded";
+    }
+    return sample.revision > (history.aggregate?.coveredThrough ?? 0) ? "current" : "omitted";
   }
   const write = history.hosts.get(key);
-  return write?.revision === undefined || sample.revision > write.revision ||
+  const current = write?.revision === undefined || sample.revision > write.revision ||
     (sample.revision === write.revision && !write.deleted);
+  return current ? "current" : "superseded";
 }
 
 function runStatus(run: Json, sleepingBuilders: Set<string>, sleepingHosts: Set<string>): string {
@@ -766,7 +777,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   for (const [key, bridge] of Object.entries(ctx.buildersSnapshot?.bridge_power ?? {})) {
     // A purge in one bucket cannot retire the other bucket's observation.
     for (const sample of [bridge, bridge.alternate]) {
-      if (!sample || !currentPower(history, key, sample.power_observation)) continue;
+      if (!sample || powerStatus(history, key, sample.power_observation) !== "current") continue;
       observeHttp(key, sample);
       bridgeKeys.add(key);
     }
@@ -816,10 +827,12 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const reservationSnapshots = new Map<string, BuilderTelemetry>();
   for (const b of ctx.buildersSnapshot?.builders ?? []) {
     builderLabels.add(b.label);
+    const key = `builder.${b.label}`;
+    const status = powerStatus(history, key, b.power_observation);
+    // A released reservation cannot supply the surviving member's state.
+    if (status === "omitted" && history?.members.has(key)) continue;
     keepHeartbeat(b.power_observation?.source === "power" ? reservationSnapshots : directSnapshots, b.label, b);
-    if (currentPower(history, `builder.${b.label}`, b.power_observation)) {
-      observeHttp(`builder.${b.label}`, b);
-    }
+    if (status === "current") observeHttp(key, b);
   }
   const builderRows = [...builderLabels].sort().map(label => {
     const key = `builder.${label}`;

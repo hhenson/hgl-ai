@@ -734,9 +734,14 @@ describe("builders and seat waiting telemetry", () => {
     expect(s.rows("builders")[0].updated).toBe(other.updated_at);
     watch(13, true);
     check("sleeping");
-    s.setContext({ buildersSnapshot: {
-      ...buildersSnapshot, builders: [{ ...buildersSnapshot.builders[0], power_observation: observed(14) }, other],
+    const refresh = (revision: number) => s.setContext({ buildersSnapshot: {
+      ...buildersSnapshot, builders: [{ ...buildersSnapshot.builders[0], power_observation: observed(revision) }, other],
     } });
+    // Aggregate 23 covers 20. A wake at 14 would already have been
+    // included in that scan, even though the sleeping member is only r13.
+    refresh(14);
+    check(source === "power" ? "sleeping" : "awake");
+    refresh(24);
     check("awake");
     expect(s.rows("builders")[0].updated).toBe(other.updated_at);
   });
@@ -785,6 +790,59 @@ describe("builders and seat waiting telemetry", () => {
   });
 
   describe.each(["bridge", "builder"])("%s source ordering", kind => {
+    it.each(["cached", "delayed"])("retires %s sleep covered by a scan that retains an older reservation", timing => {
+      const { s, member, capture, check } = powerFixture(kind);
+      const older = { [kind]: { ...member("awake"), reachable: true, state: "active", power_observation: reservation(7) } };
+      const released = { [kind]: { ...member("sleeping"), power_observation: reservation(12) } };
+      const scan = (revision: number, rows: object[]) =>
+        s.put("HGL_STATE", "power", JSON.stringify(rows), NOW, true, revision);
+      const { buildersSnapshot } = capture("awake", reservation(7));
+      const [run] = buildersSnapshot.builders[0].running.splice(0);
+      s.setContext({ buildersSnapshot: { ...buildersSnapshot, stale_runs: [{ ...run, status: "stale" }] } });
+      expectJob(s, "stale");
+      scan(14, [older, released]);
+      check("sleeping");
+      const request = s.beginBuildersRequest();
+      const asleep = capture("sleeping", reservation(12));
+      if (kind === "builder") {
+        const lane = asleep.buildersSnapshot.builders[0];
+        lane.advertised_state = lane.state = "draining";
+        asleep.buildersSnapshot.builders.push(buildersSnapshot.builders[0]);
+      }
+      if (timing === "cached") s.setContext(asleep, request);
+      scan(16, [older]);
+      if (timing === "delayed") s.setContext(asleep, request);
+      expectJob(s, "stale");
+      expect(s.rows(kind === "builder" ? "builders" : "hosts")[0].power).toBe("awake");
+      if (kind === "builder") expect(s.rows("builders")[0].state).toBe("active");
+
+      // The scan published at 16 could have missed a replacement at 15.
+      // Only the following scan can establish its absence.
+      s.setContext(capture("sleeping", reservation(15)));
+      check("sleeping");
+      scan(18, [older]);
+      expectJob(s, "stale");
+    });
+
+    it.each([["sleeping", "awake"], ["awake", "sleeping"]])("keeps a tied %s reservation through a matching %s watch and refresh", (power, directPower) => {
+      const { s, hosts, durable, capture, check, key } = powerFixture(kind);
+      const request = s.beginBuildersRequest();
+      hosts(directPower, 15);
+      const { buildersSnapshot } = capture(power, reservation(12));
+      const direct = capture(directPower, { source: "hosts", revision: 15 }).buildersSnapshot;
+      if (kind === "builder") buildersSnapshot.builders.push({ ...direct.builders[0], running: [] });
+      else buildersSnapshot.bridge_power![key].alternate = direct.bridge_power![key];
+      s.setContext({ buildersSnapshot }, request);
+      check(power);
+      s.setContext({ buildersSnapshot }, s.beginBuildersRequest());
+      check(power);
+      durable(power, 14, reservation(12));
+      hosts(null, 16);
+      check(power);
+      durable(null, 17);
+      expectJob(s, "running");
+    });
+
     it("keeps the direct watch eligible when HTTP supersedes a replayed reservation", () => {
       const { s, member, key, capture, check } = powerFixture(kind);
       s.setContext(capture("awake", reservation(12)));
