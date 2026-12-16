@@ -358,6 +358,8 @@ export interface BuilderTelemetry {
 export interface BuildersSnapshot {
   builders: BuilderTelemetry[];
   queued: RunningBuildInfo[];
+  /** Run ID to the last hub revision past its active step limits. */
+  stale_runs?: Record<string, number>;
 }
 
 export const getBuildersTelemetry = () => request<BuildersSnapshot>("/api/telemetry/builders");

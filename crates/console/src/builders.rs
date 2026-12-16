@@ -10,10 +10,10 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
-use hgl_ai_bus::Bus;
+use hgl_ai_build_client::{Recipe, store::recipe_get};
+use hgl_ai_bus::{ActiveRun, Bus};
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, Platform, RemoteBoot, RestartWindow, StepStatus, Summary,
-    recipe_key,
 };
 use hgl_ai_proto::redact::single_line;
 use serde::{Deserialize, Serialize};
@@ -78,73 +78,55 @@ pub struct BuilderOut {
 pub struct BuildersResponse {
     pub builders: Vec<BuilderOut>,
     pub queued: Vec<RunningBuildOut>,
+    /// Exclude these revisions when merging the browser's independent run watch.
+    pub stale_runs: BTreeMap<String, u64>,
 }
 
-#[derive(Deserialize)]
-struct MinRecipe {
-    #[serde(default)]
-    step: Vec<MinStep>,
-}
-
-#[derive(Deserialize)]
-struct MinStep {
-    #[serde(default)]
-    platforms: Option<Vec<Platform>>,
-    run: MinRun,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum MinRun {
-    One(String),
-    PerPlatform(BTreeMap<String, serde::de::IgnoredAny>),
-}
-
-impl MinStep {
-    fn applies(&self, p: Platform) -> bool {
-        let on_platform = self.platforms.as_ref().is_none_or(|ps| ps.contains(&p));
-        let has_run = match &self.run {
-            MinRun::One(command) => !command.is_empty(),
-            MinRun::PerPlatform(m) => m.contains_key(p.as_str()) || m.contains_key("default"),
-        };
-        on_platform && has_run
-    }
-}
-
-fn count_recipe_steps(text: &str, platform: Platform) -> Option<u32> {
-    let recipe: MinRecipe = toml::from_str(text).ok()?;
-    let n = recipe.step.iter().filter(|s| s.applies(platform)).count();
+fn count_recipe_steps(recipe: &Recipe, platform: Platform) -> Option<u32> {
+    let n = recipe.steps.iter().filter(|s| s.applies(platform)).count();
     u32::try_from(n).ok()
 }
 
-async fn recipe_step_count(
+async fn run_recipe<'a>(
     bus: &Bus,
-    cache: &mut HashMap<(String, Option<u64>, Platform), Option<u32>>,
-    repo: &str,
-    rev: Option<u64>,
-    platform: Platform,
-) -> Option<u32> {
-    let key = (repo.to_string(), rev, platform);
-    if let Some(&cached) = cache.get(&key) {
-        return cached;
-    }
-    let recipe_k = recipe_key(repo);
-    let entry = match rev {
-        Some(r) => match bus.build_get_revision(&recipe_k, r).await.ok().flatten() {
-            Some(e) => Some(e),
-            None => bus
-                .build_get_revision(&format!("review-recipe.{repo}"), r)
+    cache: &'a mut HashMap<(String, Option<u64>), Option<Recipe>>,
+    s: &Summary,
+) -> Option<&'a Recipe> {
+    use std::collections::hash_map::Entry;
+    match cache.entry((s.repo.clone(), s.recipe_rev)) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(
+            recipe_get(bus, &s.repo, s.recipe_rev)
                 .await
                 .ok()
-                .flatten(),
-        },
-        None => bus.build_get(&recipe_k).await.ok().flatten(),
-    };
-    let count = entry
-        .and_then(|e| String::from_utf8(e.value).ok())
-        .and_then(|text| count_recipe_steps(&text, platform));
-    cache.insert(key, count);
-    count
+                .flatten()
+                .map(|stored| stored.recipe),
+        ),
+    }
+    .as_ref()
+}
+
+// Every parallel step shares this progress write. Keep the run while any step
+// could still be in budget, including when its limit is unknown.
+fn stale_step(run: &ActiveRun, recipe: &Recipe, sleeping: bool, now: i64) -> bool {
+    let s = &run.summary;
+    if s.status != BuildStatus::Running || sleeping || now <= run.updated_at {
+        return false;
+    }
+    let elapsed = now.abs_diff(run.updated_at);
+    let mut active = s
+        .steps
+        .iter()
+        .filter(|st| st.status == StepStatus::Running)
+        .peekable();
+    active.peek().is_some()
+        && active.all(|st| {
+            recipe
+                .steps
+                .iter()
+                .find(|step| step.name == st.name && step.applies(s.platform))
+                .is_some_and(|step| elapsed > step.time_limit().as_secs())
+        })
 }
 
 #[derive(Default)]
@@ -395,15 +377,21 @@ async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::
     let mut running_by_builder: HashMap<String, Vec<RunningBuildOut>> = HashMap::new();
     let mut queued = Vec::new();
     let mut queued_counts: HashMap<String, u64> = HashMap::new();
-    for s in &activity.runs {
-        let total_steps = match s.total_steps {
-            Some(n) => Some(n),
-            None if matches!(s.status, BuildStatus::Running | BuildStatus::Paused) => {
-                recipe_step_count(bus, &mut recipe_cache, &s.repo, s.recipe_rev, s.platform).await
-            }
-            None => None,
-        };
+    let now = chrono::Utc::now().timestamp();
+    let mut stale_runs = BTreeMap::new();
+    for run in &activity.runs {
+        let s = &run.summary;
         let sleeping = sleeping_labels.contains(&s.host);
+        let mut total_steps = s.total_steps;
+        if s.status != BuildStatus::Queued
+            && let Some(recipe) = run_recipe(bus, &mut recipe_cache, s).await
+        {
+            if stale_step(run, recipe, sleeping, now) {
+                stale_runs.insert(s.id.clone(), run.revision);
+                continue;
+            }
+            total_steps = total_steps.or_else(|| count_recipe_steps(recipe, s.platform));
+        }
         let projected = project_run(s, &lookups, &trees, total_steps, sleeping);
         if s.status == BuildStatus::Queued {
             *queued_counts.entry(s.host.clone()).or_insert(0) += 1;
@@ -484,6 +472,7 @@ async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::
     Ok(BuildersResponse {
         builders: out_builders,
         queued,
+        stale_runs,
     })
 }
 
@@ -548,6 +537,80 @@ mod tests {
     }
 
     #[test]
+    fn expiry_uses_last_hub_write_and_all_running_step_limits() {
+        let recipe = Recipe::parse(
+            r#"
+repo = "hgl-ai"
+[[step]]
+name = "test"
+run = "test"
+time = "10m"
+[[step]]
+name = "lint"
+run = "lint"
+[[step]]
+name = "other"
+run = { windows = "check" }
+time = "1s"
+"#,
+        )
+        .unwrap();
+        let mut run = ActiveRun {
+            summary: base_summary("example"),
+            revision: 11,
+            updated_at: 10_000,
+        };
+        run.summary.total_steps = Some(3);
+        assert!(!stale_step(&run, &recipe, false, 9_999));
+        assert!(!stale_step(&run, &recipe, false, 10_600));
+        assert!(stale_step(&run, &recipe, false, 10_601));
+        assert!(!stale_step(&run, &recipe, true, 10_601));
+        for status in [
+            BuildStatus::Paused,
+            BuildStatus::Queued,
+            BuildStatus::Stopped,
+        ] {
+            run.summary.status = status;
+            assert!(!stale_step(&run, &recipe, false, 10_601));
+        }
+        run.summary.status = BuildStatus::Running;
+        run.summary
+            .steps
+            .push(StepSummary::new("lint", StepStatus::Running));
+        assert!(!stale_step(&run, &recipe, false, 13_600));
+        assert!(stale_step(&run, &recipe, false, 13_601));
+        run.summary.steps[2].name = "other".into();
+        assert!(!stale_step(&run, &recipe, false, 13_601));
+        run.summary.steps.clear();
+        assert!(!stale_step(&run, &recipe, false, 13_601));
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn pinned_review_limit_uses_the_observed_run_revision() {
+        let hub = hgl_ai_test_hub::TestHub::start();
+        let bus = Bus::connect_url(hub.url(), None).await.unwrap();
+        bus.provision().await.unwrap();
+        let recipe = b"repo='hgl-ai'\n[[step]]\nname='test'\nrun='check'\ntime='1m'";
+        let mut s = base_summary("20261207-180001-aaaaaa");
+        s.recipe_rev = Some(bus.build_put("review-recipe.hgl-ai", recipe).await.unwrap());
+        s.total_steps = Some(2);
+        let key = hgl_ai_proto::build::run_key(&s.id);
+        let rev = bus
+            .build_put(&key, &serde_json::to_vec(&s).unwrap())
+            .await
+            .unwrap();
+        let run = bus.build_activity(&[]).await.unwrap().runs.pop().unwrap();
+        let mut cache = HashMap::new();
+        let pinned = run_recipe(&bus, &mut cache, &run.summary).await.unwrap();
+        let written = bus.build_get(&key).await.unwrap().unwrap().created;
+        assert_eq!(run.revision, rev);
+        assert!(!stale_step(&run, pinned, false, written + 60));
+        assert!(stale_step(&run, pinned, false, written + 61));
+        assert_eq!(bus.build_revision(&key).await.unwrap(), rev);
+    }
+
+    #[test]
     fn parallel_progress_uses_the_recipe_position() {
         let mut s = base_summary("example");
         s.steps[1].index = Some(9);
@@ -599,7 +662,7 @@ run = "cargo test"
 name = "windows-command"
 run = { windows = "cargo test" }
 "#;
-        let count = count_recipe_steps(recipe_toml, Platform::Linux);
+        let count = count_recipe_steps(&Recipe::parse(recipe_toml).unwrap(), Platform::Linux);
         assert_eq!(count, Some(2));
         let out_old = project_run(&s_old, &lookups, &trees, count, false);
         assert_eq!(out_old.pr, Some(1390));

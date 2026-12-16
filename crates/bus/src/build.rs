@@ -66,11 +66,18 @@ pub struct BuildDelivery {
     pub msg_id: Option<String>,
 }
 
+/// The summary and its last hub write, from a single KV read.
+pub struct ActiveRun {
+    pub summary: Summary,
+    pub revision: u64,
+    pub updated_at: i64,
+}
+
 /// Queue and running work for both the CLI and console. A recorded build
 /// supersedes every delivery of the same ID, including during a handoff.
 #[derive(Default)]
 pub struct BuildActivity {
-    pub runs: Vec<Summary>,
+    pub runs: Vec<ActiveRun>,
     pub pending: BTreeMap<String, Vec<(BuildJob, String)>>,
 }
 
@@ -564,7 +571,11 @@ impl Bus {
             {
                 pending.remove(&s.id);
                 if !s.status.is_final() {
-                    activity.runs.push(s);
+                    activity.runs.push(ActiveRun {
+                        summary: s,
+                        revision: entry.revision,
+                        updated_at: entry.created,
+                    });
                 }
             }
         }

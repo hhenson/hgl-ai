@@ -52,6 +52,7 @@ export class Store {
   /** When each `HGL_HOSTS` key was written, on the hub's clock. */
   private hostsWritten = new Map<string, number>();
   private hostsRevisions = new Map<string, number>();
+  private runRevisions = new Map<string, number>();
   /** When each `HGL_STATE` key was written, on the hub's clock. */
   private stateWritten = new Map<string, number>();
   /** This page's clock minus the hub's, as live writes show it (the smallest gap seen). */
@@ -73,6 +74,10 @@ export class Store {
     if (bucket === "HGL_HOSTS") {
       if (value === null || revision === undefined) this.hostsRevisions.delete(key);
       else this.hostsRevisions.set(key, revision);
+    }
+    if (bucket === "HGL_BUILD" && key.startsWith("run.")) {
+      if (value === null || revision === undefined) this.runRevisions.delete(key);
+      else this.runRevisions.set(key, revision);
     }
     if (written !== undefined) {
       if (live) {
@@ -116,6 +121,7 @@ export class Store {
         this.hostsRevisions.delete(k);
       }
       if (source.bucket === "HGL_STATE") this.stateWritten.delete(k);
+      if (source.bucket === "HGL_BUILD") this.runRevisions.delete(k);
     }
     this.schedule();
   }
@@ -138,7 +144,7 @@ export class Store {
     const skew = this.skew ?? 0;
     const hostsAt = new Map([...this.hostsWritten].map(([k, t]) => [k, t + skew]));
     const trainAt = new Map([...this.stateWritten].filter(([k]) => k.startsWith("train.")).map(([k, t]) => [k, t + skew]));
-    const next = derive(this.raw, { ...this.ctx, now, hostsAt, hostsRevisions: this.hostsRevisions, trainAt });
+    const next = derive(this.raw, { ...this.ctx, now, hostsAt, hostsRevisions: this.hostsRevisions, runRevisions: this.runRevisions, trainAt });
     for (const t of TABLES) {
       const tx = diffRows(this.rows_[t.id], next[t.id]);
       this.rows_[t.id] = next[t.id];
