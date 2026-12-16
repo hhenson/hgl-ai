@@ -1,0 +1,162 @@
+//! Mapped root runs only the scratch copy of D2. A fixed launcher replaces
+//! sudo's policy and forwards the real deploy runner's stdin across UIDs.
+use hgl_ai_install::{Cmd, sys};
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+};
+use std::fs::{self, File, Permissions};
+use std::io::{self, BufRead, BufReader, IoSlice, IoSliceMut, Read, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const CASE: &str = "deploy_deadline::expiry_releases_privileged_lock_and_pipes";
+const ROLE: &str = "HGL_TEST_DEADLINE_ROLE";
+
+fn launcher() {
+    let mut conn = UnixStream::connect("control").unwrap();
+    let input = io::stdin();
+    let fds = [input.as_fd()];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut msg = SendAncillaryBuffer::new(&mut space);
+    assert!(msg.push(SendAncillaryMessage::ScmRights(&fds)));
+    sendmsg(&conn, &[IoSlice::new(b"s")], &mut msg, SendFlags::empty()).unwrap();
+    let mut ready = [0];
+    conn.read_exact(&mut ready).unwrap();
+    fs::write("result/ready", ready).unwrap();
+    // Retain both output pipes while the privileged helper is running.
+    let _ = conn.read(&mut ready).unwrap();
+}
+
+fn deploy() {
+    // SAFETY: getuid takes no arguments.
+    assert_eq!(unsafe { libc::getuid() }, 1);
+    let cmd = Cmd::new("./fixture")
+        .args(["--exact", CASE, "--nocapture"])
+        .env(ROLE, "launcher");
+    let out = sys::run_deadline_fixture(cmd, Instant::now() + Duration::from_secs(5)).unwrap();
+    assert_eq!(fs::read("result/ready").unwrap(), b"r");
+    assert!(out.timed_out && !out.ok());
+    eprintln!("UID 1 timed out after the UID 0 helper acquired the lock and retained both pipes");
+    // Keep the process alive while its native worker reaps the launcher.
+    let mut complete = UnixStream::connect("control").unwrap();
+    assert_eq!(complete.read(&mut [0]).unwrap(), 0);
+}
+
+fn receive_input(conn: &UnixStream) -> OwnedFd {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut msg = RecvAncillaryBuffer::new(&mut space);
+    let mut byte = [0];
+    recvmsg(
+        conn,
+        &mut [IoSliceMut::new(&mut byte)],
+        &mut msg,
+        RecvFlags::CMSG_CLOEXEC,
+    )
+    .unwrap();
+    assert_eq!(byte, *b"s");
+    let Some(RecvAncillaryMessage::ScmRights(mut fds)) = msg.drain().next() else {
+        panic!("missing helper stdin");
+    };
+    fds.next().unwrap()
+}
+
+fn mapped_root() {
+    // SAFETY: getuid takes no arguments.
+    assert_eq!(unsafe { libc::getuid() }, 0);
+    let listener = UnixListener::bind("control").unwrap();
+    fs::set_permissions("control", Permissions::from_mode(0o666)).unwrap();
+    let mut caller = Command::new("setpriv")
+        .args([
+            "--reuid=1",
+            "--regid=1",
+            "--clear-groups",
+            "./fixture",
+            "--exact",
+            CASE,
+            "--nocapture",
+        ])
+        .env(ROLE, "deploy")
+        .spawn()
+        .unwrap();
+    let (mut conn, _) = listener.accept().unwrap();
+    let peer = rustix::net::sockopt::socket_peercred(&conn).unwrap();
+    assert_eq!(peer.uid.as_raw(), 1);
+    let input = File::from(receive_input(&conn));
+    let supervised = input.metadata().unwrap().file_type().is_socket();
+    let mut helper = Command::new("./usr/local/sbin/hgl-ai-deploy")
+        .process_group(peer.pid.as_raw_pid())
+        .arg("status")
+        .stdin(input)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(helper.stdout.take().unwrap());
+    let mut err = BufReader::new(helper.stderr.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    err.read_line(&mut line).unwrap();
+    assert_eq!(line, "locked\nretained\n");
+    let lock = File::open("var/lib/hgl-ai-deploy/private").unwrap();
+    assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    conn.write_all(b"r").unwrap();
+    let (complete, _) = listener.accept().unwrap();
+    assert_eq!(conn.read(&mut [0]).unwrap(), 0);
+    // Report the old runner's failure directly, without a watchdog race.
+    if !supervised && helper.try_wait().unwrap().is_none() {
+        assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        panic!("launcher gone after expiry, privileged helper still running and lock still held");
+    }
+    // Exit of the unprivileged launcher alone is insufficient.
+    assert!(!helper.wait().unwrap().success());
+    assert_eq!(out.read_to_string(&mut line).unwrap(), 0);
+    assert_eq!(err.read_to_string(&mut line).unwrap(), 0);
+    lock.try_lock().unwrap();
+    drop(complete);
+    assert!(caller.wait().unwrap().success());
+    eprintln!("both privileged pipes reached EOF and the deployment lock was reacquired");
+}
+
+#[test]
+fn expiry_releases_privileged_lock_and_pipes() {
+    match std::env::var(ROLE).as_deref() {
+        Ok("launcher") => return launcher(),
+        Ok("deploy") => return deploy(),
+        Ok("root") => return mapped_root(),
+        _ => {}
+    }
+    let root = tempfile::tempdir().unwrap();
+    fs::copy(
+        std::env::current_exe().unwrap(),
+        root.path().join("fixture"),
+    )
+    .unwrap();
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/hub-deploy");
+    let status = Command::new("podman").current_dir(root.path())
+        .args(["unshare", "sh", "-ec", r#"
+            chmod 0711 .
+            chmod 0755 fixture
+            mkdir -p usr/local/sbin usr/local/libexec var/lib/hgl-ai-deploy/private result
+            chmod 0700 var/lib/hgl-ai-deploy/private
+            chown 1 result
+            trap 'chown -R 0 result' EXIT
+            sed 's|^root=/$|root=.|' "$1/common.sh" > usr/local/libexec/hgl-ai-deploy-common.sh
+            sed 's|^\. /usr/local/libexec/|. ./usr/local/libexec/|
+                /^lock_state$/a\
+                [ "$(/usr/bin/id -u)" = 0 ] || exit 1; echo locked; echo retained >&2; read release < hold; exit 9
+                ' "$1/hgl-ai-deploy" > usr/local/sbin/hgl-ai-deploy
+            chmod 0755 usr/local/sbin/hgl-ai-deploy
+            mkfifo hold
+            /usr/bin/timeout --signal=KILL 60 /usr/bin/unshare --pid --fork --kill-child ./fixture --exact "$2" --nocapture
+        "#, "sh"]).arg(src).arg(CASE).env(ROLE, "root").status().unwrap();
+    assert!(
+        status.success(),
+        "privileged cancellation fixture failed or hung: {status}"
+    );
+}

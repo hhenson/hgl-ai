@@ -65,3 +65,6 @@ fn worker_cannot_read_privileged_credentials() {
         "two-UID credential check failed: {status}"
     );
 }
+
+#[path = "support/deploy_deadline.rs"]
+mod deploy_deadline;

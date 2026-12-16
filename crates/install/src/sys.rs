@@ -921,6 +921,12 @@ pub(crate) fn write_atomic(p: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     res
 }
 
+/// Exercise the native recovery runner in a mapped deploy account.
+#[cfg(feature = "integration-tests")]
+pub fn run_deadline_fixture(cmd: Cmd, deadline: Instant) -> io::Result<Output> {
+    run_command(&cmd.finish_by(deadline))
+}
+
 fn run_command(cmd: &Cmd) -> io::Result<Output> {
     let Some(deadline) = cmd.deadline else {
         return exec(cmd);
@@ -1675,35 +1681,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[cfg(feature = "integration-tests")]
-    fn native_deadline_includes_inherited_output_pipes() {
+    fn native_deadline_rejects_expired_work_and_captures_quick_results() {
         let dir = tempfile::tempdir().unwrap();
         let sys = RealSystem::new(fake::env(dir.path(), crate::Os::Linux));
-        let fifo = dir.path().join("hold");
-        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: a valid NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        let _hold = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&fifo)
-            .unwrap();
-        // The leader exits successfully. Its descendant holds both output
-        // pipes until killed or released by the fixture closing the FIFO.
-        let cmd = Cmd::new("sh")
-            .cwd(dir.path())
-            .args(["-c", "cat hold & echo status; echo detail >&2; exit 0"]);
         let start = Instant::now();
-        let out = sys
-            .run(&cmd.finish_by(start + Duration::from_millis(100)))
-            .unwrap();
-        let elapsed = start.elapsed();
-        eprintln!("100 ms native helper with retained pipes returned in {elapsed:?}");
-        assert!(out.timed_out && !out.ok());
-        assert!(
-            elapsed < Duration::from_secs(3),
-            "waited for pipe grace: {elapsed:?}"
-        );
-
         let marker = dir.path().join("started");
         let cmd = Cmd::new("touch")
             .arg(marker.display().to_string())
