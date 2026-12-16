@@ -50,7 +50,7 @@ impl Fake {
 }
 
 impl Hub for Fake {
-    async fn findings(&self, now: DateTime<Utc>) -> Result<(Vec<Finding>, BTreeSet<String>)> {
+    async fn findings(&self, now: DateTime<Utc>, _: &Ledger) -> Result<Observations> {
         let world = self.0.lock().unwrap();
         if world.fail_read {
             return Err(invalid("hub unreadable"));
@@ -69,7 +69,10 @@ impl Hub for Fake {
             &fleet_health::Snapshot::default(),
             now,
         );
-        Ok((findings, BTreeSet::new()))
+        Ok(Observations {
+            findings,
+            ..Observations::default()
+        })
     }
 
     async fn load(&self) -> Result<(Ledger, u64)> {

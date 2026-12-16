@@ -18,7 +18,7 @@ use hgl_ai_bus::{Bus, TickClock, TickMessage, TickSource, TickSubscriber, UtcClo
 use hgl_ai_config::Fleet;
 use hgl_ai_proto::build::BuildStatus;
 use hgl_ai_proto::timer::{SCHEDULE_FLEET_HEALTH, SCHEDULE_GATE_SPEED, SCHEDULE_NIGHTLY};
-use hgl_ai_proto::{Kind, Note, utc_stamp};
+use hgl_ai_proto::{Kind, Note, parse_stamp, utc_stamp};
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result, Settings, invalid};
@@ -84,9 +84,20 @@ struct OverdueIncident {
     fault: Fault,
     elapsed_secs: u64,
     timeout_secs: u64,
+    /// If a deployed publisher reserved another ID, both publishers use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_id: Option<String>,
 }
 
 impl OverdueIncident {
+    fn shared_fault(&self) -> Fault {
+        let mut fault = self.fault.clone();
+        if let Some(id) = &self.delivery_id {
+            fault.note_id.clone_from(id);
+        }
+        fault
+    }
+
     fn finding(&self, key: &str) -> Option<Finding> {
         let (host, build_id) = key.strip_prefix("overdue-build:")?.rsplit_once(':')?;
         Some(Finding::OverdueBuild {
@@ -98,6 +109,13 @@ impl OverdueIncident {
     }
 }
 
+#[derive(Default)]
+struct Observations {
+    findings: Vec<Finding>,
+    keep_active: BTreeSet<String>,
+    shared_overdue: BTreeMap<String, OverdueIncident>,
+}
+
 /// What a round needs of the hub, so scripted ticks and fixtures run without one.
 #[allow(async_fn_in_trait)]
 trait Hub {
@@ -105,7 +123,7 @@ trait Hub {
         Ok(through)
     }
     /// Current findings and keys of existing incidents that may still be active.
-    async fn findings(&self, now: DateTime<Utc>) -> Result<(Vec<Finding>, BTreeSet<String>)>;
+    async fn findings(&self, now: DateTime<Utc>, ledger: &Ledger) -> Result<Observations>;
     /// The ledger and its revision (0: none yet).
     async fn load(&self) -> Result<(Ledger, u64)>;
     /// Replace the ledger at `revision`; returns the new revision.
@@ -129,10 +147,13 @@ impl Hub for BusHub<'_> {
         super::nightly::health(self.bus, self.settings, now, through, out).await
     }
 
-    async fn findings(&self, now: DateTime<Utc>) -> Result<(Vec<Finding>, BTreeSet<String>)> {
-        let snapshot = fleet_health::read(self.bus, now)
+    async fn findings(&self, now: DateTime<Utc>, ledger: &Ledger) -> Result<Observations> {
+        let mut snapshot = fleet_health::read(self.bus, now)
             .await
             .map_err(|e| invalid(format!("reading fleet health: {e}")))?;
+        if !self.fleet.foreground_recipe_alerts {
+            snapshot.local_run_timeouts.clear();
+        }
         let findings = fleet_health::evaluate(self.fleet, self.turn_timeout, &snapshot, now);
         // Running precedes the second gate check. A claim can roll back
         // while we confirm another job. Wait for step evidence before
@@ -148,12 +169,36 @@ impl Hub for BusHub<'_> {
             .map(|id| format!("queued-build:{id}"));
         // Losing a pinned recipe can raise the threshold while the same build
         // is still running. Keep its existing incident until the run settles.
-        let keep_overdue = snapshot
+        let mut keep_active: BTreeSet<_> = keep_queued.collect();
+        let mut shared_overdue = BTreeMap::new();
+        for run in snapshot
             .runs
             .iter()
             .filter(|r| r.status == BuildStatus::Running)
-            .map(|r| Finding::overdue_build_key(&r.host, &r.id));
-        Ok((findings, keep_queued.chain(keep_overdue).collect()))
+        {
+            let key = Finding::overdue_build_key(&run.host, &run.id);
+            keep_active.insert(key.clone());
+            if let Some(fault) = ledger.active.get(&key)
+                && let Some(since) = parse_stamp(&fault.since)
+                && let Some(started) = parse_stamp(&run.started_at)
+                && let Ok(elapsed) = (since - started).to_std()
+            {
+                shared_overdue.insert(
+                    key,
+                    OverdueIncident {
+                        fault: fault.clone(),
+                        elapsed_secs: elapsed.as_secs(),
+                        timeout_secs: self.turn_timeout.as_secs(),
+                        delivery_id: None,
+                    },
+                );
+            }
+        }
+        Ok(Observations {
+            findings,
+            keep_active,
+            shared_overdue,
+        })
     }
 
     async fn load(&self) -> Result<(Ledger, u64)> {
@@ -235,7 +280,11 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
     let (mut ledger, mut revision) = hub.load().await?;
     let (mut overdue, mut overdue_revision) = hub.load_overdue().await?;
     let saved_overdue = overdue.clone();
-    let (mut findings, keep_active) = hub.findings(now).await?;
+    let Observations {
+        mut findings,
+        keep_active,
+        shared_overdue,
+    } = hub.findings(now, &ledger).await?;
     let through = hub
         .nightlies(now.timestamp(), ledger.nightly_through, &mut findings)
         .await?;
@@ -251,19 +300,35 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
         .retain(|key, _| current.contains_key(key) || keep_active.contains(key));
     let mut changed = migrated || ledger.active.len() != before;
     overdue.active.retain(|key, _| keep_active.contains(key));
+    for (key, incident) in shared_overdue {
+        overdue.active.entry(key).or_insert(incident);
+    }
     for (key, incident) in &mut overdue.active {
         let shared = ledger.active.get(key);
         if let Some(shared) = shared
             && !incident.fault.notified
         {
-            // A deployed coordinator can recreate and publish the same
-            // incident under another ID before we restore the original.
-            // Check that ID while the shared ledger still names it.
-            incident.fault.notified = shared.notified
-                || (shared.note_id != incident.fault.note_id && hub.sent(&shared.note_id).await?);
+            // Reconcile a replacement while the shared ledger still names
+            // it. A pending publisher may resume, so retry using its ID.
+            if shared.notified {
+                incident.fault.notified = true;
+            } else {
+                let reserved = incident
+                    .delivery_id
+                    .as_ref()
+                    .unwrap_or(&incident.fault.note_id);
+                if &shared.note_id != reserved {
+                    if hub.sent(&shared.note_id).await? || hub.sent(reserved).await? {
+                        incident.fault.notified = true;
+                    } else {
+                        incident.delivery_id = Some(shared.note_id.clone());
+                    }
+                }
+            }
         }
-        if shared != Some(&incident.fault) {
-            ledger.active.insert(key.clone(), incident.fault.clone());
+        let projection = incident.shared_fault();
+        if shared != Some(&projection) {
+            ledger.active.insert(key.clone(), projection);
             changed = true;
         }
     }
@@ -293,6 +358,7 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
                     fault: fault.clone(),
                     elapsed_secs: *elapsed_secs,
                     timeout_secs: *timeout_secs,
+                    delivery_id: None,
                 },
             );
         } else if !ledger.active.contains_key(key) {

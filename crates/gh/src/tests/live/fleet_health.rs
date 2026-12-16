@@ -20,6 +20,7 @@ fn policy(hosts: &[&str]) -> Fleet {
             .iter()
             .map(|h| ((*h).to_string(), BTreeSet::from([Seat::new("w1").unwrap()])))
             .collect(),
+        foreground_recipe_alerts: true,
         ..Fleet::default()
     }
 }
@@ -43,7 +44,7 @@ async fn overdue_local_builds_are_reported_once_with_their_host_without_inventor
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let s = settings();
-    let fleet = Fleet::default();
+    let fleet = policy(&[]);
     let hub = || BusHub {
         bus: &b,
         settings: &s,
@@ -329,15 +330,22 @@ async fn overdue_alert_survives_deployed_ticks_before_and_after_publish() {
 
 #[tokio::test]
 async fn fleet_health_recognizes_a_deployed_replacement_after_its_final_save() {
-    reconcile_deployed_replacement(true).await;
+    reconcile_deployed_replacement(Some(true), false).await;
 }
 
 #[tokio::test]
 async fn fleet_health_recognizes_a_deployed_replacement_after_its_final_save_conflicts() {
-    reconcile_deployed_replacement(false).await;
+    reconcile_deployed_replacement(Some(false), false).await;
 }
 
-async fn reconcile_deployed_replacement(final_saved: bool) {
+#[tokio::test]
+async fn fleet_health_shares_a_pending_replacement_id_on_handoff() {
+    for resume in [false, true] {
+        reconcile_deployed_replacement(None, resume).await;
+    }
+}
+
+async fn reconcile_deployed_replacement(final_saved: Option<bool>, resume: bool) {
     use hgl_ai_build_client::store;
     use hgl_ai_proto::build::{BuildStatus, Summary};
     use hgl_ai_proto::timer::secs_to_stamp;
@@ -348,7 +356,7 @@ async fn reconcile_deployed_replacement(final_saved: bool) {
     let hub = BusHub {
         bus: &b,
         settings: &s,
-        fleet: &Fleet::default(),
+        fleet: &policy(&[]),
         turn_timeout: Duration::from_secs(3600),
     };
     let recipe = "repo = 'demo'\n[[step]]\nname = 'test'\nrun = 'true'\ntime = '40s'";
@@ -430,23 +438,25 @@ async fn reconcile_deployed_replacement(final_saved: bool) {
         Kind::Note,
         format!("fixture build {id} on mac-a has been running for 3601s (threshold 3600s)"),
     );
-    b.send_with_id(&note, &replacement_id).await.unwrap();
-    if !final_saved {
-        b.state_replace(KEY_FLEET_HEALTH, &legacy.to_string(), rev)
-            .await
-            .unwrap();
-    }
-    legacy["active"][&overdue]["notified"] = true.into();
-    let final_save = b
-        .state_replace(KEY_FLEET_HEALTH, &legacy.to_string(), rev)
-        .await;
-    if final_saved {
-        final_save.unwrap();
-    } else {
-        assert!(matches!(
-            final_save,
-            Err(hgl_ai_bus::BusError::Conflict { .. })
-        ));
+    if let Some(final_saved) = final_saved {
+        b.send_with_id(&note, &replacement_id).await.unwrap();
+        if !final_saved {
+            b.state_replace(KEY_FLEET_HEALTH, &legacy.to_string(), rev)
+                .await
+                .unwrap();
+        }
+        legacy["active"][&overdue]["notified"] = true.into();
+        let final_save = b
+            .state_replace(KEY_FLEET_HEALTH, &legacy.to_string(), rev)
+            .await;
+        if final_saved {
+            final_save.unwrap();
+        } else {
+            assert!(matches!(
+                final_save,
+                Err(hgl_ai_bus::BusError::Conflict { .. })
+            ));
+        }
     }
 
     let reopened = bus(&h).await;
@@ -456,22 +466,47 @@ async fn reconcile_deployed_replacement(final_saved: bool) {
         fleet: &fleet,
         ..hub
     };
-    let publish = reopened.pause_write_fixture(&subject, 0);
-    tokio::select! {
-        result = check_now(&reopened_hub, start + 3602) => result.unwrap(),
-        _ = publish.wait() => panic!("attempted to send an already delivered incident"),
+    if final_saved.is_some() {
+        let publish = reopened.pause_write_fixture(&subject, 0);
+        tokio::select! {
+            result = check_now(&reopened_hub, start + 3602) => result.unwrap(),
+            _ = publish.wait() => panic!("attempted to send an already delivered incident"),
+        }
+    } else {
+        check_now(&reopened_hub, start + 3602).await.unwrap();
+        assert!(
+            b.retained_note(Some(&s.controller), 1, &replacement_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        if resume {
+            b.send_with_id(&note, &replacement_id).await.unwrap();
+            legacy["active"][&overdue]["notified"] = true.into();
+            assert!(matches!(
+                b.state_replace(KEY_FLEET_HEALTH, &legacy.to_string(), rev)
+                    .await,
+                Err(hgl_ai_bus::BusError::Conflict { .. })
+            ));
+        }
     }
     let state = b.state_get(KEY_FLEET_HEALTH).await.unwrap().unwrap();
     let restored: serde_json::Value = serde_json::from_str(&state.value).unwrap();
-    assert_eq!(restored["active"][&overdue]["note_id"], original_id);
+    let delivered_id = if final_saved.is_some() {
+        original_id
+    } else {
+        &replacement_id
+    };
+    assert_eq!(restored["active"][&overdue]["note_id"], delivered_id);
     assert_eq!(restored["active"][&overdue]["notified"], true);
     assert_eq!(restored["active"][bridge], unrelated);
     let recovery = b.state_get(KEY_OVERDUE).await.unwrap().unwrap();
     let recovery: serde_json::Value = serde_json::from_str(&recovery.value).unwrap();
     assert_eq!(
-        recovery["active"][&overdue]["fault"],
-        restored["active"][&overdue]
+        recovery["active"][&overdue]["fault"]["note_id"],
+        original_id
     );
+    assert_eq!(recovery["active"][&overdue]["fault"]["notified"], true);
 
     run.status = BuildStatus::Pass;
     store::run_put(&b, &run).await.unwrap();
@@ -495,7 +530,7 @@ async fn fleet_health_can_evaluate_other_rows_with_an_unaddressable_recipe_key()
     let hub = BusHub {
         bus: &b,
         settings: &s,
-        fleet: &Fleet::default(),
+        fleet: &policy(&[]),
         turn_timeout: Duration::from_secs(3600),
     };
     let recipe = "repo = 'demo'\n[[step]]\nname = 'test'\nrun = 'true'\ntime = '40s'";
@@ -528,6 +563,184 @@ async fn fleet_health_can_evaluate_other_rows_with_an_unaddressable_recipe_key()
         builds[0].0
     );
     assert!(notes.iter().any(|note| note.body.contains(&expected)));
+}
+
+#[tokio::test]
+async fn fleet_health_adopts_a_shared_pending_alert_below_the_recipe_threshold() {
+    use hgl_ai_build_client::store;
+    use hgl_ai_proto::build::{BuildStatus, Summary};
+    use hgl_ai_proto::timer::secs_to_stamp;
+
+    for published in [false, true] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let s = settings();
+        let hub = BusHub {
+            bus: &b,
+            settings: &s,
+            fleet: &policy(&[]),
+            turn_timeout: Duration::from_secs(3600),
+        };
+        let recipe = "repo = 'demo'\n[[step]]\nname = 'test'\nrun = 'true'\ntime = '1h'";
+        let (_, revision) = store::recipe_put(&b, recipe, None).await.unwrap();
+        let start = 1000;
+        let id = "20990101-000001-aaaaaa";
+        let key = format!("overdue-build:mac-a:{id}");
+        let mut run: Summary = serde_json::from_value(serde_json::json!({
+            "v": 1, "id": id, "repo": "demo", "host": "mac-a",
+            "platform": "macos", "executor": "local", "requester": "w1",
+            "status": "running", "recipe_rev": revision,
+            "started_at": secs_to_stamp(start), "log_dir": "", "steps": []
+        }))
+        .unwrap();
+        store::run_put(&b, &run).await.unwrap();
+        let since = secs_to_stamp(start + 3601);
+        let note_id = format!("fleet-health-{since}-0");
+        let ledger = serde_json::json!({
+            "next": 1, "active": { (key): { "note_id": note_id, "since": since, "notified": false } }
+        });
+        b.state_replace(KEY_FLEET_HEALTH, &ledger.to_string(), 0)
+            .await
+            .unwrap();
+        if published {
+            let note = Note::new(
+                s.coord_seat.clone(),
+                s.controller.clone(),
+                Kind::Note,
+                "deployed alert",
+            );
+            b.send_with_id(&note, &note_id).await.unwrap();
+        }
+        check_now(&hub, start + 3900).await.unwrap();
+        let note = b
+            .retained_note(Some(&s.controller), 1, &note_id)
+            .await
+            .unwrap()
+            .unwrap();
+        if !published {
+            assert!(note.note.body.contains("3601s (threshold 3600s)"));
+        }
+        run.status = BuildStatus::Pass;
+        store::run_put(&b, &run).await.unwrap();
+        check_now(&hub, start + 4200).await.unwrap();
+        assert_eq!(controller_notes(&b, &s).await.len(), 1);
+        let entry = b.state_get(KEY_OVERDUE).await.unwrap().unwrap();
+        let recovery: serde_json::Value = serde_json::from_str(&entry.value).unwrap();
+        assert_eq!(recovery["active"], serde_json::json!({}));
+    }
+}
+
+#[tokio::test]
+async fn fleet_health_rolls_back_to_retention_without_recipe_thresholds() {
+    for cut in [Some(false), Some(true), None] {
+        for evicted in [false, true] {
+            staged_rollback(cut, evicted).await;
+        }
+    }
+}
+
+async fn staged_rollback(cut: Option<bool>, evicted: bool) {
+    use hgl_ai_build_client::store;
+    use hgl_ai_proto::build::{BuildStatus, Summary};
+    use hgl_ai_proto::timer::secs_to_stamp;
+
+    let Some(h) = hub() else { return };
+    let outgoing_bus = bus(&h).await;
+    let rollback_bus = bus(&h).await;
+    let s = settings();
+    let enabled = BusHub {
+        bus: &outgoing_bus,
+        settings: &s,
+        fleet: &policy(&[]),
+        turn_timeout: Duration::from_secs(3600),
+    };
+    let rollback = BusHub {
+        bus: &rollback_bus,
+        fleet: &Fleet::default(),
+        ..enabled
+    };
+    let recipe = "repo = 'demo'\n[[step]]\nname = 'test'\nrun = 'true'\ntime = '40s'";
+    let (_, revision) = store::recipe_put(&outgoing_bus, recipe, None)
+        .await
+        .unwrap();
+    let start = 1000;
+    let id = "20990101-000001-aaaaaa";
+    let key = format!("overdue-build:mac-a:{id}");
+    let mut run: Summary = serde_json::from_value(serde_json::json!({
+        "v": 1, "id": id, "repo": "demo", "host": "mac-a",
+        "platform": "macos", "executor": "local", "requester": "w1",
+        "status": "running", "recipe_rev": revision,
+        "started_at": secs_to_stamp(start), "log_dir": "", "steps": []
+    }))
+    .unwrap();
+    store::run_put(&outgoing_bus, &run).await.unwrap();
+    check_now(&rollback, start + 81).await.unwrap();
+    assert!(outgoing_bus.state_get(KEY_OVERDUE).await.unwrap().is_none());
+    assert!(controller_notes(&outgoing_bus, &s).await.is_empty());
+
+    let pause = cut.map(|published| {
+        if published {
+            outgoing_bus.pause_write_fixture(KEY_OVERDUE, 1)
+        } else {
+            outgoing_bus.pause_write_fixture(&s.controller.subject(), 0)
+        }
+    });
+    let outgoing = check_now(&enabled, start + 81);
+    tokio::pin!(outgoing);
+    if let Some(pause) = &pause {
+        tokio::select! {
+            _ = pause.wait() => {}
+            result = &mut outgoing => panic!("expected an interrupted publish, got {result:?}"),
+        }
+    } else {
+        (&mut outgoing).await.unwrap();
+    }
+
+    let state = outgoing_bus
+        .state_get(KEY_FLEET_HEALTH)
+        .await
+        .unwrap()
+        .unwrap();
+    let ledger: serde_json::Value = serde_json::from_str(&state.value).unwrap();
+    let note_id = ledger["active"][&key]["note_id"].as_str().unwrap();
+    if evicted {
+        for _ in 0..hgl_ai_bus::BUILD_HISTORY {
+            store::recipe_put(&rollback_bus, recipe, None)
+                .await
+                .unwrap();
+        }
+        assert!(
+            store::recipe_get(&rollback_bus, "demo", Some(revision))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    check_now(&rollback, start + 600).await.unwrap();
+    if let Some(pause) = &pause {
+        // The interrupted publisher resumes after recovery saved its final
+        // state. Both publishers address the same broker identity.
+        let (result, _) = tokio::join!(outgoing, pause.wait());
+        assert!(matches!(
+            result,
+            Err(crate::Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+        ));
+    }
+    check_now(&rollback, start + 3601).await.unwrap();
+    assert!(
+        rollback_bus
+            .retained_note(Some(&s.controller), 1, note_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(controller_notes(&rollback_bus, &s).await.len(), 1);
+    run.status = BuildStatus::Pass;
+    store::run_put(&rollback_bus, &run).await.unwrap();
+    check_now(&rollback, start + 3602).await.unwrap();
+    let entry = rollback_bus.state_get(KEY_OVERDUE).await.unwrap().unwrap();
+    let recovery: serde_json::Value = serde_json::from_str(&entry.value).unwrap();
+    assert_eq!(recovery["active"], serde_json::json!({}));
 }
 
 #[tokio::test]

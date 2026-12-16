@@ -556,7 +556,21 @@ A returning fault gets a new note once its earlier incident has cleared.
 A failed send retries the tick. A pending overdue alert keeps its original
 evidence and note ID for retry.
 The coordinator uses `[fleet.bridge_hosts]` for bridge coverage and
-`[limits] turn_timeout` as its fallback build threshold.
+`[limits] turn_timeout` for scheduled build alerts by default. The shared
+`coord.fleet-health` ledger carries the publish reservation across coordinator
+handoffs. The separate `coord.fleet-health-overdue` recovery ledger keeps the
+original note identity and overdue evidence until settlement, even if the
+shared entry is temporarily missing. An in-flight shared reservation supplies
+the broker ID for both publishers.
+
+Deploy the retention-capable coordinator with
+`[fleet] foreground_recipe_alerts` omitted first. Keep its configured turn
+timeout during that rollout. Once that release is available as the rollback
+target, set `foreground_recipe_alerts = true` to use pinned recipe thresholds
+for scheduled alerts. Use the retention-capable target for rollback after
+activation. It keeps early incidents even with recipe thresholds disabled.
+The read-only `hgl-ai fleet health` command uses the recipe threshold when
+available.
 Registering the five-minute schedule is a separate deployment step (hgl-ai#1424); the
 controller's r10 checks stay until scheduled delivery is verified end to end.
 
