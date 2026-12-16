@@ -278,6 +278,9 @@ pub struct FailedAttempt {
 pub struct StepSummary {
     pub name: String,
     pub status: StepStatus,
+    /// Per-attempt timeout from the dispatched command, including file recipes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_limit_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_attempt: Option<Box<FailedAttempt>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -351,6 +354,7 @@ impl StepSummary {
         StepSummary {
             name: name.into(),
             status,
+            time_limit_secs: None,
             first_attempt: None,
             flaky: false,
             index: None,

@@ -1,8 +1,10 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
+import type { BuildersSnapshot, PowerObservation } from "./api";
 import type { Transaction } from "./diff";
 import { columnDefs, LinkedText } from "./Grid";
+import { type Entry, follow } from "./hub";
 import { Store } from "./store";
 import { SCHEDULED, TABLES } from "./tables";
 
@@ -229,6 +231,7 @@ describe("Store", () => {
   it("shows a paused turn after its heartbeat expires, and flags a main laptop", () => {
     const { s } = store();
     s.put("HGL_STATE", "tasks", tree("w1", 7));
+    s.put("HGL_HOSTS", "bridge.primary.a", JSON.stringify({ host: "primary", bridge: { id: "a" }, seats: [] }), NOW, false, 1);
     s.put("HGL_STATE", "power", JSON.stringify([
       { bridge: { host: "lab1", seats: [{ seat: "w1", turn: { task: { repo: "alpha", issue: 7 } } }], power: { state: "presumed-asleep" } } },
       { bridge: { host: "primary", main_node: true, portable: true, seats: [] } }
@@ -572,6 +575,812 @@ describe("builders and seat waiting telemetry", () => {
     expect(s.rows("builders")[0]).toMatchObject({
       state: "active", remote_boot: "2026-11-28T09:59:00Z", remote_reboot: true,
     });
+  });
+
+  it("pauses foreground work on a sleeping bridge without a builder lane", () => {
+    const { s } = store();
+    s.put("HGL_STATE", "power", JSON.stringify([{ bridge: { host: "lab1", power: { state: "sleeping" } } }]));
+    const run = { id: "job", repo: "alpha", host: "lab1", platform: "linux", status: "running" };
+    s.put("HGL_BUILD", "run.job", JSON.stringify(run), NOW, false, 7);
+    s.flush();
+    expect(s.rows("builders")).toEqual([]);
+    expect(s.rows("runs")[0].status).toBe("paused");
+    s.put("HGL_BUILD", "run.job", JSON.stringify({ ...run, builder_job: true }), NOW, true, 8);
+    s.flush();
+    expect(s.rows("runs")[0].status).toBe("running");
+  });
+
+  const job = {
+    id: "job", repo: "alpha", host: "lab1", platform: "linux", head: "abcd", base: "main",
+    builder_job: true, started_at: "20261127T095500Z",
+  };
+  const expired = {
+    ...job, status: "stale", revision: 11, issue: null, pr: 42, title: null,
+    requester: null, current_step: "test", step_index: 1, total_steps: 2,
+  };
+  const snapshot = { builders: [], queued: [], stale_runs: [expired] };
+  const progressSnapshot = (revision: number, current_step: string, sleeping = false) => ({
+    queued: [], builders: [{
+      label: "lab1", platform: "linux", arch: "x86_64", executor: "local", proxy: null,
+      state: "active", advertised_state: "active", reachable: true, power: sleeping ? "sleeping" : "awake", reason: null,
+      busy: 1, slots: 1, queue_depth: 0, free_gb: null, toolchains: {}, updated_at: job.started_at,
+      running: [{ ...expired, revision, current_step, status: sleeping ? "paused" : "running" }],
+    }],
+  });
+
+  function withTrain() {
+    const { s } = store();
+    s.put("HGL_STATE", "prs", `# car\t${JSON.stringify({
+      repo: "alpha", pr: 42, position: 1, car: true, head: "abcd", base: "main", state: "waiting for build", since: job.started_at,
+      builds: [{ platform: "linux", state: "building", builder: "lab1", job: "job" }],
+    })}\n`);
+    return s;
+  }
+
+  function expectJob(s: Store, status: "stale" | "running" | "paused") {
+    s.flush();
+    const state = { stale: "build stale", running: "building", paused: "build paused" }[status];
+    expect(s.rows("builders")[0].running).toMatchObject(status === "stale" ? [] : [{ id: job.id, status }]);
+    expect(s.rows("runs")[0].status).toBe(status);
+    expect(s.rows("scheduled")[0].state).toBe(`${state} on linux`);
+  }
+
+  function powerFixture(kind: string) {
+    const s = withTrain();
+    const updated_at = "20261128T085812Z";
+    const lane = kind === "builder";
+    const run = { ...job, builder_job: lane, status: "running" };
+    s.put("HGL_BUILD", "run.job", JSON.stringify(run), NOW, false, 12);
+    const key = lane ? `builder.${job.host}` : job.host;
+    const member = (state: string) => ({ updated_at, power: { state }, ...(lane ? { label: job.host } : { host: job.host }) });
+    const hosts = (state: string | null, revision: number, live = true) =>
+      s.put("HGL_HOSTS", key, state === null ? null : JSON.stringify(member(state)), NOW, live, revision);
+    const durable = (state: string | null, revision: number, power_observation?: PowerObservation, other = "awake", live = true) => {
+      s.put("HGL_STATE", "power", JSON.stringify([
+        ...(state === null ? [] : [{ [kind]: { ...member(state), power_observation } }]),
+        { builder: { label: "other", power: { state: other } } },
+      ]), NOW, live, revision);
+    };
+    const capture = (power: string, power_observation?: PowerObservation): { buildersSnapshot: BuildersSnapshot } => {
+      const builder = progressSnapshot(12, "test").builders[0];
+      builder.updated_at = updated_at;
+      builder.power = lane ? power : "awake";
+      builder.running[0].builder_job = lane;
+      builder.running[0].status = power === "awake" ? "running" : "paused";
+      return { buildersSnapshot: {
+        queued: [], builders: [{ ...builder, power_observation: lane ? power_observation : undefined }],
+        bridge_power: lane ? {} : { lab1: { host: job.host, power, updated_at, power_observation } },
+      } };
+    };
+    const check = (power: string) => {
+      expectJob(s, power === "awake" ? "running" : "paused");
+      expect(s.rows(lane ? "builders" : "hosts")[0].power).toBe(power);
+    };
+    return { s, hosts, durable, capture, check, key, member };
+  }
+
+  const reservation = (revision: number, effective_at = 1000): PowerObservation => ({ source: "power", revision, effective_at });
+
+  it.each([
+    ["hosts", "active", "active", "draining"],
+    ["hosts", "retired", "retired", "active"],
+    ["hosts", "active", "draining", "active"],
+    ["power", "active", "retired", "active"],
+  ] as const)("keeps the %s watch in state %s advertised as %s over an older %s row", (source, state, advertised, older) => {
+    const { s, capture, key, member, check } = powerFixture("builder");
+    const request = s.beginBuildersRequest();
+    const updated_at = "20261128T095002Z";
+    const live = { ...member("awake"), state, updated_at, reachable: true, busy: 1, slots: 2 };
+    if (source === "hosts") s.put("HGL_HOSTS", key, JSON.stringify(live), NOW, true, 12);
+    else s.put("HGL_STATE", "power", JSON.stringify([{ builder: { ...live, power_observation: reservation(12) } }]), NOW, true, 13);
+    const { buildersSnapshot } = capture("awake", source === "hosts" ? { source, revision: 12 } : reservation(12));
+    const matching = buildersSnapshot.builders[0];
+    matching.updated_at = updated_at;
+    matching.state = matching.advertised_state = advertised;
+    buildersSnapshot.builders.push({
+      ...matching, updated_at: "20261128T095001Z",
+      power_observation: source === "hosts" ? reservation(7) : { source: "hosts", revision: 7 },
+      state: older, advertised_state: older, running: [],
+      restart_window: older === "draining" ? { starts_at: "2026-11-28T09:58:00Z", ends_at: "2026-11-28T10:28:00Z" } : undefined,
+    });
+    s.setContext({ buildersSnapshot }, request);
+    check("awake");
+    expect(s.rows("builders")[0]).toMatchObject({ state: advertised, updated: updated_at, busy_slots: "1/2" });
+  });
+
+  it.each(["hosts", "power"] as const)("keeps the other HTTP bridge source after removing %s", primary => {
+    const { s, capture, hosts, durable, key } = powerFixture("bridge");
+    const direct = { source: "hosts", revision: 12 } as const;
+    const { buildersSnapshot } = capture("awake", primary === "hosts" ? direct : reservation(12));
+    const bridge = buildersSnapshot.bridge_power![key];
+    bridge.alternate = {
+      ...bridge, power: "sleeping", updated_at: "20261128T085811Z",
+      power_observation: primary === "hosts" ? reservation(12) : direct,
+    };
+    s.setContext({ buildersSnapshot });
+    expectJob(s, "running");
+    hosts("awake", 10, false);
+    durable("awake", 21, reservation(10), "awake", false);
+    expectJob(s, "running");
+    // Each removal fences only its own source, even with no watched row left.
+    if (primary === "hosts") hosts(null, 13);
+    else durable(null, 22);
+    expectJob(s, "paused");
+    if (primary === "hosts") durable(null, 22);
+    else hosts(null, 13);
+    expectJob(s, "running");
+  });
+
+  it.each(["power", "hosts"] as const)("resolves %s revisions across feeds before comparing lane heartbeats", source => {
+    const { s, capture, member, key, check } = powerFixture("builder");
+    const observed = (revision: number): PowerObservation => source === "power" ? reservation(revision) : { source, revision };
+    const { buildersSnapshot } = capture("awake", observed(12));
+    const other = capture("awake", source === "power" ? { source: "hosts", revision: 7 } : reservation(7)).buildersSnapshot.builders[0];
+    buildersSnapshot.builders[0].updated_at = "20261128T095001Z";
+    other.updated_at = "20261128T095002Z";
+    other.running = buildersSnapshot.builders[0].running.splice(0);
+    buildersSnapshot.builders.push(other);
+    s.setContext({ buildersSnapshot });
+    check("awake");
+
+    const watch = (revision: number, live: boolean) => {
+      const sleep = { ...member("sleeping"), updated_at: "20261128T095003Z" };
+      if (source === "power") {
+        s.put("HGL_STATE", "power", JSON.stringify([{ builder: { ...sleep, power_observation: observed(revision) } }]), NOW, live, revision + 10);
+      } else s.put("HGL_HOSTS", key, JSON.stringify(sleep), NOW, live, revision);
+    };
+    watch(10, false);
+    check("awake");
+    expect(s.rows("builders")[0].updated).toBe(other.updated_at);
+    watch(13, true);
+    check("sleeping");
+    const refresh = (revision: number) => s.setContext({ buildersSnapshot: {
+      ...buildersSnapshot, builders: [{ ...buildersSnapshot.builders[0], power_observation: observed(revision) }, other],
+    } });
+    // Aggregate 23 covers 20. A wake at 14 would already have been
+    // included in that scan, even though the sleeping member is only r13.
+    refresh(14);
+    check(source === "power" ? "sleeping" : "awake");
+    refresh(24);
+    check("awake");
+    expect(s.rows("builders")[0].updated).toBe(other.updated_at);
+  });
+
+  it.each([true, false])("keeps both HTTP sources eligible until fenced (direct first: %s)", directFirst => {
+    const { s, hosts, capture, durable, check } = powerFixture("builder");
+    const { buildersSnapshot } = capture("awake", { source: "hosts", revision: 12 });
+    const direct = buildersSnapshot.builders[0];
+    const older = capture("sleeping", reservation(40)).buildersSnapshot.builders[0];
+    older.updated_at = "20261128T085811Z";
+    older.running = [];
+    buildersSnapshot.builders = directFirst ? [direct, older] : [older, direct];
+    s.setContext({ buildersSnapshot });
+    check("awake");
+    hosts(null, 13);
+    check("sleeping");
+    durable("awake", 43, reservation(42));
+    check("awake");
+  });
+
+  it.each([
+    ["bridge", "sleeping", "power"],
+    ["builder", "sleeping", "power"],
+    ["builder", "presumed-asleep", "power"],
+    ["bridge", "presumed-asleep", "hosts"],
+    ["builder", "sleeping", "hosts"],
+  ])("orders %s %s and wake against the %s watch at one timestamp and run revision", (kind, sleep, source) => {
+    const { s, hosts, durable, capture, check } = powerFixture(kind);
+    const watch = (state: string, revision: number) => source === "power"
+      ? durable(state, revision, reservation(revision - 1)) : hosts(state, revision);
+    const project = (state: string) => s.setContext(capture(state));
+    watch("awake", 20);
+    project(sleep);
+    check(sleep);
+    watch("awake", 20); // catch-up replays the old observation
+    check(sleep);
+    watch(sleep, 21);
+    project("awake");
+    check("awake");
+    watch(sleep, 22);
+    check(sleep);
+    watch("awake", 23);
+    check("awake");
+    watch(sleep, 21);
+    check("awake");
+  });
+
+  describe.each(["bridge", "builder"])("%s source ordering", kind => {
+    it.each(["cached", "delayed"])("retires %s sleep covered by a scan that retains an older reservation", timing => {
+      const { s, member, capture, check } = powerFixture(kind);
+      const older = { [kind]: { ...member("awake"), reachable: true, state: "active", power_observation: reservation(7) } };
+      const released = { [kind]: { ...member("sleeping"), power_observation: reservation(12) } };
+      const scan = (revision: number, rows: object[]) =>
+        s.put("HGL_STATE", "power", JSON.stringify(rows), NOW, true, revision);
+      const { buildersSnapshot } = capture("awake", reservation(7));
+      const [run] = buildersSnapshot.builders[0].running.splice(0);
+      s.setContext({ buildersSnapshot: { ...buildersSnapshot, stale_runs: [{ ...run, status: "stale" }] } });
+      expectJob(s, "stale");
+      scan(14, [older, released]);
+      check("sleeping");
+      const request = s.beginBuildersRequest();
+      const asleep = capture("sleeping", reservation(12));
+      if (kind === "builder") {
+        const lane = asleep.buildersSnapshot.builders[0];
+        lane.advertised_state = lane.state = "draining";
+        asleep.buildersSnapshot.builders.push(buildersSnapshot.builders[0]);
+      }
+      if (timing === "cached") s.setContext(asleep, request);
+      scan(16, [older]);
+      if (timing === "delayed") s.setContext(asleep, request);
+      expectJob(s, "stale");
+      expect(s.rows(kind === "builder" ? "builders" : "hosts")[0].power).toBe("awake");
+      if (kind === "builder") expect(s.rows("builders")[0].state).toBe("active");
+
+      // The scan published at 16 could have missed a replacement at 15.
+      // Only the following scan can establish its absence.
+      s.setContext(capture("sleeping", reservation(15)));
+      check("sleeping");
+      scan(18, [older]);
+      expectJob(s, "stale");
+    });
+
+    it.each([["sleeping", "awake"], ["awake", "sleeping"]])("keeps a tied %s reservation through a matching %s watch and refresh", (power, directPower) => {
+      const { s, hosts, durable, capture, check, key } = powerFixture(kind);
+      const request = s.beginBuildersRequest();
+      hosts(directPower, 15);
+      const { buildersSnapshot } = capture(power, reservation(12));
+      const direct = capture(directPower, { source: "hosts", revision: 15 }).buildersSnapshot;
+      if (kind === "builder") buildersSnapshot.builders.push({ ...direct.builders[0], running: [] });
+      else buildersSnapshot.bridge_power![key].alternate = direct.bridge_power![key];
+      s.setContext({ buildersSnapshot }, request);
+      check(power);
+      s.setContext({ buildersSnapshot }, s.beginBuildersRequest());
+      check(power);
+      durable(power, 14, reservation(12));
+      hosts(null, 16);
+      check(power);
+      durable(null, 17);
+      expectJob(s, "running");
+    });
+
+    it("keeps the direct watch eligible when HTTP supersedes a replayed reservation", () => {
+      const { s, member, key, capture, check } = powerFixture(kind);
+      s.setContext(capture("awake", reservation(12)));
+      s.put("HGL_HOSTS", key, JSON.stringify({ ...member("sleeping"), updated_at: "20261128T085813Z" }), NOW, false, 7);
+      check("sleeping");
+      s.put("HGL_STATE", "power", JSON.stringify([{ [kind]: {
+        ...member("awake"), updated_at: "20261128T085814Z", power_observation: reservation(10),
+      } }]), NOW, false, 20);
+      check("sleeping");
+    });
+
+    it.each([true, false])("selects repeated members before applying power (newest first: %s)", newestFirst => {
+      const { s, member, check, capture } = powerFixture(kind);
+      if (kind === "bridge") s.setContext(capture("awake"));
+      const aggregate = (revision: number, current: object, prior: object) => {
+        const rows = newestFirst ? [current, prior] : [prior, current];
+        s.put("HGL_STATE", "power", JSON.stringify(rows.map(row => ({ [kind]: row }))), NOW, true, revision);
+      };
+      aggregate(20, member("awake"), { ...member("sleeping"), updated_at: "20261128T085811Z" });
+      check("awake");
+      aggregate(22, { ...member("sleeping"), power_observation: reservation(21) },
+        { ...member("awake"), power_observation: reservation(19) });
+      check("sleeping");
+      aggregate(24, { ...member("awake"), power_observation: reservation(23) },
+        { ...member("sleeping"), power_observation: reservation(21) });
+      check("awake");
+    });
+
+    describe.each(["hosts", "power"] as const)("%s reconnect and removal", source => {
+      const feed = source === "hosts" ? { bucket: "HGL_HOSTS" as const } : { bucket: "HGL_STATE" as const, key: "power" };
+      const observed = (revision: number): PowerObservation => source === "hosts" ? { source, revision } : reservation(revision);
+      function fixture() {
+        const f = powerFixture(kind);
+        const watch = (state: string | null, revision: number, live = true) => {
+          if (source === "hosts") f.hosts(state, revision, live);
+          else f.durable(state, revision + 10, reservation(revision), "awake", live);
+        };
+        const reconnect = () => {
+          f.s.resync(feed);
+          f.s.synced(feed);
+        };
+        return { ...f, watch, reconnect };
+      }
+
+      it("restores the highest PUT after a quiet catch-up without promoting the replay", () => {
+        const { s, watch, reconnect, check, capture } = fixture();
+        s.setContext(capture("awake", observed(19)));
+        watch("sleeping", 20);
+        check("sleeping");
+        reconnect();
+        watch("awake", 19, false);
+        watch("sleeping", 20, false);
+        check("sleeping");
+        s.setContext(capture("awake"));
+        reconnect();
+        watch("sleeping", 20, false);
+        check("awake");
+      });
+
+      it.each(["cached", "delayed"])("fences %s HTTP sleep after removal and accepts a newer sample", timing => {
+        const { s, watch, reconnect, capture } = fixture();
+        const asleep = capture("sleeping", observed(20));
+        watch("sleeping", 20);
+        if (timing === "cached") {
+          s.setContext(asleep);
+          expectJob(s, "paused");
+        }
+        watch(null, 21);
+        if (timing === "delayed") s.setContext(asleep);
+        expectJob(s, "running");
+        reconnect();
+        watch("sleeping", 20, false);
+        expectJob(s, "running");
+        s.setContext(capture("sleeping", observed(32)));
+        expectJob(s, "paused");
+      });
+
+      it("keeps legacy HTTP sleep on a tied initial replay until a live wake", () => {
+        const { s, watch, capture, check } = fixture();
+        s.setContext(capture("sleeping"));
+        s.resync(feed);
+        watch("awake", 20, false);
+        s.synced(feed);
+        check("sleeping");
+        watch("awake", 21);
+        check("awake");
+      });
+
+      it("treats the pinned client's last initial entry as replay, then accepts a live wake", async () => {
+        const { s, key, member, capture, check } = powerFixture(kind);
+        s.setContext(capture("sleeping"));
+        s.resync(feed);
+        const put = (revision: number): Entry => ({
+          key: source === "hosts" ? key : "power", operation: "PUT", revision, created: new Date(NOW), isUpdate: true,
+          string: () => JSON.stringify(source === "hosts" ? member("awake") :
+            [{ [kind]: { ...member("awake"), power_observation: reservation(revision - 1) } }]),
+        });
+        async function* entries() {
+          yield put(20);
+          check("sleeping");
+          yield put(21);
+        }
+        await follow(entries(), s, feed, () => false, () => {});
+        check("awake");
+      });
+
+      it("takes a first write after an empty watch starts as live", async () => {
+        const { s, key, member, capture, check } = powerFixture(kind);
+        s.setContext(capture("sleeping"));
+        s.resync(feed);
+        async function* entries(): AsyncGenerator<Entry> {
+          yield {
+            key: source === "hosts" ? key : "power", operation: "PUT", revision: 21, created: new Date(NOW), isUpdate: true,
+            string: () => JSON.stringify(source === "hosts" ? member("awake") : [{ [kind]: member("awake") }]),
+          };
+        }
+        await follow(entries(), s, feed, () => false, () => {}, 20);
+        check("awake");
+      });
+
+      it("retires cached legacy power on a removal within catch-up", async () => {
+        const { s, key, capture, hosts, durable } = powerFixture(kind);
+        if (source === "hosts") hosts("sleeping", 19);
+        else durable("sleeping", 19, reservation(18));
+        s.setContext(capture("sleeping"));
+        expectJob(s, "paused");
+        s.resync(feed);
+        async function* entries(): AsyncGenerator<Entry> {
+          if (source === "hosts") {
+            yield { key, operation: "PURGE", revision: 20, created: new Date(NOW), isUpdate: false, string: () => "" };
+            yield { key: "other", operation: "PUT", revision: 21, created: new Date(NOW), isUpdate: true, string: () => '{"host":"other"}' };
+          } else {
+            yield { key: "power", operation: "PUT", revision: 20, created: new Date(NOW), isUpdate: true, string: () => "[]" };
+          }
+        }
+        await follow(entries(), s, feed, () => false, () => {});
+        expectJob(s, "running");
+        s.setContext(capture("sleeping"));
+        expectJob(s, "paused");
+      });
+
+      it("preserves a live PUT's original order when restored", () => {
+        const { s, watch, reconnect, capture, check } = fixture();
+        s.setContext(capture("sleeping"));
+        watch("awake", 20);
+        check("awake");
+        reconnect();
+        watch("awake", 20, false);
+        check("awake");
+      });
+
+      it("keeps a delayed older sleep out of the quiet gap before replay", () => {
+        const { s, watch, reconnect, capture, check } = fixture();
+        const delayed = capture("sleeping", observed(19));
+        watch("awake", 20);
+        reconnect();
+        s.setContext(delayed);
+        expectJob(s, "running");
+        watch("awake", 20, false);
+        check("awake");
+      });
+
+      it("accepts a newer source revision on initial replay and reveals expiry on removal", () => {
+        const { s, watch, capture, check } = fixture();
+        const { buildersSnapshot } = capture("awake", observed(19));
+        const [run] = buildersSnapshot.builders[0].running.splice(0);
+        s.setContext({ buildersSnapshot: { ...buildersSnapshot, stale_runs: [{ ...run, status: "stale" }] } });
+        expectJob(s, "stale");
+        watch("sleeping", 20, false);
+        check("sleeping");
+        s.setContext(capture("sleeping", observed(20)));
+        watch(null, 21);
+        expectJob(s, "stale");
+      });
+
+      it("orders a legacy removal against request start without suppressing a fresh read", () => {
+        const { s, watch, capture } = fixture();
+        watch("sleeping", 20);
+        const before = s.beginBuildersRequest();
+        watch(null, 21);
+        s.setContext(capture("sleeping"), before);
+        expectJob(s, "running");
+        s.setContext(capture("sleeping"), s.beginBuildersRequest());
+        expectJob(s, "paused");
+      });
+
+      it("does not use a removal to order another bucket's HTTP revision", () => {
+        const { s, watch, capture } = fixture();
+        watch("awake", 20);
+        watch(null, 21);
+        s.setContext(capture("sleeping", source === "hosts" ? reservation(10) : { source: "hosts", revision: 10 }));
+        expectJob(s, "paused");
+      });
+    });
+
+    it.each(["cached", "delayed"])("keeps a %s reservation created between the scan and publication", timing => {
+      const { s, durable, capture } = powerFixture(kind);
+      durable("sleeping", 2, reservation(1));
+      // The coordinator reads aggregate 2, scans after release 3 and misses
+      // the replacement at 4. Its omission is published at 5.
+      const fresh = capture("sleeping", reservation(4));
+      if (timing === "cached") s.setContext(fresh);
+      durable(null, 5);
+      if (timing === "delayed") s.setContext(fresh);
+      expectJob(s, "paused");
+      // A later scan started after publication 5 and can retire revision 4.
+      durable(null, 7, undefined, "sleeping");
+      expectJob(s, "running");
+    });
+
+    it("ignores a delayed pre-wake HTTP observation from either bucket", () => {
+      for (const source of ["hosts", "power"] as const) {
+        const { s, hosts, durable, capture, check } = powerFixture(kind);
+        const beforeWake = capture("sleeping", source === "hosts" ? { source, revision: 20 } : reservation(20));
+        if (source === "hosts") hosts("awake", 21);
+        else durable("awake", 32, reservation(21));
+        s.setContext(beforeWake);
+        check("awake");
+      }
+    });
+
+    it("does not promote unchanged sleep when another member changes", () => {
+      const { s, durable, capture, check } = powerFixture(kind);
+      durable("sleeping", 30);
+      s.setContext(capture("awake"));
+      check("awake");
+      durable("sleeping", 31, undefined, "sleeping");
+      check("awake");
+    });
+
+    it("keeps the original observation when remount submits cached HTTP again", () => {
+      const { s, hosts, capture, check } = powerFixture(kind);
+      const cached = capture("sleeping");
+      s.setContext(cached);
+      hosts("awake", 21);
+      check("awake");
+      s.setContext(cached);
+      check("awake");
+    });
+
+    it("orders legacy HTTP at request start and remembers the request across remounts", () => {
+      const { s, hosts, capture, check } = powerFixture(kind);
+      const order = s.beginBuildersRequest();
+      hosts("awake", 21);
+      s.setContext(capture("sleeping"), order);
+      check("awake");
+      const refresh = s.beginBuildersRequest();
+      s.setContext(capture("sleeping"), refresh);
+      check("sleeping");
+      hosts("awake", 22);
+      s.setContext(capture("sleeping"), refresh);
+      check("awake");
+    });
+
+    it("fences delayed PUTs through purge and empty reconnect", () => {
+      const { s, hosts, capture, check } = powerFixture(kind);
+      hosts("sleeping", 20);
+      hosts(null, 21);
+      s.resync({ bucket: "HGL_HOSTS" });
+      s.synced({ bucket: "HGL_HOSTS" });
+      s.setContext(capture("awake"));
+      hosts("sleeping", 20);
+      expectJob(s, "running");
+      hosts("awake", 22);
+      check("awake");
+      s.resync({ bucket: "HGL_HOSTS" });
+      s.synced({ bucket: "HGL_HOSTS" });
+      hosts("sleeping", 20);
+      expectJob(s, "running");
+    });
+
+    it("orders presumed sleep by its effective time until a new reservation write", () => {
+      const { s, durable, capture, check } = powerFixture(kind);
+      durable("awake", 30, reservation(20));
+      s.setContext(capture("presumed-asleep", reservation(20, 1120)));
+      check("presumed-asleep");
+      durable("awake", 31, reservation(20), "sleeping");
+      check("presumed-asleep");
+      durable("presumed-asleep", 32, reservation(20, 1120));
+      s.setContext(capture("awake", reservation(20)));
+      check("presumed-asleep");
+      s.setContext(capture("awake", reservation(33, 1121)));
+      check("awake");
+    });
+  });
+
+  it("uses the builder row's newest power evidence for expiry in every view", () => {
+    const s = withTrain();
+    const sleep = (updated_at: string) => s.put("HGL_STATE", "power", JSON.stringify([
+      { builder: { label: job.host, updated_at, power: { state: "sleeping" } } },
+    ]));
+    const builder = progressSnapshot(12, "test").builders[0];
+    const stale = {
+      builders: [{ ...builder, updated_at: "20261128T095501Z", running: [] }],
+      queued: [], stale_runs: [{ ...expired, revision: 12 }],
+    };
+    sleep("20261128T095450Z");
+    s.setContext({ buildersSnapshot: stale });
+    expectJob(s, "stale");
+    expect(s.rows("builders")[0].power).toBe("awake");
+    sleep("20261128T095502Z");
+    s.setContext({ buildersSnapshot: stale });
+    expectJob(s, "paused");
+    expect(s.rows("builders")[0].power).toBe("sleeping");
+    s.put("HGL_HOSTS", "builder.lab1", JSON.stringify({ label: job.host, updated_at: "20261128T095503Z" }));
+    expectJob(s, "stale");
+  });
+
+  it("lets a foreground bridge wake supersede an HTTP pause at the same run revision", () => {
+    const s = withTrain();
+    const live = { ...job, builder_job: false, status: "running" };
+    s.put("HGL_BUILD", "run.job", JSON.stringify(live), NOW, false, 12);
+    const bridge = (state: string, updated_at: string) => s.put("HGL_STATE", "power", JSON.stringify([
+      { bridge: { host: job.host, updated_at, power: { state } } },
+    ]));
+    const asleep = progressSnapshot(12, "test");
+    const builder = asleep.builders[0];
+    builder.updated_at = "20261128T095501Z";
+    builder.running[0].builder_job = false;
+    builder.running[0].status = "paused";
+    bridge("sleeping", "20261128T095500Z");
+    s.setContext({ buildersSnapshot: asleep });
+    expectJob(s, "paused");
+    bridge("awake", "20261128T095502Z");
+    expectJob(s, "running");
+  });
+
+  it("keeps foreground expiry underneath a temporary HTTP sleep while the bridge watch lags", () => {
+    const s = withTrain();
+    const builder = progressSnapshot(12, "test").builders[0];
+    const run = { ...builder.running[0], builder_job: false };
+    const stale = { queued: [], builders: [{ ...builder, running: [] }], stale_runs: [{ ...run, status: "stale" }] };
+    s.setContext({ buildersSnapshot: stale });
+    expectJob(s, "stale");
+    s.setContext({ buildersSnapshot: { queued: [], builders: [{ ...builder, running: [{ ...run, status: "paused" }] }] } });
+    expectJob(s, "paused");
+    s.setContext({ buildersSnapshot: stale });
+    expectJob(s, "stale");
+  });
+
+  it("orders bridge power independently of the lane heartbeat and the run revision", () => {
+    const s = withTrain();
+    const builder = progressSnapshot(12, "test").builders[0];
+    builder.updated_at = "20261128T095510Z";
+    const run = { ...builder.running[0], builder_job: false };
+    const watch = (state: string, updated_at: string) => s.put("HGL_STATE", "power", JSON.stringify([
+      { bridge: { host: job.host, bridge: { id: "a" }, updated_at, power: { state } } },
+    ]));
+    const project = (power: string, updated_at: string, stale: boolean) => {
+      const running = stale ? [] : [{ ...run, status: power === "awake" ? "running" : "paused" }];
+      s.setContext({ buildersSnapshot: {
+        queued: [], builders: [{ ...builder, running }],
+        stale_runs: stale ? [{ ...run, status: "stale" }] : [],
+        bridge_power: { "bridge.lab1.a": { host: job.host, power, updated_at } },
+      } });
+    };
+    watch("awake", "20261128T095500Z");
+    project("sleeping", "20261128T095501Z", false);
+    expectJob(s, "paused");
+    watch("awake", "20261128T095502Z");
+    expectJob(s, "running");
+    watch("sleeping", "20261128T095503Z");
+    project("awake", "20261128T095504Z", true);
+    expectJob(s, "stale");
+    project("sleeping", "20261128T095505Z", false);
+    expectJob(s, "paused");
+    watch("awake", "20261128T095506Z");
+    expectJob(s, "stale");
+  });
+
+  it("accepts newer HTTP progress after watch catch-up and ignores an older HTTP replay", () => {
+    const { s } = store();
+    s.setContext({ buildersSnapshot: snapshot });
+    s.put("HGL_BUILD", "run.job", JSON.stringify({
+      ...job, status: "running", steps: [{ name: "compile", status: "running" }],
+    }), NOW, true, 12);
+    s.setContext({ buildersSnapshot: progressSnapshot(13, "link") });
+    s.flush();
+    expect(s.rows("builders")[0].running).toMatchObject([{ step_text: "link 1/2" }]);
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "compile") });
+    s.flush();
+    expect(s.rows("builders")[0].running).toMatchObject([{ step_text: "link 1/2" }]);
+  });
+
+  it("orders the first active HTTP response ahead of older expiry and watch events", () => {
+    const { s } = store();
+    s.put("HGL_HOSTS", "builder.lab1", JSON.stringify({ label: "lab1", platform: "linux" }));
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "link") });
+    s.setContext({ buildersSnapshot: snapshot });
+    s.put("HGL_BUILD", "run.job", JSON.stringify({ ...job, status: "queued" }), NOW, false, 10);
+    s.flush();
+    expect(s.rows("runs")[0].status).toBe("running");
+    expect(s.rows("builders")[0]).toMatchObject({ running: [{ step_text: "link 1/2" }], queue_depth: 0 });
+  });
+
+  it.each(["HTTP", "watch"])("keeps terminal revision through empty catch-up before a late %s value", (source) => {
+    const { s } = store();
+    s.put("HGL_BUILD", "run.job", JSON.stringify({ ...job, status: "fail" }), NOW, true, 12);
+    s.resync({ bucket: "HGL_BUILD" });
+    s.synced({ bucket: "HGL_BUILD" });
+    if (source === "HTTP") s.setContext({ buildersSnapshot: snapshot });
+    else s.put("HGL_BUILD", "run.job", JSON.stringify({ ...job, status: "running" }), NOW, false, 11);
+    s.flush();
+    expect(s.rows("runs")).toEqual([]);
+    s.put("HGL_BUILD", "run.job", JSON.stringify({ ...job, status: "fail" }), NOW, false, 12);
+    s.flush();
+    expect(s.rows("runs")[0].status).toBe("fail");
+  });
+
+  it("prevents an older active snapshot from reviving a purged run", () => {
+    const { s } = store();
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "link") });
+    s.put("HGL_BUILD", "run.job", null, NOW, true, 13);
+    s.flush();
+    expect(s.rows("builders")[0].running).toEqual([]);
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "link") });
+    s.flush();
+    expect(s.rows("builders")[0].running).toEqual([]);
+    expect(s.rows("runs")).toEqual([]);
+    s.setContext({ buildersSnapshot: progressSnapshot(14, "retry") });
+    s.flush();
+    expect(s.rows("builders")[0].running).toMatchObject([{ step_text: "retry 1/2" }]);
+    expect(s.rows("runs")[0].status).toBe("running");
+  });
+
+  it("drops an HTTP pause on error so the awake watch can show the same run revision", () => {
+    const { s } = store();
+    const builder = { label: "lab1", platform: "linux" };
+    s.put("HGL_HOSTS", "builder.lab1", JSON.stringify({ ...builder, power: { state: "sleeping" } }));
+    s.put("HGL_BUILD", "run.job", JSON.stringify({
+      ...job, status: "running", wall_ms: 7000, steps: [{ name: "link", status: "running" }],
+    }), NOW, false, 12);
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "link", true) });
+    s.flush();
+    expect(s.rows("builders")[0].running).toMatchObject([{ status: "paused" }]);
+    expect(s.rows("runs")[0]).toMatchObject({ status: "paused", wall_s: 7 });
+
+    s.setContext({ buildersSnapshot: null });
+    s.put("HGL_HOSTS", "builder.lab1", JSON.stringify({ ...builder, power: { state: "awake" } }));
+    s.flush();
+    expect(s.rows("builders")[0].running).toMatchObject([{ status: "running" }]);
+    expect(s.rows("runs")[0]).toMatchObject({ status: "running", wall_s: 7 });
+  });
+
+  it.each([
+    { result: "error", buildersSnapshot: null },
+    { result: "empty refresh", buildersSnapshot: { builders: [], queued: [] } },
+  ])("retires HTTP activity after empty watch catch-up and $result", ({ buildersSnapshot }) => {
+    const { s } = store();
+    s.put("HGL_HOSTS", "builder.lab1", JSON.stringify({ label: "lab1", platform: "linux" }));
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "link") });
+    s.resync({ bucket: "HGL_BUILD" });
+    s.synced({ bucket: "HGL_BUILD" });
+    s.setContext({ openQuestions: null });
+    s.flush();
+    expect(s.rows("runs")[0].status).toBe("running");
+
+    s.setContext({ buildersSnapshot });
+    s.flush();
+    expect(s.rows("builders")[0].running).toEqual([]);
+    expect(s.rows("runs")).toEqual([]);
+    s.put("HGL_BUILD", "run.job", JSON.stringify({ ...job, status: "running" }), NOW, false, 11);
+    s.flush();
+    expect(s.rows("runs")).toEqual([]);
+  });
+
+  it("refreshes sleep and wake projections without requiring a new run revision", () => {
+    const { s } = store();
+    s.setContext({ buildersSnapshot: snapshot });
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "link", true) });
+    s.flush();
+    expect(s.rows("runs")[0].status).toBe("paused");
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "link") });
+    s.flush();
+    expect(s.rows("runs")[0].status).toBe("running");
+    expect(s.rows("builders")[0].running).toMatchObject([{ status: "running" }]);
+  });
+
+  it("keeps an expired step out of all active views across refresh and watch catch-up", () => {
+    const { s } = store();
+    s.put("HGL_HOSTS", "builder.lab1", JSON.stringify({ label: "lab1", platform: "linux" }));
+    const run = { ...job, status: "running", wall_ms: 7000, steps: [{ name: "test", status: "running" }] };
+    const car = (base: string) => `# car\t${JSON.stringify({
+      repo: "alpha", pr: 42, position: 1, car: true, head: "abcd", base, state: "waiting for build", since: run.started_at,
+      builds: [{ platform: "linux", state: "building", builder: "lab1", job: "job" }],
+    })}\n`;
+    const expectStale = () => {
+      s.flush();
+      expect(s.rows("builders")[0]).toMatchObject({ running: [], queue_depth: 0 });
+      expect(s.rows("runs")[0].status).toBe("stale");
+      expect(s.rows("scheduled")[0].state).toBe("build stale on linux");
+    };
+    s.put("HGL_STATE", "prs", car("another-base"));
+    s.setContext({ buildersSnapshot: snapshot });
+    s.flush();
+    expect(s.rows("scheduled")[0].state).toBe("building on linux");
+    s.put("HGL_STATE", "prs", car("main"));
+    expectStale(); // no watch event yet
+    s.put("HGL_BUILD", "run.job", JSON.stringify({ ...run, status: "queued" }), NOW, false, 10);
+    expectStale();
+    s.put("HGL_BUILD", "run.job", JSON.stringify(run), NOW - 300_000, false, 11);
+    s.setContext({ buildersSnapshot: null });
+    expectStale();
+    s.setContext({ buildersSnapshot: { builders: [], queued: [], stale_runs: [] } });
+    expectStale(); // the terminal write is still in flight
+    expect(s.rows("runs")[0].wall_s).toBe(7);
+    s.resync({ bucket: "HGL_BUILD" });
+    s.synced({ bucket: "HGL_BUILD" });
+    expectStale();
+
+    const fresh = { ...expired, revision: 12, current_step: "next", status: "running" };
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "next") });
+    s.setContext({ buildersSnapshot: snapshot }); // older HTTP replay
+    s.flush();
+    expect(s.rows("scheduled")[0].state).toBe("building on linux");
+    expect(s.rows("builders")[0].running).toMatchObject([{ step_text: expect.stringContaining("next") }]);
+    const progress = { ...run, wall_ms: 9000, steps: [{ name: "next", status: "running" }] };
+    s.put("HGL_BUILD", "run.job", JSON.stringify(progress), NOW, true, 12);
+    s.resync({ bucket: "HGL_BUILD" });
+    s.put("HGL_BUILD", "run.job", JSON.stringify(run), NOW - 300_000, false, 11);
+    s.synced({ bucket: "HGL_BUILD" });
+    s.setContext({ buildersSnapshot: snapshot });
+    s.flush();
+    expect(s.rows("builders")[0].running).toMatchObject([{ id: "job", status: "running", step_text: expect.stringContaining("next") }]);
+    expect(s.rows("runs")[0]).toMatchObject({ status: "running", wall_s: 9 });
+    expect(s.rows("scheduled")[0].state).toBe("building on linux");
+
+    s.setContext({ buildersSnapshot: { ...snapshot, stale_runs: [{ ...fresh, status: "stale" }] } });
+    expectStale();
+    s.setContext({ buildersSnapshot: { builders: [], queued: [] } });
+    expectStale();
+    const timeout = { ...run, status: "fail", steps: [{ name: "next", status: "fail", limit: "time" }] };
+    s.put("HGL_BUILD", "run.job", JSON.stringify(timeout), NOW, true, 13);
+    s.put("HGL_BUILD", "run.job", JSON.stringify(progress), NOW, false, 12);
+    s.flush();
+    expect(s.rows("builders")[0].running).toEqual([]);
+    expect(s.rows("runs")[0].status).toBe("fail");
+    expect(s.rows("scheduled")[0].state).toBe("build failed on linux");
   });
 
   it("projects builders with nested running builds, queue depth and legacy compatibility", () => {

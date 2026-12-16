@@ -905,6 +905,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     The builder removes the temporary copy before acknowledging the delivery,
     including on replay. Once publication wins the run revision, later stops are refused.
     Use `build wait ID` for the result.
+
+    Console telemetry shows a running build as stale only when the last hub
+    write is older than every running step's per-attempt timeout. Progress
+    records carry the dispatched `time_limit_secs`, including for `--recipe FILE`.
+    A retry publishes progress when its budget starts, before checkout verification.
+    For older records the console looks up the pinned recipe. With no pin it
+    uses the current hub recipe's matching step on that platform as an estimate.
+    An unknown limit or sleeping host prevents expiry. This display rule leaves
+    the build record unchanged.
+
     Foreground builds stop with their turn or a signal.
     On the host that ran a foreground or native builder job, use
     `hgl-ai build stop --stale ID` to close a confirmed orphan without waiting for
