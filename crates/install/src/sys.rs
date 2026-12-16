@@ -43,6 +43,7 @@ pub struct Cmd {
     pub env: Vec<(String, String)>,
     pub cwd: Option<PathBuf>,
     pub timeout: Option<Duration>,
+    pub(crate) deadline: Option<Instant>,
     unattended: bool,
     output_limit: u64,
     pub input: Input,
@@ -56,6 +57,7 @@ impl Cmd {
             env: Vec::new(),
             cwd: None,
             timeout: None,
+            deadline: None,
             unattended: false,
             output_limit: u64::MAX,
             input: Input::Null,
@@ -98,6 +100,12 @@ impl Cmd {
     }
     pub fn timeout(mut self, t: Duration) -> Self {
         self.timeout = Some(t);
+        self
+    }
+    /// Absolute completion limit for a noninteractive helper, including
+    /// command setup, both output streams and teardown.
+    pub(crate) fn finish_by(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
         self
     }
     /// Read this process's terminal (see [`Input::Terminal`]).
@@ -154,6 +162,12 @@ pub struct Output {
 }
 
 impl Output {
+    fn expired() -> Self {
+        Self {
+            timed_out: true,
+            ..Self::default()
+        }
+    }
     pub fn success(stdout: impl Into<String>) -> Self {
         Output {
             code: Some(0),
@@ -217,6 +231,19 @@ pub trait System {
     fn read(&self, p: &Path) -> io::Result<Vec<u8>>;
     fn read_to_string(&self, p: &Path) -> io::Result<String> {
         String::from_utf8(self.read(p)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+    /// Ask the signed service process for its settled A/B selection.
+    fn deployment_slot(
+        &self,
+        service: crate::service::Service,
+        pid: u32,
+    ) -> futures::future::LocalBoxFuture<'_, Option<crate::service::Slot>> {
+        Box::pin(crate::service::standby::request(service, pid))
+    }
+    /// Open the current on-disk generation for a Linux A/B handover.
+    /// Only a simulated unit manager can have no backing executable.
+    fn service_executable(&self) -> io::Result<Option<std::fs::File>> {
+        std::fs::File::open(&self.env().exe).map(Some)
     }
     fn exists(&self, p: &Path) -> bool;
     /// The names in directory `p`, sorted; a missing directory has none.
@@ -376,6 +403,8 @@ pub trait System {
     }
     /// Run a command that changes the host.
     fn run(&self, cmd: &Cmd) -> io::Result<Output>;
+    /// Transfer an open, locked executable to the D2 install command.
+    fn run_reserved(&self, cmd: &Cmd, reservation: std::fs::File) -> io::Result<Output>;
     /// Ask the person at the terminal; `false` without one.
     fn confirm(&self, _question: &str) -> bool {
         false
@@ -448,7 +477,7 @@ impl System for RealSystem {
         which_in(&self.env.path_var, name)
     }
     fn query(&self, cmd: &Cmd) -> io::Result<Output> {
-        exec(cmd)
+        run_command(cmd)
     }
     fn signal_checked(
         &self,
@@ -498,7 +527,10 @@ impl System for RealSystem {
         }
     }
     fn run(&self, cmd: &Cmd) -> io::Result<Output> {
-        exec(cmd)
+        run_command(cmd)
+    }
+    fn run_reserved(&self, cmd: &Cmd, reservation: std::fs::File) -> io::Result<Output> {
+        run_reserved(cmd, reservation)
     }
     fn confirm(&self, question: &str) -> bool {
         use std::io::{BufRead as _, IsTerminal as _, Write as _};
@@ -672,6 +704,9 @@ impl System for DryRun<'_> {
     }
     fn can_read(&self, p: &Path) -> bool {
         self.inner.can_read(p)
+    }
+    fn run_reserved(&self, cmd: &Cmd, _: std::fs::File) -> io::Result<Output> {
+        self.run(cmd)
     }
     fn run(&self, cmd: &Cmd) -> io::Result<Output> {
         self.say(&format!("would run: {cmd}"));
@@ -907,7 +942,72 @@ pub(crate) fn write_atomic(p: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     res
 }
 
-fn exec(cmd: &Cmd) -> io::Result<Output> {
+/// Exercise the native recovery runner in a mapped deploy account.
+#[cfg(feature = "integration-tests")]
+pub fn run_deadline_fixture(cmd: Cmd, deadline: Instant) -> io::Result<Output> {
+    run_command(&cmd.finish_by(deadline))
+}
+
+fn run_command(cmd: &Cmd) -> io::Result<Output> {
+    let Some(deadline) = cmd.deadline else {
+        return exec(cmd, None);
+    };
+    if Instant::now() >= deadline {
+        return Ok(Output::expired());
+    }
+    // For recovery the caller owns
+    // the peer until return, even if the worker is stuck inside spawn or
+    // reap. Its close cancels the privileged helper across the sudo boundary.
+    #[cfg(target_os = "linux")]
+    let (_cancel, input) = {
+        let (cancel, socket) = std::os::unix::net::UnixStream::pair()?;
+        (
+            cancel,
+            Some(Stdio::from(std::os::fd::OwnedFd::from(socket))),
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let input = None;
+
+    run_until(cmd, input, deadline)
+}
+
+fn run_reserved(cmd: &Cmd, reservation: std::fs::File) -> io::Result<Output> {
+    let deadline = cmd
+        .deadline
+        .ok_or_else(|| io::Error::other("missing install deadline"))?;
+    // An expired caller cannot infer that sudo or the root helper stopped.
+    // The open file description stays locked in every surviving copy.
+    run_until(cmd, Some(reservation.into()), deadline)
+}
+
+#[cfg(feature = "integration-tests")]
+pub fn run_reserved_fixture(
+    cmd: Cmd,
+    reservation: std::fs::File,
+    deadline: Instant,
+) -> io::Result<Output> {
+    run_reserved(&cmd.finish_by(deadline), reservation)
+}
+
+fn run_until(cmd: &Cmd, input: Option<Stdio>, deadline: Instant) -> io::Result<Output> {
+    // Neither spawn nor reaping a killed child has a bounded OS wait.
+    // Keep ownership with the worker even when the caller must return.
+    let (tx, rx) = mpsc::channel();
+    let cmd = cmd.clone();
+    std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(exec(&cmd, input));
+    })?;
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) if Instant::now() < deadline => result,
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("command worker stopped"))
+        }
+        _ => Ok(Output::expired()),
+    }
+}
+
+fn exec(cmd: &Cmd, input: Option<Stdio>) -> io::Result<Output> {
     let mut c = if cmd.unattended {
         hgl_ai_usage::unattended::command(&cmd.program)?
     } else {
@@ -915,7 +1015,7 @@ fn exec(cmd: &Cmd) -> io::Result<Output> {
     };
     c.args(&cmd.args)
         .stdin(match cmd.input {
-            Input::Null => Stdio::null(),
+            Input::Null => input.unwrap_or_else(Stdio::null),
             Input::Terminal => Stdio::inherit(),
             Input::Secret(_) => Stdio::piped(),
         })
@@ -931,9 +1031,15 @@ fn exec(cmd: &Cmd) -> io::Result<Output> {
     // stops everything it started. Not one that reads the terminal: a background
     // group cannot.
     #[cfg(unix)]
-    if !cmd.unattended && cmd.timeout.is_some() && cmd.input != Input::Terminal {
+    if !cmd.unattended
+        && (cmd.timeout.is_some() || cmd.deadline.is_some())
+        && cmd.input != Input::Terminal
+    {
         use std::os::unix::process::CommandExt as _;
         c.process_group(0);
+    }
+    if cmd.deadline.is_some_and(|end| Instant::now() >= end) {
+        return Ok(Output::expired());
     }
     let mut child = c.spawn()?;
     if let (Input::Secret(bytes), Some(mut stdin)) = (&cmd.input, child.stdin.take()) {
@@ -967,8 +1073,42 @@ fn exec(cmd: &Cmd) -> io::Result<Output> {
             .take()
             .map(|s| Box::new(s) as Box<dyn io::Read + Send>),
     );
+    // For a hard deadline, collect before reaping the group leader. A
+    // descendant may retain both pipes after that leader exits. The unreaped
+    // leader keeps the process group ID reserved until cancellation.
+    let expire = |mut child: std::process::Child| {
+        #[cfg(unix)]
+        if !cmd.unattended && cmd.input != Input::Terminal {
+            // SAFETY: the child leads its own, still reserved group.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        Ok(Output::expired())
+    };
+    let captured = if let Some(end) = cmd.deadline {
+        let read = |rx: &mpsc::Receiver<Vec<u8>>| {
+            rx.recv_timeout(end.saturating_duration_since(Instant::now()))
+        };
+        let Ok(out) = read(&out_rx) else {
+            return expire(child);
+        };
+        let Ok(err) = read(&err_rx) else {
+            return expire(child);
+        };
+        Some((out, err))
+    } else {
+        None
+    };
     let start = Instant::now();
     let status = loop {
+        let mut wait = Duration::from_millis(20);
+        if let Some(end) = cmd.deadline {
+            wait = wait.min(end.saturating_duration_since(Instant::now()));
+            if wait.is_zero() {
+                return expire(child);
+            }
+        }
         if let Some(s) = child.try_wait()? {
             break Some(s);
         }
@@ -983,21 +1123,23 @@ fn exec(cmd: &Cmd) -> io::Result<Output> {
             let _ = child.wait();
             break None;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(wait);
     };
-    // A grandchild may keep a pipe open; do not wait on it for long.
-    let grace = if status.is_some() {
-        Duration::from_secs(2)
-    } else {
-        Duration::from_millis(200)
-    };
-    let take = |rx: mpsc::Receiver<Vec<u8>>| {
-        let bytes = rx.recv_timeout(grace).unwrap_or_default();
-        let invalid = std::str::from_utf8(&bytes).is_err();
-        (String::from_utf8_lossy(&bytes).into_owned(), invalid)
-    };
-    let (stdout, stdout_invalid) = take(out_rx);
-    let (stderr, _) = take(err_rx);
+    let (out, err) = captured.unwrap_or_else(|| {
+        // Ordinary commands keep their existing post-exit pipe grace.
+        let grace = if status.is_some() {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(200)
+        };
+        (
+            out_rx.recv_timeout(grace).unwrap_or_default(),
+            err_rx.recv_timeout(grace).unwrap_or_default(),
+        )
+    });
+    let stdout_invalid = std::str::from_utf8(&out).is_err();
+    let stdout = String::from_utf8_lossy(&out).into_owned();
+    let stderr = String::from_utf8_lossy(&err).into_owned();
     Ok(Output {
         code: status.and_then(|s| s.code()),
         timed_out: status.is_none(),
@@ -1273,6 +1415,21 @@ pub(crate) mod fake {
             self.guard(p);
             std::fs::read(p)
         }
+        fn deployment_slot(
+            &self,
+            service: crate::service::Service,
+            _: u32,
+        ) -> futures::future::LocalBoxFuture<'_, Option<crate::service::Slot>> {
+            Box::pin(std::future::ready(crate::service::standby::settled(
+                self, service,
+            )))
+        }
+        fn service_executable(&self) -> io::Result<Option<std::fs::File>> {
+            let path = &self.env.exe;
+            (path.starts_with(&self.root) && path.is_file())
+                .then(|| std::fs::File::open(path))
+                .transpose()
+        }
         fn exists(&self, p: &Path) -> bool {
             self.system_files.borrow().contains_key(p)
                 || self.present.borrow().contains(p)
@@ -1498,6 +1655,11 @@ pub(crate) mod fake {
                 self.readable.borrow().contains(p)
             }
         }
+        fn run_reserved(&self, cmd: &Cmd, reservation: std::fs::File) -> io::Result<Output> {
+            let result = self.run(cmd);
+            drop(reservation);
+            result
+        }
         fn run(&self, cmd: &Cmd) -> io::Result<Output> {
             self.cmds.borrow_mut().push((true, cmd.clone()));
             Ok((self.respond.borrow())(cmd))
@@ -1574,13 +1736,14 @@ mod tests {
     #[test]
     #[cfg(feature = "integration-tests")]
     fn exec_captures_and_times_out() {
-        let o = exec(&Cmd::new("sh").args(["-c", "echo out; echo err >&2; exit 3"])).unwrap();
+        let o =
+            run_command(&Cmd::new("sh").args(["-c", "echo out; echo err >&2; exit 3"])).unwrap();
         assert_eq!(
             (o.code, o.stdout.as_str(), o.stderr.as_str()),
             (Some(3), "out\n", "err\n")
         );
         let t = Instant::now();
-        let o = exec(
+        let o = run_command(
             &Cmd::new("sh")
                 .args(["-c", "sleep 30; echo late"])
                 .timeout(Duration::from_millis(100)),
@@ -1593,21 +1756,45 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[cfg(feature = "integration-tests")]
+    fn native_deadline_rejects_expired_work_and_captures_quick_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = RealSystem::new(fake::env(dir.path(), crate::Os::Linux));
+        let start = Instant::now();
+        let marker = dir.path().join("started");
+        let cmd = Cmd::new("touch")
+            .arg(marker.display().to_string())
+            .finish_by(start);
+        assert!(sys.run(&cmd).unwrap().timed_out);
+        assert!(!marker.exists());
+        let cmd = Cmd::new("sh")
+            .args(["-c", "echo status; echo detail >&2"])
+            .finish_by(Instant::now() + Duration::from_secs(30));
+        let out = sys.run(&cmd).unwrap();
+        assert!(out.ok());
+        assert_eq!(
+            (out.stdout.as_str(), out.stderr.as_str()),
+            ("status\n", "detail\n")
+        );
+    }
+
     /// A command reads nothing, this process's input, or a secret it is handed.
     #[cfg(unix)]
     #[test]
     #[cfg(feature = "integration-tests")]
     fn exec_input() {
         let cat = Cmd::new("cat");
-        assert_eq!(exec(&cat).unwrap().stdout, "");
-        let o = exec(&cat.clone().secret("s3cret\n")).unwrap();
+        assert_eq!(run_command(&cat).unwrap().stdout, "");
+        let o = run_command(&cat.clone().secret("s3cret\n")).unwrap();
         assert_eq!((o.code, o.stdout.as_str()), (Some(0), "s3cret\n"));
         let c = cat.clone().secret("s3cret");
         assert!(!format!("{c:?} {c}").contains("s3cret"), "{c:?}");
         // A command that does not read it still ends.
-        let o = exec(&Cmd::new("true").secret(vec![b'x'; 1 << 20])).unwrap();
+        let o = run_command(&Cmd::new("true").secret(vec![b'x'; 1 << 20])).unwrap();
         assert!(o.ok());
-        let o = exec(
+        let o = run_command(
             &Cmd::new("sh")
                 .args(["-c", "[ -t 0 ] || echo no"])
                 .terminal(),

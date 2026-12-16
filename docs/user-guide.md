@@ -395,16 +395,54 @@ Rules: [landing gates](owner.md#landing-gates).
 
 ### Deploy
 
-A landed change to `hgl-ai` is not live yet. The controller installs the new
-program from the merge commit, keeps the old one, restarts services host by host
-(hub last) and runs `doctor` on each. A failed `doctor` restores the old program.
-Nothing deploys itself.
+After [hub setup](install-profiles.md#hub-deployment), `hgl-ai host deploy`
+checks Forge main every five minutes. The controller can request an immediate
+look with `hgl-ai schedule trigger hub-deploy`. Only a descendant of the installed
+commit can advance. A newer landing during the build invalidates the candidate.
 
-Before it installs anything, `hgl-ai-deploy` runs the staged binary's
-`hgl-ai config check FILE` against every configuration on the host. A file the
-new binary would reject, or one missing a deployment value its checks need,
-stops the deploy before the old binary and its configuration are broken apart;
-the check prints each problem with its fix.
+The helper compares configuration and doctor results before installation.
+After saving install intent, the deployer reads Forge main again and hands
+the checked candidate to the helper only if it still matches. This last
+read sets the cutoff. The deployer holds the stage lock and the helper
+locks its journal, verifies the checked snapshot and switches the files.
+Neither lock blocks Forge landings. A landing after the cutoff, including
+during the switch, is eligible on the next tick after verification.
+
+Before building and again before switching, the deployer checks the
+installed builder and bridge against their pinned identities and waits
+for both standby slots to be free. This includes outgoing work on every
+lane signed by the builder unit. The bridge signs with an isolated service
+key. The deployer reserves both pairs, saves install intent and checks
+again before the final Forge read and switch. It checks both Linux unit
+pairs directly using the signed process IDs, even before a handover
+appears in the heartbeats. While holding the reservation it connects
+to each signed process over a local socket and checks the peer PID.
+Both must report a settled slot matching the running cgroup, an inactive
+standby and no pending jobs in either slot. Missing evidence defers the
+switch. The installer inherits the reservation, so
+a caller timeout cannot release it during the switch. An occupied standby defers
+the commit to a later tick without recording a failure.
+After installation the daemons restart themselves. Outgoing
+processes can finish their work while the deployer verifies the successors.
+Their signed heartbeats must match the pinned keys, host and commit and
+be fresh since the switch. When enabled, the lander must report the
+expected commit and no errors. Its last round and heartbeat publication
+must both be at or after the switch and at most 120 seconds old.
+The same checks apply after rollback. The hub stays up.
+If verification fails, the deployer
+restores the previous set and verifies it. Check `HGL_MANAGEMENT/deploy` for
+the installed commit, work in progress, stage seconds and failed commits.
+After a restart, a pre-switch intent with the original installation still
+intact requires a fresh build and check. The deployer retries unreadable
+helper status for up to 150 seconds, including any check to clear an
+outstanding verification and the final status read. Both journal stamps
+must resolve uniquely before rollback. Alert attempts without delivery
+proof remain in `unconfirmed` for operator reconciliation. A healthy
+installation continues checking main.
+Each failed commit is skipped on future ticks. A `broken` record stops
+deployment until the operator verifies and repairs the installation. An
+unresolved installed or interrupted commit stops deployment before rollback.
+Repairing the baseline leaves an untried main eligible.
 
 When the active configuration reaches the same hub and a fresh capacity
 snapshot is available, `config check` warns if `[fleet.open_prs]` differs from

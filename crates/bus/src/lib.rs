@@ -424,6 +424,7 @@ pub struct Bus {
     cred_role: Option<String>,
     note_sender: Option<Seat>,
     note_signer: Option<Box<nkeys::KeyPair>>,
+    bridge_signer: Option<Box<nkeys::KeyPair>>,
     /// Dedicated `controller-bridge` hub connection for durable release decisions (hgl-ai#764).
     release_authority: Option<Arc<Bus>>,
     /// Isolated Ed25519 signer for durable release decisions on legacy shared-token hubs (hgl-ai#764).
@@ -464,8 +465,7 @@ pub struct Bus {
 
 mod connect;
 mod hosts;
-pub use hosts::Registry;
-pub use hosts::TreeEntry;
+pub use hosts::{DeployCheck, Registry, TreeEntry};
 mod leases;
 pub use leases::{LeaseTiming, LockSnapshot, QueueWrite};
 pub use state::StateWatch;
@@ -600,6 +600,7 @@ impl Bus {
             cred_role,
             note_sender,
             note_signer,
+            bridge_signer: None,
             release_authority: None,
             release_signer: None,
             previous_release: None,
@@ -915,6 +916,7 @@ impl Bus {
             seat.screen_subject(),
             seat.builder_subject(),
             seat.build_recovery_subject(),
+            seat.deploy_subject(),
             Seat::broadcast().subject(),
         ];
         if let Some(controller) = controller {
@@ -923,6 +925,7 @@ impl Bus {
                 controller.owner_subject(),
                 controller.builder_subject(),
                 controller.build_recovery_subject(),
+                controller.deploy_subject(),
             ]);
         }
         let stream = self
@@ -1473,6 +1476,15 @@ fn parse_delivery_note(
             serde_json::from_str(note.body.trim())
                 .map_err(|_| format!("invalid build-recovery payload on {subject}"))?;
         recovery.check(&note)?;
+        return Ok(note);
+    }
+    if subject == note.recipient.deploy_subject() {
+        if note.recipient.is_broadcast()
+            || note.sender.as_str() != hgl_ai_proto::host::DEPLOY_SCHEDULE
+            || note.kind != hgl_ai_proto::Kind::Note
+        {
+            return Err(format!("invalid deploy alert on {subject}"));
+        }
         return Ok(note);
     }
     if note.kind == hgl_ai_proto::Kind::Unknown {

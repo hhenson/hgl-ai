@@ -418,8 +418,7 @@ impl Bus {
 
     /// Write `HGL_HOSTS/builder.<label>`; it expires like a host record.
     pub async fn builder_put(&self, rec: &BuilderRecord) -> Result<()> {
-        let store = self.store(&self.hosts, KV_HOSTS).await?;
-        super::put_json(store, &builder_key(&rec.label), rec).await
+        self.put_heartbeat(&builder_key(&rec.label), rec).await
     }
 
     /// Remove a builder record (a builder stopping or retiring).

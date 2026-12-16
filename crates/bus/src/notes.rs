@@ -188,6 +188,41 @@ impl Bus {
         Ok(found)
     }
 
+    /// Only one deployment is in flight. The management record stores
+    /// its intent before publication and never replays an ambiguous send.
+    pub async fn send_deploy_alert(&self, note: &Note, id: &str) -> Result<SendReceipt> {
+        hgl_ai_proto::check_head(id)?;
+        let subject = note.recipient.deploy_subject();
+        self.publish_tracked(note, subject, &format!("hub-deploy/{id}"), None, None)
+            .await
+            .map_err(NoteSendError::into_error)
+    }
+
+    /// The deploy role has one exact direct-get grant. Missing, replaced
+    /// or expired evidence cannot confirm an earlier attempt.
+    pub async fn deploy_alert_confirmed(&self, controller: &Seat, id: &str) -> Result<bool> {
+        hgl_ai_proto::check_head(id)?;
+        let stream = self
+            .js
+            .get_stream_no_info(STREAM_NOTES)
+            .await
+            .map_err(|e| missing(STREAM_NOTES, e))?;
+        let subject = controller.deploy_subject();
+        let msg = match stream.direct_get_last_for_subject(&subject).await {
+            Ok(m) => m,
+            Err(e) if e.kind() == jetstream::stream::DirectGetErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(e) => return Err(nats("reading deploy alert", e)),
+        };
+        Ok(msg.subject.as_str() == subject
+            && msg
+                .headers
+                .get(async_nats::header::NATS_MESSAGE_ID)
+                .is_some_and(|header| header.as_str() == format!("hub-deploy/{id}"))
+            && parse_delivery_note(&subject, &msg.payload, false, None).is_ok())
+    }
+
     /// Inspect an exact stream position. `None` is missing history, distinct from
     /// evidence that a different message occupied the position.
     pub async fn note_id_at(
@@ -471,6 +506,7 @@ impl Bus {
                 seat.screen_subject(),
                 seat.builder_subject(),
                 seat.build_recovery_subject(),
+                seat.deploy_subject(),
             ],
             None => vec![format!("{SUBJECT_PREFIX}.>")],
         };
@@ -529,6 +565,7 @@ impl Bus {
             seat.screen_subject(),
             seat.builder_subject(),
             seat.build_recovery_subject(),
+            seat.deploy_subject(),
         ];
         let (from, broadcast_start) = match stream.consumer_info(seat.consumer()).await {
             Ok(i) => {

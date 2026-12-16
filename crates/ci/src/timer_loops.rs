@@ -16,6 +16,11 @@ const CHECK: CountCheck = CountCheck {
 
 // Q3 option a keeps component-internal waits within their owner.
 const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
+    (
+        "crates/install/src/host/deploy/round.rs",
+        "wait_for_evidence",
+        "bounded deployment journal and daemon readiness checks",
+    ),
     // Heartbeats
     (
         "crates/gh/src/land/service.rs",

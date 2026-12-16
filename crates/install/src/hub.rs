@@ -455,6 +455,8 @@ fn health_scope(who: Who) -> (Vec<&'static str>, Vec<&'static str>) {
     let reads = match who {
         Who::Token | Who::Role(Role::Admin) => return (STREAMS.to_vec(), BUCKETS.to_vec()),
         Who::Role(Role::Viewer) => return (Vec::new(), crate::users::VIEWER_BUCKETS.to_vec()),
+        // Only the deploy user can enumerate heartbeat subjects.
+        Who::Role(Role::Host) => return (Vec::new(), vec![KV_CANARY]),
         Who::Role(r) => crate::users::stream_reads(r),
         Who::Unknown => {
             let mut all = crate::users::DOCTOR_ROLES.map(crate::users::stream_reads);
@@ -658,6 +660,9 @@ pub async fn provision_hosts(bus: &Bus, cfg: &Config, sys: &dyn System) -> Resul
         let reg = Registry::load(sys, &sys.env().expand(&cfg.paths.data_dir))
             .map_err(|e| BusError::Nats(e.to_string()))?;
         for user in reg.users.iter().filter(|u| u.role == Role::Host) {
+            if crate::users::deploy_controller(&user.name).is_some() {
+                continue;
+            }
             let label = host_label(&user.name).map_err(|e| BusError::Nats(e.to_string()))?;
             bus.provision_host(label).await?;
         }
@@ -700,12 +705,26 @@ async fn health_as(
     cred: Option<hgl_ai_bus::Credential>,
 ) -> Result<Vec<String>, String> {
     let matches_host = crate::host::matches_host(cfg, cred.as_ref());
+    let deploy = crate::host::deploy::matches(cfg, cred.as_ref());
     let c = connect_as(cfg, cred).await?;
-    let (streams, buckets) = health_scope(c.who);
+    let (streams, mut buckets) = health_scope(c.who);
     let durables = durable_scope(c.who);
     let mut missing = Vec::new();
     if c.who == Who::Role(Role::Host) {
-        if !matches_host {
+        if deploy && c.accounts {
+            buckets.push(KV_HOSTS);
+            let name = hgl_ai_proto::responder_consumer(hgl_ai_proto::host::DEPLOY_SCHEDULE);
+            if c.js
+                .get_consumer_from_stream::<async_nats::jetstream::consumer::pull::Config, _, _>(
+                    &name,
+                    hgl_ai_proto::STREAM_EVENTS,
+                )
+                .await
+                .is_err()
+            {
+                missing.push(name);
+            }
+        } else if !matches_host {
             missing.push(HOST_CREDENTIAL.into());
         } else if !c.accounts {
             missing.push(HOST_ACCOUNTS.into());

@@ -513,7 +513,13 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
             let mut replaced = hgl_ai_bus::upgrade::watch_binary();
             let (drain_tx, drain) = watch::channel(false);
             let successor = if systemd_notify {
-                Some(super::server::real_system(ctx)?)
+                let sys = super::server::real_system(ctx)?;
+                #[cfg(target_os = "linux")]
+                hgl_ai_install::service::standby::serve(
+                    &sys,
+                    hgl_ai_install::service::Service::Builder,
+                );
+                Some(sys)
             } else {
                 None
             };
