@@ -306,7 +306,8 @@ repository per day.
 - `caps` holds the coordinator observation time, cadence, note cursor, pending assignments
   and per-repository limits, counts, tasks without PRs and PR heads with reasons.
   A worker slot runs from assignment to landing or explicit task closure
-  (ROLE-26, #2268). Count a task and its local PR once. Draft, Ready, clean,
+  (ROLE-26, #2268). Pair by PR number first, then by a unique local branch.
+  Count ambiguous assignments separately. Draft, Ready, clean,
   gate, sign-off, hold, landing and stack withdrawal for rework all retain it.
   Owner-authored PRs (`owner = true`) appear separately. Unknown authors count.
   ROLE-26 requires each feature to retain capacity through landing, including
@@ -317,7 +318,10 @@ repository per day.
   After two intervals the row expires. Only the coordinator writes it. Reload hub
   grants on upgrade. `pick-worker` and `assign` include subsequent assignments and
   recheck open PRs, mutable Land evidence and closed unpaired tasks.
-  Missing or stale capacity stops intake. The bridge owns cleanup.
+  Missing or stale capacity stops intake even for uncapped repositories.
+  On restart the coordinator recovers admitted reservations from the last
+  observation. Inbox settlement or a missing tree cannot end them.
+  The bridge owns cleanup.
   The publishing CLI, bridge or sequence responder holds `lock.dispatch.assign`
   through broker acknowledgement. A timeout can leave a publish in flight.
   Set `max_active` (default 1) in `[github.implementor_pool]`. The default
@@ -332,7 +336,12 @@ repository per day.
   Use a current PR or unpaired task number in this repository. The dispatcher
   attests to the fault and remedy. Priority and preferences grant no exception.
   Both reasons enter `decisions.log` before publication. Count admitted fixes.
-- For #2268 keep feature intake paused. Until verified handover the operator
+- Keep `[fleet] feature_intake = false` (default) on the coordinator for #2268.
+  Its `caps` observation controls direct and sequenced starts. Only an explicit
+  `true` resumes feature intake. Same-task follow-ups and logged landing fixes
+  remain available during the pause. Each limit needs its own exception.
+  Recheck named blockers against the forge before publication.
+  Until verified handover the operator
   deploys through the existing reviewed management path. The controller verifies
   a fresh `hgl-ai state get caps` row and `hgl-ai gh pick-worker --json REPO ISSUE`
   counts and refusals against the forge and live assignments. Match by PR number

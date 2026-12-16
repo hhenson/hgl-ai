@@ -269,6 +269,20 @@ async fn fresh_capacity_ignores_settled_history_without_end_markers() {
     // acknowledgement into an end. Only a matching end releases this slot.
     let tree = &work.trees[0];
     bus.tree_del(&tree.key()).await.unwrap();
+    // Even an expired admission snapshot is the durable work checkpoint.
+    let mut expired = admitted;
+    expired.observed = 1;
+    bus.state_put("caps", &serde_json::to_string(&expired).unwrap())
+        .await
+        .unwrap();
+    let mut history = crate::cap::History::default();
+    let (recovered, _) = fx
+        .run(history.publish(&forge, &bus, &fx.s, &round, cadence))
+        .await
+        .unwrap();
+    assert_eq!(recovered.repos["demo"].tasks, [900]);
+    assert_eq!(recovered.pending[0].seq, delivery.seq);
+    assert!(!recovered.pending[0].in_flight);
     let (held, work) = refresh(&fx, &bus, &[]).await.unwrap();
     assert_eq!(held.repos["demo"].tasks, [900]);
     assert_eq!(work.pending.len(), 1);
@@ -278,6 +292,11 @@ async fn fresh_capacity_ignores_settled_history_without_end_markers() {
     let (released, work) = refresh(&fx, &bus, &[]).await.unwrap();
     assert!(released.repos["demo"].tasks.is_empty());
     assert!(work.pending.is_empty());
+    let (after_end, _) = fx
+        .run(history.publish(&forge, &bus, &fx.s, &round, cadence))
+        .await
+        .unwrap();
+    assert!(after_end.pending.is_empty());
 
     // A legacy tree may have no note sequence at all.
     let mut legacy = tree.clone();
@@ -476,6 +495,15 @@ async fn assign_holds_the_lease_until_publish_returns_and_logs_attempts() {
     let Some(hub) = hub() else { return };
     let bus = bus(&hub).await;
     let s = crate::testutil::settings();
+    let mut snapshot = Snapshot {
+        observed: chrono::Utc::now().timestamp(),
+        cadence_secs: 60,
+        ..Default::default()
+    };
+    snapshot.repos.insert("demo".into(), Default::default());
+    bus.state_put("caps", &serde_json::to_string(&snapshot).unwrap())
+        .await
+        .unwrap();
     let mut note = Note::new(
         s.controller.clone(),
         Seat::new("worker").unwrap(),

@@ -26,6 +26,9 @@ pub struct Fleet {
     /// Worker slots through landing per repository. Unlisted repositories have no cap.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub open_prs: BTreeMap<String, u32>,
+    /// Coordinator authorization for new feature assignments. Default paused.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub feature_intake: bool,
     /// Minutes of continuous spare intake capacity before each alert.
     pub idle_intake_minutes: std::num::NonZeroU32,
     /// Optional repository-specific subset of the implementor pool for intake alerts.
@@ -59,6 +62,7 @@ impl Default for Fleet {
         Self {
             nightly_repos: BTreeSet::new(),
             open_prs: BTreeMap::new(),
+            feature_intake: false,
             idle_intake_minutes: std::num::NonZeroU32::new(30).unwrap(),
             intake_seats: BTreeMap::new(),
             prefer: Vec::new(),
@@ -614,14 +618,16 @@ seats = []
     fn fleet_policy_round_trips_and_defaults_the_owner_only_list() {
         let c = parse("").unwrap();
         assert!(c.fleet.is_default());
+        assert!(!c.fleet.feature_intake);
         assert_eq!(c.fleet.owner_only, default_owner_only());
         let c = parse(
-            "[fleet]\nstatus_post_every = \"3h\"\n[fleet.open_prs]\ndemo = 4\n\
+            "[fleet]\nfeature_intake = true\nstatus_post_every = \"3h\"\n[fleet.open_prs]\ndemo = 4\n\
              [[fleet.prefer]]\nclass = \"simple\"\nwork = \"docs\"\nseats = [\"w1\"]\n\
              models = [\"m-light\"]\nhours = \"22:00-06:00\"\nnote = \"off-peak metered\"\n\
              [[fleet.track]]\nissue = \"demo#7\"\nthrough = 6\n",
         )
         .unwrap();
+        assert!(c.fleet.feature_intake);
         assert_eq!(c.fleet.open_prs["demo"], 4);
         assert_eq!(c.fleet.track[0].through, Some(6));
         assert_eq!(c.fleet.prefer[0].class, Some(TaskClass::Simple));

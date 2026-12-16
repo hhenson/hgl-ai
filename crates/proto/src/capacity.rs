@@ -25,6 +25,9 @@ pub fn cap_mismatch(repo: &str, local: Option<u32>, coordinator: Option<u32>) ->
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// Only an explicit coordinator decision resumes ordinary feature intake.
+    #[serde(default)]
+    pub feature_intake: bool,
     pub observed: i64,
     pub cadence_secs: u64,
     /// Notes folded through this stream sequence. Dispatch adds the tail under a lease.

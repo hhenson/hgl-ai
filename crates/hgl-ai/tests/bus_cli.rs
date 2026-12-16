@@ -2031,6 +2031,7 @@ fn high_priority_is_restricted_to_controller_and_triage_assignments() {
         let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token()))
             .await
             .unwrap();
+        uncapped_intake(&bus, "demo").await;
         bus.host_put(&HostRecord {
             policy: Default::default(),
             power: Default::default(),
@@ -4190,6 +4191,15 @@ async fn coordinator_heartbeats_with_a_separate_main_node_client_config() {
     assert!(policy.main_node && policy.portable);
 }
 
+async fn uncapped_intake(bus: &Bus, repo: &str) {
+    let row = serde_json::json!({
+        "feature_intake":true, "observed":chrono::Utc::now().timestamp(),
+        "cadence_secs":300, "through":0, "pending":[],
+        "repos":{(repo):{"count":0, "pulls":[], "tasks":[]}}
+    });
+    bus.state_put("caps", &row.to_string()).await.unwrap();
+}
+
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end() {
@@ -4291,6 +4301,7 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
     .unwrap();
 
     // `gh pick-worker` refuses a task with a live tree and names the holding seat.
+    uncapped_intake(&bus, "demo").await;
     let settings = hgl_ai_gh::Settings::from_config(&cfg).unwrap();
     let rec = hgl_ai_gh::routing::worker::recommend(&OpenIssue, &bus, &cfg, &settings, "demo", 467)
         .await
@@ -4300,8 +4311,12 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
     assert!(rec.reason.contains("w1"), "{}", rec.reason);
 
     // `note send --kind assign` also refuses and names the holding seat.
+    hub.install_configured_gh(
+        "#!/bin/sh\necho '{\"number\":467,\"state\":\"open\",\"labels\":[]}'\n",
+    );
+    let run = |args: &[&str]| hub.cmd(args).env("PATH", &hub.dir.0).output().unwrap();
     let send_assign = |to: &str| {
-        hub.run(&[
+        run(&[
             "note",
             "send",
             "--from",
@@ -4355,7 +4370,7 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
         "--body",
         "next",
     ];
-    let refused = hub.run(&next);
+    let refused = run(&next);
     assert_eq!(refused.status.code(), Some(3));
     assert!(
         err(&refused).contains("w2: holds demo#467"),
@@ -4367,7 +4382,7 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
         "--second-task",
         "landing general | gate loses receipts | restore receipt lookup",
     ]);
-    ok(&hub.run(&bypass));
+    ok(&run(&bypass));
     assert!(
         bus.state_get("decisions.log")
             .await
@@ -4538,8 +4553,12 @@ async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
     .await
     .unwrap();
     let settings = hgl_ai_gh::Settings::from_config(&cfg).unwrap();
+    uncapped_intake(&bus, "demo").await;
+    hub.install_configured_gh(
+        "#!/bin/sh\necho '{\"number\":467,\"state\":\"open\",\"labels\":[]}'\n",
+    );
     let send_assign = |to: &str, issue: u64| {
-        hub.run(&[
+        hub.cmd(&[
             "note",
             "send",
             "--from",
@@ -4555,6 +4574,9 @@ async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
             "--body",
             "work",
         ])
+        .env("PATH", &hub.dir.0)
+        .output()
+        .unwrap()
     };
     let pick = |issue: u64| {
         let (bus, cfg, settings) = (&bus, &cfg, &settings);
@@ -4795,6 +4817,7 @@ esac
     let head = "a".repeat(40);
     let mut row = serde_json::json!({
         "observed":chrono::Utc::now().timestamp(), "cadence_secs":300, "through":0, "pending":[],
+        "feature_intake":true,
         "repos":{"demo":{"cap":8, "count":1, "main":head, "tasks":[],
             "pulls":[{"number":101, "head":head, "branch":"work", "ready":false,
                      "clean":false, "exempt":false, "reason":"draft"}]}}
@@ -4827,6 +4850,17 @@ esac
     let matched = check();
     ok(&matched);
     assert!(!err(&matched).contains("[fleet.open_prs]"));
+    let mut paused = row.clone();
+    paused["feature_intake"] = serde_json::json!(false);
+    bus.state_put("caps", &paused.to_string()).await.unwrap();
+    let stop = assign(1, &[]);
+    assert_eq!(stop.status.code(), Some(3));
+    assert!(
+        err(&stop).contains("feature intake paused"),
+        "{}",
+        err(&stop)
+    );
+    bus.state_put("caps", &row.to_string()).await.unwrap();
 
     // A coordinator-only cap must stop both entry points even below the limit.
     let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
@@ -4851,6 +4885,18 @@ esac
     let warning = check();
     assert_eq!(ok(&warning).trim(), "[]");
     assert!(err(&warning).contains(reason));
+    let mut stale = row.clone();
+    stale["observed"] = serde_json::json!(1);
+    bus.state_put("caps", &stale.to_string()).await.unwrap();
+    let expired = assign(1, &[]);
+    assert!(
+        err(&expired).contains("cap not read: demo"),
+        "{}",
+        err(&expired)
+    );
+    let pick = run(&["gh", "pick-worker", "demo", "1"]);
+    assert!(out(&pick).contains("cap not read: demo"), "{}", out(&pick));
+    bus.state_put("caps", &row.to_string()).await.unwrap();
     cfg.save(&hub.config).unwrap();
 
     let staged = hub.dir.0.join("coordinator.toml");
@@ -4888,6 +4934,8 @@ esac
     );
     assert!(line.contains("task #7 no open pull request"));
     assert!(err(&ninth).contains(line.trim()), "{}", err(&ninth));
+    // Even while paused, a resend and the logged landing fix below can proceed.
+    bus.state_put("caps", &paused.to_string()).await.unwrap();
     ok(&assign(7, &[]));
     assert!(
         !assign(8, &["--over-cap", "   ", "--second-task", "valid"])

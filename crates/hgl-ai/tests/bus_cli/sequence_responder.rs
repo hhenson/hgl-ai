@@ -175,6 +175,7 @@ async fn exercise_responder(scenario: Scenario) {
     let bus = Bus::connect_with(&hub.url, parse_credential(&admin).unwrap())
         .await
         .unwrap();
+    super::uncapped_intake(&bus, "alpha").await;
     let task = TaskKey {
         repo: "alpha".into(),
         issue: 7,
@@ -424,6 +425,7 @@ async fn exercise_responder(scenario: Scenario) {
             covered.branch = Some(branch.into());
             covered.families = vec![hgl_ai_proto::Family::Gpt];
             let snap = json!({
+                "feature_intake":true,
                 "observed":chrono::Utc::now().timestamp(),"cadence_secs":300,"through":end,"pending":[],
                 "repos":{"alpha":{"main":MERGE,"count":1,"cap":cap,"pulls":[{
                     "number":pr,"head":head,"branch":branch,"draft":false,"ready":true,
@@ -593,8 +595,19 @@ async fn exercise_responder(scenario: Scenario) {
     }
 
     if race_assign {
-        let snapshot = json!({"observed":chrono::Utc::now().timestamp(),"cadence_secs":300,
+        let mut snapshot = json!({"observed":chrono::Utc::now().timestamp(),"cadence_secs":300,
             "through":end,"pending":[],"repos":{"alpha":{"main":MERGE,"count":0,"cap":1,"pulls":[],"tasks":[]}}});
+        // A legacy coordinator has not explicitly authorized feature intake.
+        bus.state_put("caps", &snapshot.to_string()).await.unwrap();
+        assert!(matches!(responder.pass(false).await,
+            Outcome::Blocked { ref codes, .. } if codes == &["dispatch_capacity"]));
+        assert!(
+            status().await["recorded"]["reasons"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("feature intake paused")
+        );
+        snapshot["feature_intake"] = json!(true);
         bus.state_put("caps", &snapshot.to_string()).await.unwrap();
         // Force a capacity refusal before racing for the reopened slot, regardless
         // of which publisher wins the race below.
@@ -749,7 +762,6 @@ async fn exercise_responder(scenario: Scenario) {
         covered.branch = Some("covered".into());
         covered.families = vec![hgl_ai_proto::Family::Gpt];
         bus.tree_put(&covered).await.unwrap();
-        let mut snapshot = snapshot;
         snapshot["repos"]["alpha"]["count"] = json!(1);
         snapshot["repos"]["alpha"]["pulls"] = json!([{
             "number":77,"head":REVIEWED,"branch":"covered","draft":false,"ready":true,
@@ -1052,6 +1064,7 @@ async fn transfer_fixture(accounts: bool) -> TransferFixture {
         .await
         .unwrap();
     bus.provision().await.unwrap();
+    super::uncapped_intake(&bus, "alpha").await;
     let task = TaskKey {
         repo: "alpha".into(),
         issue: 7,
