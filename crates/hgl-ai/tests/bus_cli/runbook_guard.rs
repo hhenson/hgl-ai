@@ -1,5 +1,6 @@
 use super::*;
 use hgl_ai_proto::runbook::{KEY, Runbook, revision_key};
+use hgl_ai_roles::prompt::load_controller_runbook;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runbook_guard_checks_base_render_and_archive_repair() {
@@ -62,10 +63,35 @@ async fn runbook_guard_checks_base_render_and_archive_repair() {
             .value
     );
 
-    // Simulate a writer lost between active CAS and archive creation.
+    // Interrupt the archive CAS with unrelated state traffic after the
+    // active write. A restarted reader has no in-memory copy of revision 1.
+    let previous = doc.clone();
     doc.revision = 2;
     doc.text.push_str(" recovered");
-    bus.state_put(KEY, &doc.to_json()).await.unwrap();
+    doc.status_post_secs = Some(7200);
+    let identity = bus.state_identity().await.unwrap();
+    let value = doc.to_json();
+    bus.runbook_cas(KEY, &value, entry.revision, identity)
+        .await
+        .unwrap();
+    let key = revision_key(2);
+    let pause = bus.pause_write_fixture(&key, 0);
+    let (result, ()) = tokio::join!(bus.runbook_cas(&key, &value, 0, identity), async {
+        pause.wait().await;
+        bus.state_put("unrelated", "traffic").await.unwrap();
+        pause.wait().await;
+    });
+    assert!(matches!(result, Err(hgl_ai_bus::BusError::Conflict { .. })));
+    drop(bus);
+    cadence("1h");
+    let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    let seat = Seat::new("controller").unwrap();
+    let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+    let served = load_controller_runbook(&bus, &seat, &cfg).await;
+    assert_eq!(served.revision, 1);
+    assert_eq!(served.status_post_secs, Some(10800));
+    assert!(served.text.contains(previous.text.trim_end()));
+    assert!(!served.text.contains(" recovered"));
     let repair = || digest(hub.run(&["runbook", "repair", "--preview"]));
     let stale = repair();
     doc.text.push_str(" again");
@@ -78,7 +104,12 @@ async fn runbook_guard_checks_base_render_and_archive_repair() {
     );
     assert!(!publish("first", &["--preview"]).status.success());
     assert!(bus.state_get(&revision_key(2)).await.unwrap().is_none());
+    assert_eq!(load_controller_runbook(&bus, &seat, &cfg).await, served);
     ok(&hub.run(&["runbook", "repair", "--approve", &repair()]));
+    let repaired = load_controller_runbook(&bus, &seat, &cfg).await;
+    assert_eq!(repaired.revision, 2);
+    assert_eq!(repaired.status_post_secs, Some(7200));
+    assert!(repaired.text.contains(" recovered again"));
     assert_eq!(before, bus.state_last(KEY).await.unwrap().1);
     for key in [KEY.to_owned(), revision_key(2)] {
         assert_eq!(

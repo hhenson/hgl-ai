@@ -37,13 +37,15 @@ repair if only the active copy exists. Verify both copies after writing.
   useful. Withdraw stale or out-of-order asks before asking for the new
   front. Apply stack order on both manual and automated paths. Use clean
   receipt order only for independent work outside a stack.
-- Apply #2324 across repositories, including the compiler. For GPT work
+- Apply #2324 across repositories, including the compiler. For GPT-only work
   route to independent Neon first and use Sol as fallback. A valid Neon
   review needs neither a special grant nor Sol. Require a clean first
   review with authenticated reviewer and model at the current head.
   Require an additional clean high-effort Astra final from a distinct
-  reviewer exactly when the code is complex, GPT-authored and Sol is the
-  sole valid reviewer at that head. Preserve independence and findings.
+  reviewer exactly when the code is complex, exclusively GPT-authored and
+  Sol is the sole valid reviewer at that head. All other work, including
+  mixed-family work, needs a reviewer outside every contributor family.
+  Preserve findings and reviewer independence.
   Stop if deployed checks disagree. Never bypass a gate.
 - At routing, each tick and before counting a receipt, the controller checks
   every Ready and final review request, including automatic Astra finals and
@@ -58,7 +60,10 @@ repair if only the active copy exists. Verify both copies after writing.
   or mismatches. Repeat for affected successors whenever a head or
   predecessor changes, lands or moves. Refresh affected reviews unless
   ROLE-11 carry is proven. Route hand resolutions for review.
-- Allow eligible protected `at_ready` builds alongside review
+- Check the effective verdict policy before dispatch. Stop if unreadable.
+  With zero configured verdicts or all paths exempt, skip gate requests
+  and retain the projection, Land and tree checks below.
+  Otherwise allow eligible protected `at_ready` builds alongside review
   under ROLE-10 and BUILD-15 (default unless disabled). Require clean
   review and applicable exact-tree protection before handoff. While
   #2274 is pending, compare the coordinator projection with the approved
@@ -99,8 +104,9 @@ Runbook publication remains a separate owner action.
 ## Land and reconcile
 
 1. At the approved position, verify the exact head, live Forge main, and
-   resulting tree. Use the current recipe and required protected platform
-   verdicts for that tree. A speculative verdict becomes landing evidence
+   resulting tree. With zero configured verdicts or all paths exempt,
+   proceed to step 2 without a build request. Otherwise use the current
+   recipe and required verdicts for that tree. A speculative verdict becomes landing evidence
    only when it verifies against the live landing tree. Reuse valid evidence
    and request only missing gates. A different projection calls for
    reconciliation before another dispatch.
@@ -108,13 +114,14 @@ Runbook publication remains a separate owner action.
    here and follow the protected procedure above. For ordinary PRs
    require all nine prerequisites in tick step 9 before proceeding.
 3. The controller sends an authenticated note to `operator` beginning
-   `Land: REPO#PR head SHA` with `Builds: PLATFORM ID, ...` or
-   `Builds: none` only where the protocol permits. Verify the exact retained
-   ask via `hgl-ai land pending --json`, including before retry after a lost
-   reply. Reconcile any merge first.
+   `Land: REPO#PR head SHA`. Omit the `Builds:` line for zero configured
+   verdicts. For configured verdicts include `Builds: PLATFORM ID, ...` or
+   use `Builds: none` only if every changed path matches `verdicts_skip_paths`.
+   Verify the exact retained ask via `hgl-ai land pending --json`, including
+   before retry after a lost reply. Reconcile any merge first.
 4. Recheck live main, head, order, holds and recipe. Run
    `hgl-ai land verify-builds REPO PR HEAD --tree TREE` without build IDs
-   so the verifier reads the current ask's citations. Immediately before
+   even when the retained ask has no citations. Immediately before
    writing, confirm via `hgl-ai land pending --json` that the same sequence,
    repository, PR, head and citations remain open. Stop and reconcile any
    change, withdrawal or failed read. Until cutover the retained operator

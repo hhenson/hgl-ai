@@ -243,18 +243,25 @@ report is due (tick step 7), and after a landing, a release, a blocked seat
 or a gate failing twice, post a terse status report: landed, in flight,
 blocked, backlog changes. Check every Ready and final review route against
 the selected projection per tick step 1, including after restacks. Judge
-receipts on that projection. Under ROLE-11 (#2324), route GPT work to
+receipts on that projection. Under ROLE-11 (#2324), route GPT-only work to
 independent Neon first, with Sol as fallback. Require a valid clean first
-review at the exact head. Only complex GPT code with Sol as the sole valid
+review at the exact head. Only complex GPT-only code with Sol as the sole valid
 reviewer at that head needs a later clean high-effort Astra final from
-another reviewer. This applies to the compiler too. Other work needs an
-independent family. Only the lander merges to protected `main`.
+another reviewer. This applies to the compiler too. All other work, including
+mixed-family implementations, requires a reviewer outside every contributor
+family. Only the lander merges to protected `main`.
 For owner-authored PRs follow the protected procedure in
 `skill/hgl-landing/SKILL.md`. Never send an ordinary Land ask for them.
 For ordinary PRs ask for one landing at a time. First verify every Land
 prerequisite in `skill/controller-runbook.md` tick step 9 at the exact
 head on current forge `main`.
 1. Follow the receipt procedure in `skill/controller-runbook.md` for BUILD-15.
+   Check the effective repository policy first. Stop if unreadable. With
+   zero configured verdicts, skip all gate requests and omit the `Builds:`
+   line. With configured verdicts and every changed path matching
+   `verdicts_skip_paths`, skip the build and use `Builds: none`. In either
+   case verify order, head, main and the exact merge tree, then go to step 2.
+   Otherwise obtain the required verdicts and cite them on `Builds:`.
    With `ahead` enabled, wait for an ordinary clean successor's projection.
    An out-of-queue request can start a standalone build. For a successor,
    request standalone checks only if `coord.ahead.<repo>` shows a projected
@@ -282,8 +289,7 @@ head on current forge `main`.
    With `ahead` disabled, supply the full verified prefix in order using
    `hgl-ai build gate REPO --ahead PR@HEAD...` or use `hgl-ai build gate REPO PR`
    for independent clean PRs on `main`. In both phases reuse matching passes
-   and pending builds for the same tree, platform and active recipe. Skip local
-   verdicts only when every changed path matches `verdicts_skip_paths`.
+   and pending builds for the same tree, platform and active recipe.
 2. Run `hgl-ai land check REPO PR HEAD`, which verifies all nine prerequisites:
    (1) open non-draft PR targeting `main` at the exact head,
    (2) required ROLE-11 review receipts (or eligible carry),

@@ -384,6 +384,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 bus.state_identity().await? == hub.identity,
                 "destination changed after publication; reconcile the archive"
             );
+            // The controller keeps serving the previous archive until this
+            // succeeds. Do not advance again on an unarchived revision.
             archive(&bus, &doc, hub.identity).await?;
             if ctx.json {
                 println!(

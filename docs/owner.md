@@ -415,8 +415,9 @@ optional `status_post_secs` (the periodic status cadence).
 
 **Replace an active runbook.** The owner uses the lander credential and
 a clean checkout of the reviewed merged source with the deployment policy.
-Upgrade all publishers to the guarded CLI first. Stop if any legacy writer
-is still in use. Jobs hand off to the owner. Use the same hub for preview
+Upgrade all publishers to the guarded CLI first. Verify controller bridges
+can serve the preceding archive during an interrupted publication. Stop if
+any legacy writer is still in use. Jobs hand off to the owner. Use the same hub for preview
 and write.
 
 ```bash
@@ -480,8 +481,13 @@ archive or trails the history, compare-and-sets `controller.runbook` on its revi
 match). A missing current archive blocks publication until repaired.
 `--dry-run` remains a read-only rendering check. It supplies no approval.
 
-Each headless controller turn reads `controller.runbook` and uses it only when its
-archive `controller.runbook.r<N>` holds the same document. The prompt states
+Each headless controller turn reads `controller.runbook` and uses revision N only
+when `controller.runbook.r<N>` holds the same document. If the active write
+succeeded but its archive is absent, the controller keeps serving the validated
+archive for N−1, including its policy and cadence, even after restart. Guarded
+publication cannot advance again before repair. The next turn after repair uses N.
+The controller never skips a history gap or treats a conflicting archive as
+an interrupted write. The prompt states
 `Runbook revision N` and the turn's environment carries `HGL_AI_RUNBOOK_REVISION=N`
 for its turn record (hgl-ai#728). With no readable document the bridge uses the
 built-in source with the local fleet policy as revision 0, and warns. The status cadence
