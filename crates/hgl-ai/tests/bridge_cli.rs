@@ -694,6 +694,24 @@ impl Hub {
             .unwrap()
     }
 
+    /// Only lifecycle tests that dispatch ordinary assignments have a
+    /// coordinator observation. Leave refusal fixtures unseeded.
+    fn enable_demo_intake(&self) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let bus = self.bus().await;
+                let row = serde_json::json!({
+                    "feature_intake": true, "observed": chrono::Utc::now().timestamp(),
+                    "cadence_secs": 300, "through": 0, "pending": [],
+                    "repos": {"demo": {"count": 0, "pulls": [], "tasks": []}}
+                });
+                bus.state_put("caps", &row.to_string()).await.unwrap();
+            });
+    }
+
     fn start(dir: &Path) -> Option<Hub> {
         let token = format!("br{}", std::process::id());
         let inner = hgl_ai_test_hub::HubOptions::flags()
@@ -888,6 +906,7 @@ printf '%s\n' "$$" > "$logs/pid""#,
         .unwrap();
         assert!(o.status.success(), "{}", err(&o));
     };
+    hub.enable_demo_intake();
     send("assign", "[claude] Assign: demo#7 Seven");
     let src = d.0.join("work/w1/demo-7/src");
     let stopped = runtime
@@ -1146,6 +1165,7 @@ fn two_bridges_for_one_seat_only_one_serves() {
     assert_eq!(now.len(), 1, "{now:?}\n{}", logs());
     assert!(now[0].starts_with(hosts[winner].0), "{now:?}");
 
+    hub.enable_demo_intake();
     let o = hgl(
         &hosts[loser].2,
         &[
@@ -1352,6 +1372,7 @@ fn a_seat_moved_to_another_host_keeps_its_ended_tasks() {
     assert!(!b_dir.join("work/w1/demo-5").exists());
     assert!(!b_dir.join("data/bridge/ended/w1.json").exists());
     // A new assignment, sent after the end, runs on host-b.
+    hub.enable_demo_intake();
     send_w1(&b_cfg, "assign", "5", "[claude] Assign: demo#5 Five again");
     until("host-b runs the new assignment", 30, &logs, || {
         call_count(&b_dir) == 1
@@ -1531,6 +1552,7 @@ if [ ! -e "$p" ]; then echo $$ > "$p.new" && mv "$p.new" "$p"; exec sleep 120; f
     });
     let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
     let bridge = start_bridge(&d.0, &dir, &p);
+    hub.enable_demo_intake();
     send_w1(&p, "assign", "70", "[claude] Assign: demo#70 Seventy");
     until("the turn runs", 60, &log, || pid.exists());
     let agent: i32 = std::fs::read_to_string(&pid)
@@ -1606,6 +1628,7 @@ date > "{marker}""#,
     assert!(hgl(&p, &["init"]).output().unwrap().status.success());
     let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
     let bridge = start_bridge(&d.0, &dir, &p);
+    hub.enable_demo_intake();
     send_w1(&p, "assign", "70", "[claude] Assign: demo#70 Seventy");
     until("the in-turn send ran", 60, &log, || marker.exists());
 
