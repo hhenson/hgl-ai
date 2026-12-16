@@ -5187,6 +5187,15 @@ mod tests {
         use super::*;
         #[tokio::test]
         async fn shared_hub_skips_untrusted_first_and_pending_final_publishers() {
+            pending_reviewers(false).await;
+        }
+
+        #[tokio::test]
+        async fn parked_neon_and_astra_requests_do_not_block_awake_replacements() {
+            pending_reviewers(true).await;
+        }
+
+        async fn pending_reviewers(parked: bool) {
             let Some(hub) = crate::live_tests::hub() else {
                 return;
             };
@@ -5200,6 +5209,11 @@ mod tests {
             });
             let (mut s, mut infos) = (fx.s.clone(), Vec::new());
             crate::testutil::pin_reviewer(&mut s, "alpha", "r4");
+            if parked {
+                for name in ["r2", "r3"] {
+                    crate::testutil::pin_reviewer(&mut s, "alpha", name);
+                }
+            }
             s.review_pools.insert(
                 "alpha".into(),
                 hgl_ai_config::ReviewPool {
@@ -5224,6 +5238,16 @@ mod tests {
                 astra.model = "gpt-6.3-astra".into();
                 astra.effort = Some("high".into());
                 seats.push(astra);
+            }
+            if parked {
+                let mut sleeping = f.hosts[0].clone();
+                sleeping.host = "parked".into();
+                sleeping.power = hgl_ai_proto::Power::Sleeping {
+                    since: 1,
+                    grace_until: 3,
+                };
+                sleeping.seats = f.hosts[0].seats.drain(1..3).collect();
+                bus.host_put(&sleeping).await.unwrap();
             }
             bus.host_put(&f.hosts[0]).await.unwrap();
             let request = |seat: &str| {

@@ -144,6 +144,32 @@ impl<'a> ReviewDispatch<'a> {
         Ok(authors.tasks)
     }
 
+    async fn check_hosted(&self, forge: &impl Forge) -> Result<()> {
+        let rules = self.review.settings.gate_rules(self.repo);
+        let skipped = !rules.verdicts.is_empty() && self.required.is_empty();
+        if rules.hosted_advisory_after_builds() && !skipped {
+            return Ok(());
+        }
+        let head = &self.review.facts.pr.head;
+        let checks = Box::pin(forge.commit_checks(self.repo, head)).await?;
+        let judge = |paths: &[crate::forge::ChangedPath]| {
+            policy::CheckRules::from(&rules).judge(Some(&checks), skipped, paths)
+        };
+        let mut result = judge(&[]);
+        if result.needs_paths {
+            let paths =
+                Box::pin(crate::gate::comparison(forge, self.repo, self.main, head)).await?;
+            result = judge(&paths);
+        }
+        if !result.failed.is_empty() || !result.absent.is_empty() || !result.open.is_empty() {
+            return Err(Error::LandingStopped(format!(
+                "hosted checks at dispatch failed {:?}, missing {:?}, pending {:?}",
+                result.failed, result.absent, result.open
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) async fn finish(
         &self,
         forge: &impl Forge,
@@ -198,6 +224,7 @@ impl<'a> ReviewDispatch<'a> {
                     "reviewed pull or owner question changed at dispatch".into(),
                 ));
             }
+            Box::pin(self.check_hosted(forge)).await?;
             Box::pin(self.review.review_threads(forge, repo)).await?;
             Box::pin(guard.check(STEP)).await?;
             let after = Box::pin(bus.landing_evidence_position()).await?;

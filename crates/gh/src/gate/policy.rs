@@ -66,7 +66,7 @@ pub(crate) fn needs_comparison(rules: &GateRules, checks: Option<&[CheckRun]>) -
 }
 
 impl<'a> CheckRules<'a> {
-    fn judge(
+    pub(crate) fn judge(
         self,
         checks: Option<&'a [CheckRun]>,
         skipped: bool,
@@ -200,14 +200,21 @@ pub(crate) async fn review_authors(
     repo: &str,
     pr: u64,
     branch: &str,
-) -> crate::Result<Vec<Family>> {
+) -> crate::Result<crate::authors::Authorship> {
     Ok(
         match crate::authors::authors_or_branch_tasks(bus, repo, pr, branch).await {
-            Ok(bound) => bound.families,
+            Ok(bound) => bound,
             Err(crate::Error::Invalid(e)) if e == crate::authors::TASK_UNKNOWN => {
                 let trees = bus.trees_strict().await?;
                 let issue = crate::state::pr_task(&trees, repo, branch, pr);
-                crate::state::author_families(&trees, repo, issue)
+                crate::authors::Authorship {
+                    seats: crate::state::author_seats(&trees, repo, branch, issue, &[], &[])
+                        .into_iter()
+                        .map(|seat| seat.to_string())
+                        .collect(),
+                    families: crate::state::author_families(&trees, repo, issue),
+                    tasks: [issue].into(),
+                }
             }
             Err(e) => return Err(e),
         },

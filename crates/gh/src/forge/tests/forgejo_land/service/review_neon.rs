@@ -317,6 +317,23 @@ async fn lease_refresh_cannot_outlive_its_review_evidence() {
     }
 }
 
+#[tokio::test]
+async fn final_dispatch_rejudges_hosted_checks_and_path_relaxation() {
+    use crate::land::check::dispatch_fixture::BEFORE_REVIEW_LEASE_REFRESH;
+    for change in [
+        "hosted pass",
+        "hosted failed",
+        "hosted missing",
+        "hosted optional",
+        "hosted outside",
+        "hosted prerequisite",
+        "hosted advisory",
+        "hosted skipped",
+    ] {
+        Box::pin(review_change(&BEFORE_REVIEW_LEASE_REFRESH, change)).await;
+    }
+}
+
 async fn review_change(
     point: &'static tokio::task::LocalKey<std::sync::Arc<tokio::sync::Barrier>>,
     change: &str,
@@ -357,6 +374,35 @@ async fn review_change(
         .await
         .unwrap();
     }
+    if change.starts_with("hosted ") {
+        use hgl_ai_config::github::HostedChecks;
+        let gate = r.s.gates.get_mut("alpha").unwrap();
+        gate.hosted = HostedChecks::Required;
+        gate.checks = vec!["build".into()];
+        gate.relax_required = vec!["lint".into()];
+        gate.relax_optional = vec!["^slow$".into()];
+        let path = "^b[.]txt$".to_owned();
+        gate.relax_paths = vec![if change == "hosted outside" {
+            "^docs/".into()
+        } else {
+            path.clone()
+        }];
+        if matches!(change, "hosted advisory" | "hosted skipped") {
+            gate.hosted = HostedChecks::Advisory;
+            if change == "hosted skipped" {
+                gate.verdicts_skip_paths = vec![path];
+            }
+        }
+        r.fx.fake.set(|s| {
+            s.statuses.insert(
+                r.head.clone(),
+                vec![
+                    json!({"id":1,"context":"build","status":"success"}),
+                    json!({"id":2,"context":"lint","status":"success"}),
+                ],
+            );
+        });
+    }
     r.ask().await;
     let barrier = Arc::new(Barrier::new(2));
     let mut pass = Box::pin(point.scope(barrier.clone(), r.round()));
@@ -364,7 +410,27 @@ async fn review_change(
         _ = &mut pass => panic!("missed dispatch: {:?}", r.records().await),
         _ = barrier.wait() => {}
     }
-    if matches!(
+    if change.starts_with("hosted ") {
+        r.fx.fake.set(|s| {
+            let statuses = s.statuses.get_mut(&r.head).unwrap();
+            match change {
+                "hosted pass" => {}
+                "hosted failed" | "hosted advisory" => statuses[0]["status"] = "failure".into(),
+                "hosted missing" => {
+                    statuses.remove(0);
+                }
+                "hosted skipped" => {
+                    statuses.pop();
+                }
+                _ => {
+                    if change == "hosted prerequisite" {
+                        statuses.pop();
+                    }
+                    statuses.push(json!({"id":3,"context":"slow","status":"pending"}));
+                }
+            }
+        });
+    } else if matches!(
         change,
         "unchanged" | "unchanged final" | "unchanged standard"
     ) {
@@ -466,7 +532,13 @@ async fn review_change(
     tokio::join!(barrier.wait(), pass);
     if matches!(
         change,
-        "unchanged" | "unchanged final" | "unchanged standard" | "unrelated"
+        "unchanged"
+            | "unchanged final"
+            | "unchanged standard"
+            | "unrelated"
+            | "hosted pass"
+            | "hosted optional"
+            | "hosted advisory"
     ) {
         r.round().await;
         r.assert_once().await;

@@ -4744,22 +4744,7 @@ async fn merge_review_retry_reuses_persisted_note() {
         unproven: false,
         tool_merges: vec![],
     });
-    let pending = train::Pending {
-        op: train::Operation::Review,
-        pr: 7,
-        from: own,
-        to: head.clone(),
-        notes: vec![note],
-        result: None,
-        tree: None,
-        at: None,
-        refused: false,
-        failures: 0,
-        last_error: None,
-        last_error_at: None,
-        alerted: false,
-        reset_asked_of: None,
-    };
+    let pending = pending_review(own, &head, note);
     snap.train.pending = Some(pending.clone());
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     train::request_review(&gh, &s, &b, "alpha", &lock, &mut snap, 0)
@@ -4783,6 +4768,25 @@ async fn merge_review_retry_reuses_persisted_note() {
         Some(head.as_str())
     );
     lock.release().await;
+}
+
+fn pending_review(own: String, head: &str, note: Note) -> train::Pending {
+    train::Pending {
+        op: train::Operation::Review,
+        pr: 7,
+        from: own,
+        to: head.into(),
+        notes: vec![note],
+        result: None,
+        tree: None,
+        at: None,
+        refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
+    }
 }
 
 #[tokio::test]
@@ -8609,6 +8613,22 @@ async fn offline_reviewer_author_merged_car_across_compatible_advance_hands_off_
 
 #[tokio::test]
 async fn moved_gpt_car_hands_off_for_fresh_neon_selection_after_sol_fallback() {
+    moved_gpt_review("fresh").await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_ignores_a_contributors_request_and_receipt() {
+    moved_gpt_review("contributor request").await;
+    moved_gpt_review("contributor receipt").await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_recovers_delivered_and_replaces_unsent_legacy_requests() {
+    moved_gpt_review("delivered").await;
+    moved_gpt_review("unsent").await;
+}
+
+async fn moved_gpt_review(case: &str) {
     use hgl_ai_proto::Family;
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
@@ -8671,7 +8691,47 @@ async fn moved_gpt_car_hands_off_for_fresh_neon_selection_after_sol_fallback() {
     car.own = HEAD.to_string();
     car.merge = Some(train::MergeKind::Author);
     snapshot.train.cars.push(car);
+    let mut direct = Note::new(
+        s.controller.clone(),
+        sol.clone(),
+        Kind::Review,
+        "merge-only review",
+    );
+    direct.repo = Some("alpha".into());
+    direct.issue = 7;
+    direct.head = Some(head.clone());
+    if case.starts_with("contributor") {
+        b.state_put(
+            &crate::authors::key("alpha", 7),
+            "task 980\nfamily gpt r1 old-model\n",
+        )
+        .await
+        .unwrap();
+    }
+    if matches!(case, "delivered" | "contributor request") {
+        b.send(&direct).await.unwrap();
+    }
+    if case == "contributor receipt" {
+        prior.head = head.clone();
+        receipt.head = Some(head.clone());
+        receipt.body = serde_json::to_string(&prior).unwrap();
+        b.send(&receipt).await.unwrap();
+        assert!(
+            crate::gate::receipts(&b, &s, "alpha", 7)
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.receipt.head == head)
+        );
+    }
+    if matches!(case, "delivered" | "unsent") {
+        snapshot.train.pending = Some(pending_review(HEAD.into(), &head, direct.clone()));
+    }
+    train::write(&b, "alpha", &lock, &mut snapshot)
+        .await
+        .unwrap();
     for _ in 0..2 {
+        snapshot = train::read(&b, "alpha").await.unwrap();
         fx.run(train::request_review(
             &fx.gh,
             &s,
@@ -8683,6 +8743,8 @@ async fn moved_gpt_car_hands_off_for_fresh_neon_selection_after_sol_fallback() {
         ))
         .await
         .unwrap();
+        assert!(snapshot.train.pending.is_none());
+        assert_eq!(snapshot.train.cars[0].review_asked.as_ref(), Some(&head));
     }
     let notes = b
         .read_page(&[s.controller.clone(), sol, neon], 1, 100)
@@ -8693,8 +8755,21 @@ async fn moved_gpt_car_hands_off_for_fresh_neon_selection_after_sol_fallback() {
         .iter()
         .filter(|n| n.note.head.as_deref() == Some(&head))
         .collect();
-    assert_eq!(at_head.len(), 1);
-    let handoff = &at_head[0].note;
+    assert_eq!(
+        at_head.len(),
+        if case.starts_with("contributor") {
+            2
+        } else {
+            1
+        },
+        "{case}"
+    );
+    if case == "delivered" {
+        assert_eq!(at_head[0].note, direct);
+        lock.release().await;
+        return;
+    }
+    let handoff = &at_head.last().unwrap().note;
     assert_eq!(handoff.kind, Kind::Note);
     assert_eq!(handoff.recipient, s.controller);
     assert!(

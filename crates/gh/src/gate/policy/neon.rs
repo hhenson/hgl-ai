@@ -23,7 +23,8 @@ pub(crate) struct StageReviewers<'a> {
 
 impl StageReviewers<'_> {
     pub fn eligible(&self, model: Model, seat: &Seat) -> bool {
-        model.serves_stage(self.hosts, seat)
+        !HostRecord::sleeping_seat(self.hosts, seat)
+            && model.serves_stage(self.hosts, seat)
             && self
                 .bus
                 .and_then(|bus| bus.permits_note_sender(self.repo, seat))

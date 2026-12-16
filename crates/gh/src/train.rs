@@ -3055,7 +3055,8 @@ pub async fn request_review<G: crate::exec::Gh>(
             "train head changed before review request".into(),
         ));
     }
-    if let Some(p) = &snapshot.train.pending {
+    use crate::gate::policy::{self, Model};
+    let plan = if let Some(p) = &snapshot.train.pending {
         if p.op != Operation::Review
             || p.pr != car.pr
             || p.from != car.own
@@ -3063,6 +3064,15 @@ pub async fn request_review<G: crate::exec::Gh>(
             || p.notes.len() != 1
         {
             return Err(Error::Invalid("another train operation is pending".into()));
+        }
+        // An older binary could persist a direct GPT merge-only request.
+        // Reconcile it against retained deliveries below, just like a
+        // concurrent coordinator request. Never replay an unsent one.
+        if p.notes[0].kind == Kind::Review {
+            let authors = policy::review_authors(bus, repo, car.pr, &pr.branch).await?;
+            policy::gpt(&authors.families).then_some(authors)
+        } else {
+            None
         }
     } else {
         if car.review_asked.as_deref() == Some(car.head.as_str()) {
@@ -3073,9 +3083,11 @@ pub async fn request_review<G: crate::exec::Gh>(
             write(bus, repo, lock, snapshot).await?;
             return Ok(());
         }
-        use crate::gate::policy::{self, Model};
-        let authors = policy::review_authors(bus, repo, car.pr, &pr.branch).await?;
-        let gpt = policy::gpt(&authors);
+        Some(policy::review_authors(bus, repo, car.pr, &pr.branch).await?)
+    };
+    if let Some(authors) = plan {
+        let gpt = policy::gpt(&authors.families);
+        let independent = |seat: &hgl_ai_proto::Seat| !authors.seats.contains(seat.as_str());
         let hosts = bus.hosts().await?;
         let reviewers = policy::StageReviewers {
             hosts: &hosts,
@@ -3112,6 +3124,7 @@ pub async fn request_review<G: crate::exec::Gh>(
         };
         let mut routed = receipts.iter().any(|r| {
             r.receipt.head == car.head
+                && independent(&r.receipt.reviewer)
                 && (!gpt
                     || sol(r)
                     || verified.as_ref().is_some_and(|v| {
@@ -3133,6 +3146,7 @@ pub async fn request_review<G: crate::exec::Gh>(
                     && n.issue == car.pr
                     && n.head.as_deref() == Some(car.head.as_str())
                     && ((n.kind == Kind::Review
+                        && independent(&n.recipient)
                         && (!gpt || reviewers.first(&n.recipient))
                         && (n.sender == settings.controller || n.sender == settings.coord_seat))
                         || (n.kind == Kind::Note
@@ -3146,6 +3160,7 @@ pub async fn request_review<G: crate::exec::Gh>(
             }
         }
         if routed {
+            snapshot.train.pending = None;
             snapshot.train.cars[index].review_asked = Some(car.head);
             write(bus, repo, lock, snapshot).await?;
             return Ok(());
@@ -3154,7 +3169,8 @@ pub async fn request_review<G: crate::exec::Gh>(
             r.receipt.head == car.own
                 && r.sender == r.receipt.reviewer.as_str()
                 && r.receipt.verdict == Verdict::Clean
-                && !authors.contains(&r.receipt.family)
+                && independent(&r.receipt.reviewer)
+                && !authors.families.contains(&r.receipt.family)
                 && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
         });
         let (recipient, kind, body) = if gpt {
@@ -3185,7 +3201,7 @@ pub async fn request_review<G: crate::exec::Gh>(
                     r.receipt.head == car.own
                         && r.sender == r.receipt.reviewer.as_str()
                         && r.receipt.verdict == Verdict::Clean
-                        && !authors.contains(&r.receipt.family)
+                        && !authors.families.contains(&r.receipt.family)
                         && crate::state::reviewer_family_matches(&hosts, &r.receipt) != Some(false)
                 })
                 .ok_or_else(|| {
