@@ -631,13 +631,13 @@ describe("builders and seat waiting telemetry", () => {
     s.put("HGL_BUILD", "run.job", JSON.stringify(run), NOW, false, 12);
     const key = lane ? `builder.${job.host}` : job.host;
     const member = (state: string) => ({ updated_at, power: { state }, ...(lane ? { label: job.host } : { host: job.host }) });
-    const hosts = (state: string | null, revision: number) =>
-      s.put("HGL_HOSTS", key, state === null ? null : JSON.stringify(member(state)), NOW, true, revision);
-    const durable = (state: string, revision: number, power_observation?: PowerObservation, other = "awake") => {
+    const hosts = (state: string | null, revision: number, live = true) =>
+      s.put("HGL_HOSTS", key, state === null ? null : JSON.stringify(member(state)), NOW, live, revision);
+    const durable = (state: string | null, revision: number, power_observation?: PowerObservation, other = "awake", live = true) => {
       s.put("HGL_STATE", "power", JSON.stringify([
-        { [kind]: { ...member(state), power_observation } },
+        ...(state === null ? [] : [{ [kind]: { ...member(state), power_observation } }]),
         { builder: { label: "other", power: { state: other } } },
-      ]), NOW, true, revision);
+      ]), NOW, live, revision);
     };
     const capture = (power: string, power_observation?: PowerObservation): { buildersSnapshot: BuildersSnapshot } => {
       const builder = progressSnapshot(12, "test").builders[0];
@@ -687,6 +687,120 @@ describe("builders and seat waiting telemetry", () => {
   });
 
   describe.each(["bridge", "builder"])("%s source ordering", kind => {
+    describe.each(["hosts", "power"] as const)("%s reconnect and removal", source => {
+      const feed = source === "hosts" ? { bucket: "HGL_HOSTS" as const } : { bucket: "HGL_STATE" as const, key: "power" };
+      const observed = (revision: number): PowerObservation => source === "hosts" ? { source, revision } : reservation(revision);
+      function fixture() {
+        const f = powerFixture(kind);
+        const watch = (state: string | null, revision: number, live = true) => {
+          if (source === "hosts") f.hosts(state, revision, live);
+          else f.durable(state, revision + 10, reservation(revision), "awake", live);
+        };
+        const reconnect = () => {
+          f.s.resync(feed);
+          f.s.synced(feed);
+        };
+        return { ...f, watch, reconnect };
+      }
+
+      it("restores the highest PUT after a quiet catch-up without promoting the replay", () => {
+        const { s, watch, reconnect, check, capture } = fixture();
+        s.setContext(capture("awake", observed(19)));
+        watch("sleeping", 20);
+        check("sleeping");
+        reconnect();
+        watch("awake", 19, false);
+        watch("sleeping", 20, false);
+        check("sleeping");
+        s.setContext(capture("awake"));
+        reconnect();
+        watch("sleeping", 20, false);
+        check("awake");
+      });
+
+      it.each(["cached", "delayed"])("fences %s HTTP sleep after removal and accepts a newer sample", timing => {
+        const { s, watch, reconnect, capture } = fixture();
+        const asleep = capture("sleeping", observed(20));
+        watch("sleeping", 20);
+        if (timing === "cached") {
+          s.setContext(asleep);
+          expectJob(s, "paused");
+        }
+        watch(null, 21);
+        if (timing === "delayed") s.setContext(asleep);
+        expectJob(s, "running");
+        reconnect();
+        watch("sleeping", 20, false);
+        expectJob(s, "running");
+        s.setContext(capture("sleeping", observed(32)));
+        expectJob(s, "paused");
+      });
+
+      it("keeps legacy HTTP sleep on a tied initial replay until a live wake", () => {
+        const { s, watch, capture, check } = fixture();
+        s.setContext(capture("sleeping"));
+        s.resync(feed);
+        watch("awake", 20, false);
+        s.synced(feed);
+        check("sleeping");
+        watch("awake", 21);
+        check("awake");
+      });
+
+      it("preserves a live PUT's original order when restored", () => {
+        const { s, watch, reconnect, capture, check } = fixture();
+        s.setContext(capture("sleeping"));
+        watch("awake", 20);
+        check("awake");
+        reconnect();
+        watch("awake", 20, false);
+        check("awake");
+      });
+
+      it("keeps a delayed older sleep out of the quiet gap before replay", () => {
+        const { s, watch, reconnect, capture, check } = fixture();
+        const delayed = capture("sleeping", observed(19));
+        watch("awake", 20);
+        reconnect();
+        s.setContext(delayed);
+        expectJob(s, "running");
+        watch("awake", 20, false);
+        check("awake");
+      });
+
+      it("accepts a newer source revision on initial replay and reveals expiry on removal", () => {
+        const { s, watch, capture, check } = fixture();
+        const { buildersSnapshot } = capture("awake", observed(19));
+        const [run] = buildersSnapshot.builders[0].running.splice(0);
+        s.setContext({ buildersSnapshot: { ...buildersSnapshot, stale_runs: [{ ...run, status: "stale" }] } });
+        expectJob(s, "stale");
+        watch("sleeping", 20, false);
+        check("sleeping");
+        s.setContext(capture("sleeping", observed(20)));
+        watch(null, 21);
+        expectJob(s, "stale");
+      });
+
+      it("orders a legacy removal against request start without suppressing a fresh read", () => {
+        const { s, watch, capture } = fixture();
+        watch("sleeping", 20);
+        const before = s.beginBuildersRequest();
+        watch(null, 21);
+        s.setContext(capture("sleeping"), before);
+        expectJob(s, "running");
+        s.setContext(capture("sleeping"), s.beginBuildersRequest());
+        expectJob(s, "paused");
+      });
+
+      it("does not use a removal to order another bucket's HTTP revision", () => {
+        const { s, watch, capture } = fixture();
+        watch("awake", 20);
+        watch(null, 21);
+        s.setContext(capture("sleeping", source === "hosts" ? reservation(10) : { source: "hosts", revision: 10 }));
+        expectJob(s, "paused");
+      });
+    });
+
     it("ignores a delayed pre-wake HTTP observation from either bucket", () => {
       for (const source of ["hosts", "power"] as const) {
         const { s, hosts, durable, capture, check } = powerFixture(kind);

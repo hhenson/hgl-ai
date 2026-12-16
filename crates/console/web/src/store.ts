@@ -6,7 +6,7 @@ import type { BuildersSnapshot, RunningBuildInfo } from "./api";
 import { diffRows, isEmpty, type Row, type Transaction } from "./diff";
 import type { ForgeLinks } from "./forge";
 import { parseBacklog } from "./parse";
-import { type Bucket, type Context, derive, emptyRaw, notes, powerMembers, type Raw, type Source, type TabNote, TABLES, TABS } from "./tables";
+import { type Bucket, type Context, derive, emptyRaw, notes, type PowerHistory, powerMembers, type Raw, type Source, type TabNote, TABLES, TABS } from "./tables";
 
 export type Connection = "connecting" | "connected" | "reconnecting" | "disconnected" | "failed";
 
@@ -52,12 +52,10 @@ export class Store {
   private syncing = new Map<string, { source: Source; seen: Set<string> }>();
   /** When each `HGL_HOSTS` key was written, on the hub's clock. */
   private hostsWritten = new Map<string, number>();
-  private hostsRevisions = new Map<string, number>();
   // Older producers omit source revisions. Order those observations at the
   // start of the HTTP read and only when a watch member actually changes.
   private powerSequence = 0;
-  private powerRevision?: number;
-  private powerOrder = { hosts: new Map<string, number>(), state: new Map<string, number>(), http: 0 };
+  private powerHistory: PowerHistory = { hosts: new Map(), members: new Map(), legacyRemovals: new Map(), http: 0 };
   /** Highest revision from either feed, even after purge or empty catch-up. */
   private runRevisions = new Map<string, number>();
   /** HTTP projections at that revision. A watch at the same revision adds detail. */
@@ -69,13 +67,13 @@ export class Store {
   meta: Meta = { connection: "connecting", detail: "", updated: null, notes: {}, counts: {} };
 
   constructor(
-    private ctx: Omit<Context, "now" | "hostsAt" | "hostsRevisions"> = { staleAfterMs: 3 * 86_400_000, hostsTtlMs: 120_000 },
+    private ctx: Omit<Context, "now" | "hostsAt" | "powerHistory"> = { staleAfterMs: 3 * 86_400_000, hostsTtlMs: 120_000 },
     private now: () => number = Date.now,
     /** How long changes gather before the tables are derived again. */
     private delayMs = 50,
   ) {
     if (ctx.buildersSnapshot) {
-      this.powerOrder.http = ++this.powerSequence;
+      this.powerHistory.http = ++this.powerSequence;
       this.observeRuns(ctx.buildersSnapshot);
     }
   }
@@ -93,6 +91,37 @@ export class Store {
 
   beginBuildersRequest(): number {
     return ++this.powerSequence;
+  }
+
+  private acceptPower(bucket: "HGL_HOSTS" | "HGL_STATE", key: string, value: string | null, live: boolean, revision?: number): boolean {
+    const history = this.powerHistory;
+    const prior = bucket === "HGL_HOSTS" ? history.hosts.get(key) : history.aggregate;
+    if (prior?.revision !== undefined) {
+      if (revision === undefined || revision < prior.revision) return false;
+      // Quiet catch-up can evict the payload before the initial PUT arrives.
+      // Restore it with its original order. A deletion cannot be restored.
+      if (revision === prior.revision) return !prior.deleted && value !== null && !this.raw[bucket].has(key);
+    }
+    // Without comparable revisions a replay cannot displace a tied HTTP
+    // sample. Only a live write advances the order.
+    const write = { revision, deleted: value === null, order: live ? ++this.powerSequence : 0 };
+    if (bucket === "HGL_HOSTS") {
+      history.hosts.set(key, write);
+      if (live && write.deleted) history.legacyRemovals.set(key, write.order);
+    } else {
+      history.aggregate = write;
+      const members: PowerHistory["members"] = new Map();
+      for (const [id, member] of powerMembers(value ?? undefined)) {
+        const signature = JSON.stringify([member.updated_at, member.power, member.power_observation]);
+        const old = history.members.get(id);
+        members.set(id, old?.signature === signature ? old : { signature, order: write.order, observation: member.power_observation });
+      }
+      for (const id of history.members.keys()) {
+        if (live && !members.has(id)) history.legacyRemovals.set(id, write.order);
+      }
+      history.members = members;
+    }
+    return true;
   }
 
   private observeRuns(snapshot: BuildersSnapshot): void {
@@ -125,27 +154,8 @@ export class Store {
       if (!this.acceptRun(key, revision ?? 0)) return;
       if (value === null) this.observedRuns.delete(key);
     }
-    if (bucket === "HGL_STATE" && key === "power") {
-      if (revision !== undefined && this.powerRevision !== undefined && revision <= this.powerRevision) return;
-      if (revision !== undefined) this.powerRevision = revision;
-      const previous = powerMembers(this.raw.HGL_STATE.get(key));
-      const orders = new Map<string, number>();
-      for (const [id, member] of powerMembers(value ?? undefined)) {
-        const prior = this.powerOrder.state.get(id);
-        const old = previous.get(id);
-        const unchanged = prior !== undefined && old && old.updated_at === member.updated_at &&
-          JSON.stringify(old.power) === JSON.stringify(member.power) &&
-          JSON.stringify(old.power_observation) === JSON.stringify(member.power_observation);
-        orders.set(id, unchanged ? prior : ++this.powerSequence);
-      }
-      this.powerOrder.state = orders;
-    }
-    if (bucket === "HGL_HOSTS") {
-      const prior = this.hostsRevisions.get(key);
-      if (revision !== undefined && prior !== undefined && revision <= prior) return;
-      if (value === null) this.powerOrder.hosts.delete(key);
-      else this.powerOrder.hosts.set(key, ++this.powerSequence);
-      if (revision !== undefined) this.hostsRevisions.set(key, revision);
+    if (bucket === "HGL_HOSTS" || (bucket === "HGL_STATE" && key === "power")) {
+      if (!this.acceptPower(bucket, key, value, live, revision)) return;
     }
     if (value === null) this.raw[bucket].delete(key);
     else this.raw[bucket].set(key, value);
@@ -182,25 +192,27 @@ export class Store {
     for (const k of covered) {
       if (s.seen.has(k)) continue;
       raw.delete(k);
-      if (source.bucket === "HGL_HOSTS") {
-        this.hostsWritten.delete(k);
-        this.powerOrder.hosts.delete(k);
-      }
-      if (source.bucket === "HGL_STATE" && k === "power") this.powerOrder.state.clear();
+      if (source.bucket === "HGL_HOSTS") this.hostsWritten.delete(k);
       if (source.bucket === "HGL_STATE") this.stateWritten.delete(k);
     }
     this.schedule();
   }
 
-  setContext(ctx: Partial<Omit<Context, "now" | "hostsAt" | "hostsRevisions">>, requestOrder?: number): void {
+  setContext(ctx: Partial<Omit<Context, "now" | "hostsAt" | "powerHistory">>, requestOrder?: number): void {
     if ("buildersSnapshot" in ctx) {
       const snapshot = ctx.buildersSnapshot;
-      const cached = requestOrder === undefined ? snapshot === this.ctx.buildersSnapshot : requestOrder <= this.powerOrder.http;
+      const cached = requestOrder === undefined ? snapshot === this.ctx.buildersSnapshot : requestOrder <= this.powerHistory.http;
       if (snapshot && cached) {
         // A cached query may be submitted again when Telemetry remounts.
         ctx = { ...ctx, buildersSnapshot: this.ctx.buildersSnapshot };
       } else {
-        if (snapshot) this.powerOrder.http = requestOrder ?? ++this.powerSequence;
+        if (snapshot) {
+          const history = this.powerHistory;
+          history.http = requestOrder ?? ++this.powerSequence;
+          for (const [key, order] of history.legacyRemovals) {
+            if (order <= history.http) history.legacyRemovals.delete(key);
+          }
+        }
         this.observeRuns(snapshot ?? { builders: [], queued: [] });
       }
     }
@@ -235,8 +247,8 @@ export class Store {
       raw = { ...raw, HGL_BUILD: runs };
     }
     const next = derive(raw, {
-      ...this.ctx, now, hostsAt, hostsRevisions: this.hostsRevisions, trainAt,
-      runRevisions: this.runRevisions, powerOrder: this.powerOrder,
+      ...this.ctx, now, hostsAt, trainAt,
+      runRevisions: this.runRevisions, powerHistory: this.powerHistory,
     });
     for (const t of TABLES) {
       const tx = diffRows(this.rows_[t.id], next[t.id]);

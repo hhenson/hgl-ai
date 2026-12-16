@@ -401,6 +401,21 @@ export function severity(usedPct: number, level: Risk["level"]): Severity {
   return level === "unknown" ? "none" : "ok";
 }
 
+/** The last watch operation survives a quiet reconnect that evicts its payload. */
+interface PowerWrite {
+  revision?: number;
+  deleted: boolean;
+  order: number;
+}
+
+export interface PowerHistory {
+  hosts: Map<string, PowerWrite>;
+  aggregate?: PowerWrite;
+  members: Map<string, { signature: string; order: number; observation?: PowerObservation }>;
+  legacyRemovals: Map<string, number>;
+  http: number;
+}
+
 /** What the rows depend on besides the buckets. */
 export interface Context {
   now: number;
@@ -413,9 +428,7 @@ export interface Context {
   /** When each `HGL_HOSTS` key was last written, on this page's clock. Its expiry sends
    *  a watch nothing, so an older record is dropped here. */
   hostsAt?: Map<string, number>;
-  hostsRevisions?: Map<string, number>;
-  /** Fallback for older producers lacking a common source revision. */
-  powerOrder?: { hosts: ReadonlyMap<string, number>; state: ReadonlyMap<string, number>; http: number };
+  powerHistory?: PowerHistory;
   /** Highest run revision seen, including deletions without a corresponding row. */
   runRevisions?: ReadonlyMap<string, number>;
   /** Resolved public per-repository link metadata (from the console's API). */
@@ -477,20 +490,36 @@ export function powerMembers(value?: string): Map<string, Json> {
   return members;
 }
 
+function comparePower(a?: PowerObservation, b?: PowerObservation): number {
+  if (!a || !b || a.source !== b.source) return 0;
+  if (a.revision !== b.revision) return a.revision - b.revision;
+  // The TTL can elapse at the same durable revision. A wake always writes
+  // a new revision, even if its heartbeat stamp is the same second.
+  return a.source === "power" && b.source === "power" ? a.effective_at - b.effective_at : 0;
+}
+
 function preferHeartbeat(live: Json, snapshot: Json, watchWinsTie: boolean): boolean {
   if (!live || !snapshot) return !!live;
-  const a: PowerObservation | undefined = live.power_observation;
-  const b: PowerObservation | undefined = snapshot.power_observation;
-  if (a && b && a.source === b.source) {
-    if (a.revision !== b.revision) return a.revision > b.revision;
-    // The TTL can elapse at the same durable revision. A wake always writes
-    // a new revision, even if its heartbeat stamp is the same second.
-    if (a.source === "power" && b.source === "power" && a.effective_at !== b.effective_at)
-      return a.effective_at > b.effective_at;
-  }
+  const bySource = comparePower(live.power_observation, snapshot.power_observation);
+  if (bySource) return bySource > 0;
   const written = stampMs(live.updated_at) ?? 0;
   const observed = stampMs(snapshot.updated_at) ?? 0;
   return written > observed || (written === observed && watchWinsTie);
+}
+
+/** A purge and an aggregate omission are evidence even without a live row.
+ *  Only compare revisions within the bucket that supplied the HTTP sample.
+ *  An aggregate write orders a removal, never a member still in the list. */
+function currentPower(history: PowerHistory | undefined, key: string, sample?: PowerObservation | null): boolean {
+  if (!history) return true;
+  if (!sample) return (history.legacyRemovals.get(key) ?? 0) <= history.http;
+  if (sample.source === "power") {
+    const member = history.members.get(key);
+    return member ? comparePower(sample, member.observation) >= 0 : sample.revision > (history.aggregate?.revision ?? 0);
+  }
+  const write = history.hosts.get(key);
+  return write?.revision === undefined || sample.revision > write.revision ||
+    (sample.revision === write.revision && !write.deleted);
 }
 
 function runStatus(run: Json, sleepingBuilders: Set<string>, sleepingHosts: Set<string>): string {
@@ -676,8 +705,9 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   out.hosts = [];
   out.builders = [];
   const records = new Map<string, Json>();
-  const watchOrder = new Map(ctx.powerOrder?.hosts);
-  const watchWinsTie = (key: string) => (watchOrder.get(key) ?? 0) >= (ctx.powerOrder?.http ?? 0);
+  const history = ctx.powerHistory;
+  const watchOrder = new Map<string, number>();
+  const watchWinsTie = (key: string) => (watchOrder.get(key) ?? 0) >= (history?.http ?? 0);
   const rawBuilders = new Map<string, Json>();
   const sleepingBuilders = new Set<string>();
   const sleepingHosts = new Set<string>();
@@ -685,9 +715,10 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     const at = ctx.hostsAt?.get(key);
     if (at !== undefined && ctx.now - at > ctx.hostsTtlMs) continue;
     const v = json(raw.HGL_HOSTS.get(key)!);
-    const revision = ctx.hostsRevisions?.get(key);
+    const write = history?.hosts.get(key);
     if (!v || typeof v !== "object") continue;
-    if (revision !== undefined) v.power_observation = { source: "hosts", revision };
+    if (write?.revision !== undefined) v.power_observation = { source: "hosts", revision: write.revision };
+    watchOrder.set(key, write?.order ?? 0);
     records.set(key, v);
   }
   for (const [key, member] of powerMembers(state("power"))) {
@@ -699,12 +730,13 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       }
     }
     const prior = records.get(key);
-    const order = ctx.powerOrder?.state.get(key) ?? 0;
+    const order = history?.members.get(key)?.order ?? 0;
     if (prior && preferHeartbeat(prior, member, (watchOrder.get(key) ?? 0) > order)) continue;
     records.set(key, member);
     watchOrder.set(key, order);
   }
-  const bridges = new Map(Object.entries(ctx.buildersSnapshot?.bridge_power ?? {}));
+  const bridges = new Map(Object.entries(ctx.buildersSnapshot?.bridge_power ?? {})
+    .filter(([key, snap]) => currentPower(history, key, snap.power_observation)));
   // Older responses express bridge sleep only as a paused foreground run
   // on an awake builder. An explicit watch wake can supersede that hint.
   if (!ctx.buildersSnapshot?.bridge_power) {
@@ -756,8 +788,12 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const builderRows = [...builderLabels].sort().map(label => {
     const live = rawBuilders.get(label);
     const snap = snapBuildersByLabel.get(label);
-    const preferLive = preferHeartbeat(live, snap, watchWinsTie(`builder.${label}`));
-    const power = preferLive ? live.power?.state ?? "awake" : snap?.power ?? "awake";
+    // A removed lane can still have run detail in the response. Retire only
+    // its power evidence, keeping activity available at the run's revision.
+    const key = `builder.${label}`;
+    const heartbeat = currentPower(history, key, snap?.power_observation) ? snap : undefined;
+    const preferLive = preferHeartbeat(live, heartbeat, watchWinsTie(key));
+    const power = preferLive ? live.power?.state ?? "awake" : heartbeat?.power ?? "awake";
     if (power !== "awake") sleepingBuilders.add(label);
     return { label, live, snap, preferLive, power };
   });
