@@ -2388,6 +2388,7 @@ pub(crate) mod dispatch_fixture {
         pub(crate) static AFTER_START_PUSH: Arc<Barrier>;
         pub(crate) static AFTER_DISPATCH_READS: Arc<Barrier>;
         pub(crate) static NEON_GUARD_COMPLETE: Arc<Barrier>;
+        pub(crate) static NEON_EVIDENCE_COMPLETE: Arc<Barrier>;
         pub(crate) static BEFORE_PRIMARY_CONFIRMATION: Arc<Barrier>;
     }
 
@@ -2410,73 +2411,6 @@ pub(crate) async fn before_dispatch<F: Forge>(
     main: &str,
     start_push: impl Future<Output = Result<()>> + Send,
     review: Option<&crate::gate::DispatchReview<'_>>,
-) -> Result<()> {
-    let neon = review.filter(|r| r.facts.neon.is_some());
-    let mut proof = None;
-    Box::pin(authorize_dispatch(
-        forge, s, guard, target, ask, main, start_push, neon, &mut proof,
-    ))
-    .await?;
-    // The final authorization may include another guard after the scoped
-    // hold decision. Close the Neon proof across the entire operation.
-    if let Some(review) = neon {
-        let proof = proof.ok_or_else(|| crate::invalid("missing Neon dispatch proof"))?;
-        #[cfg(all(test, feature = "integration-tests"))]
-        dispatch_fixture::pause(&dispatch_fixture::NEON_GUARD_COMPLETE).await;
-        Box::pin(proof.check(forge, guard, review, &target.repo, main)).await?;
-    }
-    Ok(())
-}
-
-struct NeonDispatch {
-    required: Vec<String>,
-    scope: Shared,
-    notes: (String, u64, u64),
-}
-
-impl NeonDispatch {
-    async fn scope(bus: &Bus, s: &Settings, repo: &str) -> Result<Shared> {
-        let live = bus.dispatch_hosts(chrono::Utc::now()).await?;
-        shared_facts(bus, s, repo, &s.gate_rules(repo), &live, Vec::new()).await
-    }
-
-    async fn check(
-        self,
-        forge: &impl Forge,
-        guard: crate::guard::Guard<'_>,
-        review: &crate::gate::DispatchReview<'_>,
-        repo: &str,
-        main: &str,
-    ) -> Result<()> {
-        let bus = guard
-            .bus()
-            .ok_or_else(|| crate::invalid("missing Land ask hub"))?;
-        Box::pin(review.neon_current(forge, bus, repo, main, &self.required)).await?;
-        let latest = Self::scope(bus, review.settings, repo).await?;
-        if latest.mode != self.scope.mode
-            || latest.holds != self.scope.holds
-            || latest.controller_hosts != self.scope.controller_hosts
-            || bus.notes_window().await? != self.notes
-        {
-            return Err(Error::LandingStopped(
-                "Neon dispatch scope or Notes changed".into(),
-            ));
-        }
-        guard.check_hold("dispatching the checked Land ask").await
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn authorize_dispatch<F: Forge>(
-    forge: &F,
-    s: &Settings,
-    guard: crate::guard::Guard<'_>,
-    target: &crate::forge::LandingTarget,
-    ask: super::service::CheckedAsk,
-    main: &str,
-    start_push: impl Future<Output = Result<()>> + Send,
-    neon: Option<&crate::gate::DispatchReview<'_>>,
-    proof: &mut Option<Box<NeonDispatch>>,
 ) -> Result<()> {
     let bus = guard
         .bus()
@@ -2508,48 +2442,58 @@ async fn authorize_dispatch<F: Forge>(
     start_push.await?;
     #[cfg(all(test, feature = "integration-tests"))]
     dispatch_fixture::pause(&dispatch_fixture::AFTER_START_PUSH).await;
-    // A Notes watermark cannot detect a replaced console answer or a
-    // changed reviewer binding during the durable submission write.
-    if let Some(review) = neon {
-        match Box::pin(review.confirm(&forge, bus, repo, main)).await {
-            Ok(None) => {}
-            Ok(Some(_)) | Err(Error::Invalid(_)) => {
+    guard.check("dispatching the checked Land ask").await?;
+    let hosts = if let Some(review) = review.filter(|r| r.facts.neon.is_some()) {
+        // Leave the common hold and Notes reads after the last Neon checks.
+        // A changed console answer or reviewer binding need not advance Notes.
+        Box::pin(async {
+            match Box::pin(review.confirm(&forge, bus, repo, main)).await {
+                Ok(None) => {}
+                Ok(Some(_)) | Err(Error::Invalid(_)) => {
+                    return Err(Error::LandingStopped(
+                        "Neon review changed before dispatch".into(),
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+            let required = Box::pin(review.neon_requirements(&forge, repo, main)).await?;
+            Box::pin(review.neon_current(&forge, bus, repo, main, &required)).await?;
+            let live = bus.dispatch_hosts(chrono::Utc::now()).await?;
+            let scope = Box::pin(shared_facts(bus, s, repo, &rules, &live, Vec::new())).await?;
+            #[cfg(all(test, feature = "integration-tests"))]
+            dispatch_fixture::pause(&dispatch_fixture::AFTER_DISPATCH_READS).await;
+            guard.check("dispatching the checked Land ask").await?;
+            #[cfg(all(test, feature = "integration-tests"))]
+            dispatch_fixture::pause(&dispatch_fixture::NEON_GUARD_COMPLETE).await;
+            // Finish Forge reads before closing the mutable hub proof.
+            if Ok(Box::pin(forge.land_pull(repo, target.number)).await?) != pull
+                || Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await != question
+            {
                 return Err(Error::LandingStopped(
-                    "Neon review changed before dispatch".into(),
+                    "Neon pull or owner question changed at dispatch".into(),
                 ));
             }
-            Err(e) => return Err(e),
-        }
-    }
-    guard.check("dispatching the checked Land ask").await?;
-    let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
-    #[cfg(all(test, feature = "integration-tests"))]
-    dispatch_fixture::pause(&dispatch_fixture::AFTER_DISPATCH_READS).await;
-    // Forge holds, threads and builder verdicts do not advance Notes. Finish
-    // the Forge reads before checking the author ledger and console again.
-    let shared = if let Some(review) = neon {
-        if Ok(Box::pin(forge.land_pull(repo, target.number)).await?) != pull
-            || Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await != question
-        {
-            return Err(Error::LandingStopped(
-                "Neon pull or owner question changed at dispatch".into(),
-            ));
-        }
-        let required = Box::pin(review.neon_requirements(&forge, repo, main)).await?;
-        // Bracket the scoped hold decision with the mutable proof. Neither
-        // contributor attribution nor a revoked platform pass advances Notes.
-        Box::pin(review.neon_current(&forge, bus, repo, main, &required)).await?;
-        let checked = Box::pin(NeonDispatch::scope(bus, s, repo)).await?;
-        guard.check("dispatching the checked Land ask").await?;
-        *proof = Some(Box::new(NeonDispatch {
-            required,
-            scope: checked.clone(),
-            notes: bus.notes_window().await?,
-        }));
-        checked
+            Box::pin(review.neon_threads(&forge, repo)).await?;
+            Box::pin(review.neon_current(&forge, bus, repo, main, &required)).await?;
+            #[cfg(all(test, feature = "integration-tests"))]
+            dispatch_fixture::pause(&dispatch_fixture::NEON_EVIDENCE_COMPLETE).await;
+            let latest = bus.dispatch_hosts(chrono::Utc::now()).await?;
+            let checked = Box::pin(shared_facts(bus, s, repo, &rules, &latest, Vec::new())).await?;
+            if checked.mode != scope.mode
+                || checked.holds != scope.holds
+                || checked.controller_hosts != scope.controller_hosts
+            {
+                return Err(Error::LandingStopped("Neon dispatch scope changed".into()));
+            }
+            // The lease check below does not read the global Forge hold.
+            guard.check_hold("dispatching the checked Land ask").await?;
+            Ok(latest)
+        })
+        .await?
     } else {
-        shared
+        hosts
     };
+    let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
     let (stream, first, last) = bus.notes_window().await?;
     if (stream, last) != confirmed || !(first..=last).contains(&ask.seq) {
         return Err(Error::LandingStopped(

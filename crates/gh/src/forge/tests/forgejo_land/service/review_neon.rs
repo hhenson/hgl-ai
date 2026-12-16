@@ -252,12 +252,18 @@ async fn neon_routed_copy_cannot_claim_an_unrelated_approved_sequence() {
 #[tokio::test]
 async fn neon_dispatch_rechecks_the_ruling_reviewer_bindings_and_contributors() {
     use crate::land::check::dispatch_fixture::{
-        AFTER_DISPATCH_READS, AFTER_START_PUSH, NEON_GUARD_COMPLETE,
+        AFTER_DISPATCH_READS, AFTER_START_PUSH, NEON_EVIDENCE_COMPLETE, NEON_GUARD_COMPLETE,
     };
     use std::sync::Arc;
     use tokio::sync::Barrier;
 
     for (point, change) in [
+        (&NEON_EVIDENCE_COMPLETE, "global hold"),
+        (&NEON_EVIDENCE_COMPLETE, "mode"),
+        (&NEON_EVIDENCE_COMPLETE, "hold"),
+        (&NEON_EVIDENCE_COMPLETE, "findings"),
+        (&NEON_GUARD_COMPLETE, "thread"),
+        (&NEON_GUARD_COMPLETE, "label"),
         (&NEON_GUARD_COMPLETE, "answer"),
         (&NEON_GUARD_COMPLETE, "effort"),
         (&NEON_GUARD_COMPLETE, "neon role"),

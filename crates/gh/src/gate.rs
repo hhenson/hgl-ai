@@ -3269,7 +3269,7 @@ pub(crate) struct DispatchReview<'a> {
 }
 
 impl DispatchReview<'_> {
-    /// Finish the Forge reads once. Path skips depend only on this exact pair.
+    /// Path skips depend only on this exact pair.
     pub async fn neon_requirements(
         &self,
         forge: &impl Forge,
@@ -3286,6 +3286,11 @@ impl DispatchReview<'_> {
             &rules.verdicts_skip_paths,
         ))
         .await?;
+        Ok(if skip { Vec::new() } else { rules.verdicts })
+    }
+
+    pub async fn neon_threads(&self, forge: &impl Forge, repo: &str) -> Result<()> {
+        let pr = &self.facts.pr;
         let list = Box::pin(forge.review_threads(repo, pr.number)).await?;
         let threads = unresolved_threads(&list, &self.settings.review_bot);
         if threads.at_landing(&pr.head, selected_carried_ancestors(self.facts)) != 0 {
@@ -3293,7 +3298,7 @@ impl DispatchReview<'_> {
                 "unresolved review at Neon dispatch".into(),
             ));
         }
-        Ok(if skip { Vec::new() } else { rules.verdicts })
+        Ok(())
     }
 
     /// Reuse read-only landing verdicts, including handoffs and same-tree
