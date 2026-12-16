@@ -179,10 +179,11 @@ impl Waiting<'_> {
             };
             held.push(format!("{}#{} ({why})", task.repo, task.issue));
         }
+        let mut queued = BTreeSet::new();
         for a in self
             .pending
             .iter()
-            .filter(|a| a.seat == *seat && !tasks.contains_key(&a.task))
+            .filter(|a| a.seat == *seat && !tasks.contains_key(&a.task) && queued.insert(&a.task))
         {
             held.push(format!("{}#{} (assigned)", a.task.repo, a.task.issue));
         }

@@ -319,8 +319,11 @@ repository per day.
   grants on upgrade. `pick-worker` and `assign` include subsequent assignments and
   recheck open PRs, mutable Land evidence and closed unpaired tasks.
   Missing or stale capacity stops intake even for uncapped repositories.
-  On restart the coordinator recovers admitted reservations from the last
-  observation. Inbox settlement or a missing tree cannot end them.
+  On restart the coordinator recovers reservations from the last observation
+  and checks each delivery against its own completion and end markers.
+  Inbox settlement or a missing tree cannot end admitted work. Recreating
+  the notes stream resets the cursor and preserves unfinished admissions.
+  A resend must still match its reservation after the hub gates.
   The bridge owns cleanup.
   The publishing CLI, bridge or sequence responder holds `lock.dispatch.assign`
   through broker acknowledgement. A timeout can leave a publish in flight.

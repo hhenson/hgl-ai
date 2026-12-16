@@ -12,6 +12,8 @@ use crate::forge::{Forge, LandPull, Round};
 use crate::gate::land_check::{self as check, Facts, Shared, Status};
 use crate::{Result, Settings, store};
 
+mod lifecycle;
+
 /// Resolve lazily so work in one repository neither needs nor inherits
 /// another repository's executor. Each adapter also sees hub thread resolutions.
 pub struct Dispatch<'a> {
@@ -156,18 +158,15 @@ fn fold(pending: &mut Vec<Assignment>, seq: u64, note: &Note) {
     task.repo = repo_key(&task.repo);
     match note.kind {
         Kind::Assign | Kind::Sendback if !note.recipient.is_broadcast() => {
-            // A follow-up cannot demote admitted work to a disposable inbox note.
-            if let Some(a) = pending
-                .iter_mut()
-                .find(|a| a.task == task && a.seat == note.recipient && !a.in_flight)
+            // A resend is a distinct delivery. Only its own completion can
+            // promote it, and an end between deliveries retires the older one.
+            if pending
+                .iter()
+                .any(|a| a.task == task && a.seat == note.recipient && a.seq == seq)
             {
-                if note.branch.is_some() {
-                    a.branch.clone_from(&note.branch);
-                }
-                a.seq = seq;
                 return;
             }
-            pending.retain(|a| a.task != task);
+            pending.retain(|a| a.task != task || a.seat == note.recipient);
             pending.push(Assignment {
                 task,
                 seat: note.recipient.clone(),
@@ -194,23 +193,16 @@ pub(crate) struct Work {
 
 impl Work {
     /// Prefer the current tree after a transfer. Ignore leftovers with a newer end.
-    async fn read(bus: &Bus, hosts: &[HostRecord], pending: &mut Vec<Assignment>) -> Result<Self> {
+    async fn read(
+        bus: &Bus,
+        hosts: &[HostRecord],
+        pending: &[Assignment],
+        stream: &str,
+    ) -> Result<Self> {
         // Retained notes outlive their reservations, including assignments from
         // before HGL_ENDED. Read each inbox once, before the trees: the bridge
         // can admit work and acknowledge the note during this observation.
-        if pending.iter().any(|a| a.in_flight) {
-            let (_, first, _) = bus.notes_window().await?;
-            let mut settled: BTreeMap<_, _> = pending
-                .iter()
-                .filter(|a| a.in_flight)
-                .map(|a| (a.seat.clone(), 0))
-                .collect();
-            for (seat, floor) in &mut settled {
-                // A seat without an inbox receives retained unicast on first use.
-                *floor = bus.inbox_settled_through(seat).await?.unwrap_or(0);
-            }
-            pending.retain(|a| !a.in_flight || (a.seq >= first && a.seq > settled[&a.seat]));
-        }
+        let mut queued = lifecycle::reservations(bus, hosts, pending, stream).await?;
         let trees = bus.trees_strict().await?;
         let mut live = Vec::new();
         for t in trees
@@ -233,29 +225,10 @@ impl Work {
             .filter(|t| crate::state::current_trees(&trees, &t.task.repo, t.task.issue).contains(t))
             .cloned()
             .collect();
-        pending.retain(|a| {
-            !live.iter().any(|t| {
-                t.task == a.task
-                    && (t.seat == a.seat
-                        || t.handoff_seq.max(t.seq).is_some_and(|seq| seq >= a.seq))
-            })
-        });
-        let mut queued = Vec::new();
-        for a in pending.iter().filter(|a| implementor(hosts, &a.seat)) {
-            if bus
-                .ended_get(&a.seat, &a.task)
-                .await?
-                .is_none_or(|end| end.seq < a.seq)
-            {
-                queued.push(a.clone());
-            }
-        }
-        // Retire ended assignments from the cursor as well as this observation.
-        pending.retain(|a| {
-            !implementor(hosts, &a.seat)
-                || queued
-                    .iter()
-                    .any(|q| q.seq == a.seq && q.seat == a.seat && q.task == a.task)
+        queued.retain(|a| {
+            !live
+                .iter()
+                .any(|t| t.task == a.task && t.handoff_seq.max(t.seq).unwrap_or(0) >= a.seq)
         });
         for seat in hosts
             .iter()
@@ -408,7 +381,8 @@ async fn reconcile_closed(
 /// Keep only the notes land check reads and outstanding reservations.
 #[derive(Default)]
 pub(crate) struct History {
-    restored_through: Option<u64>,
+    stream: String,
+    restored_through: u64,
     through: u64,
     pending: Vec<Assignment>,
     notes: Vec<StreamNote>,
@@ -428,20 +402,19 @@ impl History {
         let hosts = bus.hosts().await?;
         // Expiry invalidates admission policy, never proof of a reservation.
         // Replay retained review evidence in full, but fold only newer work.
-        if self.restored_through.is_none() {
-            let prior = bus
-                .state_get(KEY)
-                .await?
-                .map(|v| serde_json::from_str::<Snapshot>(&v.value))
-                .transpose()
-                .map_err(|_| crate::invalid("unreadable capacity checkpoint"))?
-                .unwrap_or_default();
-            self.pending = prior.pending;
-            self.restored_through = Some(prior.through);
+        let (stream, _) = bus.notes_tail().await?;
+        if self.stream != stream {
+            let (pending, restored_through) = lifecycle::restore(bus, &stream).await?;
+            *self = Self {
+                stream,
+                pending,
+                restored_through,
+                ..Default::default()
+            };
         }
         while let (page, Some(last)) = bus.read_note_history_page(self.through + 1, 1000).await? {
             for n in page {
-                if n.seq > self.restored_through.unwrap_or_default() {
+                if n.seq > self.restored_through {
                     fold(&mut self.pending, n.seq, &n.note);
                 }
                 if s.is_review_inbox(&n.note.recipient)
@@ -453,7 +426,7 @@ impl History {
             }
             self.through = last;
         }
-        self.through = self.through.max(self.restored_through.unwrap_or_default());
+        self.through = self.through.max(self.restored_through);
         // Bound the cache by the same retention as the notes stream.
         self.notes.retain(|n| {
             hgl_ai_proto::parse_stamp(&n.note.created_at).is_some_and(|at| {
@@ -461,8 +434,9 @@ impl History {
                     <= hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64
             })
         });
-        let mut work = Work::read(bus, &hosts, &mut self.pending).await?;
+        let mut work = Work::read(bus, &hosts, &self.pending, &self.stream).await?;
         let mut snapshot = Snapshot {
+            stream: self.stream.clone(),
             feature_intake: s.feature_intake,
             observed,
             cadence_secs: cadence.as_secs(),
@@ -551,6 +525,7 @@ impl History {
             }
         }
         snapshot.pending = work.reservations();
+        lifecycle::check_stream(bus, &self.stream).await?;
         // An admitted tree may disappear before the next round. Its original
         // inbox acknowledgement is not an end marker.
         self.pending.clone_from(&snapshot.pending);
@@ -657,7 +632,7 @@ async fn observe_with_prior<F: Forge>(
 
     let before = snapshot.pending.clone();
     let delta = scan_notes(bus, s, hosts, &mut snapshot).await?;
-    let mut work = Work::read(bus, hosts, &mut snapshot.pending).await?;
+    let mut work = Work::read(bus, hosts, &snapshot.pending, &snapshot.stream).await?;
     let mut unavailable = Vec::new();
     let mut reviews = Reviews::default();
     let mut prior_tasks = BTreeMap::new();
@@ -759,7 +734,7 @@ async fn reconcile_notes(
     // tree disappears. Only a matching end or closure retires a reservation.
     snapshot.pending = work.reservations();
     let delta = scan_notes(bus, s, hosts, snapshot).await?;
-    *work = Work::read(bus, hosts, &mut snapshot.pending).await?;
+    *work = Work::read(bus, hosts, &snapshot.pending, &snapshot.stream).await?;
     for (name, row) in &mut snapshot.repos {
         let Some(prior) = prior_tasks.get_mut(name) else {
             continue;
@@ -1000,11 +975,20 @@ pub(crate) fn check_limit(
 }
 
 async fn current_snapshot(bus: &Bus) -> Result<Snapshot> {
-    Ok(bus
+    let (stream, _) = bus.notes_tail().await?;
+    let start = lifecycle::created(&stream)?;
+    let mut snapshot = bus
         .state_get(KEY)
         .await?
+        .filter(|v| v.created_nanos >= start)
         .and_then(|v| Snapshot::read(&v.value, UtcClock.now_secs()))
-        .unwrap_or_default())
+        .filter(|s| s.stream.is_empty() || s.stream == stream)
+        .unwrap_or_default();
+    if snapshot.stream.is_empty() {
+        snapshot.stream = stream;
+        snapshot.through = 0;
+    }
+    Ok(snapshot)
 }
 
 fn policy_refusal(s: &Settings, snapshot: &Snapshot, repo: &str, fix: bool) -> Option<String> {
@@ -1093,9 +1077,10 @@ impl Dispatch<'_> {
         )
         .await?;
         let result = async {
-            let hosts = self.bus.hosts().await?;
+            let (stream, _) = self.bus.notes_tail().await?;
+            let mut hosts = self.bus.hosts().await?;
             let forge_for = self.adapters();
-            let preflight = Box::pin(assignment(
+            let mut preflight = Box::pin(assignment(
                 &forge_for,
                 self.bus,
                 self.settings,
@@ -1110,12 +1095,12 @@ impl Dispatch<'_> {
             if let Some(reason) = recheck.await? {
                 return Ok(Admission::Refused(reason));
             }
-            if let Preflight::Pending(mut check) = preflight {
+            let overrides = (over_cap, second_task);
+            if let Preflight::Pending(check) = &mut preflight {
                 check
                     .reviews
                     .confirm(&forge_for, &mut check.state.snapshot)
                     .await?;
-                let overrides = (over_cap, second_task);
                 if let Err(why) = check
                     .state
                     .recheck_and_admit(&forge_for, self.bus, self.settings, &hosts, note, overrides)
@@ -1123,9 +1108,42 @@ impl Dispatch<'_> {
                 {
                     return Ok(Admission::Refused(refused(why)));
                 }
-                if let Some(reason) = hub_gates.await? {
-                    return Ok(Admission::Refused(reason));
+            }
+            if let Some(reason) = hub_gates.await? {
+                return Ok(Admission::Refused(reason));
+            }
+            if let Preflight::Resend(previous) = &preflight {
+                // The bridge can end the reservation while the gates run.
+                // Re-enter normal admission on release. Never transfer the
+                // exemption to a replacement with the same seat and task.
+                hosts = self.bus.hosts().await?;
+                let mut current = Box::pin(assignment(
+                    &forge_for,
+                    self.bus,
+                    self.settings,
+                    &hosts,
+                    note,
+                    over_cap,
+                ))
+                .await?;
+                match &mut current {
+                    Preflight::Resend(now) if now == previous => {}
+                    Preflight::Pending(check) => {
+                        check
+                            .reviews
+                            .confirm(&forge_for, &mut check.state.snapshot)
+                            .await?;
+                    }
+                    Preflight::Refused(why) => return Ok(Admission::Refused(refused(why.clone()))),
+                    _ => {
+                        return Ok(Admission::Refused(refused(
+                            "assignment reservation changed".into(),
+                        )));
+                    }
                 }
+                preflight = current;
+            }
+            if let Preflight::Pending(check) = &mut preflight {
                 if let Err(why) = check
                     .state
                     .recheck_and_admit(&forge_for, self.bus, self.settings, &hosts, note, overrides)
@@ -1142,19 +1160,14 @@ impl Dispatch<'_> {
                 ) {
                     return Ok(Admission::Refused(refused(why)));
                 }
-            } else {
-                if let Some(reason) = hub_gates.await? {
-                    return Ok(Admission::Refused(reason));
-                }
-                if !reasons.is_empty() {
-                    let repo = repo_key(note.repo.as_deref().unwrap_or_default());
-                    let (snapshot, _, _) =
-                        observe(&forge_for, self.bus, self.settings, &hosts, &repo).await?;
-                    if let Some(why) =
-                        confirm_targets(&forge_for, &snapshot, &repo, over_cap, second_task).await?
-                    {
-                        return Ok(Admission::Refused(refused(why)));
-                    }
+            } else if !reasons.is_empty() {
+                let repo = repo_key(note.repo.as_deref().unwrap_or_default());
+                let (snapshot, _, _) =
+                    observe(&forge_for, self.bus, self.settings, &hosts, &repo).await?;
+                if let Some(why) =
+                    confirm_targets(&forge_for, &snapshot, &repo, over_cap, second_task).await?
+                {
+                    return Ok(Admission::Refused(refused(why)));
                 }
             }
             if !reasons.is_empty() {
@@ -1169,6 +1182,17 @@ impl Dispatch<'_> {
                         reasons
                     ))
                     .await?;
+            }
+            lifecycle::check_stream(self.bus, &stream).await?;
+            if let Preflight::Resend(reservation) = preflight
+                && let Some(task) = note.task()
+                && let Some((end, at)) = self.bus.ended_marker(&note.recipient, &task).await?
+                && at >= lifecycle::created(&stream)?
+                && end >= reservation.seq()
+            {
+                return Ok(Admission::Refused(refused(
+                    "assignment ended during resend".into(),
+                )));
             }
             lock.confirm("assign").await?;
             publish.await
@@ -1292,7 +1316,24 @@ fn override_reasons(over_cap: Option<&str>, second_task: Option<&str>) -> Result
 enum Preflight {
     Refused(String),
     Exempt,
+    Resend(Reservation),
     Pending(Box<Pending>),
+}
+
+#[derive(PartialEq)]
+enum Reservation {
+    Tree(String, String, Option<u64>),
+    Turn(String, Option<u64>),
+    Delivery(u64),
+}
+
+impl Reservation {
+    fn seq(&self) -> u64 {
+        match self {
+            Self::Tree(_, _, seq) | Self::Turn(_, seq) => seq.unwrap_or_default(),
+            Self::Delivery(seq) => *seq,
+        }
+    }
 }
 
 struct Pending {
@@ -1444,7 +1485,38 @@ async fn assignment<F: Forge>(
             task.repo, task.issue
         )));
     }
-    if !held.is_empty() || !implementor(hosts, &note.recipient) {
+    if !held.is_empty() {
+        if let Some(t) = trees
+            .iter()
+            .filter(|t| {
+                !t.review
+                    && t.seat == note.recipient
+                    && t.task.issue == task.issue
+                    && t.task.repo.eq_ignore_ascii_case(&task.repo)
+            })
+            .max_by_key(|t| t.handoff_seq.max(t.seq))
+        {
+            return Ok(Preflight::Resend(Reservation::Tree(
+                t.key(),
+                t.created_at.clone(),
+                t.handoff_seq.max(t.seq),
+            )));
+        }
+        if let Some(turn) = hosts
+            .iter()
+            .flat_map(|h| &h.seats)
+            .filter(|s| s.seat == note.recipient)
+            .filter_map(|s| s.turn.as_ref())
+            .find(|t| !t.review && t.task.as_ref() == Some(&task))
+        {
+            return Ok(Preflight::Resend(Reservation::Turn(
+                turn.started_at.clone(),
+                turn.through,
+            )));
+        }
+        return Ok(Preflight::Refused("assignment reservation changed".into()));
+    }
+    if !implementor(hosts, &note.recipient) {
         return Ok(Preflight::Exempt);
     }
     let repo = repo_key(&task.repo);
@@ -1457,7 +1529,7 @@ async fn assignment<F: Forge>(
         .find(|a| a.task.issue == task.issue && a.task.repo == repo)
     {
         return Ok(if a.seat == note.recipient {
-            Preflight::Exempt
+            Preflight::Resend(Reservation::Delivery(a.seq))
         } else {
             Preflight::Refused(format!(
                 "task {repo}#{} is already held by {}",

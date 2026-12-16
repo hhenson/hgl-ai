@@ -309,24 +309,47 @@ impl Bus {
     /// The end of `task` for `seat` recorded in `HGL_ENDED`, if any (within the bucket's
     /// `max_age`).
     pub async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<EndedRecord>> {
-        self.end_record(ended_key(seat, task)).await
+        Ok(self
+            .end_record(ended_key(seat, task))
+            .await?
+            .map(|(r, _)| r))
+    }
+
+    /// Sequence and broker write time, for readers reconciling recreated notes streams.
+    pub async fn ended_marker(&self, seat: &Seat, task: &TaskKey) -> Result<Option<(u64, i128)>> {
+        Ok(self
+            .end_record(ended_key(seat, task))
+            .await?
+            .map(|(r, at)| (r.seq, at)))
     }
 
     /// Latest clean assignment, independent of the host and its tree. Task
     /// end keys always end in a numeric issue, so the namespaces are disjoint.
     pub async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
         Ok(self
-            .end_record(format!("{}.assign", ended_key(seat, task)))
+            .assign_done_marker(seat, task)
             .await?
-            .map(|r| r.seq))
+            .map(|(seq, _)| seq))
     }
 
-    async fn end_record(&self, key: String) -> Result<Option<EndedRecord>> {
+    /// As for `ended_marker`, but for a completed assignment.
+    pub async fn assign_done_marker(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+    ) -> Result<Option<(u64, i128)>> {
+        Ok(self
+            .end_record(format!("{}.assign", ended_key(seat, task)))
+            .await?
+            .map(|(r, at)| (r.seq, at)))
+    }
+
+    async fn end_record(&self, key: String) -> Result<Option<(EndedRecord, i128)>> {
         check_kv_key(&key)?;
         let store = self.store(&self.ended, KV_ENDED).await?;
         match live_entry(store, &key).await? {
             Some(e) => serde_json::from_slice(&e.value)
-                .map(Some)
+                .map(|record| Some((record, e.created.unix_timestamp_nanos())))
                 .map_err(|e| nats(&format!("reading ended task {key}"), e)),
             None => Ok(None),
         }
@@ -361,8 +384,17 @@ impl Bus {
             let held = entry
                 .as_ref()
                 .and_then(|e| serde_json::from_slice::<EndedRecord>(&e.value).ok());
-            if let Some(h) = held.filter(|h| h.seq >= seq) {
-                return Ok(h.seq);
+            if let (Some(h), Some(e)) = (held.filter(|h| h.seq >= seq), &entry) {
+                // Recreating HGL_NOTES restarts its numbering. A marker from
+                // before creation cannot supersede a lower sequence now.
+                let (stream, _) = self.notes_tail().await?;
+                if e.created.unix_timestamp_nanos()
+                    >= stream
+                        .parse::<i128>()
+                        .map_err(|_| BusError::Nats("invalid notes stream identity".into()))?
+                {
+                    return Ok(h.seq);
+                }
             }
             let done = match &entry {
                 Some(e) => store

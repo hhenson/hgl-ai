@@ -30,6 +30,9 @@ pub struct Snapshot {
     pub feature_intake: bool,
     pub observed: i64,
     pub cadence_secs: u64,
+    /// HGL_NOTES creation time from the broker. A cursor only applies to this stream.
+    #[serde(default)]
+    pub stream: String,
     /// Notes folded through this stream sequence. Dispatch adds the tail under a lease.
     pub through: u64,
     /// Reservations at the cursor, including active trees and turns. Dispatch
