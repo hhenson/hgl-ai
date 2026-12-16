@@ -1,0 +1,59 @@
+|`inspect`|`/srv/table directory/private filename`|
+|`cat`|`/srv/table/private/file`|
+|`inspect`|/srv/table-private/file|
+|`inspect`|--dir=/srv/table-keyed/file|
+|`inspect`|/srv/table directory/plain filename|
+--dir="/srv/table-private/a|b"
+`--dir="/srv/table-private/c|d"`
+|`inspect`|--verbose /srv/table-input/private --out=/srv/table-output/private|
+|`inspect`|--in=/srv/table-input/private --dry-run --out=/srv/table-output/private|
+|`inspect`|--dir=/srv/table directory/keyed filename|
+|`inspect`|--in=/srv/private\ client/report --dry-run --out=/srv/out\ directory|
+|`inspect`|--dir=/srv/quarterly - private report.pdf|
+|`inspect`|/srv/Reports -2026/private draft.pdf|
+|`inspect`|--dir=/srv/Reports -2026/private draft.pdf|
+|`inspect`|curl --output=/srv/result -4 /srv/input|
+|args|--dir=/srv/Reports -2026.pdf|ok|
+/usr/bin/sort --reverse --unique /srv/input | wc -l
+/usr/bin/sort --reverse --unique /srv/compact/input|wc -l
+/srv/table directory/first|second|third
+/srv/Team Files/private.pdf|tool --dry-run|ok
+report|/srv/Team Files/private.pdf|ok
+/srv/Team Meeting Notes/private.pdf|ready|ok
+/usr/bin/grep TODO /srv/input|wc
+/usr/bin/cat /srv/input|wc -l
+/srv/root|--dir=/srv/Team Files/private.pdf|ok
+/usr/bin/grep TODO input|wc -l
+key|--dir=/srv/Team Files|ok
+/usr/bin/grep TODO draft.txt|wc -l
+> > dir | file
+> > ---|---
+> > /srv/Team Files/private.pdf | ok
+>	> dir | file
+>	> ---|---
+>	> /srv/Team Files/private.pdf | ok
+> dir | file
+> ---|---
+> report|--dir=/srv/Team Files/private.pdf
+> /srv/Team Files/private.pdf | ok
+|`inspect`|`tool --in=/srv/private\ client/report --dry-run --out=/srv/out\ directory`|
+|`inspect`|tool --in=/srv/input -- /srv/-draft|
+|`inspect`|/srv/table-private/name\|suffix file|
+date | path | status
+--- | --- | ---
+/srv/table directory/first|second|third
+name | dir
+--- | ---
+report | --dir=/srv/Team Files/private.pdf
+single | dir
+--- | ---
+--dir=/srv/Team Files/single.pdf
+| rows | --dir=/srv/Team Files/next.pdf |
+## Commands
+/usr/bin/sort --reverse /srv/input|wc -l
+tab | dir
+--- | ---
+##	Commands
+/usr/bin/sort --stable /srv/tab/input|wc -l
+## draft | /srv/Team Files/private.pdf
+--- | ---

@@ -65,8 +65,15 @@ pub enum SdkAuthority {
     Active(Box<Recipe>),
 }
 
+#[derive(Debug, Clone)]
+pub struct CxxOrigin {
+    pub url: String,
+    pub active: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    pub cxx_origin: Option<CxxOrigin>,
     pub sdk_authority: SdkAuthority,
     /// Resource policy supplied by a native builder lane.
     pub admission: Option<BuildAdmission>,
@@ -77,6 +84,8 @@ pub struct Options {
     /// A gate build: its result is a verdict, so the executor's gate preflight runs first,
     /// whatever chose its steps (a full verdict runs every step, hgl-ai#1073).
     pub gate: bool,
+    /// A build run retrying a failed gate needs each selected step's whole suite.
+    pub gate_rerun: bool,
     /// Environment of every step, before the recipe's (the caller's build variables).
     pub env: Vec<(String, String)>,
     /// Cargo paths selected by the caller, independently of the recipe environment.
@@ -85,6 +94,12 @@ pub struct Options {
     pub git_urls: BTreeMap<String, String>,
     /// Where the step logs and artifacts go (a local directory).
     pub log_dir: PathBuf,
+}
+
+impl Options {
+    fn tracks_profiles(&self) -> bool {
+        self.admission.as_ref().is_some_and(|a| a.host.profiling())
+    }
 }
 
 /// Resolve each declared repository through the builder's checkout configuration.
@@ -576,7 +591,7 @@ fn drive_at_width<const WIDTH: usize>(
         recipe.named_patterns().as_deref(),
     );
     // A gate step always runs its whole suite (hgl-ai#1698).
-    let changed = if opts.gate {
+    let changed = if opts.gate || opts.gate_rerun {
         BTreeMap::new()
     } else {
         selection::changed_paths(exec, ws, &planned, &opts.trigger)
@@ -693,7 +708,7 @@ fn drive_at_width<const WIDTH: usize>(
     if runs_a_step
         && !cancel.is_cancelled()
         && meta.builder_job
-        && opts.gate
+        && (opts.gate || opts.gate_rerun)
         && let Some(why) = exec.gate_preflight(ws, &log_dir.join("cargo-preflight.log"), cancel)
     {
         return Driven {
@@ -752,7 +767,19 @@ fn drive_at_width<const WIDTH: usize>(
             }
         }
     }
+    let selected: Vec<_> = planned
+        .iter()
+        .filter_map(|(step, plan)| {
+            (!plan.is_skipped() && step.cxx_cache.is_some()).then_some(step.name.as_str())
+        })
+        .collect();
+    let origin = opts
+        .cxx_origin
+        .as_ref()
+        .filter(|_| !cxx_tools.is_empty() && !cancel.is_cancelled());
+    let store = origin.and_then(|o| exec.cxx_store(ws, &recipe.repo, &o.url, cancel));
     let context = StepContext {
+        seed: store.as_ref().and_then(|s| s.seed.as_ref()),
         cxx_tools,
         started,
         selected_sdk,
@@ -769,7 +796,27 @@ fn drive_at_width<const WIDTH: usize>(
         cargo_root,
         scratch_root,
     };
-    schedule::run(&context, planned, s, started, cancel, progress, WIDTH)
+    let driven = schedule::run(&context, planned, s, started, cancel, progress, WIDTH);
+    // Still under the build slot lease. Every selected cache step must
+    // actually have passed, including those skipped after a failure.
+    if let Some(tree) = context.tree
+        && let Some(store) = store
+        && origin.is_some_and(|o| o.active)
+        && !meta.worktree
+        && !driven.unreachable
+        && !cancel.is_cancelled()
+        && selected.iter().all(|name| {
+            driven
+                .summary
+                .steps
+                .iter()
+                .any(|s| s.name == *name && s.status == hgl_ai_proto::build::StepStatus::Pass)
+        })
+        && let Err(error) = store.publish(ws, &tree, opts.tracks_profiles())
+    {
+        tracing::warn!(%error, "skipping C++ cache candidate");
+    }
+    driven
 }
 
 #[cfg(test)]

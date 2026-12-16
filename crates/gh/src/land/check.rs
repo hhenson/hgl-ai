@@ -19,6 +19,7 @@ use serde::Serialize;
 use super::queue::{self, LandAsk};
 use crate::builds::{LandingTrees, Requests, VerdictState};
 use crate::forge::{ChangedPath, CheckRun, Forge, LandPull};
+use crate::gate::order::Preference;
 use crate::gate::signoff::{self, SignoffNeed};
 use crate::gate::{RECEIPT_CARRY_REPO, carry, generated, owner_questions, policy, stack};
 use crate::land::history::{self, Prediction};
@@ -134,6 +135,14 @@ pub struct Report {
 }
 
 impl Report {
+    /// The delegated path already has an ask (item 8). Require the same
+    /// seven checks as the batch rule and the batch decision itself.
+    pub(super) fn ready_for_ask(&self) -> bool {
+        self.lines.len() == NAMES.len()
+            && ready_items(&self.lines, true)
+            && self.lines[8].status == Status::Holds
+    }
+
     pub fn text(&self) -> String {
         let mut out = self.summary.clone();
         for line in &self.lines {
@@ -457,6 +466,8 @@ pub struct Threads {
 pub struct Rest {
     /// The tier label check; `None`: the repository and branch are not tiered.
     pub tier: Option<Read<LandingTier>>,
+    /// The train explicitly withdrew this head and has not readmitted it.
+    pub dropped: bool,
     /// An open pull request this one is stacked on and that has not landed.
     pub predecessor: Read<Option<u64>>,
     /// The hosted checks at the head.
@@ -477,6 +488,7 @@ impl Default for Rest {
     fn default() -> Rest {
         Rest {
             tier: None,
+            dropped: false,
             predecessor: Ok(None),
             checks: Ok(Vec::new()),
         }
@@ -654,7 +666,11 @@ fn provenance(source: &str, head: &str) -> String {
 }
 
 fn pull_line(f: &Facts) -> Line {
-    let p = match &f.pull {
+    pull_status(&f.pull, f.asked.as_deref())
+}
+
+fn pull_status(pull: &Read<LandPull>, asked: Option<&str>) -> Line {
+    let p = match pull {
         Ok(p) => p,
         Err(e) => return Line::new(1, Status::Missing, format!("not read: {e}")),
     };
@@ -670,8 +686,8 @@ fn pull_line(f: &Facts) -> Line {
     if p.base != "main" {
         why.push(format!("targets {}", p.base));
     }
-    if let Some(asked) = &f.asked
-        && *asked != p.head
+    if let Some(asked) = asked
+        && asked != p.head
     {
         why.push(format!("head moved: it is {}, not {asked}", p.head));
     }
@@ -1105,13 +1121,33 @@ fn verdicts_found(f: &Facts, main: &str, snapshot: &policy::Snapshot<'_>, out: &
             detail.map(|d| format!(": {d}")).unwrap_or_default()
         ));
     }
-    let passed = builds
-        .passes
-        .into_iter()
-        .map(|(name, v)| format!("{name} pass {v}"))
-        .collect::<Vec<_>>();
-    out.held
-        .push(format!("on main {main}: {}", passed.join("; ")));
+    // Put every platform's evidence before optional details in the bounded line.
+    let mut ids = Vec::new();
+    let mut details = Vec::new();
+    for (name, raw) in builds.passes {
+        let mut evidence = format!("{name} pass");
+        if let Some(v) = hgl_ai_proto::build::VerdictValue::parse(raw)
+            && let Some(id) = v.id
+        {
+            evidence.push_str(&format!(" {id}"));
+            let mut reason = v.reason.as_deref().unwrap_or_default();
+            if let Some(prior) = reason.strip_prefix("supersedes ") {
+                let (failed, rest) = prior.split_once(", ").unwrap_or((prior, ""));
+                if hgl_ai_proto::build::check_build_id(failed).is_ok() {
+                    evidence.push_str(&format!(" supersedes {failed}"));
+                    reason = rest;
+                }
+            }
+            if !reason.is_empty() {
+                details.push(format!("{name} {reason}"));
+            }
+        } else {
+            details.push(format!("{name} {raw}"));
+        }
+        ids.push(evidence);
+    }
+    ids.extend(details);
+    out.held.push(format!("on main {main}: {}", ids.join("; ")));
 }
 
 /// The tier label and the stack, as [`crate::gate::decide`] judges them.
@@ -1130,6 +1166,10 @@ fn tier_and_stack_found(f: &Facts, out: &mut Found) {
         Some(Ok(LandingTier::Moved)) => out
             .missing
             .push("the pull request or main moved while the tier was read".into()),
+    }
+    if f.rest.dropped {
+        out.missing
+            .push("dropped from the train at this head".into());
     }
     match &f.rest.predecessor {
         Err(e) => out.missing.push(format!("stack not read: {e}")),
@@ -1210,10 +1250,18 @@ fn merges_line(f: &Facts) -> Line {
 }
 
 fn holds_line(f: &Facts, shared: &Shared) -> Line {
+    holds_status(&f.pull, &f.owner_question, shared)
+}
+
+fn holds_status(
+    pull: &Read<LandPull>,
+    owner_question: &Read<Option<String>>,
+    shared: &Shared,
+) -> Line {
     let mut fails = Vec::new();
     let mut missing = Vec::new();
     let mut held = Vec::new();
-    match &f.pull {
+    match pull {
         Err(_) => missing.push("labels and author not read".to_string()),
         Ok(p) => {
             for label in &p.labels {
@@ -1237,7 +1285,7 @@ fn holds_line(f: &Facts, shared: &Shared) -> Line {
     }
     // The gate's owner-question scope: the pull request, its closing and registered task
     // issues, and the hub's open owner questions.
-    match &f.owner_question {
+    match owner_question {
         Err(e) => missing.push(format!("owner-question scope not read: {e}")),
         Ok(Some(why)) => fails.push(why.clone()),
         Ok(None) => {}
@@ -1661,6 +1709,7 @@ impl FactsScope {
 
 /// Everything about one pull request but the shared reads.
 struct Gather<'a, F> {
+    preference: &'a Preference,
     forge: &'a F,
     s: &'a Settings,
     bus: &'a Bus,
@@ -2003,22 +2052,7 @@ impl<F: Forge> Gather<'_, F> {
 
     /// With the owner bar, the gate's owner-question check over its whole scope.
     async fn owner_question(&self, pull: &Read<LandPull>) -> Read<Option<String>> {
-        if !self.rules.owner_bar {
-            return Ok(None);
-        }
-        let p = pull.as_ref().map_err(Clone::clone)?;
-        owner_questions::check(
-            self.forge,
-            self.s,
-            Some(self.bus),
-            self.repo,
-            &gate_pr(p),
-            &self.rules.owner_question_labels,
-            None,
-        )
-        .await
-        .map(|q| q.map(|q| q.reason().to_owned()))
-        .map_err(|e| reason(&e))
+        read_question(self.forge, self.s, self.bus, self.repo, &self.rules, pull).await
     }
 
     /// The tier label, the stack and the hosted checks at the head on `main`.
@@ -2038,9 +2072,11 @@ impl<F: Forge> Gather<'_, F> {
         };
         let predecessor = match &at {
             Err(e) => Err(e.clone()),
-            Ok((main, head)) => stack::predecessor(self.forge, self.repo, pr, head, main, None)
-                .await
-                .map_err(|e| reason(&e)),
+            Ok((main, head)) => {
+                stack::predecessor(self.forge, self.repo, pr, head, main, None, self.preference)
+                    .await
+                    .map_err(|e| reason(&e))
+            }
         };
         let tier = match (pull, &at) {
             (Ok(p), _) if !policy::tiered(self.repo, &p.branch) => None,
@@ -2061,6 +2097,7 @@ impl<F: Forge> Gather<'_, F> {
         };
         Rest {
             tier,
+            dropped: head.is_some_and(|h| self.preference.dropped(pr, h)),
             predecessor,
             checks,
         }
@@ -2176,6 +2213,7 @@ pub(crate) async fn current_facts(
     let rules = s.gate_rules(repo);
     let shared = capacity_rules(s, repo, &rules);
     let gather = Gather {
+        preference: &Preference::for_gate(bus, repo, s.train_allowed(repo)).await?,
         forge,
         s,
         bus,
@@ -2236,6 +2274,7 @@ pub(crate) async fn round_facts(
     commits.dedup();
     let git = cache.prepare(forge, s, repo, commits.clone()).await;
     let gather = Gather {
+        preference: &Preference::for_gate(bus, repo, s.train_allowed(repo)).await?,
         forge,
         s,
         bus,
@@ -2260,6 +2299,111 @@ pub(crate) async fn round_facts(
     Ok((shared, facts))
 }
 
+async fn read_question<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    rules: &crate::GateRules,
+    pull: &Read<LandPull>,
+) -> Read<Option<String>> {
+    if !rules.owner_bar {
+        return Ok(None);
+    }
+    let p = pull.as_ref().map_err(Clone::clone)?;
+    owner_questions::check(
+        forge,
+        s,
+        Some(bus),
+        repo,
+        &gate_pr(p),
+        &rules.owner_question_labels,
+        None,
+    )
+    .await
+    .map(|q| q.map(|q| q.reason().to_owned()))
+    .map_err(|e| reason(&e))
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+pub(crate) mod dispatch_fixture {
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    tokio::task_local! {
+        pub(crate) static BEFORE_GUARD: Arc<Barrier>;
+        pub(crate) static BEFORE_HOLDS: Arc<Barrier>;
+        pub(crate) static AFTER_START_PUSH: Arc<Barrier>;
+        pub(crate) static BEFORE_PRIMARY_CONFIRMATION: Arc<Barrier>;
+    }
+
+    pub(crate) async fn pause(point: &'static tokio::task::LocalKey<Arc<Barrier>>) {
+        if let Ok(barrier) = point.try_with(Arc::clone) {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+    }
+}
+
+/// Repeat items 1 and 7 after staging, using the same label and host scope.
+pub(crate) async fn before_dispatch<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    guard: crate::guard::Guard<'_>,
+    target: &crate::forge::LandingTarget,
+    ask: super::service::CheckedAsk,
+    main: &str,
+    start_push: impl Future<Output = Result<()>> + Send,
+) -> Result<()> {
+    let bus = guard
+        .bus()
+        .ok_or_else(|| crate::invalid("missing Land ask hub"))?;
+    let forge = crate::forge::Guarded::new(forge, guard);
+    let repo = &target.repo;
+    let rules = s.gate_rules(repo);
+    let pull = Ok(forge.land_pull(repo, target.number).await?);
+    let question = read_question(&forge, s, bus, repo, &rules, &pull).await;
+    let confirmed = ask
+        .confirm(s, bus, repo, target.number, &target.head, main)
+        .await?;
+    let hosts = bus.hosts().await?;
+    #[cfg(all(test, feature = "integration-tests"))]
+    dispatch_fixture::pause(&dispatch_fixture::BEFORE_GUARD).await;
+    guard.check("dispatching the checked Land ask").await?;
+
+    // The scoped hold read is the dispatch decision. Bracket it with the
+    // replay and its unchanged stream and tail so the ask was current at
+    // that same read. Confirm continuous ownership across both reads.
+    #[cfg(all(test, feature = "integration-tests"))]
+    dispatch_fixture::pause(&dispatch_fixture::BEFORE_HOLDS).await;
+    // Losing the lease during preflight must leave proof of staging alone.
+    // Cross the durable submission boundary before the final hold and Notes
+    // reads so a change during the write still stops the push.
+    guard
+        .confirm_lock("recording the primary push attempt")
+        .await?;
+    start_push.await?;
+    #[cfg(all(test, feature = "integration-tests"))]
+    dispatch_fixture::pause(&dispatch_fixture::AFTER_START_PUSH).await;
+    guard.check("dispatching the checked Land ask").await?;
+    let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
+    let (stream, first, last) = bus.notes_window().await?;
+    if (stream, last) != confirmed || !(first..=last).contains(&ask.seq) {
+        return Err(Error::LandingStopped(
+            "Notes changed before dispatch".into(),
+        ));
+    }
+    for line in [
+        pull_status(&pull, Some(&target.head)),
+        holds_status(&pull, &question, &shared),
+    ] {
+        if line.status != Status::Holds {
+            return Err(Error::LandingStopped(line.text()));
+        }
+    }
+    guard.confirm_lock("dispatching the checked Land ask").await
+}
+
 async fn shared_facts(
     bus: &Bus,
     s: &Settings,
@@ -2268,8 +2412,8 @@ async fn shared_facts(
     hosts: &[HostRecord],
     asks: Vec<LandAsk>,
 ) -> Result<Shared> {
-    let holds = bus.state_get(dispatch_hold::KEY).await?.map(|e| e.value);
     let mode = bus.state_get("mode").await?.map(|e| e.value);
+    let holds = bus.state_get(dispatch_hold::KEY).await?.map(|e| e.value);
     Ok(Shared {
         owner: s.owner.clone(),
         controller: s.controller.clone(),
@@ -2361,7 +2505,16 @@ pub(crate) async fn record_ask_review_at(
                             == Some(policy::Model::Sol)
                 })
     {
-        let report = Box::pin(check_with_asks(forge, s, bus, repo, *pr, Some(head), asks)).await?;
+        let (report, _) = Box::pin(check_with_asks(
+            forge,
+            s,
+            bus,
+            repo,
+            *pr,
+            Some(head),
+            (asks, None),
+        ))
+        .await?;
         if let Some(base) = base
             && report.main.as_ref() != Some(&base)
         {
@@ -2398,12 +2551,29 @@ pub async fn check<F: Forge>(
     pr: u64,
     asked: Option<&str>,
 ) -> Result<Report> {
+    Ok(read_report(forge, s, bus, repo, pr, asked, None).await?.0)
+}
+
+// The command prints missing reads. An unattended pass also needs to tell
+// an unavailable input from a verdict that has not arrived yet.
+pub(super) async fn read_report<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    asked: Option<&str>,
+    trigger: Option<(&LandAsk, LandPull)>,
+) -> Result<(Report, Option<&'static str>)> {
     if let Some(asked) = asked {
         check_head(asked)
             .map_err(|_| Error::Invalid("HEAD must be a full 40-hex commit".into()))?;
     }
-    let asks = queue::history(bus, s).await?;
-    Box::pin(check_with_asks(forge, s, bus, repo, pr, asked, asks)).await
+    let inputs = match trigger {
+        Some((ask, pull)) => (vec![ask.clone()], Some(pull)),
+        None => (queue::history(bus, s).await?, None),
+    };
+    Box::pin(check_with_asks(forge, s, bus, repo, pr, asked, inputs)).await
 }
 
 async fn check_with_asks(
@@ -2413,13 +2583,56 @@ async fn check_with_asks(
     repo: &str,
     pr: u64,
     asked: Option<&str>,
-    asks: Vec<LandAsk>,
-) -> Result<Report> {
+    inputs: (Vec<LandAsk>, Option<LandPull>),
+) -> Result<(Report, Option<&'static str>)> {
+    // A target and its peers must never be judged under different orders.
+    // Retry a concurrent edit once, then fail closed under continued churn.
+    let train = s.train_allowed(repo);
+    let mut preference = Preference::for_gate(bus, repo, train).await?;
+    for _ in 0..2 {
+        let report = Box::pin(scan(
+            forge,
+            s,
+            bus,
+            repo,
+            pr,
+            asked,
+            inputs.clone(),
+            &preference,
+        ))
+        .await?;
+        let current = Preference::for_gate(bus, repo, train).await?;
+        if current == preference {
+            return Ok(report);
+        }
+        preference = current;
+    }
+    Err(Error::Locked(format!(
+        "{repo}: landing order changed during land check"
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scan(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    asked: Option<&str>,
+    (asks, target): (Vec<LandAsk>, Option<LandPull>),
+    preference: &Preference,
+) -> Result<(Report, Option<&'static str>)> {
     let asked = asked.map(str::to_ascii_lowercase);
     let rules = s.gate_rules(repo);
     let hosts = bus.hosts().await?;
     let shared = shared_facts(bus, s, repo, &rules, &hosts, asks).await?;
-    let target = forge.land_pull(repo, pr).await?;
+    // Reuse the service's acknowledgement read. A second pull read here
+    // could misclassify a late merge as a refusal and lose recovery.
+    let target = match target {
+        Some(pull) => pull,
+        None => forge.land_pull(repo, pr).await?,
+    };
     let open = forge.open_pr_heads(repo).await.map_err(|e| reason(&e));
     let evidence = read_evidence(bus, s, &Seats::from_hosts(&hosts)).await?;
 
@@ -2459,6 +2672,7 @@ async fn check_with_asks(
         }
     };
     let gather = Gather {
+        preference,
         forge,
         s,
         bus,
@@ -2491,7 +2705,43 @@ async fn check_with_asks(
             Ok(others)
         }
     };
-    Ok(report(&facts, &others, &shared))
+    let unread = std::iter::once(&facts)
+        .chain(others.iter().flatten())
+        .find_map(|f| {
+            if f.main.is_err()
+                || f.merges.is_err()
+                || f.changes.is_err()
+                || f.carry.is_err()
+                || f.review_chain.is_err()
+                || f.same_patch.is_err()
+            {
+                Some("forge Git")
+            } else if f.pull.is_err()
+                || f.threads.is_err()
+                || f.comparison.is_err()
+                || f.rest.predecessor.is_err()
+                || f.rest.checks.is_err()
+                || matches!(f.rest.tier, Some(Err(_)))
+            {
+                Some("forge")
+            } else if f.verdicts.is_err()
+                || f.owner_question.is_err()
+                || matches!(
+                    &f.review_chain,
+                    Ok(Some(ReviewChain {
+                        generated: Some((_, Err(_))),
+                        ..
+                    }))
+                )
+            {
+                Some("hub or forge")
+            } else {
+                None
+            }
+        })
+        .or_else(|| others.is_err().then_some("forge pull list"))
+        .or_else(|| shared.holds.is_err().then_some("hub"));
+    Ok((report(&facts, &others, &shared), unread))
 }
 
 #[cfg(test)]

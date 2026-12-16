@@ -43,6 +43,16 @@ const MAX_MERGE_ONLY_COMMITS: usize = 64;
 /// (hgl-ai#1769); a receipt may name any of them.
 pub fn redirect(g: &Github, note: &mut Note, review_tasks: &[TaskKey]) -> Result<()> {
     let to_controller = note.recipient.as_str() == g.controller;
+    let ready_coordinator = if note.kind == Kind::Ready
+        && note
+            .repo
+            .as_deref()
+            .is_some_and(|repo| g.routes_notes(repo))
+    {
+        Some(g.routing_coordinator()?)
+    } else {
+        None
+    };
     let receipt = if note.kind == Kind::Receipt {
         let receipt = state::validate_receipt(&g.owner, note)?;
         if let Some(task) = review_tasks.first() {
@@ -101,10 +111,13 @@ pub fn redirect(g: &Github, note: &mut Note, review_tasks: &[TaskKey]) -> Result
     // Both addresses take the same route after receipt normalization. Check the
     // controller envelope even when the draft already named the coordinator.
     routed.recipient = Seat::new(&g.controller)?;
-    let seat = g.review_destination(
-        routed.repo.as_deref().unwrap_or_default(),
-        &routed.recipient,
-    )?;
+    let seat = match ready_coordinator {
+        Some(seat) => seat,
+        None => g.review_destination(
+            routed.repo.as_deref().unwrap_or_default(),
+            &routed.recipient,
+        )?,
+    };
     if seat != routed.recipient {
         check_note(&routed)?;
         routed.recipient = seat;

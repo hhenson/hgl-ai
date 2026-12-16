@@ -8,6 +8,7 @@
 pub(crate) mod fetch;
 pub mod launch;
 pub mod local;
+pub use local::ccache::CxxStore;
 pub mod record;
 pub use hgl_ai_cap::remote_helper;
 pub(crate) mod remote_owner;
@@ -266,6 +267,8 @@ pub enum Prep {
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
+    /// Read-only grant selected by the supervisor, independent of recipe variables.
+    pub cxx_seed: Option<PathBuf>,
     /// Apply the kill limit to the recorded step slice and its nested scopes.
     pub limit_slice: bool,
     /// Verify and drain the per-step macOS profile before releasing the permit.
@@ -316,10 +319,17 @@ pub struct StepRun {
     pub error: Option<String>,
 }
 
+/// One observation of the verified installations and the ability to add more.
+#[derive(Debug, Clone)]
+pub struct HgraphInventory {
+    pub commits: std::collections::BTreeMap<String, String>,
+    pub can_provision: bool,
+}
+
 /// Health of an executor's host, for its builder record.
 #[derive(Debug, Clone, Default)]
 pub struct Probe {
-    pub hgraph_sdk_tags: Option<std::collections::BTreeSet<String>>,
+    pub hgraph_sdks: Option<HgraphInventory>,
     pub free_gb: Option<u64>,
     pub toolchains: std::collections::BTreeMap<String, String>,
     pub missing_toolchains: std::collections::BTreeSet<String>,
@@ -407,9 +417,12 @@ pub trait Executor: Send + Sync {
     /// Every SDK configured on the executor's host, by name: steps see them all
     /// (`HGL_SDK_<NAME>`); `needs` only requires one.
     fn sdk_names(&self) -> Vec<String>;
-    /// Verified tag -> commit, when this lane can provision tagged SDKs.
-    fn hgraph_inventory(&self) -> Option<std::collections::BTreeMap<String, String>> {
+    fn hgraph_sdks(&self) -> Option<HgraphInventory> {
         None
+    }
+    /// Verified tag -> commit, including installations served read-only.
+    fn hgraph_inventory(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        self.hgraph_sdks().map(|sdk| sdk.commits)
     }
     /// Return the selected (tag, commit) for revalidation before each use.
     fn provision_hgraph_sdk(
@@ -471,6 +484,16 @@ pub trait Executor: Send + Sync {
         _cancel: &Cancel,
     ) -> Result<Vec<(String, String)>, String> {
         Ok(Vec::new())
+    }
+    /// Only a native builder lane has a supervisor-owned cache store.
+    fn cxx_store(
+        &self,
+        _ws: &Workspace,
+        _repo: &str,
+        _url: &str,
+        _cancel: &Cancel,
+    ) -> Option<CxxStore> {
+        None
     }
     /// Optional compiler cache. Foreground and remote executors default to off.
     fn stage_ccache(

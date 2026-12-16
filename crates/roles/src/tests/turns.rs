@@ -1,5 +1,72 @@
 use super::*;
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_link_cannot_redirect_the_next_turn_prompt() {
+    let h = harness();
+    let outside = h.root.join("outside");
+    std::fs::write(&outside, "unchanged").unwrap();
+    h.script(
+        "codex",
+        &format!(
+            r#"
+if [ "$n" = 1 ]; then
+    ln -sf '{}' "$HGL_AI_TASK_DIR/turn.lock" || exit 1
+fi
+cat '{}'
+"#,
+            outside.display(),
+            fixture("codex-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let first = h.bus.push("w1", note(Kind::Assign, "w1", 7, "first turn"));
+    assert_eq!(h.bus.wait_settled(first).await, [Ev::Ack]);
+    let dir = h.work().join("w1/demo-7");
+    assert_eq!(std::fs::read_link(dir.join("turn.lock")).unwrap(), outside);
+    let next = h
+        .bus
+        .push("w1", note(Kind::Question, "w1", 7, "second prompt"));
+    assert_eq!(h.bus.wait_settled(next).await, [Ev::Ack]);
+    stop(tx, j).await;
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), "unchanged");
+    assert!(h.calls("codex")[1].stdin.contains("second prompt"));
+}
+
+fn scripted_output(runtime: Runtime, capture: bool, lines: &str) -> hgl_ai_seats::TurnOutput {
+    use hgl_ai_seats::{
+        adapter::{Parser, capture::Capture},
+        proc::{Ended, Run},
+    };
+    let mut parser = Parser::new(runtime);
+    let mut captured = Capture::new(runtime, capture);
+    for line in lines.lines() {
+        parser.line(line);
+        captured.line(line);
+    }
+    hgl_ai_seats::TurnOutput {
+        run: Run {
+            ended: Ended::Exited(0),
+            stderr_tail: String::new(),
+            long_lines: 0,
+            reaped: true,
+        },
+        parsed: parser.finish(true, ""),
+        captured: captured.finish(),
+    }
+}
+
+fn codex_ok() -> Launcher {
+    Arc::new(|_, runtime, capture| {
+        assert_eq!(runtime, Runtime::Codex);
+        scripted_output(
+            runtime,
+            capture,
+            include_str!("../../../seats/fixtures/codex-ok.jsonl"),
+        )
+    })
+}
+
 #[tokio::test(start_paused = true)]
 async fn pinned_launch_and_recorded_author_use_the_same_family() {
     let mut h = harness();
@@ -14,17 +81,28 @@ async fn pinned_launch_and_recorded_author_use_the_same_family() {
     assert!(h.cfg.validate().is_err());
     h.cfg.seats[0].binding.family = Some(Family::Claude);
     h.cfg.validate().unwrap();
-    h.script("agy", &format!("cat '{}'", fixture("agy-ok.jsonl")));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let launched = calls.clone();
+    h.launcher = Some(Arc::new(move |spec, runtime, capture| {
+        assert_eq!(runtime, Runtime::Agy);
+        assert!(spec.program.ends_with("agy"));
+        launched.lock().unwrap().push(spec.args.clone());
+        scripted_output(
+            runtime,
+            capture,
+            include_str!("../../../seats/fixtures/agy-ok.jsonl"),
+        )
+    }));
     let (tx, j) = h.start(&["w1"]);
     let seq = h
         .bus
         .push("w1", note(Kind::Assign, "w1", 14, "Pinned model"));
-    paused_until("assignment completed", || h.bus.events(seq) == [Ev::Ack]).await;
-    let calls = h.calls("agy");
+    assert_eq!(h.bus.wait_settled(seq).await, [Ev::Ack]);
+    stop_after_fetch(tx, j).await;
+    let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert!(
         calls[0]
-            .args
             .windows(2)
             .any(|a| a == ["--model", "claude-test-frontier-high"])
     );
@@ -34,7 +112,6 @@ async fn pinned_launch_and_recorded_author_use_the_same_family() {
         h.bus.trees()["build-1.w1.demo-14"].families,
         [Family::Claude]
     );
-    stop_paused(tx, j).await;
 }
 
 /// hgl-ai#728 phase 3/4: a captured seat's turn publishes one record with its trigger,
@@ -108,39 +185,39 @@ async fn a_captured_turn_publishes_one_merged_record() {
 
 /// A captured turn whose runtime exposed no thinking publishes the honest `none` state
 /// rather than omitting the field.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_captured_turn_without_thinking_says_none() {
     let mut h = harness();
     h.cfg.seats[0].role = Role::Architect;
     h.cfg.validate().unwrap();
-    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    h.launcher = Some(codex_ok());
     let (tx, j) = h.start(&["w1"]);
     let id = h.bus.push(
         "w1",
         note(Kind::Question, "w1", 6, "[claude] Question: why?"),
     );
-    eventually("turn acked", || h.bus.events(id) == [Ev::Ack]).await;
+    assert_eq!(h.bus.wait_settled(id).await, [Ev::Ack]);
     let turns = h.bus.turns();
     assert_eq!(turns.len(), 1, "{turns:?}");
     let thinking = turns[0].thinking.as_ref().expect("thinking state");
     assert_eq!(thinking.kind, "none");
     assert!(thinking.text.is_empty());
-    stop(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 /// A seat outside the capture scope publishes nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn an_uncaptured_seat_publishes_no_record() {
-    let h = harness();
-    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let mut h = harness();
+    h.launcher = Some(codex_ok());
     let (tx, j) = h.start(&["w1"]);
     let id = h.bus.push(
         "w1",
         note(Kind::Question, "w1", 6, "[claude] Question: why?"),
     );
-    eventually("turn acked", || h.bus.events(id) == [Ev::Ack]).await;
+    assert_eq!(h.bus.wait_settled(id).await, [Ev::Ack]);
     assert!(h.bus.turns().is_empty());
-    stop(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[cfg(feature = "integration-tests")]
@@ -212,7 +289,7 @@ async fn a_hang_is_killed_and_turns_never_overlap() {
     for p in pids() {
         assert!(!alive(p), "{p} outlived the first turn");
     }
-    let lock = FileLock::turn(&h.work().join("w1/demo-6/turn.lock"))
+    let lock = FileLock::try_turn(&h.work(), &h.work().join("w1/demo-6"))
         .unwrap()
         .expect("no process from the first turn still holds its turn lock");
     drop(lock);
@@ -247,7 +324,7 @@ async fn a_held_turn_lock_defers_the_turn() {
         note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
     );
     paused_until("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
-    let held = turn_lock_paused(&h.work().join("w1/demo-7/turn.lock")).await;
+    let held = turn_lock_paused(&h.work().join("w1/demo-7")).await;
     let q = h.bus.push(
         "w1",
         note(Kind::Question, "w1", 7, "[claude] Question: why?"),
@@ -1111,7 +1188,7 @@ async fn a_turn_that_cannot_run_is_never_shown_running() {
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
     let inbox = h.work().join("w1/_inbox");
     std::fs::create_dir_all(&inbox).unwrap();
-    let held = hgl_ai_bridge::lock::FileLock::turn(&inbox.join(hgl_ai_bridge::lock::TURN_LOCK))
+    let held = hgl_ai_bridge::lock::FileLock::try_turn(&h.work(), &inbox)
         .unwrap()
         .expect("the inbox's turn lock, held here");
     let (tx, j) = h.start(&["w1"]);

@@ -73,7 +73,7 @@ cat '{}'
         h.calls.join("kimi/1/prompt").exists()
     })
     .await;
-    assert!(FileLock::turn(&task.join("turn.lock")).unwrap().is_none());
+    assert!(FileLock::try_turn(&h.work(), &task).unwrap().is_none());
     std::fs::write(h.calls.join("kimi/release"), "").unwrap();
     eventually("Kimi assign acked", || h.bus.events(a) == [Ev::Ack]).await;
     stop(tx, j).await;

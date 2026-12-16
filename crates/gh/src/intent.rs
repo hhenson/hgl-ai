@@ -6,7 +6,8 @@
 //!
 //! States: none; **Intent, new** (written this attempt, no request of it left without a
 //! refusal); **Intent, sent** (a request got no answer or was accepted, `uuid` once GitHub
-//! gives one; never cleared); **Merged** (`merge` set from a [`LandedMerge`], then the steps
+//! gives one; never cleared); **Closed** (both mains advanced without a forge acknowledgement);
+//! **Merged** (`merge` set from a [`LandedMerge`], then the steps
 //! after it). The owner is `by`: only it sends the request, writes Merged and runs the
 //! steps. An obsolete intent may be deleted by any lander, since nothing can merge from it.
 //! Every change is made on the revision the attempt last read or wrote ([`apply`]), the
@@ -21,6 +22,9 @@
 //! | 4 | Intent | PUT accepted | Intent, sent + uuid | write before the poll; the first uuid stays |
 //! | 5 | Intent | verdict CONFIRMED | Merged | write `merge` (owner); another lander: BLOCKED |
 //! | 5a | Intent | verdict WAIT, rule 3 | same | keep, whatever the PUT said |
+//! | PC-10 | Intent | both mains confirmed, original head closed or retargeted unmerged | Closed | retain the staged SHA across ask retirement |
+//! | PC-10 | Closed | forge confirms that SHA at the original head into main | Merged | keep the closure otherwise |
+//! | PC-10 | Closed | reopened on main at another reviewed head | Intent, new | archive the old push before replacing the record |
 //! | 6 | Intent + uuid | the poll of that uuid failed, verdict REFUSED | none active | retain the failed intent for diagnosis |
 //! | 7 | Intent | poll pending at the deadline | Intent | keep; WAIT |
 //! | 8 | Intent | verdict OBSOLETE (rule 2, 7, `C` empty), or open at another head, on entry or at the read back | none | delete (any lander) |
@@ -76,6 +80,10 @@ pub enum State {
     New,
     /// Intent, sent: a request of it may be in.
     Sent,
+    /// Only service reconciliation can establish whether this push took effect.
+    Dispatched,
+    /// Both mains advanced but the forge never acknowledged the push.
+    Closed,
     Merged,
     /// No head: unreadable (row 17).
     Unreadable,
@@ -86,6 +94,9 @@ pub fn state_of(r: Option<&Progress>) -> State {
         None => State::None,
         Some(p) if hgl_ai_proto::check_head(&p.head).is_err() => State::Unreadable,
         Some(p) if p.merge().is_some() => State::Merged,
+        Some(p) if p.verified_closure().is_some() => State::Closed,
+        Some(p) if p.closed_stage.is_some() => State::Unreadable,
+        Some(p) if p.pending_dispatch() => State::Dispatched,
         Some(p) if p.sent => State::Sent,
         Some(_) => State::New,
     }
@@ -110,7 +121,7 @@ pub enum Change {
 /// and the read after it.
 pub use crate::guard::hold_now;
 
-/// Whether any landing record exists for `repo` #`number`: an intent, a merged record or
+/// Whether an active landing record exists for `repo` #`number`: an intent, a merged record or
 /// one that cannot be read. Reads that key only and changes nothing; a train refuses to
 /// remove a car while a landing of it may be in flight.
 pub async fn record_exists(bus: &Bus, repo: &str, number: u64) -> Result<bool> {
@@ -294,6 +305,9 @@ pub fn begin(
     };
     match (state_of(record), record) {
         (State::None, _) => Ok(fresh(Progress::intent_by(head, by))),
+        (State::Closed, Some(p)) if !p.head.eq_ignore_ascii_case(head) => {
+            Ok(fresh(Progress::intent_by(head, by)))
+        }
         (State::New | State::Sent, Some(p)) if p.head.eq_ignore_ascii_case(head) => {
             if p.by != by && by != Lander::Controller {
                 return Err(format!(
@@ -328,14 +342,54 @@ pub fn begin(
     }
 }
 
+/// Write before replacing the closed record. Losing the lease between the
+/// two fenced writes leaves both copies and a retry can safely repeat this.
+pub(crate) async fn archive_closure(
+    bus: &Bus,
+    lock: &LandLock,
+    repo: &str,
+    pr: u64,
+    prior: &Progress,
+) -> Result<bool> {
+    let closed = prior
+        .verified_closure()
+        .ok_or_else(|| crate::invalid("invalid closed landing"))?;
+    if Box::pin(crate::land::service::dispatch_active(
+        bus,
+        repo,
+        pr,
+        &prior.head,
+        &closed.ask,
+    ))
+    .await?
+    {
+        return Ok(false);
+    }
+    let mut pushes = Box::pin(progress::closed_pushes(bus, repo, pr)).await?;
+    if let Some(merge) = pushes.get(&prior.head) {
+        if !merge.eq_ignore_ascii_case(&closed.merge) {
+            return Err(crate::invalid("conflicting closed landing history"));
+        }
+        return Ok(true);
+    }
+    pushes.insert(prior.head.clone(), closed.merge.clone());
+    let text = serde_json::to_string(&pushes).expect("closed push history encodes");
+    Box::pin(lock.record_write(bus, &progress::closed_key(repo, pr), Some(&text))).await?;
+    Ok(true)
+}
+
 /// Fence the last point before submission. Once this write succeeds, even
 /// losing the acknowledgement cannot let a retry change the carry marker.
-pub(crate) fn dispatch(p: &Progress) -> Change {
-    if !p.pre_dispatch || p.sent {
+pub(crate) fn dispatch(p: &Progress, service: Option<(String, progress::Staged)>) -> Change {
+    if p.sent || (!p.pre_dispatch && service.is_none()) {
         return Change::Keep;
     }
     let mut p = p.clone();
     p.pre_dispatch = false;
+    if let Some((ask, staged)) = service {
+        p.service_ask = Some(ask);
+        p.staged = Some(Box::new(staged));
+    }
     p.updated_at = hgl_ai_proto::utc_now_stamp();
     Change::Write(Box::new(p))
 }
@@ -725,7 +779,7 @@ mod tests {
             assert_eq!(updated.same_patch, !carried);
             // Dispatch accepted, acknowledgement write interrupted. The
             // durable record still has sent=false, as do legacy intents.
-            let Change::Write(in_flight) = dispatch(&prior) else {
+            let Change::Write(in_flight) = dispatch(&prior, None) else {
                 panic!("dispatch must be durable before submission")
             };
             assert!(!in_flight.sent && !in_flight.pre_dispatch);
@@ -948,7 +1002,7 @@ mod tests {
             c => panic!("{c:?}"),
         }
         // A dispatch that may have reached the forge never records a later UUID.
-        let Change::Write(in_flight) = dispatch(&new) else {
+        let Change::Write(in_flight) = dispatch(&new, None) else {
             panic!("dispatch clears pre_dispatch")
         };
         match sent(&in_flight, &accepted, true, None) {

@@ -170,7 +170,11 @@ pub(crate) async fn commit(
     else {
         return Ok(false);
     };
-    if q.run.recipe_rev.is_some_and(|rev| rev != recipe.revision)
+    let projected = Box::pin(store::rerun::needs_projection(bus, job, old.platform))
+        .await
+        .map_err(build_err)?;
+    if projected && !dest.projected_bases
+        || q.run.recipe_rev.is_some_and(|rev| rev != recipe.revision)
         || !request::eligible(&recipe.recipe, job, dest)
     {
         return Ok(false);
@@ -225,6 +229,7 @@ pub(crate) async fn commit(
         b.label == dest.label
             && b.inbox == dest.inbox
             && b.platform == old.platform
+            && (!projected || b.projected_bases)
             && available(b)
             && request::eligible(&recipe.recipe, job, b)
     });

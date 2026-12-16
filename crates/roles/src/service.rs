@@ -29,6 +29,8 @@ pub struct Deps {
 }
 
 pub struct Service {
+    #[cfg(test)]
+    pub(crate) launcher: Option<crate::tests::Launcher>,
     pub(crate) trees: Arc<Trees>,
     pub(crate) deps: Deps,
     pub(crate) disk_alert: DiskWatcher,
@@ -50,6 +52,8 @@ impl Service {
         land_check: Option<Arc<dyn crate::LandCheck>>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(test)]
+            launcher: None,
             trees: Arc::new(trees),
             deps,
             review_importer,
@@ -166,18 +170,27 @@ impl<B: BusApi> RoleService<B> for Service {
                 .layout()
                 .task_dir(&seat, &task, review)
                 .map_err(|e| e.to_string())?;
-            let guard = crate::cleanup::removal_lock(&dir).await?;
-            if guard.is_some() {
-                crate::cleanup::stop_tree_runs(host, &seat, &dir).await?;
+            // An end can name a tree this seat never had. Without a tree the
+            // dispatch checks have identified no stray for this name.
+            if !dir.try_exists().map_err(|e| e.to_string())? {
+                return Ok(None);
             }
+            let guard = crate::cleanup::removal_lock(
+                self.trees.layout().root(),
+                &dir,
+                host.options().kill_grace,
+            )
+            .await?;
+            crate::cleanup::stop_tree_runs(host, &seat, &dir).await?;
             let trees = self.trees.clone();
             tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                trees.remove(&seat, &task, review)
+                guard.clear().map_err(|e| e.to_string())?;
+                trees
+                    .remove(&seat, &task, review)
+                    .map_err(|e| e.to_string())
             })
             .await
             .map_err(|e| format!("removal panicked: {e}"))?
-            .map_err(|e| e.to_string())
         }
         .boxed()
     }
@@ -202,6 +215,8 @@ impl<B: BusApi> RoleService<B> for Service {
     fn turn<'a>(&'a self, host: &'a Bridge<B>, job: Job) -> BoxFuture<'a, TurnOut> {
         async move {
             turn::Execution {
+                #[cfg(test)]
+                launcher: self.launcher.as_ref(),
                 host,
                 cfg: host.config(),
                 opts: host.options(),

@@ -1,5 +1,143 @@
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_for_an_absent_tree_neither_reaps_nor_creates_locks() {
+    let h = harness();
+    let dir = h.work().join("w1/demo-77");
+    let path = FileLock::try_turn(&h.work(), &dir)
+        .unwrap()
+        .unwrap()
+        .path()
+        .to_owned();
+    let mut other = unrelated_holder(&path);
+    let (tx, j) = h.start(&["w1"]);
+    let end = h.bus.push("w1", note(Kind::Closed, "w1", 77, "closed"));
+    assert_eq!(h.bus.wait_settled(end).await, [Ev::Ack]);
+    stop(tx, j).await;
+    assert!(other.wait().unwrap().success());
+    assert!(owed(&h, 77).is_none());
+    assert!(!dir.exists());
+    let turns = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| hgl_ai_config::work_locks::is_turn_lock(&e.file_name().to_string_lossy()))
+        .count();
+    assert_eq!(turns, 1, "no review lock was created");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleanup_keeps_an_unlisted_holder_and_ignores_a_legacy_link_on_retry() {
+    let mut h = harness();
+    h.opts.cleanup_retry = Duration::from_millis(300);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push("w1", note(Kind::Assign, "w1", 77, "first turn"));
+    assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+    let dir = h.work().join("w1/demo-77");
+    let outside = h.root.join("outside");
+    std::fs::write(&outside, "unchanged").unwrap();
+    let mut other = unrelated_holder(&outside);
+    std::os::unix::fs::symlink(&outside, dir.join("turn.lock")).unwrap();
+    // The listing excludes this process. An empty result cannot prove release.
+    let held = FileLock::try_turn(&h.work(), &dir).unwrap().unwrap();
+    let path = held.path().to_owned();
+    let end = h.bus.push("w1", note(Kind::Closed, "w1", 77, "closed"));
+    assert_eq!(h.bus.wait_settled(end).await, [Ev::Ack]);
+    assert!(dir.join("task.json").is_file());
+    assert!(
+        owed(&h, 77).unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("holder not found")
+    );
+    drop(held);
+    h.bus
+        .wait_until(|| {
+            !h.bus
+                .sent_containing("Cleanup: demo#77: removed")
+                .is_empty()
+        })
+        .await;
+    stop(tx, j).await;
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read(path).unwrap(), b"");
+    assert!(other.wait().unwrap().success());
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_repository_cleanups_are_reported_once_and_forgotten() {
+    let h = harness();
+    let old_end = h.bus.push("w2", note(Kind::Note, "w2", 1, "unserved"));
+    let path = h.root.join("data/bridge/cleanup/w1.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::json!([
+            {"repo":"owner/demo","issue":7,"review":false,"end":old_end,"error":"invalid repo","tries":8},
+            {"repo":"owner/demo","issue":7,"review":true,"end":old_end,"error":"invalid repo","tries":8}
+        ]).to_string(),
+    )
+    .unwrap();
+
+    h.bus.lose_send_reply(Kind::Done, 1);
+    let (tx, bridge) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("owner/demo#7").is_empty())
+        .await;
+    assert_eq!(h.bus.sent_containing("owner/demo#7").len(), 1);
+    assert_ne!(std::fs::read_to_string(&path).unwrap(), "[]");
+    stop(tx, bridge).await;
+
+    h.bus.expire_dup_window();
+    let next_end = h.bus.push("w2", note(Kind::Note, "w2", 2, "unserved"));
+    let mut owed: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    owed.push(serde_json::json!({
+        "repo":"owner/demo", "issue":8, "review":false, "end":next_end,
+        "error":"invalid repo", "tries":1
+    }));
+    std::fs::write(&path, serde_json::to_vec(&owed).unwrap()).unwrap();
+    let (tx, bridge) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("owner/demo#8").is_empty())
+        .await;
+    assert_eq!(h.bus.sent_containing("owner/demo#7").len(), 1);
+    assert_eq!(h.bus.sent_containing("owner/demo#8").len(), 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
+    stop(tx, bridge).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_repository_closed_preserves_legacy_end_suppression() {
+    let h = harness();
+    let mut older = note(Kind::Note, "w1", 7, "an older note");
+    older.repo = Some("owner/demo".into());
+    let earlier = h.bus.push("w2", note(Kind::Note, "w2", 1, "unserved"));
+    let mut close = note(Kind::Closed, "w1", 7, "closed");
+    close.repo.clone_from(&older.repo);
+    h.bus.lose_send_reply(Kind::Done, 1);
+    let (tx, bridge) = h.start(&["w1"]);
+    let end = h.bus.push("w1", close.clone());
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("owner/demo#7").is_empty())
+        .await;
+    assert!(h.bus.events(end).is_empty());
+    assert_eq!(h.bus.ended("w1", "owner/demo", 7), Some(end));
+    stop(tx, bridge).await;
+
+    h.bus.expire_dup_window();
+    let (tx, bridge) = h.start(&["w1"]);
+    h.bus.redeliver("w1", end, close);
+    h.bus
+        .wait_until(|| h.bus.events(end).contains(&Ev::Ack))
+        .await;
+    assert_eq!(h.bus.sent_containing("owner/demo#7").len(), 1);
+    h.bus.redeliver("w1", earlier, older);
+    assert_eq!(h.bus.wait_settled(earlier).await, [Ev::Ack]);
+    assert!(h.calls("codex").is_empty());
+    stop(tx, bridge).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_note_sent_before_its_task_ended_is_acked_without_a_turn() {
     let h = harness();

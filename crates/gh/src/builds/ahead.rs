@@ -100,8 +100,24 @@ pub struct Report {
 }
 
 enum Head {
-    Current { head: String, draft: bool },
+    Current {
+        head: String,
+        draft: bool,
+        held: bool,
+    },
     Blocked(String),
+}
+
+impl Head {
+    /// A held PR can still request a standalone check, but it cannot
+    /// contribute to the base of a coordinator gate.
+    fn prefix_block(self, repo: &str, pr: u64) -> Option<String> {
+        match self {
+            Self::Blocked(reason) => Some(reason),
+            Self::Current { held: true, .. } => Some(format!("{repo} #{pr}: held")),
+            Self::Current { .. } => None,
+        }
+    }
 }
 
 /// Missing, closed, draft and moved PRs end the prefix. A failed read
@@ -123,6 +139,7 @@ async fn current_head(
             return Ok(Head::Current {
                 head: p.head,
                 draft: p.draft,
+                held: p.held,
             });
         }
     };
@@ -231,11 +248,20 @@ async fn project(
 
 /// Git fetch and projection can take long enough for a push, closure or
 /// draft conversion. Even unpinned targets must still have the projected HEAD.
-async fn revalidate(forge: &impl Forge, repo: &str, main: &str, report: &mut Report) -> Result<()> {
+async fn revalidate(
+    forge: &impl Forge,
+    repo: &str,
+    main: &str,
+    report: &mut Report,
+    coordinator: bool,
+) -> Result<()> {
     for (i, pos) in report.positions.iter().enumerate() {
-        if let Head::Blocked(reason) =
-            current_head(forge, repo, pos.pr, Some(&pos.head), false).await?
-        {
+        let current = current_head(forge, repo, pos.pr, Some(&pos.head), false).await?;
+        let reason = match current {
+            Head::Current { .. } if !coordinator => None,
+            other => other.prefix_block(repo, pos.pr),
+        };
+        if let Some(reason) = reason {
             report.pin_changed = true;
             report.positions.truncate(i);
             report.stopped = Some(reason);
@@ -324,8 +350,9 @@ impl Queue {
                 return Box::pin(request.join(forge, s, &main, targets)).await;
             }
             let mut report = project(forge, s, repo, &main, targets).await?;
-            revalidate(forge, repo, &main, &mut report).await?;
-            self.replace(&request, targets, &mut report, None).await?;
+            revalidate(forge, repo, &main, &mut report, false).await?;
+            self.replace(forge, &request, targets, &mut report, None)
+                .await?;
             Ok(report)
         }
         .await;
@@ -335,6 +362,7 @@ impl Queue {
 
     async fn replace(
         &mut self,
+        forge: &dyn super::OpenHead,
         request: &Replacement<'_>,
         targets: &[Target],
         report: &mut Report,
@@ -460,7 +488,10 @@ impl Queue {
                     bus,
                     Requests::Ahead(&scoped, lock),
                     Some(&trees),
-                    &position.want(repo, name, recipe),
+                    &Want {
+                        forge: Some(forge),
+                        ..position.want(repo, name, recipe)
+                    },
                 ))
                 .await?;
                 #[cfg(all(test, feature = "integration-tests"))]
@@ -573,7 +604,7 @@ impl<'a> Replacement<'a> {
 mod active;
 mod coordinator;
 pub use coordinator::Coordinator;
-pub(super) use coordinator::managed;
+pub(super) use coordinator::{defer_ready, managed};
 
 /// Only a queued job owned by this repository's --ahead request may be
 /// cancelled. If the builder wins the start CAS, report its ID instead.

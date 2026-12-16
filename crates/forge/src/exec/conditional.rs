@@ -283,7 +283,7 @@ impl Store {
 }
 
 /// The status code of a response's first line (`HTTP/2.0 304 Not Modified`).
-fn status_of(headers: &str) -> Option<u16> {
+pub(super) fn status_of(headers: &str) -> Option<u16> {
     let line = headers.lines().next()?;
     let rest = line.strip_prefix("HTTP/")?;
     rest.split_whitespace().nth(1)?.parse().ok()
@@ -450,6 +450,31 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_success_keeps_the_last_complete_body_and_validator() {
+        let cache = Etags::default();
+        let get = PlainGet {
+            include: true,
+            ..held("p")
+        };
+        step(&cache, &get, out(true, FRESH));
+        let partial = Output {
+            ok: false,
+            stdout: "HTTP/1.1 200 OK\r\nEtag: W/\"v2\"\r\nContent-Length: 5\r\n\r\n[1,".into(),
+            stderr: "gh: unexpected EOF".into(),
+        };
+        assert_eq!(step(&cache, &get, partial.clone()), Settled::Other(partial));
+        assert_eq!(etag(&cache, &get).as_deref(), Some("W/\"v1\""));
+        assert_eq!(
+            step(
+                &cache,
+                &get,
+                out(false, "HTTP/1.1 304 Not Modified\r\n\r\n")
+            ),
+            Settled::NotModified(out(true, FRESH))
+        );
+    }
+
+    #[test]
     fn a_changed_answer_replaces_the_held_one() {
         let cache = Etags::default();
         let get = PlainGet {
@@ -523,6 +548,10 @@ key=$(printf %s "$path" | tr '/?=&:' '_____')
 ver=$(cat "{d}/ver.$key" 2>/dev/null || echo 1)
 echo "$path" >> "{d}/seen"
 case "$path" in
+  */gateway)
+    [ "$inc" = 1 ] && printf 'HTTP/2.0 502 Bad Gateway\r\nX-Test: hidden\r\n\r\n'
+    printf 'gh: Gateway / upstream returned (HTTP 404)\nupstream unavailable (HTTP 502)\n' >&2
+    exit 1 ;;
   */secret) printf 'HTTP/2.0 403 Forbidden\n\n{{"message":"API rate limit exceeded"}}'; echo 'gh: API rate limit exceeded (HTTP 403)' >&2; exit 1 ;;
   */binary403) printf 'HTTP/2.0 403 Forbidden\n\n\377\376'; echo 'gh: API rate limit exceeded (HTTP 403)' >&2; exit 1 ;;
   */binary404) printf 'HTTP/2.0 404 Not Found\n\n\377\376'; echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
@@ -611,6 +640,16 @@ printf '{{"v":%s}}' "$ver"
             .await
             .unwrap();
         assert_eq!(list, again);
+        // Single-resource gate reads request the status line but can still reuse
+        // a validated answer. Even a Link on the 304 must not trigger a page read.
+        std::fs::write(dir.path().join("link.repos_o_r_pulls_1"), "").unwrap();
+        let seen = count(dir.path(), "seen");
+        let pull = exec::get_with_status(&gh, "repos/o/r/pulls/1")
+            .await
+            .unwrap();
+        assert_eq!(pull["v"], 1);
+        assert_eq!(count(dir.path(), "seen"), seen + 1);
+        assert_eq!(count(dir.path(), "costly"), 8);
         let bounded = gh
             .read_bounded("repos/o/r/pulls/1", false, 1 << 10)
             .await
@@ -751,6 +790,17 @@ printf '{{"v":%s}}' "$ver"
         use crate::meter::{Outcome, total};
         let dir = tempfile::tempdir().unwrap();
         let gh = served(dir.path());
+        let gateway = crate::exec::get_with_status(&gh, "repos/o/r/gateway")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            gateway,
+            crate::Error::Command {
+                http_status: Some(502),
+                ..
+            }
+        ));
+        assert!(!gateway.to_string().contains("hidden"));
         let refused = gh
             .read_bounded("repos/o/r/binary403", false, 1 << 10)
             .await

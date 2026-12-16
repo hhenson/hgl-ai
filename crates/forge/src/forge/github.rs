@@ -746,7 +746,7 @@ fn parse_commit_parents(commit: &Value, what: &str) -> Result<Vec<String>> {
 }
 
 /// Read a private role credential file without echoing its path or contents on failure.
-pub(super) fn read_role_token(path: &std::path::Path) -> Result<String> {
+pub fn read_role_token(path: &std::path::Path) -> Result<String> {
     let err = || Error::Auth("could not read forge role credential".into());
     let raw = super::private_text::read(path).ok_or_else(err)?;
     let trimmed = raw.trim();
@@ -1042,6 +1042,10 @@ impl<G: Gh> GithubForge<'_, G> {
     async fn get(&self, relative: &str) -> Result<Value> {
         let scoped = self.scoped_gh();
         exec::get(&scoped, &self.endpoint(relative)).await
+    }
+
+    async fn get_with_status(&self, relative: &str) -> Result<Value> {
+        exec::get_with_status(&self.scoped_gh(), &self.endpoint(relative)).await
     }
 
     async fn get_pages(&self, relative: &str) -> Result<Vec<Value>> {
@@ -1434,7 +1438,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     async fn fetch_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
         let pr = parse_pr(
             &self
-                .get(&format!("repos/{}/pulls/{number}", self.full(repo)))
+                .get_with_status(&format!("repos/{}/pulls/{number}", self.full(repo)))
                 .await?,
         )?;
         if pr.number != number {
@@ -1483,7 +1487,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
 
     async fn main_head(&self, repo: &str) -> Result<String> {
         let v = self
-            .get(&format!("repos/{}/git/ref/heads/main", self.full(repo)))
+            .get_with_status(&format!("repos/{}/git/ref/heads/main", self.full(repo)))
             .await?;
         v.pointer("/object/sha")
             .and_then(Value::as_str)
@@ -2300,7 +2304,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             ));
         }
         checks.check_review().await?;
-        checks.before_dispatch().await?;
+        checks.before_dispatch(None).await?;
         let asked = self.submit_merge_raw(target).await?;
         Ok((asked, attempt))
     }

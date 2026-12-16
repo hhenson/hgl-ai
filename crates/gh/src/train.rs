@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
 use crate::forge::{Forge as _, ForgeWrite as _};
+use crate::gate::order::{Preference, parse_order, priority};
 use crate::guard::hold_now;
 use crate::{Error, Result, gate::GateFailure, lock::LandLock};
 
@@ -321,6 +322,9 @@ pub struct Left {
     /// Original head recorded by an earlier train; its new history must be checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_head: Option<String>,
+    /// Exact head withdrawn by an explicit drop, even for a pristine car.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_head: Option<String>,
     /// Head that contained train merges when this car departed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contaminated_head: Option<String>,
@@ -455,6 +459,7 @@ impl Left {
             infrastructure: None,
             at,
             restore_head: None,
+            dropped_head: (why == "dropped").then(|| car.head.clone()),
             contaminated_head: built.then(|| car.head.clone()),
             contaminated_ahead: if built { ahead } else { Vec::new() },
             yielded: None,
@@ -497,25 +502,7 @@ pub fn legacy_key(repo: &str) -> Result<String> {
 
 /// The owner-maintained order is also used by the interim landing driver.
 pub async fn preferred_order(bus: &Bus, repo: &str) -> Result<Vec<u64>> {
-    hgl_ai_proto::build::check_repo(repo)?;
-    let Some(entry) = bus.state_get(&format!("train.order.{repo}")).await? else {
-        return Ok(Vec::new());
-    };
-    parse_order(&entry.value)
-}
-
-fn parse_order(value: &str) -> Result<Vec<u64>> {
-    let mut order = Vec::new();
-    for word in value.split_whitespace() {
-        let number = word
-            .parse::<u64>()
-            .map_err(|_| Error::Invalid("invalid train order".into()))?;
-        if number == 0 || order.contains(&number) {
-            return Err(Error::Invalid("invalid train order".into()));
-        }
-        order.push(number);
-    }
-    Ok(order)
+    Ok(Preference::read(bus, repo).await?.prs)
 }
 
 pub enum OrderEdit {
@@ -531,12 +518,7 @@ async fn reorder_waiting(
     train: &mut Train,
     order: &[u64],
 ) -> Result<bool> {
-    let rank = |car: &Car| {
-        order
-            .iter()
-            .position(|pr| *pr == car.pr)
-            .unwrap_or(usize::MAX)
-    };
+    let rank = |car: &Car| priority(order, car.pr);
     if train.cars.is_sorted_by_key(rank) {
         return Ok(false);
     }
@@ -571,6 +553,65 @@ async fn reorder_waiting(
     Ok(true)
 }
 
+/// Take the landing lock first. Keep publishers out from the first protected
+/// prefix read through commit, including ordinary train reconciliation.
+async fn queue_lock(bus: &Bus, repo: &str) -> Result<LandLock> {
+    let queue = LandLock::acquire_named(
+        bus,
+        &format!("lock.gate.ahead.{repo}"),
+        "train order",
+        std::time::Duration::ZERO,
+    )
+    .await?;
+    // Close delayed Ready, manual and coordinator publishes before selecting
+    // a protected prefix or changing train pins.
+    if let Err(e) = bus.reserve_note_position().await {
+        queue.release().await;
+        return Err(e.into());
+    }
+    Ok(queue)
+}
+
+async fn commit_queue_write(
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    queue: &LandLock,
+    mut changed: Option<&mut Snapshot>,
+    preference: Option<(&str, u64)>,
+) -> Result<()> {
+    use hgl_ai_bus::QueueWrite;
+    let prepared = match changed.as_deref_mut() {
+        Some(snapshot) => Some(prepare_write(bus, repo, lock, snapshot).await?),
+        None => None,
+    };
+    let intent = match preference {
+        Some((order, revision)) if prepared.is_some() => QueueWrite::Reorder {
+            revision,
+            order: order.to_owned(),
+            prepared: None,
+        },
+        Some((_, revision)) => QueueWrite::Preference { revision },
+        None => QueueWrite::Train,
+    };
+    let key = QueueWrite::key(repo);
+    let marker = serde_json::to_string(&intent).expect("queue intent encodes");
+    // Install the intent under the same fence as the train before checking
+    // both leases. A successor can now fence even a delayed broker write.
+    lock.record_write(bus, &key, Some(&marker)).await?;
+    lock.confirm("train queue write").await?;
+    queue.confirm("train queue write").await?;
+    if let (Some(snapshot), Some((fenced, legacy, value))) = (changed, prepared) {
+        commit_fenced_write(bus, lock, snapshot, &fenced, &value).await?;
+        mirror_fenced_write(bus, lock, &legacy, &value).await?;
+    }
+    if let Some((order, revision)) = preference {
+        bus.state_replace(&format!("train.order.{repo}"), order, revision)
+            .await?;
+    }
+    lock.record_write(bus, &key, None).await
+}
+
 /// Edits share the train's lease and use CAS so stale writers cannot overwrite an edit.
 pub async fn edit_order(
     gh: &impl crate::exec::Gh,
@@ -583,7 +624,7 @@ pub async fn edit_order(
     let lock = LandLock::acquire(bus, repo, "train order", std::time::Duration::ZERO).await?;
     let result = async {
         let key = format!("train.order.{repo}");
-        let entry = bus.state_get(&key).await?;
+        let (entry, revision) = bus.state_last(&key).await?;
         let mut order = match &edit {
             OrderEdit::Set(_) => Vec::new(),
             _ => match &entry {
@@ -630,18 +671,10 @@ pub async fn edit_order(
             url: &settings.clone_url_for(repo),
             builds: None,
         };
-        let changed = reorder_waiting(&gate, &mut snapshot.train, &order).await?;
-        lock.confirm("train order write").await?;
-        // A nonempty whitespace value represents an empty order without deleting the key.
-        bus.state_update(
-            &key,
-            if value.is_empty() { " " } else { &value },
-            entry.map_or(0, |e| e.revision),
-        )
-        .await?;
-        if changed {
-            write(bus, repo, &lock, &mut snapshot).await?;
-        }
+        // Whitespace represents an empty order without deleting the key.
+        let value = if value.is_empty() { " " } else { &value };
+        Box::pin(gate.reorder_locked(&lock, &mut snapshot, &order, Some((value, revision))))
+            .await?;
         Ok(order)
     }
     .await;
@@ -678,25 +711,26 @@ pub(crate) async fn prune_order<G: crate::exec::Gh>(
             .map(u64::to_string)
             .collect::<Vec<_>>()
             .join(" ");
-        lock.confirm("train order pruning").await?;
-        bus.state_update(
-            &key,
-            if value.is_empty() { " " } else { &value },
-            entry.revision,
-        )
-        .await?;
+        let value = if value.is_empty() { " " } else { &value };
+        let queue = queue_lock(bus, repo).await?;
+        let result = Box::pin(commit_queue_write(
+            bus,
+            repo,
+            lock,
+            &queue,
+            None,
+            Some((value, entry.revision)),
+        ))
+        .await;
+        queue.release().await;
+        result?;
     }
     Ok(open)
 }
 
 pub(crate) fn prioritize(candidates: &mut [crate::candidates::Candidate], order: &[u64]) {
     // Stable sort preserves Ready order for unlisted candidates.
-    candidates.sort_by_key(|candidate| {
-        order
-            .iter()
-            .position(|n| *n == candidate.number)
-            .unwrap_or(usize::MAX)
-    });
+    candidates.sort_by_key(|candidate| priority(order, candidate.number));
 }
 
 pub async fn read(bus: &Bus, repo: &str) -> Result<Snapshot> {
@@ -1043,9 +1077,10 @@ pub(crate) async fn mirror_fenced_write(
 /// `train.<repo>` under the same fence for the console.
 pub async fn write(bus: &Bus, repo: &str, lock: &LandLock, snapshot: &mut Snapshot) -> Result<()> {
     Box::pin(async move {
-        let (fenced, legacy, value) = prepare_write(bus, repo, lock, snapshot).await?;
-        commit_fenced_write(bus, lock, snapshot, &fenced, &value).await?;
-        mirror_fenced_write(bus, lock, &legacy, &value).await
+        let queue = queue_lock(bus, repo).await?;
+        let result = commit_queue_write(bus, repo, lock, &queue, Some(snapshot), None).await;
+        queue.release().await;
+        result
     })
     .await
 }
@@ -1164,6 +1199,53 @@ impl crate::gate::Position for BuildPosition<'_> {
 }
 
 impl<G: crate::exec::Gh> GateAdapter<'_, G> {
+    async fn reorder_locked(
+        &self,
+        lock: &LandLock,
+        snapshot: &mut Snapshot,
+        order: &[u64],
+        edit: Option<(&str, u64)>,
+    ) -> Result<()> {
+        let (bus, repo) = (self.bus, self.repo);
+        if edit.is_none()
+            && snapshot
+                .train
+                .cars
+                .is_sorted_by_key(|car| priority(order, car.pr))
+        {
+            return Ok(());
+        }
+        let queue = queue_lock(bus, repo).await?;
+        let result = async {
+            check_snapshot_current(bus, &key(repo)?, &legacy_key(repo)?, snapshot).await?;
+            if let Some((_, revision)) = edit {
+                if bus.state_last(&format!("train.order.{repo}")).await?.1 != revision {
+                    return Err(Error::Locked(format!("{repo}: order changed before edit")));
+                }
+            } else if preferred_order(bus, repo).await? != order {
+                return Err(Error::Locked(format!(
+                    "{repo}: order changed before reconciliation"
+                )));
+            }
+            let changed = reorder_waiting(self, &mut snapshot.train, order).await?;
+            if changed || edit.is_some() {
+                Box::pin(commit_queue_write(
+                    bus,
+                    repo,
+                    lock,
+                    &queue,
+                    changed.then_some(snapshot),
+                    edit,
+                ))
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+        queue.release().await;
+        result
+    }
+
     async fn evaluate(&self, number: u64, head: &str, base: &str) -> Result<crate::gate::Outcome> {
         // The separate capacity-limited pass owns follower requests. Admission
         // can see an unstacked predecessor whose head alone omits earlier cars.
@@ -5356,6 +5438,7 @@ async fn step_pass<G: crate::exec::Gh>(
             || (!coordinator
                 && !dry_run
                 && !snapshot.train.left.iter().any(|l| l.yielded.is_some())))
+        && !bus.state_exists(&hgl_ai_bus::QueueWrite::key(repo)).await?
         && preferred_order(bus, repo).await?.is_empty()
         && bus
             .state_get(crate::state::KEY_PRS)
@@ -5818,9 +5901,7 @@ async fn step_pass<G: crate::exec::Gh>(
         let mut infos = open_prs(gh, settings, repo).await?;
         let order = prune_order(gh, settings, bus, repo, &lock).await?;
         // Reconcile the durable preference after an interrupted edit or a change to the train.
-        if reorder_waiting(&gate, &mut snapshot.train, &order).await? {
-            write(bus, repo, &lock, &mut snapshot).await?;
-        }
+        Box::pin(gate.reorder_locked(&lock, &mut snapshot, &order, None)).await?;
         if snapshot
             .train
             .left
@@ -6687,6 +6768,7 @@ mod tests {
             infrastructure: None,
             at: "20261129T010000Z".into(),
             restore_head: None,
+            dropped_head: None,
             contaminated_head: None,
             contaminated_ahead: vec![],
             yielded: None,
@@ -6714,6 +6796,7 @@ mod tests {
             infrastructure: None,
             at: "20261129T020000Z".into(),
             restore_head: None,
+            dropped_head: None,
             contaminated_head: None,
             contaminated_ahead: vec![],
             yielded: Some(Yielded {

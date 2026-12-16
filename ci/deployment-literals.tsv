@@ -86,7 +86,7 @@ crates/console/web/src/Decisions.tsx	controller	3	protocol	controller is a proto
 crates/console/web/src/Turns.tsx	controller	1	protocol	controller is a protocol role or documentation label in crates/console/web/src/Turns.tsx; only routing identities are deployment settings
 crates/console/web/src/api.ts	controller	1	protocol	controller is a protocol role or documentation label in crates/console/web/src/api.ts; only routing identities are deployment settings
 crates/forge/src/exec.rs	api.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/forge/src/exec.rs	github.com	4	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
+crates/forge/src/exec.rs	github.com	3	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/forge/src/exec/conditional.rs	github.com	4	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/forge/src/forge/github/backlog.rs	r0	1	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
 crates/forge/src/forge/github/backlog.rs	r1	1	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
@@ -375,8 +375,10 @@ docs/work.md	hhenson	2	deployment	Operator guidance embeds a deployment value; s
 packaging/hgl-ai.rb.tmpl	github.com	1	deployment	Release destination, package target or repository policy moves to the selected public profile (#825/#835/#836)
 recipes/hgl-ai.toml	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 recipes/hgl-compiler.toml	HowardHinnant	1	provenance	Upstream owner of the SHA-256 pinned date 3.0.4 archive for offline SDK provisioning (#2034)
+recipes/hgl-compiler.toml	ccache	2	provenance	Upstream owner of the pinned ccache 4.14.4 Darwin and Linux binary distributions (#2116)
 recipes/hgl-compiler.toml	codeload.github.com	2	provenance	Upstream archive host of the SHA-256 pinned doctest 2.5.3 and date 3.0.4 sources (#636, #1104, #2034)
 recipes/hgl-compiler.toml	doctest	1	provenance	Upstream owner of the doctest v2.5.3 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS runtime steps stage it (#636, #1104)
+recipes/hgl-compiler.toml	github.com	2	provenance	Release archive host for the two SHA-256 pinned ccache 4.14.4 distributions (#2116)
 recipes/hgl-compiler.toml	hgl-compiler	4	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	hgl_core	5	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	hgl_spec	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)

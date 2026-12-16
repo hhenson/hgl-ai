@@ -1028,19 +1028,16 @@ mod tests {
         f.write(&slot, b"b\n", 0o600).unwrap();
         // One of the host's turns is still open (its turn lock is held), one finished.
         let work = f.env.home.join("hgl-ai/work");
-        for task in ["demo-7", "demo-8"] {
-            let dir = work.join("w1").join(task);
-            std::fs::create_dir_all(&dir).unwrap();
-        }
+        let locks = hgl_ai_config::work_locks::ensure(&work).unwrap();
         let held = std::fs::File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(work.join("w1/demo-7/turn.lock"))
+            .open(locks.join(format!("turn-{}.lock", "a".repeat(64))))
             .unwrap();
         held.try_lock().unwrap();
-        std::fs::File::create(work.join("w1/demo-8/turn.lock")).unwrap();
+        std::fs::File::create(locks.join(format!("turn-{}.lock", "b".repeat(64)))).unwrap();
 
         let start = tokio::time::Instant::now();
         f.on(move |cmd| {

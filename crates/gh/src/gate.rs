@@ -32,6 +32,7 @@ pub(crate) use crate::land::check as land_check;
 pub(crate) mod carry;
 pub(crate) mod clean;
 pub(crate) mod generated;
+pub(crate) mod order;
 pub(crate) mod owner_questions;
 pub(crate) mod policy;
 pub(crate) mod signoff;
@@ -296,6 +297,8 @@ pub(crate) use hgl_ai_forge::RECEIPT_CARRY_REPO;
 pub struct Opts {
     /// Main pinned by the fixed-command helper. Its requested head can advance by a verified update.
     pub pinned_main: Option<[u8; 40]>,
+    /// The service's checked trigger and local Git result (#2120).
+    pub checked_ask: Option<crate::land::service::CheckedAsk>,
     /// Evaluate explicit failures even while review or receipt carry is pending.
     pub train: bool,
     pub hygiene_read: bool,
@@ -1139,7 +1142,10 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             }
         };
     }
-    if ms == "DIRTY" || f.train_conflict {
+    let git_clean = opts
+        .checked_ask
+        .is_some_and(|proof| proof.git_clean(head, main));
+    if (ms == "DIRTY" && !git_clean) || f.train_conflict {
         return done(Kind::Conflict, format!("{line} conflicts CONFLICT"), false);
     }
     if rules.verdicts_skipped {
@@ -1239,7 +1245,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             false,
         );
     }
-    if pr.mergeable != Some(true) {
+    if pr.mergeable != Some(true) && !git_clean {
         let m = match pr.mergeable {
             None => "not computed yet",
             _ => "false",
@@ -2176,8 +2182,21 @@ async fn fill<F: Forge>(
             f.behind = Some(forge.commits_behind(repo, &head, main).await?);
         }
         Need::Predecessor => {
+            let preference = match bus {
+                Some(bus) => order::Preference::for_gate(bus, repo, s.train_allowed(repo)).await?,
+                None => order::Preference::default(),
+            };
             f.predecessor = Some(
-                stack::predecessor(forge, repo, n, &head, main, f.verdict_base.as_deref()).await?,
+                stack::predecessor(
+                    forge,
+                    repo,
+                    n,
+                    &head,
+                    main,
+                    f.verdict_base.as_deref(),
+                    &preference,
+                )
+                .await?,
             );
         }
         Need::Parents => {
@@ -3353,10 +3372,6 @@ async fn merge_step<F: Forge>(
     {
         p.hosted_advisory = advisory.map(str::to_owned);
     }
-    let mut rec = match &begun.change {
-        Change::Write(p) => Some(p.as_ref().clone()),
-        _ => record,
-    };
     // The lease's max age, read before the request.
     let lease = match (lock, bus) {
         (Some(_), Some(b)) => Some(b.locks_max_age().await?),
@@ -3372,8 +3387,19 @@ async fn merge_step<F: Forge>(
         Err(Error::Held { until, .. }) => return held(&until),
         Err(e) => return Err(e),
     }
+    if let (Some(previous), Some(bus), Some(lock)) = (&record, bus, lock)
+        && previous.closed_stage.is_some()
+        && !Box::pin(intent::archive_closure(bus, lock, repo, number, previous)).await?
+    {
+        return Landing::Blocked("previous Land ask still active".into())
+            .outcome(repo, number, head);
+    }
     // The intent first, fenced: no request when it cannot be written.
     change(&begun.change).await?;
+    let mut rec = match &begun.change {
+        Change::Write(p) => Some(p.as_ref().clone()),
+        _ => record,
+    };
     if opts.by == Lander::Coordinator {
         let checked = Guarded::new(forge, g);
         let safe = async {
@@ -3434,6 +3460,7 @@ async fn merge_step<F: Forge>(
         rec.as_ref(),
         Some(review),
         (opts.by == Lander::Coordinator).then_some((s, repo, opts.closes)),
+        opts.checked_ask.map(|ask| (s, ask)),
         &s.review_bot,
         carried,
         declared_closing,
@@ -3441,6 +3468,12 @@ async fn merge_step<F: Forge>(
     .await
     {
         Ok(a) => a,
+        Err(e @ Error::LandingStopped(_)) if opts.checked_ask.is_some() => {
+            if begun.fresh {
+                change(&Change::Delete).await?;
+            }
+            return Err(e);
+        }
         // Stopped before it was sent: a fresh intent has no request in, and goes; one found
         // there is kept as it was.
         Err(Error::Held { until, .. }) => {
@@ -3464,7 +3497,12 @@ async fn merge_step<F: Forge>(
     // anything else (the poll included), so no later refusal deletes it. Not held: it
     // records what the forge answered. A failure to write it after the forge reported the merge is
     // PARTIAL (rule 0a): the merge is evidenced.
-    if let Some(p) = rec.as_mut() {
+    // A checked Land ask on Forgejo already journaled the exact merge under
+    // this lease before deleting its stage. Do not overwrite it with the
+    // pre-dispatch snapshot, which knows only the head.
+    if let Some(p) = rec.as_mut()
+        && !(opts.checked_ask.is_some() && matches!(first, Merge::Merged { .. }))
+    {
         let c = intent::sent(p, &first, first_request, failure.as_mut());
         if c != Change::Keep {
             // A synchronous success is already evidence. Its fenced sent write

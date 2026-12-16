@@ -81,6 +81,7 @@ pub fn seat(
     }
     let mut run = profile(cfg, opts, runtime, work, writable, screen, provider_state)?;
     run.grant_program(opts.program)?;
+    run.deny_work_locks(&cfg.work_root().map_err(io::Error::other)?)?;
     if let Some(path) = &cfg.bridge.review_recipe_credential {
         let path = hgl_ai_config::expand(path).map_err(io::Error::other)?;
         run.deny_file(&path)?;
