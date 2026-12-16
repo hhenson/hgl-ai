@@ -55,13 +55,14 @@ impl<'a> OwnerDispatch<'a> {
 
     /// Recheck the task, review tier, pull and its question scope under
     /// the landing guard. The second pull must still be the one we scoped.
-    pub(super) async fn check_forge(
+    async fn check_forge(
         &self,
         forge: &impl Forge,
         s: &Settings,
         bus: &Bus,
         pull: &Read<LandPull>,
-    ) -> Result<bool> {
+        evidence: &Evidence,
+    ) -> Result<()> {
         let t = &self.authority.work.target;
         let p = pull
             .as_ref()
@@ -80,6 +81,9 @@ impl<'a> OwnerDispatch<'a> {
                 &t.head,
             ))
             .await?;
+        if review_digest(p, &self.authors.families, simple, evidence) != self.review {
+            return Err(Error::LandingStopped("owner review changed".into()));
+        }
         if Box::pin(forge.land_pull(&t.repo, t.pr)).await? != *p
             || Box::pin(read_question(
                 forge,
@@ -101,21 +105,12 @@ impl<'a> OwnerDispatch<'a> {
         if threads.other > 0 || threads.bot_at(&t.head) > 0 {
             return Err(Error::LandingStopped("owner review threads changed".into()));
         }
-        Ok(simple)
+        Ok(())
     }
 
     /// Use the closing strict host read for the receipt fold, including
     /// newly eligible objections. Compare only identities used by this PR.
-    fn review_matches(
-        &self,
-        p: &LandPull,
-        simple: bool,
-        live: &[HostRecord],
-        mut evidence: Evidence,
-    ) -> bool {
-        evidence
-            .reviews
-            .retain(|r| !r.clean || !self.authors.seats.contains(&r.reviewer));
+    fn same_reviewers(&self, live: &[HostRecord], evidence: &Evidence) -> bool {
         // A runtime or effort change can invalidate an otherwise identical
         // review without advancing Notes. Ignore host heartbeat and turn data.
         fn binding(r: &hgl_ai_proto::SeatRecord) -> impl PartialEq + '_ {
@@ -130,7 +125,6 @@ impl<'a> OwnerDispatch<'a> {
         evidence.reviews.iter().all(|r| same(&r.reviewer))
             && evidence.signoffs.iter().all(|r| same(&r.seat))
             && evidence.objections.iter().all(|r| same(&r.seat))
-            && review_digest(p, &self.authors.families, simple, &evidence) == self.review
     }
 
     async fn validate(
@@ -139,15 +133,14 @@ impl<'a> OwnerDispatch<'a> {
         bus: &Bus,
         pull: &Read<LandPull>,
         scope: &Shared,
-        simple: bool,
-    ) -> Result<()> {
+    ) -> Result<Box<Evidence>> {
         let p = pull
             .as_ref()
             .map_err(|e| Error::LandingStopped(e.clone()))?;
         let t = &self.authority.work.target;
         let hosts = bus.dispatch_hosts(chrono::Utc::now()).await?;
         let live = Seats::from_hosts(&hosts);
-        let evidence = scoped_evidence(
+        let mut evidence = scoped_evidence(
             &self.receipts,
             s.owner_for(&t.repo),
             &s.controller,
@@ -156,7 +149,10 @@ impl<'a> OwnerDispatch<'a> {
         )
         .remove(&(t.repo.clone(), t.pr))
         .unwrap_or_default();
-        if !self.review_matches(p, simple, &hosts, evidence) {
+        evidence
+            .reviews
+            .retain(|r| !r.clean || !self.authors.seats.contains(&r.reviewer));
+        if !self.same_reviewers(&hosts, &evidence) {
             return Err(Error::LandingStopped("owner review changed".into()));
         }
         let latest =
@@ -178,47 +174,47 @@ impl<'a> OwnerDispatch<'a> {
                 "owner landing protection changed".into(),
             ));
         }
-        Ok(())
+        Ok(Box::new(evidence))
     }
 
     pub(super) async fn finish(
         self: Box<Self>,
+        forge: &impl Forge,
         s: &Settings,
         guard: crate::guard::Guard<'_>,
         pull: &Read<LandPull>,
         scope: &Shared,
         notes: (String, u64, u64),
-        simple: bool,
     ) -> Result<()> {
         let bus = guard
             .bus()
             .ok_or_else(|| crate::invalid("missing Land ask hub"))?;
         let step = "dispatching the checked Land ask";
-        // The lease must cover the evidence reads and the evidence must
-        // cover the lease refresh. Keep the same opening proofs on a
-        // concurrent write, even if it restored the previous value.
-        let before = Box::pin(bus.landing_evidence_position()).await?;
-        Box::pin(self.validate(s, bus, pull, scope, simple)).await?;
-        #[cfg(all(test, feature = "integration-tests"))]
-        dispatch_fixture::pause(&dispatch_fixture::OWNER_BEFORE_LEASE_REFRESH).await;
-        guard.check(step).await?;
-        let after = Box::pin(bus.landing_evidence_position()).await?;
-        if before != after {
-            // A different task or a heartbeat may have written the bucket.
-            // Permit one fresh validation, then defer if still changing.
-            Box::pin(self.validate(s, bus, pull, scope, simple)).await?;
-            guard.check(step).await?;
-            if Box::pin(bus.landing_evidence_position()).await? != after {
-                return Err(Error::LandingStopped(
-                    "owner evidence still changing".into(),
-                ));
+        // Keep hub evidence stable across the closing Forge reads and lease
+        // refresh. A concurrent heartbeat gets one retry with the same proofs.
+        let mut before = Box::pin(bus.landing_evidence_position()).await?;
+        for _attempt in 0..2 {
+            let evidence = Box::pin(self.validate(s, bus, pull, scope)).await?;
+            #[cfg(all(test, feature = "integration-tests"))]
+            if _attempt == 0 {
+                dispatch_fixture::pause(&dispatch_fixture::OWNER_BEFORE_LEASE_REFRESH).await;
             }
+            guard.check(step).await?;
+            Box::pin(self.check_forge(forge, s, bus, pull, &evidence)).await?;
+            guard.check(step).await?;
+            let after = Box::pin(bus.landing_evidence_position()).await?;
+            if before == after {
+                if bus.notes_window().await? != notes {
+                    return Err(Error::LandingStopped(
+                        "owner Notes changed before dispatch".into(),
+                    ));
+                }
+                return Ok(());
+            }
+            before = after;
         }
-        if bus.notes_window().await? != notes {
-            return Err(Error::LandingStopped(
-                "owner Notes changed before dispatch".into(),
-            ));
-        }
-        Ok(())
+        Err(Error::LandingStopped(
+            "owner evidence still changing".into(),
+        ))
     }
 }

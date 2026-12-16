@@ -2524,11 +2524,10 @@ pub(crate) async fn before_dispatch<F: Forge>(
     if let Some(dispatch) = protection {
         #[cfg(all(test, feature = "integration-tests"))]
         dispatch_fixture::pause(&dispatch_fixture::OWNER_BEFORE_FINAL_GUARD).await;
-        let simple = Box::pin(dispatch.check_forge(&forge, s, bus, &pull)).await?;
         guard.check(step).await?;
         #[cfg(all(test, feature = "integration-tests"))]
         dispatch_fixture::pause(&dispatch_fixture::OWNER_GUARD_COMPLETE).await;
-        Box::pin(dispatch.finish(s, guard, &pull, &shared, (stream, first, last), simple)).await
+        Box::pin(dispatch.finish(&forge, s, guard, &pull, &shared, (stream, first, last))).await
     } else {
         guard.confirm_lock(step).await
     }

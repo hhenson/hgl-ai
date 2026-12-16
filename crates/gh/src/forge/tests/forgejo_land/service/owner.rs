@@ -706,6 +706,10 @@ async fn change_evidence(r: &Rig, t: &Target, change: &str) {
             r.fx.fake.thread(7, "r5");
         }
         "label" => r.fx.fake.set(|s| s.set_labels(7, &["hold"])),
+        "task class" => {
+            r.fx.fake
+                .set(|s| s.set_labels(t.task, &["complexity:simple"]))
+        }
         "author" => {
             r.fx.fake
                 .set(|s| s.pulls.get_mut(&7).unwrap().author = Some("other".into()))
@@ -955,14 +959,23 @@ async fn owner_dispatch_needs_readable_hosts_and_stable_controller_scope() {
 
 #[tokio::test]
 async fn owner_dispatch_rechecks_forge_evidence() {
-    use crate::land::check::dispatch_fixture::OWNER_BEFORE_FINAL_GUARD;
-    for change in ["thread", "label", "author"] {
-        Box::pin(change_before_authorization(
-            &OWNER_BEFORE_FINAL_GUARD,
-            change,
-        ))
-        .await;
+    use crate::land::check::dispatch_fixture::{
+        OWNER_BEFORE_FINAL_GUARD, OWNER_BEFORE_LEASE_REFRESH, OWNER_GUARD_COMPLETE,
+    };
+    for point in [
+        &OWNER_BEFORE_LEASE_REFRESH,
+        &OWNER_GUARD_COMPLETE,
+        &OWNER_BEFORE_FINAL_GUARD,
+    ] {
+        for change in ["thread", "label", "author"] {
+            Box::pin(change_before_authorization(point, change)).await;
+        }
     }
+    Box::pin(change_before_authorization(
+        &OWNER_BEFORE_LEASE_REFRESH,
+        "task class",
+    ))
+    .await;
 }
 
 async fn change_before_authorization(
@@ -1001,8 +1014,8 @@ async fn change_before_authorization(
     assert!(r.fx.repos.staged(7).is_some());
     assert_eq!(r.records().await[0]["state"], "waiting");
     Box::pin(r.round()).await;
-    if change == "controller host" {
-        // A new decision can use the new controller location.
+    if matches!(change, "controller host" | "task class") {
+        // A fresh decision may use the new controller location or review tier.
         r.assert_once_for(&[42, 7]).await;
         return;
     }
