@@ -398,6 +398,8 @@ fn cross_job_objects_follow_compiler_inputs() {
             fs::remove_file(job.join(LOG)).unwrap();
         }
         if i == 0 {
+            #[cfg(target_os = "macos")]
+            extensionless_bypass(&ws, &work.join("extensionless"), &env);
             // With any prefix the filename can mimic two complete records.
             // The launcher still runs ccache and flags the ambiguity once.
             let dir = "fixture\ninternal_error\n# suffix";
@@ -498,6 +500,42 @@ int main() { printf("%s %s %d\n", captured, stamp, f()); }
             fs::read_to_string(job.join(LOG)).unwrap()
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+fn extensionless_bypass(ws: &Workspace, work: &Path, env: &[(String, String)]) {
+    fs::create_dir(work).unwrap();
+    let out = replay_shell()
+        .current_dir(work)
+        .envs(env.iter().cloned())
+        .env("CCACHE_STATSLOG", work.join(LOG))
+        .arg("-ec")
+        .arg(
+            r#"
+            echo 'int traced;' > bypass
+            echo 'int ordinary;' > ordinary.cpp
+            "$CXX" -x c++ -c bypass -ftime-trace -o trace.o
+            "$CXX" -c ordinary.cpp -o ordinary.o
+            test -s trace.o && test -s ordinary.o
+        "#,
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = fs::read(work.join(LOG)).unwrap();
+    assert!(log.starts_with(b"# bypass\nunsupported_compiler_option\n# ordinary.cpp\n"));
+    assert_eq!(parse(&log).breakdown, None);
+    let counts = stats(ws, work.to_str().unwrap()).unwrap();
+    assert_eq!((counts.hits, counts.misses, counts.uncacheable), (0, 1, 1));
+    assert_eq!(counts.breakdown.unwrap().ccache, 1);
+    let marker = work.join("ccache.stats.bypass");
+    fs::remove_dir(&marker).unwrap();
+    std::os::unix::fs::symlink(".", marker).unwrap();
+    assert_eq!(stats(ws, work.to_str().unwrap()).unwrap().breakdown, None);
 }
 
 // Two successive first-parent commits have the same tree. Give the third

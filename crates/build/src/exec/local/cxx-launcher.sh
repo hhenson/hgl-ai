@@ -90,6 +90,7 @@ explicit_pch() {
     [[ $warn_pch == true && $forced_include == true ]]
 }
 ambiguous=false
+saw_bypass=false
 for arg in "$@"; do
     case "$arg" in
         -fdeps-*|-include*|-imacros*|-Xclang|-Xpreprocessor|-Wp,*|@*|*.pch|*.gch|-B*|-specs*|--specs*|-wrapper)
@@ -100,6 +101,7 @@ for arg in "$@"; do
             fi
             bypass oth "$@" ;;
         *$'\n# '*) ambiguous=true ;;
+        bypass) saw_bypass=true ;;
     esac
 done
 
@@ -177,6 +179,10 @@ fi
 # before it becomes indistinguishable from two complete calls in the log.
 if [[ $ambiguous == true ]]; then
     printf '#\0:amb\n' >> "$CCACHE_STATSLOG" || :
+elif [[ $saw_bypass == true ]]; then
+    # Distinguish the literal argument from the old "# bypass" marker.
+    # One directory per step keeps evidence out of the bounded stats log.
+    mkdir "$CCACHE_STATSLOG.bypass" 2>/dev/null || :
 fi
 
 # Ninja requests full dependencies. Map debug paths only. Keep semantic

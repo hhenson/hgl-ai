@@ -175,12 +175,18 @@ pub(crate) fn configure(
 /// The scratch file is step-controlled. Use the artifact reader's directory
 /// walk, reject links and special files, and bound reads even if it grows.
 pub(crate) fn stats(ws: &Workspace, scratch: &str) -> Option<CxxStats> {
+    use rustix::fs::{AtFlags, FileType, statat};
+
     let dir = artifact_directory(ws, Path::new(scratch)).ok()?;
     const LIMIT: u64 = 16 << 20;
     let file = crate::exec::source::open_regular(&dir, LOG, LIMIT, LOG).ok()?;
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() <= LIMIT as usize).then(|| parse(&bytes))
+    (bytes.len() <= LIMIT as usize).then(|| {
+        let saw_bypass = statat(&dir, "ccache.stats.bypass", AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory);
+        parse_records(&bytes, saw_bypass)
+    })
 }
 
 // ccache 4.14.4 statistics.cpp marks these call outcomes FLAG_UNCACHEABLE
@@ -236,7 +242,12 @@ impl CcacheRecord {
     }
 }
 
+#[cfg(test)]
 fn parse(bytes: &[u8]) -> CxxStats {
+    parse_records(bytes, false)
+}
+
+fn parse_records(bytes: &[u8], saw_bypass: bool) -> CxxStats {
     let mut stats = CxxStats::default();
     let mut breakdown = CxxUncacheable::default();
     let mut calls = 0_u32;
@@ -260,7 +271,7 @@ fn parse(bytes: &[u8]) -> CxxStats {
             // filename can be one multiline input. Require a hit or miss
             // to disambiguate the legacy marker at that boundary.
             complete &= !(possible_legacy_bypass && line.starts_with(b"# "));
-            possible_legacy_bypass = line == b"# bypass";
+            possible_legacy_bypass = !saw_bypass && line == b"# bypass";
             complete &= record.take().is_none_or(CcacheRecord::complete);
             calls += 1;
             match line {
@@ -340,6 +351,24 @@ mod attribution {
         );
         assert_eq!((stats.hits, stats.misses, stats.uncacheable), (0, 1, 1));
         assert_eq!(stats.breakdown, None);
+    }
+
+    #[test]
+    fn literal_bypass_evidence_never_overrides_an_ambiguous_filename() {
+        for outcome in [
+            "unsupported_compiler_option",
+            "could_not_use_modules",
+            "output_to_stdout",
+        ] {
+            let log = format!("# bypass\n{outcome}\n# ordinary.cpp\ncache_miss\n");
+            assert_eq!(parse(log.as_bytes()).breakdown, None);
+            let counts = parse_records(log.as_bytes(), true);
+            assert_eq!((counts.hits, counts.misses, counts.uncacheable), (0, 1, 1));
+            assert_eq!(counts.breakdown.unwrap().ccache, 1);
+            let mixed =
+                format!("{log}#\0:amb\n# bypass\ninternal_error\n# suffix/input.cpp\ncache_miss\n");
+            assert_eq!(parse_records(mixed.as_bytes(), true).breakdown, None);
+        }
     }
 
     #[test]
