@@ -179,10 +179,10 @@ fi
 # before it becomes indistinguishable from two complete calls in the log.
 if [[ $ambiguous == true ]]; then
     printf '#\0:amb\n' >> "$CCACHE_STATSLOG" || :
-elif [[ $saw_bypass == true ]]; then
-    # Distinguish the literal argument from the old "# bypass" marker.
-    # One directory per step keeps evidence out of the bounded stats log.
-    mkdir "$CCACHE_STATSLOG.bypass" 2>/dev/null || :
+elif [[ $saw_bypass == true && -n ${CCACHE_STATSLOG:-} ]]; then
+    # Only these calls can disambiguate their own "# bypass" header.
+    # Leave unrelated records, including direct ccache calls, in the main log.
+    export CCACHE_STATSLOG="$CCACHE_STATSLOG.literal"
 fi
 
 # Ninja requests full dependencies. Map debug paths only. Keep semantic

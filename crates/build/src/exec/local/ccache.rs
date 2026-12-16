@@ -74,6 +74,7 @@ fn publish(root: &Path) -> std::io::Result<PathBuf> {
 }
 
 const LOG: &str = "ccache.stats";
+const LITERAL_LOG: &str = "ccache.stats.literal";
 // The driver sets this only for opted-in steps, even when staging fails.
 pub(super) const TOOL_ENV: &str = "HGL_AI_CCACHE";
 
@@ -175,18 +176,30 @@ pub(crate) fn configure(
 /// The scratch file is step-controlled. Use the artifact reader's directory
 /// walk, reject links and special files, and bound reads even if it grows.
 pub(crate) fn stats(ws: &Workspace, scratch: &str) -> Option<CxxStats> {
-    use rustix::fs::{AtFlags, FileType, statat};
+    use rustix::fs::{AtFlags, statat};
+    use rustix::io::Errno;
 
     let dir = artifact_directory(ws, Path::new(scratch)).ok()?;
     const LIMIT: u64 = 16 << 20;
-    let file = crate::exec::source::open_regular(&dir, LOG, LIMIT, LOG).ok()?;
-    let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() <= LIMIT as usize).then(|| {
-        let saw_bypass = statat(&dir, "ccache.stats.bypass", AtFlags::SYMLINK_NOFOLLOW)
-            .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory);
-        parse_records(&bytes, saw_bypass)
-    })
+    // Each call writes to exactly one of the two logs. They share the
+    // original byte budget, and either can be the only log for a step.
+    let mut remaining = LIMIT;
+    let mut logs = [None, None];
+    for (name, log) in [LOG, LITERAL_LOG].into_iter().zip(&mut logs) {
+        if matches!(
+            statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW),
+            Err(Errno::NOENT)
+        ) {
+            continue;
+        }
+        let file = crate::exec::source::open_regular(&dir, name, remaining, name).ok()?;
+        let mut bytes = Vec::new();
+        file.take(remaining + 1).read_to_end(&mut bytes).ok()?;
+        remaining = remaining.checked_sub(bytes.len() as u64)?;
+        *log = Some(bytes);
+    }
+    let [raw, literal] = logs;
+    (raw.is_some() || literal.is_some()).then(|| parse_logs(raw.as_deref(), literal.as_deref()))
 }
 
 // ccache 4.14.4 statistics.cpp marks these call outcomes FLAG_UNCACHEABLE
@@ -244,13 +257,34 @@ impl CcacheRecord {
 
 #[cfg(test)]
 fn parse(bytes: &[u8]) -> CxxStats {
-    parse_records(bytes, false)
+    parse_logs(Some(bytes), None)
 }
 
-fn parse_records(bytes: &[u8], saw_bypass: bool) -> CxxStats {
+fn parse_logs(raw: Option<&[u8]>, literal: Option<&[u8]>) -> CxxStats {
     let mut stats = CxxStats::default();
     let mut breakdown = CxxUncacheable::default();
-    let mut calls = 0_u32;
+    let mut complete = true;
+    for (log, saw_bypass) in [(raw, false), (literal, true)] {
+        if let Some(bytes) = log {
+            complete &= parse_records(bytes, saw_bypass, &mut stats, &mut breakdown);
+        }
+    }
+    // Subtract cacheable calls once across both logs, even if one is partial.
+    stats.uncacheable = stats.uncacheable.saturating_sub(stats.hits + stats.misses);
+    let bypasses = breakdown.explicit_pch + breakdown.implicit_pch + breakdown.other_bypass;
+    if complete && let Some(remainder) = stats.uncacheable.checked_sub(bypasses) {
+        breakdown.ccache = remainder;
+        stats.breakdown = Some(breakdown);
+    }
+    stats
+}
+
+fn parse_records(
+    bytes: &[u8],
+    saw_bypass: bool,
+    stats: &mut CxxStats,
+    breakdown: &mut CxxUncacheable,
+) -> bool {
     let mut complete = bytes.ends_with(b"\n");
     let mut possible_legacy_bypass = false;
     // Keep computing legacy totals even after attribution becomes unknown.
@@ -273,7 +307,7 @@ fn parse_records(bytes: &[u8], saw_bypass: bool) -> CxxStats {
             complete &= !(possible_legacy_bypass && line.starts_with(b"# "));
             possible_legacy_bypass = !saw_bypass && line == b"# bypass";
             complete &= record.take().is_none_or(CcacheRecord::complete);
-            calls += 1;
+            stats.uncacheable += 1;
             match line {
                 b"#\0:exp" => breakdown.explicit_pch += 1,
                 b"#\0:imp" => breakdown.implicit_pch += 1,
@@ -302,15 +336,7 @@ fn parse_records(bytes: &[u8], saw_bypass: bool) -> CxxStats {
             call.internal_error |= line == b"internal_error";
         }
     }
-    complete &= record.is_none_or(CcacheRecord::complete);
-    let cacheable = stats.hits + stats.misses;
-    stats.uncacheable = calls.saturating_sub(cacheable);
-    let bypasses = breakdown.explicit_pch + breakdown.implicit_pch + breakdown.other_bypass;
-    if complete && let Some(remainder) = stats.uncacheable.checked_sub(bypasses) {
-        breakdown.ccache = remainder;
-        stats.breakdown = Some(breakdown);
-    }
-    stats
+    complete && record.is_none_or(CcacheRecord::complete)
 }
 
 #[cfg(test)]
@@ -362,13 +388,25 @@ mod attribution {
         ] {
             let log = format!("# bypass\n{outcome}\n# ordinary.cpp\ncache_miss\n");
             assert_eq!(parse(log.as_bytes()).breakdown, None);
-            let counts = parse_records(log.as_bytes(), true);
+            let counts = parse_logs(None, Some(log.as_bytes()));
             assert_eq!((counts.hits, counts.misses, counts.uncacheable), (0, 1, 1));
             assert_eq!(counts.breakdown.unwrap().ccache, 1);
-            let mixed =
-                format!("{log}#\0:amb\n# bypass\ninternal_error\n# suffix/input.cpp\ncache_miss\n");
-            assert_eq!(parse_records(mixed.as_bytes(), true).breakdown, None);
+            for raw in [
+                &b"# bypass\ninternal_error\n# suffix/input.cpp\ncache_miss\n"[..],
+                b"#\0:amb\n# other.cpp\ncache_miss\n",
+            ] {
+                let mixed = parse_logs(Some(raw), Some(log.as_bytes()));
+                assert_eq!(mixed.misses, 2);
+                assert_eq!(mixed.breakdown, None);
+            }
         }
+    }
+
+    #[test]
+    fn an_outcome_in_one_log_cannot_complete_a_record_in_the_other() {
+        let stats = parse_logs(Some(b"# input.cpp\n"), Some(b"cache_miss\n"));
+        assert_eq!((stats.hits, stats.misses, stats.uncacheable), (0, 1, 0));
+        assert_eq!(stats.breakdown, None);
     }
 
     #[test]

@@ -399,7 +399,10 @@ fn cross_job_objects_follow_compiler_inputs() {
         }
         if i == 0 {
             #[cfg(target_os = "macos")]
-            extensionless_bypass(&ws, &work.join("extensionless"), &env);
+            {
+                extensionless_bypass(&ws, &work.join("extensionless"), &env);
+                mixed_bypass_logs(&ws, &work, &env);
+            }
             // With any prefix the filename can mimic two complete records.
             // The launcher still runs ccache and flags the ambiguity once.
             let dir = "fixture\ninternal_error\n# suffix";
@@ -503,6 +506,49 @@ int main() { printf("%s %s %d\n", captured, stamp, f()); }
 }
 
 #[cfg(target_os = "macos")]
+fn mixed_bypass_logs(ws: &Workspace, root: &Path, env: &[(String, String)]) {
+    for output in [false, true] {
+        let work = root.join(if output { "output" } else { "source" });
+        let input = "bypass\ninternal_error\n# suffix/input.cpp";
+        fs::create_dir_all(work.join(input).parent().unwrap()).unwrap();
+        fs::write(work.join(input), format!("int raw_{};", u8::from(output))).unwrap();
+        let out = replay_shell()
+            .current_dir(&work)
+            .envs(env.iter().cloned())
+            .env("CCACHE_STATSLOG", work.join(LOG))
+            .env("INPUT", input)
+            .env("OUTPUT", output.to_string())
+            .arg("-ec")
+            .arg(
+                r#"
+                if [ "$OUTPUT" = true ]; then
+                    echo 'int unrelated;' > unrelated.cpp
+                    "$CXX" -c unrelated.cpp -o bypass
+                    test -s bypass
+                else
+                    echo 'int traced;' > bypass
+                    "$CXX" -x c++ -c bypass -ftime-trace -o trace.o
+                    test -s trace.o
+                fi
+                "$HGL_AI_CCACHE" "$HGL_AI_REAL_CXX" -c "$INPUT" -o raw.o
+                test -s raw.o
+            "#,
+            )
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let counts = stats(ws, work.to_str().unwrap()).unwrap();
+        let totals = if output { (0, 2, 1) } else { (0, 1, 2) };
+        assert_eq!((counts.hits, counts.misses, counts.uncacheable), totals);
+        assert_eq!(counts.breakdown, None, "output={output}");
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn extensionless_bypass(ws: &Workspace, work: &Path, env: &[(String, String)]) {
     fs::create_dir(work).unwrap();
     let out = replay_shell()
@@ -515,8 +561,10 @@ fn extensionless_bypass(ws: &Workspace, work: &Path, env: &[(String, String)]) {
             echo 'int traced;' > bypass
             echo 'int ordinary;' > ordinary.cpp
             "$CXX" -x c++ -c bypass -ftime-trace -o trace.o
+            "$CXX" -x c++ -c bypass -fmodules -o modules.o
+            "$CXX" -x c++ -c bypass -o - > stdout.o
             "$CXX" -c ordinary.cpp -o ordinary.o
-            test -s trace.o && test -s ordinary.o
+            test -s trace.o && test -s modules.o && test -s stdout.o && test -s ordinary.o
         "#,
         )
         .output()
@@ -526,16 +574,56 @@ fn extensionless_bypass(ws: &Workspace, work: &Path, env: &[(String, String)]) {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let log = fs::read(work.join(LOG)).unwrap();
-    assert!(log.starts_with(b"# bypass\nunsupported_compiler_option\n# ordinary.cpp\n"));
-    assert_eq!(parse(&log).breakdown, None);
+    let literal = fs::read(work.join(LITERAL_LOG)).unwrap();
+    assert_eq!(
+        literal,
+        b"# bypass\nunsupported_compiler_option\n# bypass\ncould_not_use_modules\n\
+          # bypass\noutput_to_stdout\n"
+    );
+    let raw = fs::read(work.join(LOG)).unwrap();
+    assert!(raw.starts_with(b"# ordinary.cpp\ncache_miss\n"));
     let counts = stats(ws, work.to_str().unwrap()).unwrap();
-    assert_eq!((counts.hits, counts.misses, counts.uncacheable), (0, 1, 1));
-    assert_eq!(counts.breakdown.unwrap().ccache, 1);
-    let marker = work.join("ccache.stats.bypass");
-    fs::remove_dir(&marker).unwrap();
-    std::os::unix::fs::symlink(".", marker).unwrap();
-    assert_eq!(stats(ws, work.to_str().unwrap()).unwrap().breakdown, None);
+    assert_eq!((counts.hits, counts.misses, counts.uncacheable), (0, 1, 3));
+    assert_eq!(counts.breakdown.unwrap().ccache, 3);
+}
+
+#[test]
+fn stats_logs_share_the_cutoff_and_reject_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let path = root.to_str().unwrap();
+    let ws = Workspace {
+        src: path.into(),
+        build: path.into(),
+        tmp: path.into(),
+        job: Some(path.into()),
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    assert_eq!(stats(&ws, path), None);
+    let literal = root.join(LITERAL_LOG);
+    let record = b"# bypass\nunsupported_compiler_option\n";
+    fs::write(&literal, record).unwrap();
+    assert_eq!(stats(&ws, path).unwrap().breakdown.unwrap().ccache, 1);
+    let raw = root.join(LOG);
+    let mut log = b"# input.cpp\ncache_miss\n".to_vec();
+    log.resize((16 << 20) - record.len() - 1, b'x');
+    log.push(b'\n');
+    fs::write(&raw, log).unwrap();
+    let counts = stats(&ws, path).unwrap();
+    assert_eq!((counts.misses, counts.uncacheable), (1, 1));
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&literal)
+        .unwrap()
+        .write_all(b"\n")
+        .unwrap();
+    assert_eq!(stats(&ws, path), None);
+    fs::remove_file(&literal).unwrap();
+    fs::write(&raw, b"# ordinary.cpp\ncache_miss\n").unwrap();
+    std::os::unix::fs::symlink(&raw, &literal).unwrap();
+    assert_eq!(stats(&ws, path), None);
 }
 
 // Two successive first-parent commits have the same tree. Give the third
