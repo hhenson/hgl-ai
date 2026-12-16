@@ -2421,7 +2421,9 @@ pub(crate) async fn before_dispatch<F: Forge>(
     }) {
         let required = Box::pin(review.review_requirements(&forge, repo, main)).await?;
         let revision = Box::pin(review_recipe(bus, repo, &required)).await?;
-        Some((review, required, revision))
+        let live = bus.dispatch_hosts(chrono::Utc::now()).await?;
+        let scope = Box::pin(shared_facts(bus, s, repo, &rules, &live, Vec::new())).await?;
+        Some((review, required, revision, Box::new(scope)))
     } else {
         None
     };
@@ -2440,12 +2442,10 @@ pub(crate) async fn before_dispatch<F: Forge>(
     #[cfg(all(test, feature = "integration-tests"))]
     dispatch_fixture::pause(&dispatch_fixture::AFTER_START_PUSH).await;
     guard.check("dispatching the checked Land ask").await?;
-    let hosts = if let Some((review, required, revision)) = scoped_review {
+    let hosts = if let Some((review, required, revision, scope)) = scoped_review {
         // Leave the common hold and Notes reads after the last review checks.
         // A changed reviewer binding need not advance Notes.
         Box::pin(async {
-            let live = bus.dispatch_hosts(chrono::Utc::now()).await?;
-            let scope = Box::pin(shared_facts(bus, s, repo, &rules, &live, Vec::new())).await?;
             #[cfg(all(test, feature = "integration-tests"))]
             dispatch_fixture::pause(&dispatch_fixture::AFTER_DISPATCH_READS).await;
             guard.check("dispatching the checked Land ask").await?;
