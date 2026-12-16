@@ -880,7 +880,10 @@ impl Listing {
 /// SIGTERM what is left of the tree, wait up to `grace`, SIGKILL, wait up to `wait`.
 /// `true` when nothing of it is left.
 pub async fn reap(t: &TreeId, grace: Duration, wait: Duration) -> bool {
+    #[cfg(target_os = "linux")]
     let initial = imp::listing(t);
+    #[cfg(not(target_os = "linux"))]
+    let initial = ps::initial(t, Instant::now() + grace).await;
     if initial.pids.is_empty() {
         return initial.gone();
     }
@@ -962,7 +965,7 @@ fn signal_group(t: &TreeId, sig: libc::c_int) {
 /// `/proc` offers. Built everywhere (and tested on Linux); used where there is no `/proc`.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) mod ps {
-    use super::{Listing, TreeId};
+    use super::{Instant, Listing, TreeId};
     use hgl_ai_cap::procs;
     use std::collections::BTreeSet;
     use std::io::Read as _;
@@ -1020,66 +1023,82 @@ pub(crate) mod ps {
             .is_none_or(|p| p.zombie)
     }
 
+    // Read parent and PID together. Looking up the parent later would let a
+    // vanished holder or a reused PID masquerade as a fork of the bridge.
+    type Holder = (i32, i32);
+
     fn lsof_listing(
         macos: bool,
         mut run: impl FnMut(&str) -> std::io::Result<String>,
-    ) -> std::io::Result<Vec<i32>> {
+    ) -> std::io::Result<Vec<Holder>> {
         let output = if macos {
             run("/usr/sbin/lsof").or_else(|_| run("lsof"))
         } else {
             run("lsof")
         }?;
-        output
-            .lines()
-            .map(|line| {
-                line.trim()
-                    .parse()
-                    .map_err(|_| std::io::Error::other("invalid lsof pid"))
-            })
-            .collect()
+        let invalid = || std::io::Error::other("invalid lsof holder");
+        let mut fields = output.lines().peekable();
+        let mut holders = Vec::new();
+        while let Some(line) = fields.next() {
+            let pid: i32 = line
+                .strip_prefix('p')
+                .ok_or_else(invalid)?
+                .parse()
+                .map_err(|_| invalid())?;
+            let parent: i32 = fields
+                .next()
+                .and_then(|s| s.strip_prefix('R'))
+                .ok_or_else(invalid)?
+                .parse()
+                .map_err(|_| invalid())?;
+            if pid <= 0 || parent < 0 || !fields.next().is_some_and(|s| s.starts_with('f')) {
+                return Err(invalid());
+            }
+            while fields.next_if(|s| s.starts_with('f')).is_some() {}
+            holders.push((pid, parent));
+        }
+        Ok(holders)
+    }
+
+    fn matches_lock(t: &TreeId, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        path.symlink_metadata()
+            .is_ok_and(|m| m.is_file() && Some((m.dev(), m.ino())) == t.lock_id())
     }
 
     /// A path-based listing is evidence only while it names the held descriptor.
     fn verified_holders(
         t: &TreeId,
-        list: impl FnOnce(&Path) -> std::io::Result<Vec<i32>>,
-    ) -> Option<Vec<i32>> {
-        use std::os::unix::fs::MetadataExt as _;
+        list: impl FnOnce(&Path) -> std::io::Result<Vec<Holder>>,
+    ) -> Option<Vec<Holder>> {
         let path = t.lock_path.as_deref()?;
-        let id = t.lock_id()?;
-        let matches = || {
-            path.symlink_metadata()
-                .is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == id)
-        };
-        if !matches() {
+        if !matches_lock(t, path) {
             return None;
         }
-        let pids = list(path).ok()?;
-        matches().then_some(pids)
+        let holders = list(path).ok()?;
+        matches_lock(t, path).then_some(holders)
     }
 
-    pub(super) fn checked_listing(
+    fn checked_listing(
         t: &TreeId,
-        mut snapshot: impl FnMut() -> Vec<(i32, i32, bool)>,
-        mut list: impl FnMut(&Path) -> std::io::Result<Vec<i32>>,
-    ) -> Listing {
-        let table = snapshot();
+        table: &[(i32, i32, bool)],
+        list: impl FnOnce(&Path) -> std::io::Result<Vec<Holder>>,
+    ) -> (Listing, Vec<i32>) {
         let me = std::process::id() as i32;
         let mut out = BTreeSet::new();
-        // A failed holder check cannot authorize a signal or prove the
-        // turn has ended. Independently verified group members still count.
+        // Failed checks cannot authorize a signal. Verified group members still count.
         let holders = if t.lock_path.is_some() || t.lock.is_some() {
-            verified_holders(t, &mut list)
+            verified_holders(t, list)
         } else {
             Some(Vec::new())
         };
-        let failed = holders.is_none();
         let mut pending: BTreeSet<_> = holders
-            .unwrap_or_default()
-            .into_iter()
+            .iter()
+            .flatten()
+            .map(|&(pid, _)| pid)
             .filter(|p| *p != me && *p > 1)
             .collect();
-        for &(pid, pgid, zombie) in &table {
+        for &(pid, pgid, zombie) in table {
             // lsof runs after this snapshot. A zombie's PID may have been
             // reused by a new holder, so leave that holder pending.
             if zombie {
@@ -1090,68 +1109,232 @@ pub(crate) mod ps {
                 out.insert(pid);
             }
         }
-        // A concurrent fork after the table sample can briefly inherit the
-        // bridge's lock until exec (#2298). Only a fresh, verified absence
-        // may clear that ambiguity. Never add signal targets on this pass.
-        let has_bridge = |&(pid, _, zombie): &(i32, i32, bool)| pid == me && !zombie;
-        if out.is_empty()
-            && !pending.is_empty()
-            && table.iter().any(has_bridge)
-            && !table.iter().any(|(pid, _, _)| pending.contains(pid))
-        {
-            let fresh = snapshot();
-            if fresh.iter().any(has_bridge)
-                && !fresh
-                    .iter()
-                    .any(|&(pid, pgid, zombie)| pid != me && !zombie && t.pgid == Some(pgid))
-                && verified_holders(t, list).is_some_and(|holders| holders == [me])
-            {
-                pending.clear();
-            }
-        }
-        Listing {
+        let result = Listing {
             pids: out.into_iter().collect(),
-            inconclusive: failed || !pending.is_empty(),
+            inconclusive: holders.is_none() || !pending.is_empty(),
+        };
+        // Only direct bridge children absent from the first snapshot can
+        // be concurrent forks. A turn descendant could hand off the fd.
+        let forks = if result.pids.is_empty()
+            && !pending.is_empty()
+            && table.iter().any(|&(pid, _, zombie)| pid == me && !zombie)
+            && !table.iter().any(|(pid, _, _)| pending.contains(pid))
+            && holders.as_ref().is_some_and(|seen| {
+                seen.iter().any(|&(pid, _)| pid == me)
+                    && seen.iter().all(|&(pid, parent)| pid == me || parent == me)
+            }) {
+            pending.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        (result, forks)
+    }
+
+    // A PID missing from a snapshot alone could be a partial enumeration.
+    fn exited(pid: i32) -> bool {
+        // SAFETY: signal zero checks the existence of a positive PID.
+        unsafe {
+            libc::kill(pid, 0) == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
         }
     }
 
-    #[test]
-    fn a_fork_between_the_snapshot_and_lsof_needs_fresh_proof_of_absence() {
-        let d = tempfile::tempdir().unwrap();
-        let path = d.path().join("lock");
-        let tree = TreeId {
+    /// Confirmation is only for the initial, target-free reap. Grace and
+    /// kill waits already rescan. Signals and member queries never confirm.
+    async fn confirm(
+        t: &TreeId,
+        forks: &[i32],
+        deadline: Instant,
+        gone: impl Fn(i32) -> bool,
+        snapshot: impl FnOnce() -> Vec<(i32, i32, bool)>,
+        scan: impl Future<Output = bool>,
+    ) -> bool {
+        if forks.is_empty() || Instant::now() >= deadline {
+            return false;
+        }
+        let me = std::process::id() as i32;
+        let fresh = snapshot();
+        if !fresh.iter().any(|&(pid, _, zombie)| pid == me && !zombie)
+            || fresh.iter().any(|&(pid, pgid, zombie)| {
+                forks.contains(&pid) || (pid != me && !zombie && t.pgid == Some(pgid))
+            })
+            || !forks.iter().copied().all(gone)
+            || Instant::now() >= deadline
+        {
+            return false;
+        }
+        tokio::time::timeout_at(deadline, scan).await == Ok(true) && Instant::now() < deadline
+    }
+
+    // Keep the extra lsof cancellable, with output bounded to one bridge PID.
+    async fn bridge_only(t: &TreeId, deadline: Instant) -> std::io::Result<bool> {
+        use tokio::io::AsyncReadExt as _;
+        let Some(path) = t.lock_path.as_deref().filter(|path| matches_lock(t, path)) else {
+            return Ok(false);
+        };
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        let mut child = tokio::process::Command::new("/usr/sbin/lsof")
+            .arg("-t")
+            .arg("--")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut bytes = Vec::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .take(32)
+            .read_to_end(&mut bytes)
+            .await?;
+        Ok(bytes == format!("{}\n", std::process::id()).as_bytes()
+            && child.wait().await?.success()
+            && matches_lock(t, path))
+    }
+
+    pub(super) async fn initial(t: &TreeId, deadline: Instant) -> Listing {
+        let (mut result, forks) = observe(t);
+        if confirm(t, &forks, deadline, exited, table, async {
+            bridge_only(t, deadline).await.unwrap_or(false)
+        })
+        .await
+        {
+            result.inconclusive = false;
+        }
+        result
+    }
+
+    pub(super) fn observe(t: &TreeId) -> (Listing, Vec<i32>) {
+        let processes = if t.pgid.is_some() || t.lock_path.is_some() {
+            table()
+        } else {
+            Vec::new()
+        };
+        checked_listing(t, &processes, holders)
+    }
+
+    #[cfg(test)]
+    fn locked_tree(d: &Path) -> TreeId {
+        let path = d.join("lock");
+        TreeId {
             lock: Some(std::sync::Arc::new(std::fs::File::create(&path).unwrap())),
             lock_path: Some(path),
             pgid: Some(42),
             ..TreeId::default()
-        };
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fork_between_the_snapshot_and_lsof_needs_fresh_proof_of_absence() {
+        let d = tempfile::tempdir().unwrap();
+        let tree = locked_tree(d.path());
         let me = std::process::id() as i32;
         let child = me + 1;
         let bridge = (me, me, false);
-        let sample = |first, second, holders| {
-            let mut tables = [first, second].into_iter();
-            let mut samples = [Ok(vec![me, child]), holders].into_iter();
-            checked_listing(
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+        let observe = |first: &[_], parent| {
+            let (result, forks) =
+                checked_listing(&tree, first, |_| Ok(vec![(me, 1), (child, parent)]));
+            assert!(!result.gone());
+            assert!(result.pids.is_empty());
+            forks
+        };
+        assert!(observe(&[], me).is_empty());
+        assert!(observe(&[bridge, (child, 43, true)], me).is_empty());
+        let forks = observe(&[bridge], me);
+        assert_eq!(forks, [child]);
+        let check = |second, exited, alone| {
+            confirm(
                 &tree,
-                || tables.next().unwrap(),
-                |_| samples.next().unwrap(),
+                &forks,
+                deadline,
+                move |_| exited,
+                move || second,
+                std::future::ready(alone),
             )
         };
-        let check = |second, holders| sample(vec![bridge], second, holders);
-        assert!(check(vec![bridge], Ok(vec![me])).gone());
-        for listing in [
-            sample(vec![], vec![bridge], Ok(vec![me])),
-            sample(vec![bridge, (child, 43, true)], vec![bridge], Ok(vec![me])),
-            check(vec![bridge], Ok(vec![])),
-            check(vec![bridge], Ok(vec![me, child])),
-            check(vec![bridge, (child, 42, false)], Ok(vec![me])),
-            check(vec![bridge, (child, 43, false)], Ok(vec![me, child])),
-            check(vec![bridge], Err(std::io::Error::other("listing failed"))),
-            check(Vec::new(), Ok(vec![me])),
-        ] {
-            assert!(!listing.gone());
-            assert!(listing.pids.is_empty());
-        }
+        assert!(check(vec![bridge], true, true).await);
+        assert!(!check(vec![bridge], true, false).await);
+        assert!(!check(vec![bridge], false, true).await);
+        assert!(!check(vec![], true, true).await);
+        assert!(!check(vec![bridge, (child, 43, false)], true, true).await);
+        assert!(!check(vec![bridge, (me + 2, 42, false)], true, true).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_holder_handoff_cannot_be_cleared_by_a_bridge_only_scan() {
+        let d = tempfile::tempdir().unwrap();
+        let tree = locked_tree(d.path());
+        let me = std::process::id() as i32;
+        let holder = me + 1;
+        let bridge = (me, me, false);
+        // A turn descendant outside the group can fork after the next lsof
+        // enumerates PIDs and close its fd before its descriptors are read.
+        let (listing, forks) = checked_listing(&tree, &[bridge], |_| {
+            lsof_listing(true, |_| {
+                Ok(format!("p{me}\nR1\nf4\np{holder}\nR{}\nf9\n", me + 2))
+            })
+        });
+        assert!(listing.pids.is_empty() && !listing.gone());
+        assert!(forks.is_empty());
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+        // Even if the original holder has since exited, its child may write.
+        assert!(
+            !confirm(&tree, &forks, deadline, |_| true, || vec![bridge], async {
+                true
+            })
+            .await
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_reap_cannot_start_a_confirmation() {
+        use std::time::Duration;
+        let d = tempfile::tempdir().unwrap();
+        let tree = locked_tree(d.path());
+        let me = std::process::id() as i32;
+        let snapshot = || vec![(me, me, false)];
+        let budget = Duration::from_millis(50);
+        let deadline = Instant::now() + budget;
+        let mut scans = 0;
+        let (result, forks) = checked_listing(&tree, &snapshot(), |_| {
+            scans += 1;
+            Ok(vec![(me, 1), (me + 1, me)])
+        });
+        assert!(!result.gone());
+        assert_eq!(forks, [me + 1]);
+        tokio::time::advance(budget).await;
+        let late = confirm(
+            &tree,
+            &forks,
+            deadline,
+            |_| true,
+            || panic!("late snapshot"),
+            async {
+                scans += 1;
+                true
+            },
+        )
+        .await;
+        assert!(!late);
+        assert_eq!(scans, 1);
+
+        let deadline = Instant::now() + budget;
+        let slow = confirm(
+            &tree,
+            &forks,
+            deadline,
+            |_| true,
+            snapshot,
+            std::future::pending(),
+        );
+        let (result, ()) = tokio::join!(biased; slow, tokio::time::advance(budget));
+        assert!(!result);
     }
 
     #[test]
@@ -1159,9 +1342,12 @@ pub(crate) mod ps {
         fn turn_listing(
             tree: &TreeId,
             table: &[(i32, i32, bool)],
-            list: impl FnMut(&Path) -> std::io::Result<Vec<i32>>,
+            list: impl FnOnce(&Path) -> std::io::Result<Vec<i32>>,
         ) -> Listing {
-            checked_listing(tree, || table.to_vec(), list)
+            checked_listing(tree, table, |path| {
+                list(path).map(|pids| pids.into_iter().map(|pid| (pid, 0)).collect())
+            })
+            .0
         }
 
         let d = tempfile::tempdir().unwrap();
@@ -1190,9 +1376,12 @@ pub(crate) mod ps {
         assert_eq!(held.pids, [pid]);
         assert!(!held.gone());
         unverified(turn_listing(&tree, &[], |_| Ok(vec![pid])));
-        unverified(turn_listing(&tree, &table, |_| {
-            lsof_listing(true, |_| Err(std::io::Error::other("incomplete listing")))
-        }));
+        unverified(
+            checked_listing(&tree, &table, |_| {
+                lsof_listing(true, |_| Err(std::io::Error::other("incomplete listing")))
+            })
+            .0,
+        );
         let group = TreeId {
             pgid: Some(pid),
             ..tree.clone()
@@ -1216,9 +1405,9 @@ pub(crate) mod ps {
     }
 
     /// The processes that have `path` open.
-    pub fn holders(path: &Path) -> std::io::Result<Vec<i32>> {
+    pub fn holders(path: &Path) -> std::io::Result<Vec<Holder>> {
         lsof_listing(cfg!(target_os = "macos"), |program| {
-            listing(Command::new(program).arg("-t").arg("--").arg(path))
+            listing(Command::new(program).arg("-FpRf").arg("--").arg(path))
         })
     }
 
@@ -1231,10 +1420,10 @@ pub(crate) mod ps {
             if program.starts_with('/') {
                 Err(std::io::ErrorKind::NotFound.into())
             } else {
-                Ok("42\n".into())
+                Ok("p42\nR5\nf8\nf9\n".into())
             }
         });
-        assert_eq!(out.unwrap(), [42]);
+        assert_eq!(out.unwrap(), [(42, 5)]);
         assert_eq!(calls, ["/usr/sbin/lsof", "lsof"]);
         calls.clear();
         assert_eq!(
@@ -1243,7 +1432,7 @@ pub(crate) mod ps {
                 Ok(String::new())
             })
             .unwrap(),
-            Vec::<i32>::new()
+            Vec::<Holder>::new()
         );
         assert_eq!(calls, ["/usr/sbin/lsof"]);
         calls.clear();
@@ -1255,7 +1444,14 @@ pub(crate) mod ps {
             .is_err()
         );
         assert_eq!(calls, ["lsof"]);
-        assert!(lsof_listing(true, |_| Ok("42\ninvalid\n".into())).is_err());
+        for bad in [
+            "42\ninvalid\n",
+            "p42\nf9\n",
+            "p42\nR2\n",
+            "p42\nR2\nf9\ninvalid\n",
+        ] {
+            assert!(lsof_listing(true, |_| Ok(bad.into())).is_err());
+        }
     }
 }
 
@@ -1613,10 +1809,7 @@ mod imp {
     use super::{Listing, TreeId, ps, signal_group};
 
     pub(super) fn listing(t: &TreeId) -> Listing {
-        if t.pgid.is_none() && t.lock_path.is_none() {
-            return ps::checked_listing(t, Vec::new, ps::holders);
-        }
-        ps::checked_listing(t, ps::table, ps::holders)
+        ps::observe(t).0
     }
 
     pub fn signal(t: &TreeId, sig: libc::c_int) {
@@ -1995,7 +2188,7 @@ mod tests {
         assert!(alive(pid) && !ps::zombie(pid));
         {
             let end = std::time::Instant::now() + Duration::from_secs(5);
-            while !ps::holders(&lp).is_ok_and(|pids| pids.contains(&pid)) {
+            while !ps::holders(&lp).is_ok_and(|holders| holders.iter().any(|&(p, _)| p == pid)) {
                 assert!(std::time::Instant::now() < end, "lsof does not name {pid}");
                 std::thread::sleep(Duration::from_millis(50));
             }
