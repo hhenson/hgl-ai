@@ -142,6 +142,7 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
             .collect()),
         merges: Ok(Merge::Clean),
         simple: false,
+        neon: None,
         authors: Ok(case.authors.iter().map(|a| family(a)).collect()),
         evidence,
         carry: Ok(None),
@@ -2008,6 +2009,30 @@ fn an_absent_reviewer_needs_a_matching_send_time_identity() {
 }
 
 #[test]
+fn neon_clean_needs_a_verified_reviewer_identity() {
+    let mut r = crate::state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+    r.family = Family::Gemini;
+    r.model = "gemini-4-neon".into();
+    let mut note = Note::new(
+        r.reviewer.clone(),
+        Seat::new("controller").unwrap(),
+        Kind::Receipt,
+        "",
+    );
+    let mut live = Seats::default();
+    assert!(!live.review_identity(&note, &r, false));
+    note.receipt_identity = Some((Role::Reviewer, "gemini".into(), r.model.clone()));
+    assert!(!live.review_identity(&note, &r, false));
+    assert!(live.review_identity(&note, &r, true));
+    live.insert("r1", Role::Reviewer, Family::Gemini);
+    live.models
+        .insert("r1".into(), vec!["gemini-4-carbon".into()]);
+    assert!(!live.review_identity(&note, &r, false));
+    note.receipt_identity = Some((Role::Implementor, "gemini".into(), r.model.clone()));
+    assert!(!live.review_identity(&note, &r, true));
+}
+
+#[test]
 fn stamped_findings_survive_reassignment_and_reset_the_sending_stage() {
     let mut seats = Seats::default();
     seats.insert("r1", Role::Implementor, Family::Claude);
@@ -2057,7 +2082,7 @@ fn stamped_findings_survive_reassignment_and_reset_the_sending_stage() {
             (policy::Model::parse(r.family, &r.model), sender),
         );
         assert_eq!(rounds.at(OTHER).verdict(), Some(Verdict::Findings));
-        assert_eq!(rounds.follows_sol(OTHER, 4, "r3"), sender == "r2");
+        assert_eq!(rounds.follows_first(OTHER, 4, "r3"), sender == "r2");
         r.verdict = Verdict::Clean;
         assert!(!seats.accepts_review(&ordinary, &r));
         assert!(!seats.review_identity(&legacy, &r, false));

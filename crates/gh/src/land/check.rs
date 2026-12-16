@@ -266,7 +266,7 @@ impl Seats {
         if r.verdict == Verdict::Findings {
             return true;
         }
-        if note.receipt_identity.is_none() && policy::Model::parse(r.family, &r.model).is_none() {
+        if note.receipt_identity.is_none() && policy::Model::receipt(r.family, &r.model).is_none() {
             return live != Some(false);
         }
         live == Some(true)
@@ -556,6 +556,7 @@ pub struct Facts {
     pub merges: Read<Merge>,
     pub authors: Read<Vec<Family>>,
     pub simple: bool,
+    pub(crate) neon: Option<policy::NeonFirst>,
     pub evidence: Evidence,
     /// Git proof for the immediate parent, independent of the notes it may carry.
     pub carry: Read<Option<carry::MainMerge>>,
@@ -707,8 +708,9 @@ fn review_evidence<'a>(
     excluded: &BTreeSet<Family>,
     bases: &BTreeSet<String>,
     rule: policy::Rule,
+    neon: Option<&'a policy::NeonFirst>,
 ) -> policy::Reviews<'a> {
-    let mut reviews = policy::Reviews::new(rule);
+    let mut reviews = policy::Reviews::for_pull(rule, neon);
     for (index, r) in evidence.reviews.iter().enumerate() {
         let eligible = policy::independent(r.family, excluded)
             && r.review_base
@@ -719,13 +721,13 @@ fn review_evidence<'a>(
         } else {
             Verdict::Findings
         };
-        reviews.record(
+        reviews.record_receipt(
             &r.head,
             r.seq,
             index,
             verdict,
             eligible,
-            (policy::Model::parse(r.family, &r.model), &r.reviewer),
+            (r.family, &r.model, &r.reviewer),
         );
     }
     reviews
@@ -738,9 +740,14 @@ pub(crate) fn clean_at<'a>(
     excluded: &BTreeSet<Family>,
     bases_on_main: &BTreeSet<String>,
     rule: policy::Rule,
+    neon: Option<&policy::NeonFirst>,
 ) -> Option<&'a Review> {
-    let reviews = review_evidence(evidence, excluded, bases_on_main, rule);
-    Some(&evidence.reviews[reviews.at(head).clean()?])
+    let reviews = review_evidence(evidence, excluded, bases_on_main, rule, neon);
+    let at = reviews.at(head);
+    if neon.is_some() && at.verdict() != Some(Verdict::Clean) {
+        return None;
+    }
+    Some(&evidence.reviews[at.clean()?])
 }
 
 fn snapshot<'a>(
@@ -759,6 +766,7 @@ fn snapshot<'a>(
             excluded,
             &f.bases_on_main,
             policy::Rule::for_authors(f.authors.as_deref().unwrap_or_default(), f.simple),
+            f.neon.as_ref(),
         ),
         required: &rules.verdicts,
         states: match &f.verdicts {
@@ -1428,6 +1436,23 @@ fn decision(
                 .map(|i| &f.evidence.reviews[i]),
         )
     };
+    if needs_receipt && let Some(neon) = &f.neon {
+        let first = clean
+            .and_then(|r| snapshot.reviews.first_before(&head, r.seq, &r.reviewer))
+            .map(|i| {
+                let r = &f.evidence.reviews[i];
+                format!(" from {} seq {}", r.reviewer, r.seq)
+            })
+            .unwrap_or_default();
+        receipt = Line::new(
+            2,
+            receipt.status,
+            format!(
+                "Neon first{first} authorized by {}. {}",
+                neon.thread, receipt.record
+            ),
+        );
+    }
     // Report the latest GPT recommendation for manual review only. A later
     // finding or a clean receipt without a reason supersedes an earlier one.
     if receipt.status == Status::Missing
@@ -1770,6 +1795,7 @@ impl<F: Forge> Gather<'_, F> {
                 && evidence.reviews.iter().any(|r| r.head == *head && r.clean)
         });
         let mut simple = false;
+        let mut neon = None;
         let authors = match &pull {
             _ if exempt && !needs_cutoff => Ok(Vec::new()),
             Err(e) => Err(e.clone()),
@@ -1782,6 +1808,9 @@ impl<F: Forge> Gather<'_, F> {
                         if policy::gpt(&bound.families)
                             && let (Ok(main), Some(head)) = (&self.main, head.as_deref())
                         {
+                            neon =
+                                Box::pin(policy::NeonFirst::read(self.bus, self.s, repo, pr, head))
+                                    .await?;
                             simple = Box::pin(policy::simple(
                                 self.forge,
                                 self.s,
@@ -1850,6 +1879,7 @@ impl<F: Forge> Gather<'_, F> {
             &excluded,
             &bases_on_main,
             policy::Rule::for_authors(authors.as_deref().unwrap_or_default(), simple),
+            neon.as_ref(),
         );
         let candidate = match (&self.git, &self.main, head.as_deref()) {
             (Ok(dir), Ok(main), Some(head))
@@ -1955,6 +1985,7 @@ impl<F: Forge> Gather<'_, F> {
             merges,
             authors,
             simple,
+            neon,
             evidence,
             carry,
             review_chain,

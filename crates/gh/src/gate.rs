@@ -6,7 +6,8 @@
 //! - it targets `main`, is open, is not a draft, and has no conflict or blocking review thread;
 //! - for hgl-ai, the tier label meets the minimum at the head being landed;
 //! - unless exempt, it has the ROLE-11 reviews (Sol then, unless simple, Astra for
-//!   GPT work, an independent family otherwise). The PR ledger must name its task;
+//!   GPT work, or owner-authorized Neon then Astra, an independent family otherwise).
+//!   The PR ledger must name its task;
 //!   families come from PR and task ledgers plus live trees of those tasks, `closes`, or the
 //!   PR's current branch. It can keep its parent's receipt if updating from main only brings
 //!   in unrelated paths. For hgl-ai, Git verifies receipt carry through merges from main,
@@ -242,6 +243,7 @@ pub struct Facts {
     /// The model families of the task's authors, or why they could not be read.
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
     pub simple: bool,
+    pub(crate) neon: Option<policy::NeonFirst>,
     /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
     pub receipt_carry: Option<std::result::Result<Option<Vec<String>>, String>>,
     /// Only requested after the other carry rules have failed.
@@ -922,6 +924,9 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         }
         let authors = &excluded;
         let receipts = need!(f.receipts, Need::Receipts);
+        if let Some(neon) = &f.neon {
+            line.push_str(&format!(" Neon first authorized by {}", neon.thread));
+        }
         match explain_receipt(authors, receipts, head, evidence.at_head()) {
             Ok(r) => line.push_str(&format!(
                 " reviewed head receipt {}/{}",
@@ -1414,6 +1419,7 @@ fn review_evidence(f: &Facts) -> policy::Reviews<'_> {
         authors,
         &f.author_seats,
         f.simple,
+        f.neon.as_ref(),
         f.signoff.as_ref(),
         receipts,
     )
@@ -1423,10 +1429,11 @@ fn judge_reviews<'a>(
     authors: &[Family],
     author_seats: &BTreeSet<String>,
     simple: bool,
+    neon: Option<&'a policy::NeonFirst>,
     signoff: Option<&signoff::Signoff>,
     receipts: &'a [SeenReceipt],
 ) -> policy::Reviews<'a> {
-    let mut reviews = policy::Reviews::new(policy::Rule::for_authors(authors, simple));
+    let mut reviews = policy::Reviews::for_pull(policy::Rule::for_authors(authors, simple), neon);
     let mut excluded = policy::exclusions(authors);
     if let Some(signoff::Signoff::Architect(signers)) = signoff {
         excluded.extend(signers);
@@ -1434,7 +1441,7 @@ fn judge_reviews<'a>(
     for (index, r) in receipts.iter().enumerate() {
         let head = r.receipt.head.as_str();
         if r.receipt.reviewer.as_str() == r.sender && hgl_ai_proto::check_head(head).is_ok() {
-            reviews.record(
+            reviews.record_receipt(
                 head,
                 index as u64,
                 index,
@@ -1442,10 +1449,7 @@ fn judge_reviews<'a>(
                 !authors.is_empty()
                     && !author_seats.contains(&r.sender)
                     && policy::independent(r.receipt.family, &excluded),
-                (
-                    policy::Model::parse(r.receipt.family, &r.receipt.model),
-                    &r.sender,
-                ),
+                (r.receipt.family, &r.receipt.model, &r.sender),
             );
         }
     }
@@ -2334,6 +2338,10 @@ async fn fill<F: Forge>(
                     match crate::authors::bound(b, repo, f.pr.number, &f.pr.branch, closes).await {
                         Ok(bound) => {
                             f.author_seats = bound.seats;
+                            if policy::gpt(&bound.families) {
+                                f.neon =
+                                    Box::pin(policy::NeonFirst::read(b, s, repo, n, &head)).await?;
+                            }
                             f.simple = policy::gpt(&bound.families)
                                 && Box::pin(policy::simple(
                                     forge,
@@ -3262,9 +3270,21 @@ impl DispatchReview<'_> {
             .await?;
             let seen = receipts(bus, self.settings, repo, pr).await?;
             let eligible = stack::eligible_receipts(forge, repo, main, seen).await?;
-            let review =
-                judge_reviews(authors, &bound.seats, simple, f.signoff.as_ref(), &eligible)
-                    .at(head);
+            let neon = policy::NeonFirst::read(bus, self.settings, repo, pr, head).await?;
+            if f.neon.is_some() != neon.is_some() {
+                return Err(crate::invalid(
+                    "ROLE-11 first review changed before dispatch",
+                ));
+            }
+            let review = judge_reviews(
+                authors,
+                &bound.seats,
+                simple,
+                neon.as_ref(),
+                f.signoff.as_ref(),
+                &eligible,
+            )
+            .at(head);
             if review.verdict() != Some(Verdict::Clean) {
                 return Err(crate::invalid(
                     "ROLE-11 review requirement or receipts changed before dispatch",
@@ -3793,6 +3813,7 @@ mod tests {
             author_seats: Default::default(),
             authors: Some(Ok(vec![Family::Kimi])),
             simple: false,
+            neon: None,
             receipt_carry: None,
             same_patch: None,
             declared: Vec::new(),

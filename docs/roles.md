@@ -472,6 +472,14 @@ In practice:
   - GPT-written code goes to Sol (r22, r23). For work requiring a final under
     ROLE-11, a clean Sol receipt triggers Astra (r5, r6, r18). Manual pools use
     the same order. No Gemini review is required.
+  - One reviewed `[github.gate.<repo>.neon_first]` entry can substitute Gemini
+    `gemini-4-neon` for Sol on GPT work (#2324). Set `pr`, full `head`, controller
+    question `thread` and verbatim `owner_answer` only after reviewing the owner's
+    explicit authorization for that head. The gate checks the console's answered
+    question for that PR, full head in question or context, and exact free-text
+    answer. A new head needs its own authorization. A distinct, later Astra
+    final with a high or xhigh live binding is mandatory even for small changes.
+    Routing stays manual for this exception.
   - Code written by Claude or Kimi (in-flight tasks): Terra for first rounds, Sol
     for interim rounds; on the compiler repository Astra is the final reviewer,
     reading from round 1 alongside the first, not after it (Review rounds); never a

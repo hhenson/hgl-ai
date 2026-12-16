@@ -7,6 +7,9 @@ use regex::Regex;
 
 use super::{CheckRun, GateFailure, GateRules, VerdictResult, VerdictState, carry};
 
+mod neon;
+pub(crate) use neon::NeonFirst;
+
 /// Incomplete comparisons establish neither a build skip nor a hosted relaxation.
 pub(crate) fn comparison_paths(
     read: crate::Result<Vec<crate::forge::ChangedPath>>,
@@ -124,9 +127,19 @@ impl<'a> CheckRules<'a> {
 pub(crate) enum Model {
     Sol,
     Astra,
+    Neon,
 }
 
 impl Model {
+    /// Recognition at the gate does not put Neon in the automatic GPT review pool.
+    pub fn receipt(family: Family, model: &str) -> Option<Self> {
+        if family == Family::Gemini && model == "gemini-4-neon" {
+            Some(Self::Neon)
+        } else {
+            Self::parse(family, model)
+        }
+    }
+
     pub fn serves(self, hosts: &[hgl_ai_proto::HostRecord], seat: &hgl_ai_proto::Seat) -> bool {
         let mut records = hosts
             .iter()
@@ -272,6 +285,7 @@ pub(crate) enum Rule {
     Independent,
     Sol,
     Final,
+    Neon,
 }
 
 impl Rule {
@@ -341,7 +355,7 @@ impl SolApproval {
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Review {
     rule: Rule,
-    sol: bool,
+    first: bool,
     astra: bool,
     clean: Option<(u64, usize)>,
     finding: Option<u64>,
@@ -349,13 +363,17 @@ pub(crate) struct Review {
 
 impl Review {
     pub fn has_sol(self) -> bool {
-        self.sol
+        self.first && self.rule != Rule::Neon
     }
 
     pub fn missing(self) -> Option<&'static str> {
         match self.rule {
             Rule::Independent => None,
-            Rule::Final if self.sol => Some("need a clean Astra final after Sol at this head"),
+            Rule::Final if self.first => Some("need a clean Astra final after Sol at this head"),
+            Rule::Neon if self.first => {
+                Some("need a clean high-effort Astra final after Neon at this head")
+            }
+            Rule::Neon => Some("need a clean owner-authorized Neon review at this head"),
             Rule::Sol | Rule::Final => Some("need a clean Sol review at this head"),
         }
     }
@@ -388,23 +406,59 @@ impl Review {
 #[derive(Default)]
 struct Rounds<'a> {
     review: Review,
-    sol_finding: Option<u64>,
-    sol: Vec<(u64, usize, &'a str)>,
+    first_finding: Option<u64>,
+    first: Vec<(u64, usize, &'a str)>,
     astra: Vec<(u64, usize, &'a str)>,
 }
 
 #[derive(Default)]
 pub(crate) struct Reviews<'a> {
     rule: Rule,
+    neon: Option<&'a NeonFirst>,
     by_head: BTreeMap<&'a str, Rounds<'a>>,
 }
 
 impl<'a> Reviews<'a> {
+    pub fn for_pull(rule: Rule, neon: Option<&'a NeonFirst>) -> Self {
+        if rule != Rule::Independent && neon.is_some() {
+            Self {
+                rule: Rule::Neon,
+                neon,
+                ..Self::default()
+            }
+        } else {
+            Self::new(rule)
+        }
+    }
+
     pub fn new(rule: Rule) -> Self {
         Self {
             rule,
             ..Self::default()
         }
+    }
+
+    pub fn record_receipt(
+        &mut self,
+        head: &'a str,
+        seq: u64,
+        index: usize,
+        verdict: Verdict,
+        eligible: bool,
+        (family, model, reviewer): (Family, &str, &'a str),
+    ) {
+        let eligible = eligible
+            && self
+                .neon
+                .is_none_or(|n| n.eligible(head, reviewer, family, model));
+        self.record(
+            head,
+            seq,
+            index,
+            verdict,
+            eligible,
+            (Model::receipt(family, model), reviewer),
+        );
     }
 
     pub fn record(
@@ -418,28 +472,42 @@ impl<'a> Reviews<'a> {
     ) {
         let r = self.by_head.entry(head).or_default();
         let at = Some((seq, index));
+        let first = if self.rule == Rule::Neon {
+            Model::Neon
+        } else {
+            Model::Sol
+        };
         if verdict == Verdict::Findings {
             r.review.finding = r.review.finding.max(Some(seq));
-            if model == Some(Model::Sol) {
-                r.sol_finding = r.sol_finding.max(Some(seq));
+            if model == Some(first) || model == Some(Model::Sol) {
+                r.first_finding = r.first_finding.max(Some(seq));
             }
         } else if eligible {
             match (self.rule, model) {
                 (Rule::Independent, _) => r.review.clean = r.review.clean.max(at),
-                (_, Some(Model::Sol)) => r.sol.push((seq, index, reviewer)),
+                (_, Some(m)) if m == first => r.first.push((seq, index, reviewer)),
                 (_, Some(Model::Astra)) => r.astra.push((seq, index, reviewer)),
-                (_, None) => {}
+                _ => {}
             }
         }
     }
 
-    /// A pending request and a completed final cover the same Sol round.
-    pub fn follows_sol(&self, head: &str, seq: u64, reviewer: &str) -> bool {
-        self.by_head.get(head).is_some_and(|rounds| {
-            rounds.sol.iter().any(|&(prior, _, seat)| {
-                prior < seq && seat != reviewer && rounds.sol_finding.is_none_or(|f| f < prior)
+    /// A pending request and a completed final cover the same first round.
+    pub fn follows_first(&self, head: &str, seq: u64, reviewer: &str) -> bool {
+        self.first_before(head, seq, reviewer).is_some()
+    }
+
+    pub fn first_before(&self, head: &str, seq: u64, reviewer: &str) -> Option<usize> {
+        let rounds = self.by_head.get(head)?;
+        rounds
+            .first
+            .iter()
+            .copied()
+            .filter(|&(prior, _, seat)| {
+                prior < seq && seat != reviewer && rounds.first_finding.is_none_or(|f| f < prior)
             })
-        })
+            .max()
+            .map(|(_, i, _)| i)
     }
 
     pub fn at(&self, head: &str) -> Review {
@@ -449,21 +517,21 @@ impl<'a> Reviews<'a> {
                 ..Default::default()
             };
         };
-        let sol = rounds
-            .sol
+        let first = rounds
+            .first
             .iter()
-            .filter(|(seq, ..)| rounds.sol_finding.is_none_or(|f| f < *seq));
+            .filter(|(seq, ..)| rounds.first_finding.is_none_or(|f| f < *seq));
         let mut r = rounds.review;
         r.rule = self.rule;
-        r.sol = sol.clone().next().is_some();
+        r.first = first.clone().next().is_some();
         r.astra = !rounds.astra.is_empty();
         r.clean = match self.rule {
             Rule::Independent => r.clean,
-            Rule::Sol => sol.map(|&(seq, i, _)| (seq, i)).max(),
-            Rule::Final => rounds
+            Rule::Sol => first.map(|&(seq, i, _)| (seq, i)).max(),
+            Rule::Final | Rule::Neon => rounds
                 .astra
                 .iter()
-                .filter(|(seq, _, seat)| self.follows_sol(head, *seq, seat))
+                .filter(|(seq, _, seat)| self.follows_first(head, *seq, seat))
                 .map(|&(seq, i, _)| (seq, i))
                 .max(),
         };

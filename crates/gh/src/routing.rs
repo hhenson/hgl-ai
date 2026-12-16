@@ -302,7 +302,7 @@ impl PullHistory {
                 && !authors.contains(seat.as_str())
                 && !self.answered(review, request)
                 && Model::Astra.serves(hosts, seat)
-                && rounds.follows_sol(head, request, seat.as_str())
+                && rounds.follows_first(head, request, seat.as_str())
         }) {
             return FinalStage::Pending;
         }
@@ -310,7 +310,7 @@ impl PullHistory {
             hosts
                 .iter()
                 .flat_map(|host| &host.seats)
-                .filter(|r| rounds.follows_sol(head, u64::MAX, r.seat.as_str()))
+                .filter(|r| rounds.follows_first(head, u64::MAX, r.seat.as_str()))
                 .map(|r| r.seat.clone())
                 .collect(),
         )

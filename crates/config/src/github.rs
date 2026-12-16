@@ -183,6 +183,16 @@ impl HostedChecks {
     }
 }
 
+/// Reviewed interpretation of one console ruling for one Gemini Neon first round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NeonFirst {
+    pub pr: u64,
+    pub head: String,
+    pub thread: String,
+    pub owner_answer: String,
+}
+
 /// Gate settings of one repository: `[github.gate.<repo>]`. A repository not listed has
 /// the defaults ([`RepoGate::default`]): a review receipt is required.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +201,8 @@ pub struct RepoGate {
     /// Require the review receipts in docs/roles.md ROLE-11 (PROTO-19). Default `true`.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub review_receipt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neon_first: Option<NeonFirst>,
     /// Reserved for GPT waivers. Enabling requires the batch review implementation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gpt_review_waiver: bool,
@@ -345,6 +357,7 @@ impl Default for RepoGate {
     fn default() -> Self {
         RepoGate {
             review_receipt: true,
+            neon_first: None,
             gpt_review_waiver: false,
             carry_same_patch: true,
             owner_bar: false,
