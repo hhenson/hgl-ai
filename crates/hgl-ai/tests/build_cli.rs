@@ -224,9 +224,13 @@ impl Hub {
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
+        Self::cmd_with_config(&self.config, args)
+    }
+
+    fn cmd_with_config(config: &Path, args: &[&str]) -> Command {
         let mut c = hgl_ai();
         c.arg("--config")
-            .arg(&self.config)
+            .arg(config)
             .args(args)
             .env_remove("HGL_AI_SEAT")
             .env_remove("HGL_AI_TASK_DIR")
@@ -2312,6 +2316,17 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
+fn write_origin_task(task: &Path, head: &str) {
+    let file = serde_json::from_value(serde_json::json!({
+        "seat": "w1", "repo": "demo", "issue": 7, "branch": "task",
+        "base": "origin/main", "main": head, "start": head,
+        "created_at": "20261207T000000Z"
+    }))
+    .unwrap();
+    hgl_ai_tree::write_task(task, &file).unwrap();
+}
+
 /// hgl-ai#2219: a task clone of a local origin cache does not auto-route a private
 /// commit. Its `refs/remotes/origin` tracks the cache, not the builder's configured remote.
 #[cfg(feature = "integration-tests")]
@@ -2363,36 +2378,7 @@ fn a_private_commit_in_a_local_origin_cache_stays_local() {
         git(&src, &["for-each-ref", "refs/remotes/origin/"]).contains(&private),
         "the task clone's local origin ref points at the private commit"
     );
-    hgl_ai_tree::write_task(
-        &task,
-        &hgl_ai_tree::TaskFile {
-            seat: hgl_ai_proto::Seat::new("w1").unwrap(),
-            repo: "demo".into(),
-            issue: 7,
-            review: false,
-            head: None,
-            branch: Some("task".into()),
-            base: "origin/main".into(),
-            main: Some(private.clone()),
-            start: private.clone(),
-            created_at: "20261207T000000Z".into(),
-            conflicts: Vec::new(),
-            stamp: None,
-            earlier_fetched: false,
-            set: Vec::new(),
-            sessions: Default::default(),
-            seq: None,
-            handoff_seq: None,
-            assign_seq: None,
-            assign_done_seq: None,
-            sequence_start: None,
-            families: Vec::new(),
-            class: None,
-            class_seq: None,
-            local_branch: None,
-        },
-    )
-    .unwrap();
+    write_origin_task(&task, &private);
     let recipe = hub.dir.0.join("demo.toml");
     std::fs::write(
         &recipe,
@@ -2445,36 +2431,7 @@ fn a_relative_clone_url_does_not_auto_route_a_local_origin() {
         &src,
         &["update-ref", "refs/remotes/origin/main", head.as_str()],
     );
-    hgl_ai_tree::write_task(
-        &task,
-        &hgl_ai_tree::TaskFile {
-            seat: hgl_ai_proto::Seat::new("w1").unwrap(),
-            repo: "demo".into(),
-            issue: 7,
-            review: false,
-            head: None,
-            branch: Some("task".into()),
-            base: "origin/main".into(),
-            main: Some(head.clone()),
-            start: head.clone(),
-            created_at: "20261207T000000Z".into(),
-            conflicts: Vec::new(),
-            stamp: None,
-            earlier_fetched: false,
-            set: Vec::new(),
-            sessions: Default::default(),
-            seq: None,
-            handoff_seq: None,
-            assign_seq: None,
-            assign_done_seq: None,
-            sequence_start: None,
-            families: Vec::new(),
-            class: None,
-            class_seq: None,
-            local_branch: None,
-        },
-    )
-    .unwrap();
+    write_origin_task(&task, &head);
     let recipe = hub.dir.0.join("demo.toml");
     std::fs::write(
         &recipe,
@@ -2532,38 +2489,32 @@ fn an_absolute_local_origin_with_a_builder_source_lacking_head_stays_local() {
     git(&seed, &["push", "--quiet", "origin", "main"]);
     let private = git(&seed, &["rev-parse", "HEAD"]);
 
-    // The selected builder's configured clone source lacks the private commit.
-    let builder_remotes = hub.dir.0.join("builder-remotes");
-    std::fs::create_dir_all(&builder_remotes).unwrap();
-    git(
-        &builder_remotes,
-        &["init", "--quiet", "--bare", "-b", "main", "demo.git"],
-    );
+    // Keep the builder on the hub's own clone source. Only the requester sees
+    // the absolute origin as its configured clone URL.
     let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    let builder_source = PathBuf::from(cfg.github.clone_url_for("demo"));
+    std::fs::create_dir_all(&builder_source).unwrap();
+    git(&builder_source, &["init", "--quiet", "-b", "main"]);
+    git(
+        &builder_source,
+        &["commit", "--quiet", "--allow-empty", "-m", "builder"],
+    );
+    let public = git(&builder_source, &["rev-parse", "HEAD"]);
+    let objects = git(
+        &builder_source,
+        &[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+        ],
+    );
+    assert!(objects.lines().any(|oid| oid == public));
+    assert!(!objects.lines().any(|oid| oid == private));
+
+    let requester = hub.dir.0.join("requester.toml");
+    cfg.host = "requester".into();
     cfg.github.clone_url = format!("{}/requester-remotes/{{repo}}.git", hub.dir.0.display());
-    cfg.save(&hub.config).unwrap();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let token = std::fs::read_to_string(&cfg.hub.token_file).unwrap();
-    let bus = runtime
-        .block_on(hgl_ai_bus::Bus::connect_url(
-            &cfg.hub.url,
-            Some(token.trim().to_string()),
-        ))
-        .unwrap();
-    let builder: BuilderRecord = serde_json::from_value(serde_json::json!({
-        "label": "other",
-        "inbox": "builder-other",
-        "platform": platform(),
-        "executor": "local",
-        "reachable": true,
-        "state": "active",
-        "slots": 1,
-        "busy": 0,
-        "toolchains": {"git": "fixture version"},
-        "updated_at": hgl_ai_proto::utc_now_stamp()
-    }))
-    .unwrap();
-    runtime.block_on(bus.builder_put(&builder)).unwrap();
+    cfg.save(&requester).unwrap();
 
     let task = hub.dir.0.join("work/w1/demo-7");
     let src = task.join("src");
@@ -2580,39 +2531,10 @@ fn an_absolute_local_origin_with_a_builder_source_lacking_head_stays_local() {
     assert_eq!(git(&src, &["rev-parse", "HEAD"]), private);
     assert_eq!(
         git(&src, &["remote", "get-url", "origin"]),
-        requester_remote.display().to_string()
+        cfg.github.clone_url_for("demo")
     );
     assert!(git(&src, &["for-each-ref", "refs/remotes/origin/"]).contains(&private));
-    hgl_ai_tree::write_task(
-        &task,
-        &hgl_ai_tree::TaskFile {
-            seat: hgl_ai_proto::Seat::new("w1").unwrap(),
-            repo: "demo".into(),
-            issue: 7,
-            review: false,
-            head: None,
-            branch: Some("task".into()),
-            base: "origin/main".into(),
-            main: Some(private.clone()),
-            start: private.clone(),
-            created_at: "20261207T000000Z".into(),
-            conflicts: Vec::new(),
-            stamp: None,
-            earlier_fetched: false,
-            set: Vec::new(),
-            sessions: Default::default(),
-            seq: None,
-            handoff_seq: None,
-            assign_seq: None,
-            assign_done_seq: None,
-            sequence_start: None,
-            families: Vec::new(),
-            class: None,
-            class_seq: None,
-            local_branch: None,
-        },
-    )
-    .unwrap();
+    write_origin_task(&task, &private);
     let recipe = hub.dir.0.join("demo.toml");
     std::fs::write(
         &recipe,
@@ -2622,16 +2544,43 @@ fn an_absolute_local_origin_with_a_builder_source_lacking_head_stays_local() {
     let o = hub.run(&["build", "recipe", "import", recipe.to_str().unwrap()]);
     assert!(o.status.success(), "{}", text(&o));
 
-    let o = hub
-        .cmd(&["--json", "build", "run", "demo", "--steps", "it"])
-        .env("HGL_AI_TASK_DIR", &task)
-        .env("HGL_AI_SEAT", "w1")
-        .env("HGL_AI_TURN", "absolute-local-origin")
-        .output()
-        .unwrap();
+    // Prove auto-selection reaches the worker and its distinct source.
+    let (_runtime, _bus, _builder) = hub.ready_builder(hub.cmd(&["builder", "run"]));
+    let control = Hub::cmd_with_config(
+        &requester,
+        &[
+            "--json",
+            "build",
+            "run",
+            "demo",
+            "--platform",
+            "auto",
+            "--head",
+            &public,
+        ],
+    )
+    .current_dir(&src)
+    .output()
+    .unwrap();
+    assert!(control.status.success(), "{}", text(&control));
+    let remote: serde_json::Value = serde_json::from_slice(&control.stdout).unwrap();
+    assert_eq!(remote["host"], "lab1", "{remote}");
+    assert_eq!(remote["head"], public, "{remote}");
+    assert_eq!(remote["status"], "pass", "{remote}");
+
+    let o = Hub::cmd_with_config(
+        &requester,
+        &["--json", "build", "run", "demo", "--steps", "it"],
+    )
+    .env("HGL_AI_TASK_DIR", &task)
+    .env("HGL_AI_SEAT", "w1")
+    .env("HGL_AI_TURN", "absolute-local-origin")
+    .output()
+    .unwrap();
     assert!(o.status.success(), "{}", text(&o));
     let summary: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(summary["status"], "pass", "{summary}");
+    assert_eq!(summary["host"], "requester", "{summary}");
     assert_eq!(summary["head"], private, "{summary}");
     assert!(summary["builder_job"].is_null(), "{summary}");
 }
