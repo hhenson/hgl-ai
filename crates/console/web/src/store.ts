@@ -95,8 +95,8 @@ export class Store {
       if (this.observedRuns.get(key)?.status === "stale") continue;
       this.observedRuns.set(key, run);
     }
-    // A successful refresh retires missing active rows. It provides no
-    // revision to clear an expiry while the terminal watch write is in flight.
+    // A cleared or empty snapshot retires active projections. Neither
+    // supplies a newer revision to clear an expiry.
     for (const [key, run] of this.observedRuns) {
       if (!seen.has(key) && run.status !== "stale") this.observedRuns.delete(key);
     }
@@ -162,7 +162,7 @@ export class Store {
   }
 
   setContext(ctx: Partial<Omit<Context, "now" | "hostsAt" | "hostsRevisions">>): void {
-    if (ctx.buildersSnapshot) this.observeRuns(ctx.buildersSnapshot);
+    if ("buildersSnapshot" in ctx) this.observeRuns(ctx.buildersSnapshot ?? { builders: [], queued: [] });
     this.ctx = { ...this.ctx, ...ctx };
     this.schedule();
   }

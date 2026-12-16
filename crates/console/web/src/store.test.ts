@@ -654,6 +654,51 @@ describe("builders and seat waiting telemetry", () => {
     s.flush();
     expect(s.rows("builders")[0].running).toEqual([]);
     expect(s.rows("runs")).toEqual([]);
+    s.setContext({ buildersSnapshot: progressSnapshot(14, "retry") });
+    s.flush();
+    expect(s.rows("builders")[0].running).toMatchObject([{ step_text: "retry 1/2" }]);
+    expect(s.rows("runs")[0].status).toBe("running");
+  });
+
+  it("drops an HTTP pause on error so the awake watch can show the same run revision", () => {
+    const { s } = store();
+    const builder = { label: "lab1", platform: "linux" };
+    s.put("HGL_HOSTS", "builder.lab1", JSON.stringify({ ...builder, power: { state: "sleeping" } }));
+    s.put("HGL_BUILD", "run.job", JSON.stringify({
+      ...job, status: "running", wall_ms: 7000, steps: [{ name: "link", status: "running" }],
+    }), NOW, false, 12);
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "link", true) });
+    s.flush();
+    expect(s.rows("builders")[0].running).toMatchObject([{ status: "paused" }]);
+    expect(s.rows("runs")[0]).toMatchObject({ status: "paused", wall_s: 7 });
+
+    s.setContext({ buildersSnapshot: null });
+    s.put("HGL_HOSTS", "builder.lab1", JSON.stringify({ ...builder, power: { state: "awake" } }));
+    s.flush();
+    expect(s.rows("builders")[0].running).toMatchObject([{ status: "running" }]);
+    expect(s.rows("runs")[0]).toMatchObject({ status: "running", wall_s: 7 });
+  });
+
+  it.each([
+    { result: "error", buildersSnapshot: null },
+    { result: "empty refresh", buildersSnapshot: { builders: [], queued: [] } },
+  ])("retires HTTP activity after empty watch catch-up and $result", ({ buildersSnapshot }) => {
+    const { s } = store();
+    s.put("HGL_HOSTS", "builder.lab1", JSON.stringify({ label: "lab1", platform: "linux" }));
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "link") });
+    s.resync({ bucket: "HGL_BUILD" });
+    s.synced({ bucket: "HGL_BUILD" });
+    s.setContext({ openQuestions: null });
+    s.flush();
+    expect(s.rows("runs")[0].status).toBe("running");
+
+    s.setContext({ buildersSnapshot });
+    s.flush();
+    expect(s.rows("builders")[0].running).toEqual([]);
+    expect(s.rows("runs")).toEqual([]);
+    s.put("HGL_BUILD", "run.job", JSON.stringify({ ...job, status: "running" }), NOW, false, 11);
+    s.flush();
+    expect(s.rows("runs")).toEqual([]);
   });
 
   it("refreshes sleep and wake projections without requiring a new run revision", () => {
