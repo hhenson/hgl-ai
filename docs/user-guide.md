@@ -414,7 +414,11 @@ lane signed by the builder unit. The bridge signs with an isolated service
 key. The deployer reserves both pairs, saves install intent and checks
 again before the final Forge read and switch. It checks both Linux unit
 pairs directly using the signed process IDs, even before a handover
-appears in the heartbeats. The installer inherits the reservation, so
+appears in the heartbeats. While holding the reservation it connects
+to each signed process over a local socket and checks the peer PID.
+Both must report a settled slot matching the running cgroup, an inactive
+standby and no pending jobs in either slot. Missing evidence defers the
+switch. The installer inherits the reservation, so
 a caller timeout cannot release it during the switch. An occupied standby defers
 the commit to a later tick without recording a failure.
 After installation the daemons restart themselves. Outgoing

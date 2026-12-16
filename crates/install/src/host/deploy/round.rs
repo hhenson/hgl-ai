@@ -1,6 +1,5 @@
 use super::*;
-use hgl_ai_proto::host::DEPLOY_HISTORY_FULL;
-use sha2::{Digest, Sha256};
+use hgl_ai_proto::host::{DEPLOY_HISTORY_FULL, deploy_stop_id};
 
 // Keep 4 KiB for CAS framing and another 4 KiB for the entire transaction:
 // three full stamps, seven timings, a failure and its pending/unconfirmed
@@ -80,9 +79,18 @@ impl<J: Journal> Deployer<'_, J> {
         self.record.work = None;
         self.record.prior = None;
         self.record.reason = Some(why.into());
-        let digest = Sha256::digest(format!("deploy-stop/{}/{why}", self.hub.now()));
-        self.record.pending = Some(hex::encode(&digest[..20]));
-        self.enter(State::Broken).await?;
+        self.record.since_us = self.hub.now();
+        // Recovery can stop before the first tick, including records with
+        // no prior timestamp. Give that observation its actual round time.
+        if why == DEPLOY_HISTORY_FULL {
+            self.record.last_round = hgl_ai_proto::utc_stamp(
+                chrono::DateTime::from_timestamp_micros(self.record.since_us)
+                    .ok_or_else(|| other("invalid deploy clock"))?,
+            );
+        }
+        self.record.pending = Some(deploy_stop_id(self.record.since_us, why));
+        self.record.state = State::Broken;
+        self.hub.save(&self.record).await?;
         self.notify().await
     }
 
@@ -382,16 +390,34 @@ impl<J: Journal> Deployer<'_, J> {
     }
 
     async fn baseline_ready(&self, base: &str) -> Result<bool> {
-        self.hub
+        let pids = std::cell::Cell::new(None);
+        let ready = self
+            .hub
             .daemons(
                 base,
                 self.local.switched_at()?,
                 DeployCheck::Baseline(&|builder, bridge| {
-                    self.local.standby_free(Service::Builder, builder)
-                        && self.local.standby_free(Service::Bridge, bridge)
+                    pids.set(Some((builder, bridge)));
+                    true
                 }),
             )
-            .await
+            .await?;
+        let Some((builder, bridge)) = pids.get().filter(|_| ready) else {
+            return Ok(false);
+        };
+        for (service, pid) in [(Service::Builder, builder), (Service::Bridge, bridge)] {
+            let Some(slot) = self.local.uncontested_slot(service, pid) else {
+                return Ok(false);
+            };
+            // Only the final observation, after the intent CAS, is fenced
+            // against new handovers. An empty cgroup can still have a job.
+            if self.record.state == State::Installing
+                && self.local.sys.deployment_slot(service, pid).await != Some(slot)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 

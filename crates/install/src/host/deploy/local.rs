@@ -433,42 +433,36 @@ impl Local<'_> {
     // A manual handover releases the manager lock before the successor's
     // first heartbeat. Check both actual cgroups even if all signed records
     // still describe the incumbent. A/B share a slice in the user manager.
-    pub fn standby_free(&self, service: Service, pid: u32) -> bool {
+    pub fn uncontested_slot(&self, service: Service, pid: u32) -> Option<crate::service::Slot> {
         use crate::service::Slot;
-        let Ok(membership) = self
+        let membership = self
             .sys
             .read_to_string(&PathBuf::from(format!("/proc/{pid}/cgroup")))
-        else {
-            return false;
-        };
-        let Some(relative) = membership
+            .ok()?;
+        let relative = membership
             .lines()
-            .find_map(|line| line.strip_prefix("0::/"))
-        else {
-            return false;
-        };
+            .find_map(|line| line.strip_prefix("0::/"))?;
         if relative
             .split('/')
             .any(|part| matches!(part, "" | "." | ".."))
         {
-            return false;
+            return None;
         }
         let path = Path::new("/sys/fs/cgroup").join(relative);
-        let Some(slot) = [Slot::A, Slot::B]
+        let slot = [Slot::A, Slot::B]
             .into_iter()
-            .find(|slot| path.ends_with(slot.name(service)))
-        else {
-            return false;
-        };
+            .find(|slot| path.ends_with(slot.name(service)))?;
         let other = path.with_file_name(slot.other().name(service));
         let free = match self.sys.read_to_string(&other.join("cgroup.events")) {
             Ok(events) => events.lines().any(|line| line == "populated 0"),
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         };
-        free && self
-            .sys
-            .read_to_string(&path.join("cgroup.events"))
-            .is_ok_and(|events| events.lines().any(|line| line == "populated 1"))
+        (free
+            && self
+                .sys
+                .read_to_string(&path.join("cgroup.events"))
+                .is_ok_and(|events| events.lines().any(|line| line == "populated 1")))
+        .then_some(slot)
     }
 
     // Read-only system bus properties. A start timestamp survives process

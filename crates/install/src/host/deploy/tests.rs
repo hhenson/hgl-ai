@@ -77,6 +77,7 @@ impl Journal for Memory {
 
 #[derive(Default)]
 struct Scenario {
+    queued: Rc<Cell<Option<Service>>>,
     refusal: Option<&'static str>,
     broken_coord: bool,
     before_switch: bool,
@@ -294,9 +295,17 @@ fn standby_events(service: Service) -> PathBuf {
         .join("cgroup.events")
 }
 
+fn select(sys: &Fake, service: Service, value: &str) {
+    let path = crate::service::unit_path(sys, service)
+        .with_file_name(format!("hgl-ai-{}.slot", service.short()));
+    sys.mkdir(path.parent().unwrap()).unwrap();
+    sys.write(&path, value.as_bytes(), 0o600).unwrap();
+}
+
 fn fixture(sys: &Fake, s: Scenario) -> Deployer<'_, Memory> {
     sys.write(&sys.env().exe, b"baseline", 0o755).unwrap();
     for (pid, service) in [(41, Service::Builder), (42, Service::Bridge)] {
+        select(sys, service, "a");
         let name = service.unit();
         let mut files = sys.system_files.borrow_mut();
         files.insert(
@@ -331,7 +340,9 @@ fn fixture(sys: &Fake, s: Scenario) -> Deployer<'_, Memory> {
     let owed = Cell::new(s.owed);
     let exe = sys.env().exe.clone();
     sys.on(move |cmd| {
-        if cmd.args.last().is_some_and(|v| v == "install")
+        let manager = cmd.program == "/usr/bin/busctl" && cmd.args[0] == "--user";
+        if manager
+            || cmd.args.last().is_some_and(|v| v == "install")
             || (cmd.args.first().is_some_and(|v| v == "ls-remote")
                 && cmd.args.last().is_some_and(|v| v == "refs/heads/main"))
         {
@@ -340,6 +351,25 @@ fn fixture(sys: &Fake, s: Scenario) -> Deployer<'_, Memory> {
                 file.try_lock_shared(),
                 Err(std::fs::TryLockError::WouldBlock)
             ));
+        }
+        if manager {
+            assert_eq!(cmd.args[6], "ListUnitsByNames");
+            let queued = s.queued.get().is_some_and(|service| {
+                [crate::service::Slot::A, crate::service::Slot::B]
+                    .iter()
+                    .any(|slot| slot.name(service) == cmd.args[9])
+            });
+            let (job, kind) = if queued { (17, "start") } else { (0, "") };
+            return Output::success(
+                serde_json::json!({
+                    "type":"a(ssssssouso)",
+                    "data":[[
+                        [cmd.args[9],"","loaded","active","running","","/a",0,"","/"],
+                        [cmd.args[10],"","loaded","inactive","dead","","/b",job,kind,"/job"]
+                    ]]
+                })
+                .to_string(),
+            );
         }
         let mut out = reply(cmd, &s, &installed, &switched, &fetched, &incomplete, &owed);
         if cmd.deadline.is_some() {

@@ -119,7 +119,7 @@ fn selection_path(sys: &dyn System, s: Service) -> PathBuf {
 }
 
 impl Selection {
-    fn read(sys: &dyn System, s: Service) -> Result<Self> {
+    pub(super) fn read(sys: &dyn System, s: Service) -> Result<Self> {
         let path = selection_path(sys, s);
         match sys.read_to_string(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::Legacy),

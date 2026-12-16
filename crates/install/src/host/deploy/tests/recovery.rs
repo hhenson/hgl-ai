@@ -250,6 +250,13 @@ async fn full_history_stops_before_work_and_reconciles_its_alert_once() {
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_full_legacy_cas_stops_and_alerts_before_work_on_jetstream() {
+    for (sparse, positional) in [(true, false), (false, false), (true, true), (false, true)] {
+        full_legacy_round(sparse, positional).await;
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+async fn full_legacy_round(sparse: bool, positional: bool) {
     use hgl_ai_proto::host::{BUCKET, DEPLOY_KEY};
     let server = hgl_ai_test_hub::TestHub::start();
     let bus = Bus::connect_with(server.url(), None).await.unwrap();
@@ -260,15 +267,43 @@ async fn a_full_legacy_cas_stops_and_alerts_before_work_on_jetstream() {
     let sys = Fake::new(d.path(), Os::Linux);
     let mut f = fixture(&sys, Scenario::default());
     let headers = b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: 0\r\n\r\n";
-    // No per-ID savings to rely on. Include an older intent with no
-    // remaining delivery proof and preserve its ID through the stop.
-    f.record.pending = Some(MAIN.into());
-    f.record.unconfirmed.insert(NEXT.into());
-    f.record.failed.insert(MAIN.into(), String::new());
-    let remaining =
-        hgl_ai_bus::MAX_VALUE_BYTES - headers.len() - serde_json::to_vec(&f.record).unwrap().len();
-    f.record.failed.insert(MAIN.into(), "x".repeat(remaining));
-    let legacy = serde_json::to_vec(&f.record).unwrap();
+    // Sol's smallest envelope omits all five nullable fields as well as
+    // the defaulted set. Also keep the prior ambiguous-alert regression.
+    let max = hgl_ai_bus::MAX_VALUE_BYTES - headers.len();
+    let mut raw = serde_json::json!({"last_round":"","state":"idle","seconds":{},"since_us":0,"failed":{MAIN:""}});
+    if !sparse {
+        raw["pending"] = MAIN.into();
+        raw["unconfirmed"] = serde_json::json!([NEXT]);
+    }
+    if positional {
+        raw = serde_json::json!([
+            BASE,
+            "",
+            "idle",
+            null,
+            null,
+            raw["failed"],
+            {},
+            0,
+            raw["pending"],
+            if sparse {
+                serde_json::json!([])
+            } else {
+                raw["unconfirmed"].clone()
+            },
+            null
+        ]);
+    }
+    let remaining = max - serde_json::to_vec(&raw).unwrap().len();
+    let failed = if positional {
+        &mut raw[5]
+    } else {
+        &mut raw["failed"]
+    };
+    failed[MAIN] = "x".repeat(remaining).into();
+    let legacy = serde_json::to_vec(&raw).unwrap();
+    assert_eq!(legacy.len(), max);
+    f.record = serde_json::from_slice(&legacy).unwrap();
     let rev = store.update(DEPLOY_KEY, legacy.into(), 0).await.unwrap();
     let (record, revision) = bus.deploy_record().await.unwrap();
     assert_eq!(revision, rev);
@@ -284,14 +319,21 @@ async fn a_full_legacy_cas_stops_and_alerts_before_work_on_jetstream() {
         },
         record: record.unwrap(),
     };
-    deploy.round().await.unwrap();
+    if positional {
+        deploy.recover().await.unwrap();
+    } else {
+        deploy.round().await.unwrap();
+    }
     let (saved, rev) = bus.deploy_record().await.unwrap();
     let saved = saved.unwrap();
     assert_eq!(saved.state, State::Broken);
     assert!(saved.reason.as_deref().unwrap().contains("history full"));
     assert!(saved.pending.is_none());
+    assert_eq!(saved.installed, f.record.installed);
     assert!(saved.failed == f.record.failed);
-    f.record.unconfirmed.insert(MAIN.into());
+    if !sparse {
+        f.record.unconfirmed.insert(MAIN.into());
+    }
     assert!(saved.unconfirmed == f.record.unconfirmed);
     assert_eq!(rev, revision + 2);
     assert!(sys.runs().is_empty());
@@ -300,7 +342,16 @@ async fn a_full_legacy_cas_stops_and_alerts_before_work_on_jetstream() {
         .get_last_raw_message_by_subject("hgl.notes.deploy.chief")
         .await
         .unwrap();
-    assert!(String::from_utf8_lossy(&alert.payload).contains("history full"));
+    let body = String::from_utf8_lossy(&alert.payload);
+    assert!(body.contains("history full"));
+    let id =
+        hgl_ai_proto::host::deploy_stop_id(saved.since_us, hgl_ai_proto::host::DEPLOY_HISTORY_FULL);
+    assert!(body.contains(&id));
+    deploy.round().await.unwrap();
+    let (next, _) = bus.deploy_record().await.unwrap();
+    let next = next.unwrap();
+    assert_eq!(next.state, State::Broken);
+    assert!(next.failed == saved.failed && next.unconfirmed == saved.unconfirmed);
 }
 
 #[tokio::test(start_paused = true)]
@@ -362,4 +413,63 @@ async fn a_late_privileged_install_keeps_its_intent_until_release_or_switch() {
     assert_eq!(f.record.state, State::Idle);
     assert_eq!(f.record.installed.as_deref(), Some(MAIN));
     drop(helper);
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_standby_waits_for_both_the_journal_and_the_manager_job() {
+    for service in [Service::Builder, Service::Bridge] {
+        let d = tempfile::tempdir().unwrap();
+        let sys = Fake::new(d.path(), Os::Linux);
+        let scenario = Scenario::default();
+        let queued = scenario.queued.clone();
+        let mut f = fixture(&sys, scenario);
+        let manager = crate::service::lock_install(&sys, service)
+            .unwrap()
+            .unwrap();
+        select(&sys, service, "start b");
+        queued.set(Some(service));
+        drop(manager);
+        // Even without a live handover caller or populated standby, neither
+        // the journal nor the unit manager alone establishes a safe cut.
+        for (selection, job) in [
+            ("start b", true),
+            ("start b", false),
+            ("switch b", false),
+            ("a", true),
+            ("b", false),
+        ] {
+            select(&sys, service, selection);
+            queued.set(job.then_some(service));
+            f.round().await.unwrap();
+            assert_eq!(f.record.state, State::Idle);
+            assert_eq!(f.record.installed.as_deref(), Some(BASE));
+            assert!(f.record.failed.is_empty());
+            assert!(!sys.runs().iter().any(|s| s.ends_with(" install")));
+        }
+        // Handover has now published B. A queued start of A still blocks.
+        let pid = if service == Service::Builder { 41 } else { 42 };
+        let name = crate::service::Slot::B.name(service);
+        {
+            let mut files = sys.system_files.borrow_mut();
+            files.insert(
+                format!("/proc/{pid}/cgroup").into(),
+                format!("0::/app.slice/{name}\n"),
+            );
+            files.insert(standby_events(service), "populated 1\n".into());
+            files.insert(
+                PathBuf::from("/sys/fs/cgroup/app.slice")
+                    .join(service.unit())
+                    .join("cgroup.events"),
+                "populated 0\n".into(),
+            );
+        }
+        queued.set(Some(service));
+        f.round().await.unwrap();
+        assert_eq!(f.record.installed.as_deref(), Some(BASE));
+        assert!(f.record.failed.is_empty());
+        assert!(!sys.runs().iter().any(|s| s.ends_with(" install")));
+        queued.set(None);
+        f.round().await.unwrap();
+        assert_eq!(f.record.installed.as_deref(), Some(MAIN));
+    }
 }

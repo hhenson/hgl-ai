@@ -403,6 +403,8 @@ async fn serve_seats(
     // (hgl-ai#176, hgl-ai#1136); any other bridge drains and restarts in place.
     let mut successor = if a.systemd_notify {
         let sys = super::server::real_system(ctx)?;
+        #[cfg(target_os = "linux")]
+        hgl_ai_install::service::standby::serve(&sys, hgl_ai_install::service::Service::Bridge);
         let pid = std::process::id();
         let start: Successor = Box::new(move || {
             hgl_ai_install::service::hand_over_bridge(&sys, pid).map_err(Into::into)

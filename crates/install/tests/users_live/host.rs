@@ -204,7 +204,7 @@ async fn deploy_stops_and_confirms_an_alert_from_the_largest_legacy_cas() {
     let admin = hub.bus("hub-admin").await;
     admin.provision().await.unwrap();
     let deploy = hub.bus("deploy_chief").await;
-    let id = "b".repeat(40);
+    let id = hgl_ai_proto::host::deploy_stop_id(0, hgl_ai_proto::host::DEPLOY_HISTORY_FULL);
     let mut record = DeployRecord {
         installed: Some("a".repeat(40)),
         last_round: "20261205T041100Z".into(),

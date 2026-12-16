@@ -9,6 +9,7 @@ use crate::{Result, io_at, other, run_ok};
 
 mod ab_units;
 pub mod daemon_pair;
+pub mod standby;
 pub use ab_units::Slot;
 pub(crate) use ab_units::slot_environments;
 

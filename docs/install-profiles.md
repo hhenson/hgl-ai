@@ -286,6 +286,15 @@ when replacing either key.
   slots' `cgroup.events` under `/sys/fs/cgroup`. Check the old PID before
   the successor's first heartbeat. If both groups are populated, even
   after the manual handover command returns, the next deploy must defer.
+* For both slots of each pair, set `HGL_AI_DEPLOY_UID` to the numeric
+  deploy UID in the service environment. Require the same Linux network
+  namespace and a user manager supporting `ListUnitsByNames`. Each signed
+  service checks its own selection file and both units via
+  `busctl --user --json=short`. The deployer needs no user bus access.
+  Rehearse a queued start with an empty standby after the manager caller
+  exits. Check both services defer until the journal selects the running
+  slot, the other is inactive and both job IDs are zero. Verify this on
+  bootstrap and rollback builds before enabling deployment.
 * Bootstrap stamped signing builds on the builder and bridge. In scratch,
   verify fresh signed readiness for the installed commit, the successor
   and the restored commit after rollback. Repeat after key or policy
@@ -328,11 +337,13 @@ system bus start timestamps and running states.
    `broken` and alerts the controller. Keep the unit off while reconciling
    unconfirmed alerts. Archive the record before clearing reconciled IDs
    or shortening failure descriptions. Preserve every failed commit and
-   its cause. A capacity stop uses the JSON tag `broken_full` with an
-   array of installed commit, last round, start microseconds, pending ID,
-   failed map and unconfirmed IDs. The typed reader restores `broken`
-   with the history-full reason. Older readers refuse this form. If
-   space is still insufficient, leave deployment off.
+   its cause. Use the typed reader for capacity stops. Their first byte
+   records the alert as pending (`P`), confirmed (`C`) or unconfirmed
+   (`U`). Next come big-endian start microseconds (signed 64 bits) and
+   last round seconds (48 bits, Unix time plus 2⁴⁷), then adjacent JSON
+   values for installed commit, failed map and unconfirmed IDs. The reader
+   restores the history-full reason and derives the stop ID from the start
+   time and reason. It also accepts older `broken_full` records.
 
 ### Auto-land: owner setup
 

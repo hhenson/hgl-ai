@@ -232,6 +232,14 @@ pub trait System {
     fn read_to_string(&self, p: &Path) -> io::Result<String> {
         String::from_utf8(self.read(p)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
+    /// Ask the signed service process for its settled A/B selection.
+    fn deployment_slot(
+        &self,
+        service: crate::service::Service,
+        pid: u32,
+    ) -> futures::future::LocalBoxFuture<'_, Option<crate::service::Slot>> {
+        Box::pin(crate::service::standby::request(service, pid))
+    }
     /// Open the current on-disk generation for a Linux A/B handover.
     /// Only a simulated unit manager can have no backing executable.
     fn service_executable(&self) -> io::Result<Option<std::fs::File>> {
@@ -1406,6 +1414,15 @@ pub(crate) mod fake {
             }
             self.guard(p);
             std::fs::read(p)
+        }
+        fn deployment_slot(
+            &self,
+            service: crate::service::Service,
+            _: u32,
+        ) -> futures::future::LocalBoxFuture<'_, Option<crate::service::Slot>> {
+            Box::pin(std::future::ready(crate::service::standby::settled(
+                self, service,
+            )))
         }
         fn service_executable(&self) -> io::Result<Option<std::fs::File>> {
             let path = &self.env.exe;

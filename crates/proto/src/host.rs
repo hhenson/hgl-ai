@@ -8,6 +8,13 @@ pub const DEPLOY_KEY: &str = "deploy";
 pub const DEPLOY_HISTORY_FULL: &str = "deploy history full, operator required";
 pub const DEPLOY_SCHEDULE: &str = "hub-deploy";
 
+/// A capacity stop can reconstruct its alert ID from the durable timestamp.
+pub fn deploy_stop_id(since_us: i64, why: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("deploy-stop/{since_us}/{why}"));
+    hex::encode(&digest[..20])
+}
+
 pub fn record(label: &str) -> String {
     format!("host.{label}")
 }
