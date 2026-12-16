@@ -1074,69 +1074,114 @@ pub enum Admission<R = String> {
 /// All assignment publishers take the same hub lease in the process that
 /// performs the publish. The future runs after the final lease check.
 impl Dispatch<'_> {
-    pub async fn send(
+    pub async fn send<F>(
         &self,
         note: &Note,
         over_cap: Option<&str>,
         second_task: Option<&str>,
-        publish: impl AsyncFnOnce(
-            hgl_ai_bus::NotePosition,
-        ) -> hgl_ai_bus::Result<hgl_ai_bus::SendReceipt>,
-    ) -> Result<Admission> {
-        self.guarded(
-            note,
-            over_cap,
-            second_task,
-            std::convert::identity,
-            (std::future::ready(Ok(None)), std::future::ready(Ok(None))),
-            async |position| Ok(Admission::Sent(publish(position).await?)),
-        )
-        .await
+        publish: impl FnMut(hgl_ai_bus::NotePosition) -> F,
+    ) -> Result<Admission>
+    where
+        F: Future<Output = hgl_ai_bus::Result<hgl_ai_bus::SendReceipt>>,
+    {
+        self.direct(note, over_cap, second_task, None, publish)
+            .await
     }
 
     /// A dead-letter replay has no exemption of its own. Under the same
     /// assign lease, check the source stream, replay ID and matching end.
     pub async fn replay(&self, note: &Note, source: u64, stream: &str) -> Result<Admission> {
         let id = hgl_ai_proto::resend_note_id(&note.recipient, source);
-        let task = note
-            .task()
-            .ok_or_else(|| crate::invalid("assignment requires a task"))?;
-        self.guarded(
+        self.direct(
             note,
             None,
             None,
-            std::convert::identity,
-            (std::future::ready(Ok(None)), async {
-                if let Some(prior) = self
-                    .bus
-                    .retained_note(Some(&note.recipient), source + 1, &id)
-                    .await?
-                {
-                    return Ok(Some(format!("already sent again as seq {}", prior.seq)));
-                }
-                Ok(None)
-            }),
-            async |position| {
-                if position.stream_created != stream {
-                    return Ok(Admission::Refused(
-                        "notes stream changed during replay".into(),
-                    ));
-                }
-                if let Some((end, at)) = self.bus.ended_marker(&note.recipient, &task).await?
-                    && at >= lifecycle::created(stream)?
-                    && end >= source
-                {
-                    return Ok(Admission::Refused(format!(
-                        "{}#{} ended after it (seq {end})",
-                        task.repo, task.issue
-                    )));
-                }
-                Ok(Admission::Sent(
-                    self.bus.send_with_id_after(note, &id, &position).await?,
-                ))
-            },
+            Some((source, stream, &id)),
+            async |position| self.bus.send_with_id_after(note, &id, &position).await,
         )
         .await
+    }
+
+    /// Other notes share the stream. Only a definite broker rejection of
+    /// this exact predecessor can restart admission. Never replay an
+    /// unconfirmed send or carry the decision into a replacement stream.
+    async fn direct<F>(
+        &self,
+        note: &Note,
+        over_cap: Option<&str>,
+        second_task: Option<&str>,
+        replay: Option<(u64, &str, &str)>,
+        mut publish: impl FnMut(hgl_ai_bus::NotePosition) -> F,
+    ) -> Result<Admission>
+    where
+        F: Future<Output = hgl_ai_bus::Result<hgl_ai_bus::SendReceipt>>,
+    {
+        let mut retries = 3;
+        let mut original = None;
+        loop {
+            let mut attempted = None;
+            let result = Box::pin(self.guarded(
+                note,
+                over_cap,
+                second_task,
+                std::convert::identity,
+                (std::future::ready(Ok(None)), async {
+                    if let Some((source, _, id)) = replay
+                        && let Some(prior) = self
+                            .bus
+                            .retained_note(Some(&note.recipient), source + 1, id)
+                            .await?
+                    {
+                        return Ok(Some(format!("already sent again as seq {}", prior.seq)));
+                    }
+                    Ok(None)
+                }),
+                async |position| {
+                    if original
+                        .as_ref()
+                        .is_some_and(|s| s != &position.stream_created)
+                    {
+                        return Err(crate::invalid("notes stream changed during admission"));
+                    }
+                    if let Some((source, stream, _)) = replay {
+                        if position.stream_created != stream {
+                            return Ok(Admission::Refused(
+                                "notes stream changed during replay".into(),
+                            ));
+                        }
+                        let task = note
+                            .task()
+                            .ok_or_else(|| crate::invalid("assignment requires a task"))?;
+                        if let Some((end, at)) =
+                            self.bus.ended_marker(&note.recipient, &task).await?
+                            && at >= lifecycle::created(stream)?
+                            && end >= source
+                        {
+                            return Ok(Admission::Refused(format!(
+                                "{}#{} ended after it (seq {end})",
+                                task.repo, task.issue
+                            )));
+                        }
+                    }
+                    attempted = Some((position.stream_created.clone(), position.after));
+                    Ok(Admission::Sent(publish(position).await?))
+                },
+            ))
+            .await;
+            if retries > 0
+                && let Some((stream, after)) = attempted
+                && let Err(crate::Error::Bus(hgl_ai_bus::BusError::Conflict { key, expected })) =
+                    &result
+                && key == hgl_ai_proto::STREAM_NOTES
+                && *expected == after
+            {
+                lifecycle::check_stream(self.bus, &stream).await?;
+                original = Some(stream);
+                retries -= 1;
+                continue;
+            }
+            return result;
+        }
     }
 
     /// Finish slow eligibility reads, confirm the PRs and main, then check

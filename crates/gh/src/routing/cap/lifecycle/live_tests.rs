@@ -821,18 +821,9 @@ async fn a_stalled_assignment_loses_its_position_on_capacity_change_or_matching_
         }
         let dispatch = Dispatch::new(&fx.s, &b, GhLaunch::Unattended);
         let pause = b.pause_write_fixture(&note.subject(), 0);
-        let mut send = Box::pin(fx.run(dispatch.guarded(
-            &note,
-            None,
-            None,
-            std::convert::identity,
-            (std::future::ready(Ok(None)), std::future::ready(Ok(None))),
-            async |position| {
-                Ok(Admission::Sent(
-                    b.send_with_id_after(&note, "stalled", &position).await?,
-                ))
-            },
-        )));
+        let mut send = Box::pin(fx.run(dispatch.send(&note, None, None, async |position| {
+            b.send_with_id_after(&note, "stalled", &position).await
+        })));
         tokio::select! {
             _ = pause.wait() => {}
             _ = &mut send => panic!("did not reach note publication"),
@@ -841,6 +832,7 @@ async fn a_stalled_assignment_loses_its_position_on_capacity_change_or_matching_
             b.tree_del_of(&t).await.unwrap();
             b.ended_put(&t.seat, &t.task, 2).await.unwrap();
         } else {
+            fx.api.set(|r| r.pull(7, &"a".repeat(40)).draft = true);
             let row = snapshot.repos.get_mut("demo").unwrap();
             row.pulls.push(Pull {
                 number: 7,
@@ -860,9 +852,103 @@ async fn a_stalled_assignment_loses_its_position_on_capacity_change_or_matching_
         }
         let tail = b.notes_tail().await.unwrap();
         let (_, result) = tokio::join!(pause.wait(), send);
-        assert!(result.is_err());
+        let Admission::Refused(reason) = result.unwrap() else {
+            panic!("stale decision retried")
+        };
+        let expected = if resend {
+            "feature intake paused"
+        } else {
+            "cap reached: demo 1 of 1"
+        };
+        assert!(reason.contains(expected), "{reason}");
         assert_eq!(b.notes_tail().await.unwrap(), tail);
     }
+}
+
+#[tokio::test]
+async fn unrelated_note_restarts_admission_and_publishes_once_at_a_fresh_position() {
+    for replay in [false, true] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let note = assignment_note(1);
+        let source = if replay {
+            b.send(&note).await.unwrap().seq
+        } else {
+            0
+        };
+        let mut snapshot = publish(&b, &mut History::default()).await;
+        snapshot.feature_intake = true;
+        b.state_put(KEY, &serde_json::to_string(&snapshot).unwrap())
+            .await
+            .unwrap();
+        let fx = Fixture::new(&["demo"]);
+        fx.api.set(|r| {
+            r.issue(1);
+        });
+        let dispatch = Dispatch::new(&fx.s, &b, GhLaunch::Unattended);
+        let pause = b.pause_write_fixture(&note.subject(), 0);
+        let mut send = Box::pin(fx.run(async {
+            if replay {
+                dispatch.replay(&note, source, &snapshot.stream).await
+            } else {
+                dispatch
+                    .send(&note, None, None, async |position| {
+                        b.send_with_id_after(&note, &note.msg_id(), &position).await
+                    })
+                    .await
+            }
+        }));
+        tokio::select! {
+            _ = pause.wait() => {}
+            _ = &mut send => panic!("did not reach publication"),
+        }
+        let progress = Note::new(
+            note.recipient.clone(),
+            note.sender.clone(),
+            Kind::Note,
+            "progress",
+        );
+        let other = b.send(&progress).await.unwrap();
+        let (_, result) = tokio::join!(pause.wait(), send);
+        let Admission::Sent(receipt) = result.unwrap() else {
+            panic!("retry refused")
+        };
+        assert_eq!(receipt.seq, other.seq + 2);
+        let (sent, _) = b
+            .read_page_with_ids(std::slice::from_ref(&note.recipient), source + 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(sent.len(), 1);
+        let id = if replay {
+            hgl_ai_proto::resend_note_id(&note.recipient, source)
+        } else {
+            note.msg_id()
+        };
+        assert_eq!(sent[0].1.as_ref(), Some(&id));
+        assert_eq!(sent[0].0.seq, receipt.seq);
+    }
+}
+
+#[tokio::test]
+async fn lost_ack_does_not_retry_an_accepted_assignment() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let note = assignment_note(1);
+    b.tree_put(&tree(&note, 1)).await.unwrap();
+    let s = crate::testutil::settings();
+    let dispatch = Dispatch::new(&s, &b, GhLaunch::Unattended);
+    let calls = std::cell::Cell::new(0);
+    let result = dispatch
+        .send(&note, None, None, async |position| {
+            calls.set(calls.get() + 1);
+            b.send_with_id_after(&note, &note.msg_id(), &position)
+                .await?;
+            Err(hgl_ai_bus::BusError::Nats("lost acknowledgement".into()))
+        })
+        .await;
+    assert!(result.is_err());
+    assert_eq!(calls.get(), 1);
+    assert_eq!(b.notes_tail().await.unwrap().1, 2);
 }
 
 fn active_turn(note: &Note, stream: i128, seq: u64) -> HostRecord {
