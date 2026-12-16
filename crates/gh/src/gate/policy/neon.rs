@@ -15,6 +15,7 @@ pub(crate) struct NeonFirst {
     head: String,
     model: String,
     pub thread: String,
+    revision: u64,
     finals: BTreeMap<String, String>,
 }
 
@@ -42,7 +43,7 @@ impl NeonFirst {
         {
             return Ok(None);
         }
-        let Some((thread, _)) = bus.thread_get::<Thread>(&grant.thread).await? else {
+        let Some((thread, revision)) = bus.thread_get::<Thread>(&grant.thread).await? else {
             return Ok(None);
         };
         if !confirmed(grant, &thread, repo, s.controller.as_str()) {
@@ -53,8 +54,28 @@ impl NeonFirst {
             head: head.into(),
             model: grant.model.clone(),
             thread: grant.thread.clone(),
+            revision,
             finals: high_astra(&hosts),
         }))
+    }
+
+    /// The scoped Land report can depend on a different Astra receipt than
+    /// the gate. Preserve every applicable final at the head, ignoring churn
+    /// on seats that did not review it.
+    pub fn still_covers(
+        &self,
+        prior: &Self,
+        receipts: &[crate::gate::SeenReceipt],
+        eligible: &[crate::gate::SeenReceipt],
+    ) -> bool {
+        self.revision == prior.revision
+            && receipts.iter().all(|seen| {
+                let r = &seen.receipt;
+                r.verdict != hgl_ai_proto::Verdict::Clean
+                    || !prior.eligible(&r.head, &seen.sender, r.family, &r.model)
+                    || (self.eligible(&r.head, &seen.sender, r.family, &r.model)
+                        && eligible.contains(seen))
+            })
     }
 
     pub(super) fn eligible(&self, head: &str, reviewer: &str, family: Family, model: &str) -> bool {
@@ -163,6 +184,7 @@ mod tests {
             head: HEAD.into(),
             model: NEON.into(),
             thread: "q-1234abcd".into(),
+            revision: 1,
             finals: BTreeMap::from([("r2".into(), ASTRA.into())]),
         };
         let judge = |family, model, reviewer, eligible| {

@@ -2377,6 +2377,7 @@ pub(crate) mod dispatch_fixture {
 }
 
 /// Repeat items 1 and 7 after staging, using the same label and host scope.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn before_dispatch<F: Forge>(
     forge: &F,
     s: &Settings,
@@ -2385,6 +2386,7 @@ pub(crate) async fn before_dispatch<F: Forge>(
     ask: super::service::CheckedAsk,
     main: &str,
     start_push: impl Future<Output = Result<()>> + Send,
+    review: Option<&crate::gate::DispatchReview<'_>>,
 ) -> Result<()> {
     let bus = guard
         .bus()
@@ -2416,6 +2418,19 @@ pub(crate) async fn before_dispatch<F: Forge>(
     start_push.await?;
     #[cfg(all(test, feature = "integration-tests"))]
     dispatch_fixture::pause(&dispatch_fixture::AFTER_START_PUSH).await;
+    // A Notes watermark cannot detect a replaced console answer or a
+    // changed reviewer binding during the durable submission write.
+    if let Some(review) = review.filter(|r| r.facts.neon.is_some()) {
+        match Box::pin(review.confirm(&forge, bus, repo, main)).await {
+            Ok(None) => {}
+            Ok(Some(_)) | Err(Error::Invalid(_)) => {
+                return Err(Error::LandingStopped(
+                    "Neon review changed before dispatch".into(),
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
     guard.check("dispatching the checked Land ask").await?;
     let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
     let (stream, first, last) = bus.notes_window().await?;

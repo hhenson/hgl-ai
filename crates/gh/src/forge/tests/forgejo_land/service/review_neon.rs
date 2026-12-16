@@ -45,10 +45,22 @@ async fn reviewers(r: &Rig, effort: &str) {
 }
 
 async fn neon(r: &Rig, verdict: Verdict) {
+    review_round(r, ("r3", MODEL), Family::Gemini, verdict, "initial review").await;
+}
+
+async fn review_round(
+    r: &Rig,
+    (seat, model): (&str, &str),
+    family: Family,
+    verdict: Verdict,
+    evidence: &str,
+) {
     let mut receipt = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
-    receipt.reviewer = Seat::new("r3").unwrap();
-    receipt.family = Family::Gemini;
-    receipt.model = MODEL.into();
+    receipt.reviewer = Seat::new(seat).unwrap();
+    receipt.family = family;
+    receipt.model = model.into();
+    // Distinguish rounds even when JetStream sees the same second on both notes.
+    receipt.evidence = evidence.into();
     receipt.head = r.head.clone();
     receipt.main = r.fx.repos.base.clone();
     receipt.verdict = verdict;
@@ -61,8 +73,8 @@ async fn neon(r: &Rig, verdict: Verdict) {
     note.repo = Some("alpha".into());
     note.issue = 7;
     note.head = Some(r.head.clone());
-    note.receipt_identity = Some((SeatRole::Reviewer, "gemini".into(), MODEL.into()));
-    r.b.send(&note).await.unwrap();
+    note.receipt_identity = Some((SeatRole::Reviewer, family.as_str().into(), model.into()));
+    assert!(!r.b.send(&note).await.unwrap().duplicate, "{evidence}");
 }
 
 async fn report(r: &Rig) -> check::Report {
@@ -132,6 +144,42 @@ async fn neon_first_requires_the_reviewed_head_and_console_answer_at_both_gates(
 }
 
 #[tokio::test]
+async fn neon_dispatch_rechecks_the_ruling_and_astra_binding_after_recording_the_push() {
+    use crate::land::check::dispatch_fixture::AFTER_START_PUSH;
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    for change in ["answer", "effort"] {
+        let mut r = Box::pin(Rig::new()).await;
+        r.s.gates.get_mut("alpha").unwrap().neon_first = Some(grant(&r));
+        owner_record(&r).await;
+        reviewers(&r, "high").await;
+        neon(&r, Verdict::Clean).await;
+        r.review(&r.head, ASTRA).await;
+        r.ask().await;
+        let barrier = Arc::new(Barrier::new(2));
+        let mut pass = Box::pin(AFTER_START_PUSH.scope(barrier.clone(), r.round()));
+        tokio::select! {
+            _ = &mut pass => panic!("missed dispatch: {:?}", r.records().await),
+            _ = barrier.wait() => {}
+        }
+        if change == "answer" {
+            let (mut thread, rev) = r.b.thread_get::<Value>(THREAD).await.unwrap().unwrap();
+            thread["answer"]["text"] = "Do not use Neon".into();
+            r.b.thread_put(THREAD, &thread, rev).await.unwrap();
+        } else {
+            reviewers(&r, "low").await;
+        }
+        tokio::join!(barrier.wait(), pass);
+        assert_eq!(r.fx.repos.main(), r.fx.repos.base, "{change}");
+        assert_eq!(r.fx.repos.mirror_main(), r.fx.repos.base);
+        assert_eq!(r.fx.fake.merged(7), None);
+        assert!(logged(&r.b, 7).await.is_empty());
+        assert_eq!(r.records().await[0]["state"], "waiting");
+    }
+}
+
+#[tokio::test]
 async fn neon_findings_reset_the_first_round_and_protection_and_holds_still_block() {
     let mut r = Rig::new().await;
     let gate = grant(&r);
@@ -146,13 +194,30 @@ async fn neon_findings_reset_the_first_round_and_protection_and_holds_still_bloc
     assert_eq!(read.lines[1].status, Status::Missing, "{}", read.text());
     assert_eq!(read.lines[3].status, Status::Fails);
     assert!(read.lines[3].record.contains("r3"));
-    neon(&r, Verdict::Clean).await;
-    assert!(report(&r).await.lines[1].record.contains("Astra final"));
+    review_round(
+        &r,
+        ("r3", MODEL),
+        Family::Gemini,
+        Verdict::Clean,
+        "finding resolved",
+    )
+    .await;
+    let read = report(&r).await;
+    assert!(
+        read.lines[1].record.contains("Astra final"),
+        "{}",
+        read.text()
+    );
     reviewers(&r, "low").await;
-    r.review(&r.head, ASTRA).await;
-    assert!(report(&r).await.lines[1].record.contains("Astra final"));
+    review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "low effort").await;
+    let read = report(&r).await;
+    assert!(
+        read.lines[1].record.contains("Astra final"),
+        "{}",
+        read.text()
+    );
     reviewers(&r, "high").await;
-    r.review(&r.head, ASTRA).await;
+    review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "high effort").await;
     r.verdict(&r.fx.repos.base, "fail").await;
     r.fx.fake.set(|s| s.set_labels(7, &["hold"]));
     let read = report(&r).await;

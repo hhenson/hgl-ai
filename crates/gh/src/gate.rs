@@ -3271,7 +3271,15 @@ impl DispatchReview<'_> {
             let seen = receipts(bus, self.settings, repo, pr).await?;
             let eligible = stack::eligible_receipts(forge, repo, main, seen).await?;
             let neon = policy::NeonFirst::read(bus, self.settings, repo, pr, head).await?;
-            if f.neon.is_some() != neon.is_some() {
+            let unchanged = match (&f.neon, &neon) {
+                (None, None) => true,
+                (Some(prior), Some(now)) => f.receipts.as_ref().is_some_and(|read| {
+                    read.as_ref()
+                        .is_ok_and(|old| now.still_covers(prior, old, &eligible))
+                }),
+                _ => false,
+            };
+            if !unchanged {
                 return Err(crate::invalid(
                     "ROLE-11 first review changed before dispatch",
                 ));
