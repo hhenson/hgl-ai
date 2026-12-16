@@ -8,7 +8,7 @@ pub(super) struct OwnerDispatch<'a> {
     authority: &'a Authority,
     authors: crate::authors::Authorship,
     builds: Protection,
-    seats: Seats,
+    hosts: &'a [HostRecord],
     receipts: Vec<StreamNote>,
     review: [u8; 32],
 }
@@ -19,7 +19,7 @@ impl<'a> OwnerDispatch<'a> {
         forge: &impl Forge,
         bus: &Bus,
         s: &Settings,
-        hosts: &[HostRecord],
+        hosts: &'a [HostRecord],
         pull: &Read<LandPull>,
         expected: Option<[u8; 32]>,
     ) -> Result<Box<Self>> {
@@ -48,7 +48,7 @@ impl<'a> OwnerDispatch<'a> {
             authors,
             builds,
             review,
-            seats: Seats::from_hosts(hosts),
+            hosts,
             receipts: Box::pin(read_review_notes(bus, s)).await?,
         }))
     }
@@ -110,15 +110,22 @@ impl<'a> OwnerDispatch<'a> {
         &self,
         p: &LandPull,
         simple: bool,
-        live: &Seats,
+        live: &[HostRecord],
         mut evidence: Evidence,
     ) -> bool {
         evidence
             .reviews
             .retain(|r| !r.clean || !self.authors.seats.contains(&r.reviewer));
+        // A runtime or effort change can invalidate an otherwise identical
+        // review without advancing Notes. Ignore host heartbeat and turn data.
+        fn binding(r: &hgl_ai_proto::SeatRecord) -> impl PartialEq + '_ {
+            (r.role, r.family, &r.model, &r.runtime, &r.effort)
+        }
         let same = |seat: &str| {
-            live.records.get(seat) == self.seats.records.get(seat)
-                && live.models.get(seat) == self.seats.models.get(seat)
+            let serves = |r: &&hgl_ai_proto::SeatRecord| r.seat.as_str() == seat;
+            let before = self.hosts.iter().flat_map(|h| &h.seats).filter(serves);
+            let after = live.iter().flat_map(|h| &h.seats).filter(serves);
+            before.map(binding).eq(after.map(binding))
         };
         evidence.reviews.iter().all(|r| same(&r.reviewer))
             && evidence.signoffs.iter().all(|r| same(&r.seat))
@@ -149,7 +156,7 @@ impl<'a> OwnerDispatch<'a> {
         )
         .remove(&(t.repo.clone(), t.pr))
         .unwrap_or_default();
-        if !self.review_matches(p, simple, &live, evidence) {
+        if !self.review_matches(p, simple, &hosts, evidence) {
             return Err(Error::LandingStopped("owner review changed".into()));
         }
         let latest =

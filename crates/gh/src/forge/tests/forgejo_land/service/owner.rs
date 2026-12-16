@@ -826,6 +826,51 @@ async fn owner_lease_refresh_preserves_protection_and_independence() {
 }
 
 #[tokio::test]
+async fn owner_lease_refresh_binds_reviewer_runtime_and_effort() {
+    use crate::land::check::dispatch_fixture::OWNER_BEFORE_LEASE_REFRESH;
+    for change in ["runtime", "effort"] {
+        let (r, t) = Box::pin(Rig::owner_pr(false)).await;
+        let seq = Box::pin(r.register(&t)).await;
+        r.protect(&t, "linux").await;
+        r.protect(&t, "macos").await;
+        let mut original = r.b.hosts().await.unwrap().pop().unwrap();
+        let reviewer = original
+            .seats
+            .iter()
+            .position(|s| s.seat.as_str() == ASTRA.0)
+            .unwrap();
+        original.seats[reviewer].effort = Some("high".into());
+        r.b.host_put(&original).await.unwrap();
+        r.receipt(&t.head).await;
+        r.command(&t, Action::Request(seq)).await.unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut pass = Box::pin(OWNER_BEFORE_LEASE_REFRESH.scope(barrier.clone(), r.round()));
+        tokio::select! {
+            _ = &mut pass => panic!("missed owner lease refresh"),
+            _ = barrier.wait() => {}
+        }
+        let position = r.b.notes_window().await.unwrap();
+        let mut changed = original.clone();
+        if change == "runtime" {
+            changed.seats[reviewer].runtime = hgl_ai_proto::Runtime::Agy;
+        } else {
+            changed.seats[reviewer].effort = Some("low".into());
+        }
+        r.b.host_put(&changed).await.unwrap();
+        assert_eq!(r.b.notes_window().await.unwrap(), position);
+        tokio::join!(barrier.wait(), pass);
+        assert_eq!(r.fx.repos.main(), r.fx.repos.base, "{change}");
+        r.untouched().await;
+        assert!(r.fx.repos.staged(7).is_some());
+        // Restore the reviewer for a fresh decision on the staged tree.
+        r.b.host_put(&original).await.unwrap();
+        Box::pin(r.round()).await;
+        r.assert_once_for(&[42, 7]).await;
+    }
+}
+
+#[tokio::test]
 async fn owner_dispatch_requires_the_same_lease_through_evidence_revalidation() {
     use crate::land::check::dispatch_fixture::OWNER_GUARD_COMPLETE;
     let (r, t) = Box::pin(Rig::owner_pr(false)).await;
