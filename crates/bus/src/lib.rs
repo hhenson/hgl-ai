@@ -465,8 +465,7 @@ pub struct Bus {
 
 mod connect;
 mod hosts;
-pub use hosts::Registry;
-pub use hosts::TreeEntry;
+pub use hosts::{DeployCheck, Registry, TreeEntry};
 mod leases;
 pub use leases::{LeaseTiming, LockSnapshot, QueueWrite};
 pub use state::StateWatch;

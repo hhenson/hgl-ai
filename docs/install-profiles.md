@@ -287,7 +287,9 @@ system bus start timestamps and running states.
    overlapping and five separate Linux gates on one recipe and one Mac
    before and after. A five-minute readiness failure starts rollback.
 4. On restart a pending alert is checked against the last stored alert
-   for this controller. Missing proof leaves its commit in `unconfirmed`.
+   for this controller. Missing proof leaves its ID in `unconfirmed`.
+   This is the failed commit for an attempted deployment. A baseline or
+   capacity fault has a separate ID and records its cause in `reason`.
    Check the controller's inbox and the recorded failure reason, then
    reconcile manually. The daemon never repeats an ambiguous send.
 5. On `broken`, stop the deploy unit, inspect helper status, complete the
@@ -295,6 +297,12 @@ system bus start timestamps and running states.
    As admin, after checking the installed full commit, update the record
    at its observed revision to idle with that commit and no pending work
    before re-enabling the unit.
+6. The deployer reserves 8 KiB of the 1 MiB record before new work for
+   transaction state, alerts and broker headers. At capacity it saves
+   `broken` and alerts the controller. Keep the unit off while reconciling
+   unconfirmed alerts. Archive the record before clearing reconciled IDs
+   or shortening failure descriptions. Preserve every failed commit and
+   its cause. If space is still insufficient, leave deployment off.
 
 ### Auto-land: owner setup
 

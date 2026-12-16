@@ -8,7 +8,7 @@ mod tests;
 
 use std::{path::PathBuf, time::Duration};
 
-use hgl_ai_bus::{Bus, Credential, TickSubscriber, upgrade};
+use hgl_ai_bus::{Bus, Credential, DeployCheck, TickSubscriber, upgrade};
 use hgl_ai_config::{Config, HubDeploy};
 use hgl_ai_proto::{Kind, Note, Seat, host::DEPLOY_SCHEDULE};
 
@@ -21,9 +21,9 @@ use hgl_ai_proto::host::{DeployRecord as Record, DeployState as State};
 trait Journal {
     fn now(&self) -> i64;
     async fn save(&mut self, record: &Record) -> Result<()>;
-    async fn delivered(&self, sha: &str) -> Result<bool>;
-    async fn alert(&self, sha: &str, why: &str) -> Result<()>;
-    async fn daemons(&self, sha: &str, since_us: i64) -> Result<bool>;
+    async fn delivered(&self, id: &str) -> Result<bool>;
+    async fn alert(&self, id: &str, body: &str) -> Result<()>;
+    async fn daemons(&self, sha: &str, since_us: i64, check: DeployCheck) -> Result<bool>;
 }
 
 struct Hub<'a> {
@@ -42,29 +42,29 @@ impl Journal for Hub<'_> {
         self.revision = self.bus.deploy_replace(record, self.revision).await?;
         Ok(())
     }
-    async fn delivered(&self, sha: &str) -> Result<bool> {
+    async fn delivered(&self, id: &str) -> Result<bool> {
         Ok(self
             .bus
-            .deploy_alert_confirmed(&self.controller, sha)
+            .deploy_alert_confirmed(&self.controller, id)
             .await?)
     }
-    async fn alert(&self, sha: &str, why: &str) -> Result<()> {
+    async fn alert(&self, id: &str, body: &str) -> Result<()> {
         let note = Note::new(
             Seat::new(DEPLOY_SCHEDULE).expect("service name"),
             self.controller.clone(),
             Kind::Note,
-            format!("Hub deploy {sha} failed ({why}). See HGL_MANAGEMENT/deploy."),
+            format!("{body} See HGL_MANAGEMENT/deploy."),
         );
-        let receipt = self.bus.send_deploy_alert(&note, sha).await?;
-        if receipt.duplicate && !self.delivered(sha).await? {
+        let receipt = self.bus.send_deploy_alert(&note, id).await?;
+        if receipt.duplicate && !self.delivered(id).await? {
             return Err(other("unconfirmed duplicate deploy alert"));
         }
         Ok(())
     }
-    async fn daemons(&self, sha: &str, since_us: i64) -> Result<bool> {
+    async fn daemons(&self, sha: &str, since_us: i64, check: DeployCheck) -> Result<bool> {
         Ok(self
             .bus
-            .deploy_daemons(self.host, sha, since_us, self.services)
+            .deploy_daemons(self.host, sha, since_us, self.services, check)
             .await?)
     }
 }

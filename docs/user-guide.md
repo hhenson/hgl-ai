@@ -407,11 +407,16 @@ locks its journal, verifies the checked snapshot and switches the files.
 Neither lock blocks Forge landings. A landing after the cutoff, including
 during the switch, is eligible on the next tick after verification.
 
-Before building, the deployer checks the installed builder and bridge
-against their pinned identities. The bridge signs with an isolated
-service key. After installation the daemons restart themselves. Outgoing bridge and builder processes
-finish their work. Their signed heartbeats must match the pinned keys,
-host and commit and be fresh since the switch. The hub stays up.
+Before building and again before switching, the deployer checks the
+installed builder and bridge against their pinned identities and waits
+for both standby slots to be free. The bridge signs with an isolated
+service key. After installation the daemons restart themselves. Outgoing
+processes can finish their work while the deployer verifies the successors.
+Their signed heartbeats must match the pinned keys, host and commit and
+be fresh since the switch. When enabled, the lander must report the
+expected commit and no errors. Its last round and heartbeat publication
+must both be at or after the switch and at most 120 seconds old.
+The same checks apply after rollback. The hub stays up.
 If verification fails, the deployer
 restores the previous set and verifies it. Check `HGL_MANAGEMENT/deploy` for
 the installed commit, work in progress, stage seconds and failed commits.
@@ -423,7 +428,9 @@ must resolve uniquely before rollback. Alert attempts without delivery
 proof remain in `unconfirmed` for operator reconciliation. A healthy
 installation continues checking main.
 Each failed commit is skipped on future ticks. A `broken` record stops
-deployment until the operator verifies and repairs the installation.
+deployment until the operator verifies and repairs the installation. An
+unresolved installed or interrupted commit stops deployment before rollback.
+Repairing the baseline leaves an untried main eligible.
 
 When the active configuration reaches the same hub and a fresh capacity
 snapshot is available, `config check` warns if `[fleet.open_prs]` differs from

@@ -156,6 +156,8 @@ pub struct DeployRecord {
     pub failed: std::collections::BTreeMap<String, String>,
     pub seconds: std::collections::BTreeMap<String, u64>,
     pub since_us: i64,
+    /// Alert ID. An attempted change uses its commit. A stop before work
+    /// uses a separate digest and records the cause in reason.
     pub pending: Option<String>,
     /// Alert attempts without retained proof. Never automatically resend.
     #[serde(default)]

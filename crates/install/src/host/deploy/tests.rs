@@ -1,3 +1,4 @@
+mod recovery;
 use super::*;
 use crate::{Output, sys::fake::Fake};
 use std::{
@@ -15,6 +16,10 @@ struct Memory {
     notices: RefCell<Vec<String>>,
     observed: RefCell<Vec<String>>,
     unhealthy: bool,
+    failed_restore: bool,
+    occupy_on: Option<State>,
+    standby_busy: bool,
+    lose_alert: bool,
     conflict: Option<State>,
     on_install: Option<Rc<Cell<bool>>>,
     saved: Record,
@@ -26,6 +31,10 @@ impl Journal for Memory {
         123
     }
     async fn save(&mut self, r: &Record) -> Result<()> {
+        assert!(serde_json::to_vec(r).unwrap().len() <= hgl_ai_bus::MAX_VALUE_BYTES);
+        if self.occupy_on == Some(r.state) {
+            self.standby_busy = true;
+        }
         if self.conflict == Some(r.state) {
             return Err(other("conflict"));
         }
@@ -41,20 +50,28 @@ impl Journal for Memory {
         self.states.push(r.state);
         Ok(())
     }
-    async fn delivered(&self, sha: &str) -> Result<bool> {
+    async fn delivered(&self, id: &str) -> Result<bool> {
         Ok(self
             .notices
             .borrow()
             .last()
-            .is_some_and(|n| n.starts_with(sha)))
+            .is_some_and(|n| n.starts_with(id)))
     }
-    async fn alert(&self, sha: &str, why: &str) -> Result<()> {
-        self.notices.borrow_mut().push(format!("{sha} {why}"));
+    async fn alert(&self, id: &str, body: &str) -> Result<()> {
+        assert_eq!(self.saved.pending.as_deref(), Some(id));
+        self.notices.borrow_mut().push(format!("{id} {body}"));
+        if self.lose_alert {
+            return Err(other("unconfirmed"));
+        }
         Ok(())
     }
-    async fn daemons(&self, sha: &str, _: i64) -> Result<bool> {
+    async fn daemons(&self, sha: &str, _: i64, check: DeployCheck) -> Result<bool> {
         self.observed.borrow_mut().push(sha.into());
-        Ok(!self.unhealthy)
+        Ok(!self.unhealthy
+            && match check {
+                DeployCheck::Baseline => !self.standby_busy,
+                DeployCheck::Verify => !self.failed_restore || sha != BASE,
+            })
     }
 }
 
@@ -81,13 +98,14 @@ struct Scenario {
 fn reply(
     cmd: &crate::Cmd,
     s: &Scenario,
-    installed: &Cell<bool>,
+    installed: &Cell<Option<&'static str>>,
     switched: &Cell<bool>,
     fetched: &Cell<bool>,
     incomplete: &Cell<Option<&'static str>>,
     owed: &Cell<bool>,
 ) -> Output {
     let args = &cmd.args;
+    let current = if s.landed.get() { NEXT } else { MAIN };
     match cmd.program.as_str() {
         "/usr/bin/git" => match args[0].as_str() {
             "ls-remote" if args[1] == "--get-url" => {
@@ -99,7 +117,6 @@ fn reply(
                     cmd.env
                         .contains(&("GIT_CONFIG_VALUE_0".into(), "false".into()))
                 );
-                let current = if s.landed.get() { NEXT } else { MAIN };
                 Output::success(format!("{current}\trefs/heads/main\n"))
             }
             "fetch" => {
@@ -121,7 +138,7 @@ fn reply(
                 Output::success("")
             }
             "rev-parse" if args[1] == "--verify" => {
-                Output::success(if fetched.replace(true) && s.advanced {
+                Output::success(if s.landed.get() || (fetched.replace(true) && s.advanced) {
                     NEXT
                 } else {
                     MAIN
@@ -133,6 +150,7 @@ fn reply(
             "rev-parse" if args[1].ends_with(&MAIN[..12]) && s.ambiguous => {
                 Output::success(format!("{MAIN}\n{}{}", &MAIN[..12], &NEXT[12..]))
             }
+            "rev-parse" if args[1].ends_with(&NEXT[..12]) => Output::success(NEXT),
             "rev-parse" => Output::success(if args[1].ends_with(&BASE[..12]) {
                 BASE
             } else {
@@ -141,7 +159,7 @@ fn reply(
             "cat-file" => Output::success("commit"),
             "merge-base" if s.unrelated => Output::failure(1, ""),
             "checkout" => {
-                assert_eq!(args.last().unwrap(), MAIN);
+                assert_eq!(args.last().unwrap(), current);
                 Output::success("")
             }
             "clean" | "init" | "merge-base" => Output::success(""),
@@ -169,7 +187,7 @@ fn reply(
             );
             assert!(
                 cmd.env
-                    .contains(&("HGL_AI_BUILD_COMMIT".into(), MAIN.into()))
+                    .contains(&("HGL_AI_BUILD_COMMIT".into(), current.into()))
             );
             if s.no_build {
                 Output::failure(1, "private detail")
@@ -185,7 +203,7 @@ fn reply(
             if args.last().unwrap() == "SubState" {
                 return Output::success("s \"running\"");
             }
-            if installed.get() && s.broken_coord && args[2].contains("coord") {
+            if installed.get().is_some() && s.broken_coord && args[2].contains("coord") {
                 return Output::success("t 122");
             }
             Output::success("t 124")
@@ -203,7 +221,7 @@ fn reply(
             match verb {
                 "status" => {
                     if s.busy.get() > 0
-                        && (!s.after_rollback || (switched.get() && !installed.get()))
+                        && (!s.after_rollback || (switched.get() && installed.get().is_none()))
                     {
                         s.busy.set(s.busy.get() - 1);
                         return Output::failure(1, "deploy: busy");
@@ -216,7 +234,9 @@ fn reply(
                         out.stdout = "install 222222222222 over 111111111111\n".into();
                         return out;
                     }
-                    let (active, old) = if installed.get() {
+                    let (active, old) = if installed.get() == Some(NEXT) {
+                        (&NEXT[..12], &MAIN[..12])
+                    } else if installed.get().is_some() {
                         (&MAIN[..12], &BASE[..12])
                     } else if switched.get() {
                         (&BASE[..12], &MAIN[..12])
@@ -236,6 +256,9 @@ fn reply(
                     owed.set(s.persistent);
                     Output::success("verified installed")
                 }
+                "check" if s.landed.get() => {
+                    Output::success("checked 333333333333 over 222222222222\n")
+                }
                 "check" => match s.refusal {
                     Some("doctor") => Output::failure(1, "new doctor failure"),
                     Some(other) => Output::success(other),
@@ -243,13 +266,13 @@ fn reply(
                 },
                 "install" if s.before_switch => Output::failure(1, "install failed"),
                 "install" => {
-                    installed.set(true);
+                    installed.set(Some(current));
                     switched.set(true);
                     owed.set(s.persistent);
                     Output::success("")
                 }
                 "rollback" => {
-                    installed.set(false);
+                    installed.set(None);
                     switched.set(true);
                     incomplete.set(None);
                     owed.set(false);
@@ -278,7 +301,7 @@ fn fixture(sys: &Fake, s: Scenario) -> Deployer<'_, Memory> {
         0o755,
     )
     .unwrap();
-    let installed = Cell::new(false);
+    let installed = Cell::new(None);
     let switched = Cell::new(false);
     let fetched = Cell::new(false);
     let incomplete = Cell::new(s.incomplete);

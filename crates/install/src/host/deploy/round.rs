@@ -1,4 +1,10 @@
 use super::*;
+use sha2::{Digest, Sha256};
+
+// Keep 4 KiB for CAS framing and another 4 KiB for the entire transaction:
+// three full stamps, seven timings, a failure and its pending/unconfirmed
+// alert, and a subsequent capacity stop. Never evict a failed commit.
+pub(super) const ADMIT_LIMIT: usize = hgl_ai_bus::MAX_VALUE_BYTES - 8192;
 
 impl<J: Journal> Deployer<'_, J> {
     async fn enter(&mut self, state: State) -> Result<()> {
@@ -15,25 +21,42 @@ impl<J: Journal> Deployer<'_, J> {
     }
 
     async fn notify(&mut self, fresh: bool) -> Result<()> {
-        if let Some(sha) = self.record.pending.take() {
-            let why = self
-                .record
-                .failed
-                .get(&sha)
-                .ok_or_else(|| other("missing deploy failure"))?;
+        if let Some(id) = self.record.pending.take() {
             // Only the writer of the intent may publish. On restart an
             // unavailable receipt must neither replay nor stall an Idle hub.
             let confirmed = if fresh {
-                self.hub.alert(&sha, why).await.is_ok()
+                let body = if let Some(why) = self.record.failed.get(&id) {
+                    format!("Hub deploy {id} failed ({why}).")
+                } else {
+                    let why = self
+                        .record
+                        .reason
+                        .as_deref()
+                        .ok_or_else(|| other("missing deploy fault"))?;
+                    format!("Hub deployment stopped ({why}). Alert {id}.")
+                };
+                self.hub.alert(&id, &body).await.is_ok()
             } else {
-                self.hub.delivered(&sha).await.unwrap_or(false)
+                self.hub.delivered(&id).await.unwrap_or(false)
             };
             if !confirmed {
-                self.record.unconfirmed.insert(sha);
+                self.record.unconfirmed.insert(id);
             }
             self.hub.save(&self.record).await?;
         }
         Ok(())
+    }
+
+    // A fault in the installation or journal has no attempted candidate.
+    // Use a separate alert identity, never the untried main as a failure key.
+    async fn halt(&mut self, why: &str) -> Result<()> {
+        self.record.work = None;
+        self.record.prior = None;
+        self.record.reason = Some(why.into());
+        let digest = Sha256::digest(format!("deploy-stop/{}/{why}", self.hub.now()));
+        self.record.pending = Some(hex::encode(&digest[..20]));
+        self.enter(State::Broken).await?;
+        self.notify(true).await
     }
 
     async fn finish(&mut self, why: Option<&str>, broken: bool) -> Result<()> {
@@ -88,7 +111,7 @@ impl<J: Journal> Deployer<'_, J> {
         wait_for_evidence(budget, Duration::from_secs(10), || async {
             (self
                 .hub
-                .daemons(sha, since.max(switched))
+                .daemons(sha, since.max(switched), DeployCheck::Verify)
                 .await
                 .unwrap_or(false)
                 && self.local.started(Service::Coord, switched)
@@ -221,6 +244,14 @@ impl<J: Journal> Deployer<'_, J> {
         if self.record.state != State::Idle {
             return self.reconcile(false).await;
         }
+        if serde_json::to_vec(&self.record)
+            .map_err(|_| other("cannot measure deploy record"))?
+            .len()
+            > ADMIT_LIMIT
+        {
+            self.record.seconds.clear();
+            return self.halt("deploy history full, operator required").await;
+        }
         let main = self.local.fetch()?;
         let s = match self
             .inspect()
@@ -229,33 +260,43 @@ impl<J: Journal> Deployer<'_, J> {
         {
             Inspection::Complete(s) => s,
             Inspection::Incomplete { candidate, prior } => {
-                self.record.work = Some(self.local.resolve(&candidate)?);
-                self.record.prior = Some(self.local.resolve(&prior)?);
-                self.record.reason = Some("interrupted helper".into());
                 self.record.installed = None;
+                let (Ok(target), Ok(base)) =
+                    (self.local.resolve(&candidate), self.local.resolve(&prior))
+                else {
+                    return self.halt("cannot resolve incomplete install slots, inspect D2 journal before rollback").await;
+                };
+                if target == base {
+                    return self.halt("identical incomplete install slots, inspect D2 journal before rollback").await;
+                }
+                self.record.work = Some(target);
+                self.record.prior = Some(base);
+                self.record.reason = Some("interrupted helper".into());
                 return self.restore(false).await;
             }
         };
         let Ok(base) = self.local.resolve(&s.installed) else {
-            self.record.work = Some(main);
             self.record.installed = None;
             return self
-                .finish(Some("unknown or ambiguous installed commit"), true)
+                .halt("unknown or ambiguous installed commit, verify D2 status and clone")
                 .await;
         };
         self.record.installed = Some(base.clone());
         if s.owed {
-            self.record.work = Some(base);
             return self
-                .finish(Some("persistent installed check failure"), true)
+                .halt("persistent installed check failure, inspect D2 status")
                 .await;
         }
         if main == base || self.record.failed.contains_key(&main) {
             return self.hub.save(&self.record).await;
         }
         // A rollback to an unsigned baseline could never prove restoration.
-        if !self.hub.daemons(&base, self.local.switched_at()?).await? {
-            self.record.reason = Some("waiting for signed baseline readiness".into());
+        if !self
+            .hub
+            .daemons(&base, self.local.switched_at()?, DeployCheck::Baseline)
+            .await?
+        {
+            self.record.reason = Some("waiting for healthy baseline and free standbys".into());
             return self.hub.save(&self.record).await;
         }
         self.record.seconds.clear();
@@ -294,7 +335,11 @@ impl<J: Journal> Deployer<'_, J> {
             return self.finish(Some("stamp changed after check"), false).await;
         }
         // The build may have outlived several heartbeat leases.
-        if !self.hub.daemons(&base, self.local.switched_at()?).await? {
+        if !self
+            .hub
+            .daemons(&base, self.local.switched_at()?, DeployCheck::Baseline)
+            .await?
+        {
             return self.finish(None, false).await;
         }
         self.enter(State::Installing).await?;

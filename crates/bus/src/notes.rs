@@ -190,18 +190,18 @@ impl Bus {
 
     /// Only one deployment is in flight. The management record stores
     /// its intent before publication and never replays an ambiguous send.
-    pub async fn send_deploy_alert(&self, note: &Note, sha: &str) -> Result<SendReceipt> {
-        hgl_ai_proto::check_head(sha)?;
+    pub async fn send_deploy_alert(&self, note: &Note, id: &str) -> Result<SendReceipt> {
+        hgl_ai_proto::check_head(id)?;
         let subject = note.recipient.deploy_subject();
-        self.publish_tracked(note, subject, &format!("hub-deploy/{sha}"), None, None)
+        self.publish_tracked(note, subject, &format!("hub-deploy/{id}"), None, None)
             .await
             .map_err(NoteSendError::into_error)
     }
 
     /// The deploy role has one exact direct-get grant. Missing, replaced
     /// or expired evidence cannot confirm an earlier attempt.
-    pub async fn deploy_alert_confirmed(&self, controller: &Seat, sha: &str) -> Result<bool> {
-        hgl_ai_proto::check_head(sha)?;
+    pub async fn deploy_alert_confirmed(&self, controller: &Seat, id: &str) -> Result<bool> {
+        hgl_ai_proto::check_head(id)?;
         let stream = self
             .js
             .get_stream_no_info(STREAM_NOTES)
@@ -219,7 +219,7 @@ impl Bus {
             && msg
                 .headers
                 .get(async_nats::header::NATS_MESSAGE_ID)
-                .is_some_and(|id| id.as_str() == format!("hub-deploy/{sha}"))
+                .is_some_and(|header| header.as_str() == format!("hub-deploy/{id}"))
             && parse_delivery_note(&subject, &msg.payload, false, None).is_ok())
     }
 

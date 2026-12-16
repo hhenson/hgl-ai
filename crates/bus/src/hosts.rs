@@ -403,32 +403,69 @@ fn authentic(
     since_us: i64,
     now: i64,
 ) -> bool {
-    let Some((stamp, signature)) = message
+    signed_at(message, key, public, now).is_some_and(|issued| issued >= since_us)
+}
+
+fn signed_at(
+    message: &jetstream::message::StreamMessage,
+    key: &str,
+    public: &str,
+    now: i64,
+) -> Option<i64> {
+    let (stamp, signature) = message
         .headers
-        .get(HEARTBEAT_SIGNATURE)
-        .and_then(|v| v.as_str().split_once('.'))
-    else {
-        return false;
-    };
-    let Ok(issued) = stamp.parse::<i64>() else {
-        return false;
-    };
-    if issued < since_us
-        || issued > now
+        .get(HEARTBEAT_SIGNATURE)?
+        .as_str()
+        .split_once('.')?;
+    let issued = stamp.parse::<i64>().ok()?;
+    if issued > now
         || now.abs_diff(issued) >= HOSTS_TTL.as_micros() as u64
         || signature.len() != 128
     {
-        return false;
+        return None;
     }
     let (Ok(signer), Ok(sig)) = (
         nkeys::KeyPair::from_public_key(public),
         hex::decode(signature),
     ) else {
-        return false;
+        return None;
     };
     signer
         .verify(&heartbeat_bytes(key, issued, &message.payload), &sig)
-        .is_ok()
+        .ok()
+        .map(|_| issued)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeployCheck {
+    /// Before a switch both services need a free standby.
+    Baseline,
+    /// A serving successor can verify while its predecessor drains.
+    Verify,
+}
+
+fn healthy_lander(
+    msg: &jetstream::message::StreamMessage,
+    sha: &str,
+    since_us: i64,
+    now_us: i64,
+) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Heartbeat {
+        running_commit: String,
+        last_round: chrono::DateTime<chrono::Utc>,
+        errors: Vec<String>,
+    }
+    // HGL_STATE does not expire. Both the broker publication and the
+    // lander's own round must still be current, including after rollback.
+    let current = |at: i64| at >= since_us && at <= now_us && now_us.abs_diff(at) <= 120_000_000;
+    screen::is_put(msg)
+        && i64::try_from(msg.time.unix_timestamp_nanos() / 1000).is_ok_and(current)
+        && serde_json::from_slice::<Heartbeat>(&msg.payload).is_ok_and(|beat| {
+            beat.running_commit == sha
+                && beat.errors.is_empty()
+                && current(beat.last_round.timestamp_micros())
+        })
 }
 
 impl Bus {
@@ -512,7 +549,7 @@ impl Bus {
             .await
     }
 
-    /// Read live heartbeats directly. The outgoing bridge may still have work.
+    /// Read live heartbeats directly. Only verification allows outgoing work.
     /// Do not consult projected power, gate or routing state here.
     pub async fn deploy_daemons(
         &self,
@@ -520,6 +557,7 @@ impl Bus {
         sha: &str,
         since_us: i64,
         services: &hgl_ai_config::HubDeploy,
+        check: DeployCheck,
     ) -> Result<bool> {
         use hgl_ai_proto::{
             LANDER_HEARTBEAT,
@@ -551,23 +589,9 @@ impl Bus {
             || rec.running_commit.as_deref() != Some(sha)
             || !rec.reachable
             || rec.state != "active"
+            || (check == DeployCheck::Baseline && (rec.outgoing.is_some() || rec.takeover_pending))
         {
             return Ok(false);
-        }
-        if services.lander {
-            let Some(msg) = kv
-                .with_bucket(KV_STATE)
-                .get(LANDER_HEARTBEAT)
-                .await?
-                .filter(&fresh)
-            else {
-                return Ok(false);
-            };
-            let rec: serde_json::Value =
-                serde_json::from_slice(&msg.payload).map_err(|e| nats("lander heartbeat", e))?;
-            if rec["running_commit"] != sha {
-                return Ok(false);
-            }
         }
         let prefix = format!("$KV.{KV_HOSTS}.");
         let stream = self.scoped_kv(KV_HOSTS, &key).await?.stream().await?;
@@ -575,6 +599,7 @@ impl Bus {
             .info_with_subjects(format!("{prefix}bridge.{host}.>"))
             .await
             .map_err(|e| nats("listing bridges", e))?;
+        let mut serving = false;
         while let Some(entry) = subjects.next().await {
             let (subject, _) = entry.map_err(|e| nats("listing bridges", e))?;
             let Some(key) = subject.strip_prefix(&prefix) else {
@@ -585,39 +610,83 @@ impl Bus {
                 .await?
                 .get(key)
                 .await?
-                .filter(&fresh)
+                .filter(screen::is_put)
             else {
                 continue;
             };
-            if !authentic(
-                &msg,
-                key,
-                &services.bridge_key,
-                since_us,
-                chrono::Utc::now().timestamp_micros(),
-            ) {
+            // A still-live outgoing slot may predate the last switch.
+            let now = chrono::Utc::now().timestamp_micros();
+            let Some(issued) = signed_at(&msg, key, &services.bridge_key, now) else {
                 continue;
-            }
+            };
             let rec: HostRecord =
                 serde_json::from_slice(&msg.payload).map_err(|e| nats("bridge heartbeat", e))?;
-            if rec.host == host
-                && rec.key() == key
-                && rec.bridge.is_some_and(|b| {
-                    !b.upgrading
-                        && b.draining_since.is_none()
-                        && b.running_commit.as_deref() == Some(sha)
-                })
-            {
-                return Ok(true);
+            if rec.host != host || rec.key() != key || rec.bridge.is_none() {
+                continue;
             }
+            if check == DeployCheck::Baseline && serving {
+                return Ok(false);
+            }
+            let active = rec.bridge.is_some_and(|b| {
+                !b.upgrading
+                    && b.draining_since.is_none()
+                    && b.running_commit.as_deref() == Some(sha)
+            }) && fresh(&msg)
+                && issued >= since_us;
+            if check == DeployCheck::Baseline && !active {
+                return Ok(false);
+            }
+            serving |= active;
         }
-        Ok(false)
+        if serving && services.lander {
+            let Some(msg) = kv.with_bucket(KV_STATE).get(LANDER_HEARTBEAT).await? else {
+                return Ok(false);
+            };
+            return Ok(healthy_lander(
+                &msg,
+                sha,
+                since_us,
+                chrono::Utc::now().timestamp_micros(),
+            ));
+        }
+        Ok(serving)
     }
 }
 
 #[cfg(test)]
 mod heartbeat_tests {
     use super::*;
+
+    #[test]
+    fn lander_requires_a_recent_successful_round_and_publication_after_the_switch() {
+        let now = 200_000_000;
+        let since = 70_000_000;
+        let check = |published: i64, round: i64, errors: &[&str]| {
+            let beat = serde_json::json!({
+                "running_commit": "cut",
+                "errors": errors,
+                "last_round": chrono::DateTime::from_timestamp_micros(round).unwrap(),
+            });
+            let message = jetstream::message::StreamMessage {
+                headers: async_nats::HeaderMap::new(),
+                subject: hgl_ai_proto::LANDER_HEARTBEAT.into(),
+                sequence: 1,
+                payload: beat.to_string().into(),
+                time: time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(published) * 1000)
+                    .unwrap(),
+            };
+            assert!(!healthy_lander(&message, "other", since, now));
+            assert!(!healthy_lander(&message, "cut", now + 1, now));
+            healthy_lander(&message, "cut", since, now)
+        };
+        assert!(check(now, now, &[]));
+        assert!(check(now - 120_000_000, now - 120_000_000, &[]));
+        assert!(!check(now, now, &["hub"]));
+        for bad in [now - 120_000_001, now + 1] {
+            assert!(!check(bad, now, &[]));
+            assert!(!check(now, bad, &[]));
+        }
+    }
 
     #[test]
     fn heartbeat_proof_binds_the_slot_the_bytes_and_the_switch() {

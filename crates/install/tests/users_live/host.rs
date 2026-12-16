@@ -198,7 +198,53 @@ async fn single_account_control_does_not_isolate_the_reply_route() {
 }
 
 #[tokio::test]
+async fn deploy_can_commit_a_terminal_record_and_confirm_an_alert_at_the_reserved_limit() {
+    use hgl_ai_proto::host::{DEPLOY_SCHEDULE, DeployRecord, DeployState};
+    let hub = Hub::accounts().unwrap();
+    let admin = hub.bus("hub-admin").await;
+    admin.provision().await.unwrap();
+    let deploy = hub.bus("deploy_chief").await;
+    let id = "b".repeat(40);
+    let mut record = DeployRecord {
+        state: DeployState::Broken,
+        reason: Some("deploy history full, operator required".into()),
+        pending: Some(id.clone()),
+        ..Default::default()
+    };
+    for i in 0..10_000 {
+        let key = format!("{i:040x}");
+        record.failed.insert(key.clone(), "check refused".into());
+        record.unconfirmed.insert(key);
+    }
+    let remaining = hgl_ai_bus::MAX_VALUE_BYTES - 4096 - serde_json::to_vec(&record).unwrap().len();
+    record
+        .failed
+        .values_mut()
+        .next()
+        .unwrap()
+        .push_str(&"x".repeat(remaining));
+    let rev = deploy.deploy_replace(&record, 0).await.unwrap();
+    assert_eq!(
+        deploy.deploy_record().await.unwrap(),
+        (Some(record.clone()), rev)
+    );
+    let chief = seat("chief");
+    let note = Note::new(
+        seat(DEPLOY_SCHEDULE),
+        chief.clone(),
+        Kind::Note,
+        "Hub deployment stopped",
+    );
+    deploy.send_deploy_alert(&note, &id).await.unwrap();
+    assert!(deploy.deploy_alert_confirmed(&chief, &id).await.unwrap());
+    record.pending = None;
+    let rev = deploy.deploy_replace(&record, rev).await.unwrap();
+    assert_eq!(admin.deploy_record().await.unwrap(), (Some(record), rev));
+}
+
+#[tokio::test]
 async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
+    use hgl_ai_bus::DeployCheck;
     use hgl_ai_proto::{
         Event, EventKind, KV_HOSTS, LANDER_HEARTBEAT, TickEvent,
         host::{DEPLOY_KEY, DEPLOY_SCHEDULE},
@@ -337,13 +383,13 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
         lander: true,
         slack: false,
     };
-    let ready = || deploy.deploy_daemons("lab", &sha, 0, &services);
+    let ready = || deploy.deploy_daemons("lab", &sha, 0, &services, DeployCheck::Verify);
     // Even fresh, correctly shaped records written by admin lack daemon proof.
     let mut no_lander = services.clone();
     no_lander.lander = false;
     assert!(
         !deploy
-            .deploy_daemons("lab", &sha, 0, &no_lander)
+            .deploy_daemons("lab", &sha, 0, &no_lander, DeployCheck::Verify)
             .await
             .unwrap()
     );
@@ -353,7 +399,7 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
     ordinary.host_put(&bridge_record).await.unwrap();
     assert!(
         !deploy
-            .deploy_daemons("lab", &sha, 0, &no_lander)
+            .deploy_daemons("lab", &sha, 0, &no_lander, DeployCheck::Verify)
             .await
             .unwrap()
     );
@@ -365,7 +411,7 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
     other.host_put(&bridge_record).await.unwrap();
     assert!(
         !deploy
-            .deploy_daemons("lab", &sha, 0, &no_lander)
+            .deploy_daemons("lab", &sha, 0, &no_lander, DeployCheck::Verify)
             .await
             .unwrap()
     );
@@ -377,17 +423,52 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
         agent.host_put(&bridge_record).await.unwrap();
         assert!(
             deploy
-                .deploy_daemons("lab", &commit, 0, &no_lander)
+                .deploy_daemons("lab", &commit, 0, &no_lander, DeployCheck::Verify)
                 .await
                 .unwrap()
         );
     }
     assert!(!ready().await.unwrap());
+    let now = chrono::Utc::now();
+    for unhealthy in [
+        json!({"running_commit":sha, "last_round": now, "errors":["hub"]}),
+        json!({"running_commit":sha, "last_round": now - chrono::Duration::seconds(121), "errors":[]}),
+        json!({"running_commit":sha, "errors":[]}),
+        json!({"running_commit":sha, "last_round":now}),
+        json!({"running_commit":sha, "last_round":null, "errors":[]}),
+    ] {
+        admin
+            .state_put(LANDER_HEARTBEAT, &unhealthy.to_string())
+            .await
+            .unwrap();
+        assert!(!ready().await.unwrap());
+    }
     admin
-        .state_put(LANDER_HEARTBEAT, &json!({"running_commit":sha}).to_string())
+        .state_put(
+            LANDER_HEARTBEAT,
+            &json!({"running_commit":sha, "last_round":now, "errors":[]}).to_string(),
+        )
         .await
         .unwrap();
     assert!(ready().await.unwrap());
+    let baseline = || deploy.deploy_daemons("lab", &sha, 0, &services, DeployCheck::Baseline);
+    assert!(baseline().await.unwrap());
+    lane_record.outgoing = Some(hgl_ai_proto::build::OutgoingBuilder { pid: 42, jobs: 1 });
+    lane.builder_put(&lane_record).await.unwrap();
+    assert!(ready().await.unwrap());
+    assert!(!baseline().await.unwrap());
+    lane_record.outgoing = None;
+    lane.builder_put(&lane_record).await.unwrap();
+    let mut outgoing = bridge_record.clone();
+    let slot = outgoing.bridge.as_mut().unwrap();
+    slot.id = "fedcba9876543210.0123456789abcdef".into();
+    slot.running_commit = Some("b".repeat(40));
+    slot.draining_since = Some("20261205T041100Z".into());
+    agent.host_put(&outgoing).await.unwrap();
+    assert!(ready().await.unwrap());
+    assert!(!baseline().await.unwrap());
+    agent.host_del(&outgoing.key()).await.unwrap();
+    assert!(baseline().await.unwrap());
     unrelated.builder_put(&lane_record).await.unwrap();
     assert!(!ready().await.unwrap());
     lane.builder_put(&lane_record).await.unwrap();
@@ -397,7 +478,7 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
     assert!(ready().await.unwrap());
     assert!(
         !deploy
-            .deploy_daemons("lab", &sha, i64::MAX, &services)
+            .deploy_daemons("lab", &sha, i64::MAX, &services, DeployCheck::Verify)
             .await
             .unwrap()
     );
