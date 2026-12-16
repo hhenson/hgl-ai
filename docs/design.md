@@ -238,7 +238,7 @@ queue_priority = ["hgl-compiler"]      # optional: these repositories first in t
 # seats = ["worker-a", "worker-b"]     # explicit allowlist, in fallback order
 # exclude = ["worker-b"]               # optional; exclusions always win
 # max_active = 1                       # free below this many active tasks; 0 disables picking
-# free_when = "closed"                 # default and enforced. Legacy ready and clean retain the slot too
+# free_when = "closed"                 # enforced default (ROLE-26, #2268). Legacy ready and clean retain the slot too
 # prefer_balanced = true               # default false
 # balanced_models = ["gpt-6.1-terra"] # optional extra active model slugs
 # frontier_models = []                 # optional extra active model slugs
@@ -485,12 +485,45 @@ in `examples/hgl-host.toml` (hgl-ai#850). The screen's bindings are the `[screen
     tmp/        TMPDIR
     task.json   seat, repo, issue, head, branch, created, session ids, seq of the note that made it,
                 families of the turns that ran (implementor trees)
-    turn.lock   flock held for a turn; inherited by the agent while it reads the prompt from a pipe
+    turn.lock   optional leftover from a bridge before the lock move
     log/        the last turns' stdout and stderr
     prompts/    the last turns' prompts, <UTC>-<runtime>.md beside their logs
   clones/<repo>/  one bare-ish clone per repository and host, shared by seats
+  clones/.locks/turn-<sha256>.lock  stable flock for a seat and task directory
+  clones/.locks/turn-<sha256>.owner  exact spelling of the last turn's seat and task directory
   salvage/<seat>-<repo>-<issue>-<UTC>.patch
 ```
+
+A cleanup reaps strays by the open lock's device and inode. On Linux the
+descriptor's `fdinfo` must show an exclusive flock on that file. OverlayFS
+and unknown filesystems require a duplicate of the same open file description.
+An unverified flock cannot authorize a signal and blocks the turn-end commit
+and push. On macOS the path must match before and after the holder listing.
+Cleanup proceeds only once it has acquired the lock, even when no holders are visible.
+
+The digest covers `<seat>/<task directory name>`, including review trees and `_inbox`.
+The bridge and installer resolve the configured work root. Below it the bridge
+rejects linked seats and task directories, and the installer skips them.
+All hosts fold the task name to ASCII lowercase before hashing, so repository
+case variants share a lock even before the checkout exists. The bridge holds
+an exclusive lock on the owner file through each operation. Only the prompt
+lock goes to the agent. A reap of an inherited lock requires the exact spelling
+recorded at turn start, so cleanup for one spelling leaves another alone.
+Relabel takes each shared guard once and checks every legacy path.
+A waiting inspection closes failed opens between attempts so the reaper
+cannot mistake it for a holder.
+The first clone, registry or turn lock user removes group and other write access
+from `clones` and sets `clones/.locks` to mode 0700 in place. The bridge checks
+both at startup. A link, another owner or a macOS extended ACL on either
+directory is an error. Seatbelt denies the lock directory even under a broader grant.
+The agent inherits the lock while it reads its prompt from a pipe.
+Removal clears the prompt under the lock before deleting the tree, so a failed
+clear leaves a retryable record. The next tree at that name uses the same lock.
+
+During the transition a held regular `turn.lock` in the tree also blocks work.
+The bridge checks it read-only after taking the new lock. It never follows links
+or looks up processes by the old file. The installer counts open turns at both
+locations during handover. Drain turns before rolling back.
 
 A pushed or local `<branch_prefix>q<issue>-*` branch is resumed whatever its slug. Only a
 new branch asks GitHub for the issue's title, every word kept in `<slug>`; when `gh` fails

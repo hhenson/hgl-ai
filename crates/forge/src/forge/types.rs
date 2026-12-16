@@ -5,6 +5,7 @@
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use serde_json::Value;
 
+use super::{CommentProgress, IssueCommentBatch};
 use crate::{Error, Result, invalid};
 
 /// `CHECKS` of a table row: the head commit's status check rollup.
@@ -130,6 +131,35 @@ fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
         v = v.get(p)?;
     }
     v.as_str()
+}
+
+/// Match account logins, ignoring letter case and the bot suffix.
+pub fn same_account(login: &str, expected: &str) -> bool {
+    let login = login.strip_suffix("[bot]").unwrap_or(login);
+    let expected = expected.strip_suffix("[bot]").unwrap_or(expected);
+    !login.is_empty() && login.eq_ignore_ascii_case(expected)
+}
+
+pub(super) fn issue_comment_batch(
+    body: &str,
+    progress: impl FnOnce(&[u64]) -> CommentProgress,
+) -> crate::Result<IssueCommentBatch> {
+    let rows: Vec<Value> =
+        serde_json::from_str(body).map_err(|_| crate::invalid("invalid issue comment page"))?;
+    let ids: Option<Vec<_>> = rows
+        .iter()
+        .map(|row| {
+            row["body"].as_str()?;
+            row["user"]["login"]
+                .as_str()
+                .filter(|login| !login.is_empty())?;
+            row["id"].as_u64().filter(|id| *id != 0)
+        })
+        .collect();
+    Ok(IssueCommentBatch {
+        progress: ids.as_deref().map_or(CommentProgress::Incomplete, progress),
+        comments: rows.iter().map(Comment::from_rest).collect(),
+    })
 }
 
 impl Comment {

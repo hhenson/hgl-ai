@@ -37,6 +37,16 @@ pub const LANDER_SUBMISSION_PREFIX: &str = "controller.runbook.lander.submission
 /// The coordinator's operator inbox snapshot (hgl-ai#2110). It suppresses
 /// owner pages, so only the coordinator writes it.
 pub const KEY_COORD_OPERATOR: &str = "coord.operator";
+/// The coordinator's hourly cursor, forge outbox, and freeze-lift ledger.
+pub const GATE_SPEED_KEYS: &str = "coord.gate-speed.>";
+/// Coordinator-authenticated page in the owner stream.
+pub const GATE_SPEED_PAGE: &str = "hgl.gate-speed.page";
+/// Dedicated owner stream consumer for freeze-lift notifications.
+pub const GATE_SPEED_FEED: &str = "gate-speed-console";
+/// Console-only heartbeat once the upgraded owner feed is open.
+pub const GATE_SPEED_CONSOLE: &str = "console.gate-speed.v2";
+/// The protected feed is available and urgent delivery awaits a configured channel.
+pub const GATE_SPEED_NO_CHANNEL: &str = "no-notification-channel";
 
 /// Evidence for stopping task builds of replaced PR heads. Only the coordinator writes it.
 pub const KEY_COORD_TASK_HEADS: &str = "coord.task-heads";

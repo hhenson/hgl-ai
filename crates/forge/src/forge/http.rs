@@ -96,6 +96,10 @@ fn unquote_link_param(raw: &str) -> Result<String> {
 /// and `"..."` quoted parameter values, so cursors containing commas or quoted parameters
 /// containing commas/semicolons are preserved intact.
 pub(crate) fn parse_next_links(header: &str) -> Result<Vec<String>> {
+    parse_relation_links(header, "next")
+}
+
+fn parse_relation_links(header: &str, relation: &str) -> Result<Vec<String>> {
     let mut targets = Vec::new();
     for raw_part in split_outside_angles_and_quotes(header, ',')? {
         let part = raw_part.trim();
@@ -110,7 +114,7 @@ pub(crate) fn parse_next_links(header: &str) -> Result<Vec<String>> {
         };
         let target = after_open[..gt_idx].trim();
         let params_str = after_open[gt_idx + 1..].trim();
-        let mut is_next = false;
+        let mut matches_relation = false;
         for raw_param in split_outside_angles_and_quotes(params_str, ';')? {
             let param = raw_param.trim();
             if param.is_empty() {
@@ -123,13 +127,13 @@ pub(crate) fn parse_next_links(header: &str) -> Result<Vec<String>> {
                 let unquoted = unquote_link_param(v)?;
                 if unquoted
                     .split_whitespace()
-                    .any(|token| token.eq_ignore_ascii_case("next"))
+                    .any(|token| token.eq_ignore_ascii_case(relation))
                 {
-                    is_next = true;
+                    matches_relation = true;
                 }
             }
         }
-        if is_next {
+        if matches_relation {
             if target.is_empty() {
                 return Err(invalid("empty pagination continuation URL in Link header"));
             }
@@ -164,23 +168,35 @@ fn first_next_link(reply: &Reply) -> Result<Option<String>> {
 /// target is checked by [`check_same_api_base`] against `api_base`, a field that is not text
 /// is an error, and two different targets are an error.
 pub(crate) fn next_link_checked(reply: &Reply, api_base: &str) -> Result<Option<String>> {
-    let mut next_url: Option<String> = None;
+    pagination_link_checked(reply, api_base, "next")
+}
+
+pub(crate) fn has_pagination_links(reply: &Reply) -> bool {
+    reply.header_values("link").next().is_some()
+}
+
+pub(crate) fn pagination_link_checked(
+    reply: &Reply,
+    api_base: &str,
+    relation: &str,
+) -> Result<Option<String>> {
+    let mut target: Option<String> = None;
     for field in reply.header_values("link") {
         let field = field.ok_or_else(|| invalid("forge returned non-UTF-8 Link header"))?;
-        for candidate in parse_next_links(field)? {
+        for candidate in parse_relation_links(field, relation)? {
             let checked = check_same_api_base(api_base, &candidate)?;
-            if let Some(existing) = &next_url {
+            if let Some(existing) = &target {
                 if existing != &checked {
                     return Err(invalid(
                         "forge returned conflicting pagination continuation Link headers",
                     ));
                 }
             } else {
-                next_url = Some(checked);
+                target = Some(checked);
             }
         }
     }
-    Ok(next_url)
+    Ok(target)
 }
 
 /// Check whether a pagination continuation URL stays within `api_base`'s exact origin and path

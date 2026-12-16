@@ -3337,6 +3337,7 @@ fn transient(e: &store::StoreError) -> bool {
             hgl_ai_bus::BusError::Unreachable { .. }
                 | hgl_ai_bus::BusError::Nats(_)
                 | hgl_ai_bus::BusError::Conflict { .. }
+                | hgl_ai_bus::BusError::InvalidBuildMovement { .. }
         )
     )
 }

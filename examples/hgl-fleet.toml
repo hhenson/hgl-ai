@@ -17,6 +17,14 @@ tz = "UTC"
 grace = "12h"
 not_after = "12h"
 
+# Enable after hub provisioning, the grant reload, and the upgraded console's feed heartbeat.
+[[scheduler.schedules]]
+name = "gate-speed"
+cron = "1 * * * *"
+tz = "UTC"
+grace = "15m"
+not_after = "15m"
+
 [fleet.open_prs]
 hgl-compiler = 6
 hgl-ai = 4

@@ -87,9 +87,9 @@ hgl-ai gh approve|sendback REPO PR HEAD --body-file F   one forge comment, then 
 hgl-ai build run REPO --platform P --head SHA --base main --issue PR [--detach]
                                         run a recipe build of the head merged onto forge main
                                         (non-verdict; use `build gate` for BUILD-15 verdicts)
-hgl-ai build gate REPO PR               ask and judge the BUILD-15 gate verdicts for the head on forge main
+hgl-ai build gate REPO PR               can dispatch on main outside the queue (see Controller step 1)
 hgl-ai build gate REPO --ahead PR... [--wait]
-                                        gate each PR or PR@HEAD on the clean merges before it
+                                        pin PR@HEAD for readmission or manual projection
 hgl-ai build recipe history|export REPO the recipe revisions; the newest one's text
 hgl-ai gh batch open REPO PR@HEAD ... --with-clean REASON
                                         a landing batch of clean PRs; records the exception
@@ -139,6 +139,19 @@ Use the JSON body below for `receipt`.
 
 ## Rules
 
+- Owner rule 2026-12-15 (#2268): a feature holds its work slot until landing,
+  including review-clean and build/gate/landing waits. The controller balances new
+  implementation against landings and downstream capacity. Only recorded fixes
+  for a current general or specific landing blocker may exceed caps. On Ready,
+  stack PRs in delivery order and resolve conflicts early. The controller updates
+  `train.order.<repo>` through `hgl-ai gh train order REPO` on Ready, withdrawal
+  and reorder (runbook, Stack on Ready). Record exact heads separately.
+  If integration requires fundamental rework, remove the item from the landing
+  stack and return it for correction while retaining its work slot. Restack affected
+  successors, block dependent items and refresh affected evidence. On a new
+  canonical Ready at the corrected head, verify the restack and dependencies.
+  Clear only resolved withdrawal holds for projection, preserving other holds.
+  Land and batch selection still require exact-head reviews and exact-tree gates.
 - Standing principles (all roles; hgl-ai `docs/roles.md`). HPH, 2026-11-30 (hgl-ai#466):
   "we should always work on improving consistency and tooling to reduce errrors". Flag a
   recurring error or manual step; its fix is a gate, check or automation, not a note or
@@ -228,10 +241,36 @@ needs an independent family. The forge's `main` is
 protected and only the operator, as the lander, merges. Ask for one landing at a time
 only after every Land prerequisite in `skill/controller-runbook.md` tick step 9 holds at
 the exact head on current forge `main`:
-1. Request and judge the repository's applicable BUILD-15 gate verdicts with
-   `hgl-ai build gate REPO PR` (or `hgl-ai build gate REPO --ahead PR...` for queued clean
-   PRs; `docs/build.md` BUILD-15; skipped when every changed path matches
-   `verdicts_skip_paths`).
+1. Follow the receipt procedure in `skill/controller-runbook.md` for BUILD-15.
+   With `ahead` enabled, wait for an ordinary clean successor's projection.
+   An out-of-queue request can start a standalone build. For a successor,
+   request standalone checks only if `coord.ahead.<repo>` shows a projected
+   gate failure still awaiting readmission. Before requesting or retrying,
+   verify withdrawal and dependency holds are resolved and no other hold remains.
+   Verify a later clean receipt at the exact head and confirm current forge
+   `main`. Ask only for missing checks on that head merged onto `main` alone
+   with `hgl-ai build gate REPO --ahead PR@HEAD`
+   (one pin), even with `at_ready` disabled. Recheck the head, main and tree
+   before counting those passes.
+   A stored standalone `fail` persists. For a retryable fault, retain passing
+   platforms and follow BUILD-15 in `docs/build.md`. Rerun the failed platform
+   with `hgl-ai build run REPO --platform PLATFORM --issue PR --head HEAD --base BASE --builder LABEL`
+   using the failed job's exact base SHA, a builder supporting #2190 and all
+   applicable steps without filters.
+   Require gate-confirmed supersession with authenticated completions for both
+   jobs and a later builder delivery passing on the same PR, head, base, tree,
+   recipe and platform. Cite the passing ID for that pair only.
+   For delivery, including after readmission or supersession, verify the selected
+   position, prefix heads and exact delivery tree. With `ahead` enabled, verify
+   `coord.ahead.<repo>` consumed the current order, train and queue revisions
+   as in Stack on Ready. Follow matching jobs read-only with `hgl-ai build list`
+   and `hgl-ai build status ID`. Never poll delivery with `build gate`, even
+   pinned. A changed projection can dispatch on main alone. Wait if unsettled.
+   With `ahead` disabled, supply the full verified prefix in order using
+   `hgl-ai build gate REPO --ahead PR@HEAD...` or use `hgl-ai build gate REPO PR`
+   for independent clean PRs on `main`. In both phases reuse matching passes
+   and pending builds for the same tree, platform and active recipe. Skip local
+   verdicts only when every changed path matches `verdicts_skip_paths`.
 2. Run `hgl-ai land check REPO PR HEAD`, which verifies all nine prerequisites:
    (1) open non-draft PR targeting `main` at the exact head,
    (2) required ROLE-11 review receipts (or eligible carry),
@@ -268,8 +307,10 @@ the exact head on current forge `main`:
    (`hgl-ai state get mode`) and dispatch holds (`hgl-ai hold list`); applicable BUILD-15
    verdicts, tier label and stack order; `hgl-ai land pending`; and prerequisite 9 (batch
    policy: read the repository's open PRs on the forge and, when `batch_landing = true`,
-   confirm no other open PR also passes prerequisites 1–7, else batch per `docs/roles.md`,
-   Batch landing; when `batch_landing = false`, land singly in clean-receipt order).
+   exclude withdrawn and dependency-blocked PRs and verify that no other eligible PR
+   passes prerequisites 1–7, else batch per `docs/roles.md`,
+   Batch landing; when `batch_landing = false`, land singly in Ready stack order
+   for stacked PRs, using clean-receipt order only for independent PRs outside a stack).
    Record each blocker or manual verification with `hgl-ai decision add`. Never send a
    Land ask from receipts and build evidence alone while any other prerequisite is
    unverified or failing.

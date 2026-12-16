@@ -158,6 +158,30 @@ pub fn serves(s: &Settings, repo: &str) -> bool {
     s.repos.iter().any(|r| r == repo) && s.gates.get(repo).is_some_and(|g| g.lander_serves)
 }
 
+/// Read-only handoff to a runner that cannot resume this journal. The
+/// caller has stopped all runners. A lease can be free between retries,
+/// even after the ask has been withdrawn or a landed note has closed it.
+pub async fn recovery_pending(bus: &Bus, settings: &Settings, repo: &str) -> Result<bool> {
+    if !bus.landing_prs(repo).await?.is_empty() {
+        return Ok(true);
+    }
+    for (key, _, value) in bus.landing_records().await? {
+        let record = Record::decode(&key, &value)?;
+        if record.repo == repo && record.outstanding() {
+            return Ok(true);
+        }
+    }
+    // An unprocessed ask has no record. Refused and waiting asks can
+    // become eligible without another note. Require explicit withdrawal
+    // even if a forge read would hide an ask from `land pending`.
+    let mut history = queue::History::default();
+    let view = history.refresh(bus, settings).await?;
+    if !view.caught_up || bus.notes_tail().await? != history.position() {
+        return Err(crate::invalid("Land ask history changed during handover"));
+    }
+    Ok(view.asks.iter().any(|ask| ask.repo == repo))
+}
+
 type Errors = BTreeSet<&'static str>;
 type Work = Vec<(Record, Option<LandAsk>)>;
 type Batches = BTreeMap<String, Work>;
@@ -167,12 +191,22 @@ pub struct Service<'a> {
     bus: &'a Bus,
     clients: BTreeMap<String, GhCli>,
     digest: String,
+    targets: BTreeMap<String, String>,
+    mirrors: BTreeMap<String, String>,
+    invocation: Option<String>,
 }
 
 impl<'a> Service<'a> {
     pub fn new(s: &'a Settings, bus: &'a Bus, clients: BTreeMap<String, GhCli>) -> Result<Self> {
-        for repo in s.repos.iter().filter(|repo| serves(s, repo)) {
+        let mut targets = BTreeMap::new();
+        let mut mirrors = BTreeMap::new();
+        for repo in s.lander_repos()? {
             check_provider(s, repo)?;
+            targets.insert(repo.to_owned(), s.resolved_repo(repo).landing_route());
+            let mirror = s
+                .landing_mirror_digest(repo)
+                .ok_or_else(|| crate::invalid(format!("missing staging mirror for {repo}")))?;
+            mirrors.insert(repo.to_owned(), mirror);
         }
         let tables = serde_json::to_vec(&s.gates).map_err(|_| crate::invalid("gate tables"))?;
         Ok(Self {
@@ -180,6 +214,9 @@ impl<'a> Service<'a> {
             bus,
             clients,
             digest: hex::encode(Sha256::digest(tables)),
+            targets,
+            mirrors,
+            invocation: std::env::var("INVOCATION_ID").ok(),
         })
     }
 
@@ -265,6 +302,7 @@ impl<'a> Service<'a> {
         let heartbeat = serde_json::json!({
             "process": std::process::id(), "version": env!("CARGO_PKG_VERSION"),
             "running_commit": upgrade::BUILD_COMMIT,
+            "invocation": self.invocation, "targets": self.targets, "mirrors": self.mirrors,
             "last_round": now, "gate_digest": self.digest, "errors": errors,
         });
         self.bus
@@ -300,14 +338,10 @@ impl<'a> Service<'a> {
         }
         let mut saved = BTreeMap::new();
         for (key, rev, value) in records {
-            let Ok(r) = serde_json::from_slice::<Record>(&value) else {
+            let Ok(r) = Record::decode(&key, &value) else {
                 errors.insert("lander records");
                 continue;
             };
-            if key != r.key() || r.pr == 0 || hgl_ai_proto::check_head(&r.head).is_err() {
-                errors.insert("lander records");
-                continue;
-            }
             if (r.stream != view.stream || r.seq < view.first) && !r.outstanding() {
                 // Delete only the inactive revision in this snapshot.
                 if self.bus.retire_landing_record(&key, rev).await.is_err() {

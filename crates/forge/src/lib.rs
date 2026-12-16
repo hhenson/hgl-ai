@@ -686,11 +686,41 @@ impl Settings {
         out
     }
 
+    /// All repositories the service can land, including indirect pin landings.
+    /// Never extend an opt-in to the wrapper implicitly. The operator takes no lease.
+    pub fn lander_repos(&self) -> Result<Vec<&str>> {
+        let mut served = Vec::new();
+        for repo in &self.repos {
+            if let Some(gate) = self.gates.get(repo).filter(|g| g.lander_serves) {
+                if gate.train || gate.coordinator_lands {
+                    return Err(invalid(format!("competing landing runner for {repo}")));
+                }
+                served.push(repo.as_str());
+            }
+        }
+        if !served.contains(&self.wrapper.as_str())
+            && let Some(source) = self.pin_sources().into_iter().find(|r| served.contains(r))
+        {
+            return Err(invalid(format!(
+                "pin source {source} requires exclusive landing service for wrapper {}",
+                self.wrapper
+            )));
+        }
+        Ok(served)
+    }
+
     /// The second host's mirror of `repo`, where its landings are staged (FORGE-15).
     pub fn landing_mirror(&self, repo: &str) -> Option<&str> {
         self.landing_mirrors
             .get(&self.repo_name(repo))
             .map(String::as_str)
+    }
+
+    /// Identify the exact staging URL without publishing it in hub state.
+    pub fn landing_mirror_digest(&self, repo: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        self.landing_mirror(repo)
+            .map(|url| hex::encode(Sha256::digest(url.as_bytes())))
     }
 
     /// The private role credential reference for `repo`.

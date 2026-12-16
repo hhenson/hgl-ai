@@ -343,6 +343,7 @@ fixture cargo test --locked -p hgl-ai-gh --features integration-tests --lib -- \
   --skip a_thread_its_record_resolved --skip an_owner_thread_without_a_record \
   --skip the_landing_adapter_keeps --skip the_second_host_alert_is_one &&
 fixture cargo test --locked -p hgl-ai-forge --features integration-tests,test-util --lib -- \
+  forge::forgejo::land::tests:: \
   forge::forgejo::numstat::tests::attribute_lines_agree forge::forgejo::numstat::tests::given_counts_equal \
   exec::controller_merge::tests::controller_diagnostics exec::conditional::tests::rounds_over_ \
   exec::conditional::tests::failures_are_classified &&
@@ -389,6 +390,9 @@ fixture cargo test --locked -p hgl-ai-build --features integration-tests --lib -
   unnamed_files_are_listed a_clone_whose_core a_plain_directory_inside a_recipe_is_not_run \
   a_step_reads_the_sources concurrent_checkouts_share every_configured_sdk local_merge_uses_builder &&
 fixture cargo test --locked -p hgl-ai-install --features integration-tests --lib -- \
+  doctor::lander::hub::tests::handoff_distinguishes_two_initialized_hubs_and_the_reader_role \
+  doctor::lander::tests::mirror_cannot_borrow_a_global_ssh_command \
+  doctor::lander::tests::mirror_only_change_fails_the_running_lander_check_even_with_identical_main \
   system::tests::a_planted_symlink system::tests::a_separate_client_user \
   system::tests::the_printed_token_step system::tests::the_secret_writer \
   sys::tests::exec_ hub::probe:: \

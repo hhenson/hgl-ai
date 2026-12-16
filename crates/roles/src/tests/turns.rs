@@ -1,5 +1,38 @@
 use super::*;
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_link_cannot_redirect_the_next_turn_prompt() {
+    let h = harness();
+    let outside = h.root.join("outside");
+    std::fs::write(&outside, "unchanged").unwrap();
+    h.script(
+        "codex",
+        &format!(
+            r#"
+if [ "$n" = 1 ]; then
+    ln -sf '{}' "$HGL_AI_TASK_DIR/turn.lock" || exit 1
+fi
+cat '{}'
+"#,
+            outside.display(),
+            fixture("codex-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let first = h.bus.push("w1", note(Kind::Assign, "w1", 7, "first turn"));
+    assert_eq!(h.bus.wait_settled(first).await, [Ev::Ack]);
+    let dir = h.work().join("w1/demo-7");
+    assert_eq!(std::fs::read_link(dir.join("turn.lock")).unwrap(), outside);
+    let next = h
+        .bus
+        .push("w1", note(Kind::Question, "w1", 7, "second prompt"));
+    assert_eq!(h.bus.wait_settled(next).await, [Ev::Ack]);
+    stop(tx, j).await;
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), "unchanged");
+    assert!(h.calls("codex")[1].stdin.contains("second prompt"));
+}
+
 fn scripted_output(runtime: Runtime, capture: bool, lines: &str) -> hgl_ai_seats::TurnOutput {
     use hgl_ai_seats::{
         adapter::{Parser, capture::Capture},
@@ -256,7 +289,7 @@ async fn a_hang_is_killed_and_turns_never_overlap() {
     for p in pids() {
         assert!(!alive(p), "{p} outlived the first turn");
     }
-    let lock = FileLock::turn(&h.work().join("w1/demo-6/turn.lock"))
+    let lock = FileLock::try_turn(&h.work(), &h.work().join("w1/demo-6"))
         .unwrap()
         .expect("no process from the first turn still holds its turn lock");
     drop(lock);
@@ -291,7 +324,7 @@ async fn a_held_turn_lock_defers_the_turn() {
         note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
     );
     paused_until("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
-    let held = turn_lock_paused(&h.work().join("w1/demo-7/turn.lock")).await;
+    let held = turn_lock_paused(&h.work().join("w1/demo-7")).await;
     let q = h.bus.push(
         "w1",
         note(Kind::Question, "w1", 7, "[claude] Question: why?"),
@@ -1155,7 +1188,7 @@ async fn a_turn_that_cannot_run_is_never_shown_running() {
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
     let inbox = h.work().join("w1/_inbox");
     std::fs::create_dir_all(&inbox).unwrap();
-    let held = hgl_ai_bridge::lock::FileLock::turn(&inbox.join(hgl_ai_bridge::lock::TURN_LOCK))
+    let held = hgl_ai_bridge::lock::FileLock::try_turn(&h.work(), &inbox)
         .unwrap()
         .expect("the inbox's turn lock, held here");
     let (tx, j) = h.start(&["w1"]);

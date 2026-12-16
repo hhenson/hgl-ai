@@ -273,9 +273,9 @@ pub fn by_note_authors(comments: &[Comment], authors: &[String]) -> Vec<Comment>
 /// Whether `login` is one of `authors` (in any letter case, a `[bot]` suffix aside): only
 /// their comments are read as note comments.
 pub fn is_note_author(login: &str, authors: &[String]) -> bool {
-    let bare = |l: &str| l.strip_suffix("[bot]").unwrap_or(l).to_string();
-    let login = bare(login);
-    !login.is_empty() && authors.iter().any(|a| bare(a).eq_ignore_ascii_case(&login))
+    authors
+        .iter()
+        .any(|author| crate::forge::same_account(login, author))
 }
 
 fn declared_head(first: &str) -> Option<&str> {

@@ -406,7 +406,7 @@ async fn a_busy_retry_does_not_repeat_the_blocked_notice() {
     let (tx, j) = start_w1(&h).await;
     let b = back(&h);
     paused_until("blocked told", || blocked_told(&h) == 1).await;
-    let held = turn_lock_paused(&dir1.join(hgl_ai_bridge::lock::TURN_LOCK)).await;
+    let held = turn_lock_paused(&dir1).await;
     paused_until("busy", || {
         !h.bus
             .sent_containing("still holds the turn lock of demo#55")

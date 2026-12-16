@@ -68,7 +68,28 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
             ready: h.ready.clone(),
         },
     );
-    let path = dir.join(hgl_ai_bridge::lock::TURN_LOCK);
+    // Confinement alone accepts an in-root link. Salvage must not take
+    // the target seat's lock for a displaced record under another name.
+    let alias = Seat::new("w2").unwrap();
+    let linked = h.work().join(alias.as_str());
+    std::os::unix::fs::symlink(dir.parent().unwrap(), &linked).unwrap();
+    let mut displaced = generation.clone();
+    displaced.seat = alias.clone();
+    let error = roles
+        .salvage(&bridge, &alias, &displaced)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("must be a real directory"),
+        "{error}"
+    );
+    std::fs::remove_file(linked).unwrap();
+    let path = FileLock::try_turn(&h.work(), &dir)
+        .unwrap()
+        .unwrap()
+        .path()
+        .to_owned();
+    std::fs::remove_file(&path).unwrap();
     let unrelated = h.root.join("unrelated");
     std::fs::write(&unrelated, "keep this file").unwrap();
     std::os::unix::fs::symlink(&unrelated, &path).unwrap();
@@ -84,7 +105,7 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
         "{refused}"
     );
     assert_eq!(
-        std::fs::read_to_string(unrelated).unwrap(),
+        std::fs::read_to_string(&unrelated).unwrap(),
         "keep this file"
     );
     assert!(log(&proved).join("pid").is_file());
@@ -119,9 +140,32 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
     );
 
     std::fs::write(log(&unproved).join("pid"), i32::MAX.to_string()).unwrap();
-    std::fs::remove_file(&path).unwrap();
+    // Stop after reconciliation at the clone lock. The prompt must already
+    // be gone, and the displaced record must still make the retry possible.
+    let clone_lock = path.parent().unwrap().join("demo.lock");
+    std::fs::remove_file(&clone_lock).unwrap();
+    std::fs::create_dir(&clone_lock).unwrap();
+    let error = roles
+        .salvage(&bridge, &seat, &generation)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("sleep salvage failed"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    assert!(dir.join(hgl_ai_tree::REMOVING_FILE).is_file());
+    std::fs::remove_dir(&clone_lock).unwrap();
+    let mut other = unrelated_holder(&unrelated);
+    std::os::unix::fs::symlink(&unrelated, dir.join("turn.lock")).unwrap();
     roles.salvage(&bridge, &seat, &generation).await.unwrap();
+    assert!(other.wait().unwrap().success());
     assert!(!dir.exists());
+    assert_eq!(std::fs::read(path).unwrap(), b"");
+    assert_eq!(
+        std::fs::read_to_string(unrelated).unwrap(),
+        "keep this file"
+    );
     assert_eq!(
         store::run_get(bus, &unproved.id)
             .await
@@ -1409,6 +1453,7 @@ async fn unproven_task_branch_is_registered_only_by_the_turn_that_pushed_it() {
     }
     for at_end in [false, true] {
         let mut h = harness();
+        h.cfg.turns.seats.push(seat("w1"));
         h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
         let (tx, j) = h.start(&["w1"]);
         let a = h.bus.push("w1", note(Kind::Assign, "w1", 231, "Old"));
@@ -1463,8 +1508,23 @@ async fn unproven_task_branch_is_registered_only_by_the_turn_that_pushed_it() {
         } else {
             before.branch.clone()
         };
-        assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().branch, want);
-        assert_eq!(h.bus.trees()["build-1.w1.demo-231"].branch, want);
+        let local = hgl_ai_tree::read_task(&dir).unwrap();
+        let registry = h.bus.trees();
+        let registered = &registry["build-1.w1.demo-231"].branch;
+        assert_eq!(
+            (&local.branch, registered, h.bus.failed_events()),
+            (&want, &want, vec![]),
+            "checkout={:?}, pushed={:?}, events={:?}, turns={:?}",
+            h.git.run(&src, ["branch", "--show-current"]),
+            h.git
+                .run(&src, ["ls-remote", "origin", "refs/heads/codex/q231-new"]),
+            h.bus.events(n),
+            h.bus
+                .turns()
+                .iter()
+                .map(|r| (&r.outcome, &r.error))
+                .collect::<Vec<_>>()
+        );
         stop(tx, j).await;
     }
 }
@@ -1778,7 +1838,7 @@ async fn a_review_set_waits_while_another_process_holds_a_members_tree() {
     }))
     .unwrap();
     hgl_ai_tree::write_task(&held_dir, &earlier).unwrap();
-    let held = turn_lock_paused(&held_dir.join(hgl_ai_bridge::lock::TURN_LOCK)).await;
+    let held = turn_lock_paused(&held_dir).await;
     let (tx, j) = h.start(&["r1"]);
     let notes = set_reviews(&[(5, &a_head), (6, &b_head)]);
     let a = h.bus.push("r1", notes[0].clone());

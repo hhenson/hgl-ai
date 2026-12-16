@@ -80,6 +80,22 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Compare gate wall times with the preceding window and the 15-minute target.
+    Speed {
+        #[arg(long, default_value = "1h", value_name = "DUR", value_parser = duration)]
+        since: Duration,
+        /// Requeue an outstanding UTC hour after proving its sender stopped before dispatch.
+        #[arg(
+            long,
+            value_name = "UTC-HOUR",
+            requires = "confirmed_unsent",
+            conflicts_with = "since"
+        )]
+        retry_report: Option<String>,
+        /// Confirm that the outstanding POST cannot still reach or commit on the forge.
+        #[arg(long, requires = "retry_report")]
+        confirmed_unsent: bool,
+    },
     /// Run the interim timer's build triage scan once.
     Watch {
         /// On first use, resume after the old timer's last build ID.
@@ -401,6 +417,37 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             hgl_ai_gh::buildwatch::run(&gh, &settings, &bus, after.as_deref())
                 .await
                 .map_err(super::gh::lift)?;
+            Ok(EXIT_OK)
+        }
+        Cmd::Speed {
+            retry_report: Some(end),
+            confirmed_unsent,
+            ..
+        } => {
+            anyhow::ensure!(
+                confirmed_unsent,
+                "gate-speed retry requires --confirmed-unsent"
+            );
+            let (cfg, bus) = connect(ctx).await?;
+            let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
+            hgl_ai_gh::coord::retry_gate_speed_report(&bus, &settings, &end)
+                .await
+                .map_err(super::gh::lift)?;
+            Ok(EXIT_OK)
+        }
+        Cmd::Speed { since, .. } => {
+            let now = chrono::Utc::now();
+            let windows =
+                hgl_ai_gh::build_speed::Windows::new(now, since).map_err(super::gh::lift)?;
+            let (cfg, bus) = connect(ctx).await?;
+            let report = hgl_ai_gh::build_speed::read(&bus, windows, now, &cfg.github.release.repo)
+                .await
+                .map_err(super::gh::lift)?;
+            if ctx.json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                print!("{}", report.markdown());
+            }
             Ok(EXIT_OK)
         }
         Cmd::Log {

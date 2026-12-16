@@ -628,12 +628,11 @@ standing Ready while it is retained.
 - **PROTO-25 — A merged, clean tree is removed by its own bridge (hgl-ai#538).** Pull-based
   and local: no end note, no recorded pull request, no salvage, because nothing that needs
   salvage is removed. A report whose hold read fails removes nothing. In its daily report
-  each bridge judges its served seats' trees, each under its turn lock taken as it is (never
-  created, never followed, never written, opened nonblocking) and held by the removal
-  itself until it ends. It removes a tree only when all of these hold, in this order:
+  each bridge judges its served seats' trees under their [stable turn locks](design.md#5-worktree-layout).
+  Removal holds the lock through completion. It requires all of the following in order.
   1. The locked directory is the tree's own path and its `task.json` the listed one (seat,
      task, `seq`, `created_at`). Beside `src`, only the bridge's own entries, each of its
-     type: files `task.json`, `turn.lock`, `work.json`, `work.lock` (PROTO-28); directories
+     type: files `task.json`, optional legacy `turn.lock`, `work.json`, `work.lock` (PROTO-28); directories
      `tmp/`, `build/`, `log/`, `prompts/`, `build-logs/`.
   2. No merge, rebase, cherry-pick, revert or bisect in progress; `start` a full commit id.
      An implementor tree's `HEAD` differs from `task.json`'s `start` (the task made
@@ -659,8 +658,8 @@ standing Ready while it is retained.
      local branch, by one compare-and-delete at that `HEAD`, unless another live tree names
      it; the bridge's entries; the registry record, only while it is this tree's (`seq`,
      `created_at`); last, under the turn lock and only while it holds nothing but the record
-     and the lock, the directory leaves the task's path by one rename to a hidden
-     `.retired.` sibling, whose two files then go. Every file it writes goes through a
+     and any legacy `turn.lock`, the directory leaves the task's path by one rename to a hidden
+     `.retired.` sibling, whose files then go. Every file it writes goes through a
      fresh temporary file of its own.
 
   A removal stopped at any point is resumed by the next report or create under the turn
@@ -668,8 +667,8 @@ standing Ready while it is retained.
   live and the record stale, but only with a readable record of this tree there; anything
   else keeps it. With the checkout still there, the tree is live again
   (`task.json` back), reused by a create or judged anew by the report. With it gone, the
-  rest finishes; an entry not the bridge's keeps the directory. With the turn lock already
-  gone, nothing is finished. The record, and every `task.json` a listing reads, is read
+  rest finishes. An entry not the bridge's keeps the directory. The record and
+  every `task.json` a listing reads are read
   only as a regular file, nonblocking.
 
   Any replacement or removal of a tree (a new review's fresh tree, `landed`, `tree
@@ -710,11 +709,9 @@ standing Ready while it is retained.
   1. Candidate: a task directory whose `task.json` reads and names that directory, idle
      by its turn lock (not held) and by its turns' traces (`log/`, `prompts/`,
      `build-logs/` and their entries, `task.json`: none for a day), never by its build
-     output's times; judged under the turn lock, taken first. A directory without one is
-     never selected: it is listed as `unowned`. The seat and task directories are real
-     directories (no symlink) two levels below `work_root`, by canonical path too. The
-     turn lock is taken as it is: never created, never followed through a symlink, never
-     written; a missing or replaced one is a refusal. Under the lock, `task.json` (a
+     output's times. Take the stable turn lock before measuring and leave its contents
+     unchanged. The seat and task directories are real directories (no symlink) two levels
+     below `work_root`, by canonical path too. Under the lock, `task.json` (a
      regular file) and every path check are read again; any change or doubt is no action.
   2. Deletable: only its `build` directory (the turn's `CARGO_TARGET_DIR` and
      `hgl-ai build run`'s outputs, `build/target` and `build/intermediates`), over

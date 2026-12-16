@@ -26,7 +26,7 @@
 //!    `HEAD`): from here the directory is no tree to reuse, and only this module resumes it.
 //!    `git worktree remove` without `--force` is the last gate (refused: `task.json` goes
 //!    back). Then the local branch, by one compare-and-delete at that `HEAD` unless another
-//!    live tree names it, and the bridge's entries but the record and the turn lock.
+//!    live tree names it, and the bridge's entries but the record and any legacy `turn.lock`.
 //!
 //! The caller deregisters the tree only while the registry holds this tree's record, then
 //! finishes with [`Trees::finish_removal`]. A removal stopped at any point is resumed by
@@ -291,7 +291,7 @@ impl Trees {
     /// Remove the tree `listed` (its `task.json` when the trees were listed) when nothing in
     /// it can be lost (the module's rules), else keep it and say why. `locked` is the
     /// directory whose turn lock the caller holds: the tree's own path, or the tree is kept.
-    /// [`Clean::Removed`] leaves the record and the turn lock for [`Trees::finish_removal`].
+    /// [`Clean::Removed`] leaves the record and any legacy `turn.lock` for [`Trees::finish_removal`].
     pub fn remove_if_clean(
         &self,
         locked: &Path,
@@ -434,7 +434,7 @@ impl Trees {
     /// Finish the clean removal of the tree `removed` (the record [`Clean::Removed`] gave)
     /// in the directory `locked` once it is deregistered: under the clone's lock, only while
     /// the directory still holds that record, no `task.json` and no checkout, and nothing
-    /// but the record and the turn lock. `Some` is why it is kept.
+    /// but the record and any legacy `turn.lock`. `Some` is why it is kept.
     pub fn finish_removal(&self, locked: &Path, removed: &TaskFile) -> Result<Option<String>> {
         let Some((dir, c)) = self.cleaning_at(locked) else {
             return Ok(Some("its record changed".into()));
@@ -563,8 +563,8 @@ impl Trees {
 
     /// After the checkout went (git accepted it): every entry still the bridge's (else the
     /// directory is kept, whole), the branch only by one compare-and-delete at the verified
-    /// `HEAD` unless another live tree names it, then the entries but the record and the
-    /// turn lock.
+    /// `HEAD` unless another live tree names it, then the entries but the record and any
+    /// legacy `turn.lock`.
     fn checkout_gone(&self, clone: &Path, dir: &Path, c: &Cleaning, freed: u64) -> Result<Clean> {
         if !absent(&dir.join("src")) {
             return kept("the checkout is still there");
@@ -614,10 +614,10 @@ impl Trees {
     }
 
     /// The last step, under the clone's lock and the turn lock (the caller's): only while
-    /// the directory holds nothing but the record and the turn lock, it leaves the task's
+    /// the directory holds nothing but the record and any legacy `turn.lock`, it leaves the task's
     /// path by one rename to a hidden sibling, so a stop leaves either the whole directory,
     /// recognized, or nothing at the path; nothing at the task's path is ever deleted. Then
-    /// the retired directory's own two files and the directory go; anything else found there
+    /// the retired directory's own files and the directory go; anything else found there
     /// stays, with it. `Some` is why it is kept.
     fn finish_locked(&self, dir: &Path, removed: &TaskFile) -> Result<Option<String>> {
         if !absent(&dir.join(TASK_FILE)) || !absent(&dir.join("src")) {

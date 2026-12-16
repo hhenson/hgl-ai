@@ -309,11 +309,17 @@ repository per day.
   (ROLE-26, #2268). Count a task and its local PR once. Draft, Ready, clean,
   gate, sign-off, hold, landing and stack withdrawal for rework all retain it.
   Owner-authored PRs (`owner = true`) appear separately. Unknown authors count.
-  The coordinator alone writes this row. It expires after two intervals.
-  `pick-worker` and `assign` include subsequent assignments and check the forge
-  for open PRs and closed unpaired tasks. Missing or stale capacity stops intake.
-  The bridge owns cleanup. The CLI, bridge or sequence responder holds
-  `lock.dispatch.assign` through acknowledgement. A timeout can leave a publish in flight.
+  ROLE-26 requires each feature to retain capacity through landing, including
+  clean review and gate waits. Balance intake against actual landings and
+  downstream capacity. Stack on Ready to expose conflicts early; withdraw items
+  requiring fundamental rework, record why, retain their slots, restack successors
+  and block dependents. Re-entry needs a new canonical Ready at the corrected head.
+  After two intervals the row expires. Only the coordinator writes it. Reload hub
+  grants on upgrade. `pick-worker` and `assign` include subsequent assignments and
+  recheck open PRs, mutable Land evidence and closed unpaired tasks.
+  Missing or stale capacity stops intake. The bridge owns cleanup.
+  The publishing CLI, bridge or sequence responder holds `lock.dispatch.assign`
+  through broker acknowledgement. A timeout can leave a publish in flight.
   Set `max_active` (default 1) in `[github.implementor_pool]`. The default
   `free_when = "closed"` also applies to legacy `ready`, `clean` and both
   `count_in_review` values. Audit early settings and obsolete preference

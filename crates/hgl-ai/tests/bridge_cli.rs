@@ -479,7 +479,7 @@ fn trees_are_listed_and_removed_on_this_host() {
     assert_eq!(again.output().unwrap().status.code(), Some(1));
 
     // A tree whose turn lock is held (a running turn) is not removed.
-    let lock = hgl_ai_bridge::lock::FileLock::turn(&c4.dir.join("turn.lock"))
+    let lock = hgl_ai_bridge::lock::FileLock::try_turn(trees.layout().root(), &c4.dir)
         .unwrap()
         .unwrap();
     let mut busy = hgl(&p, &["tree", "remove", "w1", "demo", "4"]);
@@ -606,12 +606,19 @@ fn tree_set_branch_refuses_until_it_names_the_checked_out_branch() {
     assert_eq!(before.len(), 1);
 
     // A turn holds the tree's lock: refused, and the record kept.
-    let lock = hgl_ai_bridge::lock::FileLock::turn(&tree.dir.join(hgl_ai_bridge::lock::TURN_LOCK))
+    let lock = hgl_ai_bridge::lock::FileLock::try_turn(trees.layout().root(), &tree.dir)
         .unwrap()
         .unwrap();
+    let prompt = lock.path().to_owned();
+    std::fs::write(&prompt, "previous prompt").unwrap();
     let o = refused(&[key.as_str(), moved]);
     assert!(err(&o).contains("a turn is running"), "{}", err(&o));
     drop(lock);
+    let legacy = std::fs::File::create(tree.dir.join("turn.lock")).unwrap();
+    legacy.try_lock().unwrap();
+    let o = refused(&[key.as_str(), moved]);
+    assert!(err(&o).contains("before the lock moved"), "{}", err(&o));
+    drop(legacy);
     assert_eq!(registered(), before);
 
     // The stale tree: the checkout moves to its own pushed branch (record B, checkout C),
@@ -643,6 +650,7 @@ fn tree_set_branch_refuses_until_it_names_the_checked_out_branch() {
         r.branch = Some(moved.into());
     }
     assert_eq!(registered(), expected);
+    assert_eq!(std::fs::read_to_string(prompt).unwrap(), "previous prompt");
 
     // A detached checkout may only restore its registered branch. Exercise the
     // operator command against the same durable record and its real turn lock.

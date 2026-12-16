@@ -121,7 +121,7 @@ sequenceDiagram
     participant R as Reviewer
     participant K as Controller
     participant G as Forge
-    participant O as Operator
+    participant O as Lander (service or operator)
     T->>I: assign (issue, class)
     I->>G: branch and pull request
     I->>C: ready (commit)
@@ -134,7 +134,11 @@ sequenceDiagram
         C->>K: landing candidate
         K->>O: Land ask (gates pass at the commit)
         O->>G: merge
-        K->>I: landed
+        alt served
+            O->>I: landed
+        else manual
+            K->>I: landed
+        end
     end
 ```
 
@@ -237,16 +241,21 @@ More: [builds](build.md).
 
 ## The lander
 
-Agents never merge. The forge's `main` is protected and only the lander moves it.
-Today the lander is the operator: when every gate holds at the exact commit, the
-controller sends a Land ask (`Land: REPO#PR head SHA`), `hgl-ai land pending`
-lists the open ones, and the operator merges on the forge. An ask at an older
-commit no longer counts. The operator's lander tooling appends the landing to
-`landed.log`, and the controller checks the line and tells the task's seat. Nothing
-updates the hub's `main` after a forge merge yet (hgl-ai#1592), so seats read the
-forge's `main` directly. The delegated lander helper
-([setup](install-profiles.md#auto-land-owner-setup)), a separate OS user that
-runs the whole gate itself and merges, was built for GitHub's owner approval.
+The controller checks every gate at the current head, then sends the same
+`Land: REPO#PR head SHA` note to `operator` for both paths. `hgl-ai land pending`
+lists open asks. A new head needs a new ask.
+
+On a [served repository](install-profiles.md#lander-service), `hgl-ai land serve`
+reads the ask, takes the repository lease and rechecks the evidence against
+forge `main`. It stages on the mirror, conditionally updates protected `main`
+and finishes the ledger, hub state, notifications and pins. It retries partial
+work. A wait is silent. Each refusal reason goes to the controller once per ask.
+The controller verifies the result without waiting for the operator.
+
+Elsewhere the operator handles the ask and the controller reconciles the
+merge against the forge. The dedicated account keeps its credentials on the
+hub host. The restricted helper remains an exception path. Only one runner
+may handle a repository at a time.
 
 ## Receipts and pre-checks
 
@@ -327,7 +336,7 @@ Limits to know:
 | Server user (hub, coordinator, console, Slack) | Hub keys: admin, coordinator, console, viewer (also given to the signed-in console page) and Slack. The coordinator's forge token. Sign-in, Slack and notification secrets. |
 | Seat user | A forge token in its Git configuration (until ROLE-21's cut-over), agent CLI sign-ins, a `seat` hub key. |
 | Builder user | A `builder` hub key. No agent sign-ins. |
-| Lander user | Bot token, the owner's merge token, a `seat` hub key. |
+| Lander user | Forge profile token, lander token and `lander` hub key. |
 
 Exact scopes and file rules: [credentials](install.md#credentials).
 

@@ -43,22 +43,25 @@ In practice:
   runtime holds it). The only role that approves, asks for merges and updates configured
   submodule pins. Judges receipts, adds a few probes of its own, sends back or approves,
   and asks for one landing at a time against the current `main`.
-  The fleet works on the forge (Forgejo, design.md §12). Its `main` is protected and only
-  the lander moves it: when every gate holds at the exact head, the controller sends the
-  operator a Land ask (protocol §4, `Land: REPO#PR head SHA`) and the operator merges it on
-  the forge. `hgl-ai land pending` lists the open asks. No admin merges or bypasses (HPH,
-  2026-11-29, "I don't like the having to force to merge", hgl-ai#342).
-  After each merge the controller reconciles, as `gh land` did when it landed:
-  1. It checks on the forge that the pull request merged at the asked head, and that
-     `hgl-ai land pending` no longer lists the ask.
-  2. It checks that `landed.log` has the landing's line. The operator's lander tooling,
-     outside hgl-ai, appends it with a `landed_via` naming the forge and the operator. If the
-     line is missing, the controller asks the operator for it.
-  3. It sends `landed` or `closed` to the task's seat, then raises any configured pins.
+  After the gates pass at the exact head, send the Land ask to `operator`
+  (protocol §4, `Land: REPO#PR head SHA`). A reason to stop landing must
+  be a record the gate reads, such as a `hold` label, a dispatch hold or an
+  open owner question. Not having asked is not a hold.
+  - On [served repositories](install-profiles.md#lander-service), the service
+    lands. Never wait for the operator. Act on refusal notes, withdraw stale
+    asks and let the service finish partial work. Check the merged head,
+    ledger, forge/hub/mirror main, notification and applicable pins. Never
+    repeat a service notification or run a competing landing.
+  - Elsewhere the operator merges. Check that the ask is absent from
+    `hgl-ai land pending`. Closed and moved heads also disappear from the list.
+    Verify the forge merged the exact requested head and match the operator's
+    `landed.log` entry before sending `landed` and raising applicable pins.
+    Request missing records. Read forge `main` directly when hub state lags
+    (hgl-ai#1592). For unmerged work verify closure or supersession before
+    sending `closed` to release the tree.
 
-  Nothing updates hub `main` after a forge merge today (hgl-ai#1592). `hgl-ai state get main`
-  and the `main=` stamp on notes are stale. Read forge `main` instead
-  (`git ls-remote origin main`).
+  Keep owner-authored merges and publication with the owner. No admin
+  merges or bypasses (hgl-ai#342).
 - **Screen** (seat and hub role `screen`; the first-stage controller,
   hgl-ai#1751). The bridge checks a fast model's shadow decisions against
   active rules, the note kind, the sender role and the decision log. It
@@ -111,10 +114,11 @@ In practice:
   list that cannot be read counts as needing it. Owner ruling 2026-12-11, relayed by the
   operator (note 66308, quoted on hgl-ai#1751).
 - **ROLE-5 — Implementor** (`w1`..`wN`). One bounded issue at a time in the
-  worktree its bridge made. Under the designer-slowness trial (owner 2026-12-11
-  ~23:05 GST, hgl-ai#1794, item B) a seat holds one task until its pull request
-  is clean (`[github.implementor_pool] free_when = "clean"`). A sendback is taken
-  before new work, and long builds run detached.
+  worktree its bridge made. A task holds its work slot until landing, including
+  review-clean and build, gate or landing waits (owner 2026-12-15, #2268).
+  Configure `[github.implementor_pool] free_when = "closed"`; early seat release
+  must not admit another feature against occupied repository capacity. A sendback
+  is taken before new work, and long builds run detached.
   Runs formatting, lints and tests under the memory cap before `ready` with the
   exact head. Answers a `sendback` with new commits. Never force-pushes reviewed
   history unless told.
@@ -189,9 +193,11 @@ In practice:
   brings up to date can keep its parent's receipt if the merge only brings in
   changes from `main` in unrelated files and outside global paths.
   The actual head must pass ROLE-20.
-  Before each hgl-ai landing, the controller runs `hgl-ai build gate REPO PR` (or
-  `hgl-ai build gate REPO --ahead PR...` for queued clean pull requests) so the
-  builders judge the repository's applicable BUILD-15 verdicts (linux and macOS for
+  With `ahead` enabled, the controller follows the coordinator's delivery jobs
+  read-only. A `build gate` poll can dispatch a standalone build if the queue
+  changes. The [receipt procedure](../skill/controller-runbook.md) covers
+  ejection recovery with `ahead` enabled and manual projection with it disabled.
+  Before landing, verify the applicable BUILD-15 verdicts (Linux and macOS for
   hgl-ai, unless every changed path matches `verdicts_skip_paths`) on a trial merge
   of the exact head onto current forge `main` under the current recipe.
   The forge runs no hosted checks; these local gate verdicts are the pull request's
@@ -331,8 +337,11 @@ In practice:
   repository go to one reviewer in one request, with one receipt for each.
 - **Batch landing (every repository).** Owner trial, 2026-12-11 (hgl-ai#1794,
   comment 58008, D) "Do not batch PRs that are already clean". With
-  `[github.gate.<repo>] batch_landing = false` (default), ask singly in clean
-  receipt order. The controller or operator can make an exception with
+  `[github.gate.<repo>] batch_landing = false` (default), ask singly. Ready stack
+  order governs stacked PRs. If an earlier item is waiting and an independent clean
+  item can proceed, record the reason for moving it ahead and restack affected
+  successors. Check reviews and gates on the resulting trees. Clean receipt order
+  applies to independent PRs outside a stack. The controller or operator can make an exception with
   `gh batch open REPO PR@HEAD ... --with-clean REASON`, which records the clean
   heads and reason in `decisions.log`. Unreviewed tier 2 batches are unchanged.
   With `batch_landing = true` the earlier owner rule of 2026-12-11 applies
@@ -361,10 +370,31 @@ In practice:
     file with any remaining member, none of them touches a global path, and the
     rebuilt batch passes its gate. Otherwise the reviewer re-reviews the rebuilt
     batch head, focusing on the overlap.
-- **Merge-down stacking (general rule, owner 2026-12-12).** During a repository
-  merge-down of several open pull requests, keep them in one linear stack in
-  delivery order and gate each element once at its final restacked head, rather
-  than gating colliding branches separately.
+- **Stack on Ready (owner 2026-12-12; reaffirmed 2026-12-15, #2268).**
+  "The other thing we were doing is stacking prs as they were marked as ready
+  to ensure that the merge conflicts could be handled as soon as possible."
+  On Ready, add the PR to the repository's linear delivery stack on current main
+  and its predecessor. Record exact heads and maintain `train.order.<repo>` with
+  `hgl-ai gh train order` on entry, withdrawal and reorder. Verify the coordinator
+  consumed that revision before relying on its projection. Surface conflicts then
+  and route focused resolution to the author. Refresh affected successors when a
+  predecessor changes or lands. Each unlanded element retains its work slot.
+  Gate each element at its final restacked tree; avoid independent full gates for
+  colliding branches that still need restacking. Apply ROLE-11 to carry eligibility
+  and exact-head review after restacking, including hand resolutions; otherwise
+  obtain the required fresh reviews. Exact-tree gates remain required.
+  If integration reveals a fundamental issue requiring rework, remove that item
+  from the landing stack and return it to its author (owner 2026-12-15, #2268).
+  Record the withdrawal, reason, exact head and dependent successors so later
+  sweeps cannot reuse the old Ready. Withdraw any asks that include its work,
+  including dependent or batch asks. Keep withdrawn items and blocked dependents
+  out of landing and batch candidates. Retain the item's work slot. Restack
+  successors without it, keep dependents blocked and invalidate affected evidence.
+  On a new canonical Ready at the corrected head, verify the restack and resolve
+  direct and transitive dependencies. Clear only resolved withdrawal holds for
+  projection, preserving other holds. Land and batch selection require exact-head
+  ROLE-11 reviews and exact-tree BUILD-15 protection. Independent items may
+  proceed on their corrected stack trees.
 - **Endorsed behaviour is recorded (owner 2026-12-11).** When the owner approves of
   something a role did, as well as when he corrects one, the seat that hears it
   records it for every role: a rule in this file (or the role's runbook) with the
@@ -562,10 +592,13 @@ implementation assignment. Configure `[github.implementor_pool]` with an allowli
 exclusions and optional `prefer_balanced`. Excluded seats are neither recommended nor
 idle-alerted by the coordinator. A free seat has one live implementor
 heartbeat, no running turn and fewer than `max_active` active tasks (default 1).
-Each assignment counts once. `free_when` releases a slot at a trusted Ready
-(`ready`), a clean current head under ROLE-26 (`clean`, default), or task end
-(`closed`). An unreadable PR counts. For one release `count_in_review` maps
-false to `ready` and true to `closed`. `--second-task REASON` records a seat
+Each assignment counts once through landing. Ready, clean review, sign-off,
+build and landing waits retain repository capacity (ROLE-26). Configure
+`free_when = "closed"` for task retention; legacy `ready` and `clean` seat
+settings do not authorize early feature admission. Replace any legacy
+`count_in_review` key when setting `free_when`. That alias maps `true` to
+`closed` and `false` to `ready`. An unreadable PR counts.
+The implementation and legacy-configuration audit are tracked in #2268. `--second-task REASON` records a seat
 exception in `decisions.log`. `--json` lists every pool seat in order, with `excluded_by` naming its
 first exclusion rule or `null` if eligible, and the live record's `family` and
 `model` when it has one (for the controller's `[[fleet.prefer]]` rows). With tier preference enabled, routine
@@ -638,17 +671,27 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
     fabric until HGL real-time plugins are designed; extension issues stay parked. Removing the Fabric extension continues, because it saves effort. A flaky
     extension test gets only the cheapest fix that makes the gates deterministic, e.g.
     a path-gated integration tier.
-- **ROLE-26 — Priority, not caps (owner 2026-12-11).** Open-pull-request caps are not
-  raised; raise priority instead. Order: P1 faults seen in the last 7 days, with the
-  evidence on the issue (keep 1-2 hgl-ai slots for them); then delivery speed-up work;
-  then the rest. Under the designer-slowness trial (owner 2026-12-11 ~23:05 GST,
-  hgl-ai#1794, item A) the caps stay at 8 for hgl-ai, 6 for hgl-compiler and 2 for hgraph.
-  `hgl-ai gh pick-worker REPO ISSUE` and `note send --kind assign` count drafts,
-  open PRs needing an implementor or reviewer and assigned tasks without an open PR.
-  A clean review at the current head frees the slot if findings are clear, the gate
-  has not failed and the head merges with main. A pending gate, sign-off or hold can wait.
-  Missing or stale capacity stops new work. `--over-cap REASON` records an exception
-  in `decisions.log`. Follow-ups and same-seat retries keep their slot.
+- **ROLE-26 — Hold work slots until landing (owner 2026-12-15, #2268).**
+  "The controller should manage the work to balance the implementation load to
+  the landing load." "Until we have landed a feature the work slot is held."
+  This supersedes the Dec 11 designer-slowness option A in #1794. Keep configured
+  caps; count each assigned feature once through implementation, Ready, review,
+  clean receipt, build/gate waits, sign-off, holds and landing waits. A review-clean
+  PR does not free a slot. Count tasks without PRs and drafts; deduplicate the task
+  and its PR. Explicit withdrawal/closure must reconcile the reservation.
+  The controller admits new implementation against actual landings and available
+  review, build and landing capacity. An idle seat alone is not available capacity.
+  Missing or stale capacity stops new work. While over cap, finish the current set.
+  Preserve the separate in-cap priority order: evidenced P1 faults seen in the last
+  seven days (reserve 1-2 hgl-ai slots), then delivery speed-ups, then other work;
+  see the controller runbook. Priority does not expand the cap.
+  The only exceptions are narrowly scoped fixes to faults currently affecting
+  landing generally or blocking landing of the specific item already in progress. Record the concrete
+  blocker, fix and reason with `--over-cap REASON` in `decisions.log`. Priority,
+  generic repair labels and unrelated features do not confer exemptions. Follow-ups
+  and same-task retries retain their slot. Report held work and justified exceptions.
+  Code, configuration and deployment enforcement are tracked in #2268; policy text
+  alone does not establish that the live dispatcher enforces this rule.
 - **ROLE-15 — Escalate once.** A task whose work is sent back twice for the same
   finding moves up a class (simple to standard, standard to complex). The controller
   judges "the same finding" and sends that second sendback with the next class and a

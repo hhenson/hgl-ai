@@ -390,6 +390,7 @@ async fn provision_makes_the_responders_durables(layout: Layout) {
             SCHEDULE_RELEASE_BACK,
             hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH,
             hgl_ai_proto::timer::SCHEDULE_NIGHTLY,
+            hgl_ai_proto::timer::SCHEDULE_GATE_SPEED,
         ]
         .contains(&responder)
         {

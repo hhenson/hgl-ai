@@ -480,35 +480,6 @@ fn missing_head_fails_and_leaves_nothing() {
 
 #[cfg(feature = "integration-tests")]
 #[test]
-fn guarded_removal_keeps_a_tree_whose_turn_lock_was_replaced() {
-    use std::os::unix::fs::MetadataExt as _;
-    let e = env();
-    let (worker, task) = (seat("w1"), task(1));
-    let tree = e.trees.create(&worker, &task, &implement("one")).unwrap();
-    let lock = tree.dir.join("turn.lock");
-    let old = std::fs::File::create(&lock).unwrap();
-    let meta = old.metadata().unwrap();
-    std::fs::rename(&lock, tree.dir.join("old-lock")).unwrap();
-    std::fs::File::create(&lock).unwrap();
-
-    let refused = e
-        .trees
-        .remove_guarded(&worker, &task, false, (meta.dev(), meta.ino()));
-    assert!(matches!(refused, Err(TreeError::Invalid(_))));
-    let file = tree.file;
-    let refused = e.trees.remove_guarded_generation(
-        &worker,
-        &task,
-        false,
-        (meta.dev(), meta.ino()),
-        (&file.created_at, file.seq, file.handoff_seq),
-    );
-    assert!(matches!(refused, Err(TreeError::Invalid(_))));
-    assert!(tree.dir.join("src").is_dir());
-}
-
-#[cfg(feature = "integration-tests")]
-#[test]
 fn clean_removal_frees_everything() {
     let e = env();
     let c = e
@@ -1415,6 +1386,15 @@ fn removal_without_clone_does_not_touch_enclosing_repository() {
 #[test]
 fn clone_lock_serializes_processes_and_unlocks_inherited_descriptors() {
     let e = env();
+    let reserved = format!("turn-{}", "a".repeat(64));
+    let _other = e.trees.lock_clone(&reserved).unwrap();
+    assert!(
+        !e.trees
+            .layout
+            .root()
+            .join(format!("clones/.locks/{reserved}.lock"))
+            .exists()
+    );
     let guard = e.trees.lock_clone("demo").unwrap();
     let inherited = guard.0.try_clone().unwrap();
     let path = e.trees.layout.root().join("clones/.locks/demo.lock");

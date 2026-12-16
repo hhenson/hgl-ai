@@ -82,6 +82,7 @@ impl GitEndpoint {
 /// Isolated bare Git workspace used for forge landings and release-back Git operations.
 pub struct GitWorkspace {
     dir: tempfile::TempDir,
+    disable_authenticated_redirects: bool,
 }
 
 impl GitWorkspace {
@@ -89,9 +90,20 @@ impl GitWorkspace {
     pub async fn new() -> Result<Self> {
         let dir =
             tempfile::tempdir().map_err(|_| invalid("cannot create temporary Git workspace"))?;
-        let ws = Self { dir };
+        let ws = Self {
+            dir,
+            disable_authenticated_redirects: false,
+        };
         ws.run_checked(&["init", "--bare", "--quiet", "--template="], None, None)
             .await?;
+        Ok(ws)
+    }
+
+    /// The primary must stay at the checked repository, even on the same origin.
+    /// The unauthenticated staging mirror retains normal Git transport behavior.
+    pub(super) async fn for_landing() -> Result<Self> {
+        let mut ws = Self::new().await?;
+        ws.disable_authenticated_redirects = true;
         Ok(ws)
     }
 
@@ -481,6 +493,9 @@ impl GitWorkspace {
             && let GitAuth::HttpAuthHeader(header) = &ep.auth
             && let Some(origin) = http_origin(&ep.url)?
         {
+            if self.disable_authenticated_redirects {
+                cmd.args(["-c", "http.followRedirects=false"]);
+            }
             cmd.env("GIT_CONFIG_COUNT", "1")
                 .env("GIT_CONFIG_KEY_0", format!("http.{origin}/.extraHeader"))
                 .env("GIT_CONFIG_VALUE_0", format!("Authorization: {header}"));

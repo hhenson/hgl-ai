@@ -24,6 +24,7 @@ pub mod release;
 pub mod scheduler;
 pub mod turns;
 mod work_labels;
+pub mod work_locks;
 pub use work_labels::{WorkLabel, WorkLabels};
 mod owner;
 pub mod provider;

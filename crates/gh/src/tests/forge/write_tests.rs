@@ -231,7 +231,7 @@ pub(crate) fn scripted(fact: &Fact) -> FakeGh {
             "-X POST",
             &time.map_or("{}".to_string(), |t| json!({"created_at": t}).to_string()),
         ),
-        Fact::CommentRefused => gh.fail("-X POST", "gh: Forbidden (HTTP 403)"),
+        Fact::CommentRefused => gh.fail_included_once("-X POST", 403, "", "Forbidden"),
         Fact::CommentFails => gh.fail("-X POST", "gh: Server Error (HTTP 502)"),
         Fact::LabelsAccepted => gh
             .on("-X POST", "[]")
