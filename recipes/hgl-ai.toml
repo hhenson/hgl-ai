@@ -388,7 +388,8 @@ fixture cargo test --locked -p hgl-ai-build --features integration-tests --lib -
   exec::local::tests::a_cleanup_prunes exec::local::tests::confined_steps_drop \
   hgl_ai_shared_rust_inputs_select_the_test_step jetbrains_plugin_checks_the_jdk_banner \
   unnamed_files_are_listed a_clone_whose_core a_plain_directory_inside a_recipe_is_not_run \
-  a_step_reads_the_sources concurrent_checkouts_share every_configured_sdk local_merge_uses_builder &&
+  a_local_origin a_step_reads_the_sources concurrent_checkouts_share \
+  every_configured_sdk local_merge_uses_builder &&
 fixture cargo test --locked -p hgl-ai-install --features integration-tests --lib -- \
   doctor::lander::hub::tests::handoff_distinguishes_two_initialized_hubs_and_the_reader_role \
   doctor::lander::tests::mirror_cannot_borrow_a_global_ssh_command \
