@@ -81,6 +81,7 @@ explicit_pch() {
                 shift || return 1
                 forced_include=true ;;
             -include*) forced_include=true ;;
+            -fno-pch-timestamp|-fno-validate-pch|-fpch-instantiate-templates) ;;
             -MP|-MG|-MD|-MMD|-P|-H|-E|-v|-w|-D?*|-U?*|-I?*|-W*|-*=*) ;;
             -*) # An unfamiliar cc1 option may consume the following flag.
                 [[ $forwarded == false || $# == 0 ]] || return 2 ;;

@@ -245,6 +245,9 @@ fn apple_forwarding_and_response_files() {
             echo 'int f() { return 3; }' > ordinary.cpp
             "$CXX" -x c++-header force.h -o force.pch
             if "$HGL_AI_REAL_CXX" -c unit.cpp 2>/dev/null; then exit 1; fi
+            for flag in -fno-pch-timestamp -fno-validate-pch -fpch-instantiate-templates; do
+                CCACHE_STATSLOG=pch.stats "$CXX" -c unit.cpp -Xclang "$flag" -Xclang -include-pch -Xclang force.pch
+            done
             "$CXX" -c unit.cpp -o output.o -Xclang -dependency-file -Wp,-include-pch,force.pch -Xclang deps.d -Xclang -MT -Xclang output.o
             grep -q '^output.o:' deps.d
             "$CXX" -c ordinary.cpp -Xclang -dependency-file -Wp,-D,DUMMY -Xclang -include-pch -Xclang -MT -Xclang ordinary.o
@@ -259,6 +262,9 @@ fn apple_forwarding_and_response_files() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let pch = parse(&fs::read(root.join("pch.stats")).unwrap());
+    assert_eq!(pch.uncacheable, 3);
+    assert_eq!(pch.breakdown.map(|counts| counts.explicit_pch), Some(3));
     let log = fs::read(root.join(LOG)).unwrap();
     assert_eq!(
         String::from_utf8_lossy(&log),
