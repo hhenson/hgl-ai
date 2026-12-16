@@ -1,4 +1,5 @@
 use super::*;
+use hgl_ai_proto::host::DEPLOY_HISTORY_FULL;
 use sha2::{Digest, Sha256};
 
 // Keep 4 KiB for CAS framing and another 4 KiB for the entire transaction:
@@ -20,7 +21,7 @@ impl<J: Journal> Deployer<'_, J> {
         self.hub.save(&self.record).await
     }
 
-    async fn notify(&mut self, fresh: bool) -> Result<()> {
+    async fn resolve_alert(&mut self, fresh: bool) -> Result<bool> {
         if let Some(id) = self.record.pending.take() {
             // Only the writer of the intent may publish. On restart an
             // unavailable receipt must neither replay nor stall an Idle hub.
@@ -42,6 +43,32 @@ impl<J: Journal> Deployer<'_, J> {
             if !confirmed {
                 self.record.unconfirmed.insert(id);
             }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn notify(&mut self) -> Result<()> {
+        if self.resolve_alert(true).await? {
+            self.hub.save(&self.record).await?;
+        }
+        Ok(())
+    }
+
+    // Reconcile a previous intent in the same CAS as a capacity stop. Even
+    // the extra bytes of moving its ID to unconfirmed may no longer fit.
+    async fn resume_alert(&mut self, tick: bool) -> Result<()> {
+        let changed = self.resolve_alert(false).await?;
+        if self.record.state == State::Idle
+            && serde_json::to_vec(&self.record)
+                .map_err(|_| other("cannot measure deploy record"))?
+                .len()
+                > ADMIT_LIMIT
+        {
+            self.record.seconds.clear();
+            return self.halt(DEPLOY_HISTORY_FULL).await;
+        }
+        if changed || (tick && self.record.state == State::Broken) {
             self.hub.save(&self.record).await?;
         }
         Ok(())
@@ -56,7 +83,7 @@ impl<J: Journal> Deployer<'_, J> {
         let digest = Sha256::digest(format!("deploy-stop/{}/{why}", self.hub.now()));
         self.record.pending = Some(hex::encode(&digest[..20]));
         self.enter(State::Broken).await?;
-        self.notify(true).await
+        self.notify().await
     }
 
     async fn finish(&mut self, why: Option<&str>, broken: bool) -> Result<()> {
@@ -73,7 +100,7 @@ impl<J: Journal> Deployer<'_, J> {
         }
         self.enter(if broken { State::Broken } else { State::Idle })
             .await?;
-        self.notify(true).await
+        self.notify().await
     }
 
     fn change(&self) -> Result<(String, String)> {
@@ -141,7 +168,7 @@ impl<J: Journal> Deployer<'_, J> {
             if self.record.state != State::RollingBack {
                 self.enter(State::RollingBack).await?;
             }
-            self.local.apply(Verb::Rollback);
+            self.local.rollback();
         }
         let Some(Inspection::Complete(s)) = self.inspect().await else {
             self.record.installed = None;
@@ -170,6 +197,10 @@ impl<J: Journal> Deployer<'_, J> {
 
     async fn reconcile(&mut self, just_invoked: bool) -> Result<()> {
         let (main, base) = self.change()?;
+        if self.record.state == State::Installing && self.local.install_in_flight()? {
+            // Preserve intent across timeout and restart. Try again on a tick.
+            return Ok(());
+        }
         let reverting = matches!(self.record.state, State::RollingBack | State::Restoring);
         match self.inspect().await {
             Some(Inspection::Incomplete { candidate, prior })
@@ -224,7 +255,7 @@ impl<J: Journal> Deployer<'_, J> {
     }
 
     pub(super) async fn recover(&mut self) -> Result<()> {
-        self.notify(false).await?;
+        self.resume_alert(false).await?;
         match self.record.state {
             State::Idle | State::Broken => Ok(()),
             _ => self.reconcile(false).await,
@@ -237,20 +268,12 @@ impl<J: Journal> Deployer<'_, J> {
             chrono::DateTime::from_timestamp_micros(start)
                 .ok_or_else(|| other("invalid deploy clock"))?,
         );
-        self.notify(false).await?;
+        self.resume_alert(true).await?;
         if self.record.state == State::Broken {
-            return self.hub.save(&self.record).await;
+            return Ok(());
         }
         if self.record.state != State::Idle {
             return self.reconcile(false).await;
-        }
-        if serde_json::to_vec(&self.record)
-            .map_err(|_| other("cannot measure deploy record"))?
-            .len()
-            > ADMIT_LIMIT
-        {
-            self.record.seconds.clear();
-            return self.halt("deploy history full, operator required").await;
         }
         let main = self.local.fetch()?;
         let s = match self
@@ -354,14 +377,20 @@ impl<J: Journal> Deployer<'_, J> {
         }
         // The helper may have switched slots even on a nonzero exit. Its
         // journal and installed verification, never the exit alone, decide.
-        self.local.apply(Verb::Install);
-        drop(reservation);
+        self.local.install(reservation);
         self.reconcile(true).await
     }
 
     async fn baseline_ready(&self, base: &str) -> Result<bool> {
         self.hub
-            .daemons(base, self.local.switched_at()?, DeployCheck::Baseline)
+            .daemons(
+                base,
+                self.local.switched_at()?,
+                DeployCheck::Baseline(&|builder, bridge| {
+                    self.local.standby_free(Service::Builder, builder)
+                        && self.local.standby_free(Service::Bridge, bridge)
+                }),
+            )
             .await
     }
 }

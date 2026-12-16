@@ -437,10 +437,10 @@ fn signed_at(
         .map(|_| issued)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeployCheck {
-    /// Before a switch both services need a free standby.
-    Baseline,
+#[derive(Clone, Copy)]
+pub enum DeployCheck<'a> {
+    /// Require local standby evidence for the signed builder and bridge PIDs.
+    Baseline(&'a dyn Fn(u32, u32) -> bool),
     /// A serving successor can verify while its predecessor drains.
     Verify,
 }
@@ -448,7 +448,12 @@ pub enum DeployCheck {
 // One pinned builder process serves the native lane and its container and
 // proxy lanes. Each reports its own outgoing jobs, including a lane whose
 // last signed heartbeat predates the change of the serving slot.
-async fn sibling_draining(kv: &screen::ScopedKv<'_>, local: &str, public: &str) -> Result<bool> {
+async fn sibling_draining(
+    kv: &screen::ScopedKv<'_>,
+    local: &str,
+    public: &str,
+    pid: Option<u32>,
+) -> Result<bool> {
     use hgl_ai_proto::build::{BuilderRecord, builder_key};
     for label in kv.keys("builder.").await? {
         if label == local || label.contains('.') {
@@ -463,7 +468,11 @@ async fn sibling_draining(kv: &screen::ScopedKv<'_>, local: &str, public: &str) 
         }
         let lane: BuilderRecord =
             serde_json::from_slice(&msg.payload).map_err(|e| nats("sibling heartbeat", e))?;
-        if lane.label != label || lane.outgoing.is_some() || lane.takeover_pending {
+        if lane.label != label
+            || lane.pid != pid
+            || lane.outgoing.is_some()
+            || lane.takeover_pending
+        {
             return Ok(true);
         }
     }
@@ -583,7 +592,7 @@ impl Bus {
         sha: &str,
         since_us: i64,
         services: &hgl_ai_config::HubDeploy,
-        check: DeployCheck,
+        check: DeployCheck<'_>,
     ) -> Result<bool> {
         use hgl_ai_proto::{
             LANDER_HEARTBEAT,
@@ -615,10 +624,10 @@ impl Bus {
             || rec.running_commit.as_deref() != Some(sha)
             || !rec.reachable
             || rec.state != "active"
-            || (check == DeployCheck::Baseline
+            || (matches!(check, DeployCheck::Baseline(_))
                 && (rec.outgoing.is_some()
                     || rec.takeover_pending
-                    || sibling_draining(&kv, host, &services.builder_key).await?))
+                    || sibling_draining(&kv, host, &services.builder_key, rec.pid).await?))
         {
             return Ok(false);
         }
@@ -628,7 +637,7 @@ impl Bus {
             .info_with_subjects(format!("{prefix}bridge.{host}.>"))
             .await
             .map_err(|e| nats("listing bridges", e))?;
-        let mut serving = false;
+        let mut serving = None;
         while let Some(entry) = subjects.next().await {
             let (subject, _) = entry.map_err(|e| nats("listing bridges", e))?;
             let Some(key) = subject.strip_prefix(&prefix) else {
@@ -653,32 +662,38 @@ impl Bus {
             if rec.host != host || rec.key() != key || rec.bridge.is_none() {
                 continue;
             }
-            if check == DeployCheck::Baseline && serving {
+            if matches!(check, DeployCheck::Baseline(_)) && serving.is_some() {
                 return Ok(false);
             }
-            let active = rec.bridge.is_some_and(|b| {
-                !b.upgrading
-                    && b.draining_since.is_none()
-                    && b.running_commit.as_deref() == Some(sha)
-            }) && fresh(&msg)
-                && issued >= since_us;
-            if check == DeployCheck::Baseline && !active {
+            let bridge = rec.bridge.expect("checked bridge record");
+            if !bridge.upgrading
+                && bridge.draining_since.is_none()
+                && bridge.running_commit.as_deref() == Some(sha)
+                && fresh(&msg)
+                && issued >= since_us
+            {
+                serving = Some(bridge.pid);
+            } else if matches!(check, DeployCheck::Baseline(_)) {
                 return Ok(false);
             }
-            serving |= active;
         }
-        if serving && services.lander {
+        let Some(bridge) = serving else {
+            return Ok(false);
+        };
+        if services.lander {
             let Some(msg) = kv.with_bucket(KV_STATE).get(LANDER_HEARTBEAT).await? else {
                 return Ok(false);
             };
-            return Ok(healthy_lander(
-                &msg,
-                sha,
-                since_us,
-                chrono::Utc::now().timestamp_micros(),
-            ));
+            if !healthy_lander(&msg, sha, since_us, chrono::Utc::now().timestamp_micros()) {
+                return Ok(false);
+            }
         }
-        Ok(serving)
+        Ok(match check {
+            DeployCheck::Verify => true,
+            DeployCheck::Baseline(free) => rec
+                .pid
+                .is_some_and(|pid| pid != 0 && bridge != 0 && free(pid, bridge)),
+        })
     }
 }
 

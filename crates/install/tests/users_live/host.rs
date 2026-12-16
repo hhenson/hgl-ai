@@ -216,12 +216,9 @@ async fn deploy_stops_and_confirms_an_alert_from_the_largest_legacy_cas() {
     let headers = b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: 0\r\n\r\n";
     let max = hgl_ai_bus::MAX_VALUE_BYTES - headers.len();
     record.unconfirmed.insert("c".repeat(40));
-    let entry = format!(r#""{}":"check refused","#, "0".repeat(40));
-    let count = (max - serde_json::to_vec(&record).unwrap().len()) / entry.len();
-    for i in 0..count {
-        record
-            .failed
-            .insert(format!("{i:040x}"), "check refused".into());
+    // Long reasons and few IDs defeat compaction based on the ID count.
+    for i in 0..250 {
+        record.failed.insert(format!("{i:040x}"), "x".repeat(4100));
     }
     let remaining = max - serde_json::to_vec(&record).unwrap().len();
     record
@@ -249,7 +246,7 @@ async fn deploy_stops_and_confirms_an_alert_from_the_largest_legacy_cas() {
     assert!(serde_json::to_vec(&record).unwrap().len() > max);
     let rev = deploy.deploy_replace(&record, rev).await.unwrap();
     let raw = store.get(DEPLOY_KEY).await.unwrap().unwrap();
-    assert!(raw.len() <= hgl_ai_bus::MAX_VALUE_BYTES - 4096);
+    assert!(raw.len() <= max - 19);
     assert!(serde_json::from_slice::<DeployRecord>(&raw).is_err());
     assert!(deploy.deploy_record().await.unwrap() == (Some(record.clone()), rev));
     let chief = seat("chief");
@@ -365,7 +362,7 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
     assert!(!deploy.deploy_alert_confirmed(&chief, &sha).await.unwrap());
     let store = hub.admin_js().await.get_key_value(KV_HOSTS).await.unwrap();
     let builder = json!({
-        "label":"lab", "running_commit":sha, "platform":"linux", "inbox":"builder-lab",
+        "label":"lab", "pid":41, "running_commit":sha, "platform":"linux", "inbox":"builder-lab",
         "executor":"local", "reachable":true, "state":"active", "busy":1, "slots":1,
         "updated_at":"20261205T041100Z"
     });
@@ -475,7 +472,13 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
         .await
         .unwrap();
     assert!(ready().await.unwrap());
-    let baseline = || deploy.deploy_daemons("lab", &sha, 0, &services, DeployCheck::Baseline);
+    let available = std::cell::Cell::new(true);
+    let free = |builder, bridge| {
+        assert_eq!((builder, bridge), (41, 1));
+        available.get()
+    };
+    let baseline =
+        || deploy.deploy_daemons("lab", &sha, 0, &services, DeployCheck::Baseline(&free));
     assert!(baseline().await.unwrap());
     lane_record.outgoing = Some(hgl_ai_proto::build::OutgoingBuilder { pid: 42, jobs: 1 });
     lane.builder_put(&lane_record).await.unwrap();
@@ -499,7 +502,19 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
     lane.builder_put(&sibling).await.unwrap();
     assert!(!baseline().await.unwrap());
     sibling.takeover_pending = false;
+    // The old process still advertises its busy lane before the new
+    // process has published outgoing. Only the local slots know yet.
     lane.builder_put(&sibling).await.unwrap();
+    available.set(false);
+    assert!(!baseline().await.unwrap());
+    assert!(ready().await.unwrap());
+    available.set(true);
+    lane_record.pid = Some(43);
+    lane.builder_put(&lane_record).await.unwrap();
+    assert!(!baseline().await.unwrap());
+    assert!(ready().await.unwrap());
+    lane_record.pid = Some(41);
+    lane.builder_put(&lane_record).await.unwrap();
     assert!(baseline().await.unwrap());
     let mut outgoing = bridge_record.clone();
     let slot = outgoing.bridge.as_mut().unwrap();

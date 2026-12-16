@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 const CASE: &str = "deploy_deadline::expiry_releases_privileged_lock_and_pipes";
 const ROLE: &str = "HGL_TEST_DEADLINE_ROLE";
+const BINARY: &str = "usr/local/bin/hgl-ai";
 
 fn launcher() {
     let mut conn = UnixStream::connect("control").unwrap();
@@ -39,7 +40,15 @@ fn deploy() {
     let cmd = Cmd::new("./fixture")
         .args(["--exact", CASE, "--nocapture"])
         .env(ROLE, "launcher");
-    let out = sys::run_deadline_fixture(cmd, Instant::now() + Duration::from_secs(5)).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let out = if std::env::var("HGL_TEST_VERB").unwrap() == "install" {
+        let binary = File::open(BINARY).unwrap();
+        binary.try_lock().unwrap();
+        sys::run_reserved_fixture(cmd, binary, end)
+    } else {
+        sys::run_deadline_fixture(cmd, end)
+    }
+    .unwrap();
     assert_eq!(fs::read("result/ready").unwrap(), b"r");
     assert!(out.timed_out && !out.ok());
     eprintln!("UID 1 timed out after the UID 0 helper acquired the lock and retained both pipes");
@@ -87,6 +96,19 @@ fn check_dispatch() {
         }
         eprintln!("{verb}: pipe, null and disconnected socket refused before lock");
     }
+    for input in [
+        Stdio::null(),
+        Stdio::piped(),
+        File::open(HELPER).unwrap().into(),
+    ] {
+        let reply = Command::new(HELPER)
+            .args(["--reserved", "install"])
+            .stdin(input)
+            .output()
+            .unwrap();
+        assert_eq!(reply.stderr, b"deploy: executable reservation required\n");
+        assert!(!std::path::Path::new("attempted").exists());
+    }
     for verb in ["install", "rollback"] {
         let reply = Command::new(HELPER)
             .args(["--supervised", verb])
@@ -129,7 +151,7 @@ fn mapped_root() {
         assert_eq!(reply.stdout, b"quick\n");
     }
     fs::remove_file("quick").unwrap();
-    for verb in ["status", "check"] {
+    for verb in ["status", "check", "install"] {
         expires(&listener, verb);
     }
 }
@@ -146,15 +168,22 @@ fn expires(listener: &UnixListener, verb: &str) {
             "--nocapture",
         ])
         .env(ROLE, "deploy")
+        .env("HGL_TEST_VERB", verb)
         .spawn()
         .unwrap();
     let (mut conn, _) = listener.accept().unwrap();
     let peer = rustix::net::sockopt::socket_peercred(&conn).unwrap();
     assert_eq!(peer.uid.as_raw(), 1);
     let input = receive_input(&conn);
+    let reserved = verb == "install";
+    let mode = if reserved {
+        "--reserved"
+    } else {
+        "--supervised"
+    };
     let mut helper = Command::new(HELPER)
         .process_group(peer.pid.as_raw_pid())
-        .args(["--supervised", verb])
+        .args([mode, verb])
         .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -164,8 +193,11 @@ fn expires(listener: &UnixListener, verb: &str) {
     let mut err = BufReader::new(helper.stderr.take().unwrap());
     let mut line = String::new();
     out.read_line(&mut line).unwrap();
-    err.read_line(&mut line).unwrap();
-    assert_eq!(line, "locked\ndeploy: supervised\n");
+    assert_eq!(line, "locked\n");
+    if !reserved {
+        err.read_line(&mut line).unwrap();
+        assert_eq!(line, "locked\ndeploy: supervised\n");
+    }
     err.read_line(&mut line).unwrap();
     assert!(line.ends_with("retained\n"));
     let lock = File::open("var/lib/hgl-ai-deploy/private").unwrap();
@@ -175,7 +207,22 @@ fn expires(listener: &UnixListener, verb: &str) {
     let (complete, _) = listener.accept().unwrap();
     assert_eq!(conn.read(&mut [0]).unwrap(), 0);
     // Exit of the unprivileged launcher alone is insufficient.
-    assert_eq!(helper.wait().unwrap().code(), Some(124));
+    if reserved {
+        // The unprivileged caller expired, its launcher is gone and the
+        // privileged install has not yet committed. Only D2 still owns it.
+        let current = File::open(BINARY).unwrap();
+        assert!(matches!(
+            current.try_lock_shared(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        fs::write("hold", "release\n").unwrap();
+        assert_eq!(helper.wait().unwrap().code(), Some(9));
+        current.try_lock_shared().unwrap();
+        eprintln!("install: reservation survived launcher expiry until privileged exit");
+    } else {
+        assert_eq!(helper.wait().unwrap().code(), Some(124));
+    }
     assert_eq!(out.read_to_string(&mut line).unwrap(), 0);
     assert_eq!(err.read_to_string(&mut line).unwrap(), 0);
     lock.try_lock().unwrap();
@@ -204,7 +251,9 @@ fn expiry_releases_privileged_lock_and_pipes() {
         .args(["unshare", "sh", "-ec", r#"
             chmod 0711 .
             chmod 0755 fixture
-            mkdir -p usr/local/sbin usr/local/libexec var/lib/hgl-ai-deploy/private result
+            mkdir -p usr/local/bin usr/local/sbin usr/local/libexec var/lib/hgl-ai-deploy/private result
+            touch usr/local/bin/hgl-ai
+            chmod 0755 usr/local/bin/hgl-ai
             chmod 0700 var/lib/hgl-ai-deploy/private
             chown 1 result
             trap 'chown -R 0 result' EXIT

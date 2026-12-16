@@ -943,14 +943,13 @@ pub(crate) fn lock_file(path: &Path) -> Result<BridgeInstallGuard> {
 /// Reserve the current generation of both A/B services across accounts.
 /// D2 replaces the executable by rename. The automatic handovers then open
 /// the new inode, even while D2 is still verifying the installed set.
-pub(crate) fn reserve_handover(sys: &dyn System) -> Result<Option<BridgeInstallGuard>> {
+/// Ownership moves into sudo stdin. Never explicitly unlock this open file
+/// description. Its last close, including any privileged copies, releases it.
+pub(crate) fn reserve_handover(sys: &dyn System) -> Result<Option<std::fs::File>> {
     let path = &sys.env().exe;
     let file = std::fs::File::open(path).map_err(io_at(path))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(BridgeInstallGuard {
-            exclusive: file,
-            generation: None,
-        })),
+        Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(io_at(path)(e)),
     }

@@ -260,7 +260,14 @@ async fn a_full_legacy_cas_stops_and_alerts_before_work_on_jetstream() {
     let sys = Fake::new(d.path(), Os::Linux);
     let mut f = fixture(&sys, Scenario::default());
     let headers = b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: 0\r\n\r\n";
-    fill(&mut f.record, hgl_ai_bus::MAX_VALUE_BYTES - headers.len());
+    // No per-ID savings to rely on. Include an older intent with no
+    // remaining delivery proof and preserve its ID through the stop.
+    f.record.pending = Some(MAIN.into());
+    f.record.unconfirmed.insert(NEXT.into());
+    f.record.failed.insert(MAIN.into(), String::new());
+    let remaining =
+        hgl_ai_bus::MAX_VALUE_BYTES - headers.len() - serde_json::to_vec(&f.record).unwrap().len();
+    f.record.failed.insert(MAIN.into(), "x".repeat(remaining));
     let legacy = serde_json::to_vec(&f.record).unwrap();
     let rev = store.update(DEPLOY_KEY, legacy.into(), 0).await.unwrap();
     let (record, revision) = bus.deploy_record().await.unwrap();
@@ -284,6 +291,7 @@ async fn a_full_legacy_cas_stops_and_alerts_before_work_on_jetstream() {
     assert!(saved.reason.as_deref().unwrap().contains("history full"));
     assert!(saved.pending.is_none());
     assert!(saved.failed == f.record.failed);
+    f.record.unconfirmed.insert(MAIN.into());
     assert!(saved.unconfirmed == f.record.unconfirmed);
     assert_eq!(rev, revision + 2);
     assert!(sys.runs().is_empty());
@@ -293,4 +301,65 @@ async fn a_full_legacy_cas_stops_and_alerts_before_work_on_jetstream() {
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&alert.payload).contains("history full"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_released_manual_handover_still_blocks_before_heartbeat_publication() {
+    for service in [Service::Builder, Service::Bridge] {
+        let d = tempfile::tempdir().unwrap();
+        let sys = Fake::new(d.path(), Os::Linux);
+        let mut f = fixture(&sys, Scenario::default());
+        let manager = crate::service::lock_install(&sys, service)
+            .unwrap()
+            .unwrap();
+        let set = |value: &str| {
+            sys.system_files
+                .borrow_mut()
+                .insert(standby_events(service), value.into());
+        };
+        set("populated 1\n");
+        drop(manager);
+        assert!(crate::service::reserve_handover(&sys).unwrap().is_some());
+        // The incumbent still looks healthy. There is no outgoing beat.
+        assert!(!f.hub.standby_busy);
+        for value in ["populated 1\n", "unknown\n"] {
+            set(value);
+            f.round().await.unwrap();
+            assert_eq!(f.record.state, State::Idle);
+            assert_eq!(f.record.installed.as_deref(), Some(BASE));
+            assert!(f.record.failed.is_empty());
+            assert!(!sys.runs().iter().any(|s| s.ends_with(" install")));
+        }
+        set("populated 0\n");
+        f.round().await.unwrap();
+        assert_eq!(f.record.installed.as_deref(), Some(MAIN));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_privileged_install_keeps_its_intent_until_release_or_switch() {
+    let d = tempfile::tempdir().unwrap();
+    let sys = Fake::new(d.path(), Os::Linux);
+    let mut f = fixture(&sys, Scenario::default());
+    f.record.work = Some(MAIN.into());
+    f.record.prior = Some(BASE.into());
+    f.record.state = State::Installing;
+    let reservation = crate::service::reserve_handover(&sys).unwrap().unwrap();
+    let helper = reservation.try_clone().unwrap();
+    drop(reservation);
+    f.recover().await.unwrap();
+    f.round().await.unwrap();
+    assert_eq!(f.record.state, State::Installing);
+    assert!(f.record.failed.is_empty());
+    assert!(sys.runs().is_empty());
+    assert!(crate::service::lock_install(&sys, Service::Bridge).is_err());
+    f.local.install(helper.try_clone().unwrap());
+    assert!(f.local.install_in_flight().unwrap());
+    let replacement = d.path().join("successor");
+    sys.write(&replacement, b"successor", 0o755).unwrap();
+    sys.rename(&replacement, &sys.env().exe).unwrap();
+    f.recover().await.unwrap();
+    assert_eq!(f.record.state, State::Idle);
+    assert_eq!(f.record.installed.as_deref(), Some(MAIN));
+    drop(helper);
 }

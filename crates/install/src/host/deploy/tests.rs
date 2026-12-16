@@ -65,11 +65,11 @@ impl Journal for Memory {
         }
         Ok(())
     }
-    async fn daemons(&self, sha: &str, _: i64, check: DeployCheck) -> Result<bool> {
+    async fn daemons(&self, sha: &str, _: i64, check: DeployCheck<'_>) -> Result<bool> {
         self.observed.borrow_mut().push(sha.into());
         Ok(!self.unhealthy
             && match check {
-                DeployCheck::Baseline => !self.standby_busy,
+                DeployCheck::Baseline(free) => !self.standby_busy && free(41, 42),
                 DeployCheck::Verify => !self.failed_restore || sha != BASE,
             })
     }
@@ -211,7 +211,10 @@ fn reply(
         "/usr/bin/sudo" => {
             assert_eq!(&args[..2], ["-n", "/usr/local/sbin/hgl-ai-deploy"]);
             let verb = args.last().unwrap().as_str();
-            if cmd.deadline.is_some() {
+            if verb == "install" {
+                assert!(cmd.deadline.is_some());
+                assert_eq!(&args[2..], ["--reserved", "install"]);
+            } else if cmd.deadline.is_some() {
                 assert_eq!(&args[2..], ["--supervised", verb]);
                 assert!(matches!(verb, "status" | "check"));
             } else {
@@ -285,8 +288,27 @@ fn reply(
     }
 }
 
+fn standby_events(service: Service) -> PathBuf {
+    PathBuf::from("/sys/fs/cgroup/app.slice")
+        .join(crate::service::Slot::B.name(service))
+        .join("cgroup.events")
+}
+
 fn fixture(sys: &Fake, s: Scenario) -> Deployer<'_, Memory> {
     sys.write(&sys.env().exe, b"baseline", 0o755).unwrap();
+    for (pid, service) in [(41, Service::Builder), (42, Service::Bridge)] {
+        let name = service.unit();
+        let mut files = sys.system_files.borrow_mut();
+        files.insert(
+            format!("/proc/{pid}/cgroup").into(),
+            format!("0::/app.slice/{name}\n"),
+        );
+        files.insert(
+            format!("/sys/fs/cgroup/app.slice/{name}/cgroup.events").into(),
+            "populated 1\n".into(),
+        );
+        files.insert(standby_events(service), "populated 0\n".into());
+    }
     let local = Local {
         sys,
         stage: sys.root.join("stage"),
@@ -523,11 +545,10 @@ async fn restart_after_each_file_switch_only_verifies_the_active_set() {
         f.record.prior = Some(BASE.into());
         f.record.state = State::Installing;
         let reservation = crate::service::reserve_handover(&sys).unwrap().unwrap();
-        f.local.apply(Verb::Install);
-        drop(reservation);
+        f.local.install(reservation);
         if rollback {
             f.record.state = State::RollingBack;
-            f.local.apply(Verb::Rollback);
+            f.local.rollback();
         }
         f.recover().await.unwrap();
         assert_eq!(

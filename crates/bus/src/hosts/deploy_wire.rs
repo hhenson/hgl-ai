@@ -1,78 +1,64 @@
-//! An old Idle record may already fill the broker's payload including CAS
-//! headers. Keep the operator-facing state and reasons in plain JSON. Only
-//! the two unbounded collections need denser IDs to make room for a stop.
-//! Distinct field names make a reader without this support fail closed.
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use hgl_ai_proto::host::DeployRecord;
-use serde_json::Value;
+//! The old Idle revision can fill the entire broker payload. For a capacity
+//! stop, encode the fixed state and reason as one tag and omit the cleared
+//! transaction fields. This saves a fixed amount even with one huge reason.
+//! Admission continues to measure the expanded record.
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{BusError, MAX_VALUE_BYTES, Result, nats};
+use hgl_ai_proto::host::{DEPLOY_HISTORY_FULL, DeployRecord, DeployState};
 
-const LIMIT: usize = MAX_VALUE_BYTES - 4096;
+use crate::{Result, nats};
 
-fn pack(id: &str) -> Result<String> {
-    hgl_ai_proto::check_head(id)?;
-    Ok(URL_SAFE_NO_PAD.encode(hex::decode(id).map_err(|e| nats("packing deploy ID", e))?))
-}
-
-fn unpack(id: &str) -> Option<String> {
-    let bytes = URL_SAFE_NO_PAD.decode(id).ok()?;
-    (bytes.len() == 20).then(|| hex::encode(bytes))
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Stop {
+    BrokenFull(
+        Option<String>, // installed
+        String,         // last round
+        i64,            // since_us
+        Option<String>, // pending alert
+        BTreeMap<String, String>,
+        BTreeSet<String>,
+    ),
 }
 
 pub(super) fn encode(record: &DeployRecord) -> Result<Vec<u8>> {
-    let plain = serde_json::to_vec(record).map_err(|e| nats("encoding deploy record", e))?;
-    if plain.len() <= LIMIT {
-        return Ok(plain);
+    if record.state == DeployState::Broken
+        && record.reason.as_deref() == Some(DEPLOY_HISTORY_FULL)
+        && record.work.is_none()
+        && record.prior.is_none()
+        && record.seconds.is_empty()
+    {
+        serde_json::to_vec(&Stop::BrokenFull(
+            record.installed.clone(),
+            record.last_round.clone(),
+            record.since_us,
+            record.pending.clone(),
+            record.failed.clone(),
+            record.unconfirmed.clone(),
+        ))
+    } else {
+        serde_json::to_vec(record)
     }
-    let mut value = serde_json::to_value(record).map_err(|e| nats("packing deploy record", e))?;
-    let fields = value.as_object_mut().expect("deploy record is an object");
-    fields.remove("failed");
-    fields.remove("unconfirmed");
-    let mut failed = serde_json::Map::new();
-    for (id, why) in &record.failed {
-        failed.insert(pack(id)?, Value::String(why.clone()));
-    }
-    let unconfirmed = record
-        .unconfirmed
-        .iter()
-        .map(|id| pack(id).map(Value::String))
-        .collect::<Result<Vec<_>>>()?;
-    fields.insert("failed_b64".into(), Value::Object(failed));
-    fields.insert("unconfirmed_b64".into(), Value::Array(unconfirmed));
-    let bytes = serde_json::to_vec(&value).map_err(|e| nats("packing deploy record", e))?;
-    if bytes.len() > LIMIT {
-        return Err(BusError::Nats(
-            "deploy history exceeds reserved capacity".into(),
-        ));
-    }
-    Ok(bytes)
+    .map_err(|e| nats("encoding deploy record", e))
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Option<DeployRecord> {
-    let mut value: Value = serde_json::from_slice(bytes).ok()?;
-    let fields = value.as_object_mut()?;
-    if fields.contains_key("failed_b64") || fields.contains_key("unconfirmed_b64") {
-        if fields.contains_key("failed") || fields.contains_key("unconfirmed") {
-            return None;
-        }
-        let Value::Object(packed) = fields.remove("failed_b64")? else {
-            return None;
-        };
-        let mut failed = serde_json::Map::new();
-        for (id, reason) in packed {
-            failed.insert(unpack(&id)?, reason);
-        }
-        let ids = fields.remove("unconfirmed_b64")?;
-        let unconfirmed = ids
-            .as_array()?
-            .iter()
-            .map(|id| unpack(id.as_str()?).map(Value::String))
-            .collect::<Option<Vec<_>>>()?;
-        fields.insert("failed".into(), Value::Object(failed));
-        fields.insert("unconfirmed".into(), Value::Array(unconfirmed));
+    if let Ok(Stop::BrokenFull(installed, last_round, since_us, pending, failed, unconfirmed)) =
+        serde_json::from_slice(bytes)
+    {
+        return Some(DeployRecord {
+            installed,
+            last_round,
+            since_us,
+            pending,
+            failed,
+            unconfirmed,
+            state: DeployState::Broken,
+            reason: Some(DEPLOY_HISTORY_FULL.into()),
+            ..Default::default()
+        });
     }
-    serde_json::from_value(value).ok()
+    serde_json::from_slice(bytes).ok()
 }
 
 #[cfg(test)]
@@ -80,18 +66,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_partial_or_mixed_history_never_reads_as_empty() {
-        let mut record = serde_json::to_value(DeployRecord::default()).unwrap();
-        record["failed_b64"] = serde_json::json!({});
-        record["unconfirmed_b64"] = serde_json::json!([]);
-        let read = |v: &Value| decode(&serde_json::to_vec(v).unwrap());
-        assert!(read(&record).is_none());
-        record.as_object_mut().unwrap().remove("failed");
-        record.as_object_mut().unwrap().remove("unconfirmed");
-        assert_eq!(read(&record), Some(DeployRecord::default()));
-        record["failed_b64"]["AA"] = "truncated ID".into();
-        assert!(read(&record).is_none());
-        record.as_object_mut().unwrap().remove("failed_b64");
-        assert!(read(&record).is_none());
+    fn even_the_shortest_legacy_envelope_funds_the_stop_and_widest_cas_header() {
+        // Exclude installed and history contents, unchanged in both encodings.
+        // Legacy unconfirmed was optional. Charge a full new alert even if
+        // the old one also moved from pending to unconfirmed (+5 bytes).
+        let shortest = br#"{"installed":null,"last_round":"","state":"idle","work":null,"prior":null,"failed":{},"seconds":{},"since_us":0,"pending":null,"reason":null}"#;
+        let mut stop = DeployRecord {
+            last_round: "20261205T041100Z".into(),
+            since_us: i64::MIN,
+            state: DeployState::Broken,
+            reason: Some(DEPLOY_HISTORY_FULL.into()),
+            pending: Some("b".repeat(40)),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let raw = encode(&stop).unwrap();
+            assert!(raw.len() + 5 + 19 <= shortest.len());
+            assert_eq!(decode(&raw).as_ref(), Some(&stop));
+            if let Some(id) = stop.pending.take() {
+                stop.unconfirmed.insert(id);
+            }
+        }
+        assert!(decode(br#"{"broken_full":[null]}"#).is_none());
     }
 }

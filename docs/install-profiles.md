@@ -181,7 +181,8 @@ sudo packaging/hub-deploy/install.sh verify
 2. Verify checks the protected paths, negative write tests, unit, policy
    and deploy login's noninteractive status. Inspect the printed sudo list
    for exactly the four helper verbs. Only `status` and `check` also accept
-   the literal `--supervised` prefix. Compare the installed stamp with the
+   the literal `--supervised` prefix. Only `install` also accepts
+   `--reserved`. Compare the installed stamp with the
    known live commit. On failure keep deployment off, correct the bootstrap
    or restore the saved files as root and recheck with `visudo -c`.
 3. Before enabling the unit, provision D3's private Rust toolchain,
@@ -197,12 +198,23 @@ with null input. Closing the socket stops the namespace and releases the lock.
 
 `install.sh verify` holds the lock and sends pipe input through sudo for
 both supervised forms. Each must refuse the missing socket before reporting
-busy. After releasing the lock it checks ordinary status and runs the installed
+busy. Under that same lock, `--reserved install` must refuse null input
+and reach busy with the locked executable on stdin. After releasing the
+lock it checks ordinary status and runs the installed
 `hgl-ai host verify-deploy` as the deploy login. That read-only probe requires
 the supervision marker and clean status through the daemon's native runner.
 It needs no hub credential and never repairs debt. If sudo intercepts stdin
 (for example, for input logging), keep deployment off. Rehearse expiry,
 pipe closure and lock reacquisition on the isolated host before enabling.
+
+D3 passes its exclusively locked executable through sudo stdin to
+`--reserved install`. The helper checks the inode and lock, then keeps
+the descriptor open even if the caller expires. In the isolated installed
+policy rehearsal, pause the helper before rename and let the caller time
+out. Check that both handovers remain blocked and the record remains
+`installing`. Resume the helper. Check that a shared lock succeeds after
+helper exit or on the new inode after rename, then verify journal recovery.
+Leave deployment off if the descriptor is replaced or lost.
 
 D3 alone selects Forge main. Run `sudo -n /usr/local/sbin/hgl-ai-deploy VERB`.
 `status` reports `installed SHORT`, `previous SHORT` (initially `none`),
@@ -269,6 +281,11 @@ when replacing either key.
   and reopen the path after D2 replaces the file by rename. Direct systemd
   changes and other copies of the executable bypass this coordination.
   Stop deployment before using them.
+* Keep each pair in one systemd user slice on cgroup v2. From the deploy
+  login verify read access to the signed PIDs' `/proc/PID/cgroup` and both
+  slots' `cgroup.events` under `/sys/fs/cgroup`. Check the old PID before
+  the successor's first heartbeat. If both groups are populated, even
+  after the manual handover command returns, the next deploy must defer.
 * Bootstrap stamped signing builds on the builder and bridge. In scratch,
   verify fresh signed readiness for the installed commit, the successor
   and the restored commit after rollback. Repeat after key or policy
@@ -311,11 +328,11 @@ system bus start timestamps and running states.
    `broken` and alerts the controller. Keep the unit off while reconciling
    unconfirmed alerts. Archive the record before clearing reconciled IDs
    or shortening failure descriptions. Preserve every failed commit and
-   its cause. For legacy records within 4 KiB of the limit the writer
-   saves space by encoding the 20-byte IDs in `failed_b64` and
-   `unconfirmed_b64` as unpadded URL-safe Base64. The typed reader restores
-   full hex IDs. Older readers refuse this form. If space is still
-   insufficient, leave deployment off.
+   its cause. A capacity stop uses the JSON tag `broken_full` with an
+   array of installed commit, last round, start microseconds, pending ID,
+   failed map and unconfirmed IDs. The typed reader restores `broken`
+   with the history-full reason. Older readers refuse this form. If
+   space is still insufficient, leave deployment off.
 
 ### Auto-land: owner setup
 

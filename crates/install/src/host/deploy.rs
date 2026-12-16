@@ -14,7 +14,7 @@ use hgl_ai_proto::{Kind, Note, Seat, host::DEPLOY_SCHEDULE};
 
 use crate::{Os, Result, System, io_at, other, service::Service};
 pub use local::verify_helper;
-use local::{Inspection, Local, Status, Verb};
+use local::{Inspection, Local, Status};
 
 use hgl_ai_proto::host::{DeployRecord as Record, DeployState as State};
 
@@ -23,7 +23,7 @@ trait Journal {
     async fn save(&mut self, record: &Record) -> Result<()>;
     async fn delivered(&self, id: &str) -> Result<bool>;
     async fn alert(&self, id: &str, body: &str) -> Result<()>;
-    async fn daemons(&self, sha: &str, since_us: i64, check: DeployCheck) -> Result<bool>;
+    async fn daemons(&self, sha: &str, since_us: i64, check: DeployCheck<'_>) -> Result<bool>;
 }
 
 struct Hub<'a> {
@@ -61,7 +61,7 @@ impl Journal for Hub<'_> {
         }
         Ok(())
     }
-    async fn daemons(&self, sha: &str, since_us: i64, check: DeployCheck) -> Result<bool> {
+    async fn daemons(&self, sha: &str, since_us: i64, check: DeployCheck<'_>) -> Result<bool> {
         Ok(self
             .bus
             .deploy_daemons(self.host, sha, since_us, self.services, check)

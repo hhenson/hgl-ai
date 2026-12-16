@@ -412,7 +412,10 @@ installed builder and bridge against their pinned identities and waits
 for both standby slots to be free. This includes outgoing work on every
 lane signed by the builder unit. The bridge signs with an isolated service
 key. The deployer reserves both pairs, saves install intent and checks
-again before the final Forge read and switch. An occupied standby defers
+again before the final Forge read and switch. It checks both Linux unit
+pairs directly using the signed process IDs, even before a handover
+appears in the heartbeats. The installer inherits the reservation, so
+a caller timeout cannot release it during the switch. An occupied standby defers
 the commit to a later tick without recording a failure.
 After installation the daemons restart themselves. Outgoing
 processes can finish their work while the deployer verifies the successors.

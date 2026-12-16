@@ -17,10 +17,9 @@ pub(super) struct Local<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Verb {
+enum Verb {
     Status,
     Check,
-    Install,
     Rollback,
 }
 
@@ -322,7 +321,6 @@ impl Local<'_> {
         let arg = match verb {
             Verb::Status => "status",
             Verb::Check => "check",
-            Verb::Install => "install",
             Verb::Rollback => "rollback",
         };
         let cmd = Cmd::new("/usr/bin/sudo").args(["-n", "/usr/local/sbin/hgl-ai-deploy"]);
@@ -386,9 +384,36 @@ impl Local<'_> {
         Err(other("check refused"))
     }
 
-    pub fn apply(&self, verb: Verb) {
-        // The next status distinguishes a failure before or after the switch.
-        let _ = command(self.sys, Self::helper(verb, None));
+    pub fn rollback(&self) {
+        let _ = command(self.sys, Self::helper(Verb::Rollback, None));
+    }
+
+    pub fn install(&self, reservation: std::fs::File) {
+        let cmd = Cmd::new("/usr/bin/sudo")
+            .args([
+                "-n",
+                "/usr/local/sbin/hgl-ai-deploy",
+                "--reserved",
+                "install",
+            ])
+            .bounded_output(LIMIT as u64)
+            .finish_by((Instant::now() + Duration::from_secs(600)).into_std());
+        let _ = self.sys.run_reserved(&cmd, reservation);
+    }
+
+    // A pre-switch helper may still be waiting to enter D2. Do not treat
+    // the old journal as conclusive until its reservation has gone away.
+    pub fn install_in_flight(&self) -> Result<bool> {
+        let path = &self.sys.env().exe;
+        let file = std::fs::File::open(path).map_err(io_at(path))?;
+        match file.try_lock_shared() {
+            Ok(()) => {
+                file.unlock().map_err(io_at(path))?;
+                Ok(false)
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(std::fs::TryLockError::Error(e)) => Err(io_at(path)(e)),
+        }
     }
 
     /// Atomic rename changes the executable's ctime. A service can already
@@ -403,6 +428,47 @@ impl Local<'_> {
         chrono::DateTime::parse_from_str(stamp.trim(), "%Y-%m-%d %H:%M:%S%.f %z")
             .map(|t| t.timestamp_micros())
             .map_err(|_| other("invalid executable change time"))
+    }
+
+    // A manual handover releases the manager lock before the successor's
+    // first heartbeat. Check both actual cgroups even if all signed records
+    // still describe the incumbent. A/B share a slice in the user manager.
+    pub fn standby_free(&self, service: Service, pid: u32) -> bool {
+        use crate::service::Slot;
+        let Ok(membership) = self
+            .sys
+            .read_to_string(&PathBuf::from(format!("/proc/{pid}/cgroup")))
+        else {
+            return false;
+        };
+        let Some(relative) = membership
+            .lines()
+            .find_map(|line| line.strip_prefix("0::/"))
+        else {
+            return false;
+        };
+        if relative
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return false;
+        }
+        let path = Path::new("/sys/fs/cgroup").join(relative);
+        let Some(slot) = [Slot::A, Slot::B]
+            .into_iter()
+            .find(|slot| path.ends_with(slot.name(service)))
+        else {
+            return false;
+        };
+        let other = path.with_file_name(slot.other().name(service));
+        let free = match self.sys.read_to_string(&other.join("cgroup.events")) {
+            Ok(events) => events.lines().any(|line| line == "populated 0"),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        free && self
+            .sys
+            .read_to_string(&path.join("cgroup.events"))
+            .is_ok_and(|events| events.lines().any(|line| line == "populated 1"))
     }
 
     // Read-only system bus properties. A start timestamp survives process

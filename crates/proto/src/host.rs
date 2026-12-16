@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub const BUCKET: &str = "HGL_MANAGEMENT";
 pub const ORDERS: &str = "HGL_ORDERS";
 pub const DEPLOY_KEY: &str = "deploy";
+pub const DEPLOY_HISTORY_FULL: &str = "deploy history full, operator required";
 pub const DEPLOY_SCHEDULE: &str = "hub-deploy";
 
 pub fn record(label: &str) -> String {

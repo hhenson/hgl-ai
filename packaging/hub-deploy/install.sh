@@ -62,6 +62,7 @@ sudoers() {
         printf '%s ALL=(root) NOPASSWD: NOSETENV: %s %s' "$deploy_user" "$helper" "$verb"
         case $verb in
             status|check) printf ', %s --supervised %s' "$helper" "$verb" ;;
+            install) printf ', %s --reserved install' "$helper" ;;
         esac
         printf '\n'
     done
@@ -87,6 +88,17 @@ verify_supervision() (
         [ "$rc" = 1 ] && [ "$reply" = 'deploy: cancellation socket required' ] ||
             die "supervised $verb did not refuse pipe input before locking"
     done
+    rc=0
+    reply=$(as_deploy /usr/bin/sudo -n "$helper" --reserved install </dev/null 2>&1) || rc=$?
+    [ "$rc" = 1 ] && [ "$reply" = 'deploy: executable reservation required' ] ||
+        die 'reserved install did not refuse missing executable before locking'
+    # A real reservation must pass sudo intact, then fail at our D2 lock.
+    exec 8< "$binary"
+    /usr/bin/flock -xn 8 || die 'handover in progress'
+    rc=0
+    reply=$(as_deploy /usr/bin/sudo -n "$helper" --reserved install <&8 8<&- 2>&1) || rc=$?
+    [ "$rc" = 1 ] && [ "$reply" = 'deploy: busy' ] ||
+        die 'sudo did not preserve the executable reservation'
 )
 
 service_unit() {

@@ -2,11 +2,23 @@
 # The mode travels in argv independently of sudo's treatment of stdin.
 case $# in
     1) case $1 in check|install|rollback|status) ;; *) exit 2 ;; esac ;;
-    2) [ "$1" = --supervised ] || exit 2
-       case $2 in check|status) ;; *) exit 2 ;; esac ;;
+    2) case "$1 $2" in
+           '--supervised check'|'--supervised status'|'--reserved install') ;;
+           *) exit 2 ;;
+       esac ;;
     *) exit 2 ;;
 esac
 . /usr/local/libexec/hgl-ai-deploy-common.sh
+
+# D3 passes the locked generation itself. A pipe, a different inode or
+# an independently reopened descriptor cannot carry that reservation.
+# Keep the same open file description across a caller timeout, including
+# in mv if the helper exits during the switch. Never read from it.
+if [ "$1" = --reserved ]; then
+    [ /dev/stdin -ef "$binary" ] && /usr/bin/flock -xn 0 || die 'executable reservation required'
+    exec 8<&0 </dev/null
+    shift
+fi
 
 # Only recovery status and debt repair have a cancellation socket. The
 # deploy UID cannot kill a root process. Use a privileged PID 1 to supervise

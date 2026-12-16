@@ -46,7 +46,7 @@ impl Slot {
     }
 
     /// `hgl-ai-<short>.service` or `hgl-ai-<short>-next.service`.
-    pub(super) fn name(self, s: Service) -> String {
+    pub(crate) fn name(self, s: Service) -> String {
         match self {
             Self::A => s.unit(),
             Self::B => format!("hgl-ai-{}-next.service", s.short()),

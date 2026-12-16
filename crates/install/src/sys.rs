@@ -395,6 +395,8 @@ pub trait System {
     }
     /// Run a command that changes the host.
     fn run(&self, cmd: &Cmd) -> io::Result<Output>;
+    /// Transfer an open, locked executable to the D2 install command.
+    fn run_reserved(&self, cmd: &Cmd, reservation: std::fs::File) -> io::Result<Output>;
     /// Ask the person at the terminal; `false` without one.
     fn confirm(&self, _question: &str) -> bool {
         false
@@ -518,6 +520,9 @@ impl System for RealSystem {
     }
     fn run(&self, cmd: &Cmd) -> io::Result<Output> {
         run_command(cmd)
+    }
+    fn run_reserved(&self, cmd: &Cmd, reservation: std::fs::File) -> io::Result<Output> {
+        run_reserved(cmd, reservation)
     }
     fn confirm(&self, question: &str) -> bool {
         use std::io::{BufRead as _, IsTerminal as _, Write as _};
@@ -691,6 +696,9 @@ impl System for DryRun<'_> {
     }
     fn can_read(&self, p: &Path) -> bool {
         self.inner.can_read(p)
+    }
+    fn run_reserved(&self, cmd: &Cmd, _: std::fs::File) -> io::Result<Output> {
+        self.run(cmd)
     }
     fn run(&self, cmd: &Cmd) -> io::Result<Output> {
         self.say(&format!("would run: {cmd}"));
@@ -939,7 +947,7 @@ fn run_command(cmd: &Cmd) -> io::Result<Output> {
     if Instant::now() >= deadline {
         return Ok(Output::expired());
     }
-    // Only deployment recovery uses a hard deadline. The caller owns
+    // For recovery the caller owns
     // the peer until return, even if the worker is stuck inside spawn or
     // reap. Its close cancels the privileged helper across the sudo boundary.
     #[cfg(target_os = "linux")]
@@ -953,6 +961,28 @@ fn run_command(cmd: &Cmd) -> io::Result<Output> {
     #[cfg(not(target_os = "linux"))]
     let input = None;
 
+    run_until(cmd, input, deadline)
+}
+
+fn run_reserved(cmd: &Cmd, reservation: std::fs::File) -> io::Result<Output> {
+    let deadline = cmd
+        .deadline
+        .ok_or_else(|| io::Error::other("missing install deadline"))?;
+    // An expired caller cannot infer that sudo or the root helper stopped.
+    // The open file description stays locked in every surviving copy.
+    run_until(cmd, Some(reservation.into()), deadline)
+}
+
+#[cfg(feature = "integration-tests")]
+pub fn run_reserved_fixture(
+    cmd: Cmd,
+    reservation: std::fs::File,
+    deadline: Instant,
+) -> io::Result<Output> {
+    run_reserved(&cmd.finish_by(deadline), reservation)
+}
+
+fn run_until(cmd: &Cmd, input: Option<Stdio>, deadline: Instant) -> io::Result<Output> {
     // Neither spawn nor reaping a killed child has a bounded OS wait.
     // Keep ownership with the worker even when the caller must return.
     let (tx, rx) = mpsc::channel();
@@ -1607,6 +1637,11 @@ pub(crate) mod fake {
             } else {
                 self.readable.borrow().contains(p)
             }
+        }
+        fn run_reserved(&self, cmd: &Cmd, reservation: std::fs::File) -> io::Result<Output> {
+            let result = self.run(cmd);
+            drop(reservation);
+            result
         }
         fn run(&self, cmd: &Cmd) -> io::Result<Output> {
             self.cmds.borrow_mut().push((true, cmd.clone()));
