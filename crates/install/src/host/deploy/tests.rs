@@ -192,8 +192,15 @@ fn reply(
         }
         "/usr/bin/sudo" => {
             assert_eq!(&args[..2], ["-n", "/usr/local/sbin/hgl-ai-deploy"]);
-            assert_eq!(args.len(), 3);
-            match args[2].as_str() {
+            let verb = args.last().unwrap().as_str();
+            if cmd.deadline.is_some() {
+                assert_eq!(&args[2..], ["--supervised", verb]);
+                assert!(matches!(verb, "status" | "check"));
+            } else {
+                assert_eq!(&args[2..], [verb]);
+                assert_ne!(verb, "status");
+            }
+            match verb {
                 "status" => {
                     if s.busy.get() > 0
                         && (!s.after_rollback || (switched.get() && !installed.get()))
@@ -608,6 +615,38 @@ async fn busy_status_can_clear_before_or_after_rollback_but_has_a_limit() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn rollout_only_accepts_a_supervised_clean_status_and_never_repairs() {
+    let d = tempfile::tempdir().unwrap();
+    let sys = Fake::new(d.path(), Os::Linux);
+    for (supervised, owed) in [(false, false), (true, true), (true, false)] {
+        sys.on(move |cmd| {
+            assert_eq!(cmd.program, "/usr/bin/sudo");
+            assert_eq!(
+                cmd.args,
+                [
+                    "-n",
+                    "/usr/local/sbin/hgl-ai-deploy",
+                    "--supervised",
+                    "status"
+                ]
+            );
+            assert!(cmd.deadline.is_some());
+            let mut out =
+                Output::success("installed 111111111111\nprevious none\nartifact hgl-ai\n");
+            if supervised {
+                out.stderr = "deploy: supervised\n".into();
+            }
+            if owed {
+                out.code = Some(1);
+                out.stderr.push_str("deploy: grants-owed, retry check\n");
+            }
+            out
+        });
+        assert_eq!(verify_helper(&sys).is_ok(), supervised && !owed);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn unguarded_helper_status_cannot_authorize_recovery() {
     let d = tempfile::tempdir().unwrap();
     let sys = Fake::new(d.path(), Os::Linux);
@@ -638,7 +677,7 @@ async fn inspection_shares_one_deadline_even_when_a_child_consumes_the_balance()
                 _ => panic!("helper after deadline"),
             };
             assert_eq!(
-                cmd.args[2],
+                cmd.args[3],
                 if phase == "check" { "check" } else { "status" }
             );
             let start = deadline - Duration::from_secs(balance.get());

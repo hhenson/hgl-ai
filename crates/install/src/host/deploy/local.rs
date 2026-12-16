@@ -138,6 +138,17 @@ fn parse(out: &Output) -> Result<Inspection> {
     }))
 }
 
+/// Rollout check before any credential, bus connection or daemon startup.
+/// Never repair debt or issue a check ticket from the verifier.
+pub fn verify_helper(sys: &dyn System) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let out = Local::supervised(sys, Verb::Status, deadline, Instant::now)?;
+    if !out.ok() || !matches!(parse(&out)?, Inspection::Complete(_)) {
+        return Err(other("supervised deployment status failed"));
+    }
+    Ok(())
+}
+
 impl Local<'_> {
     fn git(&self, args: &[&str]) -> Cmd {
         Cmd::new("/usr/bin/git")
@@ -307,39 +318,50 @@ impl Local<'_> {
         Ok(())
     }
 
-    fn helper(verb: Verb) -> Cmd {
+    fn helper(verb: Verb, until: Option<Instant>) -> Cmd {
         let arg = match verb {
             Verb::Status => "status",
             Verb::Check => "check",
             Verb::Install => "install",
             Verb::Rollback => "rollback",
         };
-        Cmd::new("/usr/bin/sudo").args(["-n", "/usr/local/sbin/hgl-ai-deploy", arg])
+        let cmd = Cmd::new("/usr/bin/sudo").args(["-n", "/usr/local/sbin/hgl-ai-deploy"]);
+        match until {
+            Some(end) => cmd.args(["--supervised", arg]).finish_by(end.into_std()),
+            None => cmd.arg(arg).timeout(Duration::from_secs(600)),
+        }
+    }
+
+    fn supervised(
+        sys: &dyn System,
+        verb: Verb,
+        deadline: Instant,
+        now: impl Fn() -> Instant,
+    ) -> Result<Output> {
+        let start = now();
+        let limit = if matches!(verb, Verb::Status) {
+            15
+        } else {
+            600
+        };
+        let until = deadline.min(start + Duration::from_secs(limit));
+        if start >= until {
+            return Err(other("deploy inspection deadline expired"));
+        }
+        let out = command(sys, Self::helper(verb, Some(until)))?;
+        if now() >= until {
+            return Err(other("deploy inspection deadline expired"));
+        }
+        // An old helper or a sudo policy replacing stdin cannot
+        // supervise recovery. Never trust its status or enable a switch.
+        if !out.stderr.lines().any(|line| line == "deploy: supervised") {
+            return Err(other("missing deployment supervisor"));
+        }
+        Ok(out)
     }
 
     pub fn inspect(&self, deadline: Instant, now: impl Fn() -> Instant) -> Result<Inspection> {
-        let invoke = |verb| {
-            let start = now();
-            let limit = if matches!(verb, Verb::Status) {
-                15
-            } else {
-                600
-            };
-            let until = deadline.min(start + Duration::from_secs(limit));
-            if start >= until {
-                return Err(other("deploy inspection deadline expired"));
-            }
-            let out = command(self.sys, Self::helper(verb).finish_by(until.into_std()))?;
-            if now() >= until {
-                return Err(other("deploy inspection deadline expired"));
-            }
-            // An old helper or a sudo policy replacing stdin cannot
-            // supervise recovery. Never trust its status or enable a switch.
-            if !out.stderr.lines().any(|line| line == "deploy: supervised") {
-                return Err(other("missing deployment supervisor"));
-            }
-            Ok(out)
-        };
+        let invoke = |verb| Self::supervised(self.sys, verb, deadline, &now);
         let status = parse(&invoke(Verb::Status)?)?;
         if matches!(&status, Inspection::Complete(s) if s.owed) {
             // Debt repair shares this observation window. It never issues
@@ -351,10 +373,7 @@ impl Local<'_> {
     }
 
     pub fn check(&self, main: &str, base: &str) -> Result<()> {
-        let out = command(
-            self.sys,
-            Self::helper(Verb::Check).timeout(Duration::from_secs(600)),
-        )?;
+        let out = command(self.sys, Self::helper(Verb::Check, None))?;
         if out.ok() {
             let (target, prior) = receipt(
                 out.stdout.lines().next_back().unwrap_or_default(),
@@ -369,10 +388,7 @@ impl Local<'_> {
 
     pub fn apply(&self, verb: Verb) {
         // The next status distinguishes a failure before or after the switch.
-        let _ = command(
-            self.sys,
-            Self::helper(verb).timeout(Duration::from_secs(600)),
-        );
+        let _ = command(self.sys, Self::helper(verb, None));
     }
 
     /// Atomic rename changes the executable's ctime. A service can already

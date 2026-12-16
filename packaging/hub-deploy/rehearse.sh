@@ -29,7 +29,7 @@ sed '/ln .*new\/hgl-ai.*probe\/hgl-ai/a\
     kill -KILL "$$"
 ' ./deploy > ./after-link
 chmod 0755 ./deploy ./interrupt ./before-journal ./after-journal ./before-grants ./after-link
-sed -n '/^bootstrap() {/,/^}/p; /^sudoers() {/,/^}/p; /^service_unit() {/,/^}/p' "$src/install.sh" > ./setup
+sed -n '/^bootstrap() {/,/^}/p; /^sudoers() {/,/^}/p; /^service_unit() {/,/^}/p; /^verify_supervision() (/,/^)/p' "$src/install.sh" > ./setup
 . ./common.sh
 . ./setup
 
@@ -69,6 +69,18 @@ sudoers > policy
 service_unit > unit
 grep -F "User=$deploy_user" unit
 [ "$(grep -c "^$deploy_user ALL=" policy)" = 4 ]
+[ "$(grep -c -- '--supervised' policy)" = 2 ]
+for verb in status check; do
+    grep -Fx "$deploy_user ALL=(root) NOPASSWD: NOSETENV: $helper $verb, $helper --supervised $verb" policy
+done
+# Exercise the installer's refusal check with the mapped root helper. The
+# installed verification also tests the real login, policy and sudo transport.
+as_deploy() {
+    [ "$1" = /usr/bin/sudo ] && [ "$2" = -n ] && [ "$3" = "$helper" ] || exit 2
+    shift 3
+    ./deploy "$@" 9<&-
+}
+verify_supervision
 chown 1 stage
 other=./usr/local/libexec/hgl-approve-and-merge
 cat > ./sudo <<'EOF'

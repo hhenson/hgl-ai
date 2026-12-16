@@ -164,6 +164,10 @@ Other permitted files are `/usr/local/bin/hgl-buildwatch` and
 `/usr/local/bin/hgl-builder-step` where installed. Never list the root
 helper itself. The separate profile keeps older `install.toml` readers working.
 
+Use a stamped bootstrap with `host verify-deploy` before verification. This
+cut needs the matching D2 helper and sudoers update as a host step. Keep the
+unit disabled during setup and rehearse on an isolated installation first.
+
 ```sh
 sudo packaging/hub-deploy/install.sh install "$PROFILE"
 sudo packaging/hub-deploy/install.sh configure
@@ -176,21 +180,29 @@ sudo packaging/hub-deploy/install.sh verify
    the operator gets scheduler start, stop and restart. Retire the old stage.
 2. Verify checks the protected paths, negative write tests, unit, policy
    and deploy login's noninteractive status. Inspect the printed sudo list
-   for exactly the four helper verbs. Compare the installed stamp with the
+   for exactly the four helper verbs. Only `status` and `check` also accept
+   the literal `--supervised` prefix. Compare the installed stamp with the
    known live commit. On failure keep deployment off, correct the bootstrap
    or restore the saved files as root and recheck with `visudo -c`.
-3. Before enabling the unit, deploy D3, provision its private Rust toolchain,
+3. Before enabling the unit, provision D3's private Rust toolchain,
    read-only Forge access and host-role configuration in the new home, and
    complete the authorized grants reload after L1 and D3. Verify a private
    fetch of main. No credential is copied from an operator, seat or builder.
 
-Install the matching helper before starting D3. On Linux, timed recovery
-`status` and debt-clearing `check` calls need Bash, PID namespaces and sudo
-that passes the deployer's Unix socket through stdin. The supervisor runs
-the same fixed verb with null input. Closing the socket on expiry or caller
-exit stops the namespace and releases the deployment lock. D3 rejects
-results missing the `deploy: supervised` diagnostic. Verify this crossing
-in scratch with the actual sudo policy before enabling deployment.
+Timed recovery runs `sudo -n /usr/local/sbin/hgl-ai-deploy --supervised status`
+or `--supervised check`. This requires Bash, Linux PID namespaces and sudo
+that passes the deployer's Unix socket through stdin. The helper refuses
+missing supervision before locking. The supervisor runs the same fixed verb
+with null input. Closing the socket stops the namespace and releases the lock.
+
+`install.sh verify` holds the lock and sends pipe input through sudo for
+both supervised forms. Each must refuse the missing socket before reporting
+busy. After releasing the lock it checks ordinary status and runs the installed
+`hgl-ai host verify-deploy` as the deploy login. That read-only probe requires
+the supervision marker and clean status through the daemon's native runner.
+It needs no hub credential and never repairs debt. If sudo intercepts stdin
+(for example, for input logging), keep deployment off. Rehearse expiry,
+pipe closure and lock reacquisition on the isolated host before enabling.
 
 D3 alone selects Forge main. Run `sudo -n /usr/local/sbin/hgl-ai-deploy VERB`.
 `status` reports `installed SHORT`, `previous SHORT` (initially `none`),

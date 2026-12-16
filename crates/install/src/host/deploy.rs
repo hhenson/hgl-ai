@@ -13,6 +13,7 @@ use hgl_ai_config::{Config, HubDeploy};
 use hgl_ai_proto::{Kind, Note, Seat, host::DEPLOY_SCHEDULE};
 
 use crate::{Os, Result, System, io_at, other, service::Service};
+pub use local::verify_helper;
 use local::{Inspection, Local, Status, Verb};
 
 use hgl_ai_proto::host::{DeployRecord as Record, DeployState as State};

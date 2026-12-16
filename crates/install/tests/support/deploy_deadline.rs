@@ -68,6 +68,47 @@ fn receive_input(conn: &UnixStream) -> OwnedFd {
 
 const HELPER: &str = "./usr/local/sbin/hgl-ai-deploy";
 
+fn check_dispatch() {
+    // A sentinel immediately before lock_state distinguishes refusal from
+    // attempting a nonblocking lock, even if the helper exits quickly.
+    fs::write("quick", "").unwrap();
+    for verb in ["status", "check"] {
+        let (gone, socket) = UnixStream::pair().unwrap();
+        drop(gone);
+        for input in [Stdio::piped(), Stdio::null(), OwnedFd::from(socket).into()] {
+            let reply = Command::new(HELPER)
+                .args(["--supervised", verb])
+                .stdin(input)
+                .output()
+                .unwrap();
+            assert!(!reply.status.success(), "{reply:?}");
+            assert!(reply.stdout.is_empty());
+            assert!(!std::path::Path::new("attempted").exists(), "{reply:?}");
+        }
+        eprintln!("{verb}: pipe, null and disconnected socket refused before lock");
+    }
+    for verb in ["install", "rollback"] {
+        let reply = Command::new(HELPER)
+            .args(["--supervised", verb])
+            .output()
+            .unwrap();
+        assert_eq!(reply.status.code(), Some(2));
+        assert!(!std::path::Path::new("attempted").exists());
+    }
+    for verb in ["status", "check", "install", "rollback"] {
+        let reply = Command::new(HELPER)
+            .arg(verb)
+            .stdin(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(reply.status.code(), Some(i32::from(verb != "status")));
+        assert_eq!(reply.stdout, b"quick\n");
+        assert!(reply.stderr.is_empty());
+        fs::remove_file("attempted").unwrap();
+    }
+    eprintln!("all four ordinary verbs reached the original dispatch");
+}
+
 fn mapped_root() {
     // SAFETY: getuid takes no arguments.
     assert_eq!(unsafe { libc::getuid() }, 0);
@@ -75,11 +116,11 @@ fn mapped_root() {
     fs::set_permissions("control", Permissions::from_mode(0o666)).unwrap();
     // The caller keeps its peer open until the supervisor reports the
     // actual helper result. Neither success nor refusal needs cancellation.
-    fs::write("quick", "").unwrap();
+    check_dispatch();
     for (verb, code) in [("status", 0), ("check", 1)] {
         let (_caller, input) = UnixStream::pair().unwrap();
         let reply = Command::new(HELPER)
-            .arg(verb)
+            .args(["--supervised", verb])
             .stdin(OwnedFd::from(input))
             .output()
             .unwrap();
@@ -113,7 +154,7 @@ fn expires(listener: &UnixListener, verb: &str) {
     let input = receive_input(&conn);
     let mut helper = Command::new(HELPER)
         .process_group(peer.pid.as_raw_pid())
-        .arg(verb)
+        .args(["--supervised", verb])
         .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -169,6 +210,8 @@ fn expiry_releases_privileged_lock_and_pipes() {
             trap 'chown -R 0 result' EXIT
             sed 's|^root=/$|root=.|' "$1/common.sh" > usr/local/libexec/hgl-ai-deploy-common.sh
             sed 's|^\. /usr/local/libexec/|. ./usr/local/libexec/|
+                /^lock_state$/i\
+                : > attempted
                 /^lock_state$/a\
                 [ "$(/usr/bin/id -u)" = 0 ] || exit 1; \
                 if [ -f quick ]; then echo quick; [ "$1" = status ]; exit; fi; \
