@@ -150,6 +150,15 @@ pub enum Finding {
 }
 
 impl Finding {
+    /// The incident key of a running build, independent of its age and recipe.
+    pub fn overdue_build_key(host: &str, build_id: &str) -> String {
+        format!(
+            "overdue-build:{}:{}",
+            single_line(host, 100),
+            single_line(build_id, 100)
+        )
+    }
+
     /// The incident this finding belongs to. It names the affected host, builder or build,
     /// never evidence that moves while the fault lasts (heartbeat age, restart count,
     /// builds added to a requeue list), so a subscriber can suppress repeats of one
@@ -192,7 +201,7 @@ impl Finding {
             Self::QueuedBuild { build_id, .. } => format!("queued-build:{}", clean(build_id)),
             Self::OverdueBuild {
                 builder, build_id, ..
-            } => format!("overdue-build:{}:{}", clean(builder), clean(build_id)),
+            } => Self::overdue_build_key(builder, build_id),
             // One seat's assignment of one task, whether the clock or only its evidence
             // is missing: the same incident (hgl-ai#1467).
             Self::IdlePrioritySeat { incident, .. }

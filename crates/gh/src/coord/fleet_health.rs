@@ -5,7 +5,8 @@
 //! holds. A key the ledger lacks is a new fault: one priority note to the controller, sent
 //! under an id fixed when the fault is recorded, so redelivery and restart never repeat it.
 //! A key still present is silent. A provisional claim or a truncated wait keeps
-//! an existing queue incident open. Other absent keys clear. A failed read changes nothing.
+//! an existing queue incident open. An overdue build stays open while that host's
+//! build is still running. Other absent keys clear. A failed read changes nothing.
 //! A failed send leaves the fault unannounced and the tick is retried.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,7 +76,7 @@ trait Hub {
     async fn nightlies(&self, _now: i64, through: i64, _out: &mut Vec<Finding>) -> Result<i64> {
         Ok(through)
     }
-    /// Current findings and build IDs whose queue incident may still be active.
+    /// Current findings and keys of existing incidents that may still be active.
     async fn findings(&self, now: DateTime<Utc>) -> Result<(Vec<Finding>, BTreeSet<String>)>;
     /// The ledger and its revision (0: none yet).
     async fn load(&self) -> Result<(Ledger, u64)>;
@@ -121,12 +122,19 @@ impl Hub for BusHub<'_> {
         // prove that an already reported wait ended.
         let keep_queued = snapshot
             .runs
-            .into_iter()
+            .iter()
             .filter(|r| r.status == BuildStatus::Running && r.steps.is_empty())
-            .map(|r| r.id)
-            .chain(snapshot.truncated_waits)
-            .collect();
-        Ok((findings, keep_queued))
+            .map(|r| &r.id)
+            .chain(&snapshot.truncated_waits)
+            .map(|id| format!("queued-build:{id}"));
+        // Losing a pinned recipe can raise the threshold while the same build
+        // is still running. Keep its existing incident until the run settles.
+        let keep_overdue = snapshot
+            .runs
+            .iter()
+            .filter(|r| r.status == BuildStatus::Running)
+            .map(|r| Finding::overdue_build_key(&r.host, &r.id));
+        Ok((findings, keep_queued.chain(keep_overdue).collect()))
     }
 
     async fn load(&self) -> Result<(Ledger, u64)> {
@@ -183,7 +191,7 @@ fn body(finding: &Finding, since: &str) -> String {
 /// One tick's comparison of the findings with the ledger.
 async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
     let (mut ledger, mut revision) = hub.load().await?;
-    let (mut findings, keep_queued) = hub.findings(now).await?;
+    let (mut findings, keep_active) = hub.findings(now).await?;
     let through = hub
         .nightlies(now.timestamp(), ledger.nightly_through, &mut findings)
         .await?;
@@ -194,12 +202,9 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
     let since = utc_stamp(now);
     let migrated = ledger.migrate_nightly_keys();
     let before = ledger.active.len();
-    ledger.active.retain(|key, _| {
-        current.contains_key(key)
-            || key
-                .strip_prefix("queued-build:")
-                .is_some_and(|id| keep_queued.contains(id))
-    });
+    ledger
+        .active
+        .retain(|key, _| current.contains_key(key) || keep_active.contains(key));
     let mut changed = migrated || ledger.active.len() != before;
     for key in current.keys() {
         if !ledger.active.contains_key(key) {
@@ -227,7 +232,7 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
             continue;
         }
         let Some(&finding) = current.get(key) else {
-            // An unsent incident held across a claim has no current evidence.
+            // A retained incident can have no current finding to send.
             continue;
         };
         let result = async {

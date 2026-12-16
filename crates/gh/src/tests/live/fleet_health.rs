@@ -101,6 +101,46 @@ time = "5m"
             1
         );
     }
+
+    let active = async || {
+        let state = b.state_get(KEY_FLEET_HEALTH).await.unwrap().unwrap();
+        let ledger: serde_json::Value = serde_json::from_str(&state.value).unwrap();
+        ledger["active"].clone()
+    };
+    let reported = active().await;
+    let replacement = recipe.replace("40s", "5m");
+    for _ in 0..hgl_ai_bus::BUILD_HISTORY {
+        store::recipe_put(&b, &replacement, None).await.unwrap();
+    }
+    assert!(
+        store::recipe_get(&b, "demo", Some(revision))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    check_now(&hub(), start + 600).await.unwrap();
+    let interim = active().await;
+    check_now(&hub(), start + 3601).await.unwrap();
+    assert_eq!(controller_notes(&b, &s).await.len(), builds.len());
+    assert_eq!(interim, reported);
+    assert_eq!(active().await, reported);
+
+    let (id, host) = builds[0];
+    let mut settled = store::run_get(&b, id).await.unwrap().unwrap();
+    settled.status = hgl_ai_proto::build::BuildStatus::Pass;
+    store::run_put(&b, &settled).await.unwrap();
+    check_now(&hub(), start + 3602).await.unwrap();
+    let mut expected = reported;
+    assert!(
+        expected
+            .as_object_mut()
+            .unwrap()
+            .remove(&format!("overdue-build:{host}:{id}"))
+            .is_some()
+    );
+    assert_eq!(active().await, expected);
+    assert_eq!(controller_notes(&b, &s).await.len(), builds.len());
 }
 
 #[tokio::test]
