@@ -107,9 +107,7 @@ impl<J: Journal> Deployer<'_, J> {
         let budget = Duration::from_secs(150);
         let deadline = tokio::time::Instant::now() + budget;
         wait_for_evidence(budget, Duration::from_secs(5), || async {
-            self.local
-                .inspect(|| deadline.saturating_duration_since(tokio::time::Instant::now()))
-                .ok()
+            self.local.inspect(deadline, tokio::time::Instant::now).ok()
         })
         .await
     }

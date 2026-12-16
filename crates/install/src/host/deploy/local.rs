@@ -3,6 +3,7 @@
 use super::*;
 use crate::{Cmd, Output, service::Service};
 use std::path::{Path, PathBuf};
+use tokio::time::Instant;
 
 const BIN: &str = "hgl-ai";
 const LIMIT: usize = 128 * 1024;
@@ -306,36 +307,30 @@ impl Local<'_> {
         Ok(())
     }
 
-    fn helper(&self, verb: Verb, budget: Duration) -> Result<Output> {
+    fn helper(verb: Verb) -> Cmd {
         let arg = match verb {
             Verb::Status => "status",
             Verb::Check => "check",
             Verb::Install => "install",
             Verb::Rollback => "rollback",
         };
-        command(
-            self.sys,
-            Cmd::new("/usr/bin/sudo")
-                .args(["-n", "/usr/local/sbin/hgl-ai-deploy", arg])
-                .timeout(budget),
-        )
+        Cmd::new("/usr/bin/sudo").args(["-n", "/usr/local/sbin/hgl-ai-deploy", arg])
     }
 
-    pub fn inspect(&self, remaining: impl Fn() -> Duration) -> Result<Inspection> {
-        // The helper is synchronous. Bound every child, and discard late
-        // results even if the enclosing Tokio timer has not yet run.
+    pub fn inspect(&self, deadline: Instant, now: impl Fn() -> Instant) -> Result<Inspection> {
         let invoke = |verb| {
+            let start = now();
             let limit = if matches!(verb, Verb::Status) {
                 15
             } else {
                 600
             };
-            let budget = remaining().min(Duration::from_secs(limit));
-            if budget.is_zero() {
+            let until = deadline.min(start + Duration::from_secs(limit));
+            if start >= until {
                 return Err(other("deploy inspection deadline expired"));
             }
-            let out = self.helper(verb, budget)?;
-            if remaining().is_zero() {
+            let out = command(self.sys, Self::helper(verb).finish_by(until.into_std()))?;
+            if now() >= until {
                 return Err(other("deploy inspection deadline expired"));
             }
             Ok(out)
@@ -351,7 +346,10 @@ impl Local<'_> {
     }
 
     pub fn check(&self, main: &str, base: &str) -> Result<()> {
-        let out = self.helper(Verb::Check, Duration::from_secs(600))?;
+        let out = command(
+            self.sys,
+            Self::helper(Verb::Check).timeout(Duration::from_secs(600)),
+        )?;
         if out.ok() {
             let (target, prior) = receipt(
                 out.stdout.lines().next_back().unwrap_or_default(),
@@ -366,7 +364,10 @@ impl Local<'_> {
 
     pub fn apply(&self, verb: Verb) {
         // The next status distinguishes a failure before or after the switch.
-        let _ = self.helper(verb, Duration::from_secs(600));
+        let _ = command(
+            self.sys,
+            Self::helper(verb).timeout(Duration::from_secs(600)),
+        );
     }
 
     /// Atomic rename changes the executable's ctime. A service can already

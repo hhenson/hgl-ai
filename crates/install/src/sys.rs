@@ -43,6 +43,7 @@ pub struct Cmd {
     pub env: Vec<(String, String)>,
     pub cwd: Option<PathBuf>,
     pub timeout: Option<Duration>,
+    pub(crate) deadline: Option<Instant>,
     unattended: bool,
     output_limit: u64,
     pub input: Input,
@@ -56,6 +57,7 @@ impl Cmd {
             env: Vec::new(),
             cwd: None,
             timeout: None,
+            deadline: None,
             unattended: false,
             output_limit: u64::MAX,
             input: Input::Null,
@@ -98,6 +100,12 @@ impl Cmd {
     }
     pub fn timeout(mut self, t: Duration) -> Self {
         self.timeout = Some(t);
+        self
+    }
+    /// Absolute completion limit for a noninteractive helper, including
+    /// command setup, both output streams and teardown.
+    pub(crate) fn finish_by(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
         self
     }
     /// Read this process's terminal (see [`Input::Terminal`]).
@@ -154,6 +162,12 @@ pub struct Output {
 }
 
 impl Output {
+    fn expired() -> Self {
+        Self {
+            timed_out: true,
+            ..Self::default()
+        }
+    }
     pub fn success(stdout: impl Into<String>) -> Self {
         Output {
             code: Some(0),
@@ -448,7 +462,7 @@ impl System for RealSystem {
         which_in(&self.env.path_var, name)
     }
     fn query(&self, cmd: &Cmd) -> io::Result<Output> {
-        exec(cmd)
+        run_command(cmd)
     }
     fn signal_checked(
         &self,
@@ -498,7 +512,7 @@ impl System for RealSystem {
         }
     }
     fn run(&self, cmd: &Cmd) -> io::Result<Output> {
-        exec(cmd)
+        run_command(cmd)
     }
     fn confirm(&self, question: &str) -> bool {
         use std::io::{BufRead as _, IsTerminal as _, Write as _};
@@ -907,6 +921,29 @@ pub(crate) fn write_atomic(p: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     res
 }
 
+fn run_command(cmd: &Cmd) -> io::Result<Output> {
+    let Some(deadline) = cmd.deadline else {
+        return exec(cmd);
+    };
+    if Instant::now() >= deadline {
+        return Ok(Output::expired());
+    }
+    // Neither spawn nor reaping a killed child has a bounded OS wait.
+    // Keep ownership with the worker even when the caller must return.
+    let (tx, rx) = mpsc::channel();
+    let cmd = cmd.clone();
+    std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(exec(&cmd));
+    })?;
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) if Instant::now() < deadline => result,
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("command worker stopped"))
+        }
+        _ => Ok(Output::expired()),
+    }
+}
+
 fn exec(cmd: &Cmd) -> io::Result<Output> {
     let mut c = if cmd.unattended {
         hgl_ai_usage::unattended::command(&cmd.program)?
@@ -931,9 +968,15 @@ fn exec(cmd: &Cmd) -> io::Result<Output> {
     // stops everything it started. Not one that reads the terminal: a background
     // group cannot.
     #[cfg(unix)]
-    if !cmd.unattended && cmd.timeout.is_some() && cmd.input != Input::Terminal {
+    if !cmd.unattended
+        && (cmd.timeout.is_some() || cmd.deadline.is_some())
+        && cmd.input != Input::Terminal
+    {
         use std::os::unix::process::CommandExt as _;
         c.process_group(0);
+    }
+    if cmd.deadline.is_some_and(|end| Instant::now() >= end) {
+        return Ok(Output::expired());
     }
     let mut child = c.spawn()?;
     if let (Input::Secret(bytes), Some(mut stdin)) = (&cmd.input, child.stdin.take()) {
@@ -967,8 +1010,42 @@ fn exec(cmd: &Cmd) -> io::Result<Output> {
             .take()
             .map(|s| Box::new(s) as Box<dyn io::Read + Send>),
     );
+    // For a hard deadline, collect before reaping the group leader. A
+    // descendant may retain both pipes after that leader exits. The unreaped
+    // leader keeps the process group ID reserved until cancellation.
+    let expire = |mut child: std::process::Child| {
+        #[cfg(unix)]
+        if !cmd.unattended && cmd.input != Input::Terminal {
+            // SAFETY: the child leads its own, still reserved group.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        Ok(Output::expired())
+    };
+    let captured = if let Some(end) = cmd.deadline {
+        let read = |rx: &mpsc::Receiver<Vec<u8>>| {
+            rx.recv_timeout(end.saturating_duration_since(Instant::now()))
+        };
+        let Ok(out) = read(&out_rx) else {
+            return expire(child);
+        };
+        let Ok(err) = read(&err_rx) else {
+            return expire(child);
+        };
+        Some((out, err))
+    } else {
+        None
+    };
     let start = Instant::now();
     let status = loop {
+        let mut wait = Duration::from_millis(20);
+        if let Some(end) = cmd.deadline {
+            wait = wait.min(end.saturating_duration_since(Instant::now()));
+            if wait.is_zero() {
+                return expire(child);
+            }
+        }
         if let Some(s) = child.try_wait()? {
             break Some(s);
         }
@@ -983,21 +1060,23 @@ fn exec(cmd: &Cmd) -> io::Result<Output> {
             let _ = child.wait();
             break None;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(wait);
     };
-    // A grandchild may keep a pipe open; do not wait on it for long.
-    let grace = if status.is_some() {
-        Duration::from_secs(2)
-    } else {
-        Duration::from_millis(200)
-    };
-    let take = |rx: mpsc::Receiver<Vec<u8>>| {
-        let bytes = rx.recv_timeout(grace).unwrap_or_default();
-        let invalid = std::str::from_utf8(&bytes).is_err();
-        (String::from_utf8_lossy(&bytes).into_owned(), invalid)
-    };
-    let (stdout, stdout_invalid) = take(out_rx);
-    let (stderr, _) = take(err_rx);
+    let (out, err) = captured.unwrap_or_else(|| {
+        // Ordinary commands keep their existing post-exit pipe grace.
+        let grace = if status.is_some() {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(200)
+        };
+        (
+            out_rx.recv_timeout(grace).unwrap_or_default(),
+            err_rx.recv_timeout(grace).unwrap_or_default(),
+        )
+    });
+    let stdout_invalid = std::str::from_utf8(&out).is_err();
+    let stdout = String::from_utf8_lossy(&out).into_owned();
+    let stderr = String::from_utf8_lossy(&err).into_owned();
     Ok(Output {
         code: status.and_then(|s| s.code()),
         timed_out: status.is_none(),
@@ -1590,6 +1669,55 @@ mod tests {
         assert!(
             t.elapsed() < Duration::from_secs(5),
             "the group was killed, not waited for"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[cfg(feature = "integration-tests")]
+    fn native_deadline_includes_inherited_output_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = RealSystem::new(fake::env(dir.path(), crate::Os::Linux));
+        let fifo = dir.path().join("hold");
+        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let _hold = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        // The leader exits successfully. Its descendant holds both output
+        // pipes until killed or released by the fixture closing the FIFO.
+        let cmd = Cmd::new("sh")
+            .cwd(dir.path())
+            .args(["-c", "cat hold & echo status; echo detail >&2; exit 0"]);
+        let start = Instant::now();
+        let out = sys
+            .run(&cmd.finish_by(start + Duration::from_millis(100)))
+            .unwrap();
+        let elapsed = start.elapsed();
+        eprintln!("100 ms native helper with retained pipes returned in {elapsed:?}");
+        assert!(out.timed_out && !out.ok());
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "waited for pipe grace: {elapsed:?}"
+        );
+
+        let marker = dir.path().join("started");
+        let cmd = Cmd::new("touch")
+            .arg(marker.display().to_string())
+            .finish_by(start);
+        assert!(sys.run(&cmd).unwrap().timed_out);
+        assert!(!marker.exists());
+        let cmd = Cmd::new("sh")
+            .args(["-c", "echo status; echo detail >&2"])
+            .finish_by(Instant::now() + Duration::from_secs(30));
+        let out = sys.run(&cmd).unwrap();
+        assert!(out.ok());
+        assert_eq!(
+            (out.stdout.as_str(), out.stderr.as_str()),
+            ("status\n", "detail\n")
         );
     }
 

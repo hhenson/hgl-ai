@@ -601,8 +601,9 @@ async fn busy_status_can_clear_before_or_after_rollback_but_has_a_limit() {
     }
 }
 
-#[test]
-fn inspection_shares_one_deadline_even_when_a_child_consumes_the_balance() {
+#[tokio::test(start_paused = true)]
+async fn inspection_shares_one_deadline_even_when_a_child_consumes_the_balance() {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
     for exhausted in ["status", "check", "reread"] {
         let d = tempfile::tempdir().unwrap();
         let sys = Fake::new(d.path(), Os::Linux);
@@ -620,7 +621,11 @@ fn inspection_shares_one_deadline_even_when_a_child_consumes_the_balance() {
                 cmd.args[2],
                 if phase == "check" { "check" } else { "status" }
             );
-            assert_eq!(cmd.timeout, Some(Duration::from_secs(limit)));
+            let start = deadline - Duration::from_secs(balance.get());
+            assert_eq!(
+                cmd.deadline,
+                Some((start + Duration::from_secs(limit)).into_std())
+            );
             balance.set(if phase == exhausted { 0 } else { left });
             let mut out =
                 Output::success("installed 111111111111\nprevious none\nartifact hgl-ai\n");
@@ -632,7 +637,7 @@ fn inspection_shares_one_deadline_even_when_a_child_consumes_the_balance() {
         });
         assert!(
             f.local
-                .inspect(|| Duration::from_secs(remaining.get()))
+                .inspect(deadline, || deadline - Duration::from_secs(remaining.get()))
                 .is_err()
         );
         assert_eq!(remaining.get(), 0);
