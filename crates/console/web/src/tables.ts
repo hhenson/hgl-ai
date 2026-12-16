@@ -414,6 +414,8 @@ export interface Context {
    *  a watch nothing, so an older record is dropped here. */
   hostsAt?: Map<string, number>;
   hostsRevisions?: Map<string, number>;
+  /** Page-local observation order when heartbeat timestamps tie. */
+  powerOrder?: { hosts: ReadonlyMap<string, number>; state: number; http: number };
   /** Highest run revision seen, including deletions without a corresponding row. */
   runRevisions?: ReadonlyMap<string, number>;
   /** Resolved public per-repository link metadata (from the console's API). */
@@ -461,11 +463,11 @@ function jobRun(b: PipelineBuild, p: Scheduled, runs: Map<string, string>): Json
     run.head === p.head && run.base === p.base ? run : null;
 }
 
-function preferHeartbeat(live: Json, snapshot: Json): boolean {
+function preferHeartbeat(live: Json, snapshot: Json, watchWinsTie: boolean): boolean {
   if (!live || !snapshot) return !!live;
-  const written = stampMs(live.updated_at);
-  const observed = stampMs(snapshot.updated_at);
-  return written !== null && observed !== null && written >= observed;
+  const written = stampMs(live.updated_at) ?? 0;
+  const observed = stampMs(snapshot.updated_at) ?? 0;
+  return written > observed || (written === observed && watchWinsTie);
 }
 
 function runStatus(run: Json, sleepingBuilders: Set<string>, sleepingHosts: Set<string>): string {
@@ -651,6 +653,8 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   out.hosts = [];
   out.builders = [];
   const records = new Map<string, Json>();
+  const watchOrder = new Map(ctx.powerOrder?.hosts);
+  const watchWinsTie = (key: string) => (watchOrder.get(key) ?? 0) >= (ctx.powerOrder?.http ?? 0);
   const rawBuilders = new Map<string, Json>();
   const sleepingBuilders = new Set<string>();
   const sleepingHosts = new Set<string>();
@@ -663,8 +667,10 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const durable = json(state("power"));
   const overlayPower = (key: string, member: Json) => {
     const prior = records.get(key);
-    if (prior && (stampMs(prior.updated_at) ?? 0) > (stampMs(member.updated_at) ?? 0)) return;
+    const order = ctx.powerOrder?.state ?? 0;
+    if (prior && preferHeartbeat(prior, member, (watchOrder.get(key) ?? 0) > order)) return;
     records.set(key, member);
+    watchOrder.set(key, order);
   };
   if (Array.isArray(durable)) {
     for (const member of durable) {
@@ -688,8 +694,8 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       if (b.power !== "awake") continue;
       for (const r of b.running) {
         if (r.builder_job || r.status !== "paused" || (r.revision ?? 0) < (ctx.runRevisions?.get(`run.${r.id}`) ?? 0)) continue;
-        const awake = [...records.values()].some(v => v.host === r.host && (v.power?.state ?? "awake") === "awake" &&
-          (!stampMs(v.updated_at) || preferHeartbeat(v, b)));
+        const awake = [...records].some(([key, v]) => v.host === r.host && (v.power?.state ?? "awake") === "awake" &&
+          (!stampMs(v.updated_at) || preferHeartbeat(v, b, watchWinsTie(key))));
         if (!awake) sleepingHosts.add(r.host);
       }
     }
@@ -701,7 +707,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       continue;
     }
     const snap = bridges.get(key);
-    const power = snap && !preferHeartbeat(v, snap) ? snap.power : v.power?.state ?? "awake";
+    const power = snap && !preferHeartbeat(v, snap, watchWinsTie(key)) ? snap.power : v.power?.state ?? "awake";
     bridges.set(key, { host: v.host, power, updated_at: v.updated_at });
     const seats = (v.seats ?? []) as Json[];
     const bridge = v.bridge as Json | undefined;
@@ -732,7 +738,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const builderRows = [...builderLabels].sort().map(label => {
     const live = rawBuilders.get(label);
     const snap = snapBuildersByLabel.get(label);
-    const preferLive = preferHeartbeat(live, snap);
+    const preferLive = preferHeartbeat(live, snap, watchWinsTie(`builder.${label}`));
     const power = preferLive ? live.power?.state ?? "awake" : snap?.power ?? "awake";
     if (power !== "awake") sleepingBuilders.add(label);
     return { label, live, snap, preferLive, power };

@@ -622,6 +622,54 @@ describe("builders and seat waiting telemetry", () => {
     expect(s.rows("scheduled")[0].state).toBe(`${state} on linux`);
   }
 
+  it.each([
+    ["bridge", "sleeping", "power"],
+    ["builder", "sleeping", "power"],
+    ["builder", "presumed-asleep", "power"],
+    ["bridge", "presumed-asleep", "hosts"],
+    ["builder", "sleeping", "hosts"],
+  ])("orders %s %s and wake against the %s watch at one timestamp and run revision", (kind, sleep, source) => {
+    const s = withTrain();
+    const updated_at = "20261128T085812Z";
+    const lane = kind === "builder";
+    const run = { ...job, builder_job: lane, status: "running" };
+    s.put("HGL_BUILD", "run.job", JSON.stringify(run), NOW, false, 12);
+    const watch = (state: string, revision: number) => {
+      const member = { updated_at, power: { state }, ...(lane ? { label: job.host } : { host: job.host }) };
+      if (source === "power") s.put("HGL_STATE", "power", JSON.stringify([{ [kind]: member }]), NOW, true, revision);
+      else s.put("HGL_HOSTS", lane ? `builder.${job.host}` : job.host, JSON.stringify(member), NOW, true, revision);
+    };
+    const project = (power: string) => {
+      const builder = progressSnapshot(12, "test").builders[0];
+      builder.updated_at = updated_at;
+      builder.power = lane ? power : "awake";
+      builder.running[0].builder_job = lane;
+      builder.running[0].status = power === "awake" ? "running" : "paused";
+      s.setContext({ buildersSnapshot: {
+        queued: [], builders: [builder],
+        bridge_power: lane ? {} : { lab1: { host: job.host, power, updated_at } },
+      } });
+    };
+    const check = (power: string) => {
+      expectJob(s, power === "awake" ? "running" : "paused");
+      expect(s.rows(lane ? "builders" : "hosts")[0].power).toBe(power);
+    };
+    watch("awake", 20);
+    project(sleep);
+    check(sleep);
+    watch("awake", 20); // catch-up replays the old observation
+    check(sleep);
+    watch(sleep, 21);
+    project("awake");
+    check("awake");
+    watch(sleep, 22);
+    check(sleep);
+    watch("awake", 23);
+    check("awake");
+    watch(sleep, 21);
+    check("awake");
+  });
+
   it("uses the builder row's newest power evidence for expiry in every view", () => {
     const s = withTrain();
     const sleep = (updated_at: string) => s.put("HGL_STATE", "power", JSON.stringify([

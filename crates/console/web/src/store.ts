@@ -53,6 +53,11 @@ export class Store {
   /** When each `HGL_HOSTS` key was written, on the hub's clock. */
   private hostsWritten = new Map<string, number>();
   private hostsRevisions = new Map<string, number>();
+  // Revisions order each watch separately. Break heartbeat timestamp ties
+  // across the watches and HTTP by the order we observed them on this page.
+  private powerSequence = 0;
+  private powerRevision?: number;
+  private powerOrder = { hosts: new Map<string, number>(), state: 0, http: 0 };
   /** Highest revision from either feed, even after purge or empty catch-up. */
   private runRevisions = new Map<string, number>();
   /** HTTP projections at that revision. A watch at the same revision adds detail. */
@@ -84,6 +89,7 @@ export class Store {
   }
 
   private observeRuns(snapshot: BuildersSnapshot): void {
+    this.powerOrder.http = ++this.powerSequence;
     const seen = new Set<string>();
     const active = [...snapshot.queued, ...snapshot.builders.flatMap(b => b.running)];
     for (const run of [...(snapshot.stale_runs ?? []), ...active]) {
@@ -113,12 +119,21 @@ export class Store {
       if (!this.acceptRun(key, revision ?? 0)) return;
       if (value === null) this.observedRuns.delete(key);
     }
-    if (value === null) this.raw[bucket].delete(key);
-    else this.raw[bucket].set(key, value);
+    if (bucket === "HGL_STATE" && key === "power") {
+      if (revision !== undefined && this.powerRevision !== undefined && revision <= this.powerRevision) return;
+      this.powerRevision = revision;
+      this.powerOrder.state = ++this.powerSequence;
+    }
     if (bucket === "HGL_HOSTS") {
+      const prior = this.hostsRevisions.get(key);
+      if (revision !== undefined && prior !== undefined && revision <= prior) return;
+      if (value === null) this.powerOrder.hosts.delete(key);
+      else this.powerOrder.hosts.set(key, ++this.powerSequence);
       if (value === null || revision === undefined) this.hostsRevisions.delete(key);
       else this.hostsRevisions.set(key, revision);
     }
+    if (value === null) this.raw[bucket].delete(key);
+    else this.raw[bucket].set(key, value);
     if (written !== undefined) {
       if (live) {
         const gap = this.now() - written;
@@ -155,7 +170,9 @@ export class Store {
       if (source.bucket === "HGL_HOSTS") {
         this.hostsWritten.delete(k);
         this.hostsRevisions.delete(k);
+        this.powerOrder.hosts.delete(k);
       }
+      if (source.bucket === "HGL_STATE" && k === "power") this.powerRevision = undefined;
       if (source.bucket === "HGL_STATE") this.stateWritten.delete(k);
     }
     this.schedule();
@@ -193,7 +210,10 @@ export class Store {
       }
       raw = { ...raw, HGL_BUILD: runs };
     }
-    const next = derive(raw, { ...this.ctx, now, hostsAt, hostsRevisions: this.hostsRevisions, trainAt, runRevisions: this.runRevisions });
+    const next = derive(raw, {
+      ...this.ctx, now, hostsAt, hostsRevisions: this.hostsRevisions, trainAt,
+      runRevisions: this.runRevisions, powerOrder: this.powerOrder,
+    });
     for (const t of TABLES) {
       const tx = diffRows(this.rows_[t.id], next[t.id]);
       this.rows_[t.id] = next[t.id];

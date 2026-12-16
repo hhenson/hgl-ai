@@ -84,10 +84,13 @@ export default function Telemetry({ store, session, sessionValid }: { store: Sto
     const d = session;
     store.setContext({
       openQuestions: d?.open_questions ?? null,
-      buildersSnapshot: builders.isError ? null : builders.data ?? null,
       ...(d ? { staleAfterMs: d.stale_after_secs * 1000, hostsTtlMs: d.hosts_ttl_secs * 1000, forgeLinks: d.forge_links, githubRepos: d.github_repos ?? [], workLabels: d.work_labels } : {}),
     });
-  }, [store, session, builders.data, builders.isError]);
+  }, [store, session]);
+  // Only a builder refresh can advance the HTTP side of a heartbeat tie.
+  useEffect(() => {
+    store.setContext({ buildersSnapshot: builders.isError ? null : builders.data ?? null });
+  }, [store, builders.data, builders.dataUpdatedAt, builders.isError]);
   useEffect(() => {
     if (!sessionValid || !viewer.data) return;
     const close = start(viewer.data, store);
