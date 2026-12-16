@@ -53,9 +53,9 @@ export class Store {
   /** When each `HGL_HOSTS` key was written, on the hub's clock. */
   private hostsWritten = new Map<string, number>();
   private hostsRevisions = new Map<string, number>();
+  /** Highest revision from either feed, even after purge or empty catch-up. */
   private runRevisions = new Map<string, number>();
-  /** Expired jobs and any later HTTP progress still ahead of the watch.
-   *  An empty active list supplies no revision to settle one of these jobs. */
+  /** HTTP projections at that revision. A watch at the same revision adds detail. */
   private observedRuns = new Map<string, RunningBuildInfo>();
   /** When each `HGL_STATE` key was written, on the hub's clock. */
   private stateWritten = new Map<string, number>();
@@ -72,17 +72,33 @@ export class Store {
     if (ctx.buildersSnapshot) this.observeRuns(ctx.buildersSnapshot);
   }
 
+  private acceptRun(key: string, revision: number): boolean {
+    const previous = this.runRevisions.get(key) ?? 0;
+    if (revision < previous) return false;
+    if (revision > previous) {
+      this.runRevisions.set(key, revision);
+      this.raw.HGL_BUILD.delete(key);
+      this.observedRuns.delete(key);
+    }
+    return true;
+  }
+
   private observeRuns(snapshot: BuildersSnapshot): void {
+    const seen = new Set<string>();
     const active = [...snapshot.queued, ...snapshot.builders.flatMap(b => b.running)];
     for (const run of [...(snapshot.stale_runs ?? []), ...active]) {
       const key = `run.${run.id}`;
-      const previous = this.observedRuns.get(key)?.revision ?? 0;
-      if (!run.revision || run.revision < (this.runRevisions.get(key) ?? 0)) continue;
-      // Only expiry needs to survive an empty refresh. Once fenced, accept
-      // newer HTTP progress for this job until its watch catches up.
-      if (run.revision < previous) continue;
-      if (run.status !== "stale" && (!previous || run.revision === previous)) continue;
+      seen.add(key);
+      if (!run.revision || !this.acceptRun(key, run.revision)) continue;
+      // Sleep and wake can change the projection at the same revision.
+      // Only actual progress can supersede expiry.
+      if (this.observedRuns.get(key)?.status === "stale") continue;
       this.observedRuns.set(key, run);
+    }
+    // A successful refresh retires missing active rows. It provides no
+    // revision to clear an expiry while the terminal watch write is in flight.
+    for (const [key, run] of this.observedRuns) {
+      if (!seen.has(key) && run.status !== "stale") this.observedRuns.delete(key);
     }
   }
 
@@ -94,16 +110,8 @@ export class Store {
       if (s.source.bucket === bucket && covers(s.source.key, key)) s.seen.add(key);
     }
     if (bucket === "HGL_BUILD" && key.startsWith("run.")) {
-      const previous = this.runRevisions.get(key);
-      if (previous !== undefined && (revision === undefined || revision <= previous)) return;
-      if (revision !== undefined) {
-        this.runRevisions.set(key, revision);
-        const observed = this.observedRuns.get(key);
-        if (observed?.revision && (revision > observed.revision ||
-            (revision === observed.revision && observed.status !== "stale"))) {
-          this.observedRuns.delete(key);
-        }
-      }
+      if (!this.acceptRun(key, revision ?? 0)) return;
+      if (value === null) this.observedRuns.delete(key);
     }
     if (value === null) this.raw[bucket].delete(key);
     else this.raw[bucket].set(key, value);
@@ -149,7 +157,6 @@ export class Store {
         this.hostsRevisions.delete(k);
       }
       if (source.bucket === "HGL_STATE") this.stateWritten.delete(k);
-      if (source.bucket === "HGL_BUILD") this.runRevisions.delete(k);
     }
     this.schedule();
   }
@@ -179,16 +186,14 @@ export class Store {
     if (this.observedRuns.size) {
       const runs = new Map(raw.HGL_BUILD);
       for (const [key, run] of this.observedRuns) {
-        // Keep history counters only from the very same revision.
+        // Both values, when present, belong to the same revision.
         let detail;
-        if (this.runRevisions.get(key) === run.revision) {
-          try { detail = JSON.parse(runs.get(key) ?? "null"); } catch { /* use the HTTP projection */ }
-        }
+        try { detail = JSON.parse(runs.get(key) ?? "null"); } catch { /* use the HTTP projection */ }
         runs.set(key, JSON.stringify({ ...detail, ...run }));
       }
       raw = { ...raw, HGL_BUILD: runs };
     }
-    const next = derive(raw, { ...this.ctx, now, hostsAt, hostsRevisions: this.hostsRevisions, trainAt });
+    const next = derive(raw, { ...this.ctx, now, hostsAt, hostsRevisions: this.hostsRevisions, trainAt, runRevisions: this.runRevisions });
     for (const t of TABLES) {
       const tx = diffRows(this.rows_[t.id], next[t.id]);
       this.rows_[t.id] = next[t.id];

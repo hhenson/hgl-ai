@@ -414,6 +414,8 @@ export interface Context {
    *  a watch nothing, so an older record is dropped here. */
   hostsAt?: Map<string, number>;
   hostsRevisions?: Map<string, number>;
+  /** Highest run revision seen, including deletions without a corresponding row. */
+  runRevisions?: ReadonlyMap<string, number>;
   /** Resolved public per-repository link metadata (from the console's API). */
   forgeLinks?: ForgeLinks;
   workLabels?: Session["work_labels"];
@@ -703,10 +705,11 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   // Merge active builds from live `HGL_BUILD/run.*` watches and server `buildersSnapshot`.
   const snapRunsById = new Map<string, RunningBuildInfo>();
   if (ctx.buildersSnapshot) {
-    for (const b of ctx.buildersSnapshot.builders) {
-      for (const r of b.running) snapRunsById.set(r.id, r);
+    const { builders, queued } = ctx.buildersSnapshot;
+    for (const r of [...builders.flatMap(b => b.running), ...queued]) {
+      if ((r.revision ?? 0) < (ctx.runRevisions?.get(`run.${r.id}`) ?? 0)) continue;
+      snapRunsById.set(r.id, r);
     }
-    for (const r of ctx.buildersSnapshot.queued) snapRunsById.set(r.id, r);
   }
   const activeRunsById = new Map<string, RunningBuildInfo>();
   const finishedRunIds = new Set<string>();

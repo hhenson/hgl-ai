@@ -587,23 +587,95 @@ describe("builders and seat waiting telemetry", () => {
     expect(s.rows("runs")[0].status).toBe("running");
   });
 
+  const job = {
+    id: "job", repo: "alpha", host: "lab1", platform: "linux", head: "abcd", base: "main",
+    builder_job: true, started_at: "20261127T095500Z",
+  };
+  const expired = {
+    ...job, status: "stale", revision: 11, issue: null, pr: 42, title: null,
+    requester: null, current_step: "test", step_index: 1, total_steps: 2,
+  };
+  const snapshot = { builders: [], queued: [], stale_runs: [expired] };
+  const progressSnapshot = (revision: number, current_step: string, sleeping = false) => ({
+    queued: [], builders: [{
+      label: "lab1", platform: "linux", arch: "x86_64", executor: "local", proxy: null,
+      state: "active", advertised_state: "active", reachable: true, power: sleeping ? "sleeping" : "awake", reason: null,
+      busy: 1, slots: 1, queue_depth: 0, free_gb: null, toolchains: {}, updated_at: job.started_at,
+      running: [{ ...expired, revision, current_step, status: sleeping ? "paused" : "running" }],
+    }],
+  });
+
+  it("accepts newer HTTP progress after watch catch-up and ignores an older HTTP replay", () => {
+    const { s } = store();
+    s.setContext({ buildersSnapshot: snapshot });
+    s.put("HGL_BUILD", "run.job", JSON.stringify({
+      ...job, status: "running", steps: [{ name: "compile", status: "running" }],
+    }), NOW, true, 12);
+    s.setContext({ buildersSnapshot: progressSnapshot(13, "link") });
+    s.flush();
+    expect(s.rows("builders")[0].running).toMatchObject([{ step_text: "link 1/2" }]);
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "compile") });
+    s.flush();
+    expect(s.rows("builders")[0].running).toMatchObject([{ step_text: "link 1/2" }]);
+  });
+
+  it("orders the first active HTTP response ahead of older expiry and watch events", () => {
+    const { s } = store();
+    s.put("HGL_HOSTS", "builder.lab1", JSON.stringify({ label: "lab1", platform: "linux" }));
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "link") });
+    s.setContext({ buildersSnapshot: snapshot });
+    s.put("HGL_BUILD", "run.job", JSON.stringify({ ...job, status: "queued" }), NOW, false, 10);
+    s.flush();
+    expect(s.rows("runs")[0].status).toBe("running");
+    expect(s.rows("builders")[0]).toMatchObject({ running: [{ step_text: "link 1/2" }], queue_depth: 0 });
+  });
+
+  it.each(["HTTP", "watch"])("keeps terminal revision through empty catch-up before a late %s value", (source) => {
+    const { s } = store();
+    s.put("HGL_BUILD", "run.job", JSON.stringify({ ...job, status: "fail" }), NOW, true, 12);
+    s.resync({ bucket: "HGL_BUILD" });
+    s.synced({ bucket: "HGL_BUILD" });
+    if (source === "HTTP") s.setContext({ buildersSnapshot: snapshot });
+    else s.put("HGL_BUILD", "run.job", JSON.stringify({ ...job, status: "running" }), NOW, false, 11);
+    s.flush();
+    expect(s.rows("runs")).toEqual([]);
+    s.put("HGL_BUILD", "run.job", JSON.stringify({ ...job, status: "fail" }), NOW, false, 12);
+    s.flush();
+    expect(s.rows("runs")[0].status).toBe("fail");
+  });
+
+  it("prevents an older active snapshot from reviving a purged run", () => {
+    const { s } = store();
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "link") });
+    s.put("HGL_BUILD", "run.job", null, NOW, true, 13);
+    s.flush();
+    expect(s.rows("builders")[0].running).toEqual([]);
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "link") });
+    s.flush();
+    expect(s.rows("builders")[0].running).toEqual([]);
+    expect(s.rows("runs")).toEqual([]);
+  });
+
+  it("refreshes sleep and wake projections without requiring a new run revision", () => {
+    const { s } = store();
+    s.setContext({ buildersSnapshot: snapshot });
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "link", true) });
+    s.flush();
+    expect(s.rows("runs")[0].status).toBe("paused");
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "link") });
+    s.flush();
+    expect(s.rows("runs")[0].status).toBe("running");
+    expect(s.rows("builders")[0].running).toMatchObject([{ status: "running" }]);
+  });
+
   it("keeps an expired step out of all active views across refresh and watch catch-up", () => {
     const { s } = store();
     s.put("HGL_HOSTS", "builder.lab1", JSON.stringify({ label: "lab1", platform: "linux" }));
-    const job = {
-      id: "job", repo: "alpha", host: "lab1", platform: "linux", head: "abcd", base: "main",
-      builder_job: true, started_at: "20261127T095500Z",
-    };
     const run = { ...job, status: "running", wall_ms: 7000, steps: [{ name: "test", status: "running" }] };
     const car = (base: string) => `# car\t${JSON.stringify({
       repo: "alpha", pr: 42, position: 1, car: true, head: "abcd", base, state: "waiting for build", since: run.started_at,
       builds: [{ platform: "linux", state: "building", builder: "lab1", job: "job" }],
     })}\n`;
-    const expired = {
-      ...job, status: "stale", revision: 11, issue: null, pr: 42, title: null,
-      requester: null, current_step: "test", step_index: 1, total_steps: 2,
-    };
-    const snapshot = { builders: [], queued: [], stale_runs: [expired] };
     const expectStale = () => {
       s.flush();
       expect(s.rows("builders")[0]).toMatchObject({ running: [], queue_depth: 0 });
@@ -629,12 +701,7 @@ describe("builders and seat waiting telemetry", () => {
     expectStale();
 
     const fresh = { ...expired, revision: 12, current_step: "next", status: "running" };
-    s.setContext({ buildersSnapshot: { queued: [], builders: [{
-      label: "lab1", platform: "linux", arch: "x86_64", executor: "local", proxy: null,
-      state: "active", advertised_state: "active", reachable: true, power: "awake", reason: null,
-      busy: 1, slots: 1, queue_depth: 0, free_gb: null, toolchains: {}, updated_at: job.started_at,
-      running: [fresh],
-    }] } });
+    s.setContext({ buildersSnapshot: progressSnapshot(12, "next") });
     s.setContext({ buildersSnapshot: snapshot }); // older HTTP replay
     s.flush();
     expect(s.rows("scheduled")[0].state).toBe("building on linux");
