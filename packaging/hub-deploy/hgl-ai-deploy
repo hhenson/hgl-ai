@@ -1,7 +1,51 @@
 #!/usr/bin/env -S -i /bin/sh
-[ "$#" = 1 ] || exit 2
-case $1 in check|install|rollback|status) ;; *) exit 2 ;; esac
+# The mode travels in argv independently of sudo's treatment of stdin.
+case $# in
+    1) case $1 in check|install|rollback|status) ;; *) exit 2 ;; esac ;;
+    2) case "$1 $2" in
+           '--supervised check'|'--supervised status'|'--reserved install') ;;
+           *) exit 2 ;;
+       esac ;;
+    *) exit 2 ;;
+esac
 . /usr/local/libexec/hgl-ai-deploy-common.sh
+
+# D3 passes the locked generation itself. A pipe, a different inode or
+# an independently reopened descriptor cannot carry that reservation.
+# Keep the same open file description across a caller timeout, including
+# in mv if the helper exits during the switch. Never read from it.
+if [ "$1" = --reserved ]; then
+    [ /dev/stdin -ef "$binary" ] && /usr/bin/flock -xn 0 || die 'executable reservation required'
+    exec 8<&0 </dev/null
+    shift
+fi
+
+# Only recovery status and debt repair have a cancellation socket. The
+# deploy UID cannot kill a root process. Use a privileged PID 1 to supervise
+# the same fixed verb. Its exit tears down even nested probe namespaces.
+# The socket carries no arguments. EOF, data or read failure all cancel.
+if [ "$1" = --supervised ]; then
+    [ -S /dev/stdin ] || die 'cancellation socket required'
+    # Never load shell startup files on socket stdin. Wait for the watcher
+    # to prove the peer is still open before dispatching the ordinary verb.
+    exec /usr/bin/unshare --pid --fork --kill-child /bin/bash --noprofile --norc -p -euc '
+        trap "exit 124" USR1
+        supervisor=$$
+        exec 3<&0
+        coproc watcher {
+            exec 2>/dev/null
+            printf . >&3 || exit 1
+            echo ready
+            IFS= read -r -d "" -n 1 <&3 || :
+            kill -USR1 "$supervisor"
+        }
+        IFS= read -r ack <&"${watcher[0]}"
+        [ "$ack" = ready ]
+        echo "deploy: supervised" >&2
+        "$1" "$2" </dev/null 3<&- &
+        wait "$!"
+    ' supervisor "$helper" "$2"
+fi
 
 # Pin each directory entry without dereferencing it. Only open the private
 # link after checking its type and UID. The deploy user can change the source

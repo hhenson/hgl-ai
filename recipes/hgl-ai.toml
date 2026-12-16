@@ -584,7 +584,7 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "hub-health-integration"
-run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib -- hub::live:: host::live::"
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib -- hub::live:: host::live:: host::deploy::tests::ceiling::"
 platforms = ["linux", "macos"]
 paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 cargo_group = "hub"

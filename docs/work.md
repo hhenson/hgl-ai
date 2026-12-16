@@ -185,7 +185,7 @@ Keep comments short.
 - **WORK-9 — Self-hosting.** hgl-ai's own issues go through the factory like any other
   repository's. A task builds and tests in its worktree against hub instances of its own
   (the test suites start their own `nats-server`); it never touches the running hub or services.
-- **WORK-10 — Deploying.** A landed change to hgl-ai is not live until the controller deploys it:
-  install the binary from the merge commit, keep the previous one beside it, restart the services
-  host by host (hub last), and run `doctor` on each. A failed `doctor` restores the previous binary.
-  The factory never deploys itself automatically.
+- **WORK-10 — Deploying.** On the hub host, once enabled, `hgl-ai host deploy`
+  builds landed Forge main, checks it through the root helper and verifies daemon
+  handovers. A new doctor failure blocks installation. Failed readiness triggers
+  rollback. The hub stays up. Other hosts keep their existing rollout procedures.

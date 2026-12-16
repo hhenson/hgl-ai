@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
-use hgl_ai_bus::Bus;
+use hgl_ai_bus::{Bus, check_kv_key};
 use hgl_ai_config::Fleet;
 use hgl_ai_proto::build::{
-    BuildStatus, BuilderRecord, BuilderRestarts, Summary, check_build_id, run_key, verdict_platform,
+    BuildStatus, BuilderRecord, BuilderRestarts, Summary, check_build_id, check_repo, recipe_key,
+    run_key, verdict_platform,
 };
 use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{HostRecord, Seat, TaskKey, parse_stamp, utc_stamp};
@@ -149,6 +150,15 @@ pub enum Finding {
 }
 
 impl Finding {
+    /// The incident key of a running build, independent of its age and recipe.
+    pub fn overdue_build_key(host: &str, build_id: &str) -> String {
+        format!(
+            "overdue-build:{}:{}",
+            single_line(host, 100),
+            single_line(build_id, 100)
+        )
+    }
+
     /// The incident this finding belongs to. It names the affected host, builder or build,
     /// never evidence that moves while the fault lasts (heartbeat age, restart count,
     /// builds added to a requeue list), so a subscriber can suppress repeats of one
@@ -191,7 +201,7 @@ impl Finding {
             Self::QueuedBuild { build_id, .. } => format!("queued-build:{}", clean(build_id)),
             Self::OverdueBuild {
                 builder, build_id, ..
-            } => format!("overdue-build:{}:{}", clean(builder), clean(build_id)),
+            } => Self::overdue_build_key(builder, build_id),
             // One seat's assignment of one task, whether the clock or only its evidence
             // is missing: the same incident (hgl-ai#1467).
             Self::IdlePrioritySeat { incident, .. }
@@ -215,6 +225,8 @@ pub struct Snapshot {
     pub bridges: Vec<HostRecord>,
     pub builders: Vec<BuilderRecord>,
     pub runs: Vec<Summary>,
+    /// Longest step budget for a local run with a retained recipe revision.
+    pub local_run_timeouts: BTreeMap<String, Duration>,
     /// Build ID to (builder, dispatch stamp) before a first run exists.
     pub awaiting_intake: BTreeMap<String, (String, String)>,
     /// Live waits whose start may have fallen out of retained history.
@@ -239,9 +251,19 @@ async fn run_keys(bus: &Bus) -> Result<BTreeSet<String>, StoreError> {
         .collect())
 }
 
-/// Read the hub without changing fleet state. Read retained revisions so a build
-/// that has already resumed or finished still contributes its shutdown requeue.
+/// Read the hub without changing fleet state, including thresholds from pinned recipes.
 pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError> {
+    let mut snapshot = read_without_recipe_timeouts(bus, now).await?;
+    snapshot.local_run_timeouts = local_run_timeouts(bus, &snapshot.runs).await?;
+    Ok(snapshot)
+}
+
+/// Read fleet state without looking up pinned recipes. Retained run revisions
+/// still contribute shutdown requeues after the build resumes or finishes.
+pub async fn read_without_recipe_timeouts(
+    bus: &Bus,
+    now: DateTime<Utc>,
+) -> Result<Snapshot, StoreError> {
     let (bridges, builders) = tokio::try_join!(Box::pin(bus.hosts()), Box::pin(bus.builders()))?;
     let cutoff = (now - REQUEUE_WINDOW).timestamp();
     let (_, cursor_revision) = bus.state_last(REOFFER_PENDING).await?;
@@ -343,6 +365,47 @@ pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError>
     Err(StoreError::Other(
         "queued builds changed throughout the fleet health scan".into(),
     ))
+}
+
+async fn local_run_timeouts(
+    bus: &Bus,
+    runs: &[Summary],
+) -> Result<BTreeMap<String, Duration>, StoreError> {
+    use std::collections::btree_map::Entry;
+
+    let mut recipes = BTreeMap::new();
+    let mut timeouts = BTreeMap::new();
+    for run in runs.iter().filter(|run| {
+        run.status == BuildStatus::Running
+            && run.executor == "local"
+            && !run.builder_job
+            && run.proxy.is_none()
+            && check_repo(&run.repo).is_ok()
+            && check_kv_key(&recipe_key(&run.repo)).is_ok()
+    }) {
+        let Some(rev) = run.recipe_rev else { continue };
+        let recipe = match recipes.entry((run.repo.as_str(), rev)) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let recipe = match store::recipe_get(bus, &run.repo, Some(rev)).await {
+                    Ok(recipe) => recipe,
+                    Err(e @ StoreError::Bus(_)) => return Err(e),
+                    Err(e) => {
+                        tracing::warn!(repo = %run.repo, rev, "reading fleet-health recipe: {e}");
+                        None
+                    }
+                };
+                entry.insert(recipe)
+            }
+        };
+        if let Some(recipe) = recipe
+            && let Ok(steps) = recipe.recipe.plan(run.platform, None)
+            && let Some(budget) = steps.into_iter().map(|step| step.budget()).max()
+        {
+            timeouts.insert(run.id.clone(), budget);
+        }
+    }
+    Ok(timeouts)
 }
 
 struct QueuedRun {
@@ -532,18 +595,23 @@ pub fn evaluate(
             continue;
         };
         let age = now - started;
+        let run_timeout = snapshot
+            .local_run_timeouts
+            .get(id)
+            .copied()
+            .unwrap_or(turn_timeout);
         match status {
             BuildStatus::Queued if age > QUEUE_LIMIT => findings.push(Finding::QueuedBuild {
                 builder: host.clone(),
                 build_id: id.clone(),
                 elapsed_secs: age.num_seconds() as u64,
             }),
-            BuildStatus::Running if age.to_std().is_ok_and(|d| d > turn_timeout) => {
+            BuildStatus::Running if age.to_std().is_ok_and(|d| d > run_timeout) => {
                 findings.push(Finding::OverdueBuild {
                     builder: host.clone(),
                     build_id: id.clone(),
                     elapsed_secs: age.num_seconds() as u64,
-                    timeout_secs: turn_timeout.as_secs(),
+                    timeout_secs: run_timeout.as_secs(),
                 });
             }
             _ => {}
@@ -815,7 +883,7 @@ impl fmt::Display for Finding {
                 timeout_secs,
             } => write!(
                 f,
-                "orphan build {} on {} has been running for {elapsed_secs}s (turn timeout {timeout_secs}s)",
+                "build {} on {} has been running for {elapsed_secs}s (threshold {timeout_secs}s)",
                 clean(build_id),
                 clean(builder)
             ),

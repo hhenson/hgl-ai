@@ -81,6 +81,7 @@ impl Hub {
             ("operator", Role::HostRestart),
             ("alpha-host", Role::Host),
             ("beta-host", Role::Host),
+            ("deploy_chief", Role::Host),
             ("build-1", Role::Seat),
             ("hub-lander", Role::Lander),
             ("hub-controller", Role::Controller),

@@ -97,6 +97,9 @@ impl Target {
                 Target::ProvisionedFeed { stream, consumer } => {
                     out.extend(feed_pull(stream, consumer));
                 }
+                Target::LastForSubject { stream, subject } => {
+                    out.push(api_stream(&format!("DIRECT.GET.{stream}.{subject}")));
+                }
                 Target::BySequence(s) => {
                     out.push(api(&format!("STREAM.INFO.{s}")));
                     out.push(api(&format!("STREAM.MSG.GET.{s}")));

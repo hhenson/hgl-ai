@@ -139,6 +139,8 @@ impl Bus {
     /// The value of `key` at `revision`, if that revision is still kept and is a write.
     pub async fn build_get_revision(&self, key: &str, revision: u64) -> Result<Option<BuildEntry>> {
         check_kv_key(key)?;
+        #[cfg(feature = "integration-tests")]
+        self.before_write(&format!("before-revision:{key}")).await;
         let store = self.build_store().await?;
         // Ask for this subject so a revision belonging to another key never enters
         // the client (or its diagnostics).
@@ -418,8 +420,7 @@ impl Bus {
 
     /// Write `HGL_HOSTS/builder.<label>`; it expires like a host record.
     pub async fn builder_put(&self, rec: &BuilderRecord) -> Result<()> {
-        let store = self.store(&self.hosts, KV_HOSTS).await?;
-        super::put_json(store, &builder_key(&rec.label), rec).await
+        self.put_heartbeat(&builder_key(&rec.label), rec).await
     }
 
     /// Remove a builder record (a builder stopping or retiring).

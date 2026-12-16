@@ -50,7 +50,12 @@ impl Fake {
 }
 
 impl Hub for Fake {
-    async fn findings(&self, now: DateTime<Utc>) -> Result<(Vec<Finding>, BTreeSet<String>)> {
+    async fn findings(
+        &self,
+        now: DateTime<Utc>,
+        _: &Ledger,
+        _: &OverdueLedger,
+    ) -> Result<Observations> {
         let world = self.0.lock().unwrap();
         if world.fail_read {
             return Err(invalid("hub unreadable"));
@@ -69,7 +74,10 @@ impl Hub for Fake {
             &fleet_health::Snapshot::default(),
             now,
         );
-        Ok((findings, BTreeSet::new()))
+        Ok(Observations {
+            findings,
+            ..Observations::default()
+        })
     }
 
     async fn load(&self) -> Result<(Ledger, u64)> {
@@ -94,6 +102,14 @@ impl Hub for Fake {
         }
         world.ledger = Some((serde_json::to_string(ledger).unwrap(), revision + 1));
         Ok(revision + 1)
+    }
+
+    async fn load_overdue(&self) -> Result<(OverdueLedger, u64)> {
+        Ok((OverdueLedger::default(), 0))
+    }
+
+    async fn save_overdue(&self, _: &OverdueLedger, _: u64) -> Result<u64> {
+        panic!("this fixture only supplies bridge findings")
     }
 
     async fn sent(&self, note_id: &str) -> Result<bool> {

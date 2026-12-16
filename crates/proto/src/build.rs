@@ -244,6 +244,21 @@ pub struct CxxStats {
     pub hits: u32,
     pub misses: u32,
     pub uncacheable: u32,
+    /// Absent on older builders and when the log cannot account for every call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakdown: Option<CxxUncacheable>,
+}
+
+/// Mutually exclusive counts summing to `CxxStats::uncacheable`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CxxUncacheable {
+    /// Explicit request, regardless of whether the compiler loaded the PCH.
+    pub explicit_pch: u32,
+    /// GCC emitted a positive pch_preprocess marker.
+    pub implicit_pch: u32,
+    pub other_bypass: u32,
+    /// Uncacheable calls handled by ccache itself.
+    pub ccache: u32,
 }
 
 /// The failed execution preceding a retry. Its log is addressed as STEP@first.
