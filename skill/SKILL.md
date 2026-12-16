@@ -87,9 +87,9 @@ hgl-ai gh approve|sendback REPO PR HEAD --body-file F   one forge comment, then 
 hgl-ai build run REPO --platform P --head SHA --base main --issue PR [--detach]
                                         run a recipe build of the head merged onto forge main
                                         (non-verdict; use `build gate` for BUILD-15 verdicts)
-hgl-ai build gate REPO PR               ask and judge the BUILD-15 gate verdicts for the head on forge main
+hgl-ai build gate REPO PR               check the queue position or build on main outside the queue
 hgl-ai build gate REPO --ahead PR... [--wait]
-                                        gate each PR or PR@HEAD on the clean merges before it
+                                        pin PR@HEAD in delivery order (see Controller step 1)
 hgl-ai build recipe history|export REPO the recipe revisions; the newest one's text
 hgl-ai gh batch open REPO PR@HEAD ... --with-clean REASON
                                         a landing batch of clean PRs; records the exception
@@ -147,8 +147,10 @@ Use the JSON body below for `receipt`.
   review and exact-tree gate requirements. This supersedes early slot release.
   If integration requires fundamental rework, remove the item from the landing
   stack and return it for correction while retaining its work slot. Restack affected
-  successors, block dependent items and refresh affected evidence. Re-enter on Ready
-  at the corrected exact head with the required reviews and gates.
+  successors, block dependent items and refresh affected evidence. On a new
+  canonical Ready at the corrected head, verify the restack and dependencies.
+  Clear only resolved withdrawal holds for projection, preserving other holds.
+  Land and batch selection still require exact-head reviews and exact-tree gates.
 - Standing principles (all roles; hgl-ai `docs/roles.md`). HPH, 2026-11-30 (hgl-ai#466):
   "we should always work on improving consistency and tooling to reduce errrors". Flag a
   recurring error or manual step; its fix is a gate, check or automation, not a note or
@@ -238,10 +240,22 @@ needs an independent family. The forge's `main` is
 protected and only the operator, as the lander, merges. Ask for one landing at a time
 only after every Land prerequisite in `skill/controller-runbook.md` tick step 9 holds at
 the exact head on current forge `main`:
-1. Request and judge the repository's applicable BUILD-15 gate verdicts with
-   `hgl-ai build gate REPO PR` (or `hgl-ai build gate REPO --ahead PR...` for queued clean
-   PRs; `docs/build.md` BUILD-15; skipped when every changed path matches
-   `verdicts_skip_paths`).
+1. Follow the receipt procedure in `skill/controller-runbook.md` for BUILD-15.
+   With `ahead` enabled, wait for an ordinary clean successor's projection.
+   An out-of-queue request can start a standalone build. For a successor,
+   request standalone checks only if `coord.ahead.<repo>` shows a projected
+   gate failure still awaiting readmission. First verify a later clean receipt
+   at the exact head and confirm current forge `main`. Ask for missing checks
+   on that head merged onto `main` alone with `hgl-ai build gate REPO --ahead PR@HEAD`
+   (one pin), even with `at_ready` disabled. Recheck the head, main and tree
+   before counting those passes.
+   For delivery, including after readmission, verify the selected position,
+   prefix heads and exact tree. Wait for that projection with `ahead` enabled.
+   With it disabled, supply the full verified prefix in order. Pin each head
+   with `hgl-ai build gate REPO --ahead PR@HEAD...`. Use `hgl-ai build gate REPO PR`
+   for independent clean PRs on `main`. In both phases reuse matching passes
+   and pending builds for the same tree, platform and active recipe. Skip local
+   verdicts only when every changed path matches `verdicts_skip_paths`.
 2. Run `hgl-ai land check REPO PR HEAD`, which verifies all nine prerequisites:
    (1) open non-draft PR targeting `main` at the exact head,
    (2) required ROLE-11 review receipts (or eligible carry),
