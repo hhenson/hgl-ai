@@ -634,7 +634,7 @@ async fn fleet_health_adopts_a_shared_pending_alert_below_the_recipe_threshold()
 async fn fleet_health_rolls_back_to_retention_without_recipe_thresholds() {
     for cut in [Some(false), Some(true), None] {
         for evicted in [false, true] {
-            staged_rollback(cut, evicted).await;
+            Box::pin(staged_rollback(cut, evicted)).await;
         }
     }
 }
