@@ -588,6 +588,80 @@ async fn changes_during_final_pull(changes: &[&str]) {
 
 async fn change_evidence(r: &Rig, t: &Target, change: &str) {
     match change {
+        "unreadable host" => {
+            let hgl_ai_bus::Credential::Nkey { seed, .. } = &r.admin else {
+                unreachable!()
+            };
+            let client = async_nats::ConnectOptions::with_nkey(seed.clone())
+                .connect(r.b.url())
+                .await
+                .unwrap();
+            async_nats::jetstream::new(client)
+                .get_key_value(hgl_ai_proto::KV_HOSTS)
+                .await
+                .unwrap()
+                .put("other", "{".into())
+                .await
+                .unwrap();
+        }
+        "unrelated seat" | "controller host" => {
+            let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+            let mut extra = host.seats[0].clone();
+            extra.seat = if change == "controller host" {
+                r.s.controller.clone()
+            } else {
+                Seat::new("r4").unwrap()
+            };
+            host.seats.push(extra);
+            r.b.host_put(&host).await.unwrap();
+        }
+        "hold" => r.hold_dispatch_for(&r.s.controller).await,
+        "drain" => {
+            r.b.state_put("mode", "drain").await.unwrap();
+        }
+        "Sol role" | "Sol model" => {
+            let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+            let sol = host
+                .seats
+                .iter_mut()
+                .find(|s| s.seat.as_str() == SOL.0)
+                .unwrap();
+            if change == "Sol role" {
+                sol.role = hgl_ai_proto::Role::Implementor;
+            } else {
+                sol.model = ASTRA.1.into();
+            }
+            r.b.host_put(&host).await.unwrap();
+        }
+        "Astra finding" => {
+            let mut receipt = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
+            receipt.repo = t.repo.clone();
+            receipt.pr = t.pr;
+            receipt.head = t.head.clone();
+            receipt.main = t.main.clone();
+            receipt.family = t.family;
+            receipt.reviewer = Seat::new(ASTRA.0).unwrap();
+            receipt.model = ASTRA.1.into();
+            receipt.verdict = hgl_ai_proto::Verdict::Findings;
+            let mut note = Note::new(
+                receipt.reviewer.clone(),
+                r.s.controller.clone(),
+                NoteKind::Receipt,
+                serde_json::to_string(&receipt).unwrap(),
+            );
+            note.repo = Some(t.repo.clone());
+            note.issue = t.pr;
+            note.head = Some(t.head.clone());
+            r.b.send(&note).await.unwrap();
+        }
+        "thread" => {
+            r.fx.fake.thread(7, "r5");
+        }
+        "label" => r.fx.fake.set(|s| s.set_labels(7, &["hold"])),
+        "author" => {
+            r.fx.fake
+                .set(|s| s.pulls.get_mut(&7).unwrap().author = Some("other".into()))
+        }
         seat if seat == SOL.0 || seat == ASTRA.0 => {
             // Record a same-family contributor without publishing a note.
             let tree = serde_json::from_value(json!({
@@ -716,6 +790,43 @@ async fn owner_dispatch_binds_build_passes_across_final_guard() {
     .await;
 }
 
+#[tokio::test]
+async fn owner_dispatch_binds_scope_and_notes_across_final_guard() {
+    use crate::land::check::dispatch_fixture::{OWNER_BEFORE_FINAL_GUARD, OWNER_GUARD_COMPLETE};
+    for point in [&OWNER_BEFORE_FINAL_GUARD, &OWNER_GUARD_COMPLETE] {
+        for change in [
+            "hold",
+            "drain",
+            "Sol role",
+            "Sol model",
+            "Astra finding",
+            "forge hold",
+        ] {
+            Box::pin(change_before_authorization(point, change)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_dispatch_needs_readable_hosts_and_stable_controller_scope() {
+    use crate::land::check::dispatch_fixture::OWNER_GUARD_COMPLETE;
+    for change in ["unreadable host", "controller host", "unrelated seat"] {
+        Box::pin(change_before_authorization(&OWNER_GUARD_COMPLETE, change)).await;
+    }
+}
+
+#[tokio::test]
+async fn owner_dispatch_rechecks_forge_evidence() {
+    use crate::land::check::dispatch_fixture::OWNER_BEFORE_FINAL_GUARD;
+    for change in ["thread", "label", "author"] {
+        Box::pin(change_before_authorization(
+            &OWNER_BEFORE_FINAL_GUARD,
+            change,
+        ))
+        .await;
+    }
+}
+
 async fn change_before_authorization(
     point: &'static tokio::task::LocalKey<Arc<tokio::sync::Barrier>>,
     change: &str,
@@ -734,12 +845,29 @@ async fn change_before_authorization(
     }
     let position = r.b.notes_window().await.unwrap();
     Box::pin(change_evidence(&r, &t, change)).await;
-    assert_eq!(r.b.notes_window().await.unwrap(), position);
+    assert_eq!(
+        r.b.notes_window().await.unwrap() != position,
+        change == "Astra finding"
+    );
     tokio::join!(barrier.wait(), pass);
+    if change == "unrelated seat" {
+        r.assert_once_for(&[42, 7]).await;
+        return;
+    }
+    assert_eq!(
+        r.fx.repos.main(),
+        r.fx.repos.base,
+        "primary moved after {change}"
+    );
     r.untouched().await;
     assert!(r.fx.repos.staged(7).is_some());
     assert_eq!(r.records().await[0]["state"], "waiting");
     Box::pin(r.round()).await;
+    if change == "controller host" {
+        // A new decision can use the new controller location.
+        r.assert_once_for(&[42, 7]).await;
+        return;
+    }
     r.untouched().await;
 }
 

@@ -1712,6 +1712,16 @@ async fn read_scoped_evidence(
     seats: &Seats,
     exact: Option<&super::owner::Target>,
 ) -> Result<BTreeMap<(String, u64), Evidence>> {
+    Ok(scoped_evidence(
+        read_review_notes(bus, s).await?,
+        exact.map_or(&s.owner, |t| s.owner_for(&t.repo)),
+        &s.controller,
+        seats,
+        exact,
+    ))
+}
+
+async fn read_review_notes(bus: &Bus, s: &Settings) -> Result<Vec<StreamNote>> {
     let read = s.review_inboxes();
     let mut notes = Vec::new();
     let mut from = 1;
@@ -1723,13 +1733,7 @@ async fn read_scoped_evidence(
             None => break,
         }
     }
-    Ok(scoped_evidence(
-        notes,
-        exact.map_or(&s.owner, |t| s.owner_for(&t.repo)),
-        &s.controller,
-        seats,
-        exact,
-    ))
+    Ok(notes)
 }
 
 /// The live hosts that serve the given seat.
@@ -2425,93 +2429,8 @@ fn review_digest(p: &LandPull, authors: &[Family], simple: bool, evidence: &Evid
     Sha256::digest(data).into()
 }
 
-async fn current_review(
-    forge: &impl Forge,
-    s: &Settings,
-    bus: &Bus,
-    work: &super::owner::Registration,
-    p: &LandPull,
-    hosts: &[HostRecord],
-    bound: &crate::authors::Authorship,
-) -> Result<Option<[u8; 32]>> {
-    let t = &work.target;
-    if !Box::pin(work.matches(forge, s, p)).await? || !crate::authors::registered(bus, t).await? {
-        return Ok(None);
-    }
-    let simple = policy::gpt(&bound.families)
-        && Box::pin(policy::simple(
-            forge,
-            s,
-            &t.repo,
-            t.pr,
-            &bound.tasks,
-            Some(&t.main),
-            &t.head,
-        ))
-        .await?;
-    let mut evidence = Box::pin(read_scoped_evidence(
-        bus,
-        s,
-        &Seats::from_hosts(hosts),
-        Some(t),
-    ))
-    .await?
-    .remove(&(t.repo.clone(), t.pr))
-    .unwrap_or_default();
-    evidence
-        .reviews
-        .retain(|r| !r.clean || !bound.seats.contains(&r.reviewer));
-    let list = Box::pin(forge.review_threads(&t.repo, t.pr)).await?;
-    let threads = crate::gate::unresolved_threads(&list, &s.review_bot);
-    if threads.other > 0 || threads.bot_at(&t.head) > 0 {
-        return Ok(None);
-    }
-    Ok(Some(review_digest(p, &bound.families, simple, &evidence)))
-}
-
-/// The review and build inputs that can change without advancing Notes.
-struct OwnerDispatch<'a> {
-    authority: &'a super::owner::Authority,
-    branch: String,
-    authors: crate::authors::Authorship,
-    builds: super::owner::Protection,
-}
-
-impl OwnerDispatch<'_> {
-    /// The final guard closes the dispatch decision. Only validate the
-    /// captured inputs after it, with no further lease or hold decision.
-    async fn authorize(&self, bus: &Bus, guard: crate::guard::Guard<'_>, step: &str) -> Result<()> {
-        #[cfg(all(test, feature = "integration-tests"))]
-        dispatch_fixture::pause(&dispatch_fixture::OWNER_BEFORE_FINAL_GUARD).await;
-        guard.check(step).await?;
-        #[cfg(all(test, feature = "integration-tests"))]
-        dispatch_fixture::pause(&dispatch_fixture::OWNER_GUARD_COMPLETE).await;
-
-        // Rebind seats and tasks too. A coordinator round can add a
-        // reviewer to a task ledger without changing the author families.
-        let t = &self.authority.work.target;
-        let (authors, registered, protected) = tokio::try_join!(
-            Box::pin(crate::authors::bound(
-                bus,
-                &t.repo,
-                t.pr,
-                &self.branch,
-                None
-            )),
-            Box::pin(self.authority.current_generation(bus)),
-            Box::pin(self.builds.unchanged(bus)),
-        )?;
-        if authors != self.authors {
-            return Err(Error::LandingStopped("owner authorship changed".into()));
-        }
-        if !registered || !protected {
-            return Err(Error::LandingStopped(
-                "owner landing protection changed".into(),
-            ));
-        }
-        Ok(())
-    }
-}
+mod owner_dispatch;
+use owner_dispatch::OwnerDispatch;
 
 /// Repeat items 1 and 7 after staging, using the same label and host scope.
 pub(crate) async fn before_dispatch<F: Forge>(
@@ -2529,11 +2448,15 @@ pub(crate) async fn before_dispatch<F: Forge>(
     let forge = crate::forge::Guarded::new(forge, guard);
     let repo = &target.repo;
     let rules = s.gate_rules(repo);
-    let mut pull = Ok(Box::pin(forge.land_pull(repo, target.number)).await?);
-    let mut question = Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await;
+    let pull = Ok(Box::pin(forge.land_pull(repo, target.number)).await?);
+    let question = Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await;
     let (confirmed, owner) =
         Box::pin(ask.confirm(s, bus, repo, target.number, &target.head, main)).await?;
-    let mut hosts = bus.hosts().await?;
+    let hosts = if owner.is_some() {
+        bus.dispatch_hosts(chrono::Utc::now()).await?
+    } else {
+        bus.hosts().await?
+    };
     #[cfg(all(test, feature = "integration-tests"))]
     dispatch_fixture::pause(&dispatch_fixture::BEFORE_GUARD).await;
     guard.check("dispatching the checked Land ask").await?;
@@ -2554,47 +2477,15 @@ pub(crate) async fn before_dispatch<F: Forge>(
     dispatch_fixture::pause(&dispatch_fixture::AFTER_START_PUSH).await;
     guard.check("dispatching the checked Land ask").await?;
     let protection = if let Some(a) = owner.as_deref() {
-        // Keep the additional owner reads off the ordinary dispatch stack.
-        let dispatch = Box::pin(async {
-            let fresh = Box::pin(forge.land_pull(repo, target.number)).await?;
-            hosts = bus.hosts().await?;
-            let bound = Box::pin(crate::authors::bound(
-                bus,
-                repo,
-                target.number,
-                &fresh.branch,
-                None,
-            ))
-            .await?;
-            let review = Box::pin(current_review(
-                &forge, s, bus, &a.work, &fresh, &hosts, &bound,
-            ))
-            .await?;
-            if review.is_none()
-                || review != ask.owner_review
-                || Box::pin(forge.land_pull(repo, target.number)).await? != fresh
-            {
-                return Err(Error::LandingStopped(
-                    "owner landing protection changed".into(),
-                ));
-            }
-            let branch = fresh.branch.clone();
-            pull = Ok(fresh);
-            question = Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await;
-            // Neither a changed recipe nor a demoted verdict advances Notes.
-            // Check both platforms after the last Forge read.
-            let Some(proof) = Box::pin(a.work.target.protection(bus, s)).await? else {
-                return Err(Error::LandingStopped(
-                    "owner build protection changed".into(),
-                ));
-            };
-            Ok(OwnerDispatch {
-                authority: a,
-                branch,
-                authors: bound,
-                builds: proof,
-            })
-        })
+        let dispatch = Box::pin(OwnerDispatch::capture(
+            a,
+            &forge,
+            bus,
+            s,
+            &hosts,
+            &pull,
+            ask.owner_review,
+        ))
         .await?;
         #[cfg(all(test, feature = "integration-tests"))]
         dispatch_fixture::pause(&dispatch_fixture::OWNER_BEFORE_SCOPED_HOLDS).await;
@@ -2604,7 +2495,8 @@ pub(crate) async fn before_dispatch<F: Forge>(
     };
     let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
     let (stream, first, last) = bus.notes_window().await?;
-    if (stream, last) != confirmed
+    if stream != confirmed.0
+        || last != confirmed.1
         || !(first..=last).contains(&ask.seq)
         || ask
             .owner
@@ -2624,7 +2516,13 @@ pub(crate) async fn before_dispatch<F: Forge>(
     }
     let step = "dispatching the checked Land ask";
     if let Some(dispatch) = protection {
-        Box::pin(dispatch.authorize(bus, guard, step)).await
+        #[cfg(all(test, feature = "integration-tests"))]
+        dispatch_fixture::pause(&dispatch_fixture::OWNER_BEFORE_FINAL_GUARD).await;
+        let simple = Box::pin(dispatch.check_forge(&forge, s, bus, &pull)).await?;
+        guard.check(step).await?;
+        #[cfg(all(test, feature = "integration-tests"))]
+        dispatch_fixture::pause(&dispatch_fixture::OWNER_GUARD_COMPLETE).await;
+        Box::pin(dispatch.finish(s, guard, &pull, &shared, (stream, first, last), simple)).await
     } else {
         guard.confirm_lock(step).await
     }
