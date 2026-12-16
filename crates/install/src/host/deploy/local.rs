@@ -306,7 +306,7 @@ impl Local<'_> {
         Ok(())
     }
 
-    fn helper(&self, verb: Verb) -> Result<Output> {
+    fn helper(&self, verb: Verb, budget: Duration) -> Result<Output> {
         let arg = match verb {
             Verb::Status => "status",
             Verb::Check => "check",
@@ -317,27 +317,41 @@ impl Local<'_> {
             self.sys,
             Cmd::new("/usr/bin/sudo")
                 .args(["-n", "/usr/local/sbin/hgl-ai-deploy", arg])
-                .timeout(Duration::from_secs(if matches!(verb, Verb::Status) {
-                    15
-                } else {
-                    600
-                })),
+                .timeout(budget),
         )
     }
 
-    pub fn inspect(&self) -> Result<Inspection> {
-        let status = parse(&self.helper(Verb::Status)?)?;
+    pub fn inspect(&self, remaining: impl Fn() -> Duration) -> Result<Inspection> {
+        // The helper is synchronous. Bound every child, and discard late
+        // results even if the enclosing Tokio timer has not yet run.
+        let invoke = |verb| {
+            let limit = if matches!(verb, Verb::Status) {
+                15
+            } else {
+                600
+            };
+            let budget = remaining().min(Duration::from_secs(limit));
+            if budget.is_zero() {
+                return Err(other("deploy inspection deadline expired"));
+            }
+            let out = self.helper(verb, budget)?;
+            if remaining().is_zero() {
+                return Err(other("deploy inspection deadline expired"));
+            }
+            Ok(out)
+        };
+        let status = parse(&invoke(Verb::Status)?)?;
         if matches!(&status, Inspection::Complete(s) if s.owed) {
-            // This check can only discharge an existing verification debt.
-            // Even a successful retry never becomes an installation ticket.
-            let _ = self.helper(Verb::Check);
-            return parse(&self.helper(Verb::Status)?);
+            // Debt repair shares this observation window. It never issues
+            // a ticket. Only a fresh status can prove the debt cleared.
+            let _ = invoke(Verb::Check);
+            return parse(&invoke(Verb::Status)?);
         }
         Ok(status)
     }
 
     pub fn check(&self, main: &str, base: &str) -> Result<()> {
-        let out = self.helper(Verb::Check)?;
+        let out = self.helper(Verb::Check, Duration::from_secs(600))?;
         if out.ok() {
             let (target, prior) = receipt(
                 out.stdout.lines().next_back().unwrap_or_default(),
@@ -352,7 +366,7 @@ impl Local<'_> {
 
     pub fn apply(&self, verb: Verb) {
         // The next status distinguishes a failure before or after the switch.
-        let _ = self.helper(verb);
+        let _ = self.helper(verb, Duration::from_secs(600));
     }
 
     /// Atomic rename changes the executable's ctime. A service can already

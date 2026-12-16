@@ -407,7 +407,9 @@ locks its journal, verifies the checked snapshot and switches the files.
 Neither lock blocks Forge landings. A landing after the cutoff, including
 during the switch, is eligible on the next tick after verification.
 
-The daemons then restart themselves. Outgoing bridge and builder processes
+Before building, the deployer checks the installed builder and bridge
+against their pinned identities. The bridge signs with an isolated
+service key. After installation the daemons restart themselves. Outgoing bridge and builder processes
 finish their work. Their signed heartbeats must match the pinned keys,
 host and commit and be fresh since the switch. The hub stays up.
 If verification fails, the deployer
@@ -415,8 +417,11 @@ restores the previous set and verifies it. Check `HGL_MANAGEMENT/deploy` for
 the installed commit, work in progress, stage seconds and failed commits.
 After a restart, a pre-switch intent with the original installation still
 intact requires a fresh build and check. The deployer retries unreadable
-helper status for up to 150 seconds and requires both journal stamps to
-resolve uniquely before rollback.
+helper status for up to 150 seconds, including any check to clear an
+outstanding verification and the final status read. Both journal stamps
+must resolve uniquely before rollback. Alert attempts without delivery
+proof remain in `unconfirmed` for operator reconciliation. A healthy
+installation continues checking main.
 Each failed commit is skipped on future ticks. A `broken` record stops
 deployment until the operator verifies and repairs the installation.
 

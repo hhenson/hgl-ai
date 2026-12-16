@@ -14,27 +14,23 @@ impl<J: Journal> Deployer<'_, J> {
         self.hub.save(&self.record).await
     }
 
-    async fn notify(&mut self) -> Result<()> {
-        if let Some(sha) = &self.record.pending {
+    async fn notify(&mut self, fresh: bool) -> Result<()> {
+        if let Some(sha) = self.record.pending.take() {
             let why = self
                 .record
                 .failed
-                .get(sha)
+                .get(&sha)
                 .ok_or_else(|| other("missing deploy failure"))?;
-            // A crash after publication can outlast broker deduplication.
-            // Close the one authorized position before allowing a fresh one.
-            let delivered = match &self.record.alert_position {
-                Some(at) => self.hub.delivered(sha, at).await?,
-                None => false,
+            // Only the writer of the intent may publish. On restart an
+            // unavailable receipt must neither replay nor stall an Idle hub.
+            let confirmed = if fresh {
+                self.hub.alert(&sha, why).await.is_ok()
+            } else {
+                self.hub.delivered(&sha).await.unwrap_or(false)
             };
-            if !delivered {
-                let (at, ticket) = self.hub.reserve().await?;
-                self.record.alert_position = Some(at);
-                self.hub.save(&self.record).await?;
-                self.hub.alert(sha, why, &ticket).await?;
+            if !confirmed {
+                self.record.unconfirmed.insert(sha);
             }
-            self.record.alert_position = None;
-            self.record.pending = None;
             self.hub.save(&self.record).await?;
         }
         Ok(())
@@ -54,7 +50,7 @@ impl<J: Journal> Deployer<'_, J> {
         }
         self.enter(if broken { State::Broken } else { State::Idle })
             .await?;
-        self.notify().await
+        self.notify(true).await
     }
 
     fn change(&self) -> Result<(String, String)> {
@@ -108,8 +104,12 @@ impl<J: Journal> Deployer<'_, J> {
     // A dying probe can retain D2's lock for its full 120-second timeout.
     // Retry observations only. Never repeat install or rollback on a read error.
     async fn inspect(&self) -> Option<Inspection> {
-        wait_for_evidence(Duration::from_secs(150), Duration::from_secs(5), || async {
-            self.local.inspect().ok()
+        let budget = Duration::from_secs(150);
+        let deadline = tokio::time::Instant::now() + budget;
+        wait_for_evidence(budget, Duration::from_secs(5), || async {
+            self.local
+                .inspect(|| deadline.saturating_duration_since(tokio::time::Instant::now()))
+                .ok()
         })
         .await
     }
@@ -203,7 +203,7 @@ impl<J: Journal> Deployer<'_, J> {
     }
 
     pub(super) async fn recover(&mut self) -> Result<()> {
-        self.notify().await?;
+        self.notify(false).await?;
         match self.record.state {
             State::Idle | State::Broken => Ok(()),
             _ => self.reconcile(false).await,
@@ -216,11 +216,12 @@ impl<J: Journal> Deployer<'_, J> {
             chrono::DateTime::from_timestamp_micros(start)
                 .ok_or_else(|| other("invalid deploy clock"))?,
         );
-        if self.record.state == State::Broken && self.record.pending.is_none() {
+        self.notify(false).await?;
+        if self.record.state == State::Broken {
             return self.hub.save(&self.record).await;
         }
-        if self.record.state != State::Idle || self.record.pending.is_some() {
-            return self.recover().await;
+        if self.record.state != State::Idle {
+            return self.reconcile(false).await;
         }
         let main = self.local.fetch()?;
         let s = match self
@@ -252,6 +253,11 @@ impl<J: Journal> Deployer<'_, J> {
                 .await;
         }
         if main == base || self.record.failed.contains_key(&main) {
+            return self.hub.save(&self.record).await;
+        }
+        // A rollback to an unsigned baseline could never prove restoration.
+        if !self.hub.daemons(&base, self.local.switched_at()?).await? {
+            self.record.reason = Some("waiting for signed baseline readiness".into());
             return self.hub.save(&self.record).await;
         }
         self.record.seconds.clear();
@@ -288,6 +294,10 @@ impl<J: Journal> Deployer<'_, J> {
             || self.local.resolve(&s.installed).as_ref().ok() != Some(&base)
         {
             return self.finish(Some("stamp changed after check"), false).await;
+        }
+        // The build may have outlived several heartbeat leases.
+        if !self.hub.daemons(&base, self.local.switched_at()?).await? {
+            return self.finish(None, false).await;
         }
         self.enter(State::Installing).await?;
         // The final advertisement orders this handoff against landings.

@@ -334,6 +334,52 @@ fn write_launchd_ready(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+// Provision only in the confined service domain. Same-uid turns must
+// transition out of that domain on exec (see install-profiles).
+#[cfg(target_os = "linux")]
+fn service_signer(bus: Bus) -> anyhow::Result<Bus> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let Some(path) = std::env::var_os("HGL_AI_BRIDGE_SIGNER_FILE") else {
+        return Ok(bus);
+    };
+    let path = PathBuf::from(path);
+    anyhow::ensure!(
+        path.is_absolute(),
+        "bridge signing credential must be absolute"
+    );
+    // SAFETY: PR_SET_DUMPABLE takes an integer flag and no pointers.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(
+        meta.is_file() && meta.uid() == 0 && meta.mode() & 0o037 == 0 && meta.len() <= 128,
+        "expected a protected root-owned bridge signing credential"
+    );
+    // Refuse the usual shared-uid setup unless the exec transition
+    // actually hides this file. Also rehearse from a real turn before
+    // enabling deployment. An individual probe cannot certify host policy.
+    let denied = std::process::Command::new("/usr/bin/test")
+        .env_clear()
+        .args(["!", "-r"])
+        .arg(&path)
+        .status()?
+        .success();
+    let current = std::fs::symlink_metadata(&path)?;
+    anyhow::ensure!(
+        denied && current.dev() == meta.dev() && current.ino() == meta.ino(),
+        "bridge signing credential must be isolated from child processes"
+    );
+    let mut seed = String::new();
+    file.take(129).read_to_string(&mut seed)?;
+    Ok(bus.with_bridge_signer(seed.trim())?)
+}
+
 async fn serve_seats(
     ctx: &Ctx,
     a: RunArgs,
@@ -372,6 +418,12 @@ async fn serve_seats(
         let cfg = ctx.load_config()?;
         super::client::require_legacy_mode(&cfg)?;
         let bus = connect_seat_bus(&cfg, &a.seats).await?;
+        #[cfg(target_os = "linux")]
+        let bus = if a.systemd_notify {
+            service_signer(bus)?
+        } else {
+            bus
+        };
         let importer = review_recipe::Publisher::connect(&cfg, &bus).await?;
         let bridge = build_bridge(ctx, &cfg, bus, a.require_seatbelt, importer)?;
         let seats = bridge.select(&a.seats)?;

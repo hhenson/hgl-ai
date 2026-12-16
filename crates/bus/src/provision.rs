@@ -41,6 +41,7 @@ impl Bus {
                 discard: stream::DiscardPolicy::Old,
                 storage: stream::StorageType::File,
                 max_age: NOTES_MAX_AGE,
+                allow_direct: true,
                 duplicate_window: NOTES_DUPLICATE_WINDOW,
                 // Room for the headers on top of the largest payload.
                 max_message_size: (MAX_NOTE_BYTES + (64 << 10)) as i32,

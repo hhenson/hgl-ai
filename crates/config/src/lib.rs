@@ -133,6 +133,20 @@ pub struct HubDeploy {
     pub lander: bool,
 }
 
+impl HubDeploy {
+    pub fn valid_pins(&self) -> bool {
+        [
+            (&self.builder_key, nkeys::KeyPairType::User),
+            (&self.bridge_key, nkeys::KeyPairType::Service),
+        ]
+        .into_iter()
+        .all(|(public, kind)| {
+            nkeys::KeyPair::from_public_key(public)
+                .is_ok_and(|key| key.key_pair_type() == kind && key.public_key() == *public)
+        })
+    }
+}
+
 /// The whole file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1464,18 +1478,11 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         self.controller.validate()?;
         if let Some(deploy) = &self.hub_deploy
-            && (deploy.builder_key == deploy.bridge_key
-                || [&deploy.builder_key, &deploy.bridge_key]
-                    .into_iter()
-                    .any(|public| {
-                        !nkeys::KeyPair::from_public_key(public).is_ok_and(|key| {
-                            key.key_pair_type() == nkeys::KeyPairType::User
-                                && key.public_key() == *public
-                        })
-                    }))
+            && !deploy.valid_pins()
         {
             return Err(ConfigError::Invalid(
-                "hub_deploy requires distinct public user NKeys for builder and bridge".into(),
+                "hub_deploy requires a builder user NKey and a dedicated bridge service NKey"
+                    .into(),
             ));
         }
         if let Some(keys) = &self.host_keys {
@@ -2168,12 +2175,13 @@ mod tests {
         let builder = nkeys::KeyPair::new_user();
         cfg.hub_deploy = Some(HubDeploy {
             builder_key: builder.public_key(),
-            bridge_key: nkeys::KeyPair::new_user().public_key(),
+            bridge_key: nkeys::KeyPair::new_service().public_key(),
             lander: false,
             slack: false,
         });
         cfg.validate().unwrap();
         for bad in [
+            nkeys::KeyPair::new_user().public_key(),
             builder.public_key(),
             builder.seed().unwrap(),
             nkeys::KeyPair::new_account().public_key(),

@@ -7,6 +7,7 @@ fn deploy_rows(controller: &str) -> Vec<Row> {
         host,
         ..row(target, [No; 9])
     };
+    let alert = format!("{SUBJECT_PREFIX}.deploy.{controller}");
     vec![
         own(Target::AccountInfo, R),
         own(
@@ -35,11 +36,15 @@ fn deploy_rows(controller: &str) -> Vec<Row> {
             },
             R,
         ),
-        // Confirm an ambiguous alert publish at its reserved sequence without
-        // granting inbox, consumer creation or acknowledgement access.
-        own(Target::BySequence(hgl_ai_proto::STREAM_NOTES.into()), R),
-        own(subj(format!("{SUBJECT_PREFIX}._fence")), W),
-        own(subj(format!("{SUBJECT_PREFIX}.{controller}")), W),
+        // No sequence lookup, generic direct get or ordinary inbox access.
+        own(
+            subj(format!(
+                "$JS.API.DIRECT.GET.{}.{alert}",
+                hgl_ai_proto::STREAM_NOTES
+            )),
+            W,
+        ),
+        own(subj(alert), W),
     ]
 }
 
@@ -151,7 +156,8 @@ mod tests {
         assert!(allow(deploy, false).is_empty());
         let host = allow(reg.get("alpha-host").unwrap(), true);
         for subject in [
-            "hgl.notes.chief".to_owned(),
+            "hgl.notes.deploy.chief".to_owned(),
+            local_subject("$JS.API.DIRECT.GET.HGL_NOTES.hgl.notes.deploy.chief"),
             local_subject(&format!("$KV.{BUCKET}.{DEPLOY_KEY}")),
             local_subject(&format!(
                 "$JS.API.DIRECT.GET.KV_{KV_STATE}.$KV.{KV_STATE}.{}",
@@ -167,7 +173,7 @@ mod tests {
         );
         let conf = render_accounts(&reg);
         assert!(audit(&conf, &reg).unwrap().problems.is_empty());
-        let bad = conf.replace("hgl.notes.chief", "hgl.notes.*");
+        let bad = conf.replace("hgl.notes.deploy.chief", "hgl.notes.*");
         assert!(!audit(&bad, &reg).unwrap().problems.is_empty());
     }
 

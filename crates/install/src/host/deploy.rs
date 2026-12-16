@@ -15,15 +15,13 @@ use hgl_ai_proto::{Kind, Note, Seat, host::DEPLOY_SCHEDULE};
 use crate::{Os, Result, System, io_at, other, service::Service};
 use local::{Inspection, Local, Status, Verb};
 
-use hgl_ai_proto::host::{AlertPosition, DeployRecord as Record, DeployState as State};
+use hgl_ai_proto::host::{DeployRecord as Record, DeployState as State};
 
 trait Journal {
     fn now(&self) -> i64;
     async fn save(&mut self, record: &Record) -> Result<()>;
-    type Ticket;
-    async fn reserve(&self) -> Result<(AlertPosition, Self::Ticket)>;
-    async fn delivered(&self, sha: &str, at: &AlertPosition) -> Result<bool>;
-    async fn alert(&self, sha: &str, why: &str, ticket: &Self::Ticket) -> Result<()>;
+    async fn delivered(&self, sha: &str) -> Result<bool>;
+    async fn alert(&self, sha: &str, why: &str) -> Result<()>;
     async fn daemons(&self, sha: &str, since_us: i64) -> Result<bool>;
 }
 
@@ -43,38 +41,23 @@ impl Journal for Hub<'_> {
         self.revision = self.bus.deploy_replace(record, self.revision).await?;
         Ok(())
     }
-    type Ticket = hgl_ai_bus::NotePosition;
-    async fn reserve(&self) -> Result<(AlertPosition, Self::Ticket)> {
-        let ticket = self.bus.reserve_note_position().await?;
-        Ok((
-            AlertPosition {
-                stream_created: ticket.stream_created.clone(),
-                after: ticket.after,
-            },
-            ticket,
-        ))
+    async fn delivered(&self, sha: &str) -> Result<bool> {
+        Ok(self
+            .bus
+            .deploy_alert_confirmed(&self.controller, sha)
+            .await?)
     }
-    async fn delivered(&self, sha: &str, at: &AlertPosition) -> Result<bool> {
-        self.bus
-            .close_note_position(
-                Some(&at.stream_created),
-                at.after,
-                &self.controller,
-                &format!("hub-deploy/{sha}"),
-            )
-            .await?
-            .ok_or_else(|| other("deploy alert history unavailable"))
-    }
-    async fn alert(&self, sha: &str, why: &str, ticket: &Self::Ticket) -> Result<()> {
+    async fn alert(&self, sha: &str, why: &str) -> Result<()> {
         let note = Note::new(
             Seat::new(DEPLOY_SCHEDULE).expect("service name"),
             self.controller.clone(),
             Kind::Note,
             format!("Hub deploy {sha} failed ({why}). See HGL_MANAGEMENT/deploy."),
         );
-        self.bus
-            .send_with_id_after(&note, &format!("hub-deploy/{sha}"), ticket)
-            .await?;
+        let receipt = self.bus.send_deploy_alert(&note, sha).await?;
+        if receipt.duplicate && !self.delivered(sha).await? {
+            return Err(other("unconfirmed duplicate deploy alert"));
+        }
         Ok(())
     }
     async fn daemons(&self, sha: &str, since_us: i64) -> Result<bool> {

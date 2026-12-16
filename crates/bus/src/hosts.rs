@@ -432,11 +432,32 @@ fn authentic(
 }
 
 impl Bus {
+    /// The shared seat credential is never a bridge readiness authority.
+    pub fn with_bridge_signer(mut self, seed: &str) -> Result<Self> {
+        let key = nkeys::KeyPair::from_seed(seed)
+            .ok()
+            .filter(|k| {
+                self.note_signer.is_some() && k.key_pair_type() == nkeys::KeyPairType::Service
+            })
+            .ok_or_else(|| {
+                BusError::Nats(
+                    "expected a private bridge service NKey on an NKey connection".into(),
+                )
+            })?;
+        self.bridge_signer = Some(Box::new(key));
+        Ok(self)
+    }
+
     /// Preserve the ordinary KV payload and the legacy shared-token path.
     /// Only the deployer requires the signed header from an NKey publisher.
     pub(super) async fn put_heartbeat<T: Serialize>(&self, key: &str, rec: &T) -> Result<()> {
         let store = self.store(&self.hosts, KV_HOSTS).await?;
-        let Some(signer) = &self.note_signer else {
+        let signer = if key.starts_with("bridge.") {
+            &self.bridge_signer
+        } else {
+            &self.note_signer
+        };
+        let Some(signer) = signer else {
             return put_json(store, key, rec).await;
         };
         check_kv_key(key)?;
@@ -513,7 +534,7 @@ impl Bus {
         let Some(msg) = kv.get(&key).await?.filter(&fresh) else {
             return Ok(false);
         };
-        if services.builder_key == services.bridge_key
+        if !services.valid_pins()
             || !authentic(
                 &msg,
                 &key,
@@ -619,6 +640,16 @@ mod heartbeat_tests {
         );
         assert!(authentic(&message, key, &public, 490, 510));
         assert!(!authentic(&message, "builder.other", &public, 490, 510));
+        let bridge = "bridge.lab.instance";
+        let pin = nkeys::KeyPair::new_service().public_key();
+        let seat_sig = user.sign(&heartbeat_bytes(bridge, issued, bytes)).unwrap();
+        let mut shared = message.clone();
+        shared.headers.insert(
+            HEARTBEAT_SIGNATURE,
+            format!("{issued}.{}", hex::encode(seat_sig)),
+        );
+        assert!(authentic(&shared, bridge, &public, 490, 510));
+        assert!(!authentic(&shared, bridge, &pin, 490, 510));
         assert!(!authentic(&message, key, &public, 501, 510));
         assert!(!authentic(&message, key, &public, 490, 499));
         assert!(!authentic(&message, key, &public, 490, 200_000_000));

@@ -219,12 +219,32 @@ bridge and local builder label. Configure the hub URL, credential path,
 controller and Forge inventory for this repository. Give Git read-only
 access to the final clone URL. Deployment rejects Git URL rewrites and
 HTTP redirects. Install Rust, Cargo, chrt, ionice and busctl.
-In `[hub_deploy]`, pin `builder_key` and `bridge_key` to the distinct
-public user NKeys from the local builder and bridge registrations.
-Keep each private credential exclusive to that daemon. Bootstrap both
-with a stamped build that signs heartbeats before enabling deployment.
-Verify the same support in the rollback version. A key rotation requires
-updating the corresponding pin before the next deployment.
+
+Keep deployment disabled until both slots and the rollback build pass
+these checks. In `[hub_deploy]`, pin `builder_key` to the local builder's
+public user NKey. Keep its seed private to the builder. Generate an
+independent service NKey for the bridge and pin its public V key as
+`bridge_key`. Never reuse the seat seed. Rotate the corresponding pin
+when replacing either key.
+
+* For both systemd bridge slots set `HGL_AI_BRIDGE_SIGNER_FILE` to the
+  absolute path of the service seed in a root-controlled directory.
+  Use a root-owned regular file with mode 0440. The variable contains
+  only the path. Ordinary turns share the bridge login. File mode and
+  a user unit alone cannot isolate this key.
+* Require a kernel-enforced service domain that only the managed bridge
+  can enter. For example, use mandatory access control with a transition
+  to an unprivileged domain on child exec. Deny turns access to the seed,
+  bridge process memory, service configuration and the privileged launch
+  path. The bridge refuses signing if a child read-access probe succeeds.
+  From a real ordinary turn verify that opening the file fails and the
+  shared seat key cannot establish readiness. Without this boundary leave
+  the signer unconfigured and deployment off.
+* Bootstrap stamped signing builds on the builder and bridge. In scratch,
+  verify fresh signed readiness for the installed commit, the successor
+  and the restored commit after rollback. Repeat after key or policy
+  changes. The deployer requires baseline proof before it builds.
+
 Set both flags in `[hub_deploy]` explicitly. Use `slack = true` for the
 Slack adapter and `lander = true` when the lander is serving. Coordinator,
 console and scheduler are always checked. Allow read-only access to their
@@ -234,10 +254,10 @@ system bus start timestamps and running states.
    with role `host`. Keep its NKey private to this account. Apply the reviewed
    L1 and D3 grants together as the server user. Run `hgl-ai init` as admin
    to provision the tick durable. Verify the grants and a private main fetch.
-   Alert recovery requires stream metadata and message reads by sequence
-   on `HGL_NOTES` and permission to publish the `hgl.notes._fence` marker.
-   A sequence lookup can read any retained note. The deploy user can send
-   notes only to the configured controller and cannot pull its inbox.
+   Provision direct reads on `HGL_NOTES` and refresh the controller inbox
+   filter before the first alert. Verify delivery and lookup on
+   `hgl.notes.deploy.CONTROLLER` and denial of ordinary notes, other
+   controllers, generic direct reads and stream sequence reads.
 2. The controller registers `hgl-ai schedule add hub-deploy --every 5m`.
    Enable the unit only after the helper verification and a scratch refusal
    and rollback rehearsal. Check `hgl-ai --version` against landed main.
@@ -246,9 +266,10 @@ system bus start timestamps and running states.
    starts, and completion of a concurrent turn and gate. Compare five
    overlapping and five separate Linux gates on one recipe and one Mac
    before and after. A five-minute readiness failure starts rollback.
-4. If an alert stays pending, preserve the recorded stream and position.
-   On restart the deployer checks that exact position before resending.
-   Missing history requires operator reconciliation.
+4. On restart a pending alert is checked against the last stored alert
+   for this controller. Missing proof leaves its commit in `unconfirmed`.
+   Check the controller's inbox and the recorded failure reason, then
+   reconcile manually. The daemon never repeats an ambiguous send.
 5. On `broken`, stop the deploy unit, inspect helper status, complete the
    recovery above and verify every daemon. Preserve the failure history.
    As admin, after checking the installed full commit, update the record

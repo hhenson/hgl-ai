@@ -263,6 +263,7 @@ impl Bus {
             seat.screen_subject(),
             seat.builder_subject(),
             seat.build_recovery_subject(),
+            seat.deploy_subject(),
         ]
         .into_iter()
         .map(|s| (s, None))

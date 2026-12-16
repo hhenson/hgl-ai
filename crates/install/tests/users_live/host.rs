@@ -261,51 +261,38 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
         Kind::Note,
         "check refused",
     );
+    let sha = "a".repeat(40);
+    let chief = seat("chief");
+    let mut inbox = admin.inbox(&chief).await.unwrap();
+    let other_note = Note::new(seat("lab2"), seat("other"), Kind::Note, "unrelated");
+    admin.send(&other_note).await.unwrap();
+    assert!(!deploy.deploy_alert_confirmed(&chief, &sha).await.unwrap());
+    let sent = deploy.send_deploy_alert(&note, &sha).await.unwrap();
+    assert!(!sent.duplicate);
+    assert!(deploy.deploy_alert_confirmed(&chief, &sha).await.unwrap());
     assert!(
         !deploy
-            .send_with_id(&note, "deploy/fixture")
+            .deploy_alert_confirmed(&chief, &"b".repeat(40))
             .await
             .unwrap()
-            .duplicate
     );
-    assert!(
-        deploy
-            .send_with_id(&note, "deploy/fixture")
-            .await
-            .unwrap()
-            .duplicate
-    );
-    let ticket = deploy.reserve_note_position().await.unwrap();
-    deploy
-        .send_with_id_after(&note, "deploy/reserved", &ticket)
+    let received = inbox
+        .fetch(1, std::time::Duration::from_secs(30))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(received.note.body, note.body);
+    received.ack().await.unwrap();
+    hub.admin_js()
+        .await
+        .get_stream(hgl_ai_proto::STREAM_NOTES)
+        .await
+        .unwrap()
+        .delete_message(sent.seq)
         .await
         .unwrap();
-    assert_eq!(
-        deploy
-            .close_note_position(
-                Some(&ticket.stream_created),
-                ticket.after,
-                &seat("chief"),
-                "deploy/reserved"
-            )
-            .await
-            .unwrap(),
-        Some(true)
-    );
-    let unsent = deploy.reserve_note_position().await.unwrap();
-    assert_eq!(
-        deploy
-            .close_note_position(
-                Some(&unsent.stream_created),
-                unsent.after,
-                &seat("chief"),
-                "deploy/unsent"
-            )
-            .await
-            .unwrap(),
-        Some(false)
-    );
-    let sha = "a".repeat(40);
+    assert!(!deploy.deploy_alert_confirmed(&chief, &sha).await.unwrap());
     let store = hub.admin_js().await.get_key_value(KV_HOSTS).await.unwrap();
     let builder = json!({
         "label":"lab", "running_commit":sha, "platform":"linux", "inbox":"builder-lab",
@@ -329,11 +316,24 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
         .await
         .unwrap();
     let lane = hub.bus("lab1-builder").await;
-    let agent = hub.bus("build-1").await;
+    let ordinary = hub.bus("build-1").await;
+    let signer = nkeys::KeyPair::new_service();
+    assert!(
+        hub.bus("build-1")
+            .await
+            .with_bridge_signer(&hub.seed("build-1"))
+            .is_err()
+    );
+    let agent = hub
+        .bus("build-1")
+        .await
+        .with_bridge_signer(&signer.seed().unwrap())
+        .unwrap();
+    assert_eq!(agent.nkey_public(), ordinary.nkey_public());
     let unrelated = hub.bus("lab2").await;
     let services = hgl_ai_config::HubDeploy {
         builder_key: lane.nkey_public().unwrap(),
-        bridge_key: agent.nkey_public().unwrap(),
+        bridge_key: signer.public_key(),
         lander: true,
         slack: false,
     };
@@ -347,16 +347,41 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
             .await
             .unwrap()
     );
-    let lane_record = serde_json::from_value(builder).unwrap();
-    let bridge_record = serde_json::from_value(bridge).unwrap();
+    let mut lane_record = serde_json::from_value(builder).unwrap();
+    let mut bridge_record = serde_json::from_value(bridge).unwrap();
     lane.builder_put(&lane_record).await.unwrap();
-    agent.host_put(&bridge_record).await.unwrap();
+    ordinary.host_put(&bridge_record).await.unwrap();
     assert!(
-        deploy
+        !deploy
             .deploy_daemons("lab", &sha, 0, &no_lander)
             .await
             .unwrap()
     );
+    let other = hub
+        .bus("build-1")
+        .await
+        .with_bridge_signer(&nkeys::KeyPair::new_service().seed().unwrap())
+        .unwrap();
+    other.host_put(&bridge_record).await.unwrap();
+    assert!(
+        !deploy
+            .deploy_daemons("lab", &sha, 0, &no_lander)
+            .await
+            .unwrap()
+    );
+    // Bootstrap, replacement and restored build use the same protected pin.
+    for commit in [sha.clone(), "b".repeat(40), sha.clone()] {
+        lane_record.running_commit = Some(commit.clone());
+        bridge_record.bridge.as_mut().unwrap().running_commit = Some(commit.clone());
+        lane.builder_put(&lane_record).await.unwrap();
+        agent.host_put(&bridge_record).await.unwrap();
+        assert!(
+            deploy
+                .deploy_daemons("lab", &commit, 0, &no_lander)
+                .await
+                .unwrap()
+        );
+    }
     assert!(!ready().await.unwrap());
     admin
         .state_put(LANDER_HEARTBEAT, &json!({"running_commit":sha}).to_string())
@@ -385,7 +410,8 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
             local_subject(&format!("$KV.{BUCKET}.{DEPLOY_KEY}")),
             local_subject("$JS.API.CONSUMER.INFO.HGL_EVENTS.ev-hub-deploy"),
             "hgl.notes.chief".into(),
-            "hgl.notes._fence".into(),
+            "hgl.notes.deploy.chief".into(),
+            local_subject("$JS.API.DIRECT.GET.HGL_NOTES.hgl.notes.deploy.chief"),
             local_subject("$JS.API.STREAM.MSG.GET.HGL_NOTES"),
         ],
     )
@@ -400,6 +426,12 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
             local_subject("$JS.API.CONSUMER.INFO.HGL_ORDERS.host-alpha"),
             local_subject("$KV.HGL_STATE.main"),
             "hgl.notes.other".into(),
+            "hgl.notes.chief".into(),
+            "hgl.notes.deploy.other".into(),
+            local_subject("$JS.API.STREAM.MSG.GET.HGL_NOTES"),
+            local_subject("$JS.API.DIRECT.GET.HGL_NOTES"),
+            local_subject("$JS.API.DIRECT.GET.HGL_NOTES.hgl.notes.other"),
+            local_subject("$JS.API.DIRECT.GET.HGL_NOTES.hgl.notes.deploy.other"),
             local_subject("$JS.API.CONSUMER.MSG.NEXT.HGL_NOTES.chief"),
         ],
     )

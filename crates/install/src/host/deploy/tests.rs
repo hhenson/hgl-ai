@@ -41,26 +41,14 @@ impl Journal for Memory {
         self.states.push(r.state);
         Ok(())
     }
-    type Ticket = u64;
-    async fn reserve(&self) -> Result<(AlertPosition, Self::Ticket)> {
-        let after = self.notices.borrow().len() as u64;
-        Ok((
-            AlertPosition {
-                stream_created: "notes".into(),
-                after,
-            },
-            after,
-        ))
-    }
-    async fn delivered(&self, sha: &str, at: &AlertPosition) -> Result<bool> {
+    async fn delivered(&self, sha: &str) -> Result<bool> {
         Ok(self
             .notices
             .borrow()
-            .get(at.after as usize)
+            .last()
             .is_some_and(|n| n.starts_with(sha)))
     }
-    async fn alert(&self, sha: &str, why: &str, ticket: &Self::Ticket) -> Result<()> {
-        assert_eq!(*ticket, self.notices.borrow().len() as u64);
+    async fn alert(&self, sha: &str, why: &str) -> Result<()> {
         self.notices.borrow_mut().push(format!("{sha} {why}"));
         Ok(())
     }
@@ -613,6 +601,83 @@ async fn busy_status_can_clear_before_or_after_rollback_but_has_a_limit() {
     }
 }
 
+#[test]
+fn inspection_shares_one_deadline_even_when_a_child_consumes_the_balance() {
+    for exhausted in ["status", "check", "reread"] {
+        let d = tempfile::tempdir().unwrap();
+        let sys = Fake::new(d.path(), Os::Linux);
+        let f = fixture(&sys, Scenario::default());
+        let remaining = Rc::new(Cell::new(150));
+        let balance = remaining.clone();
+        sys.on(move |cmd| {
+            let (phase, limit, left) = match balance.get() {
+                150 => ("status", 15, 139),
+                139 => ("check", 139, 3),
+                3 => ("reread", 3, 0),
+                _ => panic!("helper after deadline"),
+            };
+            assert_eq!(
+                cmd.args[2],
+                if phase == "check" { "check" } else { "status" }
+            );
+            assert_eq!(cmd.timeout, Some(Duration::from_secs(limit)));
+            balance.set(if phase == exhausted { 0 } else { left });
+            let mut out =
+                Output::success("installed 111111111111\nprevious none\nartifact hgl-ai\n");
+            if phase == "status" {
+                out.code = Some(1);
+                out.stderr = "deploy: grants-owed, retry check".into();
+            }
+            out
+        });
+        assert!(
+            f.local
+                .inspect(|| Duration::from_secs(remaining.get()))
+                .is_err()
+        );
+        assert_eq!(remaining.get(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unsigned_baseline_prevents_activation_until_verified() {
+    let d = tempfile::tempdir().unwrap();
+    let sys = Fake::new(d.path(), Os::Linux);
+    let mut f = fixture(&sys, Scenario::default());
+    f.hub.unhealthy = true;
+    f.round().await.unwrap();
+    assert_eq!(f.hub.observed.borrow().as_slice(), [BASE]);
+    assert_eq!(f.record.state, State::Idle);
+    assert!(!sys.runs().iter().any(|s| s.ends_with(" install")));
+    f.hub.unhealthy = false;
+    f.round().await.unwrap();
+    assert_eq!(f.record.installed.as_deref(), Some(MAIN));
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_alert_history_survives_restart_and_allows_later_ticks() {
+    let d = tempfile::tempdir().unwrap();
+    let sys = Fake::new(d.path(), Os::Linux);
+    let mut f = fixture(&sys, Scenario::default());
+    f.record.failed.insert(NEXT.into(), "check refused".into());
+    f.record.pending = Some(NEXT.into());
+    let restart = f.record.clone();
+    f.recover().await.unwrap();
+    assert!(f.hub.saved.unconfirmed.contains(NEXT));
+    assert!(f.hub.saved.pending.is_none());
+    // A tick may itself encounter a pending intent.
+    f.record = restart;
+    f.round().await.unwrap();
+    assert_eq!(f.record.installed.as_deref(), Some(MAIN));
+    f.record = f.hub.saved.clone();
+    f.recover().await.unwrap();
+    f.round().await.unwrap();
+    assert!(f.hub.saved.unconfirmed.contains(NEXT));
+    assert_eq!(f.hub.saved.failed[NEXT], "check refused");
+    assert!(f.hub.notices.borrow().is_empty());
+    assert!(sys.runs().iter().filter(|s| s.contains(" fetch ")).count() >= 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn ambiguous_incomplete_slot_never_authorizes_rollback() {
     for ambiguous in [false, true] {
@@ -651,13 +716,13 @@ async fn retained_alert_survives_restart_past_broker_deduplication() {
     assert!(f.round().await.is_err());
     assert_eq!(f.hub.notices.borrow().len(), 1);
     f.record = f.hub.saved.clone();
-    assert!(f.record.alert_position.is_some());
+    assert_eq!(f.record.pending.as_deref(), Some(MAIN));
     tokio::time::advance(Duration::from_secs(25 * 3600)).await;
     f.hub.lose_clear = false;
     f.recover().await.unwrap();
     assert_eq!(f.hub.notices.borrow().len(), 1);
     assert!(f.hub.saved.pending.is_none());
-    assert!(f.hub.saved.alert_position.is_none());
+    assert!(f.hub.saved.unconfirmed.is_empty());
 }
 
 #[cfg(all(feature = "integration-tests", target_os = "linux"))]
