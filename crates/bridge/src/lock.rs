@@ -181,11 +181,12 @@ impl FileLock {
             flags
         };
         let file = options.custom_flags(flags).open(&path).map_err(|e| {
-            // Darwin rejects O_EXLOCK on a FIFO before fstat. Use the
-            // name only to explain a failed open, never to accept one.
-            if e.kind() == std::io::ErrorKind::Unsupported
-                && path.symlink_metadata().is_ok_and(|m| !m.is_file())
-            {
+            // Darwin rejects O_EXLOCK on a FIFO before fstat. Rust 1.98.1
+            // classifies EOPNOTSUPP as Unsupported but misses Darwin's ENOTSUP.
+            let unsupported = e.kind() == std::io::ErrorKind::Unsupported
+                || (cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::ENOTSUP));
+            // Use the name only to explain a failed open, never to accept one.
+            if unsupported && path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
                 not_regular()
             } else {
                 e
@@ -732,7 +733,10 @@ mod tests {
         let r = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("returned without waiting for a writer");
-        assert!(r.is_err(), "{r:?}");
+        let error = r.unwrap_err();
+        if cfg!(target_os = "macos") {
+            assert_eq!(error.to_string(), "the turn lock is not a regular file");
+        }
     }
 
     /// The turn lock is not unlocked on drop: a forked child (the turn's agent) keeps it
