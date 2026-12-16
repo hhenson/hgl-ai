@@ -17,7 +17,7 @@
 # Steps see the prefixes as HGL_SDK_HGRAPH_SDKS and HGL_SDK_HGRAPH_DEPS.
 # Submodules (the pinned hgl_spec and hgl_core) are checked out with the head.
 repo = "hgl-compiler"
-env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "HGRAPH_TAG", HGL_HGRAPH_SCRIPTS_TREE = "9e74478be20b6544d39e3e9b0aa1101da02a8160", CARGO_TERM_COLOR = "never", CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
+env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "HGRAPH_TAG", HGL_HGRAPH_SCRIPTS_TREE = "4f3b51a412f3d9ec3b16f6b47e57630f654c3902", CARGO_TERM_COLOR = "never", CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
 
 # Native steps may overlap across Cargo groups. Each SDK mode has its own
 # Cargo target and native cache. Job estimates and working budgets leave
@@ -28,7 +28,7 @@ env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "HGRAPH_TAG", HGL_HGRA
 [[git]]
 name = "compiler"
 repo = "hgl-compiler"
-rev = "480102a3367ea6571e01cf2f44638ab769ae3036"
+rev = "714890a4f7e975dc027c37942dd99635ab2f978e"
 
 # Only fetched when provisioning a missing SDK.
 [[source]]
