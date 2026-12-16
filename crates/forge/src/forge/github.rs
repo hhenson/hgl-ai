@@ -4,13 +4,14 @@
 //! GitHub web/API URL construction live here.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use super::http::{Flow, Links, Pages, Paging, Reply, continuation_in_scope};
+use super::http::{self, Flow, Links, Pages, Paging, Reply, continuation_in_scope};
 use crate::exec::{self, Gh, LandingWrite, MergeRequest};
 use crate::guard::Guard;
 use crate::{Error, Result, invalid, redacted_gh_error};
@@ -43,6 +44,7 @@ pub const APPROVAL_BODY: &str = "Approved by the hgl-ai landing gate.";
 
 const DEFAULT_WEB_BASE: &str = exec::GITHUB_WEB_BASE;
 const DEFAULT_API_BASE: &str = exec::GITHUB_API_BASE;
+const COMMENT_VERIFY_PAGE_SIZE: usize = 100;
 
 /// The values of `mergeable_state` GitHub defines; any other is a failed read.
 const MERGEABLE_STATES: [&str; 8] = [
@@ -1038,7 +1040,157 @@ impl<'a, G> GithubForge<'a, G> {
     }
 }
 
+fn comment_pagination(
+    reply: &Reply,
+    api_base: &str,
+    page: NonZeroU32,
+) -> Option<(bool, Option<u32>)> {
+    let page = page.get();
+    if !http::has_pagination_links(reply) {
+        return (page == 1).then_some((false, None));
+    }
+    let linked_page = |relation| -> Result<Option<u32>> {
+        let Some(target) = http::pagination_link_checked(reply, api_base, relation)? else {
+            return Ok(None);
+        };
+        let url = reqwest::Url::parse(&target)
+            .map_err(|_| invalid("invalid GitHub comment pagination URL"))?;
+        let mut values = url
+            .query_pairs()
+            .filter_map(|(key, value)| (key == "page").then_some(value));
+        let number = values
+            .next()
+            .map_or(Ok(NonZeroU32::MIN), |value| value.parse())
+            .map_err(|_| invalid("invalid GitHub comment pagination page"))?;
+        if values.next().is_some() {
+            return Err(invalid("ambiguous GitHub comment pagination page"));
+        }
+        Ok(Some(number.get()))
+    };
+    let first = linked_page("first").ok()?;
+    let previous = linked_page("prev").ok()?;
+    let next = linked_page("next").ok()?;
+    let last = linked_page("last").ok()?;
+    if first.is_some_and(|first| first != 1) || previous.is_some_and(|prev| prev != page - 1) {
+        return None;
+    }
+    if let Some(next) = next {
+        return (Some(next) == page.checked_add(1) && last.is_none_or(|last| last >= next))
+            .then_some((true, last));
+    }
+    // A terminal page in a paginated response has a previous page. If a last
+    // link is present, it must agree that we have reached it.
+    (page > 1 && previous.is_some() && last.is_none_or(|last| last == page))
+        .then_some((false, last))
+}
+
 impl<G: Gh> GithubForge<'_, G> {
+    pub(super) async fn comment_user(&self) -> Result<Value> {
+        self.get("user").await
+    }
+
+    pub(super) async fn comment_page_since(
+        &self,
+        repo: &str,
+        number: u64,
+        since: DateTime<Utc>,
+        position: Option<super::CommentPosition>,
+        read: super::CommentRead,
+    ) -> Result<super::IssueCommentBatch> {
+        use super::{CommentPosition, CommentProgress, CommentRead};
+
+        let (page, after_id, min_count) = match position {
+            Some(CommentPosition::Offset {
+                page,
+                after_id,
+                min_count,
+            }) => (page, after_id, min_count),
+            _ => (NonZeroU32::MIN, 0, 0),
+        };
+        let verify = matches!(read, CommentRead::VerifyResend);
+        let limit = if verify {
+            // Sizes 100, 99, 98, ... make offset pages overlap. The previous
+            // last ID must appear again to prove that deletions did not leave a gap.
+            COMMENT_VERIFY_PAGE_SIZE
+                .checked_sub((page.get() - 1) as usize)
+                .filter(|&size| size > 0)
+                .ok_or_else(|| invalid("GitHub comment verification exceeded its offset range"))?
+        } else {
+            super::COMMENT_SCAN_PAGE_SIZE
+        };
+        let since = since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let path = format!(
+            "repos/{}/issues/{number}/comments?per_page={limit}&since={since}&page={page}",
+            self.full(repo),
+        );
+        let (body, pagination) = if verify {
+            // Obtain pagination metadata in the same bounded read as the comments.
+            let raw = self
+                .gh
+                .read_bounded_page_with_token(
+                    &self.endpoint(&path),
+                    true,
+                    4 << 20,
+                    self.read_token.as_deref(),
+                )
+                .await?;
+            let status = http::split_included(&raw)
+                .0
+                .and_then(|head| head.lines().next())
+                .and_then(|line| line.split_whitespace().nth(1));
+            let reply = Reply::from_included(&raw);
+            let pagination = if status == Some("200") {
+                comment_pagination(&reply, self.api_base(), page)
+            } else {
+                None
+            };
+            (reply.body, pagination)
+        } else {
+            (self.read_bounded(&path, 4 << 20).await?, None)
+        };
+        super::issue_comment_batch(&body, |ids| {
+            let continuous = if verify && page.get() > 1 {
+                ids.binary_search(&after_id).is_ok()
+            } else {
+                ids.first().is_none_or(|id| *id > after_id)
+            };
+            if !continuous || !ids.windows(2).all(|ids| ids[0] < ids[1]) || ids.len() > limit {
+                return CommentProgress::Incomplete;
+            }
+            let mut min_count = min_count;
+            if verify {
+                let Some((has_next, last)) = pagination else {
+                    return CommentProgress::Incomplete;
+                };
+                if has_next {
+                    // Link page numbers describe offsets at this read's page size.
+                    let promised = last.map_or(u64::from(page.get()), |last| u64::from(last - 1));
+                    min_count = min_count.max(promised * limit as u64 + 1);
+                } else if ids.len() < limit || last.is_some() {
+                    let covered = u64::from(page.get() - 1) * limit as u64 + ids.len() as u64;
+                    return if covered >= min_count {
+                        CommentProgress::End
+                    } else {
+                        CommentProgress::Incomplete
+                    };
+                }
+                // A full page without an explicit last link needs one more overlapping read.
+            } else if ids.len() < limit {
+                return CommentProgress::End;
+            }
+            match (page.checked_add(1), ids.last()) {
+                (Some(page), Some(&last_id)) if ids.len() == limit && last_id > after_id => {
+                    CommentProgress::More(CommentPosition::Offset {
+                        page,
+                        after_id: last_id,
+                        min_count,
+                    })
+                }
+                _ => CommentProgress::Incomplete,
+            }
+        })
+    }
+
     async fn get(&self, relative: &str) -> Result<Value> {
         let scoped = self.scoped_gh();
         exec::get(&scoped, &self.endpoint(relative)).await

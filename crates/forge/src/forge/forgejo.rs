@@ -913,6 +913,67 @@ impl<'a> ForgejoForge<'a> {
             .ok_or_else(|| not_found(what))
     }
 
+    pub(super) async fn comment_user(&self) -> Result<Value> {
+        let reply = self.send(http::Method::Get, "user", None).await?;
+        if reply.status != 200 {
+            return Err(write::refused("comment writer", reply.status));
+        }
+        serde_json::from_str(&reply.body).map_err(|_| resp("comment writer", "invalid JSON"))
+    }
+
+    pub(super) async fn comment_window(
+        &self,
+        repo: &str,
+        number: u64,
+        from: DateTime<Utc>,
+        observed_at: DateTime<Utc>,
+    ) -> Result<super::IssueCommentBatch> {
+        use super::{CommentPosition, CommentProgress};
+        use chrono::{SecondsFormat, TimeDelta};
+
+        // The issue-comment endpoint honors time bounds but can ignore offsets.
+        let end = observed_at + TimeDelta::seconds(1);
+        let until = (from + TimeDelta::days(1)).min(end);
+        if until <= from {
+            return Err(invalid("invalid issue comment window"));
+        }
+        let since = from.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let before = until.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let api = self.repo_api(repo)?;
+        let url = self.url(&format!(
+            "{api}/issues/{number}/comments?since={since}&before={before}"
+        ));
+        let reply = self
+            .fetch(&url, http::JSON, MAX_JSON, "recent issue comments")
+            .await?
+            .ok_or_else(|| not_found("recent issue comments"))?;
+        let total = reply
+            .header("x-total-count")
+            .and_then(|n| n.trim().parse().ok());
+        let mut batch = super::issue_comment_batch(&reply.body, |ids| {
+            if total != Some(ids.len())
+                || !matches!(http::next_link(&reply), Ok(None))
+                || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
+            {
+                CommentProgress::Incomplete
+            } else if until < end {
+                // Overlap a second so an exact timestamp boundary cannot hide a comment.
+                CommentProgress::More(CommentPosition::Since(until - TimeDelta::seconds(1)))
+            } else {
+                CommentProgress::End
+            }
+        })?;
+        if batch.comments.iter().any(|comment| {
+            ![&comment.created_at, &comment.updated_at]
+                .into_iter()
+                .filter_map(|at| DateTime::parse_from_rfc3339(at).ok())
+                .any(|at| from <= at && at <= until)
+        }) {
+            batch.progress = CommentProgress::Incomplete;
+        }
+        Ok(batch)
+    }
+
     pub(super) async fn intake_issues(&self, repo: &str) -> Result<Vec<Value>> {
         let api = self.repo_api(repo)?;
         self.list(

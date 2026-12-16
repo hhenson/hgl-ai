@@ -946,6 +946,25 @@ async fn completion_proof(
     }
 }
 
+/// Bind a terminal result when publication keeps the existing run. If this
+/// result wins, retain its full local details for the publisher.
+pub async fn bind_completion(
+    bus: &Bus,
+    result: &Summary,
+    job: &BuildJob,
+    seq: u64,
+) -> Result<Option<Summary>, StoreError> {
+    let portable = bounded(result);
+    let Some((committed, _)) = completion_proof(bus, &portable, job, seq).await? else {
+        return Ok(None);
+    };
+    Ok(Some(if committed == portable {
+        result.clone()
+    } else {
+        committed
+    }))
+}
+
 /// Write only while this delivery still owns the build. A resumed writer with an
 /// outstanding CAS cannot overwrite the summary of the replacement builder.
 pub async fn run_put_claimed(

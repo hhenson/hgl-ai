@@ -170,14 +170,20 @@ impl Publisher for DeliveryStore {
         Ok(true)
     }
     async fn run(&self, s: &Summary) -> Result<bool, StoreError> {
-        self.records
-            .borrow_mut()
-            .completion
-            .get_or_insert_with(|| s.clone());
-        self.written("completion").await;
+        self.bind_completion(s).await?;
         self.records.borrow_mut().run = s.clone();
         self.written("run").await;
         Ok(true)
+    }
+    async fn bind_completion(&self, s: &Summary) -> Result<Option<Summary>, StoreError> {
+        let summary = self
+            .records
+            .borrow_mut()
+            .completion
+            .get_or_insert_with(|| s.clone())
+            .clone();
+        self.written("completion").await;
+        Ok(Some(summary))
     }
     async fn send(&self, to: &Seat, s: &Summary, relay: bool) -> Result<bool, StoreError> {
         if relay {

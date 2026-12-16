@@ -1222,11 +1222,13 @@ mod tests {
             // The operator inbox snapshot suppresses owner pages (hgl-ai#2110).
             "$KV.HGL_STATE.coord.operator".into(),
             "$KV.HGL_STATE.coord.task-heads".into(),
+            "$KV.HGL_STATE.coord.gate-speed.>".into(),
             "hgl.events.decision-routing".into(),
             "hgl.events.not-run".into(),
             "hgl.events.question".into(),
             "hgl.events.stall".into(),
             "hgl.events.usage".into(),
+            "hgl.gate-speed.page".into(),
             "hgl.notes.build-recovery.*".into(),
             // The sequence responder's claims and recorded blocks (hgl-ai#1466).
             "$KV.HGL_STATE.sequence.>".into(),
@@ -1258,6 +1260,7 @@ mod tests {
                 "$KV.HGL_CAPS.>",
                 "$KV.HGL_CONSOLE.>",
                 "$KV.HGL_LOCKS.sequence-start.*",
+                "$KV.HGL_STATE.console.gate-speed.v2",
                 "$KV.HGL_STATE.decisions.log",
                 "$KV.HGL_STATE.schedule.>",
                 "$KV.HGL_STATE.sequence.>",
@@ -2337,6 +2340,51 @@ mod tests {
                 &[],
                 DOCTOR_ROLES.contains(&role),
             );
+        }
+    }
+
+    #[test]
+    fn gate_speed_grants_authenticate_page_state_and_console_readiness() {
+        let permits = |allow: &[String], deny: &[String], subject: &str| {
+            allow.iter().any(|pattern| nats_match(pattern, subject))
+                && !deny.iter().any(|pattern| nats_match(pattern, subject))
+        };
+        for (subject, writer) in [
+            (hgl_ai_proto::GATE_SPEED_PAGE.to_owned(), Role::Coord),
+            (format!("$KV.{KV_STATE}.coord.gate-speed.lift"), Role::Coord),
+            (
+                format!("$KV.{KV_STATE}.coord.gate-speed.report.example"),
+                Role::Coord,
+            ),
+            (
+                format!("$KV.{KV_STATE}.{}", hgl_ai_proto::GATE_SPEED_CONSOLE),
+                Role::Console,
+            ),
+            (
+                format!(
+                    "$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{}",
+                    hgl_ai_proto::GATE_SPEED_FEED
+                ),
+                Role::Console,
+            ),
+        ] {
+            for role in Role::ALL.into_iter().filter(|r| *r != Role::Admin) {
+                let p = permissions(role).unwrap();
+                assert_eq!(
+                    permits(&p.publish_allow, &p.publish_deny, &subject),
+                    role == writer,
+                    "single-account {role} {subject}"
+                );
+                let allowed: Vec<_> = role_services(role)
+                    .into_iter()
+                    .map(|s| local_subject(&s.subject))
+                    .collect();
+                assert_eq!(
+                    permits(&allowed, &publish_deny(role), &local_subject(&subject)),
+                    role == writer,
+                    "role account {role} {subject}"
+                );
+            }
         }
     }
 

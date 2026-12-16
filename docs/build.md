@@ -934,6 +934,54 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   in that case. It recommends moving a step to the integration tier above 5%
   with at least 20 runs.
 
+  `hgl-ai build speed [--since 1h] [--json]` reports Linux and macOS gate
+  wall times for `[github.release].repo` and the automation repository.
+  It joins retained `build list` summaries to their gate requests and counts
+  executions that finished with pass or fail. Each row shows count, median,
+  nearest-rank p90, and hosts for the requested and preceding equal windows.
+  Windows include their end and exclude their start.
+
+  The coordinator's `gate-speed` hub schedule posts the completed UTC hour
+  to hgl-ai#1794. It waits for gate builds already running at the cutoff to
+  publish their terminal records. After an outage it resumes unevaluated UTC
+  hours in order, independently of forge posting. The outbox retries prepared
+  reports and explicit refusals, including rate limits. An ambiguous write stays
+  pending while reconciliation checks bounded batches for its marker and original
+  writer. Forgejo reads use one-day timestamp ranges. Reconciliation saves its
+  position and settles a match as soon as it sees one.
+  After verifying the original sender stopped before dispatch or the forge
+  definitively refused the write, requeue it with `hgl-ai build speed
+  --retry-report YYYYMMDDTHH0000Z --confirmed-unsent` using the coordinator credential.
+  The command checks from the original attempt and leaves the report pending if
+  it cannot verify the full range within eight reads. For GitHub, the command
+  requests up to 100 comments per page. It uses overlapping offset pages and
+  checks that each page contains the previous page's last comment. A scan
+  that follows a next link also needs a valid previous link on its final
+  page before it can rearm a resend. Any last link on that page must point
+  to the page itself. Earlier links that advertised more rows still count
+  toward coverage. A full page without an explicit last link requires
+  another overlapping read. A marker found on any page still settles the report.
+  Windows outside carry-in archive retention, trimmed carry-ins, legacy samples,
+  and unreadable or missing inputs produce partial coverage in the table and
+  JSON. An orphan can publish a saved result while its delivery is still
+  recoverable. A builder refusal bound to the delivery can settle report
+  coverage even while older deliveries hold back the inbox's ACK floor.
+  Settled or expired deliveries and unreadable handoff records make the
+  affected coverage partial and allow later hours to advance.
+
+  The first fully covered hour with authenticated builder completions and a release
+  repository median strictly under 15 minutes on both platforms pages the owner.
+  Provision the `gate-speed` tick consumer and the protected owner feed, reload
+  hub grants, and upgrade the console before enabling the example schedule.
+  The upgraded console reports the status of its dedicated page feed. Configure
+  at least one notification channel. The feed keeps a page pending until a
+  channel accepts it, including across a console rollback. A failed checkpoint
+  retries in the same process without notifying again. A crash between channel
+  acceptance and the checkpoint can still replay the page on channels without
+  idempotency. The coordinator keeps the one-time page record under
+  `coord.gate-speed.lift`. During the reviewed rollout, verify a live report
+  comment in Forge and confirm receipt through the configured owner channel.
+
   Upgrade all recipe readers, including builders, landers and clients, before
   activating a recipe with `flakes`. Older readers reject the unknown field.
   Override either default in the active recipe with the top-level setting
