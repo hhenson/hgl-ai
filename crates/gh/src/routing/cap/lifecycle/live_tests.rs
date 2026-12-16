@@ -791,3 +791,258 @@ async fn a_heartbeat_cannot_move_an_unobserved_turn_to_a_new_stream() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn a_stalled_assignment_loses_its_position_on_capacity_change_or_matching_end() {
+    for resend in [false, true] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let mut fx = Fixture::new(&["demo"]);
+        fx.s.open_pr_caps.insert("demo".into(), 1);
+        let note = assignment_note(1);
+        let t = tree(&note, 1);
+        if resend {
+            b.send(&note).await.unwrap();
+            b.tree_put(&t).await.unwrap();
+        }
+        let mut snapshot = publish(&b, &mut History::default()).await;
+        snapshot.feature_intake = !resend;
+        snapshot.repos.get_mut("demo").unwrap().cap = Some(1);
+        b.state_put(KEY, &serde_json::to_string(&snapshot).unwrap())
+            .await
+            .unwrap();
+        if resend {
+            let mut landed = note.clone();
+            landed.kind = Kind::Landed;
+            landed.pr = Some(5);
+            landed.head = Some("a".repeat(40));
+            landed.base = Some("b".repeat(40));
+            assert_eq!(b.send(&landed).await.unwrap().seq, 2);
+        }
+        let dispatch = Dispatch::new(&fx.s, &b, GhLaunch::Unattended);
+        let pause = b.pause_write_fixture(&note.subject(), 0);
+        let mut send = Box::pin(fx.run(dispatch.guarded(
+            &note,
+            None,
+            None,
+            std::convert::identity,
+            (std::future::ready(Ok(None)), std::future::ready(Ok(None))),
+            async |position| {
+                Ok(Admission::Sent(
+                    b.send_with_id_after(&note, "stalled", &position).await?,
+                ))
+            },
+        )));
+        tokio::select! {
+            _ = pause.wait() => {}
+            _ = &mut send => panic!("did not reach note publication"),
+        }
+        if resend {
+            b.tree_del_of(&t).await.unwrap();
+            b.ended_put(&t.seat, &t.task, 2).await.unwrap();
+        } else {
+            let row = snapshot.repos.get_mut("demo").unwrap();
+            row.pulls.push(Pull {
+                number: 7,
+                head: "a".repeat(40),
+                branch: Some("other".into()),
+                draft: true,
+                ready: false,
+                clean: false,
+                owner: false,
+                reason: "draft".into(),
+                release: None,
+            });
+            row.count = 1;
+            b.state_put(KEY, &serde_json::to_string(&snapshot).unwrap())
+                .await
+                .unwrap();
+        }
+        let tail = b.notes_tail().await.unwrap();
+        let (_, result) = tokio::join!(pause.wait(), send);
+        assert!(result.is_err());
+        assert_eq!(b.notes_tail().await.unwrap(), tail);
+    }
+}
+
+fn active_turn(note: &Note, stream: i128, seq: u64) -> HostRecord {
+    serde_json::from_value(json!({
+        "host":"test", "memcap_gb":1, "work_root_free_gb":1, "updated_at":"now",
+        "seats":[{"seat":note.recipient, "role":"implementor", "runtime":"codex",
+            "family":"gpt", "model":"test", "turn":{"started_at":"now","task":note.task(),
+            "notes_stream":stream,"through":seq}}]
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn first_registration_after_replacement_keeps_the_delivered_generation() {
+    for heartbeat in [false, true] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let note = assignment_note(1);
+        let mut inbox = b.inbox(&note.recipient).await.unwrap();
+        for id in ["a", "b", "c", "d"] {
+            b.send_with_id(&note, id).await.unwrap();
+        }
+        let stamp = inbox
+            .fetch(4, Duration::ZERO)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .stamp();
+        assert_eq!(stamp.seq, 4);
+        let mut t = tree(&note, stamp.seq);
+        t.notes_stream = Some(stamp.stream_created);
+        let host = active_turn(&note, stamp.stream_created, stamp.seq);
+        recreate(&h.url).await;
+        for _ in 0..2 {
+            if heartbeat {
+                b.host_put(&host).await.unwrap();
+                assert_eq!(
+                    b.turn_stream(
+                        "test",
+                        &capacity::turn_id("test", &t.seat, host.seats[0].turn.as_ref().unwrap()),
+                        0
+                    )
+                    .await
+                    .unwrap(),
+                    t.notes_stream
+                );
+            } else {
+                b.tree_put(&t).await.unwrap();
+                assert_eq!(
+                    b.tree_stream(&t.key(), &capacity::tree_id(&t), 0)
+                        .await
+                        .unwrap(),
+                    t.notes_stream
+                );
+            }
+            let snapshot = publish(&b, &mut History::default()).await;
+            assert_eq!(snapshot.pending[0].stream, t.notes_stream);
+        }
+        let mut end = note.clone();
+        end.kind = Kind::Closed;
+        assert_eq!(b.send(&end).await.unwrap().seq, 1);
+        b.ended_put(&t.seat, &t.task, 1).await.unwrap();
+        assert!(
+            publish(&b, &mut History::default())
+                .await
+                .pending
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_legacy_completion_in_the_checkpoint_stream_survives_replacement() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let note = assignment_note(1);
+    let mut inbox = b.inbox(&note.recipient).await.unwrap();
+    let seq = b.send(&note).await.unwrap().seq;
+    let old = publish(&b, &mut History::default()).await;
+    assert!(old.pending[0].in_flight);
+    let delivery = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let t = tree(&note, seq);
+    b.tree_put(&t).await.unwrap();
+    let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+    js.get_key_value(hgl_ai_proto::KV_ENDED)
+        .await
+        .unwrap()
+        .put(
+            format!("{}.assign", hgl_ai_proto::ended_key(&t.seat, &t.task)),
+            json!({"seq":seq,"ended_at":"legacy"}).to_string().into(),
+        )
+        .await
+        .unwrap();
+    delivery.ack().await.unwrap();
+    b.tree_del_of(&t).await.unwrap();
+    recreate(&h.url).await;
+    let recovered = publish(&b, &mut History::default()).await;
+    assert_eq!(recovered.repos["demo"].tasks, [1]);
+    assert!(!recovered.pending[0].in_flight);
+    assert_eq!(
+        recovered.pending[0].stream,
+        Some(created(&old.stream).unwrap())
+    );
+}
+
+#[tokio::test]
+async fn a_displaced_turn_cannot_block_a_lower_sequence_successor_in_a_new_stream() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut prior = assignment_note(1);
+    prior.recipient = Seat::new("prior").unwrap();
+    let host = active_turn(
+        &prior,
+        created(&b.notes_tail().await.unwrap().0).unwrap(),
+        4,
+    );
+    b.host_put(&host).await.unwrap();
+    recreate(&h.url).await;
+    let note = assignment_note(1);
+    let t = tree(&note, 1);
+    b.tree_put(&t).await.unwrap();
+    let s = crate::testutil::settings();
+    let dispatch = Dispatch::new(&s, &b, GhLaunch::Unattended);
+    for _ in 0..2 {
+        b.host_put(&host).await.unwrap();
+        let hosts = b.hosts().await.unwrap();
+        assert!(matches!(
+            assignment(&dispatch.adapters(), &b, &s, &hosts, &note, None)
+                .await
+                .unwrap(),
+            Preflight::Resend(_)
+        ));
+        let snapshot = publish(&b, &mut History::default()).await;
+        assert_eq!(snapshot.pending.len(), 1);
+        assert_eq!(snapshot.pending[0].seat, t.seat);
+    }
+    b.tree_del_of(&t).await.unwrap();
+    b.ended_put(&t.seat, &t.task, 2).await.unwrap();
+    assert!(
+        publish(&b, &mut History::default())
+            .await
+            .pending
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn relabel_recovers_a_copied_tree_and_preserves_the_original_stream() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut t = tree(&assignment_note(1), 4);
+    b.tree_put(&t).await.unwrap();
+    let old = created(&b.notes_tail().await.unwrap().0).unwrap();
+    let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+    let store = js.get_key_value(hgl_ai_proto::KV_TREES).await.unwrap();
+    let mut copy: serde_json::Value =
+        serde_json::from_slice(&store.get(t.key()).await.unwrap().unwrap()).unwrap();
+    t.host = "next".into();
+    copy["host"] = t.host.clone().into();
+    store.put(t.key(), copy.to_string().into()).await.unwrap();
+    recreate(&h.url).await;
+    b.plan_tree_relabel("test", "next", true)
+        .await
+        .unwrap()
+        .apply()
+        .await
+        .unwrap();
+    b.tree_put(&t).await.unwrap();
+    assert_eq!(
+        b.tree_stream(&t.key(), &capacity::tree_id(&t), 0)
+            .await
+            .unwrap(),
+        Some(old)
+    );
+    b.ended_put(&t.seat, &t.task, 1).await.unwrap();
+    assert!(
+        publish(&b, &mut History::default())
+            .await
+            .pending
+            .is_empty()
+    );
+}

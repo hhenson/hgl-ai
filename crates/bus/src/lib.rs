@@ -1246,12 +1246,10 @@ impl Inbox {
             info.published.unix_timestamp(),
         ) {
             Ok(note) => {
-                // Only marker writers need stream metadata. In particular the
+                // Task registrations and markers need the delivery stream. In particular the
                 // screen consumes a shadow inbox with no stream-info grant.
                 let mut stream_created = 0;
-                if !self.seat.is_screen()
-                    && (note.kind == hgl_ai_proto::Kind::Assign || note.kind.ends_task())
-                {
+                if !self.seat.is_screen() && (note.task().is_some() || note.kind.ends_task()) {
                     // One pull batch belongs to one consumer on one stream.
                     if generation.is_none() {
                         let stream = self

@@ -818,6 +818,7 @@ mod tests {
             set: Vec::new(),
             sessions: BTreeMap::new(),
             seq: None,
+            notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
             assign_done_seq: None,

@@ -2998,12 +2998,13 @@ fn merged_branch_is_skipped_even_when_it_matches_the_new_title() {
             &seat("w1"),
             &task(328),
             &implement("Same title"),
-            1,
+            (Some(42), 1),
             &|| Some("Same title".into()),
             &|branch| Ok(branch != old),
         )
         .unwrap();
     assert_eq!(made.file.branch.as_deref(), Some("codex/q328-same-title-2"));
+    assert_eq!(made.file.notes_stream, Some(42));
     assert_ne!(made.file.start, old_head);
 }
 
@@ -3015,7 +3016,7 @@ fn failed_merged_lookup_refuses_assignment() {
         &seat("w1"),
         &task(328),
         &implement("Task"),
-        1,
+        (Some(42), 1),
         &|| None,
         &|_| Err(TreeError::Invalid("lookup failed".into())),
     );

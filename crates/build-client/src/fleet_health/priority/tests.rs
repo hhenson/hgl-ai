@@ -169,6 +169,7 @@ fn the_clock_starts_at_the_later_of_assignment_and_last_turn() {
 fn a_running_long_turn_suppresses_idle() {
     let mut busy = record("w1", Some(ago(300, 0)));
     busy.turn = Some(SeatTurn {
+        notes_stream: None,
         through: Some(9),
         task: Some(task(365)),
         review: false,

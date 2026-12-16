@@ -6,7 +6,13 @@ struct TreeMove {
     source: kv::Entry,
     target: String,
     value: serde_json::Value,
-    copied: bool,
+    destination: Destination,
+}
+
+enum Destination {
+    Create,
+    Copied,
+    Repair(u64),
 }
 
 pub struct TreeRelabel<'a> {
@@ -46,7 +52,7 @@ impl Bus {
             let Some(entry) = live_entry(store, &key).await? else {
                 continue;
             };
-            let from: TreeRecord = serde_json::from_slice(&entry.value)
+            let mut from: TreeRecord = serde_json::from_slice(&entry.value)
                 .map_err(|_| nats("reading tree", format!("{key} is unreadable")))?;
             if from.host != old || from.key() != key {
                 return Err(nats(
@@ -58,9 +64,30 @@ impl Bus {
                 serde_json::from_slice(&entry.value).map_err(|e| nats("reading tree", e))?;
             value["host"] = new.into();
             let target = format!("{new}{}", &key[old.len()..]);
-            let copied = match live_entry(store, &target).await? {
-                None => false,
-                Some(e) if resuming && same_value(&e, &value) => true,
+            let old_id = hgl_ai_proto::capacity::tree_id(&from);
+            from.host = new.into();
+            let old_copy = value.clone();
+            if let Some(origins) = value
+                .get_mut("notes_streams")
+                .and_then(|v| v.as_object_mut())
+                && let Some(stream) = origins.remove(&old_id)
+            {
+                let new_id = hgl_ai_proto::capacity::tree_id(&from);
+                if origins
+                    .insert(new_id, stream.clone())
+                    .is_some_and(|s| s != stream)
+                {
+                    return Err(nats(
+                        "moving tree",
+                        format!("{key} has conflicting stream origins"),
+                    ));
+                }
+            }
+            let destination = match live_entry(store, &target).await? {
+                None => Destination::Create,
+                Some(e) if resuming && same_value(&e, &value) => Destination::Copied,
+                // A previous version copied the host but left the old map key.
+                Some(e) if resuming && same_value(&e, &old_copy) => Destination::Repair(e.revision),
                 Some(e) => {
                     return Err(BusError::Conflict {
                         key: target,
@@ -72,7 +99,7 @@ impl Bus {
                 source: entry,
                 target,
                 value,
-                copied,
+                destination,
             });
         }
         Ok(TreeRelabel { store, moves })
@@ -143,13 +170,20 @@ impl TreeRelabel<'_> {
         // Create all destinations before retiring any source. Retrying after a
         // lost acknowledgement accepts only copies with the same contents.
         for m in &self.moves {
-            if !m.copied {
-                let bytes = serde_json::to_vec(&m.value).map_err(|e| nats("encoding tree", e))?;
-                self.store
+            let bytes = serde_json::to_vec(&m.value).map_err(|e| nats("encoding tree", e))?;
+            match m.destination {
+                Destination::Copied => continue,
+                Destination::Create => self
+                    .store
                     .create(&m.target, bytes.into())
                     .await
-                    .map_err(|e| nats(&format!("creating tree {}", m.target), e))?;
-            }
+                    .map_err(|e| nats(&format!("creating tree {}", m.target), e))?,
+                Destination::Repair(revision) => self
+                    .store
+                    .update(&m.target, bytes.into(), revision)
+                    .await
+                    .map_err(|e| nats(&format!("repairing tree {}", m.target), e))?,
+            };
         }
         for m in self.moves {
             if !live_entry(self.store, &m.target)

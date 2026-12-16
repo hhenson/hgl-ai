@@ -365,6 +365,7 @@ mod tests {
         assert!(host_line(&h).ends_with("gpt-6.1-sol effort high"));
         h.seats[0].effort = None;
         h.seats[0].turn = Some(hgl_ai_proto::SeatTurn {
+            notes_stream: None,
             through: None,
             task: Some(hgl_ai_proto::TaskKey {
                 repo: "alpha".into(),

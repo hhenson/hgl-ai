@@ -5245,6 +5245,7 @@ base = "https://api.kimi.example.test/coding/v1"
             model: String::new(),
             effort: None,
             turn: Some(hgl_ai_proto::SeatTurn {
+                notes_stream: None,
                 through: None,
                 task: None,
                 review: false,

@@ -297,6 +297,7 @@ async fn register_author(b: &Bus, repo: &str, family: hgl_ai_proto::Family) {
         class: None,
         class_seq: None,
         seq: None,
+        notes_stream: None,
         handoff_seq: None,
         assign_seq: None,
         assign_done_seq: None,

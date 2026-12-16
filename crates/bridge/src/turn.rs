@@ -52,6 +52,7 @@ pub struct Plan {
 }
 
 pub struct Job {
+    pub notes_stream: Option<i128>,
     pub seat: Arc<SeatRt>,
     /// The exact id its soft-limit warnings and answers name.
     pub turn_id: String,

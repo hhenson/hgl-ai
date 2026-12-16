@@ -851,6 +851,10 @@ standing Ready while it is retained.
   the seat of the task's implementor tree with the newest handoff (else `seq`) is its current
   seat, and `gh approve` and `gh sendback` without `--to` go only there (`landed` and
   `closed` still reach every seat that has a tree, PROTO-14).
+  For admission, `notes_stream` in the task file, tree and active turn records
+  the creation time of the delivery's notes stream in Unix nanoseconds.
+  Compare the stream first, then the handoff or turn sequence. Preserve the
+  origin on republication and remap host keys in `notes_streams` on relabel.
 - **PROTO-17 — Failover.** A seat may list fallback bindings. A quota refusal
   is known from the CLI's structured output (an error event or result and its
   status), never from text on stderr. On one, the bridge holds the notes and
@@ -1320,15 +1324,18 @@ request found merged at the head asked for with neither a record nor a `landed.l
 line has every step done then. `main` is written only whole: a failed read is tried three times, then the
 landing fails; a repository with no `main` (HTTP 404) is left out with a warning.
 
-`HGL_ENDED/<seat>.<repo>-<issue>` holds `{"seq", "ended_at"}`: the stream
-sequence of the note that ended the task for the seat. A later end replaces an
-earlier one; a record outlives the notes stream by a day.
+`HGL_ENDED/<seat>.<repo>-<issue>` holds `{"seq", "ended_at", "stream"}`.
+The stream creation time and sequence identify the delivery that ended the task.
+A later end replaces an earlier one. A record outlives the notes stream by a day.
 
 `HGL_ENDED/<seat>.<repo>-<issue>.assign` records the latest clean assignment
 sequence with the same format, retention and compare-and-set rule. It leaves the
 task open. A successor uses it to finish a pending tree registration after
 handover. Upgrade all bridges that can serve a seat before relying on this
-recovery during a registry outage.
+recovery during a registry outage. When recovering a queued assignment across
+stream replacement, match both stream and sequence. For legacy completion
+records without `stream`, require the matching sequence and a KV write within
+the old stream's interval.
 
 ## 9. Host record
 

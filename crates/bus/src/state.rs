@@ -119,6 +119,16 @@ impl Bus {
         ))
     }
 
+    async fn write_state<T>(&self, key: &str, write: impl Future<Output = Result<T>>) -> Result<T> {
+        let subject = self.kv_subject(KV_STATE, key);
+        let guarded = self.guarded(&subject, write);
+        if key == hgl_ai_proto::capacity::KEY {
+            Box::pin(self.admission_write(guarded)).await
+        } else {
+            guarded.await
+        }
+    }
+
     /// Write `value` to `key` only if the newest message of the key is still `revision`
     /// ([`Bus::state_last`]): a delete marker is a message, and `0` means none at all. A
     /// strict compare-and-set: unlike [`Bus::state_update`] at 0, nothing is read again,
@@ -134,7 +144,7 @@ impl Bus {
         let store = self.store(&self.state, KV_STATE).await?;
         #[cfg(feature = "integration-tests")]
         self.before_write(key).await;
-        self.guarded(&self.kv_subject(KV_STATE, key), async {
+        self.write_state(key, async {
             store
                 .update(key, value.as_bytes().to_vec().into(), revision)
                 .await
@@ -160,7 +170,7 @@ impl Bus {
         check_state_key(key)?;
         check_value_size(key, value.len())?;
         let store = self.store(&self.state, KV_STATE).await?;
-        self.guarded(&self.kv_subject(KV_STATE, key), async {
+        self.write_state(key, async {
             store
                 .put(key, value.as_bytes().to_vec().into())
                 .await
@@ -180,7 +190,7 @@ impl Bus {
         }
         check_value_size(key, value.len())?;
         let store = self.store(&self.state, KV_STATE).await?;
-        self.guarded(&self.kv_subject(KV_STATE, key), async {
+        self.write_state(key, async {
             store
                 .create(key, value.as_bytes().to_vec().into())
                 .await
@@ -220,7 +230,7 @@ impl Bus {
             },
             _ => nats(&format!("writing state {key}"), e),
         };
-        self.guarded(&self.kv_subject(KV_STATE, key), async {
+        self.write_state(key, async {
             if value.is_empty() {
                 store
                     .purge_expect_revision(key, Some(expected_revision))
@@ -283,7 +293,7 @@ impl Bus {
     pub async fn state_del(&self, key: &str) -> Result<()> {
         check_state_key(key)?;
         let store = self.store(&self.state, KV_STATE).await?;
-        self.guarded(&self.kv_subject(KV_STATE, key), async {
+        self.write_state(key, async {
             store
                 .purge(key)
                 .await

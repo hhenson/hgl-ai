@@ -284,7 +284,7 @@ impl Work {
             seat: t.seat.clone(),
             class: t.class,
             branch: t.branch.clone(),
-            seq: t.handoff_seq.max(t.seq).unwrap_or(0),
+            seq: t.handoff_seq.or(t.seq).unwrap_or(0),
             in_flight: false,
         }));
         all
@@ -364,7 +364,7 @@ impl Prior {
                     t.task.issue,
                     t.seat.clone(),
                     lifecycle::origin(&work.registrations, &capacity::tree_id(t)),
-                    t.handoff_seq.max(t.seq).unwrap_or(0),
+                    t.handoff_seq.or(t.seq).unwrap_or(0),
                 ))
         });
         work.pending.retain(|a| {
@@ -1202,6 +1202,7 @@ impl Dispatch<'_> {
             }
             // A coordinator update can change the PR inventory or the set of
             // admitted tasks without changing the cap or the intake policy.
+            let revision = self.bus.state_last(KEY).await?.1;
             let refresh = match &preflight {
                 Preflight::Pending(check) => {
                     current_snapshot(self.bus).await?.revision != check.state.snapshot.revision
@@ -1288,7 +1289,16 @@ impl Dispatch<'_> {
                     ))
                     .await?;
             }
-            lifecycle::check_stream(self.bus, &stream).await?;
+            lock.confirm("assign").await?;
+            let position = self.bus.reserve_assignment_position().await?;
+            if position.stream_created != stream {
+                return Err(crate::invalid("notes stream changed during admission"));
+            }
+            if self.bus.state_last(KEY).await?.1 != revision {
+                return Ok(Admission::Refused(refused(
+                    "capacity changed during admission".into(),
+                )));
+            }
             if let Preflight::Resend(reservation) = preflight
                 && let Some(task) = note.task()
                 && let Some((end, at)) = self.bus.ended_marker(&note.recipient, &task).await?
@@ -1297,11 +1307,6 @@ impl Dispatch<'_> {
                 return Ok(Admission::Refused(refused(
                     "assignment ended during resend".into(),
                 )));
-            }
-            lock.confirm("assign").await?;
-            let position = self.bus.reserve_note_position().await?;
-            if position.stream_created != stream {
-                return Err(crate::invalid("notes stream changed during admission"));
             }
             lock.confirm("assign").await?;
             publish(position).await
@@ -1597,7 +1602,7 @@ async fn assignment<F: Forge>(
                     && t.task.issue == task.issue
                     && t.task.repo.eq_ignore_ascii_case(&task.repo)
             })
-            .max_by_key(|t| t.handoff_seq.max(t.seq))
+            .max_by_key(|t| lifecycle::tree_position(&registered.origins, t))
         {
             return Ok(Preflight::Resend(Reservation {
                 registration: Some(capacity::tree_id(t)),

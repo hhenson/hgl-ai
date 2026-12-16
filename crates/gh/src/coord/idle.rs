@@ -460,6 +460,7 @@ mod tests {
             class: None,
             class_seq: None,
             seq: Some(seq),
+            notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
             assign_done_seq: None,
@@ -483,6 +484,7 @@ mod tests {
         let w1 = host.seats[0].seat.clone();
         assert_eq!(snapshot.seats.keys().collect::<Vec<_>>(), [&w1]);
         host.seats[0].turn = Some(SeatTurn {
+            notes_stream: None,
             through: None,
             task: None,
             review: false,

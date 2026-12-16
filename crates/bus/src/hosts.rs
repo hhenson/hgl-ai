@@ -24,12 +24,14 @@ impl Origins {
         serde_json::from_slice(&entry.value).unwrap_or_default()
     }
 
-    fn register(&self, ids: Vec<String>, start: i128) -> Self {
+    fn register(&self, ids: Vec<(String, Option<i128>)>, start: i128) -> Self {
         Self {
             notes_streams: ids
                 .into_iter()
-                .map(|id| {
-                    let stream = self.notes_streams.get(&id).copied().unwrap_or(start);
+                .map(|(id, delivery)| {
+                    let stream = delivery
+                        .or_else(|| self.notes_streams.get(&id).copied())
+                        .unwrap_or(start);
                     (id, stream)
                 })
                 .collect(),
@@ -122,7 +124,7 @@ impl Bus {
                 s.turn
                     .as_ref()
                     .filter(|t| !t.review && t.task.is_some())
-                    .map(|t| turn_id(&key, &s.seat, t))
+                    .map(|t| (turn_id(&key, &s.seat, t), t.notes_stream))
             })
             .collect();
         if ids.is_empty() {
@@ -336,7 +338,7 @@ impl Bus {
                 .as_ref()
                 .map(Origins::read)
                 .unwrap_or_default()
-                .register(vec![tree_id(&merged)], start);
+                .register(vec![(tree_id(&merged), merged.notes_stream)], start);
             let value: bytes::Bytes = serde_json::to_vec(&Registered {
                 record: &merged,
                 origins,

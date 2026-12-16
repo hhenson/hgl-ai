@@ -225,13 +225,20 @@ impl<B: BusApi> Bridge<B> {
             }
             None => Vec::new(),
         };
+        // A tree turn has a single sequence space, including a delayed
+        // delivery still pending when the notes stream is replaced.
+        let stream = st.pending[idx].stamp().stream_created;
         let mut group = Vec::new();
         let mut creates = Vec::new();
         let mut set_trees = Vec::new();
         let mut set_targets = Vec::new();
         let mut rest = Vec::new();
         for (j, ((d, p), h)) in st.pending.drain(..).zip(plans).zip(held).enumerate() {
-            if p.target == target && !h {
+            if matches!(target, Target::Tree { review: false, .. })
+                && d.stamp().stream_created != stream
+            {
+                rest.push(d);
+            } else if p.target == target && !h {
                 creates.push((d.seq(), p.create));
                 group.push(d);
             } else if members.contains(&j)
@@ -348,6 +355,7 @@ impl<B: BusApi> Bridge<B> {
             })
         });
         let job = turn::Job {
+            notes_stream: (stream > 0).then_some(stream),
             seat: seat.clone(),
             turn_id: turn_id.clone(),
             target: target.clone(),

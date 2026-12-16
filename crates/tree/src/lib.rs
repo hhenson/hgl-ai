@@ -219,7 +219,7 @@ impl Trees {
         seq: u64,
         title: &dyn Fn() -> Option<String>,
     ) -> Result<Created> {
-        self.make(seat, task, what, Some(seq), title, &|_| Ok(true))
+        self.make(seat, task, what, Some((None, seq)), title, &|_| Ok(true))
     }
 
     /// Create with a fallible check on each candidate branch.
@@ -228,7 +228,7 @@ impl Trees {
         seat: &Seat,
         task: &TaskKey,
         what: &Create,
-        seq: u64,
+        seq: (Option<i128>, u64),
         title: &dyn Fn() -> Option<String>,
         branch_ok: &dyn Fn(&str) -> Result<bool>,
     ) -> Result<Created> {
@@ -240,7 +240,7 @@ impl Trees {
         seat: &Seat,
         task: &TaskKey,
         what: &Create,
-        seq: Option<u64>,
+        seq: Option<(Option<i128>, u64)>,
         issue_title: &dyn Fn() -> Option<String>,
         branch_ok: &dyn Fn(&str) -> Result<bool>,
     ) -> Result<Created> {
@@ -383,7 +383,8 @@ impl Trees {
                 return Err(e);
             }
         };
-        file.seq = seq;
+        file.seq = seq.map(|(_, n)| n);
+        file.notes_stream = seq.and_then(|(stream, _)| stream);
         write_task(&dir, &file)?;
         let record = self.record(&dir, &file, dir_size(&dir));
         Ok(Created {
@@ -503,6 +504,7 @@ impl Trees {
             families: Vec::new(),
             class: None,
             class_seq: None,
+            notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
             assign_done_seq: None,
@@ -733,6 +735,7 @@ impl Trees {
             families: Vec::new(),
             class: None,
             class_seq: None,
+            notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
             assign_done_seq: None,
@@ -1417,6 +1420,7 @@ impl Trees {
                     families: Vec::new(),
                     class: None,
                     class_seq: None,
+                    notes_stream: None,
                     handoff_seq: None,
                     assign_seq: None,
                     assign_done_seq: None,
@@ -1445,6 +1449,7 @@ impl Trees {
             class: f.class,
             class_seq: f.class_seq,
             seq: f.seq,
+            notes_stream: f.notes_stream,
             handoff_seq: f.handoff_seq,
             assign_seq: f.assign_seq,
             assign_done_seq: f.assign_done_seq,

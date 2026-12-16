@@ -280,6 +280,7 @@ async fn hosts_and_trees(b: &Bus, repos: &[&str]) {
             class: None,
             class_seq: None,
             seq: Some(1),
+            notes_stream: None,
             handoff_seq: Some(1),
             assign_seq: None,
             assign_done_seq: None,

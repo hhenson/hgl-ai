@@ -1,5 +1,8 @@
 use super::*;
 
+const ADMISSION_WRITE: &str = "lock.dispatch.commit";
+const ASSIGNMENT_FENCE: &str = "assignment-fence/";
+
 #[derive(Clone, Copy)]
 pub(super) enum NoteFence<'a> {
     Subject(u64),
@@ -94,8 +97,68 @@ impl Bus {
     /// Establish the predecessor before the caller commits its reservation. A
     /// stalled publisher cannot recreate this marker after losing its lease.
     pub async fn reserve_note_position(&self) -> Result<NotePosition> {
+        self.reserve_position("sequence-fence/").await
+    }
+
+    /// Reserve before the final capacity and end reads. An overlapping KV writer
+    /// either holds the lease here, has finished (visible to those reads), or
+    /// must invalidate this predecessor before it can commit. The broker checks
+    /// the predecessor even if a sequence publisher stalls after those reads.
+    pub async fn reserve_assignment_position(&self) -> Result<NotePosition> {
+        let position = self.reserve_position(ASSIGNMENT_FENCE).await?;
+        if self.lock_get(ADMISSION_WRITE).await?.is_some() {
+            return Err(BusError::Nats("admission state is changing".into()));
+        }
+        Ok(position)
+    }
+
+    pub(super) async fn admission_write<T>(
+        &self,
+        write: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        for attempt in 0..APPEND_ATTEMPTS {
+            let lease = match Box::pin(self.lock_acquire(ADMISSION_WRITE, "admission")).await {
+                Ok(lease) => lease,
+                Err(BusError::Held { .. }) => {
+                    tokio::time::sleep(backoff(attempt)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let result = async {
+                let stream = self
+                    .js
+                    .get_stream(STREAM_NOTES)
+                    .await
+                    .map_err(|e| missing(STREAM_NOTES, e))?;
+                let tail = stream.cached_info().state.last_sequence;
+                if tail != 0
+                    && self
+                        .stream_raw(STREAM_NOTES, &stream, tail, None)
+                        .await?
+                        .is_none_or(|m| {
+                            m.headers
+                                .get(async_nats::header::NATS_MESSAGE_ID)
+                                .is_some_and(|id| id.as_str().starts_with(ASSIGNMENT_FENCE))
+                        })
+                {
+                    self.reserve_note_position().await?;
+                }
+                write.await
+            }
+            .await;
+            lease.release().await?;
+            return result;
+        }
+        Err(BusError::Conflict {
+            key: ADMISSION_WRITE.into(),
+            expected: 0,
+        })
+    }
+
+    async fn reserve_position(&self, prefix: &str) -> Result<NotePosition> {
         let subject = format!("{SUBJECT_PREFIX}._fence");
-        let marker_id = format!("sequence-fence/{}", lease_token());
+        let marker_id = format!("{prefix}{}", lease_token());
         let ack = self
             .js
             .send_publish(subject.clone(), Publish::build().message_id(&marker_id))

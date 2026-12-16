@@ -2012,6 +2012,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
             set: Vec::new(),
             sessions: Default::default(),
             seq: None,
+            notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
             assign_done_seq: None,

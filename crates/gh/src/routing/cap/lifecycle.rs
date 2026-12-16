@@ -43,9 +43,8 @@ pub(super) async fn restore(bus: &Bus, stream: &str) -> Result<(Vec<Assignment>,
         // from that stream, and never compare its cursor with the new one.
         if a.in_flight
             && !bus
-                .assign_done_marker(&a.seat, &a.task)
+                .completed_in_stream(&a.seat, &a.task, a.seq, origin, start)
                 .await?
-                .is_some_and(|(seq, at)| (at, seq) == (origin, a.seq))
         {
             continue;
         }
@@ -92,7 +91,7 @@ pub(super) fn origin(origins: &capacity::Registrations, id: &str) -> Option<i128
 pub(super) fn tree_position(origins: &capacity::Registrations, t: &TreeRecord) -> (i128, u64) {
     (
         origin(origins, &capacity::tree_id(t)).unwrap_or(0),
-        t.handoff_seq.max(t.seq).unwrap_or(0),
+        t.handoff_seq.or(t.seq).unwrap_or(0),
     )
 }
 
@@ -117,6 +116,15 @@ pub(in crate::routing) async fn registered(
     };
     let mut live = Vec::new();
     let mut newest = BTreeMap::new();
+    let mut newest_tree = BTreeMap::new();
+    let mut observe = |task: &hgl_ai_proto::TaskKey, seat: &Seat, position: (i128, u64)| {
+        let latest = newest
+            .entry(task.clone())
+            .or_insert((position, seat.clone()));
+        if latest.0 < position {
+            *latest = (position, seat.clone());
+        }
+    };
     let prior_stream = if previous.stream.is_empty() {
         0
     } else {
@@ -128,11 +136,10 @@ pub(in crate::routing) async fn registered(
         .filter(|a| !a.in_flight && matches(&a.task))
     {
         let position = (a.stream.unwrap_or(prior_stream), a.seq);
-        let latest = newest.entry(a.task.clone()).or_insert(position);
-        *latest = (*latest).max(position);
+        observe(&a.task, &a.seat, position);
     }
     for t in trees.iter().filter(|t| !t.review && matches(&t.task)) {
-        let seq = t.handoff_seq.max(t.seq);
+        let seq = t.handoff_seq.or(t.seq);
         let key = t.key();
         let id = capacity::tree_id(t);
         let origin = registration(
@@ -142,26 +149,22 @@ pub(in crate::routing) async fn registered(
             seq,
             start,
             previous.registrations.get(&id),
-            bus.tree_stream(&key, &id, start),
+            async {
+                match t.notes_stream {
+                    Some(stream) => Ok(Some(stream)),
+                    None => bus.tree_stream(&key, &id, start).await,
+                }
+            },
         )
         .await?;
         origins.insert(id, origin.map(|s| s.to_string()));
         let Some(origin) = origin else { continue };
         let position = (origin, seq.unwrap_or(0));
-        let latest = newest.entry(t.task.clone()).or_insert(position);
-        *latest = (*latest).max(position);
+        observe(&t.task, &t.seat, position);
+        let tree = newest_tree.entry((&t.task, &t.seat)).or_insert(position);
+        *tree = (*tree).max(position);
         live.push(t.clone());
     }
-    // Select the successor before exporting any holder or checkpoint. A
-    // lower sequence in a later stream wins over every earlier handoff.
-    live.retain(|t| {
-        let current = newest[&t.task] == tree_position(&origins, t);
-        if !current {
-            // Removing the successor later does not undo a proven handoff.
-            origins.insert(capacity::tree_id(t), None);
-        }
-        current
-    });
     let mut hosts = hosts.to_vec();
     for host in &mut hosts {
         let key = host.key();
@@ -180,11 +183,54 @@ pub(in crate::routing) async fn registered(
                 turn.through,
                 start,
                 previous.registrations.get(&id),
-                bus.turn_stream(&key, &id, start),
+                async {
+                    match turn.notes_stream {
+                        Some(stream) => Ok(Some(stream)),
+                        None => bus.turn_stream(&key, &id, start).await,
+                    }
+                },
             )
             .await?;
             origins.insert(id, origin.map(|s| s.to_string()));
-            if origin.is_none() {
+            if let Some(stream) = origin {
+                observe(task, &seat.seat, (stream, turn.through.unwrap_or(0)));
+            } else {
+                seat.turn = None;
+            }
+        }
+    }
+    // A surviving heartbeat and a tree compete in the same sequence space.
+    // A follow-up turn on the winning seat must preserve its tree's branch.
+    // Remember displaced IDs so removing the successor cannot revive them.
+    live.retain(|t| {
+        let (position, winner) = &newest[&t.task];
+        let tree = tree_position(&origins, t);
+        let current =
+            *position == tree || (*winner == t.seat && newest_tree[&(&t.task, &t.seat)] == tree);
+        if !current {
+            origins.insert(capacity::tree_id(t), None);
+        }
+        current
+    });
+    for host in &mut hosts {
+        let key = host.key();
+        for seat in &mut host.seats {
+            let Some(turn) = seat.turn.as_ref().filter(|t| !t.review) else {
+                continue;
+            };
+            let Some(task) = turn.task.as_ref().filter(|t| matches(t)) else {
+                continue;
+            };
+            let id = capacity::turn_id(&key, &seat.seat, turn);
+            let (position, winner) = &newest[task];
+            if *winner != seat.seat
+                && *position
+                    > (
+                        origin(&origins, &id).unwrap_or(0),
+                        turn.through.unwrap_or(0),
+                    )
+            {
+                origins.insert(id, None);
                 seat.turn = None;
             }
         }

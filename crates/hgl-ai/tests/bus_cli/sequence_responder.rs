@@ -1960,3 +1960,50 @@ async fn transfer(accounts: bool, responder_first: bool, recreate: bool) {
         assert_eq!(start.note.task(), Some(task));
     }
 }
+
+#[tokio::test]
+async fn capacity_change_fences_a_sequence_assignment_after_the_publishing_cas() {
+    let f = transfer_fixture(false).await;
+    let key = hgl_ai_gh::sequence::key(&f.responder.task);
+    f.bus
+        .state_create(&key, &f.record.to_string())
+        .await
+        .unwrap();
+    f.bus.tree_del(&f.tree.key()).await.unwrap();
+    let pause = f
+        .responder
+        .bus
+        .pause_write_fixture(&Seat::new("w1").unwrap().subject(), 0);
+    let mut publisher = Box::pin(f.responder.try_pass(false));
+    tokio::select! {
+        _ = pause.wait() => {}
+        result = &mut publisher => panic!("publisher did not pause: {result:?}"),
+    }
+    let pending = f.bus.state_get(&key).await.unwrap().unwrap();
+    let saved: Value = serde_json::from_str(&pending.value).unwrap();
+    assert_eq!(saved["intent"]["delivery"]["state"], "publishing");
+    let caps = f.bus.state_get("caps").await.unwrap().unwrap();
+    let mut value: Value = serde_json::from_str(&caps.value).unwrap();
+    value["feature_intake"] = json!(false);
+    f.bus
+        .state_update("caps", &value.to_string(), caps.revision)
+        .await
+        .unwrap();
+    let (_, result) = tokio::join!(pause.wait(), publisher);
+    // The responder retries the broker conflict and reads the new pause.
+    assert!(
+        matches!(&result, Ok(Outcome::Blocked { codes, .. }) if codes == &["dispatch_capacity"]),
+        "{result:?}"
+    );
+    assert!(
+        inbox(&f.bus, "w1")
+            .await
+            .iter()
+            .all(|n| n.note.kind != Kind::Assign)
+    );
+    f.bus.state_put("caps", &caps.value).await.unwrap();
+    assert!(matches!(
+        f.responder.pass(false).await,
+        Outcome::Queued { .. }
+    ));
+}

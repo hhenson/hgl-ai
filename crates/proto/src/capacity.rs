@@ -52,10 +52,25 @@ pub type Registrations = BTreeMap<String, Option<String>>;
 
 /// Stable across heartbeat, repair and size updates. A handoff is a new admission.
 pub fn tree_id(t: &crate::TreeRecord) -> String {
+    if let Some(stream) = t.notes_stream {
+        return serde_json::to_string(&(
+            "tree",
+            t.key(),
+            &t.created_at,
+            t.seq,
+            t.handoff_seq,
+            stream,
+        ))
+        .unwrap();
+    }
     serde_json::to_string(&("tree", t.key(), &t.created_at, t.seq, t.handoff_seq)).unwrap()
 }
 
 pub fn turn_id(host: &str, seat: &Seat, turn: &crate::SeatTurn) -> String {
+    if let Some(stream) = turn.notes_stream {
+        return serde_json::to_string(&("turn", host, seat, &turn.task, &turn.started_at, stream))
+            .unwrap();
+    }
     serde_json::to_string(&("turn", host, seat, &turn.task, &turn.started_at)).unwrap()
 }
 

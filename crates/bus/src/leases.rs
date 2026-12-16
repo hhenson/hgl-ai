@@ -328,7 +328,7 @@ impl Bus {
         Ok(self
             .end_record(ended_key(seat, task))
             .await?
-            .map(|(r, _)| r))
+            .map(|(r, _)| r.record))
     }
 
     /// Sequence and notes stream creation time (legacy markers use KV write time), for readers reconciling recreated notes streams.
@@ -336,7 +336,7 @@ impl Bus {
         Ok(self
             .end_record(ended_key(seat, task))
             .await?
-            .map(|(r, at)| (r.seq, at)))
+            .map(|(r, at)| (r.record.seq, at)))
     }
 
     /// Latest clean assignment, independent of the host and its tree. Task
@@ -357,17 +357,39 @@ impl Bus {
         Ok(self
             .end_record(format!("{}.assign", ended_key(seat, task)))
             .await?
-            .map(|(r, at)| (r.seq, at)))
+            .map(|(r, at)| (r.record.seq, at)))
     }
 
-    async fn end_record(&self, key: String) -> Result<Option<(EndedRecord, i128)>> {
+    /// A legacy completion has only its KV timestamp. Bound that evidence
+    /// by the known stream interval, never approximate an explicit generation.
+    pub async fn completed_in_stream(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        seq: u64,
+        start: i128,
+        until: i128,
+    ) -> Result<bool> {
+        Ok(self
+            .end_record(format!("{}.assign", ended_key(seat, task)))
+            .await?
+            .is_some_and(|(r, at)| {
+                r.record.seq == seq
+                    && match r.stream {
+                        Some(stream) => stream == start,
+                        None => (start..until).contains(&at),
+                    }
+            }))
+    }
+
+    async fn end_record(&self, key: String) -> Result<Option<(StoredEnd, i128)>> {
         check_kv_key(&key)?;
         let store = self.store(&self.ended, KV_ENDED).await?;
         match live_entry(store, &key).await? {
             Some(e) => serde_json::from_slice::<StoredEnd>(&e.value)
                 .map(|stored| {
                     let origin = stored.origin(&e);
-                    Some((stored.record, origin))
+                    Some((stored, origin))
                 })
                 .map_err(|e| nats(&format!("reading ended task {key}"), e)),
             None => Ok(None),
@@ -378,7 +400,7 @@ impl Bus {
     /// `seq` (compare-and-set: an end at a later sequence already recorded stands). Returns
     /// the sequence recorded now.
     pub async fn ended_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<u64> {
-        self.advance_end_record(ended_key(seat, task), seq, None)
+        Box::pin(self.admission_write(self.advance_end_record(ended_key(seat, task), seq, None)))
             .await
     }
 
@@ -396,11 +418,11 @@ impl Bus {
         task: &TaskKey,
         delivery: DeliveryStamp,
     ) -> Result<u64> {
-        self.advance_end_record(
+        Box::pin(self.admission_write(self.advance_end_record(
             ended_key(seat, task),
             delivery.seq,
             Some(delivery.stream_created),
-        )
+        )))
         .await
     }
 

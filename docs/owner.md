@@ -327,6 +327,12 @@ repository per day.
   The bridge owns cleanup.
   The publishing CLI, bridge or sequence responder holds `lock.dispatch.assign`
   through broker acknowledgement. A timeout can leave a publish in flight.
+  Capacity and task-end writers take `lock.dispatch.commit` and invalidate
+  any outstanding assignment position before updating KV. Dispatch reserves
+  that position, checks for an active writer and rechecks the capacity revision
+  and any matching end. If the broker rejects a stale position, retry admission.
+  Upgrade the coordinator, bridges and publishers together before relying on
+  this check.
   Set `max_active` (default 1) in `[github.implementor_pool]`. The default
   `free_when = "closed"` also applies to legacy `ready`, `clean` and both
   `count_in_review` values. Audit early settings and obsolete preference

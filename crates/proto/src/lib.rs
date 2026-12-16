@@ -505,6 +505,7 @@ mod tests {
             class: Some(TaskClass::Simple),
             class_seq: Some(3),
             seq: Some(3),
+            notes_stream: None,
             handoff_seq: Some(3),
             assign_seq: Some(3),
             assign_done_seq: None,

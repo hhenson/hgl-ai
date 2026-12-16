@@ -167,6 +167,9 @@ pub struct SeatHeld {
 /// A seat's running turn, as its host advertises it (§9).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatTurn {
+    /// HGL_NOTES generation of this admission, captured on delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_stream: Option<i128>,
     /// Last inbox sequence admitted to this turn. Sleep recovery leaves later work queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through: Option<u64>,
@@ -318,6 +321,9 @@ pub struct SequenceAdmission {
 /// `HGL_TREES/<host>.<seat>.<repo>-<issue>` (PROTO-13).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeRecord {
+    /// HGL_NOTES generation of this admission, captured on delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_stream: Option<i128>,
     pub host: String,
     pub seat: Seat,
     pub task: TaskKey,
@@ -376,7 +382,9 @@ impl TreeRecord {
             return;
         }
         if (&held.created_at, held.seq) != (&self.created_at, self.seq) {
-            if (held.seq, &held.created_at) > (self.seq, &self.created_at) {
+            if (held.notes_stream, held.seq, &held.created_at)
+                > (self.notes_stream, self.seq, &self.created_at)
+            {
                 *self = held.clone();
             }
             return;
@@ -386,7 +394,14 @@ impl TreeRecord {
                 self.families.push(*f);
             }
         }
-        self.handoff_seq = self.handoff_seq.max(held.handoff_seq);
+        match self.notes_stream.cmp(&held.notes_stream) {
+            std::cmp::Ordering::Less => {
+                self.notes_stream = held.notes_stream;
+                self.handoff_seq = held.handoff_seq;
+            }
+            std::cmp::Ordering::Equal => self.handoff_seq = self.handoff_seq.max(held.handoff_seq),
+            std::cmp::Ordering::Greater => {}
+        }
         self.assign_seq = self.assign_seq.max(held.assign_seq);
         self.assign_done_seq = self.assign_done_seq.max(held.assign_done_seq);
         let order = |s: &SequenceAdmission| (s.ordinal, s.seq);

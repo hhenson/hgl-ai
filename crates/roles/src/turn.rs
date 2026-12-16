@@ -399,6 +399,7 @@ impl<B: BusApi> LaunchHost for Bridge<B> {
         let running = self.mark_turn(
             &job.seat,
             &job.target,
+            job.notes_stream,
             job.notes.iter().map(|n| n.0).max(),
             draft.runbook.clone(),
         );
@@ -592,7 +593,7 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
             let trees = self.trees.clone();
             let (s, t, c, seq) = (seat.clone(), task.clone(), create.clone(), *seq);
             let created = tokio::task::spawn_blocking(move || {
-                trees.create_for_checked(&s, &t, &c, seq, &|| None, &|_| Ok(true))
+                trees.create_for_checked(&s, &t, &c, (None, seq), &|| None, &|_| Ok(true))
             })
             .await
             .map_err(|e| Outcome::PrepFailed(e.to_string()))?
@@ -658,6 +659,7 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                     Some((seq, c)) => {
                         let trees = self.trees.clone();
                         let (s, t, c, seq) = (name.clone(), task.clone(), c.clone(), *seq);
+                        let stream = job.notes_stream;
                         // No GitHub call during a hold (ROLE-19).
                         let title = job.hold.is_none().then(|| self.deps.title.clone());
                         let lookup = job.hold.is_none().then(|| self.deps.pulls.clone());
@@ -668,7 +670,7 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                                     None => c,
                                 }
                             } else { c };
-                            trees.create_for_checked(&s, &t, &c, seq, &|| new_title(title.as_deref(), &t), &|branch| {
+                            trees.create_for_checked(&s, &t, &c, (stream, seq), &|| new_title(title.as_deref(), &t), &|branch| {
                                 let lookup = lookup.as_ref().ok_or_else(|| hgl_ai_tree::TreeError::Invalid("cannot check merged branches during a hold".into()))?;
                                 lookup.branch_merged(&t.repo, branch)
                                     .map(|merged| !merged)
@@ -713,7 +715,9 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                     Vec::new()
                 } else {
                     handoffs(&job.notes)
-                        .filter(|n| file.handoff_seq.is_none_or(|h| *n > h))
+                        .filter(|n| {
+                            (job.notes_stream, Some(*n)) > (file.notes_stream, file.handoff_seq)
+                        })
                         .collect()
                 };
                 // After a restart a follow-up can precede redelivery. Before
@@ -963,8 +967,9 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
             let handoff = implementor
                 .then(|| newest_handoff(&job.notes))
                 .flatten()
-                .filter(|n| f.handoff_seq.is_none_or(|h| *n > h));
+                .filter(|n| (job.notes_stream, Some(*n)) > (f.notes_stream, f.handoff_seq));
             if let Some(n) = handoff {
+                f.notes_stream = job.notes_stream;
                 f.handoff_seq = Some(n);
             }
             let assign = implementor
@@ -2229,6 +2234,7 @@ mod tests {
             families: Vec::new(),
             class: None,
             class_seq: None,
+            notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
             assign_done_seq: None,
@@ -2307,6 +2313,7 @@ mod tests {
             class,
             class_seq,
             seq: handoff_seq,
+            notes_stream: None,
             handoff_seq,
             assign_seq: None,
             assign_done_seq: None,

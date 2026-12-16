@@ -10,6 +10,9 @@ use crate::{Seat, TaskKey};
 /// `task.json`: what the bridge knows about one task directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskFile {
+    /// HGL_NOTES generation of this admission, captured on delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_stream: Option<i128>,
     pub seat: Seat,
     pub repo: String,
     pub issue: u64,
