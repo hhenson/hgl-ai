@@ -10,7 +10,9 @@ case $1 in check|install|rollback|status) ;; *) exit 2 ;; esac
 case $1 in
     status|check)
         if [ -S /dev/stdin ]; then
-            exec /usr/bin/unshare --pid --fork --kill-child /bin/bash -c '
+            # Bash can treat socket stdin as a remote login. Never load
+            # startup files in the privileged supervisor.
+            exec /usr/bin/unshare --pid --fork --kill-child /bin/bash --noprofile --norc -p -c '
                 trap "exit 124" USR1
                 supervisor=$$
                 exec 3<&0
