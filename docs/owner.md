@@ -204,8 +204,7 @@ The runbook page
 (`HGL_STATE/controller.runbook`) and each kept revision (`controller.runbook.r<N>`)
 with a diff from the one before it; it reads `GET /api/runbook` and
 `GET /api/runbook/<revision>`. Both pages are read-only, behind sign-in, and every
-field is redacted and bounded before display. The lander writes the runbook with
-`hgl-ai runbook publish` (hgl-ai#721); the page never edits it.
+field is redacted and bounded before display. The lander uses the guarded publication procedure in §5 (hgl-ai#721).
 
 The Screen rules page (`/screen-rules`), beside the runbook, shows the first-stage
 controller's fixed list and each rule: the text of `hgl-ai screen rule list --markdown`
@@ -414,12 +413,60 @@ holds the current revision as JSON: `v`, `revision`, `author`, `date`, `source`,
 optional `status_post_secs` (the periodic status cadence).
 `controller.runbook.r<N>` keeps each revision unchanged.
 
+**Replace an active runbook.** The owner uses the lander credential and
+a clean checkout of the reviewed merged source with the deployment policy.
+Upgrade all publishers to the guarded CLI first. Stop if any legacy writer
+is still in use. Jobs hand off to the owner. Use the same hub for preview
+and write.
+
+```bash
+file=skill/controller-runbook.md
+sha=$(git rev-parse HEAD)
+args=(runbook publish --file "$file" --source "hgl-ai@$sha $file"
+      --reason "${REASON:?}" --author operator)
+git diff --exit-code "$sha" -- "$file" && hgl-ai "${args[@]}" --preview
 ```
-HGL_AI_HUB_CREDENTIAL=<lander credential> hgl-ai runbook publish --file skill/controller-runbook.md \
-    --source "hgl-ai@<merged sha> skill/controller-runbook.md" --reason R [--dry-run]
-hgl-ai runbook show [--revision N]
-hgl-ai runbook log
+
+Read the JSON in full. Verify the `destination` fingerprint against the
+intended hub before approving publication or repair. Compare it with an
+independent preview using the known deployment profile. It binds the configured
+endpoint and the creation time of the live HGL_STATE stream. Changing
+endpoints or recreating the stream requires fresh review.
+Compare `active`, its `archive`, and `candidate`.
+Check all duties including fleet health and the 30-minute idle assignment
+check, deployment seats, caps, review routing and status cadence. Stop on
+an unexplained difference, missing duty or unexpected base. Restore duties
+through review and merge. A null candidate means no change. For an
+approved replacement, copy the reviewed `approval` digest into `APPROVAL`.
+Never take a fresh digest automatically.
+
+```bash
+git diff --exit-code "$sha" -- "$file" &&
+  hgl-ai "${args[@]}" --approve "${APPROVAL:?}"
 ```
+
+The CLI recomputes the digest over the destination, operation,
+active key version, active and archived documents, highest archived
+number and rendered candidate including cadence. Only the new publication timestamp is filled
+at write time. A changed preview requires fresh review. The hub compares
+the same key version at the write, including for writers on different hosts.
+Before each approved active or archive write, the CLI stamps
+`controller.runbook.fence` with a fresh message ID and rechecks stream
+identity. JetStream checks the tip ID, sequence and target revision together.
+Other state traffic can interrupt either write. Reconcile before retrying.
+Keep publishers stopped during backup restoration, which can reproduce
+stream metadata and messages.
+Check `hgl-ai runbook show --json` against both the reviewed candidate
+and `hgl-ai runbook show --revision N --json` for the published N.
+
+**Interrupted archive.** On any uncertain outcome, inspect active and
+`hgl-ai runbook log` first. If only the active revision lacks its archive,
+run `hgl-ai runbook repair --preview`. Compare the complete active document
+with the approved publication and check the history. Stop on a mismatch.
+Use `hgl-ai runbook repair --approve DIGEST` with that repair preview's
+digest. It creates only the matching archive and verifies both copies and
+the unchanged active key version. Reconcile again on failure. Never advance
+active to repair history.
 
 Only the lander's hub user writes `controller.runbook` and `controller.runbook.>`;
 every other role reads them. The single layout denies the keys to other roles; the
@@ -428,9 +475,8 @@ then renders this host's `[fleet]` policy after it. It numbers the next revision
 both the current key and the newest archive, refuses a current key that differs from its
 archive or trails the history, compare-and-sets `controller.runbook` on its revision
 (exit 3 when another publish won), then archives create-only (an existing archive must
-match). A real publish, an unchanged one included, archives a current revision the last
-publish did not; `--dry-run` writes nothing. Edits go through pull requests on the
-source; publish from the merged commit.
+match). A missing current archive blocks publication until repaired.
+`--dry-run` remains a read-only rendering check. It supplies no approval.
 
 Each headless controller turn reads `controller.runbook` and uses it only when its
 archive `controller.runbook.r<N>` holds the same document. The prompt states

@@ -17,6 +17,13 @@ For working repositories, commands and config sections whose names still say `gh
 GitHub act on the forge; the names change in a later release (hgl-ai#1725). The release
 commands below are the exception: they act on the public release target.
 
+For operator work, load the `hgl-landing` or `hgl-release` skill. The sources
+are `skill/hgl-landing/SKILL.md` and `skill/hgl-release/SKILL.md` in the
+hgl-ai repository. If the installer supplied only this file, read those
+versioned sources directly. Check the active hub rules with
+`hgl-ai runbook show`. Only the lander publishes merged revisions following
+`docs/owner.md` §5.
+
 ## Commands
 
 ```
@@ -332,8 +339,8 @@ Headless runbook: one versioned document in hub state, `controller.runbook`
 §5). Each turn's prompt carries it as `Runbook revision N` with the turn's
 triggers; follow it, not a copy. Revision 0 means the bridge used its built-in
 copy: say so in the status. `hgl-ai runbook show|log` reads it; after a merged
-change to its source, `hgl-ai runbook publish --file F --source S --reason R` with
-the lander's hub credential (`HGL_AI_HUB_CREDENTIAL`); no other role may write it.
+change to its source, hand off to the owner for the guarded lander procedure
+in docs/owner.md §5. All sessions and jobs use that single entry point.
 Never take an owner-only action: escalate it.
 
 **Architect.** Work with the owner through the owner channel (`hgl-ai ask`, `thread`) on

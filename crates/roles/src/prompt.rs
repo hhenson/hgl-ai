@@ -1202,6 +1202,12 @@ note = "console phases"
     }
 
     #[test]
+    fn builtin_runbook_fits_with_maximum_fleet_policy() {
+        let bytes = BUILTIN_RUNBOOK.trim_end().len() + 2 + hgl_ai_config::fleet::MAX_POLICY;
+        assert!(bytes <= hgl_ai_proto::runbook::MAX_TEXT, "{bytes} bytes");
+    }
+
+    #[test]
     fn both_runbooks_annotate_only_matching_caps() {
         use hgl_ai_proto::capacity::{Row, Snapshot};
         let mut snapshot = Snapshot::default();
