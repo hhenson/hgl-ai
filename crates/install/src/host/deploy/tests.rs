@@ -286,6 +286,7 @@ fn reply(
 }
 
 fn fixture(sys: &Fake, s: Scenario) -> Deployer<'_, Memory> {
+    sys.write(&sys.env().exe, b"baseline", 0o755).unwrap();
     let local = Local {
         sys,
         stage: sys.root.join("stage"),
@@ -306,7 +307,18 @@ fn fixture(sys: &Fake, s: Scenario) -> Deployer<'_, Memory> {
     let fetched = Cell::new(false);
     let incomplete = Cell::new(s.incomplete);
     let owed = Cell::new(s.owed);
+    let exe = sys.env().exe.clone();
     sys.on(move |cmd| {
+        if cmd.args.last().is_some_and(|v| v == "install")
+            || (cmd.args.first().is_some_and(|v| v == "ls-remote")
+                && cmd.args.last().is_some_and(|v| v == "refs/heads/main"))
+        {
+            let file = std::fs::File::open(&exe).unwrap();
+            assert!(matches!(
+                file.try_lock_shared(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+        }
         let mut out = reply(cmd, &s, &installed, &switched, &fetched, &incomplete, &owed);
         if cmd.deadline.is_some() {
             out.stderr.insert_str(0, "deploy: supervised\n");
@@ -510,7 +522,9 @@ async fn restart_after_each_file_switch_only_verifies_the_active_set() {
         f.record.work = Some(MAIN.into());
         f.record.prior = Some(BASE.into());
         f.record.state = State::Installing;
+        let reservation = crate::service::reserve_handover(&sys).unwrap().unwrap();
         f.local.apply(Verb::Install);
+        drop(reservation);
         if rollback {
             f.record.state = State::RollingBack;
             f.local.apply(Verb::Rollback);

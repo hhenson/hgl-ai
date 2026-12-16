@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
-async fn a_second_landing_waits_for_standby_even_if_it_fills_during_check() {
+async fn a_second_landing_waits_if_standby_fills_during_check_or_install_intent() {
     let d = tempfile::tempdir().unwrap();
     let sys = Fake::new(d.path(), Os::Linux);
     let scenario = Scenario::default();
@@ -38,6 +38,22 @@ async fn a_second_landing_waits_for_standby_even_if_it_fills_during_check() {
     );
 
     f.hub.standby_busy = false;
+    f.hub.occupy_on = Some(State::Installing);
+    f.round().await.unwrap();
+    assert_eq!(f.hub.saved.state, State::Idle);
+    assert_eq!(f.hub.saved.installed.as_deref(), Some(MAIN));
+    assert!(f.hub.saved.work.is_none());
+    assert!(f.hub.saved.failed.is_empty());
+    assert_eq!(
+        sys.runs()
+            .iter()
+            .filter(|s| s.ends_with(" install"))
+            .count(),
+        1
+    );
+    assert!(!sys.runs().iter().any(|s| s.ends_with(" rollback")));
+
+    f.hub.standby_busy = false;
     f.hub.occupy_on = Some(State::Verifying);
     f.round().await.unwrap();
     assert_eq!(f.hub.saved.installed.as_deref(), Some(NEXT));
@@ -51,6 +67,35 @@ async fn a_second_landing_waits_for_standby_even_if_it_fills_during_check() {
             .count(),
         2
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn both_unit_managers_and_deployment_exclude_each_other_until_binary_rename() {
+    use crate::service::{lock_install, reserve_handover};
+    let d = tempfile::tempdir().unwrap();
+    let sys = Fake::new(d.path(), Os::Linux);
+    let mut f = fixture(&sys, Scenario::default());
+    let bridge = lock_install(&sys, Service::Bridge).unwrap().unwrap();
+    let builder = lock_install(&sys, Service::Builder).unwrap().unwrap();
+    for guard in [bridge, builder] {
+        f.round().await.unwrap();
+        assert_eq!(f.hub.saved.state, State::Idle);
+        assert_eq!(f.hub.saved.installed.as_deref(), Some(BASE));
+        assert!(f.hub.saved.failed.is_empty());
+        assert!(!sys.runs().iter().any(|s| s.ends_with(" install")));
+        drop(guard);
+    }
+    let reservation = reserve_handover(&sys).unwrap().unwrap();
+    for service in [Service::Builder, Service::Bridge] {
+        assert!(lock_install(&sys, service).is_err());
+    }
+    let replacement = d.path().join("replacement");
+    sys.write(&replacement, b"successor", 0o755).unwrap();
+    sys.rename(&replacement, &sys.env().exe).unwrap();
+    for service in [Service::Builder, Service::Bridge] {
+        assert!(lock_install(&sys, service).unwrap().is_some());
+    }
+    drop(reservation);
 }
 
 #[tokio::test(start_paused = true)]
@@ -200,4 +245,52 @@ async fn full_history_stops_before_work_and_reconciles_its_alert_once() {
         assert_eq!(f.hub.notices.borrow().len(), 1);
         assert!(sys.runs().is_empty());
     }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn a_full_legacy_cas_stops_and_alerts_before_work_on_jetstream() {
+    use hgl_ai_proto::host::{BUCKET, DEPLOY_KEY};
+    let server = hgl_ai_test_hub::TestHub::start();
+    let bus = Bus::connect_with(server.url(), None).await.unwrap();
+    bus.provision().await.unwrap();
+    let js = async_nats::jetstream::new(async_nats::connect(server.url()).await.unwrap());
+    let store = js.get_key_value(BUCKET).await.unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let sys = Fake::new(d.path(), Os::Linux);
+    let mut f = fixture(&sys, Scenario::default());
+    let headers = b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: 0\r\n\r\n";
+    fill(&mut f.record, hgl_ai_bus::MAX_VALUE_BYTES - headers.len());
+    let legacy = serde_json::to_vec(&f.record).unwrap();
+    let rev = store.update(DEPLOY_KEY, legacy.into(), 0).await.unwrap();
+    let (record, revision) = bus.deploy_record().await.unwrap();
+    assert_eq!(revision, rev);
+    let mut deploy = Deployer {
+        local: f.local,
+        services: f.services.clone(),
+        hub: Hub {
+            bus: &bus,
+            host: "lab",
+            controller: Seat::new("chief").unwrap(),
+            services: &f.services,
+            revision,
+        },
+        record: record.unwrap(),
+    };
+    deploy.round().await.unwrap();
+    let (saved, rev) = bus.deploy_record().await.unwrap();
+    let saved = saved.unwrap();
+    assert_eq!(saved.state, State::Broken);
+    assert!(saved.reason.as_deref().unwrap().contains("history full"));
+    assert!(saved.pending.is_none());
+    assert!(saved.failed == f.record.failed);
+    assert!(saved.unconfirmed == f.record.unconfirmed);
+    assert_eq!(rev, revision + 2);
+    assert!(sys.runs().is_empty());
+    let stream = js.get_stream("HGL_NOTES").await.unwrap();
+    let alert = stream
+        .get_last_raw_message_by_subject("hgl.notes.deploy.chief")
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&alert.payload).contains("history full"));
 }

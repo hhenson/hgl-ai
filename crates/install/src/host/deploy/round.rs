@@ -291,11 +291,7 @@ impl<J: Journal> Deployer<'_, J> {
             return self.hub.save(&self.record).await;
         }
         // A rollback to an unsigned baseline could never prove restoration.
-        if !self
-            .hub
-            .daemons(&base, self.local.switched_at()?, DeployCheck::Baseline)
-            .await?
-        {
+        if !self.baseline_ready(&base).await? {
             self.record.reason = Some("waiting for healthy baseline and free standbys".into());
             return self.hub.save(&self.record).await;
         }
@@ -334,15 +330,19 @@ impl<J: Journal> Deployer<'_, J> {
         {
             return self.finish(Some("stamp changed after check"), false).await;
         }
-        // The build may have outlived several heartbeat leases.
-        if !self
-            .hub
-            .daemons(&base, self.local.switched_at()?, DeployCheck::Baseline)
-            .await?
-        {
+        if !self.baseline_ready(&base).await? {
             return self.finish(None, false).await;
         }
+        // Reserve both service pairs through the final Forge read and D2
+        // rename. A busy unit manager only invalidates this check ticket.
+        let Some(reservation) = crate::service::reserve_handover(self.local.sys)? else {
+            return self.finish(None, false).await;
+        };
         self.enter(State::Installing).await?;
+        // The build or even the intent CAS can outlive the last observation.
+        if !self.baseline_ready(&base).await? {
+            return self.finish(None, false).await;
+        }
         // The final advertisement orders this handoff against landings.
         // No journal write or other await separates it from invoking D2.
         match self.local.still_main(&main) {
@@ -355,7 +355,14 @@ impl<J: Journal> Deployer<'_, J> {
         // The helper may have switched slots even on a nonzero exit. Its
         // journal and installed verification, never the exit alone, decide.
         self.local.apply(Verb::Install);
+        drop(reservation);
         self.reconcile(true).await
+    }
+
+    async fn baseline_ready(&self, base: &str) -> Result<bool> {
+        self.hub
+            .daemons(base, self.local.switched_at()?, DeployCheck::Baseline)
+            .await
     }
 }
 

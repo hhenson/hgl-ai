@@ -1,3 +1,4 @@
+mod deploy_wire;
 use super::*;
 
 const BRIDGE_SEEN_PREFIX: &str = "bridge-seen.";
@@ -444,6 +445,31 @@ pub enum DeployCheck {
     Verify,
 }
 
+// One pinned builder process serves the native lane and its container and
+// proxy lanes. Each reports its own outgoing jobs, including a lane whose
+// last signed heartbeat predates the change of the serving slot.
+async fn sibling_draining(kv: &screen::ScopedKv<'_>, local: &str, public: &str) -> Result<bool> {
+    use hgl_ai_proto::build::{BuilderRecord, builder_key};
+    for label in kv.keys("builder.").await? {
+        if label == local || label.contains('.') {
+            continue;
+        }
+        let key = builder_key(&label);
+        let Some(msg) = kv.get(&key).await?.filter(screen::is_put) else {
+            continue;
+        };
+        if signed_at(&msg, &key, public, chrono::Utc::now().timestamp_micros()).is_none() {
+            continue;
+        }
+        let lane: BuilderRecord =
+            serde_json::from_slice(&msg.payload).map_err(|e| nats("sibling heartbeat", e))?;
+        if lane.label != label || lane.outgoing.is_some() || lane.takeover_pending {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn healthy_lander(
     msg: &jetstream::message::StreamMessage,
     sha: &str,
@@ -525,7 +551,7 @@ impl Bus {
         match kv.get(DEPLOY_KEY).await? {
             Some(m) if screen::is_put(&m) => {
                 let value =
-                    serde_json::from_slice(&m.payload).map_err(|_| BusError::Undecodable {
+                    deploy_wire::decode(&m.payload).ok_or_else(|| BusError::Undecodable {
                         key: DEPLOY_KEY.into(),
                     })?;
                 Ok((Some(value), m.sequence))
@@ -541,7 +567,7 @@ impl Bus {
         revision: u64,
     ) -> Result<u64> {
         use hgl_ai_proto::host::{BUCKET, DEPLOY_KEY};
-        let bytes = serde_json::to_vec(value).map_err(|e| nats("encoding deploy record", e))?;
+        let bytes = deploy_wire::encode(value)?;
         check_value_size(DEPLOY_KEY, bytes.len())?;
         self.scoped_kv(BUCKET, DEPLOY_KEY)
             .await?
@@ -589,7 +615,10 @@ impl Bus {
             || rec.running_commit.as_deref() != Some(sha)
             || !rec.reachable
             || rec.state != "active"
-            || (check == DeployCheck::Baseline && (rec.outgoing.is_some() || rec.takeover_pending))
+            || (check == DeployCheck::Baseline
+                && (rec.outgoing.is_some()
+                    || rec.takeover_pending
+                    || sibling_draining(&kv, host, &services.builder_key).await?))
         {
             return Ok(false);
         }

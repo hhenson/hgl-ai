@@ -242,7 +242,8 @@ HTTP redirects. Install Rust, Cargo, chrt, ionice and busctl.
 
 Keep deployment disabled until both slots and the rollback build pass
 these checks. In `[hub_deploy]`, pin `builder_key` to the local builder's
-public user NKey. Keep its seed private to the builder. Generate an
+public user NKey. Use that key for every lane served by the unit and
+keep its seed private to this builder. Generate an
 independent service NKey for the bridge and pin its public V key as
 `bridge_key`. Never reuse the seat seed. Rotate the corresponding pin
 when replacing either key.
@@ -260,6 +261,14 @@ when replacing either key.
   From a real ordinary turn verify that opening the file fails and the
   shared seat key cannot establish readiness. Without this boundary leave
   the signer unconfigured and deployment off.
+* Run the deployer, both A/B pairs and any manual handovers from the same
+  installed executable. Check the bootstrap and rollback versions implement
+  the handover lock. Rehearse a busy sibling lane and a simultaneous manual
+  handover. A busy pair must defer deployment. The deployer exclusively locks
+  the current executable through the switch. Unit managers share that lock
+  and reopen the path after D2 replaces the file by rename. Direct systemd
+  changes and other copies of the executable bypass this coordination.
+  Stop deployment before using them.
 * Bootstrap stamped signing builds on the builder and bridge. In scratch,
   verify fresh signed readiness for the installed commit, the successor
   and the restored commit after rollback. Repeat after key or policy
@@ -302,7 +311,11 @@ system bus start timestamps and running states.
    `broken` and alerts the controller. Keep the unit off while reconciling
    unconfirmed alerts. Archive the record before clearing reconciled IDs
    or shortening failure descriptions. Preserve every failed commit and
-   its cause. If space is still insufficient, leave deployment off.
+   its cause. For legacy records within 4 KiB of the limit the writer
+   saves space by encoding the 20-byte IDs in `failed_b64` and
+   `unconfirmed_b64` as unpadded URL-safe Base64. The typed reader restores
+   full hex IDs. Older readers refuse this form. If space is still
+   insufficient, leave deployment off.
 
 ### Auto-land: owner setup
 

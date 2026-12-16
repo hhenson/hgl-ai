@@ -198,36 +198,60 @@ async fn single_account_control_does_not_isolate_the_reply_route() {
 }
 
 #[tokio::test]
-async fn deploy_can_commit_a_terminal_record_and_confirm_an_alert_at_the_reserved_limit() {
-    use hgl_ai_proto::host::{DEPLOY_SCHEDULE, DeployRecord, DeployState};
+async fn deploy_stops_and_confirms_an_alert_from_the_largest_legacy_cas() {
+    use hgl_ai_proto::host::{DEPLOY_KEY, DEPLOY_SCHEDULE, DeployRecord, DeployState};
     let hub = Hub::accounts().unwrap();
     let admin = hub.bus("hub-admin").await;
     admin.provision().await.unwrap();
     let deploy = hub.bus("deploy_chief").await;
     let id = "b".repeat(40);
     let mut record = DeployRecord {
-        state: DeployState::Broken,
-        reason: Some("deploy history full, operator required".into()),
-        pending: Some(id.clone()),
+        installed: Some("a".repeat(40)),
+        last_round: "20261205T041100Z".into(),
         ..Default::default()
     };
-    for i in 0..10_000 {
-        let key = format!("{i:040x}");
-        record.failed.insert(key.clone(), "check refused".into());
-        record.unconfirmed.insert(key);
+    // Seed the old JSON via a real CAS. Verify its exact ceiling, including
+    // the expected-revision header, independently of the new writer.
+    let store = hub.admin_js().await.get_key_value(BUCKET).await.unwrap();
+    let headers = b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: 0\r\n\r\n";
+    let max = hgl_ai_bus::MAX_VALUE_BYTES - headers.len();
+    record.unconfirmed.insert("c".repeat(40));
+    let entry = format!(r#""{}":"check refused","#, "0".repeat(40));
+    let count = (max - serde_json::to_vec(&record).unwrap().len()) / entry.len();
+    for i in 0..count {
+        record
+            .failed
+            .insert(format!("{i:040x}"), "check refused".into());
     }
-    let remaining = hgl_ai_bus::MAX_VALUE_BYTES - 4096 - serde_json::to_vec(&record).unwrap().len();
+    let remaining = max - serde_json::to_vec(&record).unwrap().len();
     record
         .failed
         .values_mut()
         .next()
         .unwrap()
         .push_str(&"x".repeat(remaining));
-    let rev = deploy.deploy_replace(&record, 0).await.unwrap();
-    assert_eq!(
-        deploy.deploy_record().await.unwrap(),
-        (Some(record.clone()), rev)
+    let mut legacy = serde_json::to_vec(&record).unwrap();
+    assert_eq!(legacy.len(), max);
+    legacy.push(b' ');
+    assert!(
+        store
+            .update(DEPLOY_KEY, legacy.clone().into(), 0)
+            .await
+            .is_err()
     );
+    legacy.pop();
+    let rev = store.update(DEPLOY_KEY, legacy.into(), 0).await.unwrap();
+    assert!(deploy.deploy_record().await.unwrap() == (Some(record.clone()), rev));
+
+    record.state = DeployState::Broken;
+    record.reason = Some("deploy history full, operator required".into());
+    record.pending = Some(id.clone());
+    assert!(serde_json::to_vec(&record).unwrap().len() > max);
+    let rev = deploy.deploy_replace(&record, rev).await.unwrap();
+    let raw = store.get(DEPLOY_KEY).await.unwrap().unwrap();
+    assert!(raw.len() <= hgl_ai_bus::MAX_VALUE_BYTES - 4096);
+    assert!(serde_json::from_slice::<DeployRecord>(&raw).is_err());
+    assert!(deploy.deploy_record().await.unwrap() == (Some(record.clone()), rev));
     let chief = seat("chief");
     let note = Note::new(
         seat(DEPLOY_SCHEDULE),
@@ -239,7 +263,7 @@ async fn deploy_can_commit_a_terminal_record_and_confirm_an_alert_at_the_reserve
     assert!(deploy.deploy_alert_confirmed(&chief, &id).await.unwrap());
     record.pending = None;
     let rev = deploy.deploy_replace(&record, rev).await.unwrap();
-    assert_eq!(admin.deploy_record().await.unwrap(), (Some(record), rev));
+    assert!(admin.deploy_record().await.unwrap() == (Some(record), rev));
 }
 
 #[tokio::test]
@@ -459,6 +483,24 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
     assert!(!baseline().await.unwrap());
     lane_record.outgoing = None;
     lane.builder_put(&lane_record).await.unwrap();
+    let mut sibling = lane_record.clone();
+    sibling.label = "sibling".into();
+    sibling.inbox = seat("builder-sibling");
+    sibling.proxy = Some("lab".into());
+    sibling.outgoing = Some(hgl_ai_proto::build::OutgoingBuilder { pid: 42, jobs: 1 });
+    unrelated.builder_put(&sibling).await.unwrap();
+    assert!(baseline().await.unwrap());
+    lane.builder_put(&sibling).await.unwrap();
+    assert!(!baseline().await.unwrap());
+    assert!(ready().await.unwrap());
+    sibling.proxy = None;
+    sibling.outgoing = None;
+    sibling.takeover_pending = true;
+    lane.builder_put(&sibling).await.unwrap();
+    assert!(!baseline().await.unwrap());
+    sibling.takeover_pending = false;
+    lane.builder_put(&sibling).await.unwrap();
+    assert!(baseline().await.unwrap());
     let mut outgoing = bridge_record.clone();
     let slot = outgoing.bridge.as_mut().unwrap();
     slot.id = "fedcba9876543210.0123456789abcdef".into();

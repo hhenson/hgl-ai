@@ -232,6 +232,11 @@ pub trait System {
     fn read_to_string(&self, p: &Path) -> io::Result<String> {
         String::from_utf8(self.read(p)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
+    /// Open the current on-disk generation for a Linux A/B handover.
+    /// Only a simulated unit manager can have no backing executable.
+    fn service_executable(&self) -> io::Result<Option<std::fs::File>> {
+        std::fs::File::open(&self.env().exe).map(Some)
+    }
     fn exists(&self, p: &Path) -> bool;
     /// The names in directory `p`, sorted; a missing directory has none.
     fn list_dir(&self, p: &Path) -> io::Result<Vec<String>> {
@@ -1371,6 +1376,12 @@ pub(crate) mod fake {
             }
             self.guard(p);
             std::fs::read(p)
+        }
+        fn service_executable(&self) -> io::Result<Option<std::fs::File>> {
+            let path = &self.env.exe;
+            (path.starts_with(&self.root) && path.is_file())
+                .then(|| std::fs::File::open(path))
+                .transpose()
         }
         fn exists(&self, p: &Path) -> bool {
             self.system_files.borrow().contains_key(p)

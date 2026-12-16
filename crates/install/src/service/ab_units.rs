@@ -251,7 +251,16 @@ pub(super) fn lock(sys: &dyn System, s: Service) -> Result<Option<BridgeInstallG
     let path = unit_path(sys, s).with_file_name(format!("hgl-ai-{}.install.lock", s.short()));
     sys.mkdir(path.parent().expect("unit directory"))
         .map_err(io_at(&path))?;
-    lock_file(&path).map(Some)
+    // A shared lock permits independent builder and bridge operations, but
+    // fences the deployer's final admission and D2 switch on the same inode.
+    let exe = &sys.env().exe;
+    let generation = sys.service_executable().map_err(io_at(exe))?;
+    if let Some(file) = &generation {
+        file.try_lock_shared().map_err(|e| io_at(exe)(e.into()))?;
+    }
+    let mut guard = lock_file(&path)?;
+    guard.generation = generation;
+    Ok(Some(guard))
 }
 
 fn command(sys: &dyn System, args: &[&str]) -> Result<()> {
@@ -1579,7 +1588,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sys = Fake::new(dir.path(), Os::Linux);
         let held = lock(&sys, S).unwrap().unwrap();
-        let fork_copy = held.0.try_clone().unwrap();
+        let fork_copy = held.exclusive.try_clone().unwrap();
         assert!(lock(&sys, S).is_err());
         drop(held);
         assert!(lock(&sys, S).is_ok());

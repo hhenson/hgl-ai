@@ -1417,6 +1417,7 @@ name = "hgl-ai-bus"
 version = "2026.12.10"
 dependencies = [
  "async-nats",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "futures",

@@ -409,8 +409,12 @@ during the switch, is eligible on the next tick after verification.
 
 Before building and again before switching, the deployer checks the
 installed builder and bridge against their pinned identities and waits
-for both standby slots to be free. The bridge signs with an isolated
-service key. After installation the daemons restart themselves. Outgoing
+for both standby slots to be free. This includes outgoing work on every
+lane signed by the builder unit. The bridge signs with an isolated service
+key. The deployer reserves both pairs, saves install intent and checks
+again before the final Forge read and switch. An occupied standby defers
+the commit to a later tick without recording a failure.
+After installation the daemons restart themselves. Outgoing
 processes can finish their work while the deployer verifies the successors.
 Their signed heartbeats must match the pinned keys, host and commit and
 be fresh since the switch. When enabled, the lander must report the
