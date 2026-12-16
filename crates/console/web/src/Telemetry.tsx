@@ -54,7 +54,10 @@ export default function Telemetry({ store, session, sessionValid }: { store: Sto
   const viewer = useQuery({ queryKey: ["viewer"], queryFn: getViewer, enabled: sessionValid, staleTime: Infinity, gcTime: Infinity });
   const builders = useQuery({
     queryKey: ["telemetry-builders"],
-    queryFn: getBuildersTelemetry,
+    queryFn: async () => {
+      const requestOrder = store.beginBuildersRequest();
+      return { ...await getBuildersTelemetry(), requestOrder };
+    },
     enabled: sessionValid,
     refetchInterval: 5_000,
     refetchIntervalInBackground: true,
@@ -84,10 +87,13 @@ export default function Telemetry({ store, session, sessionValid }: { store: Sto
     const d = session;
     store.setContext({
       openQuestions: d?.open_questions ?? null,
-      buildersSnapshot: builders.isError ? null : builders.data ?? null,
       ...(d ? { staleAfterMs: d.stale_after_secs * 1000, hostsTtlMs: d.hosts_ttl_secs * 1000, forgeLinks: d.forge_links, githubRepos: d.github_repos ?? [], workLabels: d.work_labels } : {}),
     });
-  }, [store, session, builders.data, builders.isError]);
+  }, [store, session]);
+  // Remounts see the original request order, even across a watch reconnect.
+  useEffect(() => {
+    store.setContext({ buildersSnapshot: builders.isError ? null : builders.data ?? null }, builders.data?.requestOrder);
+  }, [store, builders.data, builders.isError]);
   useEffect(() => {
     if (!sessionValid || !viewer.data) return;
     const close = start(viewer.data, store);

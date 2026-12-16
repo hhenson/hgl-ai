@@ -277,6 +277,7 @@ impl StepContext<'_> {
         spec: StepSpec,
         st: StepSummary,
         cancel: &Cancel,
+        retrying: impl FnOnce(),
     ) -> Completion {
         let cancel = &cancel.for_worker(self.build_stop);
         let mut versions = BTreeSet::new();
@@ -286,6 +287,11 @@ impl StepContext<'_> {
             || first.summary.limit.is_some()
             || cancel.is_cancelled()
         {
+            return first;
+        }
+        // Verification and the second execution share a fresh attempt budget.
+        retrying();
+        if cancel.is_cancelled() {
             return first;
         }
         let started = Instant::now();

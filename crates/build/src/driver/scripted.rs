@@ -239,6 +239,25 @@ impl Build {
 }
 
 #[test]
+fn unpinned_progress_carries_the_invocation_timeout() {
+    let mut build = Build::new(&[("test", &[])]);
+    build.recipe.steps[0].time = Some("2h".into());
+    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+        assert_eq!(spec.time.as_secs(), 7200);
+        pass()
+    });
+    let mut observed = false;
+    build.run::<1>(&exec, &Cancel::default(), |s| {
+        if statuses(s) == [StepStatus::Running] {
+            assert_eq!(s.recipe_rev, None);
+            assert_eq!(s.steps[0].time_limit_secs, Some(7200));
+            observed = true;
+        }
+    });
+    assert!(observed);
+}
+
+#[test]
 fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
     let recipe = Recipe::parse(include_str!("../../tests/fixtures/ccache.toml")).unwrap();
     let shared = &recipe.steps[0];
@@ -626,6 +645,37 @@ fn statuses(s: &Summary) -> Vec<StepStatus> {
 }
 
 #[test]
+fn retry_republishes_the_running_step_with_one_attempt_budget() {
+    fn check<const WIDTH: usize>() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut build = Build::new(&[("test", &[])]);
+        build.recipe.steps[0].time = Some("60s".into());
+        let first = AtomicBool::new(true);
+        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| {
+            if first.swap(false, Ordering::SeqCst) {
+                StepRun {
+                    exit: Some(1),
+                    wall: std::time::Duration::from_secs(50),
+                    ..Default::default()
+                }
+            } else {
+                pass()
+            }
+        });
+        let mut progress = Vec::new();
+        let done = build.run::<WIDTH>(&exec, &Cancel::default(), |s| {
+            if statuses(s) == [StepStatus::Running] {
+                progress.push((first.load(Ordering::SeqCst), s.steps[0].time_limit_secs));
+            }
+        });
+        assert_eq!(progress, [(true, Some(60)), (false, Some(60))]);
+        assert!(done.summary.steps[0].flaky);
+    }
+    check::<1>();
+    check::<2>();
+}
+
+#[test]
 fn gate_retries_before_fail_fast_and_keeps_both_logs() {
     use hgl_ai_proto::build::{VerdictValue, VerdictWord};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -796,7 +846,15 @@ fn passes_limits_stops_and_cancellation_do_not_retry() {
             }
             result.clone()
         });
-        let s = build.run::<1>(&exec, &cancel, |_| {}).summary;
+        let mut starts = 0;
+        let s = build
+            .run::<1>(&exec, &cancel, |s| {
+                if statuses(s) == [StepStatus::Running] {
+                    starts += 1;
+                }
+            })
+            .summary;
+        assert_eq!(starts, 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(s.steps[0].first_attempt.is_none());
         assert!(!s.steps[0].flaky);

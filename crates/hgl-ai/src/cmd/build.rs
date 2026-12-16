@@ -478,7 +478,21 @@ fn task_dir() -> Option<PathBuf> {
 
 fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
     let o = Git::default().output(dir, args).ok()?;
-    o.ok.then(|| o.stdout.trim().to_string())
+    o.ok.then(|| {
+        let out = o.stdout.strip_suffix('\n').unwrap_or(&o.stdout);
+        let out = if cfg!(windows) {
+            out.strip_suffix('\r').unwrap_or(out)
+        } else {
+            out
+        };
+        out.to_owned()
+    })
+}
+
+/// Raw Git stdout for the shared identity resolver, which strips the delimiter once.
+fn git_raw_out(dir: &str, args: &[&str]) -> Option<String> {
+    let o = Git::default().output(Path::new(dir), args).ok()?;
+    o.ok.then_some(o.stdout)
 }
 
 fn initialize_task_submodules(src: &Path) -> anyhow::Result<()> {
@@ -555,29 +569,42 @@ fn source_dir(arg: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     std::path::absolute(&d).with_context(|| format!("{}", d.display()))
 }
 
-/// The repository: given, the task's, or the origin URL's last part.
-pub(super) fn repo_name(arg: Option<String>, src: &Path) -> anyhow::Result<String> {
+/// Resolve the repository of a directory in a checkout through local-path origins.
+fn resolved_repo_with(
+    src: &Path,
+    git: &impl Fn(&str, &[&str]) -> Option<String>,
+) -> Option<String> {
+    driver::repo_at(&src.to_string_lossy(), git)
+}
+
+fn repo_name_with(
+    arg: Option<String>,
+    task_repo: Option<String>,
+    src: &Path,
+    git: &impl Fn(&str, &[&str]) -> Option<String>,
+) -> anyhow::Result<String> {
     if let Some(r) = arg {
         return Ok(r);
     }
-    if let Some(t) = task_dir()
-        && let Ok(f) = hgl_ai_tree::read_task(&t)
-    {
-        return Ok(f.repo);
+    if let Some(r) = task_repo {
+        return Ok(r);
     }
-    if let Some(url) = git_out(src, &["remote", "get-url", "origin"]) {
-        let last = url
-            .trim_end_matches('/')
-            .rsplit(['/', ':'])
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches(".git")
-            .to_string();
-        if !last.is_empty() {
-            return Ok(last);
-        }
+    if let Some(r) = resolved_repo_with(src, git) {
+        return Ok(r);
     }
     bail!("name the repository: hgl-ai build run REPO")
+}
+
+/// The repository: given, the task's, or the resolved checkout origin.
+pub(super) fn repo_name(arg: Option<String>, src: &Path) -> anyhow::Result<String> {
+    let task_repo = if arg.is_none() {
+        task_dir()
+            .and_then(|t| hgl_ai_tree::read_task(&t).ok())
+            .map(|f| f.repo)
+    } else {
+        None
+    };
+    repo_name_with(arg, task_repo, src, &|dir, args| git_raw_out(dir, args))
 }
 
 fn host_label(cfg: Option<&Config>) -> String {
@@ -1427,10 +1454,9 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         );
     }
     // A private index stages the enclosing repository even from a subdirectory.
-    if let Some(url) = git_out(&src, &["remote", "get-url", "origin"])
-        && let Some(checkout) = driver::repo_from_url(&url)
-        && let Some(why) = driver::repository_mismatch(&repo, &stored.recipe.repo, &checkout)
-    {
+    if let Some(why) = worktree_repo_mismatch(&repo, &stored.recipe.repo, &src, &|dir, args| {
+        git_raw_out(dir, args)
+    }) {
         return Err(NotReady(why).into());
     }
     let issue = task.issue;
@@ -1546,6 +1572,18 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     Ok(EXIT_OK)
 }
 
+/// A worktree build stages the enclosing checkout even from a subdirectory: compare the
+/// resolved checkout repository with the requested one and its recipe.
+fn worktree_repo_mismatch(
+    repo: &str,
+    recipe_repo: &str,
+    src: &Path,
+    git: &impl Fn(&str, &[&str]) -> Option<String>,
+) -> Option<String> {
+    let checkout = resolved_repo_with(src, git)?;
+    driver::repository_mismatch(repo, recipe_repo, &checkout)
+}
+
 fn route_pushed_build(a: &mut RunArgs, turn: bool) -> anyhow::Result<()> {
     if a.platform.is_none()
         && turn
@@ -1581,8 +1619,15 @@ fn pushed_task_head(a: &RunArgs) -> Option<String> {
     let task = hgl_ai_tree::read_task(&root).ok()?;
     let src = root.join("src");
     let origin = git_out(&src, &["remote", "get-url", "origin"])?;
-    if driver::repo_from_url(&origin)? != task.repo
-        || a.repo.as_ref().is_some_and(|r| r != &task.repo)
+    if driver::repo_from_url(&origin)? != task.repo {
+        return None;
+    }
+    // A local-path origin is the requester's checkout; the selected builder fetches its
+    // own configured source, which is not known to contain HEAD.
+    if driver::is_local_origin(&origin) {
+        return None;
+    }
+    if a.repo.as_ref().is_some_and(|r| r != &task.repo)
         || a.issue != 0 && a.issue != task.issue
         || !git_out(
             &src,
@@ -3312,6 +3357,119 @@ mod tests {
     use super::*;
 
     use hgl_ai_proto::build::BuilderRecord;
+
+    fn local_origin_git(
+        src: &'static str,
+        root: &'static str,
+        source: &'static str,
+        repo_origin: &'static str,
+    ) -> impl Fn(&str, &[&str]) -> Option<String> {
+        move |dir, args| match args {
+            ["rev-parse", "--show-toplevel"] if dir == src => Some(root.to_owned()),
+            ["rev-parse", "--show-prefix"] if dir == root || dir == source => Some(String::new()),
+            ["rev-parse", "--is-inside-git-dir"] if dir == root || dir == source => {
+                Some("false".to_owned())
+            }
+            ["remote", "get-url", "origin"] if dir == root => Some(source.to_owned()),
+            ["remote", "get-url", "origin"] if dir == source => Some(repo_origin.to_owned()),
+            _ => None,
+        }
+    }
+
+    /// hgl-ai#2219: outside a task, build run infers its recipe repository through a
+    /// local-path origin rather than the origin path's basename.
+    #[test]
+    fn repo_inference_resolves_a_local_path_origin() {
+        let git = local_origin_git(
+            "/work/review/src/nested",
+            "/work/review",
+            "/work/source-cache",
+            "https://forge.example.test/owner/hgl-ai.git",
+        );
+        assert_eq!(
+            repo_name_with(None, None, Path::new("/work/review/src/nested"), &git).unwrap(),
+            "hgl-ai"
+        );
+    }
+
+    /// hgl-ai#2219: the worktree pre-export guard resolves from the enclosing checkout
+    /// root and through its local-path origin, including for a subdirectory.
+    #[test]
+    fn worktree_guard_resolves_a_local_origin_from_a_subdirectory() {
+        let git = local_origin_git(
+            "/work/review/src/nested",
+            "/work/review",
+            "/work/source-cache",
+            "https://forge.example.test/owner/hgl-ai.git",
+        );
+        for dir in ["/work/review/src/nested", "/work/review"] {
+            assert_eq!(
+                worktree_repo_mismatch("hgl-ai", "hgl-ai", Path::new(dir), &git),
+                None,
+                "{dir}"
+            );
+        }
+        let core = local_origin_git(
+            "/work/review/src/nested",
+            "/work/review",
+            "/work/source-cache",
+            "https://forge.example.test/owner/hgl_core.git",
+        );
+        let why = worktree_repo_mismatch(
+            "hgl-ai",
+            "hgl-ai",
+            Path::new("/work/review/src/nested"),
+            &core,
+        )
+        .expect("cross-repository checkout is refused");
+        assert!(why.contains("hgl_core"), "{why}");
+    }
+
+    /// hgl-ai#2219: a worktree root that ends in a space is not trimmed; the guard
+    /// compares the exact checkout path to the requested repository.
+    #[test]
+    fn worktree_guard_preserves_a_trailing_space_checkout_path() {
+        let git = |dir: &str, args: &[&str]| match args {
+            ["rev-parse", "--show-toplevel"] if dir == "/work/core checkout " => {
+                Some("/work/core checkout \n".to_owned())
+            }
+            ["rev-parse", "--show-prefix"] if dir == "/work/core checkout " => Some(String::new()),
+            ["rev-parse", "--is-inside-git-dir"] if dir == "/work/core checkout " => {
+                Some("false".to_owned())
+            }
+            ["remote", "get-url", "origin"] if dir == "/work/core checkout " => {
+                Some("https://forge.example.test/owner/hgl_core.git".to_owned())
+            }
+            _ => None,
+        };
+        let why =
+            worktree_repo_mismatch("hgl-ai", "hgl-ai", Path::new("/work/core checkout "), &git)
+                .expect("the trailing-space checkout is a mismatch");
+        assert!(why.contains("hgl_core"), "{why}");
+    }
+
+    /// hgl-ai#2219: a literal trailing carriage return in a Unix checkout name is
+    /// preserved; only Git's LF delimiter is stripped.
+    #[test]
+    fn worktree_guard_preserves_a_trailing_carriage_return_path() {
+        let git = |dir: &str, args: &[&str]| match args {
+            ["rev-parse", "--show-toplevel"] if dir == "/work/core checkout\r" => {
+                Some("/work/core checkout\r\n".to_owned())
+            }
+            ["rev-parse", "--show-prefix"] if dir == "/work/core checkout\r" => Some(String::new()),
+            ["rev-parse", "--is-inside-git-dir"] if dir == "/work/core checkout\r" => {
+                Some("false".to_owned())
+            }
+            ["remote", "get-url", "origin"] if dir == "/work/core checkout\r" => {
+                Some("https://forge.example.test/owner/hgl_core.git".to_owned())
+            }
+            _ => None,
+        };
+        let why =
+            worktree_repo_mismatch("hgl-ai", "hgl-ai", Path::new("/work/core checkout\r"), &git)
+                .expect("the trailing-carriage-return checkout is a mismatch");
+        assert!(why.contains("hgl_core"), "{why}");
+    }
 
     #[test]
     fn only_the_requester_controller_and_console_can_cancel() {

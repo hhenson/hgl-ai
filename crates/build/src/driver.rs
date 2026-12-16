@@ -2,7 +2,7 @@
 //! needs checked, run by an executor into `<log_dir>/<step>.log`, parsed, and gathered
 //! into a [`Summary`]. It stops at the first failing step unless told to keep going.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -266,22 +266,198 @@ fn read_log(p: &Path) -> Vec<u8> {
     b
 }
 
-/// The repository a checkout belongs to, from its `origin` remote's URL (the last path
-/// segment, without `.git`). `None` when the checkout is not a repository's top level,
-/// has no origin, or its origin does not name a repository: a plain directory, a
-/// fixture, or a remote Git cannot read. A plain directory inside another repository's
-/// tree is not that repository's checkout (hgl-ai#1196).
+/// How many local-path origins a checkout's identity may be followed through.
+const MAX_LOCAL_ORIGIN_HOPS: usize = 8;
+
+/// The repository a checkout belongs to, from its `origin` remote. A local-path origin
+/// is another checkout: resolve through that checkout's own origin (hgl-ai#2219). Every
+/// hop must be a repository root; a plain directory inside another repository's tree is
+/// not that repository's checkout (hgl-ai#1196). A remote URL names its repository by the
+/// last path segment, without `.git`. `None` when the checkout is not a repository's top
+/// level, has no origin, or its origin does not name a repository: a plain directory, a
+/// fixture, or a remote Git cannot read.
 fn checkout_repo(exec: &dyn Executor, ws: &Workspace) -> Option<String> {
-    // An empty prefix is the top level. Git reports it relative to `ws.src`, so no path
-    // spelling (a symlinked temp dir, a remote host's) has to match.
-    exec.git(&ws.src, &["rev-parse", "--show-prefix"])
-        .ok()
-        .filter(|o| o.ok && o.stdout.trim().is_empty())?;
-    let out = exec
-        .git(&ws.src, &["remote", "get-url", "origin"])
-        .ok()
-        .filter(|o| o.ok)?;
-    repo_from_url(out.stdout.trim())
+    let git =
+        |dir: &str, args: &[&str]| exec.git(dir, args).ok().filter(|o| o.ok).map(|o| o.stdout);
+    resolve_checkout_repo(&ws.src, &git)
+}
+
+/// Strip Git's output delimiter without trimming path bytes (a Unix path may end
+/// with a carriage return before Git's LF).
+fn strip_line_ending(out: &str) -> &str {
+    let out = out.strip_suffix('\n').unwrap_or(out);
+    if cfg!(windows) {
+        out.strip_suffix('\r').unwrap_or(out)
+    } else {
+        out
+    }
+}
+
+/// Resolve the repository of `dir`, which may be a subdirectory of its checkout.
+pub fn repo_at(dir: &str, git: &impl Fn(&str, &[&str]) -> Option<String>) -> Option<String> {
+    let root = git(dir, &["rev-parse", "--show-toplevel"])
+        .map(|out| strip_line_ending(&out).to_owned())
+        .filter(|out| !out.is_empty())
+        .unwrap_or_else(|| dir.to_owned());
+    resolve_checkout_repo(&root, git)
+}
+
+/// Resolve the repository of a checkout root through local-path origins until a remote
+/// URL names it. The last usable name is kept when a further hop yields no usable name.
+pub fn resolve_checkout_repo(
+    start: &str,
+    git: &impl Fn(&str, &[&str]) -> Option<String>,
+) -> Option<String> {
+    if !is_repo_root(git, start) {
+        return None;
+    }
+    let mut dir = start.to_owned();
+    let mut seen = BTreeSet::new();
+    let mut known = None;
+    loop {
+        if !seen.insert(dir.clone()) || seen.len() > MAX_LOCAL_ORIGIN_HOPS {
+            return known;
+        }
+        let Some(url) = git(&dir, &["remote", "get-url", "origin"]) else {
+            return known;
+        };
+        let url = strip_line_ending(&url);
+        let Some(next) = local_origin_path(url, &dir) else {
+            return repo_from_url(url).or(known);
+        };
+        if let Some(name) = repo_from_path(&next) {
+            known = Some(name);
+        }
+        let Some(next) = local_repo_root(git, &next) else {
+            return known;
+        };
+        dir = next;
+    }
+}
+
+/// Accept a worktree's top level or the Git directory itself, bare or otherwise.
+fn is_repo_root(git: &impl Fn(&str, &[&str]) -> Option<String>, dir: &str) -> bool {
+    let Some(prefix) = git(dir, &["rev-parse", "--show-prefix"]) else {
+        return false;
+    };
+    if !strip_line_ending(&prefix).is_empty() {
+        return false;
+    }
+    // Git also reports an empty prefix anywhere under the metadata directory.
+    match git(dir, &["rev-parse", "--is-inside-git-dir"])
+        .as_deref()
+        .map(strip_line_ending)
+    {
+        Some("false") => true,
+        Some("true") => {
+            git(dir, &["rev-parse", "--git-dir"]).is_some_and(|out| strip_line_ending(&out) == ".")
+        }
+        _ => false,
+    }
+}
+
+/// A local path, or the `<path>.git` Git also resolves a local clone source to.
+fn local_repo_root(git: &impl Fn(&str, &[&str]) -> Option<String>, path: &str) -> Option<String> {
+    if is_repo_root(git, path) {
+        return Some(path.to_owned());
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.ends_with(".git") {
+        return None;
+    }
+    let suffixed = format!("{trimmed}.git");
+    is_repo_root(git, &suffixed).then_some(suffixed)
+}
+
+/// Whether an origin URL names a local path rather than a remote.
+pub fn is_local_origin(url: &str) -> bool {
+    if url.lines().count() != 1 {
+        return false;
+    }
+    if url.starts_with("file://") {
+        return true;
+    }
+    if url.contains("://") {
+        return false;
+    }
+    if url.starts_with('/') || Path::new(url).is_absolute() {
+        return true;
+    }
+    if matches!(url, "." | "..") || url.starts_with("./") || url.starts_with("../") {
+        return true;
+    }
+    !url.is_empty() && !scp_like(url)
+}
+
+/// Git's scp-like `[user@]host:path` syntax: a colon before the first slash.
+fn scp_like(url: &str) -> bool {
+    match (url.find(':'), url.find('/')) {
+        (Some(colon), Some(slash)) => colon < slash,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+/// The path of a local-path origin URL, resolved against the checkout's directory.
+/// Remote URLs, including scp-like `host:path`, are not local paths.
+fn local_origin_path(url: &str, cwd: &str) -> Option<String> {
+    if url.lines().count() != 1 {
+        return None;
+    }
+    if let Some(rest) = url.strip_prefix("file://") {
+        let path = if rest.starts_with('/') {
+            rest.to_owned()
+        } else {
+            let (_, path) = rest.split_once('/')?;
+            format!("/{path}")
+        };
+        return percent_decode(&path);
+    }
+    if !is_local_origin(url) {
+        return None;
+    }
+    if url.starts_with('/') || Path::new(url).is_absolute() {
+        return Some(url.to_owned());
+    }
+    Some(Path::new(cwd).join(url).display().to_string())
+}
+
+/// The repository name a decoded local checkout path carries, using the host's
+/// path basename semantics (a backslash is a filename character on Unix).
+fn repo_from_path(path: &str) -> Option<String> {
+    let name = Path::new(path).file_name()?.to_str()?;
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    hgl_ai_proto::build::check_repo(name).ok()?;
+    Some(name.to_owned())
+}
+
+/// Decode `%XX` escapes in a `file://` URL path as Git does.
+fn percent_decode(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(high) = bytes.get(i + 1).copied().and_then(hex_digit)
+            && let Some(low) = bytes.get(i + 2).copied().and_then(hex_digit)
+        {
+            out.push(high << 4 | low);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// A known origin name can be checked before exporting a worktree.
@@ -829,9 +1005,13 @@ fn compiler_recipe() -> Recipe {
 
 #[cfg(test)]
 mod tests {
-    use super::{checkout_ids, repo_from_url, repository_mismatch, step_rejection_reason};
+    use super::{
+        checkout_ids, is_local_origin, is_repo_root, local_origin_path, repo_at, repo_from_url,
+        repository_mismatch, resolve_checkout_repo, step_rejection_reason,
+    };
     use crate::recipe::Recipe;
     use hgl_ai_proto::build::Platform;
+    use std::collections::BTreeMap;
 
     #[test]
     fn checkout_ids_parse_recorded_powershell_output() {
@@ -865,6 +1045,361 @@ mod tests {
         ] {
             assert_eq!(repo_from_url(url).as_deref(), want, "{url}");
         }
+    }
+
+    /// A fake checkout graph for origin resolution: work-tree roots, bare roots and
+    /// their prefixes, and configured origins.
+    #[derive(Default)]
+    struct FakeGit {
+        prefixes: BTreeMap<&'static str, &'static str>,
+        origins: BTreeMap<&'static str, &'static str>,
+        toplevels: BTreeMap<&'static str, &'static str>,
+        git_dirs: BTreeMap<&'static str, &'static str>,
+    }
+
+    impl FakeGit {
+        fn worktree(mut self, root: &'static str, origin: Option<&'static str>) -> Self {
+            self.prefixes.insert(root, "");
+            if let Some(origin) = origin {
+                self.origins.insert(root, origin);
+            }
+            self
+        }
+
+        fn bare(mut self, root: &'static str, origin: Option<&'static str>) -> Self {
+            self.prefixes.insert(root, "");
+            self.git_dirs.insert(root, ".");
+            if let Some(origin) = origin {
+                self.origins.insert(root, origin);
+            }
+            self
+        }
+
+        fn nested(mut self, dir: &'static str, prefix: &'static str) -> Self {
+            self.prefixes.insert(dir, prefix);
+            self
+        }
+
+        fn origin(mut self, dir: &'static str, origin: &'static str) -> Self {
+            self.origins.insert(dir, origin);
+            self
+        }
+
+        fn toplevel(mut self, dir: &'static str, root: &'static str) -> Self {
+            self.toplevels.insert(dir, root);
+            self
+        }
+
+        fn git(&self, dir: &str, args: &[&str]) -> Option<String> {
+            match args {
+                ["rev-parse", "--show-prefix"] => {
+                    self.prefixes.get(dir).map(|prefix| (*prefix).to_owned())
+                }
+                ["rev-parse", "--is-inside-git-dir"] => self
+                    .prefixes
+                    .contains_key(dir)
+                    .then(|| self.git_dirs.contains_key(dir).to_string()),
+                ["rev-parse", "--git-dir"] => self.git_dirs.get(dir).map(|dir| (*dir).to_owned()),
+                ["rev-parse", "--show-toplevel"] => {
+                    self.toplevels.get(dir).map(|root| (*root).to_owned())
+                }
+                ["remote", "get-url", "origin"] => {
+                    self.origins.get(dir).map(|url| (*url).to_owned())
+                }
+                _ => None,
+            }
+        }
+
+        fn resolve(&self, start: &str) -> Option<String> {
+            resolve_checkout_repo(start, &|dir, args| self.git(dir, args))
+        }
+    }
+
+    /// hgl-ai#2219: a local-path origin names another checkout, whose own origin names
+    /// the repository; remote, scp-like and bare roots are handled as Git names them.
+    #[test]
+    fn a_local_origin_resolves_through_its_checkout() {
+        let git = FakeGit::default()
+            .worktree(
+                "/work/hgl-ai",
+                Some("https://forge.example.test/owner/hgl-ai.git"),
+            )
+            .worktree(
+                "/work/self-hosted",
+                Some("https://forge.example.test/owner/hgl-ai.git"),
+            )
+            .worktree("/work/hgl_core", Some("file:///work/hgl_core.git"))
+            .worktree("/work/review", Some("/work/hgl-ai"))
+            .worktree("/work/file", Some("file:///work/self-hosted"))
+            .worktree("/work/core-review", Some("/work/hgl_core"))
+            .worktree("/work/plain", Some("/work/no-origin"))
+            .worktree("/work/plain-relative", Some("../no-origin"))
+            .worktree(
+                "/work/remote",
+                Some("git@forge.example.test:owner/hgl-ai.git"),
+            )
+            .worktree("/work/bare-source", Some("/work/bare.git"))
+            .bare(
+                "/work/bare.git",
+                Some("https://forge.example.test/owner/hgl-ai.git"),
+            );
+        for (start, want) in [
+            ("/work/review", Some("hgl-ai")),
+            ("/work/file", Some("hgl-ai")),
+            ("/work/core-review", Some("hgl_core")),
+            ("/work/plain", Some("no-origin")),
+            ("/work/plain-relative", Some("no-origin")),
+            ("/work/remote", Some("hgl-ai")),
+            ("/work/bare-source", Some("hgl-ai")),
+        ] {
+            assert_eq!(git.resolve(start).as_deref(), want, "{start}");
+        }
+        // A subdirectory resolves from the enclosing checkout root.
+        let sub = FakeGit::default()
+            .worktree("/work/seat", Some("/work/hgl-ai"))
+            .worktree(
+                "/work/hgl-ai",
+                Some("https://forge.example.test/owner/hgl-ai.git"),
+            )
+            .toplevel("/work/seat/src/nested", "/work/seat");
+        assert_eq!(
+            repo_at("/work/seat/src/nested", &|dir, args| sub.git(dir, args)).as_deref(),
+            Some("hgl-ai")
+        );
+    }
+
+    /// hgl-ai#2219: only a repository's own root names it; a plain directory inside
+    /// another checkout must not borrow the enclosing checkout's origin (hgl-ai#1196).
+    #[test]
+    fn a_plain_directory_inside_another_checkout_does_not_borrow_its_origin() {
+        let git = FakeGit::default()
+            .worktree("/work/review", Some("/work/hgl_core/hgl-ai"))
+            .worktree(
+                "/work/hgl_core",
+                Some("https://forge.example.test/owner/hgl_core.git"),
+            )
+            .nested("/work/hgl_core/hgl-ai", "hgl-ai/")
+            .origin(
+                "/work/hgl_core/hgl-ai",
+                "https://forge.example.test/owner/hgl_core.git",
+            );
+        assert_eq!(git.resolve("/work/review").as_deref(), Some("hgl-ai"));
+    }
+
+    /// hgl-ai#2219: a bare repository is a root, but a directory inside it is not.
+    #[test]
+    fn a_bare_origin_is_a_root_and_its_subdirectory_is_not() {
+        let mut git = FakeGit::default().bare("/work/bare.git", None);
+        git.prefixes.insert("/work/bare.git/objects", "");
+        git.git_dirs
+            .insert("/work/bare.git/objects", "/work/bare.git");
+        assert!(is_repo_root(
+            &|dir, args| git.git(dir, args),
+            "/work/bare.git"
+        ));
+        assert!(!is_repo_root(
+            &|dir, args| git.git(dir, args),
+            "/work/bare.git/objects"
+        ));
+    }
+
+    /// hgl-ai#2219: a further hop with no usable name must not erase a known mismatch.
+    #[test]
+    fn a_known_identity_survives_a_later_hop_with_no_usable_name() {
+        let git = FakeGit::default()
+            .worktree("/work/review", Some("/work/hgl_core"))
+            .worktree("/work/hgl_core", Some("/work/core store.git"))
+            .bare("/work/core store.git", None);
+        assert_eq!(git.resolve("/work/review").as_deref(), Some("hgl_core"));
+        let unrelated = FakeGit::default()
+            .worktree("/work/review", Some("/work/hgl_core"))
+            .worktree(
+                "/work/hgl_core",
+                Some("https://forge.example.test/owner/.git"),
+            );
+        assert_eq!(
+            unrelated.resolve("/work/review").as_deref(),
+            Some("hgl_core")
+        );
+    }
+
+    /// hgl-ai#2219: Git treats an unprefixed relative origin as a local path and keeps
+    /// scp-like `host:path` URLs remote.
+    #[test]
+    fn an_unprefixed_relative_origin_is_a_local_path() {
+        let git = FakeGit::default()
+            .worktree("/work/review", Some("cache/source-cache"))
+            .worktree(
+                "/work/review/cache/source-cache",
+                Some("https://forge.example.test/owner/hgl-ai.git"),
+            )
+            .worktree(
+                "/work/scp",
+                Some("git@forge.example.test:owner/hgl_core.git"),
+            );
+        assert_eq!(git.resolve("/work/review").as_deref(), Some("hgl-ai"));
+        assert_eq!(git.resolve("/work/scp").as_deref(), Some("hgl_core"));
+        assert_eq!(
+            local_origin_path("cache/source-cache", "/work/review").as_deref(),
+            Some("/work/review/cache/source-cache")
+        );
+        assert_eq!(
+            local_origin_path("git@forge.example.test:owner/hgl-ai.git", "/work"),
+            None
+        );
+    }
+
+    /// hgl-ai#2219: a `file://` origin decodes `%XX` escapes and accepts its local host.
+    #[test]
+    fn a_file_origin_decodes_escaped_paths_and_localhost() {
+        let git = FakeGit::default()
+            .worktree(
+                "/work/review",
+                Some("file://localhost/work/space%20dir/source-cache"),
+            )
+            .worktree(
+                "/work/space dir/source-cache",
+                Some("https://forge.example.test/owner/hgl-ai.git"),
+            );
+        assert_eq!(git.resolve("/work/review").as_deref(), Some("hgl-ai"));
+        assert_eq!(
+            local_origin_path("file:///work/space%20dir/source-cache", "/work").as_deref(),
+            Some("/work/space dir/source-cache")
+        );
+    }
+
+    #[test]
+    fn a_file_origin_preserves_percent_signs_outside_valid_escapes() {
+        for url in [
+            "file:///work/100%/source-cache",
+            "file:///work/100%%2Fsource-cache",
+        ] {
+            let git = FakeGit::default()
+                .worktree("/work/review", Some(url))
+                .worktree(
+                    "/work/100%/source-cache",
+                    Some("https://forge.example.test/owner/hgl-ai.git"),
+                );
+            assert_eq!(
+                git.resolve("/work/review").as_deref(),
+                Some("hgl-ai"),
+                "{url}"
+            );
+        }
+        for path in ["%", "%2", "%2g", "%zz"] {
+            assert_eq!(super::percent_decode(path).as_deref(), Some(path));
+        }
+    }
+
+    /// hgl-ai#2219: a clone source may omit the `.git` suffix of a bare repository.
+    #[test]
+    fn a_local_origin_may_omit_a_bare_repositorys_git_suffix() {
+        let git = FakeGit::default()
+            .worktree("/work/review", Some("/work/cache-mirror"))
+            .bare(
+                "/work/cache-mirror.git",
+                Some("https://forge.example.test/owner/hgl-ai.git"),
+            );
+        assert_eq!(git.resolve("/work/review").as_deref(), Some("hgl-ai"));
+    }
+
+    /// hgl-ai#2219: an encoded file URL still derives the fallback name from the
+    /// decoded checkout path when its bare origin has no origin remote.
+    #[test]
+    fn a_file_origin_falls_back_to_the_decoded_checkout_name() {
+        let git = FakeGit::default()
+            .worktree("/work/review", Some("file:///work/hgl%5Fcore.git"))
+            .bare("/work/hgl_core.git", None);
+        assert_eq!(git.resolve("/work/review").as_deref(), Some("hgl_core"));
+    }
+
+    /// hgl-ai#2219: Git's line terminator is all that is stripped from a worktree root
+    /// or origin path; a trailing space belongs to the path.
+    #[test]
+    fn a_trailing_space_checkout_path_is_preserved() {
+        let git = FakeGit::default()
+            .worktree(
+                "/work/core checkout ",
+                Some("https://forge.example.test/owner/hgl_core.git"),
+            )
+            .toplevel("/work/core checkout ", "/work/core checkout \n");
+        assert_eq!(
+            repo_at("/work/core checkout ", &|dir, args| git.git(dir, args)).as_deref(),
+            Some("hgl_core")
+        );
+        let nested = FakeGit::default()
+            .worktree("/work/review", Some("/work/core checkout "))
+            .worktree(
+                "/work/core checkout ",
+                Some("https://forge.example.test/owner/hgl_core.git"),
+            );
+        assert_eq!(nested.resolve("/work/review").as_deref(), Some("hgl_core"));
+    }
+
+    /// hgl-ai#2219: a literal trailing carriage return is part of a Unix checkout
+    /// name; only Git's LF output delimiter is stripped.
+    #[test]
+    fn a_trailing_carriage_return_checkout_path_is_preserved() {
+        let git = FakeGit::default()
+            .worktree(
+                "/work/core checkout \r",
+                Some("https://forge.example.test/owner/hgl_core.git"),
+            )
+            .toplevel("/work/core checkout \r", "/work/core checkout \r\n");
+        assert_eq!(
+            repo_at("/work/core checkout \r", &|dir, args| git.git(dir, args)).as_deref(),
+            Some("hgl_core")
+        );
+        let nested = FakeGit::default()
+            .worktree("/work/review", Some("/work/core checkout \r"))
+            .worktree(
+                "/work/core checkout \r",
+                Some("https://forge.example.test/owner/hgl_core.git"),
+            );
+        assert_eq!(nested.resolve("/work/review").as_deref(), Some("hgl_core"));
+    }
+
+    /// hgl-ai#2219: a literal trailing LF in a local origin path survives; the Git
+    /// delimiter is stripped only once.
+    #[test]
+    fn a_trailing_newline_in_a_local_origin_path_is_preserved() {
+        let git = FakeGit::default()
+            .worktree("/work/review", Some("/work/core checkout\n\n"))
+            .worktree(
+                "/work/core checkout\n",
+                Some("https://forge.example.test/owner/hgl_core.git"),
+            );
+        assert_eq!(git.resolve("/work/review").as_deref(), Some("hgl_core"));
+    }
+
+    /// hgl-ai#2219: a backslash is part of a Unix filename, not a path separator.
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_is_part_of_a_local_checkout_name_on_unix() {
+        let git = FakeGit::default()
+            .worktree("/work/review", Some("file:///work/mirror%5Chgl_core.git"))
+            .bare("/work/mirror\\hgl_core.git", None);
+        assert_eq!(git.resolve("/work/review"), None);
+    }
+
+    /// hgl-ai#2219: a local origin whose first slash precedes its colon is a local
+    /// path, as Git reads it; an scp-like host comes before any slash.
+    #[test]
+    fn a_relative_origin_with_a_slash_before_a_colon_is_a_local_path() {
+        let git = FakeGit::default()
+            .worktree("/work/review", Some("cache/source:mirror"))
+            .worktree(
+                "/work/review/cache/source:mirror",
+                Some("https://forge.example.test/owner/hgl-ai.git"),
+            );
+        assert_eq!(git.resolve("/work/review").as_deref(), Some("hgl-ai"));
+        assert_eq!(
+            local_origin_path("cache/source:mirror", "/work/review").as_deref(),
+            Some("/work/review/cache/source:mirror")
+        );
+        assert_eq!(local_origin_path("host:owner/name", "/work"), None);
+        assert!(is_local_origin("cache/source:mirror"));
+        assert!(!is_local_origin("git@host:owner/name"));
     }
 
     /// hgl-ai#887: a mismatch names both repositories; agreement is no diagnosis.
