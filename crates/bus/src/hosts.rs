@@ -1,4 +1,54 @@
 use super::*;
+use hgl_ai_proto::capacity::{tree_id, turn_id};
+use std::collections::BTreeMap;
+
+/// Stored alongside the registration so a republish cannot make a surviving
+/// handoff look like a delivery from the replacement notes stream.
+#[derive(Serialize)]
+struct Registered<'a, T> {
+    #[serde(flatten)]
+    record: &'a T,
+    #[serde(flatten)]
+    origins: Origins,
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+struct Origins {
+    #[serde(default)]
+    notes_streams: BTreeMap<String, i128>,
+}
+
+impl Origins {
+    fn read(entry: &kv::Entry) -> Self {
+        serde_json::from_slice(&entry.value).unwrap_or_default()
+    }
+
+    fn register(&self, ids: Vec<String>, start: i128) -> Self {
+        Self {
+            notes_streams: ids
+                .into_iter()
+                .map(|id| {
+                    let stream = self.notes_streams.get(&id).copied().unwrap_or(start);
+                    (id, stream)
+                })
+                .collect(),
+        }
+    }
+
+    fn lookup(entry: kv::Entry, id: &str, start: i128) -> i128 {
+        Self::read(&entry)
+            .notes_streams
+            .get(id)
+            .copied()
+            .unwrap_or_else(|| {
+                if entry.created.unix_timestamp_nanos() < start {
+                    0
+                } else {
+                    start
+                }
+            })
+    }
+}
 
 const BRIDGE_SEEN_PREFIX: &str = "bridge-seen.";
 
@@ -11,6 +61,7 @@ pub(crate) fn bridge_seen_key(host: &str) -> String {
 pub struct TreeEntry {
     pub record: TreeRecord,
     pub revision: u64,
+    origins: Origins,
 }
 
 impl Bus {
@@ -63,7 +114,36 @@ impl Bus {
             ));
         }
         let store = self.store(&self.hosts, KV_HOSTS).await?;
-        put_json(store, &rec.key(), rec).await
+        let key = rec.key();
+        let ids: Vec<_> = rec
+            .seats
+            .iter()
+            .filter_map(|s| {
+                s.turn
+                    .as_ref()
+                    .filter(|t| !t.review && t.task.is_some())
+                    .map(|t| turn_id(&key, &s.seat, t))
+            })
+            .collect();
+        if ids.is_empty() {
+            return put_json(store, &key, rec).await;
+        }
+        check_kv_key(&key)?;
+        let previous = live_entry(store, &key)
+            .await?
+            .as_ref()
+            .map(Origins::read)
+            .unwrap_or_default();
+        let origins = previous.register(ids, self.notes_created().await?);
+        put_json(
+            store,
+            &key,
+            &Registered {
+                record: rec,
+                origins,
+            },
+        )
+        .await
     }
 
     /// Remove a host record before it expires (a bridge shutting down).
@@ -171,20 +251,27 @@ impl Bus {
         live_entry(store, key).await
     }
 
-    /// Broker times for registrations first observed after HGL_NOTES recreation.
-    pub async fn tree_written_at(&self, key: &str) -> Result<Option<i128>> {
+    async fn notes_created(&self) -> Result<i128> {
+        self.notes_tail()
+            .await?
+            .0
+            .parse()
+            .map_err(|_| BusError::Nats("invalid notes stream identity".into()))
+    }
+
+    pub async fn tree_stream(&self, key: &str, id: &str, start: i128) -> Result<Option<i128>> {
         Ok(self
             .tree_value(key)
             .await?
-            .map(|e| e.created.unix_timestamp_nanos()))
+            .map(|e| Origins::lookup(e, id, start)))
     }
 
-    pub async fn host_written_at(&self, key: &str) -> Result<Option<i128>> {
+    pub async fn turn_stream(&self, key: &str, id: &str, start: i128) -> Result<Option<i128>> {
         check_kv_key(key)?;
         let store = self.store(&self.hosts, KV_HOSTS).await?;
         Ok(live_entry(store, key)
             .await?
-            .map(|e| e.created.unix_timestamp_nanos()))
+            .map(|e| Origins::lookup(e, id, start)))
     }
 
     /// A turn can replace malformed local data from its task file. A failed
@@ -212,19 +299,24 @@ impl Bus {
         Ok(Some(TreeEntry {
             record,
             revision: entry.revision,
+            origins: Origins::read(&entry),
         }))
     }
 
     /// Write `HGL_TREES/<TreeRecord::key()>` (PROTO-13).
     pub async fn tree_put(&self, rec: &TreeRecord) -> Result<()> {
-        let store = self.store(&self.trees, KV_TREES).await?;
-        put_json(store, &rec.key(), rec).await
+        self.write_tree(rec, false).await.map(drop)
     }
 
     /// Register `rec` without losing a fresher record a concurrent writer put under its key
     /// (hgl-ai#51): a compare-and-set of `rec` merged with the record held
     /// ([`TreeRecord::merge_held`]), retried on a lost race. Returns the record now held.
     pub async fn tree_merge(&self, rec: &TreeRecord) -> Result<TreeRecord> {
+        self.write_tree(rec, true).await
+    }
+
+    async fn write_tree(&self, rec: &TreeRecord, merge: bool) -> Result<TreeRecord> {
+        let start = self.notes_created().await?;
         let key = rec.key();
         check_kv_key(&key)?;
         let store = self.store(&self.trees, KV_TREES).await?;
@@ -234,15 +326,23 @@ impl Bus {
                 .as_ref()
                 .and_then(|e| serde_json::from_slice::<TreeRecord>(&e.value).ok());
             let mut merged = rec.clone();
-            if let Some(h) = &held {
+            if merge && let Some(h) = &held {
                 merged.merge_held(h);
                 if &merged == h {
                     return Ok(merged);
                 }
             }
-            let value: bytes::Bytes = serde_json::to_vec(&merged)
-                .map_err(|e| nats(&format!("encoding tree {key}"), e))?
-                .into();
+            let origins = entry
+                .as_ref()
+                .map(Origins::read)
+                .unwrap_or_default()
+                .register(vec![tree_id(&merged)], start);
+            let value: bytes::Bytes = serde_json::to_vec(&Registered {
+                record: &merged,
+                origins,
+            })
+            .map_err(|e| nats(&format!("encoding tree {key}"), e))?
+            .into();
             let done = match &entry {
                 Some(e) => store
                     .update(&key, value, e.revision)
@@ -286,7 +386,11 @@ impl Bus {
             return Ok(());
         }
         rec.assign_done_seq = Some(seq);
-        let value = serde_json::to_vec(rec).map_err(|e| nats("encoding assignment repair", e))?;
+        let value = serde_json::to_vec(&Registered {
+            record: rec,
+            origins: entry.origins,
+        })
+        .map_err(|e| nats("encoding assignment repair", e))?;
         self.store(&self.trees, KV_TREES)
             .await?
             .update(&key, value.into(), entry.revision)

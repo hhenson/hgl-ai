@@ -25,6 +25,9 @@ pub fn cap_mismatch(repo: &str, local: Option<u32>, coordinator: Option<u32>) ->
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// KV revision observed by this reader, never trusted from the payload.
+    #[serde(skip)]
+    pub revision: u64,
     /// Only an explicit coordinator decision resumes ordinary feature intake.
     #[serde(default)]
     pub feature_intake: bool,
@@ -47,8 +50,20 @@ pub struct Snapshot {
 
 pub type Registrations = BTreeMap<String, Option<String>>;
 
+/// Stable across heartbeat, repair and size updates. A handoff is a new admission.
+pub fn tree_id(t: &crate::TreeRecord) -> String {
+    serde_json::to_string(&("tree", t.key(), &t.created_at, t.seq, t.handoff_seq)).unwrap()
+}
+
+pub fn turn_id(host: &str, seat: &Seat, turn: &crate::SeatTurn) -> String {
+    serde_json::to_string(&("turn", host, seat, &turn.task, &turn.started_at)).unwrap()
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Assignment {
+    /// Original HGL_NOTES generation. Absent on notes from the enclosing snapshot's stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<i128>,
     pub task: TaskKey,
     pub seat: Seat,
     pub seq: u64,

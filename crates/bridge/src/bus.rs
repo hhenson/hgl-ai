@@ -399,12 +399,7 @@ pub trait DeliveryApi: Send + Sync + 'static {
     fn published_at(&self) -> chrono::DateTime<chrono::Utc> {
         chrono::Utc::now()
     }
-    fn stamp(&self) -> hgl_ai_bus::DeliveryStamp {
-        hgl_ai_bus::DeliveryStamp {
-            seq: self.seq(),
-            published_at: self.published_at(),
-        }
-    }
+    fn stamp(&self) -> hgl_ai_bus::DeliveryStamp;
     fn ack(&self) -> impl Future<Output = Result<()>> + Send;
     fn nak(&self, delay: Duration) -> impl Future<Output = Result<()>> + Send;
     /// Stop redelivery without acknowledging: a note that can never be handled.
@@ -815,6 +810,9 @@ impl InboxApi for hgl_ai_bus::Inbox {
 }
 
 impl DeliveryApi for hgl_ai_bus::Delivery {
+    fn stamp(&self) -> hgl_ai_bus::DeliveryStamp {
+        self.stamp()
+    }
     fn note(&self) -> &Note {
         &self.note
     }

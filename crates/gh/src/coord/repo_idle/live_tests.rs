@@ -518,7 +518,7 @@ async fn assign_holds_the_lease_until_publish_returns_and_logs_attempts() {
         &note,
         Some("landing general | verdict lookup fails | restore lookup"),
         Some("landing general | gate drops receipts | preserve receipt key"),
-        async {
+        async |_| {
             assert!(matches!(
                 bus.lock_acquire(key, "other").await,
                 Err(hgl_ai_bus::BusError::Held { .. })

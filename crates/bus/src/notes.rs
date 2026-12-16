@@ -763,6 +763,7 @@ impl Inbox {
         idle_bound: Option<Duration>,
     ) -> Result<usize> {
         let mut received = 0;
+        let mut generation = None;
         loop {
             let Some(m) = next_from_batch(&mut batch, idle_bound, &self.seat).await? else {
                 break;
@@ -788,7 +789,22 @@ impl Inbox {
             } else {
                 None
             };
-            if let Some(d) = self.accept(msg).await? {
+            // One pull batch belongs to one consumer on one stream. Capture
+            // the generation before any delivery can start changing trees.
+            let stream_created = match generation {
+                Some(start) => start,
+                None => {
+                    let stream = self
+                        .js
+                        .get_stream(STREAM_NOTES)
+                        .await
+                        .map_err(|e| missing(STREAM_NOTES, e))?;
+                    let start = stream.cached_info().created.unix_timestamp_nanos();
+                    generation = Some(start);
+                    start
+                }
+            };
+            if let Some(d) = self.accept(msg, stream_created).await? {
                 out.push(d);
             }
             if let Some((seq, delivered)) = startup_info {
@@ -800,6 +816,13 @@ impl Inbox {
 }
 
 impl Delivery {
+    pub fn stamp(&self) -> DeliveryStamp {
+        DeliveryStamp {
+            seq: self.seq,
+            stream_created: self.stream_created,
+        }
+    }
+
     /// A delivery not bound to the hub, for tests of code that consumes deliveries.
     /// Its `ack`, `nak`, `in_progress` and `term` succeed and do nothing.
     pub fn detached(seq: u64, delivered: u64, note: Note) -> Delivery {
@@ -817,6 +840,7 @@ impl Delivery {
         note: Note,
     ) -> Delivery {
         Delivery {
+            stream_created: 0,
             seq,
             delivered,
             subject,

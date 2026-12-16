@@ -389,7 +389,7 @@ impl Bus {
             .await
     }
 
-    /// Record a delivery's end with its original JetStream publication time.
+    /// Record a delivery's end with its original JetStream generation.
     pub async fn ended_delivery(
         &self,
         seat: &Seat,
@@ -399,7 +399,7 @@ impl Bus {
         self.advance_end_record(
             ended_key(seat, task),
             delivery.seq,
-            Some(delivery.published_at),
+            Some(delivery.stream_created),
         )
         .await
     }
@@ -414,33 +414,25 @@ impl Bus {
         self.advance_end_record(
             format!("{}.assign", ended_key(seat, task)),
             delivery.seq,
-            Some(delivery.published_at),
+            Some(delivery.stream_created),
         )
         .await
     }
 
-    async fn advance_end_record(
-        &self,
-        key: String,
-        seq: u64,
-        published: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<u64> {
+    async fn advance_end_record(&self, key: String, seq: u64, origin: Option<i128>) -> Result<u64> {
         check_kv_key(&key)?;
         let store = self.store(&self.ended, KV_ENDED).await?;
-        let start = self
-            .notes_tail()
-            .await?
-            .0
-            .parse::<i128>()
-            .map_err(|_| BusError::Nats("invalid notes stream identity".into()))?;
-        if let Some(at) = published {
-            let nanos = i128::from(at.timestamp()) * 1_000_000_000
-                + i128::from(at.timestamp_subsec_nanos());
-            if nanos < start {
-                // The original inbox is gone. Never stamp a late retry as a new delivery.
-                return Ok(seq);
-            }
-        }
+        // A late first write still ends the original generation. Compare its
+        // immutable position with the stored one on every CAS attempt.
+        let start = match origin {
+            Some(start) => start,
+            None => self
+                .notes_tail()
+                .await?
+                .0
+                .parse::<i128>()
+                .map_err(|_| BusError::Nats("invalid notes stream identity".into()))?,
+        };
         let record = StoredEnd {
             record: EndedRecord {
                 seq,
@@ -460,7 +452,7 @@ impl Bus {
                 // identical write must remain idempotent across recreation.
                 if h.stream.is_some_and(|s| s > start)
                     || (h.origin(e) >= start && h.record.seq >= seq)
-                    || (published.is_none() && h.record.seq == seq)
+                    || (origin.is_none() && h.record.seq == seq)
                 {
                     return Ok(h.record.seq);
                 }

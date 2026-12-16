@@ -524,7 +524,14 @@ async fn send_assignment(
 ) -> anyhow::Result<hgl_ai_bus::SendReceipt> {
     let settings = hgl_ai_gh::Settings::from_config(cfg)?;
     let dispatch = hgl_ai_gh::cap::Dispatch::new(&settings, bus, launch);
-    match Box::pin(dispatch.send(note, over_cap, second_task, bus.send(note))).await? {
+    match Box::pin(
+        dispatch.send(note, over_cap, second_task, async |position| {
+            bus.send_with_id_after(note, &note.msg_id(), &position)
+                .await
+        }),
+    )
+    .await?
+    {
         hgl_ai_gh::cap::Admission::Sent(receipt) => Ok(receipt),
         hgl_ai_gh::cap::Admission::Refused(why) => Err(NotReady(why).into()),
     }

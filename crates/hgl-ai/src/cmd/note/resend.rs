@@ -72,12 +72,13 @@ pub(super) trait Hub {
     /// The sequence of the note that ended `task` for `seat`, if it ended.
     async fn ended(&self, seat: &Seat, task: &TaskKey) -> anyhow::Result<Option<u64>>;
     /// Publish `note` with `msg_id`; its sequence.
-    async fn send(&self, note: &Note, msg_id: &str) -> anyhow::Result<u64>;
+    async fn send(&self, note: &Note, msg_id: &str, source: u64) -> anyhow::Result<u64>;
 }
 
 struct Sender<'a> {
     bus: &'a Bus,
     cfg: &'a hgl_ai_config::Config,
+    stream: String,
 }
 
 impl Hub for Sender<'_> {
@@ -113,15 +114,33 @@ impl Hub for Sender<'_> {
         }
     }
     async fn ended(&self, seat: &Seat, task: &TaskKey) -> anyhow::Result<Option<u64>> {
-        Ok(self.bus.ended_get(seat, task).await?.map(|r| r.seq))
+        let start = self.stream.parse::<i128>()?;
+        Ok(self
+            .bus
+            .ended_marker(seat, task)
+            .await?
+            .filter(|(_, at)| *at >= start)
+            .map(|(seq, _)| seq))
     }
-    async fn send(&self, note: &Note, msg_id: &str) -> anyhow::Result<u64> {
+    async fn send(&self, note: &Note, msg_id: &str, source: u64) -> anyhow::Result<u64> {
         Box::pin(super::super::land::check_note(
             self.cfg,
             note,
             Some(self.bus),
         ))
         .await?;
+        if note.kind == Kind::Assign {
+            let settings = hgl_ai_gh::Settings::from_config(self.cfg)?;
+            let dispatch = hgl_ai_gh::cap::Dispatch::new(
+                &settings,
+                self.bus,
+                hgl_ai_gh::exec::GhLaunch::Operator,
+            );
+            return match Box::pin(dispatch.replay(note, source, &self.stream)).await? {
+                hgl_ai_gh::cap::Admission::Sent(receipt) => Ok(receipt.seq),
+                hgl_ai_gh::cap::Admission::Refused(why) => bail!("{why}"),
+            };
+        }
         Ok(self.bus.send_with_id(note, msg_id).await?.seq)
     }
 }
@@ -135,6 +154,7 @@ pub(super) async fn run(ctx: &Ctx, a: ResendArgs) -> anyhow::Result<i32> {
         &Sender {
             bus: &bus,
             cfg: &cfg,
+            stream: bus.notes_tail().await?.0,
         },
         &controller,
         &a,
@@ -273,7 +293,7 @@ async fn one(hub: &impl Hub, seat: &Seat, seq: u64, dry_run: bool) -> anyhow::Re
     if dry_run {
         return Ok(format!("would send again ({what})"));
     }
-    let again = hub.send(&note, &id).await?;
+    let again = hub.send(&note, &id, seq).await?;
     Ok(format!("sent again as seq {again} ({what})"))
 }
 
@@ -362,7 +382,7 @@ mod tests {
                 .find(|(s, t, _)| s == seat && t == task)
                 .map(|(_, _, seq)| *seq))
         }
-        async fn send(&self, note: &Note, msg_id: &str) -> anyhow::Result<u64> {
+        async fn send(&self, note: &Note, msg_id: &str, _source: u64) -> anyhow::Result<u64> {
             Ok(self.publish(note.clone(), Some(msg_id)))
         }
     }

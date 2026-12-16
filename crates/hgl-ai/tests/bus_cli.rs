@@ -5218,3 +5218,106 @@ esac
     bus.send(&landed).await.unwrap();
     assert_eq!(ok(&pending()).trim(), "[]");
 }
+
+#[tokio::test]
+async fn resend_assign_checks_pause_repo_and_seat_before_replaying_once() {
+    use hgl_ai_proto::{Kind, Note};
+    let Some(hub) = Hub::start("resend-assign") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.owner = "owner".into();
+    cfg.github.repos = vec!["demo".into()];
+    cfg.github.implementor_pool.max_active = 1;
+    let seat = Seat::new("w1").unwrap();
+    cfg.github.implementor_pool.seats = vec![seat.clone()];
+    let b = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+    hub.install_configured_gh(
+        r#"#!/bin/sh
+for arg do
+  case "$arg" in
+    */issues/2) echo '{"number":2,"state":"open"}'; exit 0 ;;
+  esac
+done
+case "$*" in
+  *pulls?state=open*) echo '[]' ;;
+  *) exit 2 ;;
+esac
+"#,
+    );
+    let mut inbox = b.inbox(&seat).await.unwrap();
+    let mut note = Note::new(
+        Seat::new("controller").unwrap(),
+        seat.clone(),
+        Kind::Assign,
+        "work",
+    );
+    note.repo = Some("demo".into());
+    note.issue = 1;
+    let source = b.send(&note).await.unwrap().seq;
+    inbox
+        .fetch(1, Duration::ZERO)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .ack()
+        .await
+        .unwrap();
+    let run = || {
+        hub.cmd(&[
+            "note",
+            "resend",
+            "--seat",
+            "w1",
+            "--seq",
+            &source.to_string(),
+        ])
+        .env("PATH", &hub.dir.0)
+        .output()
+        .unwrap()
+    };
+    for (cap, enabled, reason) in [
+        (1, false, "feature intake paused"),
+        (1, true, "cap reached: demo 1 of 1"),
+        (2, true, "w1: holds demo#2"),
+    ] {
+        cfg.fleet.open_prs.insert("demo".into(), cap);
+        cfg.save(&hub.config).unwrap();
+        let row = serde_json::json!({"observed":chrono::Utc::now().timestamp(),"cadence_secs":300,
+            "through":0,"pending":[],"feature_intake":enabled,
+            "repos":{"demo":{"cap":cap,"count":0,"pulls":[],"tasks":[]}}});
+        b.state_put("caps", &row.to_string()).await.unwrap();
+        if enabled && cap == 1 {
+            note.issue = 2;
+            b.send(&note).await.unwrap();
+        }
+        let before = b.notes_tail().await.unwrap();
+        let refusal = run();
+        assert!(
+            !refusal.status.success() && out(&refusal).contains(reason),
+            "{} {}",
+            out(&refusal),
+            err(&refusal)
+        );
+        assert_eq!(b.notes_tail().await.unwrap(), before);
+    }
+    b.ended_put(
+        &seat,
+        &note.task().unwrap(),
+        b.notes_tail().await.unwrap().1,
+    )
+    .await
+    .unwrap();
+    assert!(ok(&run()).contains("sent again as seq"));
+    let id = hgl_ai_proto::resend_note_id(&seat, source);
+    let sent = b
+        .retained_note(Some(&seat), source + 1, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sent.note.issue, 1);
+    assert!(ok(&run()).contains("already sent again"));
+    assert_eq!(b.notes_tail().await.unwrap().1, sent.seq);
+}

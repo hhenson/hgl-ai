@@ -1204,10 +1204,19 @@ impl Inbox {
     }
 
     /// Turn one message into a delivery, skipping old broadcasts and terminating malformed notes.
-    async fn accept(&self, msg: jetstream::Message) -> Result<Option<Delivery>> {
+    async fn accept(
+        &self,
+        msg: jetstream::Message,
+        stream_created: i128,
+    ) -> Result<Option<Delivery>> {
         let info = msg
             .info()
             .map_err(|e| nats("reading message metadata", e))?;
+        if info.published.unix_timestamp_nanos() < stream_created {
+            return Err(BusError::Nats(
+                "notes stream changed during delivery".into(),
+            ));
+        }
         let seq = info.stream_sequence;
         if self.seat.is_screen()
             && shadow_start(&self.consumer.cached_info().config).is_some_and(|start| seq <= start)
@@ -1239,6 +1248,7 @@ impl Inbox {
             info.published.unix_timestamp(),
         ) {
             Ok(note) => Ok(Some(Delivery {
+                stream_created,
                 seq,
                 delivered,
                 subject,
@@ -1510,11 +1520,12 @@ struct Handle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeliveryStamp {
     pub seq: u64,
-    pub published_at: chrono::DateTime<chrono::Utc>,
+    pub stream_created: i128,
 }
 
 /// One delivered note. The receiver must `ack`, `nak` or let it time out.
 pub struct Delivery {
+    stream_created: i128,
     pub seq: u64,
     /// How many times JetStream has delivered it, this one included.
     pub delivered: u64,

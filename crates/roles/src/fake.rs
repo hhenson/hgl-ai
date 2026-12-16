@@ -2025,7 +2025,7 @@ impl DeliveryApi for FakeDelivery {
         // The fake has a single stream and no broker clock.
         hgl_ai_bus::DeliveryStamp {
             seq: self.seq,
-            published_at: chrono::DateTime::UNIX_EPOCH,
+            stream_created: 0,
         }
     }
     fn note(&self) -> &Note {

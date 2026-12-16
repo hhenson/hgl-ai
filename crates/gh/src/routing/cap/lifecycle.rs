@@ -38,26 +38,27 @@ pub(super) async fn restore(bus: &Bus, stream: &str) -> Result<(Vec<Assignment>,
     };
     let mut kept = Vec::new();
     for mut a in prior.pending {
+        let origin = a.stream.unwrap_or(previous);
         // The old inbox no longer exists. Admit only completed deliveries
         // from that stream, and never compare its cursor with the new one.
         if a.in_flight
             && !bus
                 .assign_done_marker(&a.seat, &a.task)
                 .await?
-                .is_some_and(|(seq, at)| seq == a.seq && (previous..start).contains(&at))
+                .is_some_and(|(seq, at)| (at, seq) == (origin, a.seq))
         {
             continue;
         }
         if bus
             .ended_marker(&a.seat, &a.task)
             .await?
-            .is_some_and(|(seq, at)| at >= start || (at >= previous && seq >= a.seq))
+            .is_some_and(|(seq, at)| (at, seq) >= (origin, a.seq))
         {
             continue;
         }
-        // Surviving work predates every note in this stream.
+        // Preserve the original position across any number of replacements.
         a.in_flight = false;
-        a.seq = 0;
+        a.stream = Some(origin);
         kept.push(a);
     }
     Ok((kept, 0))
@@ -84,6 +85,17 @@ impl Registered {
     }
 }
 
+pub(super) fn origin(origins: &capacity::Registrations, id: &str) -> Option<i128> {
+    origins.get(id)?.as_ref()?.parse().ok()
+}
+
+pub(super) fn tree_position(origins: &capacity::Registrations, t: &TreeRecord) -> (i128, u64) {
+    (
+        origin(origins, &capacity::tree_id(t)).unwrap_or(0),
+        t.handoff_seq.max(t.seq).unwrap_or(0),
+    )
+}
+
 pub(in crate::routing) async fn registered(
     bus: &Bus,
     trees: &[TreeRecord],
@@ -98,37 +110,58 @@ pub(in crate::routing) async fn registered(
         .map(|entry| serde_json::from_str::<Snapshot>(&entry.value))
         .transpose()
         .map_err(|_| crate::invalid("unreadable capacity checkpoint"))?
-        .unwrap_or_default()
-        .registrations;
+        .unwrap_or_default();
     let mut origins = BTreeMap::new();
     let matches = |task: &hgl_ai_proto::TaskKey| {
         only.is_none_or(|(repo, issue)| task.issue == issue && task.repo.eq_ignore_ascii_case(repo))
     };
     let mut live = Vec::new();
+    let mut newest = BTreeMap::new();
+    let prior_stream = if previous.stream.is_empty() {
+        0
+    } else {
+        created(&previous.stream)?
+    };
+    for a in previous
+        .pending
+        .iter()
+        .filter(|a| !a.in_flight && matches(&a.task))
+    {
+        let position = (a.stream.unwrap_or(prior_stream), a.seq);
+        let latest = newest.entry(a.task.clone()).or_insert(position);
+        *latest = (*latest).max(position);
+    }
     for t in trees.iter().filter(|t| !t.review && matches(&t.task)) {
         let seq = t.handoff_seq.max(t.seq);
         let key = t.key();
-        let id =
-            serde_json::to_string(&("tree", &key, &t.created_at, t.seq, t.handoff_seq)).unwrap();
+        let id = capacity::tree_id(t);
         let origin = registration(
             bus,
             &t.seat,
             &t.task,
             seq,
             start,
-            previous.get(&id),
-            bus.tree_written_at(&key),
+            previous.registrations.get(&id),
+            bus.tree_stream(&key, &id, start),
         )
         .await?;
         origins.insert(id, origin.map(|s| s.to_string()));
         let Some(origin) = origin else { continue };
-        let mut t = t.clone();
-        if origin < start {
-            t.seq = Some(0);
-            t.handoff_seq = None;
-        }
-        live.push(t);
+        let position = (origin, seq.unwrap_or(0));
+        let latest = newest.entry(t.task.clone()).or_insert(position);
+        *latest = (*latest).max(position);
+        live.push(t.clone());
     }
+    // Select the successor before exporting any holder or checkpoint. A
+    // lower sequence in a later stream wins over every earlier handoff.
+    live.retain(|t| {
+        let current = newest[&t.task] == tree_position(&origins, t);
+        if !current {
+            // Removing the successor later does not undo a proven handoff.
+            origins.insert(capacity::tree_id(t), None);
+        }
+        current
+    });
     let mut hosts = hosts.to_vec();
     for host in &mut hosts {
         let key = host.key();
@@ -139,23 +172,20 @@ pub(in crate::routing) async fn registered(
             let Some(task) = turn.task.as_ref().filter(|t| matches(t)) else {
                 continue;
             };
-            let id =
-                serde_json::to_string(&("turn", &key, &seat.seat, task, &turn.started_at)).unwrap();
+            let id = capacity::turn_id(&key, &seat.seat, turn);
             let origin = registration(
                 bus,
                 &seat.seat,
                 task,
                 turn.through,
                 start,
-                previous.get(&id),
-                bus.host_written_at(&key),
+                previous.registrations.get(&id),
+                bus.turn_stream(&key, &id, start),
             )
             .await?;
             origins.insert(id, origin.map(|s| s.to_string()));
-            match origin {
-                None => seat.turn = None,
-                Some(s) if s < start => turn.through = Some(0),
-                Some(_) => {}
+            if origin.is_none() {
+                seat.turn = None;
             }
         }
     }
@@ -178,13 +208,10 @@ async fn registration(
     let origin = match previous {
         Some(None) => return Ok(None),
         Some(Some(stream)) => created(stream)?,
-        // The KV write can prove a registration predates this stream even
-        // on the first observation, without trusting the bridge's clock.
-        None if written.await?.is_some_and(|at| at < start) => 0,
-        None => start,
+        None => written.await?.unwrap_or(start),
     };
     if let Some((end, at)) = bus.ended_marker(seat, task).await?
-        && ((origin < start && at >= start) || (at >= origin && end >= seq.unwrap_or(0)))
+        && (at.min(start), end) >= (origin, seq.unwrap_or(0))
     {
         return Ok(None);
     }
@@ -218,22 +245,21 @@ pub(super) async fn reservations(
         let done = if generations.iter().any(|a| a.in_flight) {
             bus.assign_done_marker(seat, task)
                 .await?
-                .filter(|(_, at)| *at >= start)
-                .map(|(seq, _)| seq)
+                .map(|(seq, at)| (at.min(start), seq))
         } else {
             None
         };
         let end = bus
             .ended_marker(seat, task)
             .await?
-            .filter(|(_, at)| *at >= start)
-            .map(|(seq, _)| seq);
-        generations.sort_by_key(|a| std::cmp::Reverse(a.seq));
+            .map(|(seq, at)| (at.min(start), seq));
+        generations.sort_by_key(|a| std::cmp::Reverse((a.stream.unwrap_or(start), a.seq)));
         for a in generations {
-            if end.is_some_and(|seq| seq >= a.seq) {
+            let position = (a.stream.unwrap_or(start), a.seq);
+            if end.is_some_and(|end| end >= position) {
                 break;
             }
-            if !a.in_flight || done == Some(a.seq) {
+            if !a.in_flight || done == Some(position) {
                 queued.push(Assignment {
                     in_flight: false,
                     ..a.clone()
