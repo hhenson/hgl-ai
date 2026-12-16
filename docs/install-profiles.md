@@ -337,13 +337,13 @@ system bus start timestamps and running states.
    `broken` and alerts the controller. Keep the unit off while reconciling
    unconfirmed alerts. Archive the record before clearing reconciled IDs
    or shortening failure descriptions. Preserve every failed commit and
-   its cause. Use the typed reader for capacity stops. Their first byte
-   records the alert as pending (`P`), confirmed (`C`) or unconfirmed
-   (`U`). Next come big-endian start microseconds (signed 64 bits) and
-   last round seconds (48 bits, Unix time plus 2⁴⁷), then adjacent JSON
-   values for installed commit, failed map and unconfirmed IDs. The reader
-   restores the history-full reason and derives the stop ID from the start
-   time and reason. It also accepts older `broken_full` records.
+   its cause. Use the typed reader for capacity stops. A legacy write can
+   fill the entire 1 MiB without leaving room for a revision header.
+   When the stop and its header would exceed that limit, the writer
+   prefixes the record with `J` and packs the first 32 KiB of compact
+   JSON into 512 blocks of 63 bytes. Each block represents 64 JSON
+   bytes as base-224 digits offset by 32. The remaining JSON is unchanged.
+   The reader also accepts earlier `P`, `C`, `U` and `broken_full` stops.
 
 ### Auto-land: owner setup
 

@@ -1,3 +1,5 @@
+#[cfg(feature = "integration-tests")]
+mod ceiling;
 mod recovery;
 use super::*;
 use crate::{Output, sys::fake::Fake};

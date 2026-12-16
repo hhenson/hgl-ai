@@ -1,40 +1,62 @@
-//! The old Idle revision can fill the entire broker payload. For a capacity
-//! stop, encode the fixed state and reason as one tag and omit the cleared
-//! transaction fields. This saves a fixed amount even with one huge reason.
-//! Admission continues to measure the expanded record.
+//! A legacy Idle value may fill the broker limit without a CAS header.
+//! Keep the entire stop in one revision. Admission still measures plain JSON.
 use std::collections::{BTreeMap, BTreeSet};
 
 use hgl_ai_proto::host::{DEPLOY_HISTORY_FULL, DeployRecord, DeployState, deploy_stop_id};
 
-use crate::{Result, nats};
+use crate::{MAX_VALUE_BYTES, Result, nats};
 
-// The smallest Idle object has 70 bytes of framing. Serde also accepts a
-// positional record with only 47. Reserve 19 for a wider CAS revision and
-// 5 for moving an earlier pending ID from its own field to a nonempty set.
-// That leaves 23: tag, i64 microseconds, 48-bit seconds and three adjacent
-// JSON values (null{}[]). Even a single huge reason fits without compression.
-// Protocol years 0000..9999 fit comfortably in biased 48-bit Unix seconds.
-const BIAS: i64 = 1 << 47;
+// A 20-digit expected revision needs a full 71 bytes on the first CAS.
+// Compact JSON contains no raw control bytes. Its bytes are base-224 digits
+// offset by 32. Since 224^64 < 256^63, each 64-byte block always fits in
+// 63 bytes, independent of the contents or compressibility of the history.
+// Pack just the first 32 KiB. The 511 bytes saved after the format tag cover
+// the header and all added stop fields even from the positional Idle form.
+const CAS_HEADER: usize = 71;
+const BLOCKS: usize = 512;
 
-fn compact(
-    record: &DeployRecord,
-    seconds: i64,
-    tag: u8,
-    history: &BTreeSet<String>,
-) -> Result<Vec<u8>> {
-    let mut bytes = vec![tag];
-    bytes.extend(record.since_us.to_be_bytes());
-    bytes.extend(&(seconds + BIAS).to_be_bytes()[2..]);
-    serde_json::to_writer(&mut bytes, &record.installed)
-        .and_then(|_| serde_json::to_writer(&mut bytes, &record.failed))
-        .and_then(|_| serde_json::to_writer(&mut bytes, history))
-        .map_err(|e| nats("encoding capacity stop", e))?;
+// Fixed-width big-endian radix conversion. Both alphabets end at byte 255.
+fn convert<const N: usize>(src: &[u8], from: u16, to: u16) -> Option<[u8; N]> {
+    let mut digits = [0u8; N];
+    for &byte in src {
+        let mut carry = u16::from(byte).checked_sub(256 - from)?;
+        for digit in digits.iter_mut().rev() {
+            carry += u16::from(*digit) * from;
+            *digit = (carry % to) as u8;
+            carry /= to;
+        }
+        if carry != 0 {
+            return None;
+        }
+    }
+    Some(digits.map(|digit| digit + (256 - to) as u8))
+}
+
+fn capacity_stop(record: &DeployRecord) -> bool {
+    record.state == DeployState::Broken && record.reason.as_deref() == Some(DEPLOY_HISTORY_FULL)
+}
+
+pub(super) fn encode(record: &DeployRecord) -> Result<Vec<u8>> {
+    let json = serde_json::to_vec(record).map_err(|e| nats("encoding deploy record", e))?;
+    if json.len() <= MAX_VALUE_BYTES - CAS_HEADER || !capacity_stop(record) {
+        return Ok(json);
+    }
+    let (prefix, tail) = json.split_at(64 * BLOCKS);
+    let mut bytes = Vec::with_capacity(json.len() - BLOCKS + 1);
+    bytes.push(b'J');
+    for block in prefix.as_chunks::<64>().0 {
+        let packed = convert::<63>(block, 224, 256)
+            .ok_or_else(|| nats("encoding capacity stop", "invalid compact JSON"))?;
+        bytes.extend(packed);
+    }
+    bytes.extend_from_slice(tail);
     Ok(bytes)
 }
 
-// Read the earlier stop form too, including alerts created with a clock
-// sample different from the recorded start.
-#[derive(serde::Serialize, serde::Deserialize)]
+// Earlier capacity stops encoded timestamps and the alert state separately.
+const BIAS: i64 = 1 << 47;
+
+#[derive(serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Stop {
     BrokenFull(
@@ -47,44 +69,16 @@ enum Stop {
     ),
 }
 
-pub(super) fn encode(record: &DeployRecord) -> Result<Vec<u8>> {
-    if record.state == DeployState::Broken
-        && record.reason.as_deref() == Some(DEPLOY_HISTORY_FULL)
-        && record.work.is_none()
-        && record.prior.is_none()
-        && record.seconds.is_empty()
-    {
-        if let Some(round) = hgl_ai_proto::parse_stamp(&record.last_round) {
-            let id = deploy_stop_id(record.since_us, DEPLOY_HISTORY_FULL);
-            let history = &record.unconfirmed;
-            match &record.pending {
-                Some(pending) if *pending == id => {
-                    return compact(record, round.timestamp(), b'P', history);
-                }
-                None if history.contains(&id) => {
-                    let mut old = history.clone();
-                    old.remove(&id);
-                    return compact(record, round.timestamp(), b'U', &old);
-                }
-                None => return compact(record, round.timestamp(), b'C', history),
-                Some(_) => {}
-            }
-        }
-        serde_json::to_vec(&Stop::BrokenFull(
-            record.installed.clone(),
-            record.last_round.clone(),
-            record.since_us,
-            record.pending.clone(),
-            record.failed.clone(),
-            record.unconfirmed.clone(),
-        ))
-    } else {
-        serde_json::to_vec(record)
-    }
-    .map_err(|e| nats("encoding deploy record", e))
-}
-
 pub(super) fn decode(bytes: &[u8]) -> Option<DeployRecord> {
+    if let Some(rest) = bytes.strip_prefix(b"J") {
+        let (prefix, tail) = rest.split_at_checked(63 * BLOCKS)?;
+        let mut json = Vec::with_capacity(rest.len() + BLOCKS);
+        for block in prefix.as_chunks::<63>().0 {
+            json.extend(convert::<64>(block, 256, 224)?);
+        }
+        json.extend_from_slice(tail);
+        return serde_json::from_slice(&json).ok().filter(capacity_stop);
+    }
     if let [tag @ (b'P' | b'C' | b'U'), rest @ ..] = bytes {
         let since_us = i64::from_be_bytes(rest.get(..8)?.try_into().ok()?);
         let mut stamp = [0; 8];
@@ -137,43 +131,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn even_the_shortest_legacy_envelope_funds_the_stop_and_widest_cas_header() {
-        let shortest = br#"{"last_round":"","state":"idle","failed":{},"seconds":{},"since_us":0}"#;
-        assert_eq!(decode(shortest).unwrap(), DeployRecord::default());
-        let positional = br#"[null,"","idle",null,null,{},{},0,null,[],null]"#;
-        assert_eq!(decode(positional).unwrap(), DeployRecord::default());
-        let id = deploy_stop_id(i64::MIN, DEPLOY_HISTORY_FULL);
-        let mut stop = DeployRecord {
-            last_round: "20261205T041100Z".into(),
-            since_us: i64::MIN,
-            state: DeployState::Broken,
-            reason: Some(DEPLOY_HISTORY_FULL.into()),
-            pending: Some(id.clone()),
-            ..Default::default()
-        };
-        let check = |stop: &DeployRecord| {
-            let raw = encode(stop).unwrap();
-            assert!(raw.len() + 19 + 5 <= positional.len());
-            assert_eq!(decode(&raw).as_ref(), Some(stop));
+    fn every_compact_json_block_fits_and_invalid_packed_data_is_refused() {
+        for block in [
+            [32; 64],
+            [255; 64],
+            std::array::from_fn(|i| 32 + (i * 71 % 224) as u8),
+        ] {
+            let packed = convert::<63>(&block, 224, 256).unwrap();
+            assert_eq!(convert::<64>(&packed, 256, 224), Some(block));
+        }
+        assert!(convert::<63>(&[31; 64], 224, 256).is_none());
+        assert!(convert::<64>(&[255; 63], 256, 224).is_none());
+        assert!(decode(b"J").is_none());
+        assert!(decode(br#"{"broken_full":[null]}"#).is_none());
+    }
+
+    #[test]
+    fn a_headerless_positional_record_funds_the_stop_and_widest_cas() {
+        let header = format!(
+            "NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: {}\r\n\r\n",
+            u64::MAX
+        );
+        assert_eq!(header.len(), CAS_HEADER);
+        let previous = br#"["sha","","idle",null,null,{"failure":""},{},0,"old",["other"],null]"#;
+        let mut stop = decode(previous).unwrap();
+        let reason = stop.failed.get_mut("failure").unwrap();
+        // Include multibyte characters and escaped controls across block boundaries.
+        *reason = "é•\n".repeat(60_000);
+        let room =
+            MAX_VALUE_BYTES - previous.len() - (serde_json::to_vec(reason).unwrap().len() - 2);
+        reason.push_str(&"x".repeat(room));
+        stop.unconfirmed.insert(stop.pending.take().unwrap());
+        stop.last_round = "20261205T041100Z".into();
+        stop.state = DeployState::Broken;
+        stop.since_us = i64::MIN;
+        stop.reason = Some(DEPLOY_HISTORY_FULL.into());
+        let id = deploy_stop_id(stop.since_us, DEPLOY_HISTORY_FULL);
+        stop.pending = Some(id.clone());
+        let check = |record: &DeployRecord| {
+            let raw = encode(record).unwrap();
+            assert_eq!(raw[0], b'J');
+            assert!(raw.len() + header.len() <= MAX_VALUE_BYTES);
+            assert!(decode(&raw).as_ref() == Some(record));
         };
         check(&stop);
         stop.pending = None;
         check(&stop);
         stop.unconfirmed.insert(id);
         check(&stop);
-        let previous = br#"["sha","","idle",null,null,{},{},0,"old",["other"],null]"#;
-        let mut mixed = decode(previous).unwrap();
-        mixed.unconfirmed.insert(mixed.pending.take().unwrap());
-        mixed.last_round = "19691231T235959Z".into();
-        mixed.state = DeployState::Broken;
-        mixed.reason = Some(DEPLOY_HISTORY_FULL.into());
-        mixed.pending = Some(deploy_stop_id(0, DEPLOY_HISTORY_FULL));
-        let raw = encode(&mixed).unwrap();
-        assert_eq!(raw.len() + 19, previous.len());
-        assert_eq!(decode(&raw), Some(mixed));
-        for len in 0..raw.len() {
-            assert!(decode(&raw[..len]).is_none());
+    }
+
+    #[test]
+    fn earlier_capacity_stops_remain_readable() {
+        let mut bytes = vec![b'P'];
+        bytes.extend(0i64.to_be_bytes());
+        bytes.extend(&BIAS.to_be_bytes()[2..]);
+        bytes.extend(br#"null{}[]"#);
+        let id = deploy_stop_id(0, DEPLOY_HISTORY_FULL);
+        let mut stop = DeployRecord {
+            last_round: "19700101T000000Z".into(),
+            state: DeployState::Broken,
+            reason: Some(DEPLOY_HISTORY_FULL.into()),
+            pending: Some(id.clone()),
+            ..Default::default()
+        };
+        assert_eq!(decode(&bytes), Some(stop.clone()));
+        stop.pending = None;
+        bytes[0] = b'C';
+        assert_eq!(decode(&bytes), Some(stop.clone()));
+        stop.unconfirmed.insert(id);
+        bytes[0] = b'U';
+        assert_eq!(decode(&bytes), Some(stop));
+        for len in 0..bytes.len() {
+            assert!(decode(&bytes[..len]).is_none());
         }
-        assert!(decode(br#"{"broken_full":[null]}"#).is_none());
     }
 }
