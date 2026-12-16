@@ -8608,6 +8608,104 @@ async fn offline_reviewer_author_merged_car_across_compatible_advance_hands_off_
 }
 
 #[tokio::test]
+async fn moved_gpt_car_hands_off_for_fresh_neon_selection_after_sol_fallback() {
+    use hgl_ai_proto::Family;
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
+    let head = "b".repeat(40);
+    fx.api.set(|r| {
+        r.pull(7, &head);
+    });
+    register_author(&b, "alpha", Family::Gpt).await;
+    crate::authors::record(&b, "alpha", 7, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    let mut s = fx.s.clone();
+    let sol = Seat::new("r1").unwrap();
+    let neon = Seat::new("r2").unwrap();
+    let mut prior = state::parse_receipt(&fixture("receipt.json")).unwrap();
+    prior.family = Family::Gpt;
+    prior.model = "gpt-6.2-sol".into();
+    let mut receipt = Note::new(
+        sol.clone(),
+        s.controller.clone(),
+        Kind::Receipt,
+        serde_json::to_string(&prior).unwrap(),
+    );
+    receipt.repo = Some("alpha".into());
+    receipt.issue = 7;
+    receipt.head = Some(HEAD.into());
+    b.send(&receipt).await.unwrap();
+    s.review_pools.insert(
+        "alpha".into(),
+        hgl_ai_config::ReviewPool {
+            seats: vec![sol.clone(), neon.clone()],
+            ..Default::default()
+        },
+    );
+    crate::testutil::pin_reviewer(&mut s, "alpha", "r2");
+    review_host(
+        &b,
+        &[
+            ("r1", "reviewer", "gpt", "gpt-6.2-sol"),
+            ("r2", "reviewer", "gemini", "gemini-4-neon"),
+        ],
+    )
+    .await;
+    let mut host = b
+        .hosts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.host == "review")
+        .unwrap();
+    host.seats[1].runtime = hgl_ai_proto::Runtime::Agy;
+    b.host_put(&host).await.unwrap();
+
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&b, "alpha").await.unwrap();
+    let mut car = test_car(7, &head);
+    car.own = HEAD.to_string();
+    car.merge = Some(train::MergeKind::Author);
+    snapshot.train.cars.push(car);
+    for _ in 0..2 {
+        fx.run(train::request_review(
+            &fx.gh,
+            &s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snapshot,
+            0,
+        ))
+        .await
+        .unwrap();
+    }
+    let notes = b
+        .read_page(&[s.controller.clone(), sol, neon], 1, 100)
+        .await
+        .unwrap()
+        .0;
+    let at_head: Vec<_> = notes
+        .iter()
+        .filter(|n| n.note.head.as_deref() == Some(&head))
+        .collect();
+    assert_eq!(at_head.len(), 1);
+    let handoff = &at_head[0].note;
+    assert_eq!(handoff.kind, Kind::Note);
+    assert_eq!(handoff.recipient, s.controller);
+    assert!(
+        handoff
+            .body
+            .contains("Prefer AGY Neon, with Sol as fallback")
+    );
+    lock.release().await;
+}
+
+#[tokio::test]
 async fn moved_gpt_car_requests_neon_with_sol_fallback_even_with_a_legacy_clean() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;

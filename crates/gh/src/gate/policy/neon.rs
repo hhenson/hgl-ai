@@ -2,11 +2,42 @@
 use std::collections::BTreeMap;
 
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::{Family, Verdict, check_head, repo_key};
+use hgl_ai_proto::{Family, HostRecord, Seat, Verdict, check_head, repo_key};
 
 use super::Model;
 use crate::land::check::Seats;
 use crate::{Result, Settings};
+
+fn reviewer_keys<'a>(s: &'a Settings, repo: &str) -> Option<&'a BTreeMap<String, String>> {
+    s.gates.get(&repo_key(repo)).map(|g| &g.reviewer_keys)
+}
+
+/// A request needs a possible path to a usable receipt. The actual original
+/// and its signature are checked independently when it arrives.
+pub(crate) struct StageReviewers<'a> {
+    pub hosts: &'a [HostRecord],
+    pub bus: Option<&'a Bus>,
+    pub settings: &'a Settings,
+    pub repo: &'a str,
+}
+
+impl StageReviewers<'_> {
+    pub fn eligible(&self, model: Model, seat: &Seat) -> bool {
+        model.serves_stage(self.hosts, seat)
+            && self
+                .bus
+                .and_then(|bus| bus.permits_note_sender(self.repo, seat))
+                .unwrap_or_else(|| {
+                    model == Model::Sol
+                        || reviewer_keys(self.settings, self.repo)
+                            .is_some_and(|keys| keys.contains_key(seat.as_str()))
+                })
+    }
+
+    pub fn first(&self, seat: &Seat) -> bool {
+        self.eligible(Model::Neon, seat) || self.eligible(Model::Sol, seat)
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct VerifiedReviews {
@@ -36,7 +67,7 @@ impl VerifiedReviews {
         }
         let hosts = bus.dispatch_hosts(chrono::Utc::now()).await?;
         let seats = Seats::from_hosts(&hosts);
-        let keys = s.gates.get(&repo_key(repo)).map(|g| &g.reviewer_keys);
+        let keys = reviewer_keys(s, repo);
         let mut reviews = BTreeMap::new();
         for (seq, reviewer) in candidates {
             if seq == 0 || reviews.contains_key(&seq) {

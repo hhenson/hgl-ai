@@ -3024,7 +3024,7 @@ async fn alert_stalled_author(
     Ok(())
 }
 
-/// GPT work restarts at Sol. Other work can ask the original reviewer about the merge.
+/// GPT work needs a fresh first-round selection. Other work can ask the original reviewer about the merge.
 /// Persist the envelope first so a retry uses the same message ID.
 #[allow(clippy::too_many_arguments)]
 pub async fn request_review<G: crate::exec::Gh>(
@@ -3077,6 +3077,12 @@ pub async fn request_review<G: crate::exec::Gh>(
         let authors = policy::review_authors(bus, repo, car.pr, &pr.branch).await?;
         let gpt = policy::gpt(&authors);
         let hosts = bus.hosts().await?;
+        let reviewers = policy::StageReviewers {
+            hosts: &hosts,
+            bus: Some(bus),
+            settings,
+            repo,
+        };
         let receipts = crate::gate::receipts_on_main(gh, settings, bus, repo, car.pr).await?;
         // Coordinator routing and the train share review requests. Do not
         // start another review tree for a request or authenticated receipt
@@ -3127,9 +3133,7 @@ pub async fn request_review<G: crate::exec::Gh>(
                     && n.issue == car.pr
                     && n.head.as_deref() == Some(car.head.as_str())
                     && ((n.kind == Kind::Review
-                        && (!gpt
-                            || Model::Neon.serves(&hosts, &n.recipient)
-                            || Model::Sol.serves(&hosts, &n.recipient))
+                        && (!gpt || reviewers.first(&n.recipient))
                         && (n.sender == settings.controller || n.sender == settings.coord_seat))
                         || (n.kind == Kind::Note
                             && n.sender == settings.controller
@@ -3154,32 +3158,13 @@ pub async fn request_review<G: crate::exec::Gh>(
                 && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
         });
         let (recipient, kind, body) = if gpt {
-            // Prefer the prior Neon reviewer over Sol in a flat automatic pool. Hand
-            // tiered and manual routes to the controller for a fresh choice.
-            let prior = [Model::Neon, Model::Sol].into_iter().find_map(|model| {
-                receipts.iter().rev().find(|r| {
-                    let seat = &r.receipt.reviewer;
-                    r.receipt.head == car.own
-                        && Model::receipt(r.receipt.family, &r.receipt.model) == Some(model)
-                        && r.receipt.verdict == Verdict::Clean
-                        && model.serves(&hosts, seat)
-                        && !hgl_ai_proto::HostRecord::sleeping_seat(&hosts, seat)
-                        && settings.review_pools.get(repo).is_some_and(|pool| {
-                            pool.automatic(repo, &settings.spec_repos)
-                                && !pool.has_tiers()
-                                && pool.seats.contains(seat)
-                        })
-                })
-            });
-            let (to, kind, action) = match prior {
-                Some(r) => (r.receipt.reviewer.clone(), Kind::Review, "Review"),
-                None => (settings.controller.clone(), Kind::Note, "Review handoff"),
-            };
+            // Prior receipts cannot rank the current pool. Leave tier, capacity,
+            // independence and publisher checks to a fresh selection at this head.
             (
-                to,
-                kind,
+                settings.controller.clone(),
+                Kind::Note,
                 format!(
-                    "[{}] {action}: {repo}#{} at {}\n\nFull review at the new head. Prefer AGY Neon, with Sol as fallback. Only complex Sol-only work needs a high-effort Astra final.\n",
+                    "[{}] Review handoff: {repo}#{} at {}\n\nSelect an eligible first reviewer for a full review at the new head. Prefer AGY Neon, with Sol as fallback. Verify publisher trust for Neon and any required high-effort Astra final on complex Sol-only work.\n",
                     settings.controller_runtime, car.pr, car.head
                 ),
             )

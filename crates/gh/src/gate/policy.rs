@@ -8,7 +8,7 @@ use regex::Regex;
 use super::{CheckRun, GateFailure, GateRules, VerdictResult, VerdictState, carry};
 
 mod neon;
-pub(crate) use neon::VerifiedReviews;
+pub(crate) use neon::{StageReviewers, VerifiedReviews};
 
 /// Incomplete comparisons establish neither a build skip nor a hosted relaxation.
 pub(crate) fn comparison_paths(
@@ -146,10 +146,15 @@ impl Model {
             .flat_map(|h| &h.seats)
             .filter(|r| &r.seat == seat)
             .peekable();
-        records.peek().is_some()
+        let Some(&first) = records.peek() else {
+            return false;
+        };
+        // A receipt must match every live advertisement of the seat exactly.
+        Self::receipt(first.family, &first.model) == Some(self)
             && records.all(|r| {
                 r.role == hgl_ai_proto::Role::Reviewer
-                    && Self::receipt(r.family, &r.model) == Some(self)
+                    && r.family == first.family
+                    && r.model == first.model
                     && (self != Self::Neon || r.runtime == hgl_ai_proto::Runtime::Agy)
             })
     }

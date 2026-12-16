@@ -231,13 +231,13 @@ impl PullHistory {
         forge: &impl Forge,
         repo: &str,
         head: &str,
-        hosts: &[HostRecord],
+        reviewers: &policy::StageReviewers<'_>,
         authors: &BTreeSet<String>,
         verified: &policy::VerifiedReviews,
     ) -> Result<FinalStage> {
         // A full pair or pending final needs no historical ancestry reads.
         let mut landed = BTreeSet::new();
-        let stage = self.stage_with(head, hosts, authors, &landed, verified);
+        let stage = self.stage_with(head, reviewers, authors, &landed, verified);
         if matches!(stage, FinalStage::Complete | FinalStage::Pending) {
             return Ok(stage);
         }
@@ -262,7 +262,7 @@ impl PullHistory {
                 Err(e) => failure = Some(e),
             }
         }
-        let stage = self.stage_with(head, hosts, authors, &landed, verified);
+        let stage = self.stage_with(head, reviewers, authors, &landed, verified);
         if matches!(stage, FinalStage::Complete | FinalStage::Pending) {
             return Ok(stage);
         }
@@ -272,7 +272,7 @@ impl PullHistory {
     fn stage_with(
         &self,
         head: &str,
-        hosts: &[HostRecord],
+        reviewers: &policy::StageReviewers<'_>,
         authors: &BTreeSet<String>,
         landed: &BTreeSet<&str>,
         verified: &policy::VerifiedReviews,
@@ -305,13 +305,14 @@ impl PullHistory {
             sha == head
                 && !authors.contains(seat.as_str())
                 && !self.answered(review, request)
-                && Model::Astra.serves_stage(hosts, seat)
+                && reviewers.eligible(Model::Astra, seat)
                 && rounds.follows_first(head, request, seat.as_str())
         }) {
             return FinalStage::Pending;
         }
         FinalStage::Needed(
-            hosts
+            reviewers
+                .hosts
                 .iter()
                 .flat_map(|host| &host.seats)
                 .filter(|r| rounds.follows_first(head, u64::MAX, r.seat.as_str()))
@@ -935,6 +936,12 @@ impl Facts<'_> {
         let key = TaskKey { issue: pr, ..key };
         let empty = PullHistory::default();
         let past = self.history.pulls.get(&key).unwrap_or(&empty);
+        let reviewers = policy::StageReviewers {
+            hosts: &self.hosts,
+            bus: self.bus,
+            settings: self.settings,
+            repo: &key.repo,
+        };
 
         let pick_for_tier = async |requirement: Option<class::Requirement>,
                                    stage: Option<Model>,
@@ -967,7 +974,7 @@ impl Facts<'_> {
                         && final_seats
                             .as_ref()
                             .is_none_or(|allowed| allowed.contains(*seat))
-                        && model.serves_stage(&self.hosts, seat)
+                        && reviewers.eligible(model, seat)
                 })
                 .cloned()
                 .collect();
@@ -1109,8 +1116,7 @@ impl Facts<'_> {
                 if past.reviews.keys().any(|(sha, seat)| {
                     sha == head
                         && (!gpt
-                            || Model::Neon.serves(&self.hosts, seat)
-                            || Model::Sol.serves(&self.hosts, seat))
+                            || (!author_seats.contains(seat.as_str()) && reviewers.first(seat)))
                 }) {
                     return Ok(Action::AlreadyRouted);
                 }
@@ -1180,7 +1186,7 @@ impl Facts<'_> {
                             &forge,
                             &key.repo,
                             head,
-                            &self.hosts,
+                            &reviewers,
                             &author_seats,
                             &verified,
                         ))
@@ -5180,6 +5186,83 @@ mod tests {
     mod live_tests {
         use super::*;
         #[tokio::test]
+        async fn shared_hub_skips_untrusted_first_and_pending_final_publishers() {
+            let Some(hub) = crate::live_tests::hub() else {
+                return;
+            };
+            let bus = crate::live_tests::bus(&hub).await;
+            let fx = Fixture::new(&["alpha"]);
+            let head = "b".repeat(40);
+            fx.api.set(|r| {
+                r.pull(7, &head);
+                r.labels.insert(1, "complexity:complex".into());
+                r.issue(980).labels.push(1);
+            });
+            let (mut s, mut infos) = (fx.s.clone(), Vec::new());
+            crate::testutil::pin_reviewer(&mut s, "alpha", "r4");
+            s.review_pools.insert(
+                "alpha".into(),
+                hgl_ai_config::ReviewPool {
+                    seats: ["r1", "r2", "r3", "r4"]
+                        .map(|name| Seat::new(name).unwrap())
+                        .into(),
+                    ..Default::default()
+                },
+            );
+            let branch = "codex/q980-fix";
+            let mut f = facts(&mut s, &mut infos, &[(7, &head, branch)], &[(980, branch)]);
+            f.trees[0].families = vec![Family::Gpt];
+            bus.tree_put(&f.trees[0]).await.unwrap();
+            let seats = &mut f.hosts[0].seats;
+            seats[0].family = Family::Gpt;
+            seats[0].model = "gpt-6.2-sol".into();
+            seats[1].runtime = hgl_ai_proto::Runtime::Agy;
+            seats[1].model = "gemini-4-neon".into();
+            for name in ["r3", "r4"] {
+                let mut astra = seats[0].clone();
+                astra.seat = Seat::new(name).unwrap();
+                astra.model = "gpt-6.3-astra".into();
+                astra.effort = Some("high".into());
+                seats.push(astra);
+            }
+            bus.host_put(&f.hosts[0]).await.unwrap();
+            let request = |seat: &str| {
+                let mut note = ready(7, &head);
+                note.sender = s.coord_seat.clone();
+                note.kind = Kind::Review;
+                note.recipient = Seat::new(seat).unwrap();
+                note
+            };
+            bus.send(&request("r2")).await.unwrap();
+            let current = Facts::load(&bus, &s, &infos).await.unwrap();
+            let first = fx
+                .run(current.plan(&fx.gh, &ready(980, &head)))
+                .await
+                .unwrap();
+            assert!(
+                matches!(&first, Action::Review {to,..} if to.as_str()=="r1"),
+                "{first:?}"
+            );
+            bus.send(&request("r1")).await.unwrap();
+            let mut sol = ready(7, &head);
+            sol.kind = Kind::Receipt;
+            sol.sender = Seat::new("r1").unwrap();
+            sol.body = serde_json::json!({
+                "repo":"alpha","pr":7,"head":head,"main":"c".repeat(40),"family":"gpt",
+                "model":"gpt-6.2-sol","verdict":"clean","reviewer":"r1","evidence":"ok"
+            })
+            .to_string();
+            bus.send(&sol).await.unwrap();
+            bus.send(&request("r3")).await.unwrap();
+            let current = Facts::load(&bus, &s, &infos).await.unwrap();
+            let action = fx.run(current.plan(&fx.gh, &sol)).await.unwrap();
+            assert!(
+                matches!(&action, Action::Review {to,..} if to.as_str()=="r4"),
+                "{action:?}"
+            );
+        }
+
+        #[tokio::test]
         async fn failed_delta_comparisons_leave_the_inbox_and_retry_once() {
             use crate::forge::http::{Method, Reply};
             use crate::testutil::forgejo::Hook;
@@ -5351,6 +5434,7 @@ mod tests {
             r.issue(980);
         });
         let (mut s, mut infos) = (fx.s.clone(), Vec::new());
+        crate::testutil::pin_reviewer(&mut s, "alpha", "r2");
         let mut f = facts(
             &mut s,
             &mut infos,
@@ -5455,6 +5539,7 @@ mod tests {
         let head = "b".repeat(40);
         let fx = Fixture::new(&["alpha"]);
         let (mut s, mut infos) = (fx.s.clone(), Vec::new());
+        crate::testutil::pin_reviewer(&mut s, "alpha", "r2");
         let mut f = facts(
             &mut s,
             &mut infos,
@@ -5476,6 +5561,35 @@ mod tests {
                 "{action:?}"
             );
         }
+        f.hosts[0].seats[1].runtime = Runtime::Agy;
+        let mut unpinned = f.settings.clone();
+        unpinned
+            .gates
+            .get_mut("alpha")
+            .unwrap()
+            .reviewer_keys
+            .clear();
+        let pinned = f.settings;
+        f.settings = &unpinned;
+        let fallback = fx.run(f.plan(&fx.gh, &n)).await.unwrap();
+        assert!(matches!(fallback, Action::Review {to,..} if to.as_str()=="r1"));
+        f.settings = pinned;
+        let action = fx.run(f.plan(&fx.gh, &n)).await.unwrap();
+        let request = review_note(&f.settings.coord_seat, &action, &n, "");
+        f.history.record(
+            StreamNote::new(1, request),
+            None,
+            &f.pulls,
+            f.settings,
+            &f.hosts,
+        );
+        assert!(matches!(
+            fx.run(f.plan(&fx.gh, &n)).await.unwrap(),
+            Action::AlreadyRouted
+        ));
+        f.settings = &unpinned;
+        let fallback = fx.run(f.plan(&fx.gh, &n)).await.unwrap();
+        assert!(matches!(fallback, Action::Review {to,..} if to.as_str()=="r1"));
     }
 
     #[tokio::test]
@@ -5498,6 +5612,7 @@ mod tests {
                 }
             });
             let (mut s, mut infos) = (fx.s.clone(), Vec::new());
+            crate::testutil::pin_reviewer(&mut s, "alpha", "r1");
             let mut f = facts(
                 &mut s,
                 &mut infos,
@@ -5552,6 +5667,22 @@ mod tests {
                 fx.run(f.plan(&fx.gh, &mismatch)).await.unwrap(),
                 Action::Forward { .. }
             ));
+            let pinned = f.settings;
+            let mut unpinned = pinned.clone();
+            unpinned
+                .gates
+                .get_mut("alpha")
+                .unwrap()
+                .reviewer_keys
+                .clear();
+            if !simple {
+                f.settings = &unpinned;
+                assert!(matches!(
+                    fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
+                    Action::Forward { .. }
+                ));
+                f.settings = pinned;
+            }
             let action = fx.run(f.plan(&fx.gh, &sol)).await.unwrap();
             if simple {
                 assert!(matches!(action, Action::Candidate { pr: 7 }), "{action:?}");
@@ -5573,6 +5704,13 @@ mod tests {
                     fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
                     Action::AlreadyRouted
                 ));
+                // A pending request loses authority when its publisher is removed.
+                f.settings = &unpinned;
+                assert!(matches!(
+                    fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
+                    Action::Forward { .. }
+                ));
+                f.settings = pinned;
                 let mut final_clean = sol.clone();
                 final_clean.sender = Seat::new("r1").unwrap();
                 final_clean.body = sol

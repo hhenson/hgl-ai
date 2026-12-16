@@ -688,6 +688,13 @@ impl Bus {
         .await
     }
 
+    /// Can restricted intake verify a note from this sender for this repository?
+    /// Shared intake returns None. A positive answer predicts eligibility only,
+    /// never the authenticity of a particular note.
+    pub fn permits_note_sender(&self, repo: &str, sender: &Seat) -> Option<bool> {
+        self.intake.permits_sender(repo, sender)
+    }
+
     /// The public NKey of this connection's hub credential, if connected via NKey.
     pub fn nkey_public(&self) -> Option<String> {
         self.note_signer.as_deref().map(nkeys::KeyPair::public_key)
