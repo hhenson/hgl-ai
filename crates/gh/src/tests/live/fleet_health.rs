@@ -744,6 +744,87 @@ async fn staged_rollback(cut: Option<bool>, evicted: bool) {
 }
 
 #[tokio::test]
+async fn fleet_health_delivers_and_recovers_without_recipe_reads_during_rollout() {
+    use hgl_ai_build_client::{fleet_health, store};
+    use hgl_ai_proto::build::{Summary, recipe_key};
+    use hgl_ai_proto::timer::secs_to_stamp;
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let enabled = BusHub {
+        bus: &b,
+        settings: &s,
+        fleet: &policy(&[]),
+        turn_timeout: Duration::from_secs(3600),
+    };
+    let disabled = BusHub {
+        fleet: &Fleet::default(),
+        ..enabled
+    };
+    let recipe = "repo = 'demo'\n[[step]]\nname = 'test'\nrun = 'true'\ntime = '40s'";
+    let (_, revision) = store::recipe_put(&b, recipe, None).await.unwrap();
+    let start = 10_000;
+    let pinned = "20990101-000001-aaaaaa";
+    let unrelated = "20990101-000001-bbbbbb";
+    let running = |id, started, recipe_rev| -> Summary {
+        serde_json::from_value(serde_json::json!({
+            "v": 1, "id": id, "repo": "demo", "host": "mac-a",
+            "platform": "macos", "executor": "local", "requester": "w1",
+            "status": "running", "recipe_rev": recipe_rev,
+            "started_at": secs_to_stamp(started), "log_dir": "", "steps": []
+        }))
+        .unwrap()
+    };
+    store::run_put(&b, &running(pinned, start, Some(revision)))
+        .await
+        .unwrap();
+
+    let publish = b.pause_write_fixture(&s.controller.subject(), 0);
+    tokio::select! {
+        _ = publish.wait() => {}
+        result = check_now(&enabled, start + 81) => panic!("expected a pending alert, got {result:?}"),
+    }
+    let state = b.state_get(KEY_FLEET_HEALTH).await.unwrap().unwrap();
+    let ledger: serde_json::Value = serde_json::from_str(&state.value).unwrap();
+    let key = format!("overdue-build:mac-a:{pinned}");
+    let note_id = ledger["active"][&key]["note_id"].as_str().unwrap();
+    assert_eq!(ledger["active"][&key]["notified"], false);
+    assert!(controller_notes(&b, &s).await.is_empty());
+    store::run_put(&b, &running(unrelated, start - 3400, None))
+        .await
+        .unwrap();
+
+    // Leave the pinned read blocked throughout the default-off tick.
+    let lookup_key = format!("before-revision:{}", recipe_key("demo"));
+    let lookup = b.pause_write_fixture(&lookup_key, 0);
+    tokio::select! {
+        result = check_now(&disabled, start + 600) => result.unwrap(),
+        _ = lookup.wait() => panic!("the default-off tick tried to fetch a pinned recipe"),
+    }
+    let notes = controller_notes(&b, &s).await;
+    assert_eq!(notes.len(), 2);
+    assert!(notes.iter().any(|note| note.body.contains(&format!(
+        "build {unrelated} on mac-a has been running for 4000s (threshold 3600s)"
+    ))));
+    let recovered = b
+        .retained_note(Some(&s.controller), 1, note_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(recovered.note.body.contains("81s (threshold 80s)"));
+
+    // The same read remains available to callers that use recipe thresholds.
+    let now = chrono::DateTime::from_timestamp(start + 600, 0).unwrap();
+    let diagnostics = bus(&h).await;
+    let snapshot = fleet_health::read(&diagnostics, now).await.unwrap();
+    assert_eq!(
+        snapshot.local_run_timeouts.get(pinned),
+        Some(&Duration::from_secs(80))
+    );
+}
+
+#[tokio::test]
 async fn a_scheduled_tick_delivers_a_fixture_fault_to_the_controller_once() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;

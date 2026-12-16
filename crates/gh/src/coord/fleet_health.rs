@@ -148,12 +148,12 @@ impl Hub for BusHub<'_> {
     }
 
     async fn findings(&self, now: DateTime<Utc>, ledger: &Ledger) -> Result<Observations> {
-        let mut snapshot = fleet_health::read(self.bus, now)
-            .await
-            .map_err(|e| invalid(format!("reading fleet health: {e}")))?;
-        if !self.fleet.foreground_recipe_alerts {
-            snapshot.local_run_timeouts.clear();
+        let snapshot = if self.fleet.foreground_recipe_alerts {
+            fleet_health::read(self.bus, now).await
+        } else {
+            fleet_health::read_without_recipe_timeouts(self.bus, now).await
         }
+        .map_err(|e| invalid(format!("reading fleet health: {e}")))?;
         let findings = fleet_health::evaluate(self.fleet, self.turn_timeout, &snapshot, now);
         // Running precedes the second gate check. A claim can roll back
         // while we confirm another job. Wait for step evidence before

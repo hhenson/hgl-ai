@@ -251,9 +251,19 @@ async fn run_keys(bus: &Bus) -> Result<BTreeSet<String>, StoreError> {
         .collect())
 }
 
-/// Read the hub without changing fleet state. Read retained revisions so a build
-/// that has already resumed or finished still contributes its shutdown requeue.
+/// Read the hub without changing fleet state, including thresholds from pinned recipes.
 pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError> {
+    let mut snapshot = read_without_recipe_timeouts(bus, now).await?;
+    snapshot.local_run_timeouts = local_run_timeouts(bus, &snapshot.runs).await?;
+    Ok(snapshot)
+}
+
+/// Read fleet state without looking up pinned recipes. Retained run revisions
+/// still contribute shutdown requeues after the build resumes or finishes.
+pub async fn read_without_recipe_timeouts(
+    bus: &Bus,
+    now: DateTime<Utc>,
+) -> Result<Snapshot, StoreError> {
     let (bridges, builders) = tokio::try_join!(Box::pin(bus.hosts()), Box::pin(bus.builders()))?;
     let cutoff = (now - REQUEUE_WINDOW).timestamp();
     let (_, cursor_revision) = bus.state_last(REOFFER_PENDING).await?;
@@ -340,12 +350,10 @@ pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError>
         running = confirmed;
         if keys.is_empty() {
             runs.extend(running.into_iter().map(|(run, _)| run));
-            let local_run_timeouts = local_run_timeouts(bus, &runs).await?;
             return Ok(Snapshot {
                 bridges,
                 builders,
                 runs,
-                local_run_timeouts,
                 awaiting_intake,
                 truncated_waits,
                 shutdown_requeues: requeues.into_values().flatten().collect(),
