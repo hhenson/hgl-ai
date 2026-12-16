@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
-use hgl_ai_bus::Bus;
+use hgl_ai_bus::{Bus, check_kv_key};
 use hgl_ai_config::Fleet;
 use hgl_ai_proto::build::{
-    BuildStatus, BuilderRecord, BuilderRestarts, Summary, check_build_id, check_repo, run_key,
-    verdict_platform,
+    BuildStatus, BuilderRecord, BuilderRestarts, Summary, check_build_id, check_repo, recipe_key,
+    run_key, verdict_platform,
 };
 use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{HostRecord, Seat, TaskKey, parse_stamp, utc_stamp};
@@ -373,6 +373,7 @@ async fn local_run_timeouts(
             && !run.builder_job
             && run.proxy.is_none()
             && check_repo(&run.repo).is_ok()
+            && check_kv_key(&recipe_key(&run.repo)).is_ok()
     }) {
         let Some(rev) = run.recipe_rev else { continue };
         let recipe = match recipes.entry((run.repo.as_str(), rev)) {

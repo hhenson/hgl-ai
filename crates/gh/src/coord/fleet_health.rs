@@ -25,7 +25,7 @@ use crate::{Error, Result, Settings, invalid};
 
 /// `HGL_STATE` key of the faults already seen.
 pub const KEY_FLEET_HEALTH: &str = "coord.fleet-health";
-const OVERDUE_EVIDENCE: &str = "-overdue-";
+pub(crate) const KEY_OVERDUE: &str = "coord.fleet-health-overdue";
 const RETRY: Duration = Duration::from_secs(5);
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -71,18 +71,29 @@ struct Fault {
     notified: bool,
 }
 
-impl Fault {
-    /// Older coordinators treat the note ID as opaque. Encode only the two
-    /// numbers needed to reconstruct the original finding alongside the ID.
-    fn overdue_finding(&self, key: &str) -> Option<Finding> {
+/// Old coordinators can drop an overdue entry from the shared ledger under
+/// their longer timeout. Keep the original alert here until the build settles.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct OverdueLedger {
+    next: u64,
+    active: BTreeMap<String, OverdueIncident>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OverdueIncident {
+    fault: Fault,
+    elapsed_secs: u64,
+    timeout_secs: u64,
+}
+
+impl OverdueIncident {
+    fn finding(&self, key: &str) -> Option<Finding> {
         let (host, build_id) = key.strip_prefix("overdue-build:")?.rsplit_once(':')?;
-        let (_, evidence) = self.note_id.rsplit_once(OVERDUE_EVIDENCE)?;
-        let (elapsed, timeout) = evidence.split_once('-')?;
         Some(Finding::OverdueBuild {
             builder: host.to_owned(),
             build_id: build_id.to_owned(),
-            elapsed_secs: elapsed.parse().ok()?,
-            timeout_secs: timeout.parse().ok()?,
+            elapsed_secs: self.elapsed_secs,
+            timeout_secs: self.timeout_secs,
         })
     }
 }
@@ -99,6 +110,8 @@ trait Hub {
     async fn load(&self) -> Result<(Ledger, u64)>;
     /// Replace the ledger at `revision`; returns the new revision.
     async fn save(&self, ledger: &Ledger, revision: u64) -> Result<u64>;
+    async fn load_overdue(&self) -> Result<(OverdueLedger, u64)>;
+    async fn save_overdue(&self, ledger: &OverdueLedger, revision: u64) -> Result<u64>;
     /// The controller already holds the note with this id.
     async fn sent(&self, note_id: &str) -> Result<bool>;
     async fn send(&self, note_id: &str, finding: &Finding, since: &str) -> Result<()>;
@@ -163,6 +176,25 @@ impl Hub for BusHub<'_> {
             .await?)
     }
 
+    async fn load_overdue(&self) -> Result<(OverdueLedger, u64)> {
+        let (entry, revision) = self.bus.state_last(KEY_OVERDUE).await?;
+        let ledger = entry
+            .map(|e| {
+                serde_json::from_str(&e.value).map_err(|_| invalid("invalid overdue-build ledger"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        Ok((ledger, revision))
+    }
+
+    async fn save_overdue(&self, ledger: &OverdueLedger, revision: u64) -> Result<u64> {
+        let value = serde_json::to_string(ledger).expect("overdue-build ledger encodes");
+        Ok(self
+            .bus
+            .state_replace(KEY_OVERDUE, &value, revision)
+            .await?)
+    }
+
     async fn sent(&self, note_id: &str) -> Result<bool> {
         // The hub's duplicate window runs on its own clock, so a retry looks for the note.
         Ok(self
@@ -201,6 +233,8 @@ fn body(finding: &Finding, since: &str) -> String {
 /// One tick's comparison of the findings with the ledger.
 async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
     let (mut ledger, mut revision) = hub.load().await?;
+    let (mut overdue, mut overdue_revision) = hub.load_overdue().await?;
+    let saved_overdue = overdue.clone();
     let (mut findings, keep_active) = hub.findings(now).await?;
     let through = hub
         .nightlies(now.timestamp(), ledger.nightly_through, &mut findings)
@@ -216,17 +250,47 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
         .active
         .retain(|key, _| current.contains_key(key) || keep_active.contains(key));
     let mut changed = migrated || ledger.active.len() != before;
+    overdue.active.retain(|key, _| keep_active.contains(key));
+    for (key, incident) in &mut overdue.active {
+        let shared = ledger.active.get(key);
+        if shared.is_some_and(|fault| fault.note_id == incident.fault.note_id && fault.notified) {
+            incident.fault.notified = true;
+        }
+        if shared != Some(&incident.fault) {
+            ledger.active.insert(key.clone(), incident.fault.clone());
+            changed = true;
+        }
+    }
     for (key, finding) in &current {
-        if !ledger.active.contains_key(key) {
+        if let Finding::OverdueBuild {
+            elapsed_secs,
+            timeout_secs,
+            ..
+        } = finding
+        {
+            if overdue.active.contains_key(key) {
+                continue;
+            }
+            let fault = ledger.active.entry(key.clone()).or_insert_with(|| {
+                let note_id = format!("fleet-health-overdue-{since}-{}", overdue.next);
+                overdue.next += 1;
+                changed = true;
+                Fault {
+                    note_id,
+                    since: since.clone(),
+                    notified: false,
+                }
+            });
+            overdue.active.insert(
+                key.clone(),
+                OverdueIncident {
+                    fault: fault.clone(),
+                    elapsed_secs: *elapsed_secs,
+                    timeout_secs: *timeout_secs,
+                },
+            );
+        } else if !ledger.active.contains_key(key) {
             let note_id = format!("fleet-health-{since}-{}", ledger.next);
-            let note_id = match finding {
-                Finding::OverdueBuild {
-                    elapsed_secs,
-                    timeout_secs,
-                    ..
-                } => format!("{note_id}{OVERDUE_EVIDENCE}{elapsed_secs}-{timeout_secs}"),
-                _ => note_id,
-            };
             ledger.next += 1;
             ledger.active.insert(
                 key.clone(),
@@ -239,17 +303,26 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
             changed = true;
         }
     }
+    // The companion must be durable before projecting the alert into the
+    // shared ledger and before publishing. Rollback can erase the projection.
+    if overdue != saved_overdue {
+        overdue_revision = hub.save_overdue(&overdue, overdue_revision).await?;
+    }
     // Record the faults before announcing them: a crash then resends under the same id.
     if changed {
         revision = hub.save(&ledger, revision).await?;
     }
     let mut failure = None;
     let mut delivered = false;
+    let mut overdue_delivered = false;
     for (key, fault) in &mut ledger.active {
         if fault.notified {
             continue;
         }
-        let original = fault.overdue_finding(key);
+        let original = overdue
+            .active
+            .get(key)
+            .and_then(|incident| incident.finding(key));
         let Some(finding) = original.as_ref().or_else(|| current.get(key).copied()) else {
             // A retained incident can have no current finding to send.
             continue;
@@ -265,6 +338,10 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
             Ok(()) => {
                 fault.notified = true;
                 delivered = true;
+                if let Some(incident) = overdue.active.get_mut(key) {
+                    incident.fault.notified = true;
+                    overdue_delivered = true;
+                }
             }
             Err(e) => {
                 tracing::warn!("fleet-health note for {key}: {e}");
@@ -275,6 +352,9 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
     let advanced = failure.is_none() && through > ledger.nightly_through;
     if advanced {
         ledger.nightly_through = through;
+    }
+    if overdue_delivered {
+        hub.save_overdue(&overdue, overdue_revision).await?;
     }
     if delivered || advanced {
         hub.save(&ledger, revision).await?;

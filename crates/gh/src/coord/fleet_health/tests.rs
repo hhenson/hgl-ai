@@ -96,6 +96,14 @@ impl Hub for Fake {
         Ok(revision + 1)
     }
 
+    async fn load_overdue(&self) -> Result<(OverdueLedger, u64)> {
+        Ok((OverdueLedger::default(), 0))
+    }
+
+    async fn save_overdue(&self, _: &OverdueLedger, _: u64) -> Result<u64> {
+        panic!("this fixture only supplies bridge findings")
+    }
+
     async fn sent(&self, note_id: &str) -> Result<bool> {
         Ok(self
             .0
