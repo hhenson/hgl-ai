@@ -30,17 +30,27 @@ bypass() {
 # A forced include alone does not establish a PCH request.
 explicit_pch() {
     local arg warn_pch=false forced_include=false
-    local -a forwarded
-    while (( $# )); do
+    local -a forwarded=() parts
+    # Collect forwarded arguments in order. In particular the operand of
+    # -Xclang -dependency-file can arrive behind a second -Xclang.
+    while (( $# || ${#forwarded[@]} )); do
+        if (( ! $# )); then
+            set -- "${forwarded[@]}"
+            forwarded=()
+        fi
         arg=$1
         shift
         case "$arg" in
-            --) break ;;
-            -o|-MF|-MT|-MQ|-MJ|-D|-U|-I|-F|-B|-x|-isystem|-iquote|-idirafter|-imacros|-isysroot|--sysroot|-target|-arch|-Xassembler|-Xlinker|-stdlib++-isystem|-serialize-diagnostics)
+            --) set -- ;;
+            -o|-MF|-MT|-MQ|-MJ|-D|-U|-I|-F|-B|-x|-isystem|-iquote|-idirafter|-imacros|-isysroot|--sysroot|-target|-arch|-Xassembler|-Xlinker|-stdlib++-isystem|-serialize-diagnostics|\
+            -dependency-file|-dependency-dot|-header-include-file|-serialize-diagnostic-file|-main-file-name|-triple|-target-cpu|-target-feature|-resource-dir)
                 shift || return 1 ;;
             -Wp,*)
-                IFS=, read -r -a forwarded <<< "${arg#-Wp,}"
-                set -- "${forwarded[@]}" "$@" ;;
+                IFS=, read -r -a parts <<< "${arg#-Wp,}"
+                forwarded+=("${parts[@]}") ;;
+            -Xclang|-Xpreprocessor)
+                forwarded+=("$1")
+                shift || return 1 ;;
             -include-pch|-include-pch=*|-include*.pch|-include*.gch) return 0 ;;
             -Winvalid-pch) warn_pch=true ;;
             -include)
@@ -70,7 +80,7 @@ if [[ $HGL_AI_CXX_HOST == linux ]]; then
     # object and depfile. Only a successful, marker-free probe permits reuse.
     no_implicit_pch() {
         local -a args=() result
-        local marker pattern='^#pragma GCC pch_preprocess[[:blank:]]+"([^"\\]|\\.)+"[[:blank:]]*$'
+        local pattern='^#pragma GCC pch_preprocess[[:blank:]]+"([^"\\]|\\.)+"[[:blank:]]*$'
         while (( $# )); do
             case "$1" in
                 -o|-MF|-MT|-MQ) shift || return 1 ;;
@@ -82,19 +92,17 @@ if [[ $HGL_AI_CXX_HOST == linux ]]; then
         done
         # Without -MD, GCC can append dependency rules to files named in
         # the environment. Only the real compilation may use those settings.
-        # Retain the conservative prefix bypass, but only attribute GCC's
-        # quoted marker. grep may close the pipe before GCC finishes.
-        if marker=$(
+        # Stream every prefix match to the strict check. A lookalike can
+        # precede the real marker. Only a clean probe with no prefix may hit.
+        (
             unset DEPENDENCIES_OUTPUT SUNPRO_DEPENDENCIES || exit 1
-            "$compiler" "${args[@]}" -E -fpch-preprocess 2>/dev/null |
-                LC_ALL=C grep -m1 '^#pragma GCC pch_preprocess'
-            result=("${PIPESTATUS[@]}")
-            [[ ${result[0]} == 0 && ${result[1]} == 1 ]]
-        ); then
-            return 0
-        fi
-        [[ $marker =~ $pattern ]] && return 2
-        return 1
+            exec "$compiler" "${args[@]}" -E -fpch-preprocess
+        ) 2>/dev/null |
+            LC_ALL=C grep '^#pragma GCC pch_preprocess' |
+            LC_ALL=C grep -Eq "$pattern"
+        result=("${PIPESTATUS[@]}")
+        [[ ${result[2]} == 0 ]] && return 2
+        [[ ${result[0]} == 0 && ${result[1]} == 1 && ${result[2]} == 1 ]]
     }
     no_implicit_pch "$@" || {
         [[ $? != 2 ]] || bypass imp "$@"

@@ -221,48 +221,65 @@ fn uncacheable_outcome(line: &[u8]) -> bool {
     )
 }
 
+#[derive(Default)]
+struct CcacheRecord {
+    outcomes: u32,
+    miss: bool,
+    internal_error: bool,
+}
+
+impl CcacheRecord {
+    fn complete(self) -> bool {
+        // ccache 4.14.4 reports a result serialization error alongside
+        // the completed miss. An internal_error alone is still an outcome.
+        self.outcomes == 1 || (self.outcomes == 2 && self.miss && self.internal_error)
+    }
+}
+
 fn parse(bytes: &[u8]) -> CxxStats {
     let mut stats = CxxStats::default();
     let mut breakdown = CxxUncacheable::default();
     let mut calls = 0_u32;
     let mut complete = bytes.ends_with(b"\n");
-    // None outside a ccache record, otherwise count its terminal outcomes.
     // Keep computing legacy totals even after attribution becomes unknown.
-    let mut outcomes = None;
+    let mut record = None;
     for line in bytes
         .strip_suffix(b"\n")
         .unwrap_or(bytes)
         .split(|&b| b == b'\n')
     {
         if line.starts_with(b"# ") || line.starts_with(b"#hgl:") {
-            complete &= outcomes.take().is_none_or(|n| n == 1);
+            complete &= record.take().is_none_or(CcacheRecord::complete);
             calls += 1;
             match line {
                 b"#hgl:exp" => breakdown.explicit_pch += 1,
                 b"#hgl:imp" => breakdown.implicit_pch += 1,
                 b"#hgl:oth" => breakdown.other_bypass += 1,
                 b"# bypass" => complete = false, // legacy launcher
-                _ if line.starts_with(b"# ") => outcomes = Some(0),
+                _ if line.starts_with(b"# ") => record = Some(CcacheRecord::default()),
                 _ => complete = false,
             }
             continue;
         }
-        complete &= outcomes.is_some();
+        complete &= record.is_some();
         match line {
             b"direct_cache_hit" | b"preprocessed_cache_hit" => stats.hits += 1,
             b"cache_miss" => stats.misses += 1,
-            _ if uncacheable_outcome(line) => breakdown.ccache += 1,
+            _ if uncacheable_outcome(line) => {}
             _ => continue,
         }
-        if let Some(count) = &mut outcomes {
-            *count += 1;
+        if let Some(call) = &mut record {
+            call.outcomes += 1;
+            call.miss |= line == b"cache_miss";
+            call.internal_error |= line == b"internal_error";
         }
     }
-    complete &= outcomes.is_none_or(|n| n == 1);
+    complete &= record.is_none_or(CcacheRecord::complete);
     let cacheable = stats.hits + stats.misses;
     stats.uncacheable = calls.saturating_sub(cacheable);
     let bypasses = breakdown.explicit_pch + breakdown.implicit_pch + breakdown.other_bypass;
-    if complete && stats.uncacheable == bypasses + breakdown.ccache {
+    if complete && let Some(remainder) = stats.uncacheable.checked_sub(bypasses) {
+        breakdown.ccache = remainder;
         stats.breakdown = Some(breakdown);
     }
     stats
@@ -316,8 +333,39 @@ mod attribution {
     }
 
     #[test]
+    fn storage_error_on_miss_preserves_step_breakdown() {
+        for record in [
+            "cache_miss\ninternal_error",
+            "internal_error\nlocal_storage_miss\ncache_miss",
+        ] {
+            let log =
+                format!("#hgl:exp\n# unit.cpp\n{record}\n# failed.cpp\ninternal_error\n#hgl:oth\n");
+            let stats = parse(log.as_bytes());
+            assert_eq!((stats.hits, stats.misses, stats.uncacheable), (0, 1, 3));
+            assert_eq!(
+                stats.breakdown,
+                Some(CxxUncacheable {
+                    explicit_pch: 1,
+                    implicit_pch: 0,
+                    other_bypass: 1,
+                    ccache: 1,
+                })
+            );
+        }
+    }
+
+    #[test]
     fn incomplete_and_orphaned_counters_keep_totals_without_attribution() {
         for (log, totals) in [
+            ("# a\ncache_miss\ncompile_failed\n", (0, 1, 0)),
+            (
+                "# a\ncache_miss\ninternal_error\ndirect_cache_hit\n",
+                (1, 1, 0),
+            ),
+            (
+                "# a\ninternal_error\n# b\ncache_miss\ncache_miss\n",
+                (0, 2, 0),
+            ),
             ("# unit.cpp\nremote_storage_miss\n", (0, 0, 1)),
             (
                 "direct_cache_hit\n# unit.cpp\nunsupported_code_directive\n",

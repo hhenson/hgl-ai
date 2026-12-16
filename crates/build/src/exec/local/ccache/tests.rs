@@ -28,6 +28,9 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
                 case "$PROBE" in
                     pch) echo '#pragma GCC pch_preprocess "header.h.gch"' ;;
                     prefix) echo '#pragma GCC pch_preprocess_extra "ordinary"' ;;
+                    prefix_then_pch)
+                        echo '#pragma GCC pch_preprocess_extra "ordinary"'
+                        echo '#pragma GCC pch_preprocess "force.h.gch"' ;;
                     unquoted) echo '#pragma GCC pch_preprocess ordinary' ;;
                     failed) exit 1 ;;
                 esac
@@ -54,6 +57,7 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
         ("linux", "PROBE", "ordinary"),
         ("linux", "PROBE", "pch"),
         ("linux", "PROBE", "prefix"),
+        ("linux", "PROBE", "prefix_then_pch"),
         ("linux", "PROBE", "unquoted"),
         ("linux", "PROBE", "failed"),
         ("linux", "PROBE", "structured"),
@@ -98,7 +102,11 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
             fs::remove_file(key).unwrap();
         } else {
             assert!(!key.exists());
-            let marker = if value == "pch" { "imp" } else { "oth" };
+            let marker = if matches!(value, "pch" | "prefix_then_pch") {
+                "imp"
+            } else {
+                "oth"
+            };
             assert_eq!(
                 fs::read_to_string(root.join(LOG)).unwrap(),
                 format!("#hgl:{marker}\n")
@@ -124,6 +132,19 @@ fn explicit_pch_requests_are_distinct_from_other_flag_bypasses() {
             (&["-I", "-include-pch"], "oth"),
             (&["-o", "-Wp,-include-pch,force.pch"], "oth"),
             (&["-Wp,-include,ordinary.h"], "oth"),
+            (&["-Wp,-dependency-file,-include-pch,-MT,ordinary.o"], "oth"),
+            (
+                &["-Xclang", "-dependency-file", "-Xclang", "-include-pch"],
+                "oth",
+            ),
+            (
+                &["-Xpreprocessor", "-MF", "-Xpreprocessor", "-include-pch"],
+                "oth",
+            ),
+            (
+                &["-Wp,-dependency-file,-include-pch,-include-pch,force.pch"],
+                "exp",
+            ),
             (&["-Wp,-include-pch,force.pch"], "exp"),
             (&["-Wp,-D,FLAG,-include-pch,force.pch"], "exp"),
             (&["-include-pch", "private.pch"], "exp"),
