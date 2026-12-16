@@ -123,7 +123,12 @@ trait Hub {
         Ok(through)
     }
     /// Current findings and keys of existing incidents that may still be active.
-    async fn findings(&self, now: DateTime<Utc>, ledger: &Ledger) -> Result<Observations>;
+    async fn findings(
+        &self,
+        now: DateTime<Utc>,
+        ledger: &Ledger,
+        overdue: &OverdueLedger,
+    ) -> Result<Observations>;
     /// The ledger and its revision (0: none yet).
     async fn load(&self) -> Result<(Ledger, u64)>;
     /// Replace the ledger at `revision`; returns the new revision.
@@ -147,43 +152,65 @@ impl Hub for BusHub<'_> {
         super::nightly::health(self.bus, self.settings, now, through, out).await
     }
 
-    async fn findings(&self, now: DateTime<Utc>, ledger: &Ledger) -> Result<Observations> {
+    async fn findings(
+        &self,
+        now: DateTime<Utc>,
+        ledger: &Ledger,
+        overdue: &OverdueLedger,
+    ) -> Result<Observations> {
+        let report_fleet =
+            !self.fleet.bridge_hosts.is_empty() || self.fleet.foreground_recipe_alerts;
+        // With neither opt-in, keep the deployed nightly-only behavior.
+        // A rollback still needs to recover or settle previously admitted builds.
+        if !report_fleet
+            && overdue.active.is_empty()
+            && !ledger
+                .active
+                .keys()
+                .any(|key| key.starts_with("overdue-build:"))
+        {
+            return Ok(Observations::default());
+        }
         let snapshot = if self.fleet.foreground_recipe_alerts {
             fleet_health::read(self.bus, now).await
         } else {
             fleet_health::read_without_recipe_timeouts(self.bus, now).await
         }
         .map_err(|e| invalid(format!("reading fleet health: {e}")))?;
-        let findings = fleet_health::evaluate(self.fleet, self.turn_timeout, &snapshot, now);
-        // Running precedes the second gate check. A claim can roll back
-        // while we confirm another job. Wait for step evidence before
-        // clearing its queue incident, without raising a new one.
-        // Losing the start of a live wait to history trimming also cannot
-        // prove that an already reported wait ended.
-        let keep_queued = snapshot
-            .runs
-            .iter()
-            .filter(|r| r.status == BuildStatus::Running && r.steps.is_empty())
-            .map(|r| &r.id)
-            .chain(&snapshot.truncated_waits)
-            .map(|id| format!("queued-build:{id}"));
+        let mut observations = Observations::default();
+        if report_fleet {
+            observations.findings =
+                fleet_health::evaluate(self.fleet, self.turn_timeout, &snapshot, now);
+            // Running precedes the second gate check. A claim can roll back
+            // while we confirm another job. Wait for step evidence before
+            // clearing its queue incident, without raising a new one.
+            // Losing the start of a live wait to history trimming also cannot
+            // prove that an already reported wait ended.
+            observations.keep_active.extend(
+                snapshot
+                    .runs
+                    .iter()
+                    .filter(|r| r.status == BuildStatus::Running && r.steps.is_empty())
+                    .map(|r| &r.id)
+                    .chain(&snapshot.truncated_waits)
+                    .map(|id| format!("queued-build:{id}")),
+            );
+        }
         // Losing a pinned recipe can raise the threshold while the same build
         // is still running. Keep its existing incident until the run settles.
-        let mut keep_active: BTreeSet<_> = keep_queued.collect();
-        let mut shared_overdue = BTreeMap::new();
         for run in snapshot
             .runs
             .iter()
             .filter(|r| r.status == BuildStatus::Running)
         {
             let key = Finding::overdue_build_key(&run.host, &run.id);
-            keep_active.insert(key.clone());
+            observations.keep_active.insert(key.clone());
             if let Some(fault) = ledger.active.get(&key)
                 && let Some(since) = parse_stamp(&fault.since)
                 && let Some(started) = parse_stamp(&run.started_at)
                 && let Ok(elapsed) = (since - started).to_std()
             {
-                shared_overdue.insert(
+                observations.shared_overdue.insert(
                     key,
                     OverdueIncident {
                         fault: fault.clone(),
@@ -194,11 +221,7 @@ impl Hub for BusHub<'_> {
                 );
             }
         }
-        Ok(Observations {
-            findings,
-            keep_active,
-            shared_overdue,
-        })
+        Ok(observations)
     }
 
     async fn load(&self) -> Result<(Ledger, u64)> {
@@ -284,7 +307,7 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
         mut findings,
         keep_active,
         shared_overdue,
-    } = hub.findings(now, &ledger).await?;
+    } = hub.findings(now, &ledger, &overdue).await?;
     let through = hub
         .nightlies(now.timestamp(), ledger.nightly_through, &mut findings)
         .await?;

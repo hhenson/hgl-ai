@@ -547,9 +547,12 @@ A bridge whose heartbeat has expired appears as missing.
 
 The coordinator also runs this check on each `fleet-health` tick (five minutes) and
 sends the controller one `[coord] Priority:` note per new fault, naming the host,
-builder or build and its evidence. An overdue build incident stays open while the
-same build ID is running on the original host. This includes ticks after its
-recipe revision ages out and its age is below the fallback threshold. A tick
+builder or build and its evidence. Configure `[fleet.bridge_hosts]` to enable
+ordinary fleet alerts during rollout. Without an inventory or an explicit
+recipe-threshold opt-in, the coordinator reports nightly faults and still
+recovers previously admitted overdue incidents. An overdue build incident stays
+open while the same build ID is running on the original host. It stays open
+after recipe eviction, including below the fallback threshold. A tick
 clears the incident when the run settles. Faults seen so far are in
 `coord.fleet-health`, so a redelivered tick or a restart suppresses repeat notes.
 A returning fault gets a new note once its earlier incident has cleared.

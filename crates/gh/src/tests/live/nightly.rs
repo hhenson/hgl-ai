@@ -77,8 +77,6 @@ async fn check(b: &Bus, s: &Settings, at: i64) -> Vec<String> {
         .0
         .into_iter()
         .map(|n| n.note.body)
-        // The same tick can also report queue and running-build faults.
-        .filter(|body| body.starts_with("[coord] Priority: fleet-health fault: nightly "))
         .collect()
 }
 
@@ -430,17 +428,11 @@ async fn adding_a_nightly_repo_skips_old_gaps_but_reports_its_first_missed_tick(
 async fn upgrading_preserves_announced_and_pending_farm_alerts() {
     let h = hub().unwrap();
     let b = bus(&h).await;
-    let (fx, rev, lanes) = setup(&b).await;
+    let (fx, _, _) = setup(&b).await;
     fx.run(round(&b, &fx.s, DUE)).await.unwrap();
     let (mut batch, revision) = Batch::load(&b, REPO, DUE).await.unwrap().unwrap();
-    for (request, lane) in batch.requests.iter_mut().zip(&lanes) {
+    for request in &mut batch.requests {
         request.status = BuildStatus::Fail;
-        let mut run = request::queued(&request.job, lane);
-        run.status = request.status;
-        run.recipe_rev = Some(rev);
-        run.started_at = secs_to_stamp(DUE);
-        run.ended_at = Some(secs_to_stamp(DUE + 1));
-        store::run_put(&b, &run).await.unwrap();
     }
     batch.save(&b, revision).await.unwrap();
     let old = serde_json::json!({

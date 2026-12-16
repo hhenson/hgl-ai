@@ -716,6 +716,12 @@ async fn staged_rollback(cut: Option<bool>, evicted: bool) {
                 .is_none()
         );
     }
+    // During rollback, the existing incident can finish while the
+    // unconfigured coordinator stays quiet about unrelated new faults.
+    let mut unrelated = run.clone();
+    unrelated.id = "20990101-000001-bbbbbb".into();
+    unrelated.recipe_rev = None;
+    store::run_put(&rollback_bus, &unrelated).await.unwrap();
     check_now(&rollback, start + 600).await.unwrap();
     if let Some(pause) = &pause {
         // The interrupted publisher resumes after recovery saved its final
@@ -741,6 +747,7 @@ async fn staged_rollback(cut: Option<bool>, evicted: bool) {
     let entry = rollback_bus.state_get(KEY_OVERDUE).await.unwrap().unwrap();
     let recovery: serde_json::Value = serde_json::from_str(&entry.value).unwrap();
     assert_eq!(recovery["active"], serde_json::json!({}));
+    assert_eq!(controller_notes(&rollback_bus, &s).await.len(), 1);
 }
 
 #[tokio::test]
@@ -758,8 +765,12 @@ async fn fleet_health_delivers_and_recovers_without_recipe_reads_during_rollout(
         fleet: &policy(&[]),
         turn_timeout: Duration::from_secs(3600),
     };
+    let inventory = Fleet {
+        foreground_recipe_alerts: false,
+        ..policy(&["mac-a"])
+    };
     let disabled = BusHub {
-        fleet: &Fleet::default(),
+        fleet: &inventory,
         ..enabled
     };
     let recipe = "repo = 'demo'\n[[step]]\nname = 'test'\nrun = 'true'\ntime = '40s'";
@@ -794,6 +805,15 @@ async fn fleet_health_delivers_and_recovers_without_recipe_reads_during_rollout(
     store::run_put(&b, &running(unrelated, start - 3400, None))
         .await
         .unwrap();
+    b.host_put(
+        &serde_json::from_value(serde_json::json!({
+            "host": "mac-a", "updated_at": secs_to_stamp(start + 600),
+            "seats": [], "memcap_gb": 64, "work_root_free_gb": 100
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
 
     // Leave the pinned read blocked throughout the default-off tick.
     let lookup_key = format!("before-revision:{}", recipe_key("demo"));

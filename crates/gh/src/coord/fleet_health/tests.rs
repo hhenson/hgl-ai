@@ -50,7 +50,12 @@ impl Fake {
 }
 
 impl Hub for Fake {
-    async fn findings(&self, now: DateTime<Utc>, _: &Ledger) -> Result<Observations> {
+    async fn findings(
+        &self,
+        now: DateTime<Utc>,
+        _: &Ledger,
+        _: &OverdueLedger,
+    ) -> Result<Observations> {
         let world = self.0.lock().unwrap();
         if world.fail_read {
             return Err(invalid("hub unreadable"));
