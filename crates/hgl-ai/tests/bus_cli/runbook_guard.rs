@@ -92,6 +92,21 @@ async fn runbook_guard_checks_base_render_and_archive_repair() {
     assert_eq!(served.status_post_secs, Some(10800));
     assert!(served.text.contains(previous.text.trim_end()));
     assert!(!served.text.contains(" recovered"));
+
+    // The general and landing skills use the same two raw reads on takeover.
+    // Only explicit absence permits checking the immediate predecessor.
+    let active = || Runbook::parse(&ok(&hub.run(&["runbook", "show", "--json"]))).unwrap();
+    let archive = |n: u64| hub.run(&["runbook", "show", "--revision", &n.to_string(), "--json"]);
+    let pending = active();
+    assert_eq!(pending, doc);
+    let missing = archive(pending.revision);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(err(&missing).contains(&format!("no {key}")));
+    let prior = Runbook::parse(&ok(&archive(pending.revision - 1))).unwrap();
+    assert_eq!(prior, previous);
+    assert_eq!(prior.revision, served.revision);
+    assert_eq!(prior.status_post_secs, served.status_post_secs);
+
     let repair = || digest(hub.run(&["runbook", "repair", "--preview"]));
     let stale = repair();
     doc.text.push_str(" again");
@@ -110,6 +125,15 @@ async fn runbook_guard_checks_base_render_and_archive_repair() {
     assert_eq!(repaired.revision, 2);
     assert_eq!(repaired.status_post_secs, Some(7200));
     assert!(repaired.text.contains(" recovered again"));
+    let current = active();
+    assert_eq!(current, doc);
+    assert_eq!(
+        Runbook::parse(&ok(&archive(current.revision))).unwrap(),
+        current
+    );
+    assert_eq!(current.revision, repaired.revision);
+    assert!(repaired.text.contains(current.text.trim_end()));
+    assert_eq!(current.status_post_secs, repaired.status_post_secs);
     assert_eq!(before, bus.state_last(KEY).await.unwrap().1);
     for key in [KEY.to_owned(), revision_key(2)] {
         assert_eq!(

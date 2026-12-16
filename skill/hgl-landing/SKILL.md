@@ -8,8 +8,16 @@ description: Run or verify the HGL fleet landing stack on the forge, including a
 Use the fleet Forge as the record for PRs, receipts, and merges. Read ROLE-2,
 ROLE-11, ROLE-20, and ROLE-26 in the hgl-ai checkout's `docs/roles.md`,
 BUILD-15 in `docs/build.md`, and `skill/controller-runbook.md` for the
-source rules. Read `hgl-ai runbook show` for active hub rules and reconcile
-live state on every takeover.
+source rules.
+
+On every takeover, reconcile live state before applying policy. Compare raw
+revision N from `hgl-ai runbook show --json` with the full archive from
+`hgl-ai runbook show --revision N --json` on the same hub, including cadence.
+Use N only on an exact match. If its archive is explicitly absent, N is
+pending. Verify the immediate predecessor N−1 and confirm the controller
+is serving that policy and cadence before using it. Otherwise pause for
+owner repair. Stop on conflicts, gaps or unreadable state. Follow the
+takeover and recovery checks in `docs/owner.md` §5.
 
 ## Publish merged runbook changes
 

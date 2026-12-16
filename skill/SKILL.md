@@ -20,9 +20,16 @@ commands below are the exception: they act on the public release target.
 For operator work, load the `hgl-landing` or `hgl-release` skill. The sources
 are `skill/hgl-landing/SKILL.md` and `skill/hgl-release/SKILL.md` in the
 hgl-ai repository. If the installer supplied only this file, read those
-versioned sources directly. Check the active hub rules with
-`hgl-ai runbook show`. Only the lander publishes merged revisions following
-`docs/owner.md` §5.
+versioned sources directly.
+
+Before applying policy on takeover, compare raw revision N from
+`hgl-ai runbook show --json` with `hgl-ai runbook show --revision N --json`
+on the same hub. Require the full documents, including cadence, to match.
+If N's archive is explicitly absent, N is pending. Verify only the immediate
+predecessor N−1 and confirm the controller is serving its policy and cadence
+before using it. Otherwise pause for owner repair. Stop on conflicts, gaps
+or unreadable state. Follow the takeover and recovery checks in
+`docs/owner.md` §5. Only the owner publishes with the lander credential.
 
 ## Commands
 
@@ -346,13 +353,12 @@ move it to another seat, or block it). Only a passing cause written in
 `[[bridge.retry]]` is retried; nothing else is. A note dropped because its turn
 can never start is named in the controller's notice.
 
-Headless runbook: one versioned document in hub state, `controller.runbook`
-(the runbook from skill/controller-runbook.md plus the fleet policy; docs/owner.md
-§5). Each turn's prompt carries it as `Runbook revision N` with the turn's
-triggers; follow it, not a copy. Revision 0 means the bridge used its built-in
-copy: say so in the status. `hgl-ai runbook show|log` reads it; after a merged
-change to its source, hand off to the owner for the guarded lander procedure
-in docs/owner.md §5. All sessions and jobs use that single entry point.
+Each headless turn follows the runbook and fleet policy in its prompt
+from hub state `controller.runbook` and its revision archives.
+`Runbook revision N` identifies the served revision. Raw hub state can be
+one revision ahead during archive repair. Report a revision 0 fallback in
+the status. After a merged source change, hand off to the owner for the
+guarded lander procedure in docs/owner.md §5.
 Never take an owner-only action: escalate it.
 
 **Architect.** Work with the owner through the owner channel (`hgl-ai ask`, `thread`) on

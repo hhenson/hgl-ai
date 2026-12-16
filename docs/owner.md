@@ -413,6 +413,20 @@ holds the current revision as JSON: `v`, `revision`, `author`, `date`, `source`,
 optional `status_post_secs` (the periodic status cadence).
 `controller.runbook.r<N>` keeps each revision unchanged.
 
+**Operator takeover.** Use the same verified hub throughout. Read the raw
+active document with `hgl-ai runbook show --json`. Take N from its
+`revision` and compare every field with `hgl-ai runbook show --revision N --json`.
+Use N only when both documents match. Keep raw access for recovery.
+
+If the archive read explicitly reports `no controller.runbook.rN`, leave
+N pending. For N greater than 1, repeat the archive command with the
+numeric value of N−1. Verify the returned revision, full policy and
+`status_post_secs` against the controller's served revision and cadence.
+Use that predecessor only on confirmation. Pause for owner repair if
+there is no confirmed predecessor. Never search older history. Stop on
+conflicting documents, gaps, invalid data or read errors. Recheck both
+reads before acting and repeat the comparison after repair or any change.
+
 **Replace an active runbook.** The owner uses the lander credential and
 a clean checkout of the reviewed merged source with the deployment policy.
 Upgrade all publishers to the guarded CLI first. Verify controller bridges
