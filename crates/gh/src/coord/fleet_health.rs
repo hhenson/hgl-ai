@@ -67,7 +67,7 @@ struct Fault {
     /// The note's id, fixed when the fault is first seen.
     note_id: String,
     since: String,
-    /// The controller has the note.
+    /// The controller has been notified of this incident.
     notified: bool,
 }
 
@@ -253,8 +253,14 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
     overdue.active.retain(|key, _| keep_active.contains(key));
     for (key, incident) in &mut overdue.active {
         let shared = ledger.active.get(key);
-        if shared.is_some_and(|fault| fault.note_id == incident.fault.note_id && fault.notified) {
-            incident.fault.notified = true;
+        if let Some(shared) = shared
+            && !incident.fault.notified
+        {
+            // A deployed coordinator can recreate and publish the same
+            // incident under another ID before we restore the original.
+            // Check that ID while the shared ledger still names it.
+            incident.fault.notified = shared.notified
+                || (shared.note_id != incident.fault.note_id && hub.sent(&shared.note_id).await?);
         }
         if shared != Some(&incident.fault) {
             ledger.active.insert(key.clone(), incident.fault.clone());

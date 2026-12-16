@@ -328,6 +328,162 @@ async fn overdue_alert_survives_deployed_ticks_before_and_after_publish() {
 }
 
 #[tokio::test]
+async fn fleet_health_recognizes_a_deployed_replacement_after_its_final_save() {
+    reconcile_deployed_replacement(true).await;
+}
+
+#[tokio::test]
+async fn fleet_health_recognizes_a_deployed_replacement_after_its_final_save_conflicts() {
+    reconcile_deployed_replacement(false).await;
+}
+
+async fn reconcile_deployed_replacement(final_saved: bool) {
+    use hgl_ai_build_client::store;
+    use hgl_ai_proto::build::{BuildStatus, Summary};
+    use hgl_ai_proto::timer::secs_to_stamp;
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let hub = BusHub {
+        bus: &b,
+        settings: &s,
+        fleet: &Fleet::default(),
+        turn_timeout: Duration::from_secs(3600),
+    };
+    let recipe = "repo = 'demo'\n[[step]]\nname = 'test'\nrun = 'true'\ntime = '40s'";
+    let (_, revision) = store::recipe_put(&b, recipe, None).await.unwrap();
+    let start = 1000;
+    let id = "20990101-000001-aaaaaa";
+    let overdue = format!("overdue-build:mac-a:{id}");
+    let mut run: Summary = serde_json::from_value(serde_json::json!({
+        "v": 1, "id": id, "repo": "demo", "host": "mac-a",
+        "platform": "macos", "executor": "local", "requester": "w1",
+        "status": "running", "recipe_rev": revision,
+        "started_at": secs_to_stamp(start), "log_dir": "", "steps": []
+    }))
+    .unwrap();
+    store::run_put(&b, &run).await.unwrap();
+
+    let subject = s.controller.subject();
+    let publish = b.pause_write_fixture(&subject, 0);
+    tokio::select! {
+        _ = publish.wait() => {}
+        result = check_now(&hub, start + 81) => panic!("expected a pending send, got {result:?}"),
+    }
+    assert!(controller_notes(&b, &s).await.is_empty());
+
+    let state = b.state_get(KEY_FLEET_HEALTH).await.unwrap().unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_str(&state.value).unwrap();
+    let original = legacy["active"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&overdue)
+        .unwrap();
+    let original_id = original["note_id"].as_str().unwrap();
+    assert_eq!(original["notified"], false);
+
+    // At age 600 the deployed timeout hides the build. The same round sends
+    // a fault for an unrelated host and commits the removal of the build.
+    let next = legacy["next"].as_u64().unwrap();
+    let since = secs_to_stamp(start + 600);
+    let bridge_id = format!("fleet-health-{since}-{next}");
+    let bridge = "missing-bridge:other-host";
+    legacy["active"][bridge] = serde_json::json!({
+        "note_id": bridge_id, "since": since, "notified": false
+    });
+    legacy["next"] = (next + 1).into();
+    let mut rev = b
+        .state_replace(KEY_FLEET_HEALTH, &legacy.to_string(), state.revision)
+        .await
+        .unwrap();
+    let note = Note::new(
+        s.coord_seat.clone(),
+        s.controller.clone(),
+        Kind::Note,
+        "fixture missing bridge other-host",
+    );
+    b.send_with_id(&note, &bridge_id).await.unwrap();
+    legacy["active"][bridge]["notified"] = true.into();
+    rev = b
+        .state_replace(KEY_FLEET_HEALTH, &legacy.to_string(), rev)
+        .await
+        .unwrap();
+    let unrelated = legacy["active"][bridge].clone();
+
+    // At age 3601 the deployed coordinator reserves a fresh incident ID,
+    // publishes it, and attempts its final ledger CAS.
+    let since = secs_to_stamp(start + 3601);
+    let replacement_id = format!("fleet-health-{since}-{}", next + 1);
+    assert_ne!(replacement_id, original_id);
+    legacy["active"][&overdue] = serde_json::json!({
+        "note_id": replacement_id, "since": since, "notified": false
+    });
+    legacy["next"] = (next + 2).into();
+    let rev = b
+        .state_replace(KEY_FLEET_HEALTH, &legacy.to_string(), rev)
+        .await
+        .unwrap();
+    let note = Note::new(
+        s.coord_seat.clone(),
+        s.controller.clone(),
+        Kind::Note,
+        format!("fixture build {id} on mac-a has been running for 3601s (threshold 3600s)"),
+    );
+    b.send_with_id(&note, &replacement_id).await.unwrap();
+    if !final_saved {
+        b.state_replace(KEY_FLEET_HEALTH, &legacy.to_string(), rev)
+            .await
+            .unwrap();
+    }
+    legacy["active"][&overdue]["notified"] = true.into();
+    let final_save = b
+        .state_replace(KEY_FLEET_HEALTH, &legacy.to_string(), rev)
+        .await;
+    if final_saved {
+        final_save.unwrap();
+    } else {
+        assert!(matches!(
+            final_save,
+            Err(hgl_ai_bus::BusError::Conflict { .. })
+        ));
+    }
+
+    let reopened = bus(&h).await;
+    let fleet = policy(&["other-host"]);
+    let reopened_hub = BusHub {
+        bus: &reopened,
+        fleet: &fleet,
+        ..hub
+    };
+    let publish = reopened.pause_write_fixture(&subject, 0);
+    tokio::select! {
+        result = check_now(&reopened_hub, start + 3602) => result.unwrap(),
+        _ = publish.wait() => panic!("attempted to send an already delivered incident"),
+    }
+    let state = b.state_get(KEY_FLEET_HEALTH).await.unwrap().unwrap();
+    let restored: serde_json::Value = serde_json::from_str(&state.value).unwrap();
+    assert_eq!(restored["active"][&overdue]["note_id"], original_id);
+    assert_eq!(restored["active"][&overdue]["notified"], true);
+    assert_eq!(restored["active"][bridge], unrelated);
+    let recovery = b.state_get(KEY_OVERDUE).await.unwrap().unwrap();
+    let recovery: serde_json::Value = serde_json::from_str(&recovery.value).unwrap();
+    assert_eq!(
+        recovery["active"][&overdue]["fault"],
+        restored["active"][&overdue]
+    );
+
+    run.status = BuildStatus::Pass;
+    store::run_put(&b, &run).await.unwrap();
+    check_now(&reopened_hub, start + 3603).await.unwrap();
+    assert_eq!(controller_notes(&b, &s).await.len(), 2);
+    let settled = b.state_get(KEY_FLEET_HEALTH).await.unwrap().unwrap();
+    let settled: serde_json::Value = serde_json::from_str(&settled.value).unwrap();
+    assert!(settled["active"][&overdue].is_null());
+    assert_eq!(settled["active"][bridge], unrelated);
+}
+
+#[tokio::test]
 async fn fleet_health_can_evaluate_other_rows_with_an_unaddressable_recipe_key() {
     use hgl_ai_build_client::store;
     use hgl_ai_proto::build::Summary;
