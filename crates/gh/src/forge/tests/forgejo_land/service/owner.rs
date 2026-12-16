@@ -697,9 +697,58 @@ async fn owner_dispatch_never_combines_passes_from_different_times() {
 }
 
 #[tokio::test]
-async fn owner_passes_and_ownership_must_survive_the_final_dispatch_guard() {
+async fn owner_dispatch_binds_review_contributors_across_scoped_holds() {
+    use crate::land::check::dispatch_fixture::OWNER_BEFORE_SCOPED_HOLDS;
+    Box::pin(change_before_authorization(
+        &OWNER_BEFORE_SCOPED_HOLDS,
+        SOL.0,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn owner_dispatch_binds_build_passes_across_final_guard() {
+    use crate::land::check::dispatch_fixture::OWNER_BEFORE_FINAL_GUARD;
+    Box::pin(change_before_authorization(
+        &OWNER_BEFORE_FINAL_GUARD,
+        "linux",
+    ))
+    .await;
+}
+
+async fn change_before_authorization(
+    point: &'static tokio::task::LocalKey<Arc<tokio::sync::Barrier>>,
+    change: &str,
+) {
+    let (r, t) = Box::pin(Rig::owner_pr(false)).await;
+    let seq = Box::pin(r.register(&t)).await;
+    r.protect(&t, "linux").await;
+    r.protect(&t, "macos").await;
+    r.receipt(&t.head).await;
+    r.command(&t, Action::Request(seq)).await.unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut pass = Box::pin(point.scope(barrier.clone(), r.round()));
+    tokio::select! {
+        _ = &mut pass => panic!("missed owner authorization for {change}"),
+        _ = barrier.wait() => {}
+    }
+    let position = r.b.notes_window().await.unwrap();
+    Box::pin(change_evidence(&r, &t, change)).await;
+    assert_eq!(r.b.notes_window().await.unwrap(), position);
+    tokio::join!(barrier.wait(), pass);
+    r.untouched().await;
+    assert!(r.fx.repos.staged(7).is_some());
+    assert_eq!(r.records().await[0]["state"], "waiting");
+    Box::pin(r.round()).await;
+    r.untouched().await;
+}
+
+#[tokio::test]
+async fn owner_evidence_must_survive_the_final_dispatch_guard() {
     use crate::land::check::dispatch_fixture::OWNER_GUARD_COMPLETE;
     for change in [
+        SOL.0,
+        ASTRA.0,
         "linux",
         "macos",
         "recipe",

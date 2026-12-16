@@ -2403,6 +2403,8 @@ pub(crate) mod dispatch_fixture {
         pub(crate) static AFTER_START_PUSH: Arc<Barrier>;
         pub(crate) static BEFORE_PRIMARY_CONFIRMATION: Arc<Barrier>;
         pub(crate) static OWNER_GUARD_COMPLETE: Arc<Barrier>;
+        pub(crate) static OWNER_BEFORE_SCOPED_HOLDS: Arc<Barrier>;
+        pub(crate) static OWNER_BEFORE_FINAL_GUARD: Arc<Barrier>;
     }
 
     pub(crate) async fn pause(point: &'static tokio::task::LocalKey<Arc<Barrier>>) {
@@ -2467,6 +2469,50 @@ async fn current_review(
     Ok(Some(review_digest(p, &bound.families, simple, &evidence)))
 }
 
+/// The review and build inputs that can change without advancing Notes.
+struct OwnerDispatch<'a> {
+    authority: &'a super::owner::Authority,
+    branch: String,
+    authors: crate::authors::Authorship,
+    builds: super::owner::Protection,
+}
+
+impl OwnerDispatch<'_> {
+    /// The final guard closes the dispatch decision. Only validate the
+    /// captured inputs after it, with no further lease or hold decision.
+    async fn authorize(&self, bus: &Bus, guard: crate::guard::Guard<'_>, step: &str) -> Result<()> {
+        #[cfg(all(test, feature = "integration-tests"))]
+        dispatch_fixture::pause(&dispatch_fixture::OWNER_BEFORE_FINAL_GUARD).await;
+        guard.check(step).await?;
+        #[cfg(all(test, feature = "integration-tests"))]
+        dispatch_fixture::pause(&dispatch_fixture::OWNER_GUARD_COMPLETE).await;
+
+        // Rebind seats and tasks too. A coordinator round can add a
+        // reviewer to a task ledger without changing the author families.
+        let t = &self.authority.work.target;
+        let (authors, registered, protected) = tokio::try_join!(
+            Box::pin(crate::authors::bound(
+                bus,
+                &t.repo,
+                t.pr,
+                &self.branch,
+                None
+            )),
+            Box::pin(self.authority.current_generation(bus)),
+            Box::pin(self.builds.unchanged(bus)),
+        )?;
+        if authors != self.authors {
+            return Err(Error::LandingStopped("owner authorship changed".into()));
+        }
+        if !registered || !protected {
+            return Err(Error::LandingStopped(
+                "owner landing protection changed".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Repeat items 1 and 7 after staging, using the same label and host scope.
 pub(crate) async fn before_dispatch<F: Forge>(
     forge: &F,
@@ -2507,14 +2553,19 @@ pub(crate) async fn before_dispatch<F: Forge>(
     #[cfg(all(test, feature = "integration-tests"))]
     dispatch_fixture::pause(&dispatch_fixture::AFTER_START_PUSH).await;
     guard.check("dispatching the checked Land ask").await?;
-    let protection = if let Some(a) = &owner {
+    let protection = if let Some(a) = owner.as_deref() {
         // Keep the additional owner reads off the ordinary dispatch stack.
-        let proof = Box::pin(async {
+        let dispatch = Box::pin(async {
             let fresh = Box::pin(forge.land_pull(repo, target.number)).await?;
             hosts = bus.hosts().await?;
-            let branch = fresh.branch.clone();
-            let authors = || crate::authors::bound(bus, repo, target.number, &branch, None);
-            let bound = Box::pin(authors()).await?;
+            let bound = Box::pin(crate::authors::bound(
+                bus,
+                repo,
+                target.number,
+                &fresh.branch,
+                None,
+            ))
+            .await?;
             let review = Box::pin(current_review(
                 &forge, s, bus, &a.work, &fresh, &hosts, &bound,
             ))
@@ -2527,6 +2578,7 @@ pub(crate) async fn before_dispatch<F: Forge>(
                     "owner landing protection changed".into(),
                 ));
             }
+            let branch = fresh.branch.clone();
             pull = Ok(fresh);
             question = Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await;
             // Neither a changed recipe nor a demoted verdict advances Notes.
@@ -2536,15 +2588,17 @@ pub(crate) async fn before_dispatch<F: Forge>(
                     "owner build protection changed".into(),
                 ));
             };
-            // A coordinator round can add a reviewer to a task ledger without
-            // advancing Notes or changing the set of author families.
-            if Box::pin(authors()).await? != bound {
-                return Err(Error::LandingStopped("owner authorship changed".into()));
-            }
-            Ok(proof)
+            Ok(OwnerDispatch {
+                authority: a,
+                branch,
+                authors: bound,
+                builds: proof,
+            })
         })
         .await?;
-        Some((a, proof))
+        #[cfg(all(test, feature = "integration-tests"))]
+        dispatch_fixture::pause(&dispatch_fixture::OWNER_BEFORE_SCOPED_HOLDS).await;
+        Some(dispatch)
     } else {
         None
     };
@@ -2569,21 +2623,8 @@ pub(crate) async fn before_dispatch<F: Forge>(
         }
     }
     let step = "dispatching the checked Land ask";
-    if let Some((a, proof)) = protection {
-        // Close the snapshot after the scoped holds, Notes and global
-        // guard. All protected inputs must have overlapped that decision.
-        Box::pin(async {
-            guard.check(step).await?;
-            #[cfg(all(test, feature = "integration-tests"))]
-            dispatch_fixture::pause(&dispatch_fixture::OWNER_GUARD_COMPLETE).await;
-            if !proof.unchanged(bus).await? || !a.current_generation(bus).await? {
-                return Err(Error::LandingStopped(
-                    "owner landing protection changed".into(),
-                ));
-            }
-            guard.check(step).await
-        })
-        .await
+    if let Some(dispatch) = protection {
+        Box::pin(dispatch.authorize(bus, guard, step)).await
     } else {
         guard.confirm_lock(step).await
     }
