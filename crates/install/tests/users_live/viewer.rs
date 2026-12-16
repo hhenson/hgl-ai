@@ -510,6 +510,17 @@ async fn the_page_watches_as_the_viewer() {
     );
     let seat_bus = hub.bus("build-1").await;
     seat_bus.state_put("mode", "drain").await.unwrap();
+    // Exercise the pinned browser client's initial deliveries. Both purges
+    // precede the last host PUT. The power watch has just one initial value.
+    admin.host_del("gone").await.unwrap();
+    admin.builder_del("retired").await.unwrap();
+    seat_bus
+        .state_put(
+            "power",
+            r#"[{"bridge":{"host":"mobile","updated_at":"20261128T000000Z"}},{"builder":{"label":"lane","updated_at":"20261128T000000Z"}}]"#,
+        )
+        .await
+        .unwrap();
     seat_bus
         .host_put(&hgl_ai_proto::HostRecord {
             policy: Default::default(),

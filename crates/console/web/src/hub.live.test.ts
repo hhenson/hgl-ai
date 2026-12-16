@@ -24,6 +24,26 @@ describe.skipIf(!url || !seed)("the page against a live hub", () => {
       for await (const s of nc.status()) if (s.type === "error") errors.push(String(s.error));
     })();
     const store = new Store(undefined, Date.now, 0);
+    // Legacy HTTP has the same heartbeat second as the older awake PUTs.
+    // The initial host watch also contains two explicit purge markers.
+    const updated_at = "20261128T000000Z";
+    const bridges = ["lab1", "mobile", "gone"];
+    store.setContext({ buildersSnapshot: {
+      queued: [],
+      bridge_power: Object.fromEntries(bridges.map(host => [host, { host, updated_at, power: "sleeping" }])),
+      builders: [...bridges, "lane", "retired"].map(label => ({
+        label, updated_at, power: bridges.includes(label) ? "awake" : "sleeping",
+        platform: "linux", arch: "x86_64", executor: "local", proxy: null,
+        state: "active", advertised_state: "active", reachable: true, reason: null,
+        busy: 1, slots: 1, queue_depth: 0, free_gb: null, toolchains: {},
+        running: [{
+          id: label, host: label, builder_job: !bridges.includes(label), revision: 12,
+          repo: "alpha", platform: "linux", status: "paused", started_at: updated_at,
+          issue: null, pr: null, title: null, head: null, base: null, requester: null,
+          current_step: "test", step_index: 1, total_steps: 2,
+        }],
+      })),
+    } });
     let stop = false;
     const watches = SOURCES.map((src) => watch(nc, store, src, () => stop));
     // onMeta fires at the end of each flush, once all derived tables agree.
@@ -44,6 +64,10 @@ describe.skipIf(!url || !seed)("the page against a live hub", () => {
       // What the hub held before: a value of a key the page reads, and a host.
       await until(() => fleet().mode === "drain");
       await until(() => store.rows("hosts").some((r) => r.host === "lab1"));
+      await until(() => store.rows("hosts").some((r) => r.host === "mobile"));
+      expect(Object.fromEntries(store.rows("runs").map(r => [String(r.run), r.status]))).toMatchObject({
+        lab1: "paused", mobile: "paused", lane: "paused", gone: "running", retired: "running",
+      });
       await until(() => {
         const rows = store.rows("capabilities");
         return rows.some((r) => r.seat === "w1" && r.source === "Live" && r.risk === "low") &&

@@ -410,7 +410,7 @@ interface PowerWrite {
 
 export interface PowerHistory {
   hosts: Map<string, PowerWrite>;
-  aggregate?: PowerWrite;
+  aggregate?: PowerWrite & { coveredThrough: number };
   members: Map<string, { signature: string; order: number; observation?: PowerObservation }>;
   legacyRemovals: Map<string, number>;
   http: number;
@@ -509,13 +509,13 @@ function preferHeartbeat(live: Json, snapshot: Json, watchWinsTie: boolean): boo
 
 /** A purge and an aggregate omission are evidence even without a live row.
  *  Only compare revisions within the bucket that supplied the HTTP sample.
- *  An aggregate write orders a removal, never a member still in the list. */
+ *  An omission covers only reservations known to predate the scan. */
 function currentPower(history: PowerHistory | undefined, key: string, sample?: PowerObservation | null): boolean {
   if (!history) return true;
   if (!sample) return (history.legacyRemovals.get(key) ?? 0) <= history.http;
   if (sample.source === "power") {
     const member = history.members.get(key);
-    return member ? comparePower(sample, member.observation) >= 0 : sample.revision > (history.aggregate?.revision ?? 0);
+    return member ? comparePower(sample, member.observation) >= 0 : sample.revision > (history.aggregate?.coveredThrough ?? 0);
   }
   const write = history.hosts.get(key);
   return write?.revision === undefined || sample.revision > write.revision ||

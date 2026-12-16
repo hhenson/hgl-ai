@@ -104,12 +104,18 @@ export class Store {
     }
     // Without comparable revisions a replay cannot displace a tied HTTP
     // sample. Only a live write advances the order.
-    const write = { revision, deleted: value === null, order: live ? ++this.powerSequence : 0 };
+    const received = ++this.powerSequence;
+    const write = { revision, deleted: value === null, order: live ? received : 0 };
     if (bucket === "HGL_HOSTS") {
       history.hosts.set(key, write);
-      if (live && write.deleted) history.legacyRemovals.set(key, write.order);
+      // A newer purge retires cached power even in the middle of catch-up.
+      if (write.deleted) history.legacyRemovals.set(key, received);
     } else {
-      history.aggregate = write;
+      // The coordinator reads the previous aggregate before scanning power.*
+      // and checks that revision on publication. Even if we missed intervening
+      // publications, the last one we saw preceded this scan. The new write
+      // itself can follow a reservation that the scan never saw.
+      history.aggregate = { ...write, coveredThrough: prior?.revision ?? 0 };
       const members: PowerHistory["members"] = new Map();
       for (const [id, member] of powerMembers(value ?? undefined)) {
         const signature = JSON.stringify([member.updated_at, member.power, member.power_observation]);
@@ -117,7 +123,7 @@ export class Store {
         members.set(id, old?.signature === signature ? old : { signature, order: write.order, observation: member.power_observation });
       }
       for (const id of history.members.keys()) {
-        if (live && !members.has(id)) history.legacyRemovals.set(id, write.order);
+        if (!members.has(id)) history.legacyRemovals.set(id, received);
       }
       history.members = members;
     }

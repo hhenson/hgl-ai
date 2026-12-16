@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { BuildersSnapshot, PowerObservation } from "./api";
 import type { Transaction } from "./diff";
 import { columnDefs, LinkedText } from "./Grid";
+import { type Entry, follow } from "./hub";
 import { Store } from "./store";
 import { SCHEDULED, TABLES } from "./tables";
 
@@ -654,7 +655,7 @@ describe("builders and seat waiting telemetry", () => {
       expectJob(s, power === "awake" ? "running" : "paused");
       expect(s.rows(lane ? "builders" : "hosts")[0].power).toBe(power);
     };
-    return { s, hosts, durable, capture, check };
+    return { s, hosts, durable, capture, check, key, member };
   }
 
   const reservation = (revision: number, effective_at = 1000): PowerObservation => ({ source: "power", revision, effective_at });
@@ -747,6 +748,59 @@ describe("builders and seat waiting telemetry", () => {
         check("awake");
       });
 
+      it("treats the pinned client's last initial entry as replay, then accepts a live wake", async () => {
+        const { s, key, member, capture, check } = powerFixture(kind);
+        s.setContext(capture("sleeping"));
+        s.resync(feed);
+        const put = (revision: number): Entry => ({
+          key: source === "hosts" ? key : "power", operation: "PUT", revision, created: new Date(NOW), isUpdate: true,
+          string: () => JSON.stringify(source === "hosts" ? member("awake") :
+            [{ [kind]: { ...member("awake"), power_observation: reservation(revision - 1) } }]),
+        });
+        async function* entries() {
+          yield put(20);
+          check("sleeping");
+          yield put(21);
+        }
+        await follow(entries(), s, feed, () => false, () => {});
+        check("awake");
+      });
+
+      it("takes a first write after an empty watch starts as live", async () => {
+        const { s, key, member, capture, check } = powerFixture(kind);
+        s.setContext(capture("sleeping"));
+        s.resync(feed);
+        async function* entries(): AsyncGenerator<Entry> {
+          yield {
+            key: source === "hosts" ? key : "power", operation: "PUT", revision: 21, created: new Date(NOW), isUpdate: true,
+            string: () => JSON.stringify(source === "hosts" ? member("awake") : [{ [kind]: member("awake") }]),
+          };
+        }
+        await follow(entries(), s, feed, () => false, () => {}, 20);
+        check("awake");
+      });
+
+      it("retires cached legacy power on a removal within catch-up", async () => {
+        const { s, key, capture, hosts, durable } = powerFixture(kind);
+        if (source === "hosts") hosts("sleeping", 19);
+        else durable("sleeping", 19, reservation(18));
+        s.setContext(capture("sleeping"));
+        expectJob(s, "paused");
+        s.resync(feed);
+        async function* entries(): AsyncGenerator<Entry> {
+          if (source === "hosts") {
+            yield { key, operation: "PURGE", revision: 20, created: new Date(NOW), isUpdate: false, string: () => "" };
+            yield { key: "other", operation: "PUT", revision: 21, created: new Date(NOW), isUpdate: true, string: () => '{"host":"other"}' };
+          } else {
+            yield { key: "power", operation: "PUT", revision: 20, created: new Date(NOW), isUpdate: true, string: () => "[]" };
+          }
+        }
+        await follow(entries(), s, feed, () => false, () => {});
+        expectJob(s, "running");
+        s.setContext(capture("sleeping"));
+        expectJob(s, "paused");
+      });
+
       it("preserves a live PUT's original order when restored", () => {
         const { s, watch, reconnect, capture, check } = fixture();
         s.setContext(capture("sleeping"));
@@ -799,6 +853,21 @@ describe("builders and seat waiting telemetry", () => {
         s.setContext(capture("sleeping", source === "hosts" ? reservation(10) : { source: "hosts", revision: 10 }));
         expectJob(s, "paused");
       });
+    });
+
+    it.each(["cached", "delayed"])("keeps a %s reservation created between the scan and publication", timing => {
+      const { s, durable, capture } = powerFixture(kind);
+      durable("sleeping", 2, reservation(1));
+      // The coordinator reads aggregate 2, scans after release 3 and misses
+      // the replacement at 4. Its omission is published at 5.
+      const fresh = capture("sleeping", reservation(4));
+      if (timing === "cached") s.setContext(fresh);
+      durable(null, 5);
+      if (timing === "delayed") s.setContext(fresh);
+      expectJob(s, "paused");
+      // A later scan started after publication 5 and can retire revision 4.
+      durable(null, 7, undefined, "sleeping");
+      expectJob(s, "running");
     });
 
     it("ignores a delayed pre-wake HTTP observation from either bucket", () => {
