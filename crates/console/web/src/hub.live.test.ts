@@ -31,7 +31,7 @@ describe.skipIf(!url || !seed)("the page against a live hub", () => {
     store.setContext({ buildersSnapshot: {
       queued: [],
       bridge_power: Object.fromEntries(bridges.map(host => [host, { host, updated_at, power: "sleeping" }])),
-      builders: [...bridges, "lane", "retired"].map(label => ({
+      builders: [...bridges, "lane", "retired", "new-first", "new-last"].map(label => ({
         label, updated_at, power: bridges.includes(label) ? "awake" : "sleeping",
         platform: "linux", arch: "x86_64", executor: "local", proxy: null,
         state: "active", advertised_state: "active", reachable: true, reason: null,
@@ -65,8 +65,14 @@ describe.skipIf(!url || !seed)("the page against a live hub", () => {
       await until(() => fleet().mode === "drain");
       await until(() => store.rows("hosts").some((r) => r.host === "lab1"));
       await until(() => store.rows("hosts").some((r) => r.host === "mobile"));
+      for (const label of ["new-first", "new-last"]) {
+        expect(store.rows("builders").find(r => r.builder === label)).toMatchObject({
+          power: "awake", running: [{ id: label, status: "running" }],
+        });
+      }
       expect(Object.fromEntries(store.rows("runs").map(r => [String(r.run), r.status]))).toMatchObject({
         lab1: "paused", mobile: "paused", lane: "paused", gone: "running", retired: "running",
+        "new-first": "running", "new-last": "running",
       });
       await until(() => {
         const rows = store.rows("capabilities");

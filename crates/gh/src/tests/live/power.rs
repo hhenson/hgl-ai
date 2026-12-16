@@ -531,16 +531,10 @@ async fn public_power_projection_bounds_diagnostics_and_omits_private_claims() {
         .await
         .unwrap();
     let projection = bus.state_get("power").await.unwrap().unwrap();
-    let mut observations = Default::default();
-    let lanes = bus
-        .observed_builders(asleep, &mut observations)
-        .await
-        .unwrap();
-    assert!(matches!(lanes[0].power, Power::PresumedAsleep { .. }));
-    assert_eq!(
-        projected(&projection.value),
-        json!(observations["builder.mobile"])
-    );
+    let lanes = bus.observed_builders(asleep).await.unwrap();
+    let (lane, observation) = &lanes[0];
+    assert!(matches!(lane.power, Power::PresumedAsleep { .. }));
+    assert_eq!(projected(&projection.value), json!(observation));
     assert_eq!(projected(&projection.value)["effective_at"], asleep);
     crate::power::reconcile(&bus, &settings(), asleep + 2)
         .await

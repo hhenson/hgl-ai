@@ -514,11 +514,21 @@ async fn the_page_watches_as_the_viewer() {
     // precede the last host PUT. The power watch has just one initial value.
     admin.host_del("gone").await.unwrap();
     admin.builder_del("retired").await.unwrap();
+    // Reservation keys are enumerated independently of heartbeat order.
+    let lane = |label: &str, state: &str, revision: u64| {
+        serde_json::json!({"builder": {
+            "label": label, "updated_at": "20261128T000001Z", "power": {"state": state},
+            "power_observation": {"source": "power", "revision": revision, "effective_at": 1}
+        }})
+    };
+    let power = serde_json::json!([
+        {"bridge":{"host":"mobile","updated_at":"20261128T000000Z"}},
+        {"builder":{"label":"lane","updated_at":"20261128T000000Z"}},
+        lane("new-first", "awake", 4), lane("new-first", "sleeping", 1),
+        lane("new-last", "sleeping", 2), lane("new-last", "awake", 3),
+    ]);
     seat_bus
-        .state_put(
-            "power",
-            r#"[{"bridge":{"host":"mobile","updated_at":"20261128T000000Z"}},{"builder":{"label":"lane","updated_at":"20261128T000000Z"}}]"#,
-        )
+        .state_put("power", &power.to_string())
         .await
         .unwrap();
     seat_bus

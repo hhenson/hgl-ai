@@ -292,6 +292,7 @@ async fn the_hub_takes_the_consoles_pages_and_the_viewer_credential_works() {
 #[tokio::test]
 async fn telemetry_builders_reads_bus_builders_and_build_records() {
     use axum::{Json, Router, extract::Path, http::HeaderMap, routing::get};
+    use hgl_ai_bus::power::{PowerEvent, Presence, ServiceRecord};
     use hgl_ai_config::forge::{Forge, ForgeProfile, ForgeProvider};
     use hgl_ai_proto::build::{
         BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, Platform, StepStatus, StepSummary,
@@ -644,6 +645,31 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
     assert_eq!(builders[2]["label"], "win1");
     assert_eq!(builders[2]["state"], "unreachable");
 
+    // An older reservation can coexist with a direct heartbeat for the same lane.
+    // Each advertisement must carry the observation that supplied its power.
+    let direct = builders[0]["power_observation"].clone();
+    let lease = admin
+        .lock_acquire("builder.linux192", "fixture")
+        .await
+        .unwrap();
+    let mut older = builder("linux192", Platform::Linux, 1, 7, true);
+    older.updated_at = "20261207T175959Z".into();
+    let presence = Presence {
+        member: ServiceRecord::Builder(Box::new(older)),
+        claims: vec![lease.claim()],
+        grace_secs: 2700,
+        power: Default::default(),
+        released: false,
+        jobs: vec![],
+        recovery: None,
+    };
+    for event in [PowerEvent::Heartbeat, PowerEvent::Sleep] {
+        admin
+            .power_event("fixture", presence.clone(), event)
+            .await
+            .unwrap();
+    }
+    let reservation = admin.power_entries().await.unwrap().pop().unwrap();
     let mut reconciled = s_new;
     reconciled.status = BuildStatus::Stopped;
     reconciled.reason = Some("owner restarted".into());
@@ -660,4 +686,35 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
     let running = v["builders"][0]["running"].as_array().unwrap();
     assert_eq!(running.len(), 1);
     assert_eq!(running[0]["id"], legacy_running["id"]);
+    let rows = v["builders"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["label"], "linux192");
+    assert_eq!(rows[0]["power"], "awake");
+    assert_eq!(rows[0]["power_observation"], direct);
+    assert_eq!(rows[1]["label"], "linux192");
+    assert_eq!(rows[1]["power"], "sleeping");
+    assert_eq!(
+        rows[1]["power_observation"],
+        serde_json::json!(reservation.observation(reservation.written))
+    );
+    assert_eq!(running[0]["status"], "running");
+    assert_eq!(rows[1]["running"], serde_json::json!([]));
+
+    // A tied heartbeat stamp favors the reservation. Only its row carries
+    // the job, with the same run revision underneath the pause.
+    let mut tied = builder("linux192", Platform::Linux, 1, 7, true);
+    tied.updated_at = "20261207T175959Z".into();
+    admin.builder_put(&tied).await.unwrap();
+    let resp = b.get("/api/telemetry/builders").await;
+    assert_eq!(resp.status(), 200);
+    let tied: Value = resp.json().await.unwrap();
+    let rows = tied["builders"].as_array().unwrap();
+    assert_eq!(rows[0]["power_observation"]["source"], "hosts");
+    assert_eq!(rows[0]["running"], serde_json::json!([]));
+    assert_eq!(
+        rows[1]["power_observation"],
+        v["builders"][1]["power_observation"]
+    );
+    assert_eq!(rows[1]["running"][0]["status"], "paused");
+    assert_eq!(rows[1]["running"][0]["revision"], running[0]["revision"]);
 }

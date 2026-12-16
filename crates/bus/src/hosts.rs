@@ -104,17 +104,21 @@ impl Bus {
     /// Every live host record, ordered by host label (builder records are apart:
     /// [`Bus::builders`]).
     pub async fn hosts(&self) -> Result<Vec<HostRecord>> {
-        self.read_hosts(chrono::Utc::now().timestamp(), false, None)
-            .await
+        Ok(self
+            .observed_hosts(chrono::Utc::now().timestamp())
+            .await?
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect())
     }
 
-    /// Collect the source revisions in the same read as the console's rows.
+    /// Pair each host with its source observation. A standalone main node
+    /// monitor has no heartbeat in either source.
     pub async fn observed_hosts(
         &self,
         now: i64,
-        observations: &mut power::PowerObservations,
-    ) -> Result<Vec<HostRecord>> {
-        self.read_hosts(now, false, Some(observations)).await
+    ) -> Result<Vec<(HostRecord, Option<power::PowerObservation>)>> {
+        self.read_hosts(now, false).await
     }
 
     /// Read presence for a dispatch decision, failing if a bridge record is unreadable.
@@ -122,26 +126,31 @@ impl Bus {
         &self,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<HostRecord>> {
-        self.read_hosts(now.timestamp(), true, None).await
+        Ok(self
+            .read_hosts(now.timestamp(), true)
+            .await?
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect())
     }
 
     async fn read_hosts(
         &self,
         now: i64,
         strict: bool,
-        mut observations: Option<&mut power::PowerObservations>,
-    ) -> Result<Vec<HostRecord>> {
+    ) -> Result<Vec<(HostRecord, Option<power::PowerObservation>)>> {
         let store = self.store(&self.hosts, KV_HOSTS).await?;
         let is_host = |key: &str| !build::is_builder_key(key);
-        let mut hosts: Vec<HostRecord> = if strict {
-            list_json_strict_where(self, store, is_host).await?
+        let mut hosts: Vec<(HostRecord, _)> = if strict {
+            list_json_strict_where(self, store, is_host)
+                .await?
+                .into_iter()
+                .map(|h| (h, None))
+                .collect()
         } else {
-            list_json_where(
-                self,
-                store,
-                is_host,
-                power::observe_hosts(observations.as_deref_mut()),
-            )
+            list_json_where(self, store, is_host, |h, revision| {
+                (h, Some(power::PowerObservation::Hosts { revision }))
+            })
             .await?
         };
         for entry in Box::pin(self.power_entries()).await? {
@@ -149,10 +158,7 @@ impl Bus {
                 continue;
             }
             if let power::ServiceRecord::Bridge(h) = entry.advertised(now) {
-                if let Some(obs) = observations.as_deref_mut() {
-                    obs.insert(h.key(), entry.observation(now));
-                }
-                hosts.push(*h);
+                hosts.push((*h, Some(entry.observation(now))));
             }
         }
         for node in Box::pin(self.main_nodes()).await? {
@@ -160,16 +166,16 @@ impl Bus {
                 continue;
             }
             let monitor = node.record();
-            if hosts.iter().any(|h| h.host == node.host) {
-                for h in hosts.iter_mut().filter(|h| h.host == node.host) {
+            if hosts.iter().any(|(h, _)| h.host == node.host) {
+                for (h, _) in hosts.iter_mut().filter(|(h, _)| h.host == node.host) {
                     h.policy.main_node = true;
                     h.policy.portable |= monitor.policy.portable;
                 }
             } else {
-                hosts.push(monitor);
+                hosts.push((monitor, None));
             }
         }
-        hosts.sort_by(|a, b| a.host.cmp(&b.host));
+        hosts.sort_by(|(a, _), (b, _)| a.host.cmp(&b.host));
         Ok(hosts)
     }
 

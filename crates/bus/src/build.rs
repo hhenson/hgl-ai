@@ -17,6 +17,7 @@ use hgl_ai_proto::build::{
 };
 use hgl_ai_proto::{KV_HOSTS, Kind, Note, STREAM_NOTES, Seat};
 
+use super::power::PowerObservation;
 use super::{
     Bus, BusError, Result, check_kv_key, is_unreachable_request, keys, kv_read, list_json_where,
     live_entry, live_entry_at, missing, nats,
@@ -442,30 +443,31 @@ impl Bus {
 
     /// Every live builder record, ordered by label.
     pub async fn builders(&self) -> Result<Vec<BuilderRecord>> {
-        self.read_builders(None, None).await
+        Ok(self
+            .read_builders(None)
+            .await?
+            .into_iter()
+            .map(|(b, _)| b)
+            .collect())
     }
 
-    /// Collect the source revisions in the same read as the console's rows.
+    /// A direct heartbeat and one or more reservations can share a label.
+    /// Keep each observation attached to its advertisement through sorting.
     pub async fn observed_builders(
         &self,
         now: i64,
-        observations: &mut super::power::PowerObservations,
-    ) -> Result<Vec<BuilderRecord>> {
-        self.read_builders(Some(now), Some(observations)).await
+    ) -> Result<Vec<(BuilderRecord, PowerObservation)>> {
+        self.read_builders(Some(now)).await
     }
 
     async fn read_builders(
         &self,
         now: Option<i64>,
-        mut observations: Option<&mut super::power::PowerObservations>,
-    ) -> Result<Vec<BuilderRecord>> {
+    ) -> Result<Vec<(BuilderRecord, PowerObservation)>> {
         let store = self.store(&self.hosts, KV_HOSTS).await?;
-        let mut records: Vec<BuilderRecord> = list_json_where(
-            self,
-            store,
-            is_builder_key,
-            super::power::observe_hosts(observations.as_deref_mut()),
-        )
+        let mut records = list_json_where(self, store, is_builder_key, |b, revision| {
+            (b, PowerObservation::Hosts { revision })
+        })
         .await?;
         let now = now.unwrap_or_else(|| chrono::Utc::now().timestamp());
         for entry in Box::pin(self.power_entries()).await? {
@@ -473,14 +475,11 @@ impl Bus {
                 continue;
             }
             if let super::power::ServiceRecord::Builder(b) = entry.advertised(now) {
-                if let Some(obs) = observations.as_deref_mut() {
-                    obs.insert(builder_key(&b.label), entry.observation(now));
-                }
-                records.push(*b);
+                records.push((*b, entry.observation(now)));
             }
         }
         let mode = Box::pin(self.state_get("mode")).await?;
-        for record in &mut records {
+        for (record, _) in &mut records {
             let (own, revision) =
                 Box::pin(self.state_last(&format!("builder.{}", record.label))).await?;
             record.state = match own.as_ref().map(|e| e.value.trim()) {
@@ -495,7 +494,7 @@ impl Bus {
                 _ => "active".to_string(),
             };
         }
-        records.sort_by(|a, b| a.label.cmp(&b.label));
+        records.sort_by(|(a, _), (b, _)| a.label.cmp(&b.label));
         Ok(records)
     }
 
@@ -551,9 +550,9 @@ impl Bus {
     /// Include pulled jobs waiting for their first record. A trimmed run keeps
     /// a revision, and a move can outlive its run in the handoff journal.
     /// Reconcile against the run scan afterwards so a concurrent claim wins.
-    pub async fn unrecorded_builds(
+    pub async fn unrecorded_builds<'a>(
         &self,
-        builders: &[BuilderRecord],
+        builders: impl IntoIterator<Item = &'a BuilderRecord>,
     ) -> Result<BTreeMap<String, (String, BuildJob, String)>> {
         let mut pending = BTreeMap::new();
         for b in builders {
@@ -578,7 +577,10 @@ impl Bus {
     }
 
     /// All lanes count, including sleeping, comparison and retired builders.
-    pub async fn build_activity(&self, builders: &[BuilderRecord]) -> Result<BuildActivity> {
+    pub async fn build_activity<'a>(
+        &self,
+        builders: impl IntoIterator<Item = &'a BuilderRecord>,
+    ) -> Result<BuildActivity> {
         const FETCH_CONCURRENCY: usize = 16;
         let mut pending = self.unrecorded_builds(builders).await?;
         // Read the runs last, so a claim or move during the inbox scan

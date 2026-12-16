@@ -201,18 +201,6 @@ pub enum PowerObservation {
     Power { revision: u64, effective_at: i64 },
 }
 
-pub type PowerObservations = std::collections::BTreeMap<String, PowerObservation>;
-
-pub(crate) fn observe_hosts(
-    mut observations: Option<&mut PowerObservations>,
-) -> impl FnMut(String, u64) {
-    move |key, revision| {
-        if let Some(obs) = observations.as_deref_mut() {
-            obs.insert(key, PowerObservation::Hosts { revision });
-        }
-    }
-}
-
 impl PowerEntry {
     pub fn observation(&self, now: i64) -> PowerObservation {
         // Record the effective transition, not the time another member caused

@@ -660,6 +660,22 @@ describe("builders and seat waiting telemetry", () => {
 
   const reservation = (revision: number, effective_at = 1000): PowerObservation => ({ source: "power", revision, effective_at });
 
+  it.each([true, false])("keeps both HTTP sources eligible until fenced (direct first: %s)", directFirst => {
+    const { s, hosts, capture, durable, check } = powerFixture("builder");
+    const { buildersSnapshot } = capture("awake", { source: "hosts", revision: 12 });
+    const direct = buildersSnapshot.builders[0];
+    const older = capture("sleeping", reservation(40)).buildersSnapshot.builders[0];
+    older.updated_at = "20261128T085811Z";
+    older.running = [];
+    buildersSnapshot.builders = directFirst ? [direct, older] : [older, direct];
+    s.setContext({ buildersSnapshot });
+    check("awake");
+    hosts(null, 13);
+    check("sleeping");
+    durable("awake", 43, reservation(42));
+    check("awake");
+  });
+
   it.each([
     ["bridge", "sleeping", "power"],
     ["builder", "sleeping", "power"],
@@ -688,6 +704,23 @@ describe("builders and seat waiting telemetry", () => {
   });
 
   describe.each(["bridge", "builder"])("%s source ordering", kind => {
+    it.each([true, false])("selects repeated members before applying power (newest first: %s)", newestFirst => {
+      const { s, member, check, capture } = powerFixture(kind);
+      if (kind === "bridge") s.setContext(capture("awake"));
+      const aggregate = (revision: number, current: object, prior: object) => {
+        const rows = newestFirst ? [current, prior] : [prior, current];
+        s.put("HGL_STATE", "power", JSON.stringify(rows.map(row => ({ [kind]: row }))), NOW, true, revision);
+      };
+      aggregate(20, member("awake"), { ...member("sleeping"), updated_at: "20261128T085811Z" });
+      check("awake");
+      aggregate(22, { ...member("sleeping"), power_observation: reservation(21) },
+        { ...member("awake"), power_observation: reservation(19) });
+      check("sleeping");
+      aggregate(24, { ...member("awake"), power_observation: reservation(23) },
+        { ...member("sleeping"), power_observation: reservation(21) });
+      check("awake");
+    });
+
     describe.each(["hosts", "power"] as const)("%s reconnect and removal", source => {
       const feed = source === "hosts" ? { bucket: "HGL_HOSTS" as const } : { bucket: "HGL_STATE" as const, key: "power" };
       const observed = (revision: number): PowerObservation => source === "hosts" ? { source, revision } : reservation(revision);

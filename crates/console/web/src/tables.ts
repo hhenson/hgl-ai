@@ -2,7 +2,7 @@
 // derived from the hub's buckets. A row's `id` is the KV key where one key is one row,
 // and a stable id from the value otherwise (`alpha#12` in `prs`).
 
-import type { BuildersSnapshot, PowerObservation, RunningBuildInfo, Session } from "./api";
+import type { BuilderTelemetry, BuildersSnapshot, PowerObservation, RunningBuildInfo, Session } from "./api";
 import type { Row } from "./diff";
 import { forgeLinks, type ForgeLinks } from "./forge";
 import { capabilityRows } from "./capabilities";
@@ -476,6 +476,11 @@ function jobRun(b: PipelineBuild, p: Scheduled, runs: Map<string, string>): Json
     run.head === p.head && run.base === p.base ? run : null;
 }
 
+/** Reservation key order says nothing about the age of an advertisement. */
+function keepHeartbeat<T>(rows: Map<string, T>, key: string, row: T): void {
+  if (preferHeartbeat(row, rows.get(key), true)) rows.set(key, row);
+}
+
 /** Key the aggregate by the same identities used by the direct host watch. */
 export function powerMembers(value?: string): Map<string, Json> {
   const members = new Map<string, Json>();
@@ -483,8 +488,8 @@ export function powerMembers(value?: string): Map<string, Json> {
   if (Array.isArray(durable)) {
     for (const member of durable) {
       const h = member?.bridge;
-      if (h) members.set(h.bridge ? `bridge.${h.host}.${h.bridge.id}` : h.host, h);
-      if (member?.builder) members.set(`builder.${member.builder.label}`, member.builder);
+      if (h) keepHeartbeat(members, h.bridge ? `bridge.${h.host}.${h.bridge.id}` : h.host, h);
+      if (member?.builder) keepHeartbeat(members, `builder.${member.builder.label}`, member.builder);
     }
   }
   return members;
@@ -783,15 +788,26 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   }
 
   // Select one heartbeat per lane for the row and every view of its jobs.
-  const snapBuildersByLabel = new Map((ctx.buildersSnapshot?.builders ?? []).map((b) => [b.label, b]));
+  // A purge can invalidate one source while another still covers the lane.
+  // Resolve revisions per bucket, then compare the two heartbeat stamps.
+  const snapBuildersByLabel = new Map<string, BuilderTelemetry>();
+  const heartbeats = new Map<string, BuilderTelemetry>();
+  const reservations = new Map<string, BuilderTelemetry>();
+  for (const b of ctx.buildersSnapshot?.builders ?? []) {
+    snapBuildersByLabel.set(b.label, b);
+    if (currentPower(history, `builder.${b.label}`, b.power_observation)) {
+      keepHeartbeat(b.power_observation?.source === "power" ? reservations : heartbeats, b.label, b);
+    }
+  }
+  for (const [label, row] of reservations) keepHeartbeat(heartbeats, label, row);
   const builderLabels = new Set([...rawBuilders.keys(), ...snapBuildersByLabel.keys()]);
   const builderRows = [...builderLabels].sort().map(label => {
     const live = rawBuilders.get(label);
-    const snap = snapBuildersByLabel.get(label);
+    const heartbeat = heartbeats.get(label);
     // A removed lane can still have run detail in the response. Retire only
     // its power evidence, keeping activity available at the run's revision.
     const key = `builder.${label}`;
-    const heartbeat = currentPower(history, key, snap?.power_observation) ? snap : undefined;
+    const snap = heartbeat ?? snapBuildersByLabel.get(label);
     const preferLive = preferHeartbeat(live, heartbeat, watchWinsTie(key));
     const power = preferLive ? live.power?.state ?? "awake" : heartbeat?.power ?? "awake";
     if (power !== "awake") sleepingBuilders.add(label);

@@ -369,6 +369,42 @@ fn power_label(p: &hgl_ai_proto::Power) -> &'static str {
     }
 }
 
+/// Resolve each source by revision before comparing heartbeat stamps across
+/// buckets. A reservation wins a tied stamp, as in the initial watch.
+fn current_power<T>(
+    rows: impl IntoIterator<Item = (T, Option<PowerObservation>)>,
+    key: impl Fn(&T) -> String,
+    updated: impl Fn(&T) -> &str,
+) -> BTreeMap<String, (T, Option<PowerObservation>)> {
+    let mut direct = BTreeMap::new();
+    let mut reservations = BTreeMap::new();
+    for (record, observation) in rows {
+        let id = key(&record);
+        if let Some(PowerObservation::Power {
+            revision,
+            effective_at,
+        }) = observation
+        {
+            let rank = (revision, effective_at);
+            if reservations.get(&id).is_none_or(|(prior, _)| rank > *prior) {
+                reservations.insert(id, (rank, (record, observation)));
+            }
+        } else {
+            // HGL_HOSTS has one key per advertisement.
+            direct.insert(id, (record, observation));
+        }
+    }
+    for (id, (_, row)) in reservations {
+        if direct
+            .get(&id)
+            .is_none_or(|(prior, _)| updated(&row.0) >= updated(prior))
+        {
+            direct.insert(id, row);
+        }
+    }
+    direct
+}
+
 async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::BusError> {
     snapshot_at(bus, app, chrono::Utc::now().timestamp()).await
 }
@@ -378,9 +414,14 @@ async fn snapshot_at(
     app: &App,
     now: i64,
 ) -> Result<BuildersResponse, hgl_ai_bus::BusError> {
-    let mut observations = BTreeMap::new();
-    let builders = bus.observed_builders(now, &mut observations).await?;
-    let activity = bus.build_activity(&builders).await?;
+    let builders = bus.observed_builders(now).await?;
+    let lanes = current_power(
+        builders.iter().map(|(b, obs)| (b, Some(*obs))),
+        |b| b.label.clone(),
+        |b| &b.updated_at,
+    );
+    let inboxes: Vec<_> = lanes.values().map(|(b, _)| *b).collect();
+    let activity = bus.build_activity(inboxes).await?;
 
     let prs_text = bus
         .state_get("prs")
@@ -399,13 +440,6 @@ async fn snapshot_at(
     let lookups = parse_pr_lookups(&prs_text);
     let trees = parse_active_seat_trees(&tasks_text);
 
-    let mut sleeping_labels = BTreeSet::new();
-    for b in &builders {
-        if !b.power.awake() {
-            sleeping_labels.insert(b.label.clone());
-        }
-    }
-
     // A foreground command runs on the bridge host, which may have no builder.
     let foreground_hosts: BTreeSet<_> = activity
         .runs
@@ -416,16 +450,21 @@ async fn snapshot_at(
     let mut sleeping_hosts = BTreeSet::new();
     let mut bridge_power = BTreeMap::new();
     if !foreground_hosts.is_empty() {
-        for host in bus.observed_hosts(now, &mut observations).await? {
+        let hosts = current_power(
+            bus.observed_hosts(now).await?,
+            |h| h.key(),
+            |h| &h.updated_at,
+        );
+        for (key, (host, power_observation)) in hosts {
             if !foreground_hosts.contains(&host.host) {
                 continue;
             }
             bridge_power.insert(
-                single_line(&host.key(), 160),
+                single_line(&key, 160),
                 BridgePower {
                     host: single_line(&host.host, 80),
                     power: power_label(&host.power).into(),
-                    power_observation: observations.get(&host.key()).copied(),
+                    power_observation,
                     updated_at: single_line(&host.updated_at, 40),
                 },
             );
@@ -442,7 +481,7 @@ async fn snapshot_at(
     let mut stale_runs = Vec::new();
     for run in &activity.runs {
         let s = &run.summary;
-        let sleeping = sleeping_labels.contains(&s.host)
+        let sleeping = lanes.get(&s.host).is_some_and(|(b, _)| !b.power.awake())
             || (!s.builder_job && sleeping_hosts.contains(&s.host));
         let needs_limit = s
             .steps
@@ -476,20 +515,27 @@ async fn snapshot_at(
     }
 
     let mut out_builders = Vec::with_capacity(builders.len());
-    for b in builders {
-        let mut running = running_by_builder.remove(&b.label).unwrap_or_default();
+    for (b, observation) in &builders {
+        // Retain all advertisements, but attach each job to the same
+        // observation that determined whether the lane was asleep.
+        let selected = lanes[&b.label].1 == Some(*observation);
+        let mut running = Vec::new();
+        let mut queue_depth = 0;
+        if selected {
+            running = running_by_builder.remove(&b.label).unwrap_or_default();
+            queue_depth = queued_counts.get(&b.label).copied().unwrap_or(0);
+            if let Some(jobs) = activity.pending.get(&b.label) {
+                for (job, enqueued) in jobs {
+                    queue_depth += 1;
+                    queued.push(project_pending(job, b, enqueued, &lookups, &trees));
+                }
+            }
+        }
         running.sort_by(|a, c| {
             a.started_at
                 .cmp(&c.started_at)
                 .then_with(|| a.id.cmp(&c.id))
         });
-        let mut queue_depth = queued_counts.get(&b.label).copied().unwrap_or(0);
-        if let Some(jobs) = activity.pending.get(&b.label) {
-            for (job, enqueued) in jobs {
-                queue_depth += 1;
-                queued.push(project_pending(job, &b, enqueued, &lookups, &trees));
-            }
-        }
         let state = if b.reachable {
             single_line(&b.state, 40)
         } else if b
@@ -502,8 +548,8 @@ async fn snapshot_at(
         };
         let toolchains = b
             .toolchains
-            .into_iter()
-            .map(|(k, v)| (single_line(&k, 60), single_line(&v, 160)))
+            .iter()
+            .map(|(k, v)| (single_line(k, 60), single_line(v, 160)))
             .collect();
         out_builders.push(BuilderOut {
             label: single_line(&b.label, 80),
@@ -518,9 +564,7 @@ async fn snapshot_at(
             remote_boot: b.remote_boot,
             restart_window: b.restart_window,
             power: power_label(&b.power).to_string(),
-            power_observation: observations
-                .get(&hgl_ai_proto::build::builder_key(&b.label))
-                .copied(),
+            power_observation: Some(*observation),
             busy: b.busy,
             slots: b.slots,
             queue_depth,
@@ -564,6 +608,28 @@ pub async fn list(State(app): AppState, h: HeaderMap) -> ApiResult {
 mod tests {
     use super::*;
     use hgl_ai_proto::build::{BUILD_VERSION, StepSummary, Tests};
+
+    #[test]
+    fn repeated_reservations_are_ordered_before_comparing_direct_heartbeats() {
+        let reservation = |revision, effective_at| {
+            Some(PowerObservation::Power {
+                revision,
+                effective_at,
+            })
+        };
+        let direct = (
+            "20261128T000002Z",
+            Some(PowerObservation::Hosts { revision: 1 }),
+        );
+        let older = ("20261128T000003Z", reservation(10, 1));
+        let newer = ("20261128T000001Z", reservation(11, 2));
+        let presumed = (newer.0, reservation(11, 122));
+        let winner = |rows| current_power(rows, |_| "lane".into(), |stamp: &&str| *stamp)["lane"];
+        for rows in [[older, newer, direct], [direct, newer, older]] {
+            assert_eq!(winner(rows), direct);
+        }
+        assert_eq!(winner([presumed, older, newer]), presumed);
+    }
 
     fn base_summary(id: &str) -> Summary {
         Summary {
