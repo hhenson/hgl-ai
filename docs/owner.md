@@ -434,7 +434,9 @@ endpoint and the creation time of the live HGL_STATE stream. Changing
 endpoints or recreating the stream requires fresh review.
 Compare `active`, its `archive`, and `candidate`.
 Check all duties including fleet health and the 30-minute idle assignment
-check, deployment seats, caps, review routing and status cadence. Stop on
+check, deployment seats, caps, review routing and status cadence. Verify
+that preferences, rendered policy and deployed gates agree on #2324
+including the compiler and the conditions for an Astra final. Stop on
 an unexplained difference, missing duty or unexpected base. Restore duties
 through review and merge. A null candidate means no change. For an
 approved replacement, copy the reviewed `approval` digest into `APPROVAL`.

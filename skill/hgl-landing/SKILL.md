@@ -37,6 +37,14 @@ repair if only the active copy exists. Verify both copies after writing.
   useful. Withdraw stale or out-of-order asks before asking for the new
   front. Apply stack order on both manual and automated paths. Use clean
   receipt order only for independent work outside a stack.
+- Apply #2324 across repositories, including the compiler. For GPT work
+  route to independent Neon first and use Sol as fallback. A valid Neon
+  review needs neither a special grant nor Sol. Require a clean first
+  review with authenticated reviewer and model at the current head.
+  Require an additional clean high-effort Astra final from a distinct
+  reviewer exactly when the code is complex, GPT-authored and Sol is the
+  sole valid reviewer at that head. Preserve independence and findings.
+  Stop if deployed checks disagree. Never bypass a gate.
 - At routing, each tick and before counting a receipt, the controller checks
   every Ready and final review request, including automatic Astra finals and
   replacement reviewers. Recompute the approved projection from live Forge

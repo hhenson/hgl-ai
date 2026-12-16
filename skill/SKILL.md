@@ -243,9 +243,12 @@ report is due (tick step 7), and after a landing, a release, a blocked seat
 or a gate failing twice, post a terse status report: landed, in flight,
 blocked, backlog changes. Check every Ready and final review route against
 the selected projection per tick step 1, including after restacks. Judge
-receipts on that projection. Follow ROLE-11. GPT-only work needs clean Sol
-at the exact head, then clean Astra unless the task is simple or the diff small. Other work
-needs an independent family. Only the lander merges to protected `main`.
+receipts on that projection. Under ROLE-11 (#2324), route GPT work to
+independent Neon first, with Sol as fallback. Require a valid clean first
+review at the exact head. Only complex GPT code with Sol as the sole valid
+reviewer at that head needs a later clean high-effort Astra final from
+another reviewer. This applies to the compiler too. Other work needs an
+independent family. Only the lander merges to protected `main`.
 For owner-authored PRs follow the protected procedure in
 `skill/hgl-landing/SKILL.md`. Never send an ordinary Land ask for them.
 For ordinary PRs ask for one landing at a time. First verify every Land
