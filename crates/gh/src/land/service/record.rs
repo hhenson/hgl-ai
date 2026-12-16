@@ -194,8 +194,13 @@ impl Record {
         }
         self.owed = matches!(state, State::Refused | State::HeadMoved)
             && !self.notified.contains(&self.notice_digest());
-        self.save(bus).await?;
-        self.notify(s, bus, now).await
+        // Each early return in the lease holder can finish a record.
+        // Keep the checkpoint and Notes replay off its dispatch stack.
+        Box::pin(async {
+            self.save(bus).await?;
+            self.notify(s, bus, now).await
+        })
+        .await
     }
 
     fn notice_digest(&self) -> String {
