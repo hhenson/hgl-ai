@@ -373,14 +373,18 @@ fn scoped_evidence(
         let seq = item.seq;
         let note = &item.note;
         if let Some(r) = crate::gate::bound_receipt(owner, note, note.recipient == *controller) {
-            // Only clean reviews require this exact pair. Architect
-            // sign-offs retain their own head and verified carry rules.
+            // We read both review inboxes. Only the original clean review
+            // can establish the exact pair for an owner request. A forwarded
+            // copy cannot replace an expired or differently based original.
+            // Sign-offs retain their own head and verified carry rules.
             if let Some(t) = exact
                 && r.kind == ReceiptKind::Review
                 && r.pr == t.pr
                 && repo_key(&r.repo) == t.repo
                 && r.verdict == Verdict::Clean
-                && (r.head != t.head || r.main != t.main)
+                && (r.head != t.head
+                    || r.main != t.main
+                    || crate::state::forwarded_from(item.msg_id.as_deref()).is_some())
             {
                 continue;
             }

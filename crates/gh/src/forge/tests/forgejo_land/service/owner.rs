@@ -437,6 +437,54 @@ async fn registration_and_ordinary_land_cannot_authorize_owner_work() {
 }
 
 #[tokio::test]
+async fn owner_review_requires_the_original_to_cover_the_current_base() {
+    for current in [false, true] {
+        let (mut r, t) = Box::pin(Rig::owner_pr(false)).await;
+        r.s.coord_seat = Seat::new("coord").unwrap();
+        let registration = Box::pin(r.register(&t)).await;
+        r.protect(&t, "linux").await;
+        r.protect(&t, "macos").await;
+        let mut review = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
+        review.repo = t.repo.clone();
+        review.pr = t.pr;
+        review.head = t.head.clone();
+        review.main = if current {
+            t.main.clone()
+        } else {
+            "d".repeat(40)
+        };
+        review.family = t.family;
+        review.reviewer = Seat::new(SOL.0).unwrap();
+        review.model = SOL.1.into();
+        let mut note = Note::new(
+            review.reviewer.clone(),
+            r.s.coord_seat.clone(),
+            NoteKind::Receipt,
+            serde_json::to_string(&review).unwrap(),
+        );
+        note.repo = Some(t.repo.clone());
+        note.issue = t.pr;
+        note.head = Some(t.head.clone());
+        let original = r.b.send(&note).await.unwrap();
+        note.recipient = r.s.controller.clone();
+        review.main = t.main.clone();
+        note.body = serde_json::to_string(&review).unwrap();
+        r.b.send_with_id(&note, &crate::routing::routed_id(original.seq))
+            .await
+            .unwrap();
+        r.review(&t.head, ASTRA).await;
+        r.command(&t, Action::Request(registration)).await.unwrap();
+        Box::pin(r.round()).await;
+        if current {
+            r.assert_once_for(&[42, 7]).await;
+        } else {
+            r.untouched().await;
+            assert!(r.fx.repos.staged(7).is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn owner_request_refuses_stale_and_incomplete_evidence_before_staging() {
     for case in [
         "missing task",
