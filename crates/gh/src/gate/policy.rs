@@ -8,7 +8,7 @@ use regex::Regex;
 use super::{CheckRun, GateFailure, GateRules, VerdictResult, VerdictState, carry};
 
 mod neon;
-pub(crate) use neon::NeonFirst;
+pub(crate) use neon::VerifiedReviews;
 
 /// Incomplete comparisons establish neither a build skip nor a hosted relaxation.
 pub(crate) fn comparison_paths(
@@ -131,7 +131,6 @@ pub(crate) enum Model {
 }
 
 impl Model {
-    /// Recognition at the gate does not put Neon in the automatic GPT review pool.
     pub fn receipt(family: Family, model: &str) -> Option<Self> {
         if family == Family::Gemini {
             let version = model.strip_prefix("gemini-")?.strip_suffix("-neon")?;
@@ -150,8 +149,23 @@ impl Model {
         records.peek().is_some()
             && records.all(|r| {
                 r.role == hgl_ai_proto::Role::Reviewer
-                    && Self::parse(r.family, &r.model) == Some(self)
+                    && Self::receipt(r.family, &r.model) == Some(self)
+                    && (self != Self::Neon || r.runtime == hgl_ai_proto::Runtime::Agy)
             })
+    }
+
+    pub fn serves_stage(
+        self,
+        hosts: &[hgl_ai_proto::HostRecord],
+        seat: &hgl_ai_proto::Seat,
+    ) -> bool {
+        self.serves(hosts, seat)
+            && (self != Self::Astra
+                || hosts
+                    .iter()
+                    .flat_map(|h| &h.seats)
+                    .filter(|r| &r.seat == seat)
+                    .all(|r| matches!(r.effort.as_deref(), Some("high" | "xhigh"))))
     }
 
     pub fn parse(family: Family, model: &str) -> Option<Self> {
@@ -208,7 +222,7 @@ pub(crate) fn exclusions(authors: &[Family]) -> std::collections::BTreeSet<Famil
 }
 
 /// A missing or ambiguous task class cannot establish the exception.
-fn simple_label(labels: &[String]) -> bool {
+fn non_complex_label(labels: &[String]) -> bool {
     let mut classes = labels
         .iter()
         .filter_map(|label| {
@@ -216,7 +230,10 @@ fn simple_label(labels: &[String]) -> bool {
             key.eq_ignore_ascii_case("complexity").then_some(value)
         })
         .peekable();
-    classes.peek().is_some() && classes.all(|value| value.eq_ignore_ascii_case("simple"))
+    classes.peek().is_some()
+        && classes.all(|value| {
+            value.eq_ignore_ascii_case("simple") || value.eq_ignore_ascii_case("standard")
+        })
 }
 
 /// These failures apply beyond one pull request. Never treat one as missing evidence.
@@ -236,48 +253,23 @@ pub(crate) fn bound_task(issue: &crate::forge::IssueRef, task: &crate::forge::Ti
         && task.full_repo.eq_ignore_ascii_case(&issue.full_repo)
 }
 
-/// Use the bound task, never a class asserted in Ready prose. Only a complete
-/// comparison of this head can establish the size exception.
-pub(crate) async fn simple(
+/// Only the bound task can establish standard or simple work. A small
+/// change to a complex task still requires the complex review path.
+pub(crate) async fn non_complex(
     forge: &impl crate::forge::Forge,
     s: &crate::Settings,
     repo: &str,
-    pr: u64,
     tasks: &std::collections::BTreeSet<u64>,
-    main: Option<&str>,
-    head: &str,
 ) -> crate::Result<bool> {
-    if tasks.len() == 1 {
-        let issue = crate::forge::IssueRef::new(s.full(repo), *tasks.first().unwrap());
+    for &number in tasks {
+        let issue = crate::forge::IssueRef::new(s.full(repo), number);
         match forge.tier_issue(&issue).await {
-            Ok(Some(task)) if bound_task(&issue, &task) && simple_label(&task.labels) => {
-                return Ok(true);
-            }
+            Ok(Some(task)) if bound_task(&issue, &task) && non_complex_label(&task.labels) => {}
             Err(e) if stop_round(&e) => return Err(e),
-            _ => {}
+            _ => return Ok(false),
         }
     }
-    let limit = s.small_lines(repo);
-    if limit == 0 {
-        return Ok(false);
-    }
-    let base;
-    let main = match main {
-        Some(m) => m,
-        None => {
-            base = forge.main_head(repo).await?;
-            &base
-        }
-    };
-    let files = match forge.pull_diff_stats(repo, pr, main, head).await {
-        Ok(files) if !files.is_empty() => files,
-        Err(e) if stop_round(&e) => return Err(e),
-        _ => return Ok(false),
-    };
-    let (added, deleted) = files.iter().fold((0u64, 0u64), |(a, d), f| {
-        (a.saturating_add(f.additions), d.saturating_add(f.deletions))
-    });
-    Ok(hgl_ai_config::is_small(added, deleted, limit))
+    Ok(!tasks.is_empty())
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -286,14 +278,13 @@ pub(crate) enum Rule {
     Independent,
     Sol,
     Final,
-    Neon,
 }
 
 impl Rule {
-    pub fn for_authors(authors: &[Family], simple: bool) -> Self {
+    pub fn for_authors(authors: &[Family], non_complex: bool) -> Self {
         if !gpt(authors) {
             Self::Independent
-        } else if simple {
+        } else if non_complex {
             Self::Sol
         } else {
             Self::Final
@@ -358,30 +349,34 @@ pub(crate) struct Review {
     rule: Rule,
     first: bool,
     astra: bool,
+    independent_first: bool,
     clean: Option<(u64, usize)>,
     finding: Option<u64>,
 }
 
 impl Review {
     pub fn has_sol(self) -> bool {
-        self.first && self.rule != Rule::Neon
+        self.first
     }
 
     pub fn missing(self) -> Option<&'static str> {
         match self.rule {
             Rule::Independent => None,
-            Rule::Final if self.first => Some("need a clean Astra final after Sol at this head"),
-            Rule::Neon if self.first => {
-                Some("need a clean high-effort Astra final after Neon at this head")
+            Rule::Final if self.first => {
+                Some("need a clean high-effort Astra final after Sol at this head")
             }
-            Rule::Neon => Some("need a clean owner-authorized Neon review at this head"),
-            Rule::Sol | Rule::Final => Some("need a clean Sol review at this head"),
+            Rule::Sol | Rule::Final => {
+                Some("need a clean Neon or fallback Sol review at this head")
+            }
         }
     }
 
     pub fn sol_only(self) -> Option<usize> {
         self.clean().filter(|_| {
-            self.rule == Rule::Sol && !self.astra && self.verdict() == Some(Verdict::Clean)
+            self.rule == Rule::Sol
+                && !self.independent_first
+                && !self.astra
+                && self.verdict() == Some(Verdict::Clean)
         })
     }
 
@@ -408,6 +403,7 @@ impl Review {
 struct Rounds<'a> {
     review: Review,
     first_finding: Option<u64>,
+    neon: Option<(u64, usize)>,
     first: Vec<(u64, usize, &'a str)>,
     astra: Vec<(u64, usize, &'a str)>,
 }
@@ -415,20 +411,16 @@ struct Rounds<'a> {
 #[derive(Default)]
 pub(crate) struct Reviews<'a> {
     rule: Rule,
-    neon: Option<&'a NeonFirst>,
+    verified: Option<&'a VerifiedReviews>,
     by_head: BTreeMap<&'a str, Rounds<'a>>,
 }
 
 impl<'a> Reviews<'a> {
-    pub fn for_pull(rule: Rule, neon: Option<&'a NeonFirst>) -> Self {
-        if rule != Rule::Independent && neon.is_some() {
-            Self {
-                rule: Rule::Neon,
-                neon,
-                ..Self::default()
-            }
-        } else {
-            Self::new(rule)
+    pub fn for_pull(rule: Rule, verified: Option<&'a VerifiedReviews>) -> Self {
+        Self {
+            rule,
+            verified,
+            ..Self::default()
         }
     }
 
@@ -446,20 +438,16 @@ impl<'a> Reviews<'a> {
         index: usize,
         verdict: Verdict,
         eligible: bool,
-        (family, model, reviewer): (Family, &str, &'a str),
+        (family, model, reviewer, base): (Family, &str, &'a str, Option<&str>),
     ) {
+        let kind = Model::receipt(family, model);
         let eligible = eligible
-            && self
-                .neon
-                .is_none_or(|n| n.eligible(head, seq, reviewer, family, model));
-        self.record(
-            head,
-            seq,
-            index,
-            verdict,
-            eligible,
-            (Model::receipt(family, model), reviewer),
-        );
+            && (self.rule == Rule::Independent
+                || !matches!(kind, Some(Model::Neon | Model::Astra))
+                || self
+                    .verified
+                    .is_some_and(|proof| proof.eligible(head, seq, reviewer, family, model, base)));
+        self.record(head, seq, index, verdict, eligible, (kind, reviewer));
     }
 
     pub fn record(
@@ -473,20 +461,16 @@ impl<'a> Reviews<'a> {
     ) {
         let r = self.by_head.entry(head).or_default();
         let at = Some((seq, index));
-        let first = if self.rule == Rule::Neon {
-            Model::Neon
-        } else {
-            Model::Sol
-        };
         if verdict == Verdict::Findings {
             r.review.finding = r.review.finding.max(Some(seq));
-            if model == Some(first) || model == Some(Model::Sol) {
+            if matches!(model, Some(Model::Neon | Model::Sol)) {
                 r.first_finding = r.first_finding.max(Some(seq));
             }
         } else if eligible {
             match (self.rule, model) {
                 (Rule::Independent, _) => r.review.clean = r.review.clean.max(at),
-                (_, Some(m)) if m == first => r.first.push((seq, index, reviewer)),
+                (_, Some(Model::Neon)) => r.neon = r.neon.max(at),
+                (_, Some(Model::Sol)) => r.first.push((seq, index, reviewer)),
                 (_, Some(Model::Astra)) => r.astra.push((seq, index, reviewer)),
                 _ => {}
             }
@@ -529,13 +513,23 @@ impl<'a> Reviews<'a> {
         r.clean = match self.rule {
             Rule::Independent => r.clean,
             Rule::Sol => first.map(|&(seq, i, _)| (seq, i)).max(),
-            Rule::Final | Rule::Neon => rounds
+            Rule::Final => rounds
                 .astra
                 .iter()
                 .filter(|(seq, _, seat)| self.follows_first(head, *seq, seat))
                 .map(|&(seq, i, _)| (seq, i))
                 .max(),
         };
+        // Prefer an independent first review. A later finding must still
+        // be answered, even when a Sol round was completed earlier.
+        if let Some(neon) = rounds.neon
+            && rounds.first_finding.is_none_or(|seq| seq < neon.0)
+            && r.finding.is_none_or(|seq| seq < neon.0)
+        {
+            r.clean = Some(neon);
+            r.first = false;
+            r.independent_first = true;
+        }
         r
     }
 

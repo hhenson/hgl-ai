@@ -67,6 +67,9 @@ impl Rig {
             &[SOL, ASTRA].map(|(seat, model)| (seat, "reviewer", "gpt", model)),
         )
         .await;
+        let mut host = b.hosts().await.unwrap().pop().unwrap();
+        host.seats[1].effort = Some("high".into());
+        b.host_put(&host).await.unwrap();
         let seat = connect(&worker).await;
         let lander = connect(&landing).await;
         let mut s = settings();
@@ -97,6 +100,8 @@ impl Rig {
         s.landing_mirrors
             .insert(repo.into(), fx.repos.mirror.display().to_string());
         let g = s.gates.entry(repo.into()).or_default();
+        g.reviewer_keys
+            .insert(ASTRA.0.into(), b.nkey_public().unwrap());
         g.lander_serves = true;
         g.verdicts = vec!["linux".into()];
         let recipe = format!("repo = '{repo}'\n[[step]]\nname = 'test'\nrun = 'true'\n");
@@ -162,6 +167,11 @@ impl Rig {
         note.repo = Some(self.fx.repo.into());
         note.issue = pr;
         note.head = Some(head.into());
+        if seat == ASTRA.0 {
+            note.receipt_identity =
+                Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
+            note.receipt_effort = Some("high".into());
+        }
         self.b.send(&note).await.unwrap();
     }
 
@@ -1394,16 +1404,16 @@ async fn retained_head_move_waits_for_both_mains_without_repairing_either() {
 }
 
 async fn changed_open_pull_without_checkpoints() -> (Rig, String, String, String) {
-    use crate::land::check::dispatch_fixture::BEFORE_HOLDS;
+    use crate::land::check::dispatch_fixture::AFTER_REVIEW_CHECKS;
     let r = Rig::new().await;
     r.receipt(&r.head).await;
     r.ask().await;
     let (stream, seq) = r.b.notes_tail().await.unwrap();
     let key = format!("{}{stream}.{seq}", hgl_ai_proto::LANDER_ASK_PREFIX);
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
-    let mut pass = Box::pin(BEFORE_HOLDS.scope(barrier.clone(), r.round()));
+    let mut pass = Box::pin(AFTER_REVIEW_CHECKS.scope(barrier.clone(), r.round()));
     tokio::select! {
-        _ = &mut pass => panic!("no final hold read"),
+        _ = &mut pass => panic!("no final review read"),
         _ = barrier.wait() => {}
     }
     // Change the head after confirmation. Both pushes finish, but Forgejo
@@ -1475,15 +1485,15 @@ async fn changed_open_pull_waits_for_primary_to_confirm_the_mirrored_landing() {
 
 #[tokio::test]
 async fn post_push_head_move_survives_restart_and_reports_reopening_once() {
-    use crate::land::check::dispatch_fixture::BEFORE_HOLDS;
+    use crate::land::check::dispatch_fixture::AFTER_REVIEW_CHECKS;
     for (shown, before_save) in [(false, false), (false, true), (true, false), (true, true)] {
         let r = Rig::new().await;
         r.receipt(&r.head).await;
         r.ask().await;
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let mut pass = Box::pin(BEFORE_HOLDS.scope(barrier.clone(), r.round()));
+        let mut pass = Box::pin(AFTER_REVIEW_CHECKS.scope(barrier.clone(), r.round()));
         tokio::select! {
-            _ = &mut pass => panic!("no final hold read"),
+            _ = &mut pass => panic!("no final review read"),
             _ = barrier.wait() => {}
         }
         if shown {

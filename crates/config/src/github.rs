@@ -183,21 +183,6 @@ impl HostedChecks {
     }
 }
 
-/// Reviewed interpretation of one console ruling for one Gemini Neon first round.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NeonFirst {
-    pub pr: u64,
-    pub head: String,
-    pub model: String,
-    pub reviewer: String,
-    pub receipt_seq: u64,
-    /// Trusted reviewer seat to public signing NKey for the two review rounds.
-    pub reviewer_keys: BTreeMap<String, String>,
-    pub thread: String,
-    pub owner_answer: String,
-}
-
 /// Gate settings of one repository: `[github.gate.<repo>]`. A repository not listed has
 /// the defaults ([`RepoGate::default`]): a review receipt is required.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,8 +191,9 @@ pub struct RepoGate {
     /// Require the review receipts in docs/roles.md ROLE-11 (PROTO-19). Default `true`.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub review_receipt: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub neon_first: Option<NeonFirst>,
+    /// Public reviewer keys for hubs without authenticated sender intake.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reviewer_keys: BTreeMap<String, String>,
     /// Reserved for GPT waivers. Enabling requires the batch review implementation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gpt_review_waiver: bool,
@@ -362,7 +348,7 @@ impl Default for RepoGate {
     fn default() -> Self {
         RepoGate {
             review_receipt: true,
-            neon_first: None,
+            reviewer_keys: BTreeMap::new(),
             gpt_review_waiver: false,
             carry_same_patch: true,
             owner_bar: false,
@@ -686,6 +672,18 @@ pub fn validate_gates(
             ));
         }
         // hgl-ai#2062 part 2 must account for every waived landing before opt-in.
+        let mut public_keys = std::collections::BTreeSet::new();
+        for (seat, key) in &gate.reviewer_keys {
+            if Seat::new(seat).is_err()
+                || !public_keys.insert(key)
+                || !nkeys::KeyPair::from_public_key(key)
+                    .is_ok_and(|k| k.key_pair_type() == nkeys::KeyPairType::User)
+            {
+                return Err(format!(
+                    "github.gate.{repo}.reviewer_keys requires a distinct public user NKey per reviewer"
+                ));
+            }
+        }
         if gate.gpt_review_waiver {
             return Err(format!(
                 "github.gate.{repo}.gpt_review_waiver requires batch review support, unavailable in this binary"
@@ -743,6 +741,31 @@ pub fn validate_pins(pins: &[Pin]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reviewer_keys_bind_unique_public_users_to_seats() {
+        let mut gates =
+            std::collections::BTreeMap::from([("alpha".to_string(), super::RepoGate::default())]);
+        let key = nkeys::KeyPair::new_user().public_key();
+        gates
+            .get_mut("alpha")
+            .unwrap()
+            .reviewer_keys
+            .insert("r1".into(), key.clone());
+        assert!(super::validate_gates(&gates, &[]).is_ok());
+        for invalid in [
+            key,
+            "bad".to_string(),
+            nkeys::KeyPair::new_account().public_key(),
+        ] {
+            gates
+                .get_mut("alpha")
+                .unwrap()
+                .reviewer_keys
+                .insert("r2".into(), invalid);
+            assert!(super::validate_gates(&gates, &[]).is_err());
+        }
+    }
+
     use super::*;
 
     /// hgl-ai#1741: the gate's builds start at Ready unless a repository says otherwise,

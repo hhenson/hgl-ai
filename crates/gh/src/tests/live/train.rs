@@ -8608,7 +8608,7 @@ async fn offline_reviewer_author_merged_car_across_compatible_advance_hands_off_
 }
 
 #[tokio::test]
-async fn moved_gpt_car_requests_full_sol_even_with_a_legacy_clean() {
+async fn moved_gpt_car_requests_neon_with_sol_fallback_even_with_a_legacy_clean() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
@@ -8641,11 +8641,11 @@ async fn moved_gpt_car_requests_full_sol_even_with_a_legacy_clean() {
         .await
         .unwrap()
         .0;
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.note.head.as_deref() == Some(&head)
-                && n.note.body.contains("Full Sol review"))
-    );
+    assert!(notes.iter().any(|n| {
+        n.note.head.as_deref() == Some(&head)
+            && n.note
+                .body
+                .contains("Prefer AGY Neon, with Sol as fallback")
+    }));
     lock.release().await;
 }

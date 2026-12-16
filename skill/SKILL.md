@@ -235,8 +235,9 @@ turn's transcript. On a `tick` when the runbook's status cadence says a
 report is due (tick step 7), and after a landing, a release, a blocked seat
 or a gate failing twice, post a terse status report: landed, in flight,
 blocked, backlog changes. Judge each receipt at its exact head on the
-current `main`. Follow ROLE-11. GPT-only work needs clean Sol at this head,
-then clean Astra unless the task is simple or the diff small. Other work
+current `main`. Follow ROLE-11. GPT-only work uses independent AGY Neon first,
+with Sol as fallback. Only complex GPT work reviewed solely by Sol needs a
+later high-effort Astra final from another seat at this head. Other work
 needs an independent family. The forge's `main` is
 protected and only the operator, as the lander, merges. Ask for one landing at a time
 only after every Land prerequisite in `skill/controller-runbook.md` tick step 9 holds at

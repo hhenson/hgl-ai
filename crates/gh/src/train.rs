@@ -3085,9 +3085,37 @@ pub async fn request_review<G: crate::exec::Gh>(
         let sol = |r: &crate::gate::SeenReceipt| {
             Model::parse(r.receipt.family, &r.receipt.model) == Some(Model::Sol)
         };
+        let verified = if gpt {
+            Box::pin(policy::VerifiedReviews::read(
+                bus,
+                settings,
+                repo,
+                car.pr,
+                &car.head,
+                receipts
+                    .iter()
+                    .filter(|r| {
+                        r.receipt.head == car.head
+                            && r.receipt.family == hgl_ai_proto::Family::Gemini
+                    })
+                    .map(|r| (r.source_seq, r.sender.as_str())),
+            ))
+            .await?
+        } else {
+            None
+        };
         let mut routed = receipts.iter().any(|r| {
             r.receipt.head == car.head
-                && (!gpt || sol(r))
+                && (!gpt
+                    || sol(r)
+                    || verified.as_ref().is_some_and(|v| {
+                        v.stage(
+                            r.source_seq,
+                            &r.receipt.reviewer,
+                            Model::Neon,
+                            r.receipt.review_base.as_ref(),
+                        )
+                    }))
                 && r.sender == r.receipt.reviewer.as_str()
                 && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
         });
@@ -3099,7 +3127,9 @@ pub async fn request_review<G: crate::exec::Gh>(
                     && n.issue == car.pr
                     && n.head.as_deref() == Some(car.head.as_str())
                     && ((n.kind == Kind::Review
-                        && (!gpt || Model::Sol.serves(&hosts, &n.recipient))
+                        && (!gpt
+                            || Model::Neon.serves(&hosts, &n.recipient)
+                            || Model::Sol.serves(&hosts, &n.recipient))
                         && (n.sender == settings.controller || n.sender == settings.coord_seat))
                         || (n.kind == Kind::Note
                             && n.sender == settings.controller
@@ -3124,20 +3154,22 @@ pub async fn request_review<G: crate::exec::Gh>(
                 && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
         });
         let (recipient, kind, body) = if gpt {
-            // Only reuse a live Sol seat in a flat automatic pool. Hand
+            // Prefer the prior Neon reviewer over Sol in a flat automatic pool. Hand
             // tiered and manual routes to the controller for a fresh choice.
-            let prior = receipts.iter().rev().find(|r| {
-                let seat = &r.receipt.reviewer;
-                r.receipt.head == car.own
-                    && sol(r)
-                    && r.receipt.verdict == Verdict::Clean
-                    && Model::Sol.serves(&hosts, seat)
-                    && !hgl_ai_proto::HostRecord::sleeping_seat(&hosts, seat)
-                    && settings.review_pools.get(repo).is_some_and(|pool| {
-                        pool.automatic(repo, &settings.spec_repos)
-                            && !pool.has_tiers()
-                            && pool.seats.contains(seat)
-                    })
+            let prior = [Model::Neon, Model::Sol].into_iter().find_map(|model| {
+                receipts.iter().rev().find(|r| {
+                    let seat = &r.receipt.reviewer;
+                    r.receipt.head == car.own
+                        && Model::receipt(r.receipt.family, &r.receipt.model) == Some(model)
+                        && r.receipt.verdict == Verdict::Clean
+                        && model.serves(&hosts, seat)
+                        && !hgl_ai_proto::HostRecord::sleeping_seat(&hosts, seat)
+                        && settings.review_pools.get(repo).is_some_and(|pool| {
+                            pool.automatic(repo, &settings.spec_repos)
+                                && !pool.has_tiers()
+                                && pool.seats.contains(seat)
+                        })
+                })
             });
             let (to, kind, action) = match prior {
                 Some(r) => (r.receipt.reviewer.clone(), Kind::Review, "Review"),
@@ -3147,7 +3179,7 @@ pub async fn request_review<G: crate::exec::Gh>(
                 to,
                 kind,
                 format!(
-                    "[{}] {action}: {repo}#{} at {}\n\nFull Sol review at the new head. Follow ROLE-11 for the Astra final unless simple or small.\n",
+                    "[{}] {action}: {repo}#{} at {}\n\nFull review at the new head. Prefer AGY Neon, with Sol as fallback. Only complex Sol-only work needs a high-effort Astra final.\n",
                     settings.controller_runtime, car.pr, car.head
                 ),
             )

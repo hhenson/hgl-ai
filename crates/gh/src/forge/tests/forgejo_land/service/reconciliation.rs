@@ -272,12 +272,12 @@ fn retarget(r: &Rig) {
 
 #[tokio::test]
 async fn retargeted_replacement_after_dispatch_does_not_block_the_checkpoint() {
-    use crate::land::check::dispatch_fixture::BEFORE_HOLDS;
+    use crate::land::check::dispatch_fixture::AFTER_REVIEW_CHECKS;
     let r = Rig::new().await;
     r.receipt(&r.head).await;
     r.ask().await;
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
-    let mut pass = Box::pin(BEFORE_HOLDS.scope(barrier.clone(), r.round()));
+    let mut pass = Box::pin(AFTER_REVIEW_CHECKS.scope(barrier.clone(), r.round()));
     tokio::select! {
         _ = &mut pass => panic!("missed dispatch"),
         _ = barrier.wait() => {}

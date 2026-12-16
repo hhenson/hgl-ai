@@ -1235,7 +1235,7 @@ note = "console phases"
             "  - class simple, work docs, 22:00-06:00 Asia/Dubai: seats w2; models m-light (off-peak metered)",
             "- Worker pool: w1, w2; free below 1 active task; excluded w3.",
             "  - demo: tier1 r1; fallback r2",
-            "then clean Astra unless simple or small. Other work needs an independent family",
+            "Only complex GPT work reviewed solely by Sol requires a later high-effort Astra final",
             "owner bar, also excluding the signing architect's family: spec",
             "no receipt required: notes",
             "routed by hand: spec",
@@ -1287,7 +1287,7 @@ note = "console phases"
         );
         for needle in [
             "rotate the custom vault",
-            "- ROLE-11 requires clean Sol at the current head for GPT-only work",
+            "- ROLE-11 uses independent AGY Neon first at each head for GPT-only work",
             "owner bar, also excluding the signing architect's family: spec",
             "- Open-PR caps: demo 4",
             "- Reviewer pools:",
@@ -1438,8 +1438,8 @@ note = "console phases"
             "one whose action is `escalate`, or from a seat whose bridge bypasses the coordinator",
             "a hand-written Ready comment",
             "Read the forge only for a fact the hub lacks, at most once per fact per turn",
-            "get Sol (r22, r23) first at each head",
-            "require a later clean Astra final",
+            "get independent AGY Neon first at each head",
+            "needs a later clean high-effort Astra final",
             "one Astra wide review per five Sol-only landings per repo",
             "Other authors require an independent family",
             "prepare the owner's exact force-merge command",

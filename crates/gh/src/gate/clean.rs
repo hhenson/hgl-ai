@@ -59,19 +59,10 @@ impl<'a> Reviews<'a> {
             )));
         }
         let simple = super::policy::gpt(&authors.families)
-            && super::policy::simple(
-                forge,
-                self.settings,
-                self.repo,
-                pr.number,
-                &authors.tasks,
-                Some(main),
-                &pr.head,
-            )
-            .await?;
+            && super::policy::non_complex(forge, self.settings, self.repo, &authors.tasks).await?;
         let rule = super::policy::Rule::for_authors(&authors.families, simple);
-        let neon = if super::policy::gpt(&authors.families) {
-            super::policy::NeonFirst::read(
+        let verified = if super::policy::gpt(&authors.families) {
+            super::policy::VerifiedReviews::read(
                 self.bus,
                 self.settings,
                 self.repo,
@@ -110,7 +101,7 @@ impl<'a> Reviews<'a> {
         }
         let bases = check::bases_on_main(git, main, ev).await;
         let mut evidence;
-        let ev = if neon.is_some() {
+        let ev = if !authors.seats.is_empty() {
             evidence = ev.clone();
             evidence
                 .reviews
@@ -119,6 +110,6 @@ impl<'a> Reviews<'a> {
         } else {
             ev
         };
-        Ok(check::clean_at(ev, &pr.head, &excluded, &bases, rule, neon.as_ref()).is_some())
+        Ok(check::clean_at(ev, &pr.head, &excluded, &bases, rule, verified.as_ref()).is_some())
     }
 }

@@ -1,47 +1,15 @@
 //! The sole lander's real report and dispatch, against isolated Git and JetStream.
 use super::*;
 use crate::land::check::{self, Status};
-use hgl_ai_config::github::NeonFirst;
 use hgl_ai_proto::{Family, Role as SeatRole, Verdict};
 
-const THREAD: &str = "q-1234abcd";
 const MODEL: &str = "gemini-4-neon";
 
-fn option(seq: u64) -> String {
-    format!(
-        "Authorize authenticated r3 Neon receipt {seq} for this exact head, retaining high-effort Astra and all three exact platform gates."
-    )
-}
-
-fn grant(r: &Rig, seq: u64) -> NeonFirst {
-    NeonFirst {
-        pr: 7,
-        head: r.head.clone(),
-        model: MODEL.into(),
-        reviewer: "r3".into(),
-        receipt_seq: seq,
-        reviewer_keys: BTreeMap::from([
-            ("r3".into(), r.seat.nkey_public().unwrap()),
-            (ASTRA.0.into(), r.b.nkey_public().unwrap()),
-        ]),
-        thread: THREAD.into(),
-        owner_answer: format!(
-            "accept a: {} (note: repeat this process for other reviews)",
-            option(seq)
-        ),
-    }
-}
-
-async fn owner_record(r: &Rig, seq: u64) {
-    let thread = json!({
-        "id": THREAD, "kind": "question", "state": "answered", "issue": "alpha#7",
-        "title": "First review", "seat": r.s.controller, "seq": 2,
-        "context": format!("The corrected alpha #7 head is {} on live main {}. An earlier ruling names a superseded receipt.", r.head, r.fx.repos.base),
-        "suggested": "a", "options": [{"label":"a","line":option(seq)},{"label":"b","line":"Keep Sol"}],
-        "created_at": "20261201T000000Z", "updated_at": "20261201T000100Z",
-        "answer": {"choice":"accept","option":"a","user":"console:test","note":"repeat this process for other reviews ","at":"20261201T000100Z"}
-    });
-    r.b.thread_put(THREAD, &thread, 0).await.unwrap();
+fn trust_reviewers(r: &mut Rig) {
+    r.s.gates.get_mut("alpha").unwrap().reviewer_keys = BTreeMap::from([
+        ("r3".into(), r.seat.nkey_public().unwrap()),
+        (ASTRA.0.into(), r.b.nkey_public().unwrap()),
+    ]);
 }
 
 async fn reviewers(r: &Rig, effort: &str) {
@@ -65,9 +33,8 @@ async fn neon(r: &Rig, verdict: Verdict) -> u64 {
 
 async fn approved_first(r: &mut Rig) {
     reviewers(r, "high").await;
-    let seq = neon(r, Verdict::Clean).await;
-    owner_record(r, seq).await;
-    r.s.gates.get_mut("alpha").unwrap().neon_first = Some(grant(r, seq));
+    trust_reviewers(r);
+    neon(r, Verdict::Clean).await;
 }
 
 async fn review_round(
@@ -140,71 +107,91 @@ async fn report(r: &Rig) -> check::Report {
 }
 
 #[tokio::test]
-async fn neon_first_requires_the_reviewed_head_and_console_answer_at_both_gates() {
+async fn neon_alone_lands_only_with_the_original_reviewers_signature() {
     let mut r = Rig::new().await;
     reviewers(&r, "high").await;
     let seq = neon(&r, Verdict::Clean).await;
-    review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "final").await;
     r.ask().await;
-    let authorized = grant(&r, seq);
-    r.s.gates.get_mut("alpha").unwrap().neon_first = Some(authorized.clone());
-    assert!(report(&r).await.lines[1].record.contains("Sol"));
-    owner_record(&r, seq).await;
-    let mut wrong_key = authorized.clone();
-    wrong_key
-        .reviewer_keys
-        .insert("r3".into(), r.lander.nkey_public().unwrap());
-    for invalid in [
-        Some(wrong_key),
-        None,
-        Some(NeonFirst {
-            pr: 8,
-            ..authorized.clone()
-        }),
-        Some(NeonFirst {
-            receipt_seq: seq + 1,
-            ..authorized.clone()
-        }),
-        Some(NeonFirst {
-            reviewer: "r4".into(),
-            ..authorized.clone()
-        }),
-        Some(NeonFirst {
-            head: r.fx.repos.base.clone(),
-            ..authorized.clone()
-        }),
-        Some(NeonFirst {
-            owner_answer: "Neon".into(),
-            ..authorized.clone()
-        }),
-        Some(NeonFirst {
-            model: "gemini-4-carbon".into(),
-            ..authorized.clone()
-        }),
-    ] {
-        r.s.gates.get_mut("alpha").unwrap().neon_first = invalid;
+    for key in [None, r.lander.nkey_public()] {
+        if let Some(key) = key {
+            r.s.gates
+                .get_mut("alpha")
+                .unwrap()
+                .reviewer_keys
+                .insert("r3".into(), key);
+        }
         let read = report(&r).await;
         assert_eq!(read.lines[1].status, Status::Missing, "{}", read.text());
-        assert!(read.lines[1].record.contains("Sol"));
+        r.round().await;
+        assert_eq!(r.fx.repos.main(), r.fx.repos.base);
     }
-    r.s.gates.get_mut("alpha").unwrap().neon_first = Some(authorized);
+    trust_reviewers(&mut r);
     let read = report(&r).await;
     assert_eq!(read.lines[1].status, Status::Holds, "{}", read.text());
-    assert!(read.lines[1].record.contains(THREAD));
     assert!(
         read.lines[1]
             .record
-            .contains(&format!("Neon first from r3 seq {seq}"))
+            .contains(&format!("r3 (gemini) seq {seq}")),
+        "{}",
+        read.text()
     );
-    assert!(read.lines[1].record.contains("clean receipt from r2"));
     r.round().await;
     r.assert_once().await;
 }
 
 #[tokio::test]
+async fn neon_original_requires_the_matching_pull_head_identity_and_model() {
+    use crate::gate::policy::VerifiedReviews;
+    let mut r = Box::pin(Rig::new()).await;
+    reviewers(&r, "high").await;
+    trust_reviewers(&mut r);
+    let seq = neon(&r, Verdict::Clean).await;
+    for (repo, pr, head, reviewer, expected) in [
+        ("alpha", 7, &r.head, "r3", true),
+        ("alpha", 8, &r.head, "r3", false),
+        ("alpha", 7, &r.fx.repos.base, "r3", false),
+        ("alpha", 7, &r.head, "r2", false),
+        ("beta", 7, &r.head, "r3", false),
+    ] {
+        let proof = VerifiedReviews::read(
+            &r.lander,
+            &r.s,
+            repo,
+            pr,
+            head,
+            [(seq, reviewer)].into_iter(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(proof.is_some(), expected);
+    }
+    for (role, model) in [
+        (SeatRole::Implementor, MODEL),
+        (SeatRole::Reviewer, "gemini-4-carbon"),
+    ] {
+        let mut note = review_note(&r, ("r3", MODEL), Family::Gemini, Verdict::Clean, model);
+        note.receipt_identity = Some((role, "gemini".into(), model.into()));
+        let seq = r.seat.send(&note).await.unwrap().seq;
+        assert!(
+            VerifiedReviews::read(
+                &r.lander,
+                &r.s,
+                "alpha",
+                7,
+                &r.head,
+                [(seq, "r3")].into_iter()
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+    }
+}
+
+#[tokio::test]
 async fn neon_unsigned_original_with_matching_live_reviewer_is_refused() {
     let mut r = Box::pin(Rig::new()).await;
-    let mut config = grant(&r, 1);
+    trust_reviewers(&mut r);
     let hub = crate::live_tests::hub().unwrap();
     r.b = crate::live_tests::bus(&hub).await;
     r.lander = Bus::connect_url(&hub.url, None).await.unwrap();
@@ -220,14 +207,7 @@ async fn neon_unsigned_original_with_matching_live_reviewer_is_refused() {
         Verdict::Clean,
         "unsigned",
     );
-    let seq = r.b.send(&note).await.unwrap().seq;
-    owner_record(&r, seq).await;
-    config.receipt_seq = seq;
-    config.owner_answer = format!(
-        "accept a: {} (note: repeat this process for other reviews)",
-        option(seq)
-    );
-    r.s.gates.get_mut("alpha").unwrap().neon_first = Some(config);
+    r.b.send(&note).await.unwrap();
     let read = report(&r).await;
     assert!(read.lines[1].record.contains("Sol"), "{}", read.text());
 }
@@ -241,8 +221,7 @@ async fn neon_routed_copy_cannot_claim_an_unrelated_approved_sequence() {
     r.b.send_with_id(&copy, &format!("coord-routing-{seq}"))
         .await
         .unwrap();
-    owner_record(&r, seq).await;
-    r.s.gates.get_mut("alpha").unwrap().neon_first = Some(grant(&r, seq));
+    trust_reviewers(&mut r);
     review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "final").await;
     let read = report(&r).await;
     assert_eq!(read.lines[1].status, Status::Missing, "{}", read.text());
@@ -250,30 +229,31 @@ async fn neon_routed_copy_cannot_claim_an_unrelated_approved_sequence() {
 }
 
 #[tokio::test]
-async fn neon_dispatch_rechecks_the_ruling_reviewer_bindings_and_contributors() {
+async fn neon_dispatch_rechecks_reviewer_bindings_and_contributors() {
     use crate::land::check::dispatch_fixture::{
-        AFTER_DISPATCH_READS, AFTER_START_PUSH, NEON_EVIDENCE_COMPLETE, NEON_GUARD_COMPLETE,
+        AFTER_DISPATCH_READS, AFTER_REVIEW_CHECKS, AFTER_START_PUSH, REVIEW_GUARD_COMPLETE,
     };
     use std::sync::Arc;
     use tokio::sync::Barrier;
 
     for (point, change) in [
-        (&NEON_EVIDENCE_COMPLETE, "global hold"),
-        (&NEON_EVIDENCE_COMPLETE, "mode"),
-        (&NEON_EVIDENCE_COMPLETE, "hold"),
-        (&NEON_EVIDENCE_COMPLETE, "findings"),
-        (&NEON_GUARD_COMPLETE, "thread"),
-        (&NEON_GUARD_COMPLETE, "label"),
-        (&NEON_GUARD_COMPLETE, "answer"),
-        (&NEON_GUARD_COMPLETE, "effort"),
-        (&NEON_GUARD_COMPLETE, "neon role"),
-        (&NEON_GUARD_COMPLETE, "findings"),
-        (&NEON_GUARD_COMPLETE, "global hold"),
-        (&NEON_GUARD_COMPLETE, "hold"),
-        (&NEON_GUARD_COMPLETE, "mode"),
-        (&NEON_GUARD_COMPLETE, "verdict"),
-        (&NEON_GUARD_COMPLETE, ASTRA.0),
-        (&NEON_GUARD_COMPLETE, "r3"),
+        (&AFTER_REVIEW_CHECKS, "global hold"),
+        (&AFTER_REVIEW_CHECKS, "mode"),
+        (&AFTER_REVIEW_CHECKS, "hold"),
+        (&AFTER_REVIEW_CHECKS, "findings"),
+        (&REVIEW_GUARD_COMPLETE, "thread"),
+        (&REVIEW_GUARD_COMPLETE, "label"),
+        (&REVIEW_GUARD_COMPLETE, "neon role"),
+        (&REVIEW_GUARD_COMPLETE, "effort"),
+        (&REVIEW_GUARD_COMPLETE, "sol role"),
+        (&REVIEW_GUARD_COMPLETE, ASTRA.0),
+        (&REVIEW_GUARD_COMPLETE, "runtime"),
+        (&REVIEW_GUARD_COMPLETE, "findings"),
+        (&REVIEW_GUARD_COMPLETE, "global hold"),
+        (&REVIEW_GUARD_COMPLETE, "hold"),
+        (&REVIEW_GUARD_COMPLETE, "mode"),
+        (&REVIEW_GUARD_COMPLETE, "verdict"),
+        (&REVIEW_GUARD_COMPLETE, "r3"),
         (&AFTER_START_PUSH, "verdict"),
         (&AFTER_START_PUSH, "thread"),
         (&AFTER_DISPATCH_READS, "hold"),
@@ -282,16 +262,14 @@ async fn neon_dispatch_rechecks_the_ruling_reviewer_bindings_and_contributors() 
         (&AFTER_DISPATCH_READS, "neon role"),
         (&AFTER_DISPATCH_READS, "verdict"),
         (&AFTER_DISPATCH_READS, "thread"),
-        (&AFTER_START_PUSH, "answer"),
-        (&AFTER_START_PUSH, "effort"),
-        (&AFTER_DISPATCH_READS, "answer"),
-        (&AFTER_DISPATCH_READS, "effort"),
-        (&AFTER_DISPATCH_READS, ASTRA.0),
         (&AFTER_DISPATCH_READS, "r3"),
     ] {
         let mut r = Box::pin(Rig::new()).await;
-        approved_first(&mut r).await;
-        review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "final").await;
+        if matches!(change, "effort" | "sol role") || change == ASTRA.0 {
+            r.receipt(&r.head).await;
+        } else {
+            approved_first(&mut r).await;
+        }
         r.ask().await;
         let barrier = Arc::new(Barrier::new(2));
         let mut pass = Box::pin(point.scope(barrier.clone(), r.round()));
@@ -313,16 +291,18 @@ async fn neon_dispatch_rechecks_the_ruling_reviewer_bindings_and_contributors() 
             r.fx.fake.set(|s| s.set_labels(7, &["hold"]));
         } else if change == "mode" {
             r.b.state_put("mode", "drain").await.unwrap();
-        } else if change == "neon role" {
+        } else if change == "effort" || change == "runtime" {
+            let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+            if change == "effort" {
+                host.seats[1].effort = Some("low".into());
+            } else {
+                host.seats[0].runtime = hgl_ai_proto::Runtime::Codex;
+            }
+            r.b.host_put(&host).await.unwrap();
+        } else if matches!(change, "neon role" | "sol role") {
             let mut host = r.b.hosts().await.unwrap().pop().unwrap();
             host.seats[0].role = SeatRole::Implementor;
             r.b.host_put(&host).await.unwrap();
-        } else if change == "answer" {
-            let (mut thread, rev) = r.b.thread_get::<Value>(THREAD).await.unwrap().unwrap();
-            thread["answer"]["note"] = "Do not use Neon".into();
-            r.b.thread_put(THREAD, &thread, rev).await.unwrap();
-        } else if change == "effort" {
-            reviewers(&r, "low").await;
         } else {
             // A coordinator round can add a reviewer to the task ledger
             // without a new note or any change to the author families.
@@ -349,10 +329,10 @@ async fn neon_dispatch_rechecks_the_ruling_reviewer_bindings_and_contributors() 
 }
 
 #[tokio::test]
-async fn neon_findings_require_new_authorization_even_for_the_same_reviewer_and_head() {
+async fn neon_findings_require_a_new_clean_first_review() {
     let mut r = Rig::new().await;
     approved_first(&mut r).await;
-    assert!(report(&r).await.lines[1].record.contains("Astra final"));
+    assert_eq!(report(&r).await.lines[1].status, Status::Holds);
     neon(&r, Verdict::Findings).await;
     review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "final").await;
     let read = report(&r).await;
@@ -367,17 +347,12 @@ async fn neon_findings_require_new_authorization_even_for_the_same_reviewer_and_
         "finding resolved",
     )
     .await;
-    review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "later final").await;
     let read = report(&r).await;
-    assert_eq!(read.lines[1].status, Status::Missing, "{}", read.text());
-    assert!(
-        read.lines[1]
-            .record
-            .contains("need a clean owner-authorized Neon")
-    );
+    assert_eq!(read.lines[1].status, Status::Holds, "{}", read.text());
+    assert_eq!(read.lines[3].status, Status::Holds);
     r.ask().await;
     r.round().await;
-    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    r.assert_once().await;
 }
 
 #[tokio::test]
@@ -386,11 +361,6 @@ async fn neon_approval_does_not_clear_later_astra_findings() {
     approved_first(&mut r).await;
     review_round(&r, ASTRA, Family::Gpt, Verdict::Findings, "regressions").await;
     let read = report(&r).await;
-    assert!(
-        read.lines[1].record.contains("Astra final"),
-        "{}",
-        read.text()
-    );
     assert_eq!(read.lines[3].status, Status::Fails, "{}", read.text());
     assert!(read.lines[3].record.contains(ASTRA.0));
     r.ask().await;
@@ -400,27 +370,9 @@ async fn neon_approval_does_not_clear_later_astra_findings() {
 }
 
 #[tokio::test]
-async fn neon_approval_still_requires_high_effort_protection_and_no_hold_or_conflict() {
+async fn neon_still_requires_protection_and_no_hold_or_conflict() {
     let mut r = Rig::new().await;
     approved_first(&mut r).await;
-    reviewers(&r, "low").await;
-    review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "low effort").await;
-    let read = report(&r).await;
-    assert!(
-        read.lines[1].record.contains("Astra final"),
-        "{}",
-        read.text()
-    );
-    reviewers(&r, "high").await;
-    // A later advertisement cannot promote the original low-effort final.
-    assert!(report(&r).await.lines[1].record.contains("Astra final"));
-    let mut final_note = review_note(&r, ASTRA, Family::Gpt, Verdict::Clean, "unproved effort");
-    r.b.send(&final_note).await.unwrap();
-    assert!(report(&r).await.lines[1].record.contains("Astra final"));
-    final_note.receipt_effort = Some("high".into());
-    r.seat.send(&final_note).await.unwrap();
-    assert!(report(&r).await.lines[1].record.contains("Astra final"));
-    review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "high effort").await;
     r.verdict(&r.fx.repos.base, "fail").await;
     r.fx.fake.set(|s| s.set_labels(7, &["hold"]));
     let read = report(&r).await;
@@ -449,4 +401,29 @@ async fn neon_approval_still_requires_high_effort_protection_and_no_hold_or_conf
     r.round().await;
     assert_eq!(repos.main(), conflict);
     assert!(repos.staged(7).is_none());
+}
+
+#[tokio::test]
+async fn complex_sol_fallback_requires_verified_effort_on_the_actual_final() {
+    let r = Box::pin(Rig::new()).await;
+    r.review(&r.head, SOL).await;
+    r.ask().await;
+    let mut final_note = review_note(&r, ASTRA, Family::Gpt, Verdict::Clean, "effort");
+    for effort in [None, Some("low")] {
+        final_note.receipt_effort = effort.map(str::to_owned);
+        r.b.send(&final_note).await.unwrap();
+        assert!(report(&r).await.lines[1].record.contains("Astra final"));
+    }
+    final_note.receipt_effort = Some("high".into());
+    r.seat.send(&final_note).await.unwrap();
+    assert!(report(&r).await.lines[1].record.contains("Astra final"));
+    r.review(&r.head, ASTRA).await;
+    let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+    host.seats[1].effort = Some("low".into());
+    r.b.host_put(&host).await.unwrap();
+    assert!(report(&r).await.lines[1].record.contains("Astra final"));
+    host.seats[1].effort = Some("high".into());
+    r.b.host_put(&host).await.unwrap();
+    r.round().await;
+    r.assert_once().await;
 }

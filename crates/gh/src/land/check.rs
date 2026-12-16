@@ -204,7 +204,14 @@ impl Evidence {
     ) -> impl Iterator<Item = (u64, &'a str)> {
         self.reviews
             .iter()
-            .filter(move |r| r.clean && r.head == head)
+            .filter(move |r| {
+                r.clean
+                    && r.head == head
+                    && matches!(
+                        policy::Model::receipt(r.family, &r.model),
+                        Some(policy::Model::Neon | policy::Model::Astra)
+                    )
+            })
             .map(|r| (r.seq, r.reviewer.as_str()))
     }
 }
@@ -570,8 +577,9 @@ pub struct Facts {
     pub comparison: Read<Vec<ChangedPath>>,
     pub merges: Read<Merge>,
     pub authors: Read<Vec<Family>>,
+    /// Matches the capacity snapshot field, including standard work.
     pub simple: bool,
-    pub(crate) neon: Option<policy::NeonFirst>,
+    pub(crate) verified: Option<policy::VerifiedReviews>,
     pub evidence: Evidence,
     /// Git proof for the immediate parent, independent of the notes it may carry.
     pub carry: Read<Option<carry::MainMerge>>,
@@ -723,9 +731,9 @@ fn review_evidence<'a>(
     excluded: &BTreeSet<Family>,
     bases: &BTreeSet<String>,
     rule: policy::Rule,
-    neon: Option<&'a policy::NeonFirst>,
+    verified: Option<&'a policy::VerifiedReviews>,
 ) -> policy::Reviews<'a> {
-    let mut reviews = policy::Reviews::for_pull(rule, neon);
+    let mut reviews = policy::Reviews::for_pull(rule, verified);
     for (index, r) in evidence.reviews.iter().enumerate() {
         let eligible = policy::independent(r.family, excluded)
             && r.review_base
@@ -742,7 +750,7 @@ fn review_evidence<'a>(
             index,
             verdict,
             eligible,
-            (r.family, &r.model, &r.reviewer),
+            (r.family, &r.model, &r.reviewer, r.review_base.as_deref()),
         );
     }
     reviews
@@ -755,11 +763,11 @@ pub(crate) fn clean_at<'a>(
     excluded: &BTreeSet<Family>,
     bases_on_main: &BTreeSet<String>,
     rule: policy::Rule,
-    neon: Option<&policy::NeonFirst>,
+    verified: Option<&policy::VerifiedReviews>,
 ) -> Option<&'a Review> {
-    let reviews = review_evidence(evidence, excluded, bases_on_main, rule, neon);
+    let reviews = review_evidence(evidence, excluded, bases_on_main, rule, verified);
     let at = reviews.at(head);
-    if neon.is_some() && at.verdict() != Some(Verdict::Clean) {
+    if verified.is_some() && at.verdict() != Some(Verdict::Clean) {
         return None;
     }
     Some(&evidence.reviews[at.clean()?])
@@ -781,7 +789,7 @@ fn snapshot<'a>(
             excluded,
             &f.bases_on_main,
             policy::Rule::for_authors(f.authors.as_deref().unwrap_or_default(), f.simple),
-            f.neon.as_ref(),
+            f.verified.as_ref(),
         ),
         required: &rules.verdicts,
         states: match &f.verdicts {
@@ -1451,23 +1459,6 @@ fn decision(
                 .map(|i| &f.evidence.reviews[i]),
         )
     };
-    if needs_receipt && let Some(neon) = &f.neon {
-        let first = clean
-            .and_then(|r| snapshot.reviews.first_before(&head, r.seq, &r.reviewer))
-            .map(|i| {
-                let r = &f.evidence.reviews[i];
-                format!(" from {} seq {}", r.reviewer, r.seq)
-            })
-            .unwrap_or_default();
-        receipt = Line::new(
-            2,
-            receipt.status,
-            format!(
-                "Neon first{first} authorized by {}. {}",
-                neon.thread, receipt.record
-            ),
-        );
-    }
     // Report the latest GPT recommendation for manual review only. A later
     // finding or a clean receipt without a reason supersedes an earlier one.
     if receipt.status == Status::Missing
@@ -1810,7 +1801,7 @@ impl<F: Forge> Gather<'_, F> {
                 && evidence.reviews.iter().any(|r| r.head == *head && r.clean)
         });
         let mut simple = false;
-        let mut neon = None;
+        let mut verified = None;
         let authors = match &pull {
             _ if exempt && !needs_cutoff => Ok(Vec::new()),
             Err(e) => Err(e.clone()),
@@ -1821,9 +1812,9 @@ impl<F: Forge> Gather<'_, F> {
                             .reviews
                             .retain(|r| !r.clean || !bound.seats.contains(&r.reviewer));
                         if policy::gpt(&bound.families)
-                            && let (Ok(main), Some(head)) = (&self.main, head.as_deref())
+                            && let (Ok(_), Some(head)) = (&self.main, head.as_deref())
                         {
-                            neon = Box::pin(policy::NeonFirst::read(
+                            verified = Box::pin(policy::VerifiedReviews::read(
                                 self.bus,
                                 self.s,
                                 repo,
@@ -1832,14 +1823,11 @@ impl<F: Forge> Gather<'_, F> {
                                 evidence.clean_at_head(head),
                             ))
                             .await?;
-                            simple = Box::pin(policy::simple(
+                            simple = Box::pin(policy::non_complex(
                                 self.forge,
                                 self.s,
                                 repo,
-                                pr,
                                 &bound.tasks,
-                                Some(main),
-                                head,
                             ))
                             .await?;
                         }
@@ -1900,7 +1888,7 @@ impl<F: Forge> Gather<'_, F> {
             &excluded,
             &bases_on_main,
             policy::Rule::for_authors(authors.as_deref().unwrap_or_default(), simple),
-            neon.as_ref(),
+            verified.as_ref(),
         );
         let candidate = match (&self.git, &self.main, head.as_deref()) {
             (Ok(dir), Ok(main), Some(head))
@@ -2006,7 +1994,7 @@ impl<F: Forge> Gather<'_, F> {
             merges,
             authors,
             simple,
-            neon,
+            verified,
             evidence,
             carry,
             review_chain,
@@ -2387,8 +2375,8 @@ pub(crate) mod dispatch_fixture {
         pub(crate) static BEFORE_HOLDS: Arc<Barrier>;
         pub(crate) static AFTER_START_PUSH: Arc<Barrier>;
         pub(crate) static AFTER_DISPATCH_READS: Arc<Barrier>;
-        pub(crate) static NEON_GUARD_COMPLETE: Arc<Barrier>;
-        pub(crate) static NEON_EVIDENCE_COMPLETE: Arc<Barrier>;
+        pub(crate) static REVIEW_GUARD_COMPLETE: Arc<Barrier>;
+        pub(crate) static AFTER_REVIEW_CHECKS: Arc<Barrier>;
         pub(crate) static BEFORE_PRIMARY_CONFIRMATION: Arc<Barrier>;
     }
 
@@ -2443,47 +2431,41 @@ pub(crate) async fn before_dispatch<F: Forge>(
     #[cfg(all(test, feature = "integration-tests"))]
     dispatch_fixture::pause(&dispatch_fixture::AFTER_START_PUSH).await;
     guard.check("dispatching the checked Land ask").await?;
-    let hosts = if let Some(review) = review.filter(|r| r.facts.neon.is_some()) {
-        // Leave the common hold and Notes reads after the last Neon checks.
-        // A changed console answer or reviewer binding need not advance Notes.
+    let hosts = if let Some(review) = review.filter(|r| {
+        matches!(&r.facts.authors, Some(Ok(a)) if policy::gpt(a)) && r.facts.receipts.is_some()
+    }) {
+        // Leave the common hold and Notes reads after the last review checks.
+        // A changed reviewer binding need not advance Notes.
         Box::pin(async {
-            match Box::pin(review.confirm(&forge, bus, repo, main)).await {
-                Ok(None) => {}
-                Ok(Some(_)) | Err(Error::Invalid(_)) => {
-                    return Err(Error::LandingStopped(
-                        "Neon review changed before dispatch".into(),
-                    ));
-                }
-                Err(e) => return Err(e),
-            }
-            let required = Box::pin(review.neon_requirements(&forge, repo, main)).await?;
-            Box::pin(review.neon_current(&forge, bus, repo, main, &required)).await?;
+            let required = Box::pin(review.review_requirements(&forge, repo, main)).await?;
             let live = bus.dispatch_hosts(chrono::Utc::now()).await?;
             let scope = Box::pin(shared_facts(bus, s, repo, &rules, &live, Vec::new())).await?;
             #[cfg(all(test, feature = "integration-tests"))]
             dispatch_fixture::pause(&dispatch_fixture::AFTER_DISPATCH_READS).await;
             guard.check("dispatching the checked Land ask").await?;
             #[cfg(all(test, feature = "integration-tests"))]
-            dispatch_fixture::pause(&dispatch_fixture::NEON_GUARD_COMPLETE).await;
-            // Finish Forge reads before closing the mutable hub proof.
+            dispatch_fixture::pause(&dispatch_fixture::REVIEW_GUARD_COMPLETE).await;
+            // Recheck the Forge state and review evidence under the final guard.
             if Ok(Box::pin(forge.land_pull(repo, target.number)).await?) != pull
                 || Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await != question
             {
                 return Err(Error::LandingStopped(
-                    "Neon pull or owner question changed at dispatch".into(),
+                    "Reviewed pull or owner question changed at dispatch".into(),
                 ));
             }
-            Box::pin(review.neon_threads(&forge, repo)).await?;
-            Box::pin(review.neon_current(&forge, bus, repo, main, &required)).await?;
+            Box::pin(review.review_threads(&forge, repo)).await?;
+            Box::pin(review.review_current(&forge, bus, repo, main, &required)).await?;
             #[cfg(all(test, feature = "integration-tests"))]
-            dispatch_fixture::pause(&dispatch_fixture::NEON_EVIDENCE_COMPLETE).await;
+            dispatch_fixture::pause(&dispatch_fixture::AFTER_REVIEW_CHECKS).await;
             let latest = bus.dispatch_hosts(chrono::Utc::now()).await?;
             let checked = Box::pin(shared_facts(bus, s, repo, &rules, &latest, Vec::new())).await?;
             if checked.mode != scope.mode
                 || checked.holds != scope.holds
                 || checked.controller_hosts != scope.controller_hosts
             {
-                return Err(Error::LandingStopped("Neon dispatch scope changed".into()));
+                return Err(Error::LandingStopped(
+                    "review dispatch scope changed".into(),
+                ));
             }
             // The lease check below does not read the global Forge hold.
             guard.check_hold("dispatching the checked Land ask").await?;
