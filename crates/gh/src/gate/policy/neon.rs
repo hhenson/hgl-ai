@@ -177,6 +177,7 @@ async fn signed_review(
         || r.verdict != Verdict::Clean
         || note.receipt_identity.is_none()
         || !seats.accepts_review(item, &r)
+        || !seats.live_reviewer(&r)
         || bus
             .signed_note(seq, std::slice::from_ref(key))
             .await?

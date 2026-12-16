@@ -483,7 +483,8 @@ In practice:
     original `receipt_seq`, question `thread` and `owner_answer` (the console's
     accepted option including its label and any note, without the signature).
     Pin each permitted reviewer's trusted public signing NKey by seat in
-    `reviewer_keys`. Verify both original notes against these keys. A new
+    `reviewer_keys`. Verify both original notes against these keys and
+    recheck both live reviewer roles and models at final dispatch. A new
     head or replacement first receipt needs fresh authorization. Even small
     changes require a distinct, later Astra final with high or xhigh effort
     on the signed envelope and the live binding. A receipt without effort

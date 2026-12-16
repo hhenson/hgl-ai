@@ -262,8 +262,6 @@ impl Seats {
         if r.kind != ReceiptKind::Review {
             return false;
         }
-        let seat = r.reviewer.as_str();
-        let live = self.matches(seat, Role::Reviewer, r.family);
         if let Some((role, family, model)) = &note.receipt_identity {
             if *role != Role::Reviewer || family != r.family.as_str() || model != &r.model {
                 return false;
@@ -279,9 +277,14 @@ impl Seats {
             return true;
         }
         if note.receipt_identity.is_none() && policy::Model::parse(r.family, &r.model).is_none() {
-            return live != Some(false);
+            return self.matches(r.reviewer.as_str(), Role::Reviewer, r.family) != Some(false);
         }
-        live == Some(true)
+        self.live_reviewer(r)
+    }
+
+    pub(crate) fn live_reviewer(&self, r: &hgl_ai_proto::ReviewReceipt) -> bool {
+        let seat = r.reviewer.as_str();
+        self.matches(seat, Role::Reviewer, r.family) == Some(true)
             && self
                 .models
                 .get(seat)
@@ -2384,7 +2387,7 @@ pub(crate) mod dispatch_fixture {
         pub(crate) static BEFORE_HOLDS: Arc<Barrier>;
         pub(crate) static AFTER_START_PUSH: Arc<Barrier>;
         pub(crate) static AFTER_DISPATCH_READS: Arc<Barrier>;
-        pub(crate) static AFTER_NEON_SCOPE: Arc<Barrier>;
+        pub(crate) static NEON_GUARD_COMPLETE: Arc<Barrier>;
         pub(crate) static BEFORE_PRIMARY_CONFIRMATION: Arc<Barrier>;
     }
 
@@ -2407,6 +2410,73 @@ pub(crate) async fn before_dispatch<F: Forge>(
     main: &str,
     start_push: impl Future<Output = Result<()>> + Send,
     review: Option<&crate::gate::DispatchReview<'_>>,
+) -> Result<()> {
+    let neon = review.filter(|r| r.facts.neon.is_some());
+    let mut proof = None;
+    Box::pin(authorize_dispatch(
+        forge, s, guard, target, ask, main, start_push, neon, &mut proof,
+    ))
+    .await?;
+    // The final authorization may include another guard after the scoped
+    // hold decision. Close the Neon proof across the entire operation.
+    if let Some(review) = neon {
+        let proof = proof.ok_or_else(|| crate::invalid("missing Neon dispatch proof"))?;
+        #[cfg(all(test, feature = "integration-tests"))]
+        dispatch_fixture::pause(&dispatch_fixture::NEON_GUARD_COMPLETE).await;
+        Box::pin(proof.check(forge, guard, review, &target.repo, main)).await?;
+    }
+    Ok(())
+}
+
+struct NeonDispatch {
+    required: Vec<String>,
+    scope: Shared,
+    notes: (String, u64, u64),
+}
+
+impl NeonDispatch {
+    async fn scope(bus: &Bus, s: &Settings, repo: &str) -> Result<Shared> {
+        let live = bus.dispatch_hosts(chrono::Utc::now()).await?;
+        shared_facts(bus, s, repo, &s.gate_rules(repo), &live, Vec::new()).await
+    }
+
+    async fn check(
+        self,
+        forge: &impl Forge,
+        guard: crate::guard::Guard<'_>,
+        review: &crate::gate::DispatchReview<'_>,
+        repo: &str,
+        main: &str,
+    ) -> Result<()> {
+        let bus = guard
+            .bus()
+            .ok_or_else(|| crate::invalid("missing Land ask hub"))?;
+        Box::pin(review.neon_current(forge, bus, repo, main, &self.required)).await?;
+        let latest = Self::scope(bus, review.settings, repo).await?;
+        if latest.mode != self.scope.mode
+            || latest.holds != self.scope.holds
+            || latest.controller_hosts != self.scope.controller_hosts
+            || bus.notes_window().await? != self.notes
+        {
+            return Err(Error::LandingStopped(
+                "Neon dispatch scope or Notes changed".into(),
+            ));
+        }
+        guard.check_hold("dispatching the checked Land ask").await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn authorize_dispatch<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    guard: crate::guard::Guard<'_>,
+    target: &crate::forge::LandingTarget,
+    ask: super::service::CheckedAsk,
+    main: &str,
+    start_push: impl Future<Output = Result<()>> + Send,
+    neon: Option<&crate::gate::DispatchReview<'_>>,
+    proof: &mut Option<Box<NeonDispatch>>,
 ) -> Result<()> {
     let bus = guard
         .bus()
@@ -2440,7 +2510,7 @@ pub(crate) async fn before_dispatch<F: Forge>(
     dispatch_fixture::pause(&dispatch_fixture::AFTER_START_PUSH).await;
     // A Notes watermark cannot detect a replaced console answer or a
     // changed reviewer binding during the durable submission write.
-    if let Some(review) = review.filter(|r| r.facts.neon.is_some()) {
+    if let Some(review) = neon {
         match Box::pin(review.confirm(&forge, bus, repo, main)).await {
             Ok(None) => {}
             Ok(Some(_)) | Err(Error::Invalid(_)) => {
@@ -2457,7 +2527,7 @@ pub(crate) async fn before_dispatch<F: Forge>(
     dispatch_fixture::pause(&dispatch_fixture::AFTER_DISPATCH_READS).await;
     // Forge holds, threads and builder verdicts do not advance Notes. Finish
     // the Forge reads before checking the author ledger and console again.
-    let shared = if let Some(review) = review.filter(|r| r.facts.neon.is_some()) {
+    let shared = if let Some(review) = neon {
         if Ok(Box::pin(forge.land_pull(repo, target.number)).await?) != pull
             || Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await != question
         {
@@ -2468,27 +2538,14 @@ pub(crate) async fn before_dispatch<F: Forge>(
         let required = Box::pin(review.neon_requirements(&forge, repo, main)).await?;
         // Bracket the scoped hold decision with the mutable proof. Neither
         // contributor attribution nor a revoked platform pass advances Notes.
-        let verify = || Box::pin(review.neon_current(&forge, bus, repo, main, &required));
-        let scope = || {
-            Box::pin(async {
-                let live = bus.hosts().await?;
-                shared_facts(bus, s, repo, &rules, &live, Vec::new()).await
-            })
-        };
-        verify().await?;
-        let checked = scope().await?;
+        Box::pin(review.neon_current(&forge, bus, repo, main, &required)).await?;
+        let checked = Box::pin(NeonDispatch::scope(bus, s, repo)).await?;
         guard.check("dispatching the checked Land ask").await?;
-        #[cfg(all(test, feature = "integration-tests"))]
-        dispatch_fixture::pause(&dispatch_fixture::AFTER_NEON_SCOPE).await;
-        verify().await?;
-        // Keep the controller scope stable through the closing proof.
-        let latest = scope().await?;
-        if latest.mode != checked.mode
-            || latest.holds != checked.holds
-            || latest.controller_hosts != checked.controller_hosts
-        {
-            return Err(Error::LandingStopped("Neon dispatch scope changed".into()));
-        }
+        *proof = Some(Box::new(NeonDispatch {
+            required,
+            scope: checked.clone(),
+            notes: bus.notes_window().await?,
+        }));
         checked
     } else {
         shared

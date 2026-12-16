@@ -32,9 +32,13 @@ fn ordinary_neon_keeps_legacy_independent_review_compatibility() {
     note.receipt_identity = Some((Role::Reviewer, "gemini".into(), r.model.clone()));
     assert!(!live.review_identity(&note, &r, false));
     assert!(live.review_identity(&note, &r, true));
+    assert!(!live.live_reviewer(&r));
     live.insert("r1", Role::Reviewer, Family::Gemini);
+    live.models.insert("r1".into(), vec![r.model.clone()]);
+    assert!(live.live_reviewer(&r));
     live.models
         .insert("r1".into(), vec!["gemini-4-carbon".into()]);
+    assert!(!live.live_reviewer(&r));
     assert!(!live.review_identity(&note, &r, false));
     note.receipt_identity = Some((Role::Implementor, "gemini".into(), r.model.clone()));
     assert!(!live.review_identity(&note, &r, true));

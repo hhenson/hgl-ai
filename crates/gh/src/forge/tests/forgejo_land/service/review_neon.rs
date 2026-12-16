@@ -252,17 +252,22 @@ async fn neon_routed_copy_cannot_claim_an_unrelated_approved_sequence() {
 #[tokio::test]
 async fn neon_dispatch_rechecks_the_ruling_reviewer_bindings_and_contributors() {
     use crate::land::check::dispatch_fixture::{
-        AFTER_DISPATCH_READS, AFTER_NEON_SCOPE, AFTER_START_PUSH,
+        AFTER_DISPATCH_READS, AFTER_START_PUSH, NEON_GUARD_COMPLETE,
     };
     use std::sync::Arc;
     use tokio::sync::Barrier;
 
     for (point, change) in [
-        (&AFTER_NEON_SCOPE, "hold"),
-        (&AFTER_NEON_SCOPE, "mode"),
-        (&AFTER_NEON_SCOPE, "verdict"),
-        (&AFTER_NEON_SCOPE, ASTRA.0),
-        (&AFTER_NEON_SCOPE, "r3"),
+        (&NEON_GUARD_COMPLETE, "answer"),
+        (&NEON_GUARD_COMPLETE, "effort"),
+        (&NEON_GUARD_COMPLETE, "neon role"),
+        (&NEON_GUARD_COMPLETE, "findings"),
+        (&NEON_GUARD_COMPLETE, "global hold"),
+        (&NEON_GUARD_COMPLETE, "hold"),
+        (&NEON_GUARD_COMPLETE, "mode"),
+        (&NEON_GUARD_COMPLETE, "verdict"),
+        (&NEON_GUARD_COMPLETE, ASTRA.0),
+        (&NEON_GUARD_COMPLETE, "r3"),
         (&AFTER_START_PUSH, "verdict"),
         (&AFTER_START_PUSH, "thread"),
         (&AFTER_DISPATCH_READS, "hold"),
@@ -288,7 +293,11 @@ async fn neon_dispatch_rechecks_the_ruling_reviewer_bindings_and_contributors() 
             _ = &mut pass => panic!("missed dispatch: {:?}", r.records().await),
             _ = barrier.wait() => {}
         }
-        if change == "verdict" {
+        if change == "findings" {
+            review_round(&r, ASTRA, Family::Gpt, Verdict::Findings, "later finding").await;
+        } else if change == "global hold" {
+            r.b.state_put("hold", "2100-01-01T00:00:00Z").await.unwrap();
+        } else if change == "verdict" {
             r.verdict(&r.fx.repos.base, "fail").await;
         } else if change == "thread" {
             r.fx.fake.thread(7, "r5");
