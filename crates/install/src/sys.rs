@@ -929,17 +929,31 @@ pub fn run_deadline_fixture(cmd: Cmd, deadline: Instant) -> io::Result<Output> {
 
 fn run_command(cmd: &Cmd) -> io::Result<Output> {
     let Some(deadline) = cmd.deadline else {
-        return exec(cmd);
+        return exec(cmd, None);
     };
     if Instant::now() >= deadline {
         return Ok(Output::expired());
     }
+    // Only deployment recovery uses a hard deadline. The caller owns
+    // the peer until return, even if the worker is stuck inside spawn or
+    // reap. Its close cancels the privileged helper across the sudo boundary.
+    #[cfg(target_os = "linux")]
+    let (_cancel, input) = {
+        let (cancel, socket) = std::os::unix::net::UnixStream::pair()?;
+        (
+            cancel,
+            Some(Stdio::from(std::os::fd::OwnedFd::from(socket))),
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let input = None;
+
     // Neither spawn nor reaping a killed child has a bounded OS wait.
     // Keep ownership with the worker even when the caller must return.
     let (tx, rx) = mpsc::channel();
     let cmd = cmd.clone();
     std::thread::Builder::new().spawn(move || {
-        let _ = tx.send(exec(&cmd));
+        let _ = tx.send(exec(&cmd, input));
     })?;
     match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(result) if Instant::now() < deadline => result,
@@ -950,7 +964,7 @@ fn run_command(cmd: &Cmd) -> io::Result<Output> {
     }
 }
 
-fn exec(cmd: &Cmd) -> io::Result<Output> {
+fn exec(cmd: &Cmd, input: Option<Stdio>) -> io::Result<Output> {
     let mut c = if cmd.unattended {
         hgl_ai_usage::unattended::command(&cmd.program)?
     } else {
@@ -958,7 +972,7 @@ fn exec(cmd: &Cmd) -> io::Result<Output> {
     };
     c.args(&cmd.args)
         .stdin(match cmd.input {
-            Input::Null => Stdio::null(),
+            Input::Null => input.unwrap_or_else(Stdio::null),
             Input::Terminal => Stdio::inherit(),
             Input::Secret(_) => Stdio::piped(),
         })
@@ -1659,13 +1673,14 @@ mod tests {
     #[test]
     #[cfg(feature = "integration-tests")]
     fn exec_captures_and_times_out() {
-        let o = exec(&Cmd::new("sh").args(["-c", "echo out; echo err >&2; exit 3"])).unwrap();
+        let o =
+            run_command(&Cmd::new("sh").args(["-c", "echo out; echo err >&2; exit 3"])).unwrap();
         assert_eq!(
             (o.code, o.stdout.as_str(), o.stderr.as_str()),
             (Some(3), "out\n", "err\n")
         );
         let t = Instant::now();
-        let o = exec(
+        let o = run_command(
             &Cmd::new("sh")
                 .args(["-c", "sleep 30; echo late"])
                 .timeout(Duration::from_millis(100)),
@@ -1708,15 +1723,15 @@ mod tests {
     #[cfg(feature = "integration-tests")]
     fn exec_input() {
         let cat = Cmd::new("cat");
-        assert_eq!(exec(&cat).unwrap().stdout, "");
-        let o = exec(&cat.clone().secret("s3cret\n")).unwrap();
+        assert_eq!(run_command(&cat).unwrap().stdout, "");
+        let o = run_command(&cat.clone().secret("s3cret\n")).unwrap();
         assert_eq!((o.code, o.stdout.as_str()), (Some(0), "s3cret\n"));
         let c = cat.clone().secret("s3cret");
         assert!(!format!("{c:?} {c}").contains("s3cret"), "{c:?}");
         // A command that does not read it still ends.
-        let o = exec(&Cmd::new("true").secret(vec![b'x'; 1 << 20])).unwrap();
+        let o = run_command(&Cmd::new("true").secret(vec![b'x'; 1 << 20])).unwrap();
         assert!(o.ok());
-        let o = exec(
+        let o = run_command(
             &Cmd::new("sh")
                 .args(["-c", "[ -t 0 ] || echo no"])
                 .terminal(),

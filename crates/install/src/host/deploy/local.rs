@@ -333,13 +333,18 @@ impl Local<'_> {
             if now() >= until {
                 return Err(other("deploy inspection deadline expired"));
             }
+            // An old helper or a sudo policy replacing stdin cannot
+            // supervise recovery. Never trust its status or enable a switch.
+            if !out.stderr.lines().any(|line| line == "deploy: supervised") {
+                return Err(other("missing deployment supervisor"));
+            }
             Ok(out)
         };
         let status = parse(&invoke(Verb::Status)?)?;
         if matches!(&status, Inspection::Complete(s) if s.owed) {
             // Debt repair shares this observation window. It never issues
             // a ticket. Only a fresh status can prove the debt cleared.
-            let _ = invoke(Verb::Check);
+            invoke(Verb::Check)?;
             return parse(&invoke(Verb::Status)?);
         }
         Ok(status)

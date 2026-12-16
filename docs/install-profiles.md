@@ -184,6 +184,14 @@ sudo packaging/hub-deploy/install.sh verify
    complete the authorized grants reload after L1 and D3. Verify a private
    fetch of main. No credential is copied from an operator, seat or builder.
 
+Install the matching helper before starting D3. On Linux, timed recovery
+`status` and debt-clearing `check` calls need Bash, PID namespaces and sudo
+that passes the deployer's Unix socket through stdin. The supervisor runs
+the same fixed verb with null input. Closing the socket on expiry or caller
+exit stops the namespace and releases the deployment lock. D3 rejects
+results missing the `deploy: supervised` diagnostic. Verify this crossing
+in scratch with the actual sudo policy before enabling deployment.
+
 D3 alone selects Forge main. Run `sudo -n /usr/local/sbin/hgl-ai-deploy VERB`.
 `status` reports `installed SHORT`, `previous SHORT` (initially `none`),
 one `artifact BASENAME` per selected file and the journal tail. Stage each

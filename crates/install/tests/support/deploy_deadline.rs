@@ -9,7 +9,7 @@ use std::fs::{self, File, Permissions};
 use std::io::{self, BufRead, BufReader, IoSlice, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -66,11 +66,34 @@ fn receive_input(conn: &UnixStream) -> OwnedFd {
     fds.next().unwrap()
 }
 
+const HELPER: &str = "./usr/local/sbin/hgl-ai-deploy";
+
 fn mapped_root() {
     // SAFETY: getuid takes no arguments.
     assert_eq!(unsafe { libc::getuid() }, 0);
     let listener = UnixListener::bind("control").unwrap();
     fs::set_permissions("control", Permissions::from_mode(0o666)).unwrap();
+    // The caller keeps its peer open until the supervisor reports the
+    // actual helper result. Neither success nor refusal needs cancellation.
+    fs::write("quick", "").unwrap();
+    for (verb, code) in [("status", 0), ("check", 1)] {
+        let (_caller, input) = UnixStream::pair().unwrap();
+        let reply = Command::new(HELPER)
+            .arg(verb)
+            .stdin(OwnedFd::from(input))
+            .output()
+            .unwrap();
+        assert_eq!(reply.status.code(), Some(code), "{reply:?}");
+        assert_eq!(reply.stderr, b"deploy: supervised\n");
+        assert_eq!(reply.stdout, b"quick\n");
+    }
+    fs::remove_file("quick").unwrap();
+    for verb in ["status", "check"] {
+        expires(&listener, verb);
+    }
+}
+
+fn expires(listener: &UnixListener, verb: &str) {
     let mut caller = Command::new("setpriv")
         .args([
             "--reuid=1",
@@ -87,11 +110,10 @@ fn mapped_root() {
     let (mut conn, _) = listener.accept().unwrap();
     let peer = rustix::net::sockopt::socket_peercred(&conn).unwrap();
     assert_eq!(peer.uid.as_raw(), 1);
-    let input = File::from(receive_input(&conn));
-    let supervised = input.metadata().unwrap().file_type().is_socket();
-    let mut helper = Command::new("./usr/local/sbin/hgl-ai-deploy")
+    let input = receive_input(&conn);
+    let mut helper = Command::new(HELPER)
         .process_group(peer.pid.as_raw_pid())
-        .arg("status")
+        .arg(verb)
         .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -102,25 +124,24 @@ fn mapped_root() {
     let mut line = String::new();
     out.read_line(&mut line).unwrap();
     err.read_line(&mut line).unwrap();
-    assert_eq!(line, "locked\nretained\n");
+    assert_eq!(line, "locked\ndeploy: supervised\n");
+    err.read_line(&mut line).unwrap();
+    assert!(line.ends_with("retained\n"));
     let lock = File::open("var/lib/hgl-ai-deploy/private").unwrap();
     assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    assert!(!std::path::Path::new("result/ready").exists());
     conn.write_all(b"r").unwrap();
     let (complete, _) = listener.accept().unwrap();
     assert_eq!(conn.read(&mut [0]).unwrap(), 0);
-    // Report the old runner's failure directly, without a watchdog race.
-    if !supervised && helper.try_wait().unwrap().is_none() {
-        assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
-        panic!("launcher gone after expiry, privileged helper still running and lock still held");
-    }
     // Exit of the unprivileged launcher alone is insufficient.
-    assert!(!helper.wait().unwrap().success());
+    assert_eq!(helper.wait().unwrap().code(), Some(124));
     assert_eq!(out.read_to_string(&mut line).unwrap(), 0);
     assert_eq!(err.read_to_string(&mut line).unwrap(), 0);
     lock.try_lock().unwrap();
     drop(complete);
     assert!(caller.wait().unwrap().success());
-    eprintln!("both privileged pipes reached EOF and the deployment lock was reacquired");
+    fs::remove_file("result/ready").unwrap();
+    eprintln!("{verb}: both privileged pipes reached EOF and the deployment lock was reacquired");
 }
 
 #[test]
@@ -149,7 +170,9 @@ fn expiry_releases_privileged_lock_and_pipes() {
             sed 's|^root=/$|root=.|' "$1/common.sh" > usr/local/libexec/hgl-ai-deploy-common.sh
             sed 's|^\. /usr/local/libexec/|. ./usr/local/libexec/|
                 /^lock_state$/a\
-                [ "$(/usr/bin/id -u)" = 0 ] || exit 1; echo locked; echo retained >&2; read release < hold; exit 9
+                [ "$(/usr/bin/id -u)" = 0 ] || exit 1; \
+                if [ -f quick ]; then echo quick; [ "$1" = status ]; exit; fi; \
+                echo locked; echo retained >&2; read release < hold; exit 9
                 ' "$1/hgl-ai-deploy" > usr/local/sbin/hgl-ai-deploy
             chmod 0755 usr/local/sbin/hgl-ai-deploy
             mkfifo hold

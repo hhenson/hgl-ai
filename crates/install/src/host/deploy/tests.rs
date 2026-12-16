@@ -276,7 +276,13 @@ fn fixture(sys: &Fake, s: Scenario) -> Deployer<'_, Memory> {
     let fetched = Cell::new(false);
     let incomplete = Cell::new(s.incomplete);
     let owed = Cell::new(s.owed);
-    sys.on(move |cmd| reply(cmd, &s, &installed, &switched, &fetched, &incomplete, &owed));
+    sys.on(move |cmd| {
+        let mut out = reply(cmd, &s, &installed, &switched, &fetched, &incomplete, &owed);
+        if cmd.deadline.is_some() {
+            out.stderr.insert_str(0, "deploy: supervised\n");
+        }
+        out
+    });
     Deployer {
         local,
         hub: Memory::default(),
@@ -602,6 +608,20 @@ async fn busy_status_can_clear_before_or_after_rollback_but_has_a_limit() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn unguarded_helper_status_cannot_authorize_recovery() {
+    let d = tempfile::tempdir().unwrap();
+    let sys = Fake::new(d.path(), Os::Linux);
+    let f = fixture(&sys, Scenario::default());
+    sys.on(|_| Output::success("installed 111111111111\nprevious none\nartifact hgl-ai\n"));
+    let now = tokio::time::Instant::now;
+    assert!(
+        f.local
+            .inspect(now() + Duration::from_secs(150), now)
+            .is_err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn inspection_shares_one_deadline_even_when_a_child_consumes_the_balance() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
     for exhausted in ["status", "check", "reread"] {
@@ -633,6 +653,7 @@ async fn inspection_shares_one_deadline_even_when_a_child_consumes_the_balance()
                 out.code = Some(1);
                 out.stderr = "deploy: grants-owed, retry check".into();
             }
+            out.stderr.insert_str(0, "deploy: supervised\n");
             out
         });
         assert!(
