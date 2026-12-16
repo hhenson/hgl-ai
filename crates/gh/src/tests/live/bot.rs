@@ -1,5 +1,8 @@
 use super::*;
 
+const COMMENT_READ: &str = "--include repos/owner/alpha/issues/7/comments?per_page=100";
+const COMMENT_POST: &str = "-X POST repos/owner/alpha/issues/7/comments --input - --include";
+
 #[tokio::test]
 async fn bot_request_refuses_a_push_between_intent_and_post() {
     use crate::bot_request::{self, Request};
@@ -14,7 +17,7 @@ async fn bot_request_refuses_a_push_between_intent_and_post() {
     let gh = FakeGh::default()
         .on("api user", r#"{"login":"owner"}"#)
         .on("pulls/7/reviews", "[]")
-        .on("issues/7/comments", "[]")
+        .on(COMMENT_READ, "[]")
         .once("pulls/7", &pr)
         .on("pulls/7", &moved);
     assert!(matches!(
@@ -58,7 +61,7 @@ async fn bot_pass_continues_after_invalid_intents() {
     .unwrap();
     let gh = FakeGh::default()
         .on("api user", r#"{"login":"owner"}"#)
-        .on("issues/7/comments", "[]")
+        .on(COMMENT_READ, "[]")
         .on("pulls/7/reviews", "[]")
         .on("pulls/7", &fixture("pr-open.json"));
     let results = bot_request::pass(&gh, &s, &b, true).await.unwrap();
@@ -87,10 +90,10 @@ async fn bot_request_repeated_passes_use_hub_lease_and_scripted_github() {
         .on("api user", r#"{"login":"owner"}"#)
         .on("pulls/7/reviews", "[]")
         .on("pulls/7", &fixture("pr-open.json"))
-        .once("--include repos/owner/alpha/issues/7/comments", "[]")
-        .on("--include repos/owner/alpha/issues/7/comments", &comment)
+        .once(COMMENT_READ, "[]")
+        .on(COMMENT_READ, &comment)
         .on(
-            "-X POST",
+            COMMENT_POST,
             &serde_json::json!({"created_at":created}).to_string(),
         );
     let held = LandLock::acquire_named(&b, "lock.bot.alpha.7", "other", Duration::ZERO)
@@ -132,8 +135,8 @@ async fn bot_request_failure_never_records_a_post_and_retry_repairs_log() {
         .on("api user", r#"{"login":"owner"}"#)
         .on("pulls/7/reviews", "[]")
         .on("pulls/7", &fixture("pr-open.json"))
-        .on("--include", "[]")
-        .fail("-X POST", "post failed");
+        .on(COMMENT_READ, "[]")
+        .fail(COMMENT_POST, "post failed");
     assert!(
         bot_request::request(&gh, &s, &b, "alpha", 7, head)
             .await
@@ -155,7 +158,7 @@ async fn bot_request_failure_never_records_a_post_and_retry_repairs_log() {
     let comment = serde_json::json!([{"user":{"login":"owner"}, "created_at":"2026-01-01T00:00:00Z", "body":bot_request::body(head)}]).to_string();
     let gh = FakeGh::default()
         .on("api user", r#"{"login":"owner"}"#)
-        .on("--include", &comment);
+        .on(COMMENT_READ, &comment);
     let results = bot_request::pass(&gh, &s, &b, false).await.unwrap();
     assert_eq!(results.len(), 1);
     assert!(matches!(results[0].3, Ok(Request::Already)));
@@ -192,8 +195,8 @@ async fn bot_intents_are_cleaned_after_pr_moves_or_bot_reviews_without_table() {
             .on("api user", r#"{"login":"owner"}"#)
             .on("pulls/7/reviews", "[]")
             .on("pulls/7", &fixture("pr-open.json"))
-            .on("--include", "[]")
-            .fail("-X POST", "failed before posting");
+            .on(COMMENT_READ, "[]")
+            .fail(COMMENT_POST, "failed before posting");
         assert!(
             bot_request::request(&gh, &s, &b, "alpha", 7, head)
                 .await
@@ -220,7 +223,7 @@ async fn bot_intents_are_cleaned_after_pr_moves_or_bot_reviews_without_table() {
             .on("api user", r#"{"login":"owner"}"#)
             .on("pulls/7/reviews", &reviews)
             .on("pulls/7", &pr)
-            .on("--include", "[]");
+            .on(COMMENT_READ, "[]");
         let result = bot_request::pass(&gh, &s, &b, false).await.unwrap();
         assert_eq!(result.len(), 1, "{outcome}");
         if outcome == "reviewed" {
@@ -307,13 +310,20 @@ async fn bot_two_concurrent_requests_contend_on_one_lease() {
     s.owner = "owner".into();
     s.repos = vec!["alpha".into()];
     let head = "1f461fa77bba922fe81383df4c475feb58b7c233";
+    let created = "2026-01-01T00:00:00Z";
     let gh = PausePost {
         inner: FakeGh::default()
             .on("api user", r#"{"login":"owner"}"#)
             .on("pulls/7/reviews", "[]")
             .on("pulls/7", &fixture("pr-open.json"))
-            .on("--include", "[]")
-            .on("-X POST", r#"{"created_at":"2026-01-01T00:00:00Z"}"#),
+            .on(COMMENT_READ, "[]")
+            .on(
+                COMMENT_POST,
+                &format!(
+                    "HTTP/2 201 Created\n\n{}",
+                    serde_json::json!({"created_at": created})
+                ),
+            ),
         started: tokio::sync::Notify::new(),
         resume: tokio::sync::Notify::new(),
     };
@@ -335,16 +345,12 @@ async fn bot_two_concurrent_requests_contend_on_one_lease() {
             .count(),
         1
     );
-    assert_eq!(
-        b.state_get("decisions.log")
-            .await
-            .unwrap()
-            .unwrap()
-            .value
-            .lines()
-            .count(),
-        1
+    let log = b.state_get("decisions.log").await.unwrap().unwrap().value;
+    let receipt = format!(
+        "{created} {}: bot review request for alpha#7 at {head} (owner action)",
+        s.controller
     );
+    assert_eq!(log.lines().collect::<Vec<_>>(), [receipt]);
 }
 
 #[tokio::test]
