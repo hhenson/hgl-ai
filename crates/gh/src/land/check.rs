@@ -361,7 +361,7 @@ pub fn evidence(
 }
 
 fn scoped_evidence(
-    notes: impl IntoIterator<Item = StreamNote>,
+    notes: impl IntoIterator<Item = impl std::borrow::Borrow<StreamNote>>,
     owner: &str,
     controller: &Seat,
     seats: &Seats,
@@ -369,6 +369,7 @@ fn scoped_evidence(
 ) -> BTreeMap<(String, u64), Evidence> {
     let mut out: BTreeMap<(String, u64), Evidence> = BTreeMap::new();
     for item in notes {
+        let item = std::borrow::Borrow::borrow(&item);
         let seq = item.seq;
         let note = &item.note;
         if let Some(r) = crate::gate::bound_receipt(owner, note, note.recipient == *controller) {
@@ -386,7 +387,7 @@ fn scoped_evidence(
             let entry = out.entry((repo_key(&r.repo), r.pr)).or_default();
             let head = r.head.to_ascii_lowercase();
             match r.kind {
-                ReceiptKind::Review if seats.accepts_review(&item, &r) => {
+                ReceiptKind::Review if seats.accepts_review(item, &r) => {
                     entry.reviews.push(Review {
                         waiver_reason: crate::gate::waiver::reason(&r).map(str::to_owned),
                         seq: crate::state::review_sequence(seq, item.msg_id.as_deref()),
@@ -2407,6 +2408,7 @@ pub(crate) mod dispatch_fixture {
         pub(crate) static AFTER_START_PUSH: Arc<Barrier>;
         pub(crate) static BEFORE_PRIMARY_CONFIRMATION: Arc<Barrier>;
         pub(crate) static OWNER_GUARD_COMPLETE: Arc<Barrier>;
+        pub(crate) static OWNER_BEFORE_LEASE_REFRESH: Arc<Barrier>;
         pub(crate) static OWNER_BEFORE_SCOPED_HOLDS: Arc<Barrier>;
         pub(crate) static OWNER_BEFORE_FINAL_GUARD: Arc<Barrier>;
     }

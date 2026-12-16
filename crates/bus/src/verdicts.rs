@@ -1,6 +1,27 @@
 use super::*;
 
 impl Bus {
+    /// Detect writes, removals and bucket replacements during the last
+    /// landing lease refresh. A changed position requires checking the
+    /// specific records again, since unrelated work shares these buckets.
+    pub async fn landing_evidence_position(&self) -> Result<[(i128, u64, u64); 5]> {
+        let build = self
+            .store(&self.build, hgl_ai_proto::build::KV_BUILD)
+            .await?;
+        let verdicts = self.store(&self.verdicts, KV_VERDICTS).await?;
+        let state = self.store(&self.state, KV_STATE).await?;
+        let trees = self.store(&self.trees, KV_TREES).await?;
+        let hosts = self.store(&self.hosts, KV_HOSTS).await?;
+        let (build, verdicts, state, trees, hosts) = tokio::try_join!(
+            leases::stream_state_with_messages(build, &self.url),
+            leases::stream_state_with_messages(verdicts, &self.url),
+            leases::stream_state_with_messages(state, &self.url),
+            leases::stream_state_with_messages(trees, &self.url),
+            leases::stream_state_with_messages(hosts, &self.url),
+        )?;
+        Ok([build, verdicts, state, trees, hosts])
+    }
+
     /// Revision numbers in a protected build proof are local to these three streams.
     pub async fn build_evidence_identities(&self) -> Result<[i128; 3]> {
         let build = self

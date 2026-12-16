@@ -126,18 +126,14 @@ impl<'a> OwnerDispatch<'a> {
             && review_digest(p, &self.authors.families, simple, &evidence) == self.review
     }
 
-    pub(super) async fn finish(
-        mut self: Box<Self>,
+    async fn validate(
+        &self,
         s: &Settings,
-        guard: crate::guard::Guard<'_>,
+        bus: &Bus,
         pull: &Read<LandPull>,
         scope: &Shared,
-        notes: (String, u64, u64),
         simple: bool,
     ) -> Result<()> {
-        let bus = guard
-            .bus()
-            .ok_or_else(|| crate::invalid("missing Land ask hub"))?;
         let p = pull
             .as_ref()
             .map_err(|e| Error::LandingStopped(e.clone()))?;
@@ -145,7 +141,7 @@ impl<'a> OwnerDispatch<'a> {
         let hosts = bus.dispatch_hosts(chrono::Utc::now()).await?;
         let live = Seats::from_hosts(&hosts);
         let evidence = scoped_evidence(
-            std::mem::take(&mut self.receipts),
+            &self.receipts,
             s.owner_for(&t.repo),
             &s.controller,
             &live,
@@ -175,7 +171,42 @@ impl<'a> OwnerDispatch<'a> {
                 "owner landing protection changed".into(),
             ));
         }
-        guard.check_hold("dispatching the checked Land ask").await?;
+        Ok(())
+    }
+
+    pub(super) async fn finish(
+        self: Box<Self>,
+        s: &Settings,
+        guard: crate::guard::Guard<'_>,
+        pull: &Read<LandPull>,
+        scope: &Shared,
+        notes: (String, u64, u64),
+        simple: bool,
+    ) -> Result<()> {
+        let bus = guard
+            .bus()
+            .ok_or_else(|| crate::invalid("missing Land ask hub"))?;
+        let step = "dispatching the checked Land ask";
+        // The lease must cover the evidence reads and the evidence must
+        // cover the lease refresh. Keep the same opening proofs on a
+        // concurrent write, even if it restored the previous value.
+        let before = Box::pin(bus.landing_evidence_position()).await?;
+        Box::pin(self.validate(s, bus, pull, scope, simple)).await?;
+        #[cfg(all(test, feature = "integration-tests"))]
+        dispatch_fixture::pause(&dispatch_fixture::OWNER_BEFORE_LEASE_REFRESH).await;
+        guard.check(step).await?;
+        let after = Box::pin(bus.landing_evidence_position()).await?;
+        if before != after {
+            // A different task or a heartbeat may have written the bucket.
+            // Permit one fresh validation, then defer if still changing.
+            Box::pin(self.validate(s, bus, pull, scope, simple)).await?;
+            guard.check(step).await?;
+            if Box::pin(bus.landing_evidence_position()).await? != after {
+                return Err(Error::LandingStopped(
+                    "owner evidence still changing".into(),
+                ));
+            }
+        }
         if bus.notes_window().await? != notes {
             return Err(Error::LandingStopped(
                 "owner Notes changed before dispatch".into(),

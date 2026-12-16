@@ -792,8 +792,14 @@ async fn owner_dispatch_binds_build_passes_across_final_guard() {
 
 #[tokio::test]
 async fn owner_dispatch_binds_scope_and_notes_across_final_guard() {
-    use crate::land::check::dispatch_fixture::{OWNER_BEFORE_FINAL_GUARD, OWNER_GUARD_COMPLETE};
-    for point in [&OWNER_BEFORE_FINAL_GUARD, &OWNER_GUARD_COMPLETE] {
+    use crate::land::check::dispatch_fixture::{
+        OWNER_BEFORE_FINAL_GUARD, OWNER_BEFORE_LEASE_REFRESH, OWNER_GUARD_COMPLETE,
+    };
+    for point in [
+        &OWNER_BEFORE_FINAL_GUARD,
+        &OWNER_GUARD_COMPLETE,
+        &OWNER_BEFORE_LEASE_REFRESH,
+    ] {
         for change in [
             "hold",
             "drain",
@@ -805,6 +811,45 @@ async fn owner_dispatch_binds_scope_and_notes_across_final_guard() {
             Box::pin(change_before_authorization(point, change)).await;
         }
     }
+}
+
+#[tokio::test]
+async fn owner_lease_refresh_preserves_protection_and_independence() {
+    use crate::land::check::dispatch_fixture::OWNER_BEFORE_LEASE_REFRESH;
+    for change in ["linux", "macos", SOL.0, ASTRA.0, "unrelated seat"] {
+        Box::pin(change_before_authorization(
+            &OWNER_BEFORE_LEASE_REFRESH,
+            change,
+        ))
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn owner_dispatch_requires_the_same_lease_through_evidence_revalidation() {
+    use crate::land::check::dispatch_fixture::OWNER_GUARD_COMPLETE;
+    let (r, t) = Box::pin(Rig::owner_pr(false)).await;
+    let seq = Box::pin(r.register(&t)).await;
+    r.protect(&t, "linux").await;
+    r.protect(&t, "macos").await;
+    r.receipt(&t.head).await;
+    r.command(&t, Action::Request(seq)).await.unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut pass = Box::pin(OWNER_GUARD_COMPLETE.scope(barrier.clone(), r.round()));
+    tokio::select! {
+        _ = &mut pass => panic!("missed owner dispatch guard"),
+        _ = barrier.wait() => {}
+    }
+    let position = r.b.notes_window().await.unwrap();
+    let successor = super::reconciliation::take_over(&r).await;
+    assert_eq!(r.b.notes_window().await.unwrap(), position);
+    tokio::join!(barrier.wait(), pass);
+    successor.confirm("checking owner takeover").await.unwrap();
+    r.untouched().await;
+    assert!(r.fx.repos.staged(7).is_some());
+    successor.release().await;
+    Box::pin(r.round()).await;
+    r.assert_once_for(&[42, 7]).await;
 }
 
 #[tokio::test]
