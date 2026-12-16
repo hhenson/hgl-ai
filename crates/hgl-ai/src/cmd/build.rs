@@ -3367,7 +3367,7 @@ mod tests {
         move |dir, args| match args {
             ["rev-parse", "--show-toplevel"] if dir == src => Some(root.to_owned()),
             ["rev-parse", "--show-prefix"] if dir == root || dir == source => Some(String::new()),
-            ["rev-parse", "--is-bare-repository"] if dir == root || dir == source => {
+            ["rev-parse", "--is-inside-git-dir"] if dir == root || dir == source => {
                 Some("false".to_owned())
             }
             ["remote", "get-url", "origin"] if dir == root => Some(source.to_owned()),
@@ -3434,7 +3434,7 @@ mod tests {
                 Some("/work/core checkout \n".to_owned())
             }
             ["rev-parse", "--show-prefix"] if dir == "/work/core checkout " => Some(String::new()),
-            ["rev-parse", "--is-bare-repository"] if dir == "/work/core checkout " => {
+            ["rev-parse", "--is-inside-git-dir"] if dir == "/work/core checkout " => {
                 Some("false".to_owned())
             }
             ["remote", "get-url", "origin"] if dir == "/work/core checkout " => {
@@ -3457,7 +3457,7 @@ mod tests {
                 Some("/work/core checkout\r\n".to_owned())
             }
             ["rev-parse", "--show-prefix"] if dir == "/work/core checkout\r" => Some(String::new()),
-            ["rev-parse", "--is-bare-repository"] if dir == "/work/core checkout\r" => {
+            ["rev-parse", "--is-inside-git-dir"] if dir == "/work/core checkout\r" => {
                 Some("false".to_owned())
             }
             ["remote", "get-url", "origin"] if dir == "/work/core checkout\r" => {

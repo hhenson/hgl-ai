@@ -1186,6 +1186,72 @@ fn a_local_origin_file_url_decodes_escapes_and_accepts_localhost() {
     assert_eq!(s.status, BuildStatus::Pass, "{:?}", s.reason);
 }
 
+/// Git keeps a literal percent and still decodes an immediately following escape.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_file_url_keeps_literal_percents() {
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    checkout_with_origin(
+        &root.join("100%/hgl-ai"),
+        "https://forge.example.test/owner/hgl_core.git",
+    );
+    for (name, path) in [("literal", "100%/hgl-ai"), ("adjacent", "100%%2Fhgl-ai")] {
+        let url = format!("file://{}/{path}", root.display());
+        git(root, &["clone", "--quiet", &url, name]);
+        let s = local_recipe_summary(root, &root.join(name), "hgl-ai");
+        assert_eq!(s.status, BuildStatus::NotRun, "{url}: {:?}", s.reason);
+        assert!(s.reason.as_deref().unwrap_or_default().contains("hgl_core"));
+        assert!(s.steps.is_empty());
+    }
+}
+
+/// Even non-bare Git metadata directories report an empty worktree prefix.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_accepts_git_roots_but_not_metadata_subdirectories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = root.join("source");
+    let linked = root.join("linked");
+    let bare = root.join("bare.git");
+    let origin = "https://forge.example.test/owner/hgl_core.git";
+    checkout_with_origin(&source, origin);
+    git(
+        &source,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    git(root, &["init", "--quiet", "--bare", "bare.git"]);
+    git(&bare, &["remote", "add", "origin", origin]);
+    let git_dir = source.join(".git");
+    let resolve = |dir: &Path| {
+        hgl_ai_build::driver::resolve_checkout_repo(dir.to_str().unwrap(), &|cwd, args| {
+            let out = Git::default().output(Path::new(cwd), args).ok()?;
+            out.ok.then_some(out.stdout)
+        })
+    };
+    for dir in [&source, &linked, &git_dir, &bare] {
+        assert_eq!(resolve(dir).as_deref(), Some("hgl_core"), "{dir:?}");
+    }
+    for dir in [git_dir.join("objects"), bare.join("objects")] {
+        assert_eq!(resolve(&dir), None, "{dir:?}");
+    }
+
+    // An invalid hop must not borrow the enclosing repository's origin.
+    let nested = git_dir.join("hgl-ai");
+    std::fs::create_dir(&nested).unwrap();
+    let review = root.join("review");
+    checkout_with_origin(&review, nested.to_str().unwrap());
+    assert_eq!(resolve(&review).as_deref(), Some("hgl-ai"));
+}
+
 /// hgl-ai#2219: Git's suffixless origin for a bare clone finds `<name>.git`.
 #[test]
 #[cfg(feature = "integration-tests")]

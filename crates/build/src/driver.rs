@@ -335,7 +335,7 @@ pub fn resolve_checkout_repo(
     }
 }
 
-/// Whether `dir` is a repository root: a work tree's top level or a bare repository.
+/// Accept a worktree's top level or the Git directory itself, bare or otherwise.
 fn is_repo_root(git: &impl Fn(&str, &[&str]) -> Option<String>, dir: &str) -> bool {
     let Some(prefix) = git(dir, &["rev-parse", "--show-prefix"]) else {
         return false;
@@ -343,13 +343,17 @@ fn is_repo_root(git: &impl Fn(&str, &[&str]) -> Option<String>, dir: &str) -> bo
     if !strip_line_ending(&prefix).is_empty() {
         return false;
     }
-    if git(dir, &["rev-parse", "--is-bare-repository"])
-        .is_some_and(|out| strip_line_ending(&out) == "true")
+    // Git also reports an empty prefix anywhere under the metadata directory.
+    match git(dir, &["rev-parse", "--is-inside-git-dir"])
+        .as_deref()
+        .map(strip_line_ending)
     {
-        return git(dir, &["rev-parse", "--git-dir"])
-            .is_some_and(|out| strip_line_ending(&out) == ".");
+        Some("false") => true,
+        Some("true") => {
+            git(dir, &["rev-parse", "--git-dir"]).is_some_and(|out| strip_line_ending(&out) == ".")
+        }
+        _ => false,
     }
-    true
 }
 
 /// A local path, or the `<path>.git` Git also resolves a local clone source to.
@@ -433,9 +437,10 @@ fn percent_decode(path: &str) -> Option<String> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let high = hex_digit(*bytes.get(i + 1)?)?;
-            let low = hex_digit(*bytes.get(i + 2)?)?;
+        if bytes[i] == b'%'
+            && let Some(high) = bytes.get(i + 1).copied().and_then(hex_digit)
+            && let Some(low) = bytes.get(i + 2).copied().and_then(hex_digit)
+        {
             out.push(high << 4 | low);
             i += 3;
         } else {
@@ -1006,7 +1011,7 @@ mod tests {
     };
     use crate::recipe::Recipe;
     use hgl_ai_proto::build::Platform;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     #[test]
     fn checkout_ids_parse_recorded_powershell_output() {
@@ -1049,7 +1054,6 @@ mod tests {
         prefixes: BTreeMap<&'static str, &'static str>,
         origins: BTreeMap<&'static str, &'static str>,
         toplevels: BTreeMap<&'static str, &'static str>,
-        bare: BTreeSet<&'static str>,
         git_dirs: BTreeMap<&'static str, &'static str>,
     }
 
@@ -1064,7 +1068,6 @@ mod tests {
 
         fn bare(mut self, root: &'static str, origin: Option<&'static str>) -> Self {
             self.prefixes.insert(root, "");
-            self.bare.insert(root);
             self.git_dirs.insert(root, ".");
             if let Some(origin) = origin {
                 self.origins.insert(root, origin);
@@ -1092,16 +1095,10 @@ mod tests {
                 ["rev-parse", "--show-prefix"] => {
                     self.prefixes.get(dir).map(|prefix| (*prefix).to_owned())
                 }
-                ["rev-parse", "--is-bare-repository"] => {
-                    self.prefixes.contains_key(dir).then(|| {
-                        if self.bare.contains(dir) {
-                            "true"
-                        } else {
-                            "false"
-                        }
-                        .to_owned()
-                    })
-                }
+                ["rev-parse", "--is-inside-git-dir"] => self
+                    .prefixes
+                    .contains_key(dir)
+                    .then(|| self.git_dirs.contains_key(dir).to_string()),
                 ["rev-parse", "--git-dir"] => self.git_dirs.get(dir).map(|dir| (*dir).to_owned()),
                 ["rev-parse", "--show-toplevel"] => {
                     self.toplevels.get(dir).map(|root| (*root).to_owned())
@@ -1194,7 +1191,6 @@ mod tests {
     fn a_bare_origin_is_a_root_and_its_subdirectory_is_not() {
         let mut git = FakeGit::default().bare("/work/bare.git", None);
         git.prefixes.insert("/work/bare.git/objects", "");
-        git.bare.insert("/work/bare.git/objects");
         git.git_dirs
             .insert("/work/bare.git/objects", "/work/bare.git");
         assert!(is_repo_root(
@@ -1270,6 +1266,29 @@ mod tests {
             local_origin_path("file:///work/space%20dir/source-cache", "/work").as_deref(),
             Some("/work/space dir/source-cache")
         );
+    }
+
+    #[test]
+    fn a_file_origin_preserves_percent_signs_outside_valid_escapes() {
+        for url in [
+            "file:///work/100%/source-cache",
+            "file:///work/100%%2Fsource-cache",
+        ] {
+            let git = FakeGit::default()
+                .worktree("/work/review", Some(url))
+                .worktree(
+                    "/work/100%/source-cache",
+                    Some("https://forge.example.test/owner/hgl-ai.git"),
+                );
+            assert_eq!(
+                git.resolve("/work/review").as_deref(),
+                Some("hgl-ai"),
+                "{url}"
+            );
+        }
+        for path in ["%", "%2", "%2g", "%zz"] {
+            assert_eq!(super::percent_decode(path).as_deref(), Some(path));
+        }
     }
 
     /// hgl-ai#2219: a clone source may omit the `.git` suffix of a bare repository.
