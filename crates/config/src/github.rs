@@ -190,6 +190,8 @@ pub struct NeonFirst {
     pub pr: u64,
     pub head: String,
     pub model: String,
+    pub reviewer: String,
+    pub receipt_seq: u64,
     pub thread: String,
     pub owner_answer: String,
 }

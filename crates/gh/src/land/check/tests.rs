@@ -1902,6 +1902,7 @@ fn gate_and_land_agree_on_the_same_evidence() {
                     Verdict::Findings
                 };
                 SeenReceipt {
+                    source_seq: review.seq,
                     sender: review.reviewer.clone(),
                     receipt,
                 }

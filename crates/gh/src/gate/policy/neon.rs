@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use hgl_ai_bus::Bus;
 use hgl_ai_config::github::NeonFirst as Grant;
 use hgl_ai_owner::{Choice, Thread, ThreadKind, ThreadState};
-use hgl_ai_proto::{Family, HostRecord, Role, check_head, repo_key};
+use hgl_ai_proto::{Family, HostRecord, Role, Verdict, check_head, repo_key};
 
 use super::Model;
 use crate::{Result, Settings};
@@ -14,6 +14,8 @@ use crate::{Result, Settings};
 pub(crate) struct NeonFirst {
     head: String,
     model: String,
+    reviewer: String,
+    receipt_seq: u64,
     pub thread: String,
     revision: u64,
     finals: BTreeMap<String, String>,
@@ -37,6 +39,8 @@ impl NeonFirst {
         if grant.pr != pr
             || grant.head != head
             || check_head(head).is_err()
+            || grant.receipt_seq == 0
+            || hgl_ai_proto::Seat::new(&grant.reviewer).is_err()
             || Model::receipt(Family::Gemini, &grant.model) != Some(Model::Neon)
             || !grant.thread.starts_with("q-")
             || hgl_ai_owner::check_id(&grant.thread).is_err()
@@ -50,9 +54,38 @@ impl NeonFirst {
             return Ok(None);
         }
         let hosts = bus.dispatch_hosts(chrono::Utc::now()).await?;
+        // A routing header can preserve order but cannot prove which note
+        // the owner approved. Check the original broker sequence itself.
+        let (notes, _) = bus
+            .read_page(&s.review_inboxes(), grant.receipt_seq, 1)
+            .await?;
+        let Some(item) = notes.first().filter(|n| n.seq == grant.receipt_seq) else {
+            return Ok(None);
+        };
+        let Some(first) = crate::state::bound_receipt(
+            s.owner_for(repo),
+            &item.note,
+            item.note.recipient == s.controller,
+        ) else {
+            return Ok(None);
+        };
+        if first.repo != repo
+            || first.pr != pr
+            || first.head != head
+            || first.reviewer.as_str() != grant.reviewer
+            || first.family != Family::Gemini
+            || first.model != grant.model
+            || first.verdict != Verdict::Clean
+            || item.note.receipt_identity.is_none()
+            || !crate::land::check::Seats::from_hosts(&hosts).accepts_review(item, &first)
+        {
+            return Ok(None);
+        }
         Ok(Some(Self {
             head: head.into(),
             model: grant.model.clone(),
+            reviewer: grant.reviewer.clone(),
+            receipt_seq: grant.receipt_seq,
             thread: grant.thread.clone(),
             revision,
             finals: high_astra(&hosts),
@@ -71,17 +104,26 @@ impl NeonFirst {
         self.revision == prior.revision
             && receipts.iter().all(|seen| {
                 let r = &seen.receipt;
-                r.verdict != hgl_ai_proto::Verdict::Clean
-                    || !prior.eligible(&r.head, &seen.sender, r.family, &r.model)
-                    || (self.eligible(&r.head, &seen.sender, r.family, &r.model)
+                r.verdict != Verdict::Clean
+                    || !prior.eligible(&r.head, seen.source_seq, &seen.sender, r.family, &r.model)
+                    || (self.eligible(&r.head, seen.source_seq, &seen.sender, r.family, &r.model)
                         && eligible.contains(seen))
             })
     }
 
-    pub(super) fn eligible(&self, head: &str, reviewer: &str, family: Family, model: &str) -> bool {
+    pub(super) fn eligible(
+        &self,
+        head: &str,
+        seq: u64,
+        reviewer: &str,
+        family: Family,
+        model: &str,
+    ) -> bool {
         self.head == head
             && match Model::receipt(family, model) {
-                Some(Model::Neon) => self.model == model,
+                Some(Model::Neon) => {
+                    self.model == model && self.reviewer == reviewer && self.receipt_seq == seq
+                }
                 Some(Model::Astra) => self.finals.get(reviewer).is_some_and(|m| m == model),
                 _ => false,
             }
@@ -89,30 +131,50 @@ impl NeonFirst {
 }
 
 fn confirmed(grant: &Grant, thread: &Thread, repo: &str, controller: &str) -> bool {
+    let Some(answer) = &thread.answer else {
+        return false;
+    };
+    let Some(label) = answer.option.as_deref() else {
+        return false;
+    };
+    let mut options = thread.options.iter().filter(|o| o.label == label);
+    let Some(option) = options.next() else {
+        return false;
+    };
+    // The context can include several full hashes (main and projected tree).
+    // Require the one explicitly identified as this PR's head.
+    let scope = format!("{repo}#{} head is ", grant.pr);
+    let Some((before, after)) = thread.context.split_once(&scope) else {
+        return false;
+    };
+    let head = after.split(|c: char| !c.is_ascii_alphanumeric()).next();
+    let authorization = format!(
+        "Authorize AGY Neon {} receipt {} for {repo} #{} at this exact head",
+        grant.reviewer, grant.receipt_seq, grant.pr
+    );
     thread.id == grant.thread
         && thread.kind == ThreadKind::Question
         && thread.state == ThreadState::Answered
         && thread.seat == controller
         && !thread.cut
-        && [&thread.context, &thread.question].into_iter().any(|text| {
-            text.split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|word| word == grant.head)
-        })
+        && head == Some(grant.head.as_str())
+        && (before.is_empty() || before.ends_with(char::is_whitespace))
+        && !after.contains(&scope)
         && thread
             .issue
             .as_deref()
             .and_then(hgl_ai_owner::parse_issue)
             .is_some_and(|(r, n)| r.eq_ignore_ascii_case(repo) && n == grant.pr)
-        && thread.answer.as_ref().is_some_and(|a| {
-            a.choice == Choice::Other
-                && !a.user.trim().is_empty()
-                && a.option.is_none()
-                && a.note.is_empty()
-                && a.text == grant.owner_answer
-                && a.text
-                    .split(|c: char| !c.is_alphanumeric())
-                    .any(|w| w.eq_ignore_ascii_case("Neon"))
-        })
+        && answer.choice == Choice::Accept
+        && !answer.user.trim().is_empty()
+        && answer.text.is_empty()
+        && thread.suggested.as_deref() == Some(label)
+        && options.next().is_none()
+        && option
+            .line
+            .strip_prefix(&authorization)
+            .is_some_and(|rest| rest.is_empty() || rest == "." || rest.starts_with(", "))
+        && thread.answer_content(answer) == grant.owner_answer
 }
 
 // PROTO-19 stamps model but not effort. Require an unambiguous current
@@ -138,7 +200,6 @@ fn high_astra(hosts: &[HostRecord]) -> BTreeMap<String, String> {
 mod tests {
     use super::*;
     use crate::gate::policy::{Reviews, Rule};
-    use hgl_ai_proto::Verdict;
 
     const HEAD: &str = "1234567890abcdef1234567890abcdef12345678";
     const NEON: &str = "gemini-4-neon";
@@ -146,18 +207,22 @@ mod tests {
 
     #[test]
     fn neon_requires_the_same_controller_question_head_and_owner_answer() {
+        let option = "Authorize AGY Neon r1 receipt 1 for alpha #7 at this exact head, with Astra and all gates still required.";
         let grant = Grant {
             pr: 7,
             head: HEAD.into(),
             model: NEON.into(),
+            reviewer: "r1".into(),
+            receipt_seq: 1,
             thread: "q-1234abcd".into(),
-            owner_answer: "Use AGY Neon for this review".into(),
+            owner_answer: format!("accept a: {option} (note: independent review)"),
         };
         let thread: Thread = serde_json::from_value(serde_json::json!({
             "id":grant.thread, "kind":"question", "state":"answered", "title":"Review",
-            "seat":"controller", "issue":"alpha#7", "seq":2, "context":format!("At {HEAD}."),
+            "seat":"controller", "issue":"alpha#7", "seq":2, "context":format!("The alpha#7 head is {HEAD}."),
+            "suggested":"a", "options":[{"label":"a","line":option}],
             "created_at":"20261201T000000Z", "updated_at":"20261201T000100Z",
-            "answer":{"choice":"other","user":"console:test","text":grant.owner_answer,"at":"20261201T000100Z"}
+            "answer":{"choice":"accept","option":"a","user":"console:test","note":"independent review\n","at":"20261201T000100Z"}
         })).unwrap();
         let valid = |t: &Thread| confirmed(&grant, t, "alpha", "controller");
         assert!(valid(&thread));
@@ -165,7 +230,17 @@ mod tests {
         assert!(!confirmed(&grant, &thread, "alpha", "other"));
         for change in [
             |t: &mut Thread| t.issue = Some("alpha#8".into()),
-            |t: &mut Thread| t.context = format!("{HEAD}0"),
+            |t: &mut Thread| t.context = format!("alpha#7 head is {HEAD}0"),
+            |t: &mut Thread| t.context = format!("another-alpha#7 head is {HEAD}"),
+            |t: &mut Thread| {
+                t.context = format!("alpha#7 head is {} on main {HEAD}", "a".repeat(40))
+            },
+            |t: &mut Thread| t.suggested = Some("b".into()),
+            |t: &mut Thread| t.options.push(t.options[0].clone()),
+            |t: &mut Thread| t.options[0].line = "Keep Sol".into(),
+            |t: &mut Thread| t.answer.as_mut().unwrap().option = Some("b".into()),
+            |t: &mut Thread| t.answer.as_mut().unwrap().note.clear(),
+            |t: &mut Thread| t.cut = true,
             |t: &mut Thread| t.state = ThreadState::Withdrawn,
             |t: &mut Thread| t.answer = None,
             |t: &mut Thread| t.answer.as_mut().unwrap().user.clear(),
@@ -183,16 +258,18 @@ mod tests {
         let approval = NeonFirst {
             head: HEAD.into(),
             model: NEON.into(),
+            reviewer: "r1".into(),
+            receipt_seq: 1,
             thread: "q-1234abcd".into(),
             revision: 1,
             finals: BTreeMap::from([("r2".into(), ASTRA.into())]),
         };
-        let judge = |family, model, reviewer, eligible| {
+        let judge = |seq, family, model, reviewer, eligible| {
             let mut rounds = Reviews::for_pull(Rule::Sol, Some(&approval));
             rounds.record_receipt(HEAD, 2, 1, Verdict::Clean, true, (Family::Gpt, ASTRA, "r2"));
             rounds.record_receipt(
                 HEAD,
-                1,
+                seq,
                 0,
                 Verdict::Clean,
                 eligible,
@@ -200,15 +277,17 @@ mod tests {
             );
             rounds.at(HEAD)
         };
-        let clean = judge(Family::Gemini, NEON, "r1", true);
+        let clean = judge(1, Family::Gemini, NEON, "r1", true);
         assert_eq!(clean.clean(), Some(1));
         assert_eq!(clean.sol_only(), None);
         for rejected in [
-            judge(Family::Gemini, NEON, "r2", true),
-            judge(Family::Gpt, NEON, "r1", true),
-            judge(Family::Gemini, "gemini-5-neon", "r1", true),
-            judge(Family::Gemini, "gemini-4-carbon", "r1", true),
-            judge(Family::Gemini, NEON, "r1", false),
+            judge(0, Family::Gemini, NEON, "r1", true),
+            judge(1, Family::Gemini, NEON, "r3", true),
+            judge(1, Family::Gemini, NEON, "r2", true),
+            judge(1, Family::Gpt, NEON, "r1", true),
+            judge(1, Family::Gemini, "gemini-5-neon", "r1", true),
+            judge(1, Family::Gemini, "gemini-4-carbon", "r1", true),
+            judge(1, Family::Gemini, NEON, "r1", false),
         ] {
             assert_eq!(rejected.clean(), None);
         }

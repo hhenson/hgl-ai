@@ -451,7 +451,7 @@ impl<'a> Reviews<'a> {
         let eligible = eligible
             && self
                 .neon
-                .is_none_or(|n| n.eligible(head, reviewer, family, model));
+                .is_none_or(|n| n.eligible(head, seq, reviewer, family, model));
         self.record(
             head,
             seq,

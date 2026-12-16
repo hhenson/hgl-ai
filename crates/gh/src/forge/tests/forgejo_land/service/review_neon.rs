@@ -5,26 +5,34 @@ use hgl_ai_config::github::NeonFirst;
 use hgl_ai_proto::{Family, Role as SeatRole, Verdict};
 
 const THREAD: &str = "q-1234abcd";
-const ANSWER: &str = "Please use AGY Neon for the first review.";
 const MODEL: &str = "gemini-4-neon";
 
-fn grant(r: &Rig) -> NeonFirst {
+fn option(seq: u64) -> String {
+    format!(
+        "Authorize AGY Neon r3 receipt {seq} for alpha #7 at this exact head, with high-effort Astra and all three exact platform gates still required."
+    )
+}
+
+fn grant(r: &Rig, seq: u64) -> NeonFirst {
     NeonFirst {
         pr: 7,
         head: r.head.clone(),
         model: MODEL.into(),
+        reviewer: "r3".into(),
+        receipt_seq: seq,
         thread: THREAD.into(),
-        owner_answer: ANSWER.into(),
+        owner_answer: format!("accept a: {} (note: independent review)", option(seq)),
     }
 }
 
-async fn owner_record(r: &Rig) {
+async fn owner_record(r: &Rig, seq: u64) {
     let thread = json!({
         "id": THREAD, "kind": "question", "state": "answered", "issue": "alpha#7",
         "title": "First review", "seat": r.s.controller, "seq": 2,
-        "context": format!("Review at {}", r.head),
+        "context": format!("The corrected alpha#7 head is {} on live main {}.", r.head, r.fx.repos.base),
+        "suggested": "a", "options": [{"label":"a","line":option(seq)},{"label":"b","line":"Keep Sol"}],
         "created_at": "20261201T000000Z", "updated_at": "20261201T000100Z",
-        "answer": {"choice": "other", "user": "console:test", "text": ANSWER, "at": "20261201T000100Z"}
+        "answer": {"choice":"accept","option":"a","user":"console:test","note":"independent review\n","at":"20261201T000100Z"}
     });
     r.b.thread_put(THREAD, &thread, 0).await.unwrap();
 }
@@ -44,17 +52,37 @@ async fn reviewers(r: &Rig, effort: &str) {
     r.b.host_put(&host).await.unwrap();
 }
 
-async fn neon(r: &Rig, verdict: Verdict) {
-    review_round(r, ("r3", MODEL), Family::Gemini, verdict, "initial review").await;
+async fn neon(r: &Rig, verdict: Verdict) -> u64 {
+    review_round(r, ("r3", MODEL), Family::Gemini, verdict, "initial review").await
+}
+
+async fn approved_first(r: &mut Rig) {
+    reviewers(r, "high").await;
+    let seq = neon(r, Verdict::Clean).await;
+    owner_record(r, seq).await;
+    r.s.gates.get_mut("alpha").unwrap().neon_first = Some(grant(r, seq));
 }
 
 async fn review_round(
+    r: &Rig,
+    reviewer: (&str, &str),
+    family: Family,
+    verdict: Verdict,
+    evidence: &str,
+) -> u64 {
+    let note = review_note(r, reviewer, family, verdict, evidence);
+    let sent = r.b.send(&note).await.unwrap();
+    assert!(!sent.duplicate, "{evidence}");
+    sent.seq
+}
+
+fn review_note(
     r: &Rig,
     (seat, model): (&str, &str),
     family: Family,
     verdict: Verdict,
     evidence: &str,
-) {
+) -> Note {
     let mut receipt = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
     receipt.reviewer = Seat::new(seat).unwrap();
     receipt.family = family;
@@ -74,7 +102,7 @@ async fn review_round(
     note.issue = 7;
     note.head = Some(r.head.clone());
     note.receipt_identity = Some((SeatRole::Reviewer, family.as_str().into(), model.into()));
-    assert!(!r.b.send(&note).await.unwrap().duplicate, "{evidence}");
+    note
 }
 
 async fn report(r: &Rig) -> check::Report {
@@ -102,17 +130,25 @@ async fn report(r: &Rig) -> check::Report {
 async fn neon_first_requires_the_reviewed_head_and_console_answer_at_both_gates() {
     let mut r = Rig::new().await;
     reviewers(&r, "high").await;
-    neon(&r, Verdict::Clean).await;
+    let seq = neon(&r, Verdict::Clean).await;
     r.review(&r.head, ASTRA).await;
     r.ask().await;
-    let authorized = grant(&r);
+    let authorized = grant(&r, seq);
     r.s.gates.get_mut("alpha").unwrap().neon_first = Some(authorized.clone());
     assert!(report(&r).await.lines[1].record.contains("Sol"));
-    owner_record(&r).await;
+    owner_record(&r, seq).await;
     for invalid in [
         None,
         Some(NeonFirst {
             pr: 8,
+            ..authorized.clone()
+        }),
+        Some(NeonFirst {
+            receipt_seq: seq + 1,
+            ..authorized.clone()
+        }),
+        Some(NeonFirst {
+            reviewer: "r4".into(),
             ..authorized.clone()
         }),
         Some(NeonFirst {
@@ -137,10 +173,31 @@ async fn neon_first_requires_the_reviewed_head_and_console_answer_at_both_gates(
     let read = report(&r).await;
     assert_eq!(read.lines[1].status, Status::Holds, "{}", read.text());
     assert!(read.lines[1].record.contains(THREAD));
-    assert!(read.lines[1].record.contains("Neon first from r3 seq"));
+    assert!(
+        read.lines[1]
+            .record
+            .contains(&format!("Neon first from r3 seq {seq}"))
+    );
     assert!(read.lines[1].record.contains("clean receipt from r2"));
     r.round().await;
     r.assert_once().await;
+}
+
+#[tokio::test]
+async fn neon_routed_copy_cannot_claim_an_unrelated_approved_sequence() {
+    let mut r = Rig::new().await;
+    reviewers(&r, "high").await;
+    let seq = review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "different review").await;
+    let copy = review_note(&r, ("r3", MODEL), Family::Gemini, Verdict::Clean, "copy");
+    r.b.send_with_id(&copy, &format!("coord-routing-{seq}"))
+        .await
+        .unwrap();
+    owner_record(&r, seq).await;
+    r.s.gates.get_mut("alpha").unwrap().neon_first = Some(grant(&r, seq));
+    r.review(&r.head, ASTRA).await;
+    let read = report(&r).await;
+    assert_eq!(read.lines[1].status, Status::Missing, "{}", read.text());
+    assert!(read.lines[1].record.contains("Sol"), "{}", read.text());
 }
 
 #[tokio::test]
@@ -151,10 +208,7 @@ async fn neon_dispatch_rechecks_the_ruling_and_astra_binding_after_recording_the
 
     for change in ["answer", "effort"] {
         let mut r = Box::pin(Rig::new()).await;
-        r.s.gates.get_mut("alpha").unwrap().neon_first = Some(grant(&r));
-        owner_record(&r).await;
-        reviewers(&r, "high").await;
-        neon(&r, Verdict::Clean).await;
+        approved_first(&mut r).await;
         r.review(&r.head, ASTRA).await;
         r.ask().await;
         let barrier = Arc::new(Barrier::new(2));
@@ -165,7 +219,7 @@ async fn neon_dispatch_rechecks_the_ruling_and_astra_binding_after_recording_the
         }
         if change == "answer" {
             let (mut thread, rev) = r.b.thread_get::<Value>(THREAD).await.unwrap().unwrap();
-            thread["answer"]["text"] = "Do not use Neon".into();
+            thread["answer"]["note"] = "Do not use Neon".into();
             r.b.thread_put(THREAD, &thread, rev).await.unwrap();
         } else {
             reviewers(&r, "low").await;
@@ -180,13 +234,9 @@ async fn neon_dispatch_rechecks_the_ruling_and_astra_binding_after_recording_the
 }
 
 #[tokio::test]
-async fn neon_findings_reset_the_first_round_and_protection_and_holds_still_block() {
+async fn neon_findings_require_new_authorization_even_for_the_same_reviewer_and_head() {
     let mut r = Rig::new().await;
-    let gate = grant(&r);
-    r.s.gates.get_mut("alpha").unwrap().neon_first = Some(gate);
-    owner_record(&r).await;
-    reviewers(&r, "high").await;
-    neon(&r, Verdict::Clean).await;
+    approved_first(&mut r).await;
     assert!(report(&r).await.lines[1].record.contains("Astra final"));
     neon(&r, Verdict::Findings).await;
     r.review(&r.head, ASTRA).await;
@@ -202,12 +252,42 @@ async fn neon_findings_reset_the_first_round_and_protection_and_holds_still_bloc
         "finding resolved",
     )
     .await;
+    review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "later final").await;
+    let read = report(&r).await;
+    assert_eq!(read.lines[1].status, Status::Missing, "{}", read.text());
+    assert!(
+        read.lines[1]
+            .record
+            .contains("need a clean owner-authorized Neon")
+    );
+    r.ask().await;
+    r.round().await;
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+}
+
+#[tokio::test]
+async fn neon_approval_does_not_clear_later_astra_findings() {
+    let mut r = Rig::new().await;
+    approved_first(&mut r).await;
+    review_round(&r, ASTRA, Family::Gpt, Verdict::Findings, "regressions").await;
     let read = report(&r).await;
     assert!(
         read.lines[1].record.contains("Astra final"),
         "{}",
         read.text()
     );
+    assert_eq!(read.lines[3].status, Status::Fails, "{}", read.text());
+    assert!(read.lines[3].record.contains(ASTRA.0));
+    r.ask().await;
+    r.round().await;
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    assert!(r.fx.repos.staged(7).is_none());
+}
+
+#[tokio::test]
+async fn neon_approval_still_requires_high_effort_protection_and_no_hold_or_conflict() {
+    let mut r = Rig::new().await;
+    approved_first(&mut r).await;
     reviewers(&r, "low").await;
     review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "low effort").await;
     let read = report(&r).await;

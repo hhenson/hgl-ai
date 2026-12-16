@@ -199,6 +199,8 @@ pub type VerdictResult = (String, VerdictState);
 /// A review receipt as the gate saw it: the seat that sent the note, and its body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeenReceipt {
+    /// Original HGL_NOTES sequence, preserved across routed copies.
+    pub source_seq: u64,
     pub sender: String,
     pub receipt: ReviewReceipt,
 }
@@ -1443,7 +1445,11 @@ fn judge_reviews<'a>(
         if r.receipt.reviewer.as_str() == r.sender && hgl_ai_proto::check_head(head).is_ok() {
             reviews.record_receipt(
                 head,
-                index as u64,
+                if neon.is_some() {
+                    r.source_seq
+                } else {
+                    index as u64
+                },
                 index,
                 r.receipt.verdict,
                 !authors.is_empty()
@@ -2114,7 +2120,7 @@ async fn read_receipts_for_owner(
     owner: &str,
     eligible: impl Fn(&hgl_ai_bus::StreamNote, &ReviewReceipt) -> bool + Send,
 ) -> Result<Vec<SeenReceipt>> {
-    let mut out: Vec<(u64, SeenReceipt)> = Vec::new();
+    let mut out: Vec<SeenReceipt> = Vec::new();
     let mut sources = BTreeSet::new();
     let mut from = 1;
     let seats = s.review_inboxes();
@@ -2122,8 +2128,8 @@ async fn read_receipts_for_owner(
         let (got, last) = bus.read_page(&seats, from, RECEIPT_WINDOW).await?;
         // Page by delivery sequence, but judge reviews by source sequence.
         let Some(last) = last else {
-            out.sort_by_key(|(seq, _)| *seq);
-            return Ok(out.into_iter().map(|(_, seen)| seen).collect());
+            out.sort_by_key(|seen| seen.source_seq);
+            return Ok(out);
         };
         from = last + 1;
         for sn in got {
@@ -2135,6 +2141,7 @@ async fn read_receipts_for_owner(
                     sn.seq
                 };
                 let seen = SeenReceipt {
+                    source_seq: seq,
                     sender: sn.note.sender.to_string(),
                     receipt: r,
                 };
@@ -2142,12 +2149,15 @@ async fn read_receipts_for_owner(
                 // must neither supersede it nor roll back a newer reissue.
                 if seen.receipt.kind == ReceiptKind::Review {
                     if sources.insert(seq) {
-                        out.push((seq, seen));
+                        out.push(seen);
                     }
-                } else if let Some((latest, _)) = out.iter_mut().find(|(_, prior)| *prior == seen) {
-                    *latest = (*latest).max(seq);
+                } else if let Some(prior) = out
+                    .iter_mut()
+                    .find(|prior| prior.sender == seen.sender && prior.receipt == seen.receipt)
+                {
+                    prior.source_seq = prior.source_seq.max(seq);
                 } else {
-                    out.push((seq, seen));
+                    out.push(seen);
                 }
             }
         }
@@ -3840,6 +3850,7 @@ mod tests {
 
     fn seen(sender: &str, receipt: ReviewReceipt) -> SeenReceipt {
         SeenReceipt {
+            source_seq: 1,
             sender: sender.into(),
             receipt,
         }
