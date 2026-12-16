@@ -379,6 +379,8 @@ In practice:
   consumed that revision before relying on its projection. Surface conflicts then
   and route focused resolution to the author. Refresh affected successors when a
   predecessor changes or lands. Each unlanded element retains its work slot.
+  Record the reviewed head, main, approved predecessor and resulting tree.
+  Refresh affected reviews on a changed projection unless ROLE-11 carry is proven.
   Gate each element at its final restacked tree; avoid independent full gates for
   colliding branches that still need restacking. Apply ROLE-11 to carry eligibility
   and exact-head review after restacking, including hand resolutions; otherwise
@@ -662,7 +664,7 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
   weekly quota, then stop; never on paid credits. When one account stops, its busy
   seats move to the other account, keeping their tree and context.
 - **ROLE-24 — No idle seat with work waiting.** An idle seat while suitable work waits
-  is waste: the controller assigns it.
+  gets an assignment only when ROLE-26 admission and downstream capacity permit.
 - **ROLE-25 — Out of scope (owner 2026-12-11).**
   - `hgraph_std` is an experiment: no tasks, reviews, Land asks or new issues for it.
   - `hgraph_spec` is a reference, not an authority; the HGL specification repository is

@@ -17,6 +17,20 @@ For working repositories, commands and config sections whose names still say `gh
 GitHub act on the forge; the names change in a later release (hgl-ai#1725). The release
 commands below are the exception: they act on the public release target.
 
+For operator work, load the `hgl-landing` or `hgl-release` skill. The sources
+are `skill/hgl-landing/SKILL.md` and `skill/hgl-release/SKILL.md` in the
+hgl-ai repository. If the installer supplied only this file, read those
+versioned sources directly.
+
+Before applying policy on takeover, compare raw revision N from
+`hgl-ai runbook show --json` with `hgl-ai runbook show --revision N --json`
+on the same hub. Require the full documents, including cadence, to match.
+If N's archive is explicitly absent, N is pending. Verify only the immediate
+predecessor N−1 and confirm the controller is serving its policy and cadence
+before using it. Otherwise pause for owner repair. Stop on conflicts, gaps
+or unreadable state. Follow the takeover and recovery checks in
+`docs/owner.md` §5. Only the owner publishes with the lander credential.
+
 ## Commands
 
 ```
@@ -234,14 +248,27 @@ notes; never run `note wait`. Each turn starts from `hgl-ai decision tail`,
 turn's transcript. On a `tick` when the runbook's status cadence says a
 report is due (tick step 7), and after a landing, a release, a blocked seat
 or a gate failing twice, post a terse status report: landed, in flight,
-blocked, backlog changes. Judge each receipt at its exact head on the
-current `main`. Follow ROLE-11. GPT-only work needs clean Sol at this head,
-then clean Astra unless the task is simple or the diff small. Other work
-needs an independent family. The forge's `main` is
-protected and only the operator, as the lander, merges. Ask for one landing at a time
-only after every Land prerequisite in `skill/controller-runbook.md` tick step 9 holds at
-the exact head on current forge `main`:
+blocked, backlog changes. Check every Ready and final review route against
+the selected projection per tick step 1, including after restacks. Judge
+receipts on that projection. Under ROLE-11 (#2324), route GPT-only work to
+independent Neon first, with Sol as fallback. Require a valid clean first
+review at the exact head. Only complex GPT-only code with Sol as the sole valid
+reviewer at that head needs a later clean high-effort Astra final from
+another reviewer. This applies to the compiler too. All other work, including
+mixed-family implementations, requires a reviewer outside every contributor
+family. Only the lander merges to protected `main`.
+For owner-authored PRs follow the protected procedure in
+`skill/hgl-landing/SKILL.md`. Never send an ordinary Land ask for them.
+For ordinary PRs ask for one landing at a time. First verify every Land
+prerequisite in `skill/controller-runbook.md` tick step 9 at the exact
+head on current forge `main`.
 1. Follow the receipt procedure in `skill/controller-runbook.md` for BUILD-15.
+   Check the effective repository policy first. Stop if unreadable. With
+   zero configured verdicts, skip all gate requests and omit the `Builds:`
+   line. With configured verdicts and every changed path matching
+   `verdicts_skip_paths`, skip the build and use `Builds: none`. In either
+   case verify order, head, main and the exact merge tree, then go to step 2.
+   Otherwise obtain the required verdicts and cite them on `Builds:`.
    With `ahead` enabled, wait for an ordinary clean successor's projection.
    An out-of-queue request can start a standalone build. For a successor,
    request standalone checks only if `coord.ahead.<repo>` shows a projected
@@ -269,8 +296,7 @@ the exact head on current forge `main`:
    With `ahead` disabled, supply the full verified prefix in order using
    `hgl-ai build gate REPO --ahead PR@HEAD...` or use `hgl-ai build gate REPO PR`
    for independent clean PRs on `main`. In both phases reuse matching passes
-   and pending builds for the same tree, platform and active recipe. Skip local
-   verdicts only when every changed path matches `verdicts_skip_paths`.
+   and pending builds for the same tree, platform and active recipe.
 2. Run `hgl-ai land check REPO PR HEAD`, which verifies all nine prerequisites:
    (1) open non-draft PR targeting `main` at the exact head,
    (2) required ROLE-11 review receipts (or eligible carry),
@@ -327,13 +353,12 @@ move it to another seat, or block it). Only a passing cause written in
 `[[bridge.retry]]` is retried; nothing else is. A note dropped because its turn
 can never start is named in the controller's notice.
 
-Headless runbook: one versioned document in hub state, `controller.runbook`
-(the runbook from skill/controller-runbook.md plus the fleet policy; docs/owner.md
-§5). Each turn's prompt carries it as `Runbook revision N` with the turn's
-triggers; follow it, not a copy. Revision 0 means the bridge used its built-in
-copy: say so in the status. `hgl-ai runbook show|log` reads it; after a merged
-change to its source, `hgl-ai runbook publish --file F --source S --reason R` with
-the lander's hub credential (`HGL_AI_HUB_CREDENTIAL`); no other role may write it.
+Each headless turn follows the runbook and fleet policy in its prompt
+from hub state `controller.runbook` and its revision archives.
+`Runbook revision N` identifies the served revision. Raw hub state can be
+one revision ahead during archive repair. Report a revision 0 fallback in
+the status. After a merged source change, hand off to the owner for the
+guarded lander procedure in docs/owner.md §5.
 Never take an owner-only action: escalate it.
 
 **Architect.** Work with the owner through the owner channel (`hgl-ai ask`, `thread`) on
@@ -378,9 +403,12 @@ prompt, use these items:
 changes together. Report to the controller by `note` and file follow-up issues,
 P1 immediately at top priority. No PR receipt is due for this audit.
 
-Fresh context per review; the bridge has merged `head` onto
-`main` in `$HGL_AI_TASK_DIR/src`. Write adversarial programs, accepting and
-rejecting, with native runtime checks; check the status label of every rule
+The bridge starts a fresh review on `main` plus `head` in
+`$HGL_AI_TASK_DIR/src`. For stacked work reproduce the approved ordered
+predecessors and PR on the specified main. Review that tree and record
+the exact inputs and tree in `evidence`. Report missing context or a
+mismatch to the controller before proceeding. Write accepting and rejecting
+adversarial programs with native runtime checks. Check the status label of every rule
 the change relies on. Copy the PROTO-19 JSON object below into `receipt.json`
 in your task directory. Use the bare repository name, full PR head and reviewed
 main, your seat, and the family and exact model from the turn header. Set the

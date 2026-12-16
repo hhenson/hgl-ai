@@ -146,6 +146,45 @@ async fn a_headless_controller_turn_per_trigger_carries_runbook_and_policy() {
     assert!(c.stdin.contains("HUB RUNBOOK: tick step 8 tracks demo#9."));
     assert!(!c.stdin.contains("built-in fallback"));
     stop(tx, j).await;
+
+    // Restart after the active CAS, before its archive. The previous
+    // every-tick policy must win over both local (3h) and pending (1h).
+    let pending = hgl_ai_proto::runbook::Runbook {
+        revision: 5,
+        status_post_secs: Some(3600),
+        text: "NEW HUB POLICY".into(),
+        ..doc
+    };
+    h.bus
+        .set_state(hgl_ai_proto::runbook::KEY, &pending.to_json());
+    let (tx, j) = h.start_with(&cfg, &["claude"]);
+    for (revision, interval, policy) in [
+        ("4", "20261202T023000Z", "HUB RUNBOOK: tick step 8"),
+        ("5", "20261202T020000Z", "NEW HUB POLICY"),
+    ] {
+        if revision == "5" {
+            h.bus
+                .set_state(&hgl_ai_proto::runbook::revision_key(5), &pending.to_json());
+        }
+        let mut tick = Note::new(
+            Seat::console(),
+            seat("claude"),
+            Kind::Tick,
+            "[console] Tick",
+        );
+        tick.created_at = "20261202T023000Z".into();
+        let id = h.bus.push("claude", tick);
+        assert_eq!(h.bus.wait_settled(id).await, [Ev::Ack]);
+        let calls = h.calls("codex");
+        let call = calls.last().unwrap();
+        assert_eq!(call.env["HGL_AI_RUNBOOK_REVISION"], revision);
+        assert!(call.stdin.contains(policy));
+        assert!(
+            call.stdin
+                .contains(&format!("periodic status interval is {interval}."))
+        );
+    }
+    stop(tx, j).await;
 }
 
 /// hgl-ai#1944: a headless controller turn never binds to an existing task tree on disk,
