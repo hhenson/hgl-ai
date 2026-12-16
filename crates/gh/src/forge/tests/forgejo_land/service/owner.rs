@@ -776,14 +776,19 @@ async fn change_evidence(r: &Rig, t: &Target, change: &str) {
                     .is_some()
             );
         }
-        platform => {
+        "linux" | "macos" | "rewrite" => {
+            let platform = if change == "rewrite" { "linux" } else { change };
             let key = verdict_key(&t.repo, t.pr, platform, &t.head, &t.main, r.rev);
             r.credential(&r.builder)
                 .await
                 .verdict_put(&key, &format!("{} {} fail", t.head, t.main))
                 .await
                 .unwrap();
+            if change == "rewrite" {
+                r.protect(t, platform).await;
+            }
         }
+        _ => panic!("unknown evidence change {change}"),
     }
 }
 
@@ -868,7 +873,14 @@ async fn owner_dispatch_binds_scope_and_notes_across_final_guard() {
 #[tokio::test]
 async fn owner_lease_refresh_preserves_protection_and_independence() {
     use crate::land::check::dispatch_fixture::OWNER_BEFORE_LEASE_REFRESH;
-    for change in ["linux", "macos", SOL.0, ASTRA.0, "unrelated seat"] {
+    for change in [
+        "linux",
+        "macos",
+        "rewrite",
+        SOL.0,
+        ASTRA.0,
+        "unrelated seat",
+    ] {
         Box::pin(change_before_authorization(
             &OWNER_BEFORE_LEASE_REFRESH,
             change,
@@ -1014,8 +1026,8 @@ async fn change_before_authorization(
     assert!(r.fx.repos.staged(7).is_some());
     assert_eq!(r.records().await[0]["state"], "waiting");
     Box::pin(r.round()).await;
-    if matches!(change, "controller host" | "task class") {
-        // A fresh decision may use the new controller location or review tier.
+    if matches!(change, "controller host" | "task class" | "rewrite") {
+        // Only a fresh decision may use the changed but eligible evidence.
         r.assert_once_for(&[42, 7]).await;
         return;
     }
@@ -1065,9 +1077,6 @@ async fn owner_evidence_must_survive_the_final_dispatch_guard() {
                 _ = &mut withdrawal => panic!("missed withdrawal"),
                 _ = held.wait() => {}
             }
-        } else if change == "rewrite" {
-            Box::pin(change_evidence(&r, &t, "linux")).await;
-            r.protect(&t, "linux").await;
         } else {
             Box::pin(change_evidence(&r, &t, change)).await;
         }
