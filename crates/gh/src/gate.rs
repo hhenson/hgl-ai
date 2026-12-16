@@ -3313,23 +3313,23 @@ impl DispatchReview<'_> {
         repo: &str,
         main: &str,
         required: &[String],
+        revision: Option<u64>,
     ) -> Result<()> {
         let pr = &self.facts.pr;
         let trees =
             crate::builds::LandingTrees::for_repo(self.settings, repo, forge.git_read_token());
         for name in required {
-            let state = Box::pin(crate::builds::verdict_state_with(
-                Some(bus),
-                Requests::Landing(None),
-                Some(&trees),
+            if !Box::pin(crate::builds::still_passed(
+                bus,
+                &trees,
                 repo,
                 pr.number,
                 name,
-                &pr.head,
-                main,
+                (&pr.head, main),
+                revision.ok_or_else(|| Error::LandingStopped("missing build recipe".into()))?,
             ))
-            .await?;
-            if !matches!(state, VerdictState::Pass(_)) {
+            .await?
+            {
                 return Err(Error::LandingStopped(format!(
                     "{name} protection changed at review dispatch"
                 )));

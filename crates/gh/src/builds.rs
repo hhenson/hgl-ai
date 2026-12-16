@@ -1071,6 +1071,45 @@ pub(crate) async fn verdict_state_checked(
     verdict_for(bus, requests, trees, &w).await
 }
 
+/// An authorized push needs a recorded pass under its pinned recipe.
+/// A missing or displaced verdict stops dispatch immediately, before the
+/// scheduling path tries to diagnose outstanding work or find a builder.
+pub(crate) async fn still_passed(
+    bus: &Bus,
+    trees: &LandingTrees,
+    repo: &str,
+    pr: u64,
+    name: &str,
+    pair: (&str, &str),
+    recipe: u64,
+) -> Result<bool> {
+    let (head, main) = pair;
+    let w = Want {
+        forge: None,
+        repo,
+        pr,
+        name,
+        head,
+        main,
+        recipe,
+    };
+    let (decision, _) = Box::pin(recorded_decision(bus, Some(trees), &w)).await?;
+    Ok(matches!(decision, Some(VerdictState::Pass(_))))
+}
+
+async fn recorded_decision(
+    bus: &Bus,
+    trees: Option<&LandingTrees>,
+    w: &Want<'_>,
+) -> Result<(Option<VerdictState>, Option<VerdictValue>)> {
+    let (raw, value) = Box::pin(read(bus, &w.key(), w)).await?;
+    let decision = match (judged(&raw, &value, w), trees) {
+        (None, Some(trees)) => Box::pin(same_tree(bus, trees, w)).await?,
+        (other, _) => other,
+    };
+    Ok((decision, value))
+}
+
 async fn verdict_for(
     bus: &Bus,
     requests: Requests<'_>,
@@ -1095,14 +1134,9 @@ async fn try_verdict_for(
     // Losing the compare-and-set means another requester chose the build first.
     // Re-read its intent, including the original PR whose builder verdict we need.
     for _ in 0..16 {
-        let (raw, value) = read(bus, &w.key(), w).await?;
-        if let Some(j) = judged(&raw, &value, w) {
-            return Ok(Some(j));
-        }
-        if let Some(trees) = trees
-            && let Some(reused) = same_tree(bus, trees, w).await?
-        {
-            return Ok(Some(reused));
+        let (decision, value) = Box::pin(recorded_decision(bus, trees, w)).await?;
+        if decision.is_some() {
+            return Ok(decision);
         }
         let Some(platform) = verdict_platform(w.name) else {
             return Ok(Some(VerdictState::Missing(Some(format!(

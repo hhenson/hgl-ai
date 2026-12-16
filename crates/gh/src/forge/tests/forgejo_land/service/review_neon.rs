@@ -253,6 +253,7 @@ async fn neon_dispatch_rechecks_reviewer_bindings_and_contributors() {
         (&REVIEW_GUARD_COMPLETE, "hold"),
         (&REVIEW_GUARD_COMPLETE, "mode"),
         (&REVIEW_GUARD_COMPLETE, "verdict"),
+        (&REVIEW_GUARD_COMPLETE, "recipe"),
         (&REVIEW_GUARD_COMPLETE, "r3"),
         (&AFTER_START_PUSH, "verdict"),
         (&AFTER_START_PUSH, "thread"),
@@ -281,6 +282,15 @@ async fn neon_dispatch_rechecks_reviewer_bindings_and_contributors() {
             review_round(&r, ASTRA, Family::Gpt, Verdict::Findings, "later finding").await;
         } else if change == "global hold" {
             r.b.state_put("hold", "2100-01-01T00:00:00Z").await.unwrap();
+        } else if change == "recipe" {
+            let (_, revision) = hgl_ai_build::store::recipe_put(
+                &r.b,
+                "repo = 'alpha'\n[[step]]\nname = 'changed'\nrun = 'true'\n",
+                None,
+            )
+            .await
+            .unwrap();
+            assert_ne!(revision, r.rev);
         } else if change == "verdict" {
             r.verdict(&r.fx.repos.base, "fail").await;
         } else if change == "thread" {
