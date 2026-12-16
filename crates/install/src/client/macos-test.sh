@@ -16,6 +16,7 @@ id() {
         -u:_build) [ -f "$fixture/user._build" ] && {
             if [ -f "$fixture/uid._build" ]; then cat "$fixture/uid._build"; else echo 521; fi
         } ;;
+        -u:_build2) [ -f "$fixture/user._build2" ] && cat "$fixture/uid._build2" ;;
         -Gn:*) if [ -e "$fixture/admin" ]; then echo "staff admin"; else echo staff; fi ;;
         *) return 1 ;;
     esac

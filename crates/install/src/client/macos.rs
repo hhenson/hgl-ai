@@ -966,6 +966,7 @@ mod tests {
     #[test]
     #[cfg(feature = "integration-tests")]
     fn printed_daemons_migrate_login_jobs_and_resume_after_interruption() {
+        use std::io::Write as _;
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let dir = crate::sys::fake::canonical_tempdir();
@@ -1269,7 +1270,10 @@ mod tests {
         fs::write(&builder_log, "previous failure").unwrap();
         fs::write(&builder_group, "staff").unwrap();
         fs::set_permissions(&builder_log, fs::Permissions::from_mode(0o600)).unwrap();
-        let open_log = fs::File::open(&builder_log).unwrap();
+        let mut open_log = fs::OpenOptions::new()
+            .append(true)
+            .open(&builder_log)
+            .unwrap();
         // A failed group change must not grant read access to the old group.
         let fail_group = fixture.join("fail-chgrp");
         fs::write(&fail_group, "").unwrap();
@@ -1404,22 +1408,45 @@ mod tests {
         assert_eq!(fs::read_to_string(&journal).unwrap(), "b\n");
         assert_eq!(file(format!("hup.{a}")), "HUP\nHUP\n");
         assert!(String::from_utf8_lossy(&resumed.stderr).contains("a handover is in progress"));
+
+        let archive = |prefix: &str| {
+            fs::read_dir(&log_dir)
+                .unwrap()
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with(prefix))
+                .unwrap()
+                .path()
+        };
+        // After the outgoing slot exits, replace the builder account. Its old
+        // descriptor must keep writing only to the private archive.
+        fs::remove_file(fixture.join(format!("system.{a}"))).unwrap();
+        check_logs();
+        let mut replacement = opts.clone();
+        replacement.builder_user = Some("_build2".into());
+        let replaced = run(&printed(&replacement, Some("~/builder.cred")));
+        assert!(replaced.status.success(), "{replaced:?}");
+        assert_ne!(
+            fs::read(fixture.join("uid._build")).unwrap(),
+            fs::read(fixture.join("uid._build2")).unwrap()
+        );
+        let previous = archive("builder.log.previous.");
+        assert_eq!(fs::metadata(&previous).unwrap().mode() & 0o7777, 0o600);
+        open_log.write_all(b" and final output").unwrap();
+        assert_eq!(
+            fs::read_to_string(previous).unwrap(),
+            "previous failure and final output"
+        );
+        assert!(fs::read(&builder_log).unwrap().is_empty());
+        assert_eq!(file("log-owner.builder.log".into()).trim(), "_build2");
+        check_logs();
+
         fs::write(fixture.join("log-owner.bridge.log"), "owner").unwrap();
         opts.builder = false;
         let result = run(&printed(&opts, Some("~/builder.cred")));
         assert!(result.status.success(), "{result:?}");
         assert!(fs::read(&bridge_log).unwrap().is_empty());
-        let archived = fs::read_dir(log_dir)
-            .unwrap()
-            .flatten()
-            .find(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("bridge.log.previous.")
-            })
-            .unwrap();
         assert_eq!(
-            fs::read_to_string(archived.path()).unwrap(),
+            fs::read_to_string(archive("bridge.log.previous.")).unwrap(),
             "previous output"
         );
         assert!(!fixture.join(format!("system.{builder_label}")).exists());
