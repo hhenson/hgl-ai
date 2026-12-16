@@ -943,14 +943,6 @@ impl<B: BusApi> Bridge<B> {
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, ?start, %target, "a tree made after this end; left alone");
                     continue;
                 }
-                // A process that still holds the turn lock is a stray of an earlier turn.
-                let lp = dir.join(lock::TURN_LOCK);
-                if lp.exists()
-                    && matches!(FileLock::turn_patiently(&lp).await, Ok(None))
-                    && !lock::reap_lock_holders(&lp, self.opts.kill_grace).await
-                {
-                    errors.push(format!("a process still held {}", lp.display()));
-                }
             }
             let expected = if note.kind == Kind::Landed {
                 self.roles
@@ -1313,19 +1305,6 @@ impl<B: BusApi> Bridge<B> {
                         }
                         Err(()) => continue,
                     }
-                }
-                let lp = dir.join(lock::TURN_LOCK);
-                if lp.exists()
-                    && matches!(FileLock::turn_patiently(&lp).await, Ok(None))
-                    && !lock::reap_lock_holders(&lp, self.opts.kill_grace).await
-                {
-                    lock(&seat.cleanup).owe(
-                        &task,
-                        o.review,
-                        o.end,
-                        "a process still holds its turn lock",
-                    );
-                    continue;
                 }
             }
             let (s, t, review) = (seat.name().clone(), task.clone(), o.review);

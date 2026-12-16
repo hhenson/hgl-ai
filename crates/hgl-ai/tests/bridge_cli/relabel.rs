@@ -1,5 +1,5 @@
 use super::*;
-use hgl_ai_bridge::lock::{FileLock, TURN_LOCK};
+use hgl_ai_bridge::lock::FileLock;
 use hgl_ai_bus::{HOSTS_TTL, power::PowerEvent};
 use hgl_ai_proto::{HostRecord, TreeRecord, build::builder_key, utc_now_stamp};
 
@@ -125,7 +125,7 @@ fn relabel_keeps_existing_checkouts_and_refuses_busy_clients() {
         err(&refused)
     );
     drop(config_in_use);
-    let lock = FileLock::turn(&work[0].dir.join(TURN_LOCK))
+    let lock = FileLock::try_turn(trees.layout().root(), &work[0].dir)
         .unwrap()
         .unwrap();
     let refused = rename(&[]);

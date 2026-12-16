@@ -1,10 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
-use hgl_ai_bridge::lock::{FileLock, TURN_LOCK};
+use hgl_ai_bridge::lock::FileLock;
 use hgl_ai_bus::{Bus, power::ServiceRecord, read_credential};
 use hgl_ai_config::Config;
 use hgl_ai_proto::{Seat, build::builder_key, seat_lock_key};
@@ -347,9 +347,9 @@ async fn quiet_labels(
     Ok(labels.into_iter().collect())
 }
 
-/// Check the two layout levels without sizing trees or creating any files.
-fn guard_turns(root: &Path) -> anyhow::Result<Vec<FileLock>> {
-    let mut locks = Vec::new();
+/// Check the two layout levels without sizing trees or changing their contents.
+fn guard_turns(root: &Path) -> anyhow::Result<BTreeMap<String, FileLock>> {
+    let mut locks = BTreeMap::new();
     let seats = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(locks),
@@ -372,20 +372,36 @@ fn guard_turns(root: &Path) -> anyhow::Result<Vec<FileLock>> {
             if name != INBOX && parse_task_dir_name(&name).is_none() || !task.path().is_dir() {
                 continue;
             }
-            let path = task.path().join(TURN_LOCK);
-            match FileLock::existing_turn(&path) {
-                Ok(Some(lock)) => locks.push(lock),
-                Ok(None) => {
+            let path = task.path();
+            match FileLock::guard_turn(root, &path, &mut locks) {
+                Ok(true) => {}
+                Ok(false) => {
                     return Err(
                         NotReady(format!("a turn lock is held at {}", path.display())).into(),
                     );
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(e).with_context(|| format!("checking {}", path.display())),
             }
         }
     }
     Ok(locks)
+}
+
+#[test]
+fn relabel_shares_case_variant_guards_but_checks_each_legacy_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let dirs = [root.join("w1/Demo-7"), root.join("w1/demo-7")];
+    for dir in &dirs {
+        fs::create_dir_all(dir).unwrap();
+    }
+    assert_eq!(guard_turns(root).unwrap().len(), 1);
+    for dir in &dirs {
+        let legacy = File::create(dir.join("turn.lock")).unwrap();
+        legacy.try_lock().unwrap();
+        assert!(guard_turns(root).is_err());
+        legacy.unlock().unwrap();
+    }
 }
 
 fn replace_host(mut text: String, old: &str, new: &str) -> anyhow::Result<String> {

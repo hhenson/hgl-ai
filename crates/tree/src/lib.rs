@@ -950,40 +950,6 @@ impl Trees {
         review: bool,
         generation: Option<(&str, Option<u64>, Option<u64>)>,
     ) -> Result<Option<Removed>> {
-        self.remove_checked(seat, task, review, generation, None)
-    }
-
-    /// Remove only the directory whose turn lock the caller is holding.
-    pub fn remove_guarded(
-        &self,
-        seat: &Seat,
-        task: &TaskKey,
-        review: bool,
-        turn_lock: (u64, u64),
-    ) -> Result<Option<Removed>> {
-        self.remove_checked(seat, task, review, None, Some(turn_lock))
-    }
-
-    /// Salvage only the displaced generation whose turn lock the caller is holding.
-    pub fn remove_guarded_generation(
-        &self,
-        seat: &Seat,
-        task: &TaskKey,
-        review: bool,
-        turn_lock: (u64, u64),
-        generation: (&str, Option<u64>, Option<u64>),
-    ) -> Result<Option<Removed>> {
-        self.remove_checked(seat, task, review, Some(generation), Some(turn_lock))
-    }
-
-    fn remove_checked(
-        &self,
-        seat: &Seat,
-        task: &TaskKey,
-        review: bool,
-        generation: Option<(&str, Option<u64>, Option<u64>)>,
-        turn_lock: Option<(u64, u64)>,
-    ) -> Result<Option<Removed>> {
         let dir = self.layout.task_dir(seat, task, review)?;
         if std::fs::symlink_metadata(&dir).is_err() {
             return Ok(None);
@@ -994,16 +960,6 @@ impl Trees {
             return Ok(None);
         }
         let dir = self.layout.confine_existing(&dir)?;
-        if let Some(turn_lock) = turn_lock {
-            use std::os::unix::fs::MetadataExt as _;
-            let lock = dir.join("turn.lock");
-            let current = std::fs::symlink_metadata(&lock).map_err(|e| TreeError::io(&lock, e))?;
-            if !current.is_file() || (current.dev(), current.ino()) != turn_lock {
-                return Err(TreeError::Invalid(
-                    "the tree's turn lock changed before removal".into(),
-                ));
-            }
-        }
         // A stopped clean removal resumes first, and only a readable record of this tree is
         // removed (hgl-ai#538): anything else at `task.json` keeps the directory.
         self.check_before_replace(&dir, seat, task, review)?;
@@ -1647,12 +1603,14 @@ impl Trees {
     /// Lock a clone before inspecting or changing it, including its initialization.
     fn lock_clone(&self, repo: &str) -> Result<CloneLock> {
         let clone = self.layout.clone_dir(repo)?;
-        let locks = self.layout.root().join("clones").join(".locks");
-        mkdir(&locks)?;
-        let path = locks.join(format!(
-            "{}.lock",
-            clone.file_name().unwrap().to_string_lossy()
-        ));
+        let locks = hgl_ai_config::work_locks::ensure(self.layout.root())
+            .map_err(|e| TreeError::io(&hgl_ai_config::work_locks::path(self.layout.root()), e))?;
+        let mut name = format!("{}.lock", clone.file_name().unwrap().to_string_lossy());
+        if hgl_ai_config::work_locks::is_turn_lock(&name) {
+            // Repository names cannot start with a dot. Keep the namespaces disjoint.
+            name.insert(0, '.');
+        }
+        let path = locks.join(name);
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)

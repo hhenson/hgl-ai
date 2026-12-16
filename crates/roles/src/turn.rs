@@ -17,7 +17,7 @@ use hgl_ai_bridge::adapter::capture::LiveCapture;
 #[cfg(test)]
 use hgl_ai_bridge::adapter::{self, Parser};
 use hgl_ai_bridge::bus::{CheckoutBus, CompletionBus, NoteBus, PromptBus};
-use hgl_ai_bridge::lock::{self, FileLock};
+use hgl_ai_bridge::lock::{FileLock, Purpose, TurnLock};
 use hgl_ai_bridge::proc::{self, Ended, Limits, Stop};
 use hgl_ai_bridge::turn::{Ending, Failure, Job, Outcome, Plan, Target, TurnOut};
 use hgl_ai_bridge::{Bridge, BusApi, Options, TurnMark};
@@ -567,16 +567,14 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
     ) -> Result<(Vec<(PathBuf, hgl_ai_tree::TaskFile)>, Vec<FileLock>), Outcome> {
         let mut dirs = Vec::with_capacity(job.set_trees.len());
         let mut locks = Vec::with_capacity(job.set_trees.len());
-        // Every existing tree's lock first: a busy one stops the set before any is touched.
+        // Every tree's lock first: a busy one stops the set before any is touched.
         for (_, task, _) in &job.set_trees {
             let dir = self
                 .trees
                 .layout()
                 .task_dir(seat, task, true)
                 .map_err(|e| Outcome::PrepFailed(e.to_string()))?;
-            if dir.exists() {
-                locks.push(take_lock(&dir).await?);
-            }
+            locks.push(take_lock(self.trees.layout().root(), &dir).await?);
             dirs.push(dir);
         }
         let mut made = Vec::with_capacity(job.set_trees.len());
@@ -604,13 +602,6 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
             {
                 tracing::warn!(key = %created.record.key(), "registering: {e}");
             }
-            // The new tree's own lock file; the old one went with the old tree.
-            if !locks
-                .iter()
-                .any(|l| same_file(l, &created.dir.join(lock::TURN_LOCK)))
-            {
-                locks.push(take_lock(&created.dir).await?);
-            }
             made.push((created.dir, created.file));
         }
         Ok((made, locks))
@@ -623,6 +614,13 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
         // The directory, its tree, and its turn lock.
         let (dir, held, file, start) = match &job.target {
             Target::Inbox => {
+                // Reject linked seats and inboxes before creating tmp/ or build/.
+                let inbox = self
+                    .trees
+                    .layout()
+                    .inbox_dir(&name)
+                    .map_err(|e| Outcome::PrepFailed(e.to_string()))?;
+                let held = take_lock(self.trees.layout().root(), &inbox).await?;
                 let trees = self.trees.clone();
                 let n = name.clone();
                 let dir = match tokio::task::spawn_blocking(move || trees.ensure_inbox(&n)).await {
@@ -630,7 +628,6 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                     Ok(Err(e)) => return Err(Outcome::PrepFailed(e.to_string())),
                     Err(e) => return Err(Outcome::PrepFailed(e.to_string())),
                 };
-                let held = take_lock(&dir).await?;
                 (dir, held, None, None)
             }
             Target::Tree { task, review } => {
@@ -638,10 +635,7 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                     Ok(d) => d,
                     Err(e) => return Err(Outcome::PrepFailed(e.to_string())),
                 };
-                let mut held = None;
-                if dir.exists() {
-                    held = Some(take_lock(&dir).await?);
-                }
+                let held = take_lock(self.trees.layout().root(), &dir).await?;
                 if *review
                     && matches!(job.create, Some((_, Create::Review { .. })))
                     && dir.join(TASK_FILE).exists()
@@ -650,7 +644,7 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                     clear_review(self.host, self.bus, self.trees, &name, task, &dir)
                         .await
                         .map_err(Outcome::PrepFailed)?;
-                } else if held.is_some() && job.create.is_some() && !dir.join(TASK_FILE).exists() {
+                } else if dir.exists() && job.create.is_some() && !dir.join(TASK_FILE).exists() {
                     self.host
                         .stop_tree_runs(&name, &dir)
                         .await
@@ -709,11 +703,6 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                         Ok(f) => f,
                         Err(e) => return Err(Outcome::PrepFailed(e.to_string())),
                     },
-                };
-                // The tree may be new (or recreated): hold the lock of the file now there.
-                let held = match held.filter(|l| same_file(l, &dir.join(lock::TURN_LOCK))) {
-                    Some(l) => l,
-                    None => take_lock(&dir).await?,
                 };
                 // A kept implementor tree a newer handoff reaches (hgl-ai#55): the task may
                 // have been elsewhere since its last, so its class follows the newest
@@ -1671,7 +1660,7 @@ impl<B: CompletionBus, H: TreeLocks> Execution<'_, B, H> {
                 tracing::warn!(seat = %name, %error, "reconciling turn builds");
             }
         } else {
-            tracing::error!(seat = %name, "a process of the turn survived; the turn lock stays held by it");
+            tracing::error!(seat = %name, "turn cleanup unverified, skipping commit and push");
         }
         drop(held);
         let ready_check_error = if let (Some(push_state), Some(f)) = (push_check, file.as_ref()) {
@@ -2124,26 +2113,12 @@ fn clean_head(cwd: &Path) -> Option<Vec<u8>> {
     git(&["rev-parse", "HEAD"])
 }
 
-/// Take `<dir>/turn.lock`, or the `Busy` outcome when another process holds it.
-async fn take_lock(dir: &Path) -> Result<FileLock, Outcome> {
-    let p = dir.join(lock::TURN_LOCK);
-    match FileLock::turn_patiently(&p).await {
-        Ok(Some(l)) => Ok(l),
-        Ok(None) => Err(Outcome::Busy(lock::holders(&p))),
-        Err(e) => Err(Outcome::PrepFailed(format!("{}: {e}", p.display()))),
-    }
-}
-
-fn same_file(l: &FileLock, p: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(p).is_ok_and(|m| l.id() == Some((m.dev(), m.ino())))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (l, p);
-        true
+/// Take the name's lock before creating or replacing the checkout.
+async fn take_lock(root: &Path, dir: &Path) -> Result<FileLock, Outcome> {
+    match FileLock::turn(root, dir, Purpose::Start).await {
+        Ok(TurnLock::Taken(l)) => Ok(l),
+        Ok(TurnLock::Busy(why)) => Err(Outcome::Busy(why)),
+        Err(e) => Err(Outcome::PrepFailed(format!("{}: {e}", dir.display()))),
     }
 }
 

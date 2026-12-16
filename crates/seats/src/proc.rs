@@ -6,8 +6,7 @@
 //! per-line bound.
 //! Whatever ends the turn (exit, time or memory limit, stop, shutdown, a panic in the
 //! bridge) the cap's [`Stopper`] ends the tree, and [`run`] then kills any leftover and
-//! returns only once none is left, so a note is never naked while an agent of the turn
-//! still runs.
+//! reports whether it could verify that none is left.
 //!
 //! The leftovers of a turn are the processes of its process group (the cap starts the
 //! agent as a group leader), and on Linux also those of its cgroup (the turn's slice, which
@@ -38,8 +37,9 @@ pub const NOTE_TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 pub trait TurnLock: Sync {
     /// Write the prompt and return an input descriptor that keeps the lock held.
     fn input(&self, input: &[u8]) -> std::io::Result<std::fs::File>;
-    /// The device and inode used to find processes holding the lock.
-    fn id(&self) -> Option<(u64, u64)>;
+    /// An independent open of the same file for holder listings after cancellation.
+    /// Keeping this descriptor must not keep the flock held.
+    fn listing_file(&self) -> Option<Arc<std::fs::File>>;
     /// The lock path for diagnostics and systems that find holders by name.
     fn path(&self) -> &std::path::Path;
 }
@@ -192,7 +192,7 @@ pub struct Run {
     pub stderr_tail: String,
     /// Stdout lines longer than the bound, skipped.
     pub long_lines: usize,
-    /// `false` if some process of the turn outlived every kill (logged).
+    /// False if a process survived or cleanup could not verify its exit.
     pub reaped: bool,
 }
 
@@ -211,18 +211,26 @@ pub struct Limits {
 }
 
 /// How to find the processes of one turn.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct TreeId {
     /// The cap's cgroup directory: the turn's slice, or its scope when there is no slice.
     pub cgroup: Option<PathBuf>,
-    /// Device and inode of the turn lock.
-    pub lock: Option<(u64, u64)>,
+    /// An open file for identity checks during the listing, including after a panic.
+    pub lock: Option<Arc<std::fs::File>>,
     /// The turn lock's path, for systems that find its holders by name (`lsof`).
     pub lock_path: Option<PathBuf>,
     /// The value of [`MARKER`] in the turn's environment.
     pub marker: Option<String>,
     /// The process group the agent leads.
     pub pgid: Option<i32>,
+}
+
+impl TreeId {
+    fn lock_id(&self) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = self.lock.as_ref()?.metadata().ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
 }
 
 /// Where a running turn publishes its [`TreeId`], so a caller can reap it after a panic.
@@ -604,7 +612,7 @@ async fn run_with_env(
     }
     let mut tree = TreeId {
         cgroup: None,
-        lock: lock.and_then(TurnLock::id),
+        lock: lock.and_then(TurnLock::listing_file),
         lock_path: lock.map(|l| l.path().to_path_buf()),
         marker: Some(marker.to_string()),
         pgid: None,
@@ -850,11 +858,31 @@ impl Drop for Guard {
     }
 }
 
+#[derive(Default)]
+struct Listing {
+    pids: Vec<i32>,
+    // An unproven flock can block completion but cannot authorize a signal.
+    inconclusive: bool,
+}
+
+impl Listing {
+    #[cfg(any(target_os = "linux", test))]
+    fn confirmed(&mut self, proof: FlockProof) -> bool {
+        self.inconclusive |= proof == FlockProof::Inconclusive;
+        proof == FlockProof::Held
+    }
+
+    fn gone(&self) -> bool {
+        self.pids.is_empty() && !self.inconclusive
+    }
+}
+
 /// SIGTERM what is left of the tree, wait up to `grace`, SIGKILL, wait up to `wait`.
 /// `true` when nothing of it is left.
 pub async fn reap(t: &TreeId, grace: Duration, wait: Duration) -> bool {
-    if members(t).is_empty() {
-        return true;
+    let initial = imp::listing(t);
+    if initial.pids.is_empty() {
+        return initial.gone();
     }
     imp::signal(t, libc::SIGTERM);
     if gone_within(t, grace).await {
@@ -864,14 +892,14 @@ pub async fn reap(t: &TreeId, grace: Duration, wait: Duration) -> bool {
     if gone_within(t, wait).await {
         return true;
     }
-    tracing::error!(left = ?members(t), "processes of a turn survived SIGKILL");
+    tracing::error!(left = ?members(t), "could not verify turn cleanup after SIGKILL");
     false
 }
 
 async fn gone_within(t: &TreeId, d: Duration) -> bool {
     let end = Instant::now() + d;
     loop {
-        if members(t).is_empty() {
+        if imp::listing(t).gone() {
             return true;
         }
         if Instant::now() >= end {
@@ -883,7 +911,7 @@ async fn gone_within(t: &TreeId, d: Duration) -> bool {
 
 /// Live (non-zombie) processes of the tree, never this process.
 pub fn members(t: &TreeId) -> Vec<i32> {
-    imp::members(t)
+    imp::listing(t).pids
 }
 
 /// The scope cgroup the cap moved `pid` into, once it has.
@@ -934,7 +962,9 @@ fn signal_group(t: &TreeId, sig: libc::c_int) {
 /// `/proc` offers. Built everywhere (and tested on Linux); used where there is no `/proc`.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) mod ps {
+    use super::{Listing, TreeId};
     use hgl_ai_cap::procs;
+    use std::collections::BTreeSet;
     use std::io::Read as _;
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -950,11 +980,20 @@ pub(crate) mod ps {
             .spawn();
         let mut child = child?;
         let mut buf = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            let _ = out.take(LIST).read_to_end(&mut buf);
+        let read = child
+            .stdout
+            .take()
+            .unwrap()
+            .take(LIST + 1)
+            .read_to_end(&mut buf);
+        if read.is_err() || buf.len() as u64 > LIST {
+            let _ = child.kill();
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        let status = child.wait()?;
+        read?;
+        if !status.success() || buf.len() as u64 > LIST {
+            return Err(std::io::Error::other("incomplete lock holder listing"));
+        }
         Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 
@@ -981,23 +1020,139 @@ pub(crate) mod ps {
             .is_none_or(|p| p.zombie)
     }
 
-    fn lsof_listing(macos: bool, mut run: impl FnMut(&str) -> std::io::Result<String>) -> String {
-        if macos {
+    fn lsof_listing(
+        macos: bool,
+        mut run: impl FnMut(&str) -> std::io::Result<String>,
+    ) -> std::io::Result<Vec<i32>> {
+        let output = if macos {
             run("/usr/sbin/lsof").or_else(|_| run("lsof"))
         } else {
             run("lsof")
+        }?;
+        output
+            .lines()
+            .map(|line| {
+                line.trim()
+                    .parse()
+                    .map_err(|_| std::io::Error::other("invalid lsof pid"))
+            })
+            .collect()
+    }
+
+    /// A path-based listing is evidence only while it names the held descriptor.
+    fn verified_holders(
+        t: &TreeId,
+        list: impl FnOnce(&Path) -> std::io::Result<Vec<i32>>,
+    ) -> Option<Vec<i32>> {
+        use std::os::unix::fs::MetadataExt as _;
+        let path = t.lock_path.as_deref()?;
+        let id = t.lock_id()?;
+        let matches = || {
+            path.symlink_metadata()
+                .is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == id)
+        };
+        if !matches() {
+            return None;
         }
-        .unwrap_or_default()
+        let pids = list(path).ok()?;
+        matches().then_some(pids)
+    }
+
+    pub(super) fn turn_listing(
+        t: &TreeId,
+        table: &[(i32, i32, bool)],
+        list: impl FnOnce(&Path) -> std::io::Result<Vec<i32>>,
+    ) -> Listing {
+        let me = std::process::id() as i32;
+        let mut out = BTreeSet::new();
+        // A failed holder check cannot authorize a signal or prove the
+        // turn has ended. Independently verified group members still count.
+        let holders = if t.lock_path.is_some() || t.lock.is_some() {
+            verified_holders(t, list)
+        } else {
+            Some(Vec::new())
+        };
+        let failed = holders.is_none();
+        let mut pending: BTreeSet<_> = holders
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| *p != me && *p > 1)
+            .collect();
+        for &(pid, pgid, zombie) in table {
+            // lsof runs after this snapshot. A zombie's PID may have been
+            // reused by a new holder, so leave that holder pending.
+            if zombie {
+                continue;
+            }
+            let holder = pending.remove(&pid);
+            if pid != me && pid > 1 && (holder || t.pgid == Some(pgid)) {
+                out.insert(pid);
+            }
+        }
+        Listing {
+            pids: out.into_iter().collect(),
+            inconclusive: failed || !pending.is_empty(),
+        }
+    }
+
+    #[test]
+    fn only_verified_absence_allows_turn_completion() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("lock");
+        let file = std::fs::File::create(&path).unwrap();
+        let tree = TreeId {
+            lock: Some(std::sync::Arc::new(file)),
+            lock_path: Some(path),
+            ..TreeId::default()
+        };
+        let me = std::process::id() as i32;
+        let pid = me + 1;
+        let table = [(pid, pid, false)];
+        let unverified = |listing: Listing| {
+            assert!(listing.pids.is_empty(), "no unverified signal targets");
+            assert!(!listing.gone(), "no commit or push without proof of exit");
+        };
+        assert!(turn_listing(&tree, &table, |_| Ok(vec![])).gone());
+        assert!(turn_listing(&tree, &table, |_| Ok(vec![me])).gone());
+        let missing = TreeId {
+            lock: None,
+            ..tree.clone()
+        };
+        unverified(turn_listing(&missing, &table, |_| panic!("no descriptor")));
+        let held = turn_listing(&tree, &table, |_| Ok(vec![pid]));
+        assert_eq!(held.pids, [pid]);
+        assert!(!held.gone());
+        unverified(turn_listing(&tree, &[], |_| Ok(vec![pid])));
+        unverified(turn_listing(&tree, &table, |_| {
+            lsof_listing(true, |_| Err(std::io::Error::other("incomplete listing")))
+        }));
+        let group = TreeId {
+            pgid: Some(pid),
+            ..tree.clone()
+        };
+        let stale = [(pid, pid, true)];
+        assert!(turn_listing(&group, &stale, |_| Ok(vec![])).gone());
+        unverified(turn_listing(&group, &stale, |_| Ok(vec![pid])));
+        let mixed = [stale[0], (pid + 1, pid, false)];
+        let conflict = turn_listing(&group, &mixed, |_| Ok(vec![pid]));
+        assert_eq!(conflict.pids, [pid + 1]);
+        assert!(conflict.inconclusive);
+        let partial = turn_listing(&group, &table, |_| Err(std::io::ErrorKind::NotFound.into()));
+        assert_eq!(partial.pids, [pid]);
+        assert!(partial.inconclusive);
+        unverified(turn_listing(&tree, &table, |p| {
+            std::fs::remove_file(p).unwrap();
+            std::fs::File::create(p).unwrap();
+            Ok(vec![pid])
+        }));
+        unverified(turn_listing(&tree, &table, |_| panic!("wrong file")));
     }
 
     /// The processes that have `path` open.
-    pub fn holders(path: &Path) -> Vec<i32> {
+    pub fn holders(path: &Path) -> std::io::Result<Vec<i32>> {
         lsof_listing(cfg!(target_os = "macos"), |program| {
             listing(Command::new(program).arg("-t").arg("--").arg(path))
         })
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect()
     }
 
     #[cfg(test)]
@@ -1012,38 +1167,237 @@ pub(crate) mod ps {
                 Ok("42\n".into())
             }
         });
-        assert_eq!(out, "42\n");
+        assert_eq!(out.unwrap(), [42]);
         assert_eq!(calls, ["/usr/sbin/lsof", "lsof"]);
         calls.clear();
         assert_eq!(
             lsof_listing(true, |p| {
                 calls.push(p.to_owned());
                 Ok(String::new())
-            }),
-            ""
+            })
+            .unwrap(),
+            Vec::<i32>::new()
         );
         assert_eq!(calls, ["/usr/sbin/lsof"]);
         calls.clear();
-        lsof_listing(false, |p| {
-            calls.push(p.to_owned());
-            Err(std::io::ErrorKind::NotFound.into())
-        });
+        assert!(
+            lsof_listing(false, |p| {
+                calls.push(p.to_owned());
+                Err(std::io::ErrorKind::NotFound.into())
+            })
+            .is_err()
+        );
         assert_eq!(calls, ["lsof"]);
+        assert!(lsof_listing(true, |_| Ok("42\ninvalid\n".into())).is_err());
+    }
+}
+
+/// The device and inode in this record belong to the same open file
+/// description as the flock. A bind mount can have a different mount ID.
+#[cfg(any(target_os = "linux", test))]
+fn exclusive_flock(info: &str) -> Option<&str> {
+    info.lines()
+        .filter_map(|line| line.strip_prefix("lock:"))
+        .find_map(|lock| {
+            let mut fields = lock.split_ascii_whitespace();
+            if fields.nth(1) == Some("FLOCK")
+                && fields.next() == Some("ADVISORY")
+                && fields.next() == Some("WRITE")
+            {
+                fields.nth(1) // skip the original locker's pid
+            } else {
+                None
+            }
+        })
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlockProof {
+    Absent,
+    Inconclusive,
+    Held,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn verified_turn_flock(
+    lock: (u64, u64),
+    direct_id: Option<&str>,
+    stat: impl Fn() -> Option<(u64, u64)>,
+    read: impl FnOnce() -> std::io::Result<String>,
+    pin: impl FnOnce() -> Option<((u64, u64), String)>,
+) -> FlockProof {
+    if stat() != Some(lock) {
+        return FlockProof::Absent;
+    }
+    let Ok(info) = read() else {
+        return FlockProof::Inconclusive;
+    };
+    let Some(record) = exclusive_flock(&info) else {
+        return FlockProof::Absent;
+    };
+    if stat() != Some(lock) {
+        return FlockProof::Inconclusive;
+    }
+    // Two stats cannot exclude an fd swapped away and back. On OverlayFS
+    // even an equal flock record requires the pinned description.
+    if Some(record) == direct_id
+        || pin().is_some_and(|(id, local)| id == lock && exclusive_flock(&local) == Some(record))
+    {
+        FlockProof::Held
+    } else {
+        FlockProof::Inconclusive
+    }
+}
+
+#[test]
+fn only_an_exclusive_flock_on_the_expected_file_counts() {
+    use FlockProof::{Absent, Held, Inconclusive};
+    let lock = (7, 42);
+    let fd = std::cell::Cell::new(lock);
+    let stat = || Some(fd.get());
+    let info = "mnt_id:\t18\nino:\t42\nlock:\t1: FLOCK  ADVISORY  WRITE 123 00:07:42 0 EOF\n";
+    let check = |s: &str, pinned| {
+        verified_turn_flock(lock, Some("00:07:42"), stat, || Ok(s.into()), || pinned)
+    };
+    assert_eq!(check(info, None), Held);
+    assert_eq!(check("ino:\t42\n", None), Absent);
+    assert_eq!(check(&info.replace("FLOCK", "POSIX"), None), Absent);
+    assert_eq!(check(&info.replace("WRITE", "READ"), None), Absent);
+    assert_eq!(check(&info.replace("07:42", "07:43"), None), Inconclusive);
+
+    // Both remote stats see the unlocked original. The intervening read
+    // sees a flock on a different layer with the same inode number.
+    let overlay = info.replace("00:07", "00:ab");
+    assert_eq!(check(&overlay, None), Inconclusive);
+    assert_eq!(
+        check(&overlay, Some(((8, 42), overlay.clone()))),
+        Inconclusive
+    );
+    assert_eq!(
+        check(&overlay, Some((lock, "ino:\t42\n".into()))),
+        Inconclusive
+    );
+    assert_eq!(check(&overlay, Some((lock, info.into()))), Inconclusive);
+    assert_eq!(check(&overlay, Some((lock, overlay.clone()))), Held);
+
+    // With xino overflow another layer can even produce the same record.
+    // Both stats still see the original descriptor after a swap and restore.
+    let equal_record =
+        |pinned| verified_turn_flock(lock, None, stat, || Ok(info.into()), || pinned);
+    let mut listing = Listing::default();
+    assert!(listing.gone());
+    assert!(
+        !listing.confirmed(equal_record(None)),
+        "no signal without proof"
+    );
+    assert!(!listing.gone(), "no commit or push without proof of exit");
+    assert_eq!(equal_record(Some(((8, 42), info.into()))), Inconclusive);
+    assert_eq!(
+        equal_record(Some((lock, "ino:\t42\n".into()))),
+        Inconclusive
+    );
+    assert_eq!(equal_record(Some((lock, info.into()))), Held);
+    assert_eq!(
+        verified_turn_flock(
+            lock,
+            Some("00:07:42"),
+            stat,
+            || {
+                fd.set((8, 42));
+                Ok(info.into())
+            },
+            || None
+        ),
+        Inconclusive
+    );
+    assert_eq!(
+        verified_turn_flock(
+            lock,
+            Some("00:07:42"),
+            stat,
+            || panic!("wrong file"),
+            || None
+        ),
+        Absent
+    );
+}
+
+#[cfg(any(test, all(target_os = "linux", feature = "test-util")))]
+#[doc(hidden)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChildProof {
+    Direct,
+    Pinned,
+    MissingPin,
+}
+
+/// Btrfs can report a different device in the flock record than in stat.
+#[cfg(any(test, all(target_os = "linux", feature = "test-util")))]
+fn child_proof(direct: Option<&str>, info: &str, pin: impl FnOnce() -> bool) -> ChildProof {
+    let record = exclusive_flock(info).expect("child's inherited exclusive flock");
+    if direct == Some(record) {
+        ChildProof::Direct
+    } else if pin() {
+        ChildProof::Pinned
+    } else {
+        ChildProof::MissingPin
+    }
+}
+
+#[test]
+fn a_subvolume_device_mismatch_requires_a_pin() {
+    let info = "lock:\t1: FLOCK  ADVISORY  WRITE 123 00:ab:42 0 EOF\n";
+    assert_eq!(
+        child_proof(Some("00:ab:42"), info, || panic!("direct match")),
+        ChildProof::Direct
+    );
+    for direct in [Some("00:07:42"), None] {
+        assert_eq!(child_proof(direct, info, || false), ChildProof::MissingPin);
+        assert_eq!(child_proof(direct, info, || true), ChildProof::Pinned);
     }
 }
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{MARKER, TreeId, cgroup_procs, signal_group};
+    use super::{FlockProof, Listing, MARKER, TreeId, cgroup_procs, signal_group};
     use std::collections::BTreeSet;
     use std::io::Read as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::fs::MetadataExt;
 
-    pub fn members(t: &TreeId) -> Vec<i32> {
+    /// Only allow a direct record match after ruling out OverlayFS on
+    /// the bridge's open lock. An unknown filesystem requires pinning too.
+    fn direct_flock_id(file: &std::fs::File, dev: u64, ino: u64) -> Option<String> {
+        let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: file stays open and fs has space for one statfs result.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), fs.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: fstatfs initialized the result on success.
+        let fs = unsafe { fs.assume_init() };
+        if fs.f_type as u32 == libc::OVERLAYFS_SUPER_MAGIC as u32 {
+            return None;
+        }
+        Some(format!(
+            "{:02x}:{:02x}:{ino}",
+            libc::major(dev),
+            libc::minor(dev)
+        ))
+    }
+
+    pub(super) fn listing(t: &TreeId) -> Listing {
         if t.cgroup.is_none() && t.lock.is_none() && t.marker.is_none() && t.pgid.is_none() {
-            return Vec::new();
+            return Listing::default();
         }
         let me = std::process::id() as i32;
+        let lock_id = t.lock_id().map(|(dev, ino)| {
+            let direct = t
+                .lock
+                .as_deref()
+                .and_then(|file| direct_flock_id(file, dev, ino));
+            ((dev, ino), direct)
+        });
         let my_exe = std::fs::read_link("/proc/self/exe").ok();
         let mut out = BTreeSet::new();
         if let Some(cg) = &t.cgroup {
@@ -1053,6 +1407,10 @@ mod imp {
             .marker
             .as_ref()
             .map(|m| format!("{MARKER}={m}").into_bytes());
+        let mut result = Listing {
+            inconclusive: t.lock.is_some() && lock_id.is_none(),
+            ..Listing::default()
+        };
         if let Ok(rd) = std::fs::read_dir("/proc") {
             for e in rd.flatten() {
                 let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
@@ -1073,18 +1431,24 @@ mod imp {
                     continue;
                 }
                 if t.pgid.is_some_and(|g| g == pgrp)
-                    || t.lock.is_some_and(|l| holds(pid, l))
+                    || lock_id.as_ref().is_some_and(|(lock, direct)| {
+                        result.confirmed(holds(pid, *lock, direct.as_deref()))
+                    })
                     || marker.as_ref().is_some_and(|m| has_env(pid, m))
                 {
                     out.insert(pid);
                 }
             }
+        } else {
+            result.inconclusive = true;
         }
-        out.into_iter()
+        result.pids = out
+            .into_iter()
             .filter(|p| {
                 *p != me && *p > 1 && stat(*p).is_some_and(|(s, _, _)| s != 'Z' && s != 'X')
             })
-            .collect()
+            .collect();
+        result
     }
 
     /// `(state, ppid, pgrp)`.
@@ -1099,12 +1463,59 @@ mod imp {
         Some((state, ppid, pgrp))
     }
 
-    fn holds(pid: i32, lock: (u64, u64)) -> bool {
+    /// A private duplicate keeps stat and fdinfo on one description even
+    /// if the other process reuses its fd. A denied copy proves nothing.
+    fn pinned_flock(pid: i32, fd: i32) -> Option<((u64, u64), String)> {
+        // SAFETY: pidfd_open takes a numeric pid and flags.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: the successful call returned a new owned pidfd.
+        let process = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+        // SAFETY: process is live here and the remaining arguments are integers.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_getfd, process.as_raw_fd(), fd, 0) };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: pidfd_getfd returned a new owned duplicate.
+        let file = unsafe { std::fs::File::from_raw_fd(raw as i32) };
+        let meta = file.metadata().ok()?;
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{raw}")).ok()?;
+        Some(((meta.dev(), meta.ino()), info))
+    }
+
+    #[cfg(feature = "test-util")]
+    pub fn child_flock_proof(file: &std::fs::File, pid: i32, fd: i32) -> super::ChildProof {
+        let meta = file.metadata().unwrap();
+        let direct = direct_flock_id(file, meta.dev(), meta.ino());
+        let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).unwrap();
+        super::child_proof(direct.as_deref(), &info, || pinned_flock(pid, fd).is_some())
+    }
+
+    fn holds(pid: i32, lock: (u64, u64), direct_id: Option<&str>) -> FlockProof {
         let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-            return false;
+            return FlockProof::Absent;
         };
-        rd.flatten()
-            .any(|e| std::fs::metadata(e.path()).is_ok_and(|m| (m.dev(), m.ino()) == lock))
+        let mut proof = FlockProof::Absent;
+        for e in rd.flatten() {
+            match super::verified_turn_flock(
+                lock,
+                direct_id,
+                || std::fs::metadata(e.path()).ok().map(|m| (m.dev(), m.ino())),
+                || {
+                    let path =
+                        std::path::PathBuf::from(format!("/proc/{pid}/fdinfo")).join(e.file_name());
+                    std::fs::read_to_string(path)
+                },
+                || pinned_flock(pid, e.file_name().to_str()?.parse().ok()?),
+            ) {
+                FlockProof::Held => return FlockProof::Held,
+                FlockProof::Inconclusive => proof = FlockProof::Inconclusive,
+                FlockProof::Absent => {}
+            }
+        }
+        proof
     }
 
     fn has_env(pid: i32, needle: &[u8]) -> bool {
@@ -1119,7 +1530,7 @@ mod imp {
     }
 
     pub fn signal(t: &TreeId, sig: libc::c_int) {
-        for pid in members(t) {
+        for pid in listing(t).pids {
             // SAFETY: kill(2) only sends a signal; no memory is shared.
             unsafe {
                 libc::kill(pid, sig);
@@ -1132,38 +1543,19 @@ mod imp {
 #[cfg(not(target_os = "linux"))]
 mod imp {
     //! Without `/proc`: the turn's process group (libproc) and the turn lock's holders (`lsof`).
-    use super::{TreeId, ps, signal_group};
-    use std::collections::BTreeSet;
+    use super::{Listing, TreeId, ps, signal_group};
 
-    pub fn members(t: &TreeId) -> Vec<i32> {
-        let me = std::process::id() as i32;
-        let mut out = BTreeSet::new();
+    pub(super) fn listing(t: &TreeId) -> Listing {
         let table = if t.pgid.is_some() || t.lock_path.is_some() {
             ps::table()
         } else {
             Vec::new()
         };
-        if let Some(g) = t.pgid {
-            out.extend(
-                table
-                    .iter()
-                    .filter(|(_, pg, z)| *pg == g && !z)
-                    .map(|(p, _, _)| *p),
-            );
-        }
-        if let Some(p) = &t.lock_path {
-            let live: BTreeSet<i32> = table
-                .iter()
-                .filter(|(_, _, z)| !z)
-                .map(|(p, _, _)| *p)
-                .collect();
-            out.extend(ps::holders(p).into_iter().filter(|p| live.contains(p)));
-        }
-        out.into_iter().filter(|p| *p != me && *p > 1).collect()
+        ps::turn_listing(t, &table, ps::holders)
     }
 
     pub fn signal(t: &TreeId, sig: libc::c_int) {
-        for pid in members(t) {
+        for pid in listing(t).pids {
             // SAFETY: kill(2) only sends a signal; no memory is shared.
             unsafe {
                 libc::kill(pid, sig);
@@ -1276,6 +1668,10 @@ fn read_tail(mut r: impl Read, mut log: Option<std::fs::File>, masker: &Masker) 
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub mod testing;
+
+#[cfg(all(target_os = "linux", feature = "test-util"))]
+#[doc(hidden)]
+pub use imp::child_flock_proof;
 
 #[cfg(test)]
 mod tests {
@@ -1534,7 +1930,7 @@ mod tests {
         assert!(alive(pid) && !ps::zombie(pid));
         {
             let end = std::time::Instant::now() + Duration::from_secs(5);
-            while !ps::holders(&lp).contains(&pid) {
+            while !ps::holders(&lp).is_ok_and(|pids| pids.contains(&pid)) {
                 assert!(std::time::Instant::now() < end, "lsof does not name {pid}");
                 std::thread::sleep(Duration::from_millis(50));
             }

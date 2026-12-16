@@ -605,7 +605,7 @@ fn a_sandboxed_foreground_build_with_custom_logs_is_reconciled_from_its_tree() {
     let custom_logs = tree.join("custom-logs");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::create_dir(&home).unwrap();
-    let _turn = hgl_ai_bridge::lock::FileLock::turn(&tree.join("turn.lock"))
+    let _turn = hgl_ai_bridge::lock::FileLock::try_turn(&cfg.work_root().unwrap(), &tree)
         .unwrap()
         .unwrap();
     let blocked = hub.dir.0.join("blocked-data");
