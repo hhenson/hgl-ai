@@ -58,7 +58,7 @@ pub trait RoleService<B: BusApi>: Send + Sync + 'static {
         host: &'a Bridge<B>,
         seat: &'a Seat,
         task: &'a TaskKey,
-        seq: u64,
+        delivery: hgl_ai_bus::DeliveryStamp,
     ) -> BoxFuture<'a, crate::Result<()>>;
     fn role9_block<'a>(
         &'a self,

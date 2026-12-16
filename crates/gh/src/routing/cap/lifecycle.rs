@@ -63,6 +63,134 @@ pub(super) async fn restore(bus: &Bus, stream: &str) -> Result<(Vec<Assignment>,
     Ok((kept, 0))
 }
 
+/// Compare sequence numbers only within their original notes stream. The
+/// checkpoint keeps the first binding through tree republishes and heartbeats,
+/// even while a matching end suppresses a registration awaiting cleanup.
+pub(in crate::routing) struct Registered {
+    pub trees: Vec<TreeRecord>,
+    pub hosts: Vec<HostRecord>,
+    pub origins: capacity::Registrations,
+}
+
+impl Registered {
+    pub fn holders(&self, repo: &str, issue: u64) -> Vec<Seat> {
+        crate::routing::worker::holding_seats(
+            &self.trees,
+            &self.hosts,
+            repo,
+            issue,
+            &BTreeMap::new(),
+        )
+    }
+}
+
+pub(in crate::routing) async fn registered(
+    bus: &Bus,
+    trees: &[TreeRecord],
+    hosts: &[HostRecord],
+    stream: &str,
+    only: Option<(&str, u64)>,
+) -> Result<Registered> {
+    let start = created(stream)?;
+    let previous = bus
+        .state_get(KEY)
+        .await?
+        .map(|entry| serde_json::from_str::<Snapshot>(&entry.value))
+        .transpose()
+        .map_err(|_| crate::invalid("unreadable capacity checkpoint"))?
+        .unwrap_or_default()
+        .registrations;
+    let mut origins = BTreeMap::new();
+    let matches = |task: &hgl_ai_proto::TaskKey| {
+        only.is_none_or(|(repo, issue)| task.issue == issue && task.repo.eq_ignore_ascii_case(repo))
+    };
+    let mut live = Vec::new();
+    for t in trees.iter().filter(|t| !t.review && matches(&t.task)) {
+        let seq = t.handoff_seq.max(t.seq);
+        let key = t.key();
+        let id =
+            serde_json::to_string(&("tree", &key, &t.created_at, t.seq, t.handoff_seq)).unwrap();
+        let origin = registration(
+            bus,
+            &t.seat,
+            &t.task,
+            seq,
+            start,
+            previous.get(&id),
+            bus.tree_written_at(&key),
+        )
+        .await?;
+        origins.insert(id, origin.map(|s| s.to_string()));
+        let Some(origin) = origin else { continue };
+        let mut t = t.clone();
+        if origin < start {
+            t.seq = Some(0);
+            t.handoff_seq = None;
+        }
+        live.push(t);
+    }
+    let mut hosts = hosts.to_vec();
+    for host in &mut hosts {
+        let key = host.key();
+        for seat in &mut host.seats {
+            let Some(turn) = seat.turn.as_mut().filter(|t| !t.review) else {
+                continue;
+            };
+            let Some(task) = turn.task.as_ref().filter(|t| matches(t)) else {
+                continue;
+            };
+            let id =
+                serde_json::to_string(&("turn", &key, &seat.seat, task, &turn.started_at)).unwrap();
+            let origin = registration(
+                bus,
+                &seat.seat,
+                task,
+                turn.through,
+                start,
+                previous.get(&id),
+                bus.host_written_at(&key),
+            )
+            .await?;
+            origins.insert(id, origin.map(|s| s.to_string()));
+            match origin {
+                None => seat.turn = None,
+                Some(s) if s < start => turn.through = Some(0),
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(Registered {
+        trees: live,
+        hosts,
+        origins,
+    })
+}
+
+async fn registration(
+    bus: &Bus,
+    seat: &Seat,
+    task: &hgl_ai_proto::TaskKey,
+    seq: Option<u64>,
+    start: i128,
+    previous: Option<&Option<String>>,
+    written: impl Future<Output = hgl_ai_bus::Result<Option<i128>>>,
+) -> Result<Option<i128>> {
+    let origin = match previous {
+        Some(None) => return Ok(None),
+        Some(Some(stream)) => created(stream)?,
+        // The KV write can prove a registration predates this stream even
+        // on the first observation, without trusting the bridge's clock.
+        None if written.await?.is_some_and(|at| at < start) => 0,
+        None => start,
+    };
+    if let Some((end, at)) = bus.ended_marker(seat, task).await?
+        && ((origin < start && at >= start) || (at >= origin && end >= seq.unwrap_or(0)))
+    {
+        return Ok(None);
+    }
+    Ok(Some(origin))
+}
+
 pub(super) async fn reservations(
     bus: &Bus,
     hosts: &[HostRecord],

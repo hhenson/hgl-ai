@@ -252,8 +252,16 @@ pub trait TaskBus: Send + Sync {
         &self,
         seat: &Seat,
         task: &TaskKey,
-        seq: u64,
+        delivery: hgl_ai_bus::DeliveryStamp,
     ) -> impl Future<Output = Result<()>> + Send;
+    fn ended_delivery(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> impl Future<Output = Result<()>> + Send {
+        self.ended_put(seat, task, delivery.seq)
+    }
     /// The stream sequence of the note that ended `task` for `seat` (`HGL_ENDED`), if any.
     fn ended_get(
         &self,
@@ -390,6 +398,12 @@ pub trait DeliveryApi: Send + Sync + 'static {
     /// When the hub stored it; an in-memory delivery says now.
     fn published_at(&self) -> chrono::DateTime<chrono::Utc> {
         chrono::Utc::now()
+    }
+    fn stamp(&self) -> hgl_ai_bus::DeliveryStamp {
+        hgl_ai_bus::DeliveryStamp {
+            seq: self.seq(),
+            published_at: self.published_at(),
+        }
     }
     fn ack(&self) -> impl Future<Output = Result<()>> + Send;
     fn nak(&self, delay: Duration) -> impl Future<Output = Result<()>> + Send;
@@ -611,8 +625,23 @@ impl TaskBus for hgl_ai_bus::Bus {
     async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
         hgl_ai_bus::Bus::assign_done_get(self, seat, task).await
     }
-    async fn assign_done_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
-        hgl_ai_bus::Bus::assign_done_put(self, seat, task, seq)
+    async fn ended_delivery(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> Result<()> {
+        hgl_ai_bus::Bus::ended_delivery(self, seat, task, delivery)
+            .await
+            .map(drop)
+    }
+    async fn assign_done_put(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> Result<()> {
+        hgl_ai_bus::Bus::assign_done_delivery(self, seat, task, delivery)
             .await
             .map(drop)
     }

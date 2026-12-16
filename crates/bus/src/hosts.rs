@@ -171,6 +171,22 @@ impl Bus {
         live_entry(store, key).await
     }
 
+    /// Broker times for registrations first observed after HGL_NOTES recreation.
+    pub async fn tree_written_at(&self, key: &str) -> Result<Option<i128>> {
+        Ok(self
+            .tree_value(key)
+            .await?
+            .map(|e| e.created.unix_timestamp_nanos()))
+    }
+
+    pub async fn host_written_at(&self, key: &str) -> Result<Option<i128>> {
+        check_kv_key(key)?;
+        let store = self.store(&self.hosts, KV_HOSTS).await?;
+        Ok(live_entry(store, key)
+            .await?
+            .map(|e| e.created.unix_timestamp_nanos()))
+    }
+
     /// A turn can replace malformed local data from its task file. A failed
     /// read must still defer the turn to preserve a registry-only completion.
     pub async fn tree_for_republish(&self, key: &str) -> Result<Option<TreeRecord>> {

@@ -513,12 +513,12 @@ impl<B: BusApi> Bridge<B> {
                         .max_by_key(|d| d.seq())
                     && let Err(e) = self
                         .roles
-                        .mark_assign_done(self, seat.name(), task, d.seq())
+                        .mark_assign_done(self, seat.name(), task, d.stamp())
                         .await
                 {
                     let seq = d.seq();
                     tracing::warn!(seat = %seat.name(), %task, seq, "recording completed assign: {e}; held for repair");
-                    st.finishing_assigns.insert(task.clone(), seq);
+                    st.finishing_assigns.insert(task.clone(), d.stamp());
                     st.deferred
                         .push((d.clone(), Instant::now() + self.opts.hub_retry));
                     ds.retain(|d| d.seq() != seq);

@@ -447,7 +447,7 @@ struct SeatState<D> {
     /// Notes whose end the hub could not answer or record, looked at again then.
     deferred: Vec<(Arc<D>, Instant)>,
     /// Clean assignments in `deferred` retry only their completion writes.
-    finishing_assigns: HashMap<TaskKey, u64>,
+    finishing_assigns: HashMap<TaskKey, hgl_ai_bus::DeliveryStamp>,
     /// Failed preparations in a row, per target: the retry backs off.
     prep_failures: HashMap<Target, u32>,
     /// The dispatch hold as last read (hgl-ai#1154).

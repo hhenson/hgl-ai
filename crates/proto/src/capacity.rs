@@ -38,8 +38,14 @@ pub struct Snapshot {
     /// Reservations at the cursor, including active trees and turns. Dispatch
     /// checks for a newer end or a current tree before counting queued work.
     pub pending: Vec<Assignment>,
+    /// Notes stream for each observed tree or turn generation. A null value
+    /// remembers a matching end until the bridge removes the registration.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub registrations: Registrations,
     pub repos: BTreeMap<String, Row>,
 }
+
+pub type Registrations = BTreeMap<String, Option<String>>;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Assignment {

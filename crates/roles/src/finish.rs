@@ -16,11 +16,12 @@ impl Service {
         host: &Bridge<B>,
         seat: &Seat,
         task: &TaskKey,
-        seq: u64,
+        delivery: hgl_ai_bus::DeliveryStamp,
     ) -> hgl_ai_bridge::Result<()> {
         // A successor cannot see the local file during a registry outage.
         // Record the clean sequence independently before touching the tree.
-        let shared = host.bus().assign_done_put(seat, task, seq).await;
+        let seq = delivery.seq;
+        let shared = host.bus().assign_done_put(seat, task, delivery).await;
         let tree_error = |e| BridgeError::Tree(Box::new(e));
         let dir = self
             .trees

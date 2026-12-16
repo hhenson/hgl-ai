@@ -1,5 +1,21 @@
 use super::*;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredEnd {
+    #[serde(flatten)]
+    record: EndedRecord,
+    /// HGL_NOTES creation time, fixed before the first write attempt.
+    #[serde(default)]
+    stream: Option<i128>,
+}
+
+impl StoredEnd {
+    fn origin(&self, entry: &kv::Entry) -> i128 {
+        self.stream
+            .unwrap_or_else(|| entry.created.unix_timestamp_nanos())
+    }
+}
+
 /// Seat and builder lease timing, from `HGL_LOCKS`' `max_age` (PROTO-6): written every `every`
 /// (the heartbeat, or a sixth of `max_age` when that is shorter), each attempt bounded by
 /// `every`. A lease not refreshed for `deadline` (half of `max_age`) stops its holder
@@ -315,7 +331,7 @@ impl Bus {
             .map(|(r, _)| r))
     }
 
-    /// Sequence and broker write time, for readers reconciling recreated notes streams.
+    /// Sequence and notes stream creation time (legacy markers use KV write time), for readers reconciling recreated notes streams.
     pub async fn ended_marker(&self, seat: &Seat, task: &TaskKey) -> Result<Option<(u64, i128)>> {
         Ok(self
             .end_record(ended_key(seat, task))
@@ -348,8 +364,11 @@ impl Bus {
         check_kv_key(&key)?;
         let store = self.store(&self.ended, KV_ENDED).await?;
         match live_entry(store, &key).await? {
-            Some(e) => serde_json::from_slice(&e.value)
-                .map(|record| Some((record, e.created.unix_timestamp_nanos())))
+            Some(e) => serde_json::from_slice::<StoredEnd>(&e.value)
+                .map(|stored| {
+                    let origin = stored.origin(&e);
+                    Some((stored.record, origin))
+                })
                 .map_err(|e| nats(&format!("reading ended task {key}"), e)),
             None => Ok(None),
         }
@@ -359,41 +378,91 @@ impl Bus {
     /// `seq` (compare-and-set: an end at a later sequence already recorded stands). Returns
     /// the sequence recorded now.
     pub async fn ended_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<u64> {
-        self.advance_end_record(ended_key(seat, task), seq).await
+        self.advance_end_record(ended_key(seat, task), seq, None)
+            .await
     }
 
     /// A completion survives a handover during registry repair and expires
     /// with the same margin over note retention as a task end.
     pub async fn assign_done_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<u64> {
-        self.advance_end_record(format!("{}.assign", ended_key(seat, task)), seq)
+        self.advance_end_record(format!("{}.assign", ended_key(seat, task)), seq, None)
             .await
     }
 
-    async fn advance_end_record(&self, key: String, seq: u64) -> Result<u64> {
+    /// Record a delivery's end with its original JetStream publication time.
+    pub async fn ended_delivery(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: DeliveryStamp,
+    ) -> Result<u64> {
+        self.advance_end_record(
+            ended_key(seat, task),
+            delivery.seq,
+            Some(delivery.published_at),
+        )
+        .await
+    }
+
+    /// Like `ended_delivery`, for a completed assign.
+    pub async fn assign_done_delivery(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: DeliveryStamp,
+    ) -> Result<u64> {
+        self.advance_end_record(
+            format!("{}.assign", ended_key(seat, task)),
+            delivery.seq,
+            Some(delivery.published_at),
+        )
+        .await
+    }
+
+    async fn advance_end_record(
+        &self,
+        key: String,
+        seq: u64,
+        published: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<u64> {
         check_kv_key(&key)?;
         let store = self.store(&self.ended, KV_ENDED).await?;
-        let record = EndedRecord {
-            seq,
-            ended_at: utc_now_stamp(),
+        let start = self
+            .notes_tail()
+            .await?
+            .0
+            .parse::<i128>()
+            .map_err(|_| BusError::Nats("invalid notes stream identity".into()))?;
+        if let Some(at) = published {
+            let nanos = i128::from(at.timestamp()) * 1_000_000_000
+                + i128::from(at.timestamp_subsec_nanos());
+            if nanos < start {
+                // The original inbox is gone. Never stamp a late retry as a new delivery.
+                return Ok(seq);
+            }
+        }
+        let record = StoredEnd {
+            record: EndedRecord {
+                seq,
+                ended_at: utc_now_stamp(),
+            },
+            stream: Some(start),
         };
         let value: bytes::Bytes = serde_json::to_vec(&record)
             .map_err(|e| nats(&format!("encoding ended task {key}"), e))?
             .into();
         for attempt in 0..APPEND_ATTEMPTS {
             let entry = live_entry(store, &key).await?;
-            let held = entry
-                .as_ref()
-                .and_then(|e| serde_json::from_slice::<EndedRecord>(&e.value).ok());
-            if let (Some(h), Some(e)) = (held.filter(|h| h.seq >= seq), &entry) {
-                // Recreating HGL_NOTES restarts its numbering. A marker from
-                // before creation cannot supersede a lower sequence now.
-                let (stream, _) = self.notes_tail().await?;
-                if e.created.unix_timestamp_nanos()
-                    >= stream
-                        .parse::<i128>()
-                        .map_err(|_| BusError::Nats("invalid notes stream identity".into()))?
+            if let Some(e) = &entry
+                && let Ok(h) = serde_json::from_slice::<StoredEnd>(&e.value)
+            {
+                // Synthetic and legacy callers have no delivery proof. An
+                // identical write must remain idempotent across recreation.
+                if h.stream.is_some_and(|s| s > start)
+                    || (h.origin(e) >= start && h.record.seq >= seq)
+                    || (published.is_none() && h.record.seq == seq)
                 {
-                    return Ok(h.seq);
+                    return Ok(h.record.seq);
                 }
             }
             let done = match &entry {

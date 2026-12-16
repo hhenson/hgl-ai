@@ -364,35 +364,10 @@ pub async fn live_holders(
     repo: &str,
     issue: u64,
 ) -> Result<Vec<Seat>> {
-    let mut candidates = BTreeMap::<Seat, TaskKey>::new();
-    for tree in trees
-        .iter()
-        .filter(|t| t.task.repo.eq_ignore_ascii_case(repo) && !t.review && t.task.issue == issue)
-    {
-        candidates
-            .entry(tree.seat.clone())
-            .or_insert_with(|| tree.task.clone());
-    }
-    for seat in hosts.iter().flat_map(|h| &h.seats) {
-        if let Some(task) = seat
-            .turn
-            .as_ref()
-            .filter(|turn| !turn.review)
-            .and_then(|turn| turn.task.as_ref())
-            .filter(|t| t.repo.eq_ignore_ascii_case(repo) && t.issue == issue)
-        {
-            candidates
-                .entry(seat.seat.clone())
-                .or_insert_with(|| task.clone());
-        }
-    }
-    let mut ended = BTreeMap::new();
-    for (seat, task) in candidates {
-        if let Some(rec) = bus.ended_get(&seat, &task).await? {
-            ended.insert(seat, rec.seq);
-        }
-    }
-    Ok(holding_seats(trees, hosts, repo, issue, &ended))
+    let (stream, _) = bus.notes_tail().await?;
+    let registered =
+        super::cap::lifecycle::registered(bus, trees, hosts, &stream, Some((repo, issue))).await?;
+    Ok(registered.holders(repo, issue))
 }
 
 fn refuse_held(repo: &str, issue: u64, held_by: Vec<Seat>) -> Recommendation {
@@ -987,7 +962,7 @@ mod tests {
         let (mut cfg, hosts) = fixtures();
         let work = crate::cap::Work {
             trees: vec![tree(1)],
-            pending: vec![],
+            ..Default::default()
         };
         let seat = Seat::new("balanced").unwrap();
         for (when, clean, reason) in [

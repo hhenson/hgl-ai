@@ -1505,6 +1505,14 @@ struct Handle {
     client: async_nats::Client,
 }
 
+/// JetStream's immutable position for a delivery. Retries keep its broker time
+/// even when a replacement stream reuses the same sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliveryStamp {
+    pub seq: u64,
+    pub published_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// One delivered note. The receiver must `ack`, `nak` or let it time out.
 pub struct Delivery {
     pub seq: u64,

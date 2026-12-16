@@ -117,13 +117,13 @@ impl<B: BusApi> Bridge<B> {
         // supersedes it even if cleanup already removed the tree.
         if d.note().kind == Kind::Assign
             && let Some(task) = d.note().task()
-            && st.finishing_assigns.get(&task) == Some(&seq)
+            && let Some(&delivery) = st.finishing_assigns.get(&task).filter(|x| **x == d.stamp())
         {
             let result = match self.bus.ended_get(seat.name(), &task).await {
                 Ok(Some(end)) if end > seq => Ok(()),
                 Ok(_) => {
                     self.roles
-                        .mark_assign_done(self, seat.name(), &task, seq)
+                        .mark_assign_done(self, seat.name(), &task, delivery)
                         .await
                 }
                 Err(e) => Err(e.into()),
@@ -360,7 +360,7 @@ impl<B: BusApi> Bridge<B> {
         {
             let effective_end = known_end.max(lock(&seat.ended).get(&task));
             match self
-                .held_assign_reason(seat, &task, seq, effective_end, st)
+                .held_assign_reason(seat, &task, d.stamp(), effective_end, st)
                 .await
             {
                 Ok(Some(why)) => {
@@ -507,12 +507,13 @@ impl<B: BusApi> Bridge<B> {
         &self,
         seat: &SeatRt,
         task: &TaskKey,
-        seq: u64,
+        delivery: hgl_ai_bus::DeliveryStamp,
         ended: Option<u64>,
         st: &SeatState<B::Delivery>,
     ) -> Result<Option<String>> {
+        let seq = delivery.seq;
         let live = |tree_seq: Option<u64>| ended.is_none_or(|e| tree_seq.is_some_and(|s| s > e));
-        if let Some(held) = st.finishing_assigns.get(task)
+        if let Some(held) = st.finishing_assigns.get(task).map(|d| &d.seq)
             && live(Some(*held))
         {
             // A scoped landing may already have removed the old tree while
@@ -605,7 +606,9 @@ impl<B: BusApi> Bridge<B> {
                             self,
                             seat.name(),
                             task,
-                            file.assign_done_seq.unwrap_or(seq).max(seq),
+                            // Only the redelivered sequence has this broker time.
+                            // finish_assign preserves any newer local completion.
+                            delivery,
                         )
                         .await?;
                 }
@@ -809,7 +812,7 @@ impl<B: BusApi> Bridge<B> {
             if retry
                 && self
                     .bus
-                    .ended_put(seat.name(), &task, d.seq())
+                    .ended_delivery(seat.name(), &task, d.stamp())
                     .await
                     .is_err()
             {
@@ -878,7 +881,7 @@ impl<B: BusApi> Bridge<B> {
             if retry
                 && self
                     .bus
-                    .ended_put(seat.name(), &task, d.seq())
+                    .ended_delivery(seat.name(), &task, d.stamp())
                     .await
                     .is_err()
             {
@@ -994,7 +997,7 @@ impl<B: BusApi> Bridge<B> {
         let recorded = if protected && !retry {
             Ok(())
         } else {
-            self.bus.ended_put(seat.name(), &task, d.seq()).await
+            self.bus.ended_delivery(seat.name(), &task, d.stamp()).await
         };
         if !removed.is_empty() || stopped || !errors.is_empty() {
             let body = service::cleanup_body(
@@ -1050,20 +1053,21 @@ impl<B: BusApi> Bridge<B> {
         task: &TaskKey,
         end: u64,
     ) {
-        let Some(&seq) = st.finishing_assigns.get(task) else {
+        let Some(&delivery) = st.finishing_assigns.get(task) else {
             return;
         };
+        let seq = delivery.seq;
         if seq >= end
             || self
                 .bus
-                .assign_done_put(seat.name(), task, seq)
+                .assign_done_put(seat.name(), task, delivery)
                 .await
                 .is_err()
         {
             return;
         }
         st.finishing_assigns.remove(task);
-        if let Some(i) = st.deferred.iter().position(|(d, _)| d.seq() == seq) {
+        if let Some(i) = st.deferred.iter().position(|(d, _)| d.stamp() == delivery) {
             let (d, _) = st.deferred.remove(i);
             self.release(seat, st, [crate::inbox_record::PendingRelease::ack(d)])
                 .await;

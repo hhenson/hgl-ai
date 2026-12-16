@@ -227,7 +227,6 @@ async fn stream_recreation_replays_lower_sequences_and_reconciles_old_markers() 
     for restart in [false, true] {
         let Some(h) = hub() else { return };
         let b = bus(&h).await;
-        let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
         let mut history = History::default();
         let old = assignment_note(1);
         let task = old.task().unwrap();
@@ -242,11 +241,7 @@ async fn stream_recreation_replays_lower_sequences_and_reconciles_old_markers() 
             .unwrap();
         b.assign_done_put(seat, &task, prior).await.unwrap();
         b.ended_put(seat, &task, prior + 1).await.unwrap();
-        let stream = js.get_stream(STREAM_NOTES).await.unwrap();
-        js.delete_stream(STREAM_NOTES).await.unwrap();
-        js.create_stream(stream.cached_info().config.clone())
-            .await
-            .unwrap();
+        recreate(&h.url).await;
         let next = b.send(&old).await.unwrap().seq;
         assert!(next < snapshot.through);
         assert!(current_snapshot(&b).await.unwrap().repos.is_empty());
@@ -267,4 +262,191 @@ async fn stream_recreation_replays_lower_sequences_and_reconciles_old_markers() 
         assert_eq!(b.ended_put(seat, &task, next + 1).await.unwrap(), next + 1);
         assert_eq!(publish(&b, &mut history).await.repos["demo"].tasks, [2]);
     }
+}
+
+async fn recreate(url: &str) {
+    let js = async_nats::jetstream::new(async_nats::connect(url).await.unwrap());
+    let stream = js.get_stream(STREAM_NOTES).await.unwrap();
+    js.delete_stream(STREAM_NOTES).await.unwrap();
+    js.create_stream(stream.cached_info().config.clone())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_replacement_stream_end_retires_surviving_trees_and_turns_during_resend() {
+    for use_turn in [false, true] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let note = assignment_note(1);
+        for id in ["a", "b", "c"] {
+            b.send_with_id(&note, id).await.unwrap();
+        }
+        let seq = b.send(&note).await.unwrap().seq;
+        assert_eq!(seq, 4);
+        let t = tree(&note, seq);
+        let host: HostRecord = serde_json::from_value(json!({
+            "host":"test", "memcap_gb":1, "work_root_free_gb":1, "updated_at":"now",
+            "seats":[{"seat":note.recipient, "role":"implementor", "runtime":"codex",
+                "family":"gpt", "model":"test", "turn":{"started_at":"now","task":t.task,"through":seq}}]
+        })).unwrap();
+        if use_turn {
+            b.host_put(&host).await.unwrap();
+        } else {
+            b.tree_put(&t).await.unwrap();
+        }
+        let old = publish(&b, &mut History::default()).await;
+        assert_eq!(old.repos["demo"].count, 1);
+        assert!(old.pending.iter().any(|a| a.seq == seq && !a.in_flight));
+        recreate(&h.url).await;
+        // A heartbeat or tree repair must not move this registration to B.
+        if use_turn {
+            b.host_put(&host).await.unwrap();
+        } else {
+            b.tree_put(&t).await.unwrap();
+        }
+        let fresh = publish(&b, &mut History::default()).await;
+        assert_eq!(fresh.pending.len(), 1);
+        assert_eq!(fresh.pending[0].seq, 0);
+        let settings = crate::testutil::settings();
+        let dispatch = Dispatch::new(&settings, &b, GhLaunch::Unattended);
+        let gate = async {
+            let mut landed = note.clone();
+            landed.kind = Kind::Landed;
+            landed.pr = Some(5);
+            landed.head = Some("a".repeat(40));
+            landed.base = Some("b".repeat(40));
+            let end = b.send(&landed).await?.seq;
+            assert_eq!(end, 1);
+            b.ended_put(&t.seat, &t.task, end).await?;
+            Ok(None)
+        };
+        let result = Box::pin(dispatch.guarded(
+            &note,
+            None,
+            None,
+            std::convert::identity,
+            (std::future::ready(Ok(None)), gate),
+            async { panic!("ended registration allowed a resend") },
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(result, Admission::Refused(why) if why == "feature intake paused"));
+        assert_eq!(b.notes_tail().await.unwrap().1, 1);
+        assert!(
+            publish(&b, &mut History::default())
+                .await
+                .pending
+                .is_empty()
+        );
+        let holders = crate::routing::worker::live_holders(
+            &b,
+            &b.trees_strict().await.unwrap(),
+            &b.hosts().await.unwrap(),
+            "demo",
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(holders.is_empty());
+        if use_turn {
+            b.host_del(&host.key()).await.unwrap();
+        } else {
+            b.tree_del_of(&t).await.unwrap();
+        }
+        assert_eq!(
+            publish(&b, &mut History::default()).await.repos["demo"].count,
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn old_marker_retries_neither_end_nor_admit_a_reused_sequence() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let note = assignment_note(1);
+    let task = note.task().unwrap();
+    let seat = &note.recipient;
+    let mut inbox = b.inbox(seat).await.unwrap();
+    for id in ["one", "two", "three", "four"] {
+        b.send_with_id(&note, id).await.unwrap();
+    }
+    let deliveries = inbox.fetch(4, Duration::ZERO).await.unwrap();
+    let stamp = |d: &hgl_ai_bus::Delivery| hgl_ai_bus::DeliveryStamp {
+        seq: d.seq,
+        published_at: d.published_at,
+    };
+    let first = stamp(&deliveries[0]);
+    let last = stamp(&deliveries[3]);
+    b.assign_done_delivery(seat, &task, first).await.unwrap();
+    b.ended_delivery(seat, &task, last).await.unwrap();
+    recreate(&h.url).await;
+    let mut inbox = b.inbox(seat).await.unwrap();
+    assert_eq!(b.send(&note).await.unwrap().seq, 1);
+    let fresh = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let mut history = History::default();
+    assert!(publish(&b, &mut history).await.pending[0].in_flight);
+    b.ended_put(seat, &task, last.seq).await.unwrap();
+    b.assign_done_put(seat, &task, first.seq).await.unwrap();
+    b.ended_delivery(seat, &task, last).await.unwrap();
+    b.assign_done_delivery(seat, &task, first).await.unwrap();
+    let queued = publish(&b, &mut history).await;
+    assert_eq!(queued.repos["demo"].tasks, [1]);
+    assert!(queued.pending[0].in_flight);
+    b.assign_done_delivery(seat, &task, stamp(&fresh))
+        .await
+        .unwrap();
+    b.assign_done_delivery(seat, &task, last).await.unwrap();
+    fresh.ack().await.unwrap();
+    assert!(!publish(&b, &mut history).await.pending[0].in_flight);
+    b.ended_delivery(seat, &task, stamp(&fresh)).await.unwrap();
+    b.ended_delivery(seat, &task, last).await.unwrap();
+    assert_eq!(b.ended_marker(seat, &task).await.unwrap().unwrap().0, 1);
+    assert!(publish(&b, &mut history).await.pending.is_empty());
+}
+
+#[tokio::test]
+async fn a_queued_sendback_cannot_rename_the_admitted_branch() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut note = assignment_note(1);
+    let mut inbox = b.inbox(&note.recipient).await.unwrap();
+    let seq = b.send(&note).await.unwrap().seq;
+    let t = tree(&note, seq);
+    b.tree_put(&t).await.unwrap();
+    let mut history = History::default();
+    publish(&b, &mut history).await;
+    note.kind = Kind::Sendback;
+    note.head = Some("a".repeat(40));
+    note.branch = Some("other".into());
+    let next = b.send(&note).await.unwrap().seq;
+    let both = publish(&b, &mut history).await;
+    assert!(both.pending.iter().any(|a| a.seq == next && a.in_flight));
+    let work = Work::read(&b, &[], &both.pending, &both.stream)
+        .await
+        .unwrap();
+    let mut row = Row::default();
+    row.pulls.push(Pull {
+        number: 2,
+        branch: Some("work".into()),
+        head: "a".repeat(40),
+        draft: true,
+        ready: false,
+        clean: false,
+        owner: false,
+        release: None,
+        reason: "draft".into(),
+    });
+    work.recount("demo", &mut row);
+    assert_eq!(row.count, 1);
+    assert!(row.tasks.is_empty());
+    b.ended_put(&t.seat, &t.task, seq).await.unwrap();
+    let left = publish(&b, &mut history).await;
+    assert_eq!(left.pending.len(), 1);
+    assert_eq!(left.pending[0].seq, next);
+    for d in inbox.fetch(2, Duration::ZERO).await.unwrap() {
+        d.ack().await.unwrap();
+    }
+    assert!(publish(&b, &mut history).await.pending.is_empty());
 }

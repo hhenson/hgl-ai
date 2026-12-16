@@ -12,7 +12,7 @@ use crate::forge::{Forge, LandPull, Round};
 use crate::gate::land_check::{self as check, Facts, Shared, Status};
 use crate::{Result, Settings, store};
 
-mod lifecycle;
+pub(super) mod lifecycle;
 
 /// Resolve lazily so work in one repository neither needs nor inherits
 /// another repository's executor. Each adapter also sees hub thread resolutions.
@@ -189,6 +189,7 @@ fn fold(pending: &mut Vec<Assignment>, seq: u64, note: &Note) {
 pub(crate) struct Work {
     pub trees: Vec<TreeRecord>,
     pub pending: Vec<Assignment>,
+    pub(super) registrations: capacity::Registrations,
 }
 
 impl Work {
@@ -204,22 +205,13 @@ impl Work {
         // can admit work and acknowledge the note during this observation.
         let mut queued = lifecycle::reservations(bus, hosts, pending, stream).await?;
         let trees = bus.trees_strict().await?;
-        let mut live = Vec::new();
-        for t in trees
-            .iter()
-            .filter(|t| !t.review && implementor(hosts, &t.seat))
-        {
-            let seq = t.handoff_seq.max(t.seq);
-            if bus
-                .ended_get(&t.seat, &t.task)
-                .await?
-                .is_none_or(|end| seq.is_some_and(|n| n > end.seq))
-            {
-                live.push(t.clone());
-            }
-        }
+        let registered = lifecycle::registered(bus, &trees, hosts, stream, None).await?;
+        let trees: Vec<_> = registered
+            .trees
+            .into_iter()
+            .filter(|t| implementor(hosts, &t.seat))
+            .collect();
         // An ended tree cannot supersede a new assignment, even if it remains registered.
-        let trees = live;
         let live: Vec<_> = trees
             .iter()
             .filter(|t| crate::state::current_trees(&trees, &t.task.repo, t.task.issue).contains(t))
@@ -230,7 +222,8 @@ impl Work {
                 .iter()
                 .any(|t| t.task == a.task && t.handoff_seq.max(t.seq).unwrap_or(0) >= a.seq)
         });
-        for seat in hosts
+        for seat in registered
+            .hosts
             .iter()
             .flat_map(|h| &h.seats)
             .filter(|r| r.role == Role::Implementor)
@@ -238,16 +231,24 @@ impl Work {
             if let Some(turn) = seat.turn.as_ref().filter(|t| !t.review)
                 && let Some(task) = &turn.task
                 && !live.iter().any(|t| &t.task == task)
-                && !queued.iter().any(|a| &a.task == task)
-                && bus
-                    .ended_get(&seat.seat, task)
-                    .await?
-                    .is_none_or(|end| turn.through.is_none_or(|seq| seq > end.seq))
             {
+                let seq = turn.through.unwrap_or(0);
+                // A running turn proves its own admission. A later queued
+                // delivery must neither hide it nor inherit that proof.
+                if let Some(a) = queued
+                    .iter_mut()
+                    .find(|a| &a.task == task && a.seat == seat.seat && a.seq == seq)
+                {
+                    a.in_flight = false;
+                    continue;
+                }
+                if queued.iter().any(|a| &a.task == task && !a.in_flight) {
+                    continue;
+                }
                 queued.push(Assignment {
                     task: task.clone(),
                     seat: seat.seat.clone(),
-                    seq: turn.through.unwrap_or(0),
+                    seq,
                     class: None,
                     branch: None,
                     in_flight: false,
@@ -257,6 +258,7 @@ impl Work {
         Ok(Self {
             trees: live,
             pending: queued,
+            registrations: registered.origins,
         })
     }
 
@@ -277,17 +279,34 @@ impl Work {
 
     fn recount(&self, repo: &str, row: &mut Row) {
         let mut tasks = BTreeMap::<_, BTreeSet<_>>::new();
-        for (task, branch) in self
+        // A queued Sendback is a separate delivery, but cannot rename
+        // the admitted checkout until it actually takes over.
+        let mut admitted = BTreeSet::new();
+        for (task, seat, branch) in self
             .trees
             .iter()
-            .map(|t| (&t.task, t.branch.as_deref()))
-            .chain(self.pending.iter().map(|a| (&a.task, a.branch.as_deref())))
+            .map(|t| (&t.task, &t.seat, t.branch.as_deref()))
+            .chain(
+                self.pending
+                    .iter()
+                    .filter(|a| !a.in_flight)
+                    .map(|a| (&a.task, &a.seat, a.branch.as_deref())),
+            )
         {
             if task.repo.eq_ignore_ascii_case(repo) {
+                let names = tasks.entry(task.issue).or_default();
+                if let Some(name) = branch.filter(|b| !b.is_empty()) {
+                    names.insert(name);
+                    admitted.insert((seat, task));
+                }
+            }
+        }
+        for a in self.pending.iter().filter(|a| a.in_flight) {
+            if a.task.repo.eq_ignore_ascii_case(repo) && !admitted.contains(&(&a.seat, &a.task)) {
                 tasks
-                    .entry(task.issue)
+                    .entry(a.task.issue)
                     .or_default()
-                    .extend(branch.filter(|b| !b.is_empty()));
+                    .extend(a.branch.as_deref().filter(|b| !b.is_empty()));
             }
         }
         // Reserve exact PR identities first. Branch evidence must be unique
@@ -442,6 +461,7 @@ impl History {
             cadence_secs: cadence.as_secs(),
             through: self.through,
             pending: Vec::new(),
+            registrations: std::mem::take(&mut work.registrations),
             repos: BTreeMap::new(),
         };
         let seats = check::Seats::from_hosts(&hosts);
@@ -1476,8 +1496,10 @@ async fn assignment<F: Forge>(
         )));
     }
     let trees = bus.trees_strict().await?;
-    let held =
-        crate::routing::worker::live_holders(bus, &trees, hosts, &task.repo, task.issue).await?;
+    let (stream, _) = bus.notes_tail().await?;
+    let registered =
+        lifecycle::registered(bus, &trees, hosts, &stream, Some((&task.repo, task.issue))).await?;
+    let held = registered.holders(&task.repo, task.issue);
     if held.iter().any(|seat| seat != &note.recipient) {
         let names = held.iter().map(Seat::as_str).collect::<Vec<_>>().join(", ");
         return Ok(Preflight::Refused(format!(
@@ -1486,7 +1508,8 @@ async fn assignment<F: Forge>(
         )));
     }
     if !held.is_empty() {
-        if let Some(t) = trees
+        if let Some(t) = registered
+            .trees
             .iter()
             .filter(|t| {
                 !t.review
@@ -1502,7 +1525,8 @@ async fn assignment<F: Forge>(
                 t.handoff_seq.max(t.seq),
             )));
         }
-        if let Some(turn) = hosts
+        if let Some(turn) = registered
+            .hosts
             .iter()
             .flat_map(|h| &h.seats)
             .filter(|s| s.seat == note.recipient)

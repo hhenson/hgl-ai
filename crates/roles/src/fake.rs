@@ -1733,7 +1733,13 @@ impl TaskBus for FakeBus {
         self.ended_up(&self.0.ended_reads_down)?;
         Ok(self.completed_assignment(seat, task))
     }
-    async fn assign_done_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
+    async fn assign_done_put(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> Result<()> {
+        let seq = delivery.seq;
         self.ended_up(&self.0.ended_writes_down)?;
         let mut e = g(&self.0.ended);
         let v = e
@@ -2015,6 +2021,13 @@ impl FakeDelivery {
 }
 
 impl DeliveryApi for FakeDelivery {
+    fn stamp(&self) -> hgl_ai_bus::DeliveryStamp {
+        // The fake has a single stream and no broker clock.
+        hgl_ai_bus::DeliveryStamp {
+            seq: self.seq,
+            published_at: chrono::DateTime::UNIX_EPOCH,
+        }
+    }
     fn note(&self) -> &Note {
         &self.note
     }
