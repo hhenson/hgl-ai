@@ -27,6 +27,8 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
                 [ "$*" = 'module.cpp -E -fpch-preprocess' ] || exit 1
                 case "$PROBE" in
                     pch) echo '#pragma GCC pch_preprocess "header.h.gch"' ;;
+                    prefix) echo '#pragma GCC pch_preprocess_extra "ordinary"' ;;
+                    unquoted) echo '#pragma GCC pch_preprocess ordinary' ;;
                     failed) exit 1 ;;
                 esac
                 exit 0 ;;
@@ -51,6 +53,8 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
     for (host, key, value) in [
         ("linux", "PROBE", "ordinary"),
         ("linux", "PROBE", "pch"),
+        ("linux", "PROBE", "prefix"),
+        ("linux", "PROBE", "unquoted"),
         ("linux", "PROBE", "failed"),
         ("linux", "PROBE", "structured"),
         ("linux", "GCC_EXEC_PREFIX", "other"),
@@ -94,14 +98,10 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
             fs::remove_file(key).unwrap();
         } else {
             assert!(!key.exists());
-            let marker = if value == "pch" {
-                "implicit-pch"
-            } else {
-                "other"
-            };
+            let marker = if value == "pch" { "imp" } else { "oth" };
             assert_eq!(
                 fs::read_to_string(root.join(LOG)).unwrap(),
-                format!("# bypass\n#hgl-{marker}\n")
+                format!("#hgl:{marker}\n")
             );
             fs::remove_file(root.join(LOG)).unwrap();
         }
@@ -116,24 +116,32 @@ fn explicit_pch_requests_are_distinct_from_other_flag_bypasses() {
     let log = root.join(LOG);
     for host in ["linux", "macos"] {
         for (flags, reason) in [
-            (&["-include", "ordinary.h"][..], "other"),
-            (&["-includeordinary.h"], "other"),
-            (&["-imacros", "ordinary.h", "-Winvalid-pch"], "other"),
-            (&["-include-pch", "private.pch"], "explicit-pch"),
+            (&["-include", "ordinary.h"][..], "oth"),
+            (&["-includeordinary.h"], "oth"),
+            (&["-imacros", "ordinary.h", "-Winvalid-pch"], "oth"),
+            (&["-o", "-include-pch"], "oth"),
+            (&["-MF", "-include-pch"], "oth"),
+            (&["-I", "-include-pch"], "oth"),
+            (&["-o", "-Wp,-include-pch,force.pch"], "oth"),
+            (&["-Wp,-include,ordinary.h"], "oth"),
+            (&["-Wp,-include-pch,force.pch"], "exp"),
+            (&["-Wp,-D,FLAG,-include-pch,force.pch"], "exp"),
+            (&["-include-pch", "private.pch"], "exp"),
             (
                 &["-Xclang", "-include-pch", "-Xclang", "private.pch"],
-                "explicit-pch",
+                "exp",
             ),
-            (&["-include", "private.gch"], "explicit-pch"),
+            (&["-include", "private.gch"], "exp"),
             (
                 &["-Btools", "-Winvalid-pch", "-include", "private.h"],
-                "explicit-pch",
+                "exp",
             ),
-            (&["-include", "private.h", "-Winvalid-pch"], "explicit-pch"),
+            (&["-include", "private.h", "-Winvalid-pch"], "exp"),
         ] {
             // echo proves the compiler receives its original argument list.
             let out = Command::new(&launcher)
                 .env_clear()
+                .env("TMPDIR", &root)
                 .env("HGL_AI_CXX_HOST", host)
                 .env("HGL_AI_CCACHE", "/usr/bin/false")
                 .env("CCACHE_STATSLOG", &log)
@@ -147,10 +155,9 @@ fn explicit_pch_requests_are_distinct_from_other_flag_bypasses() {
                 String::from_utf8(out.stdout).unwrap(),
                 format!("-c unit.cpp {}\n", flags.join(" "))
             );
-            assert_eq!(
-                fs::read_to_string(&log).unwrap(),
-                format!("# bypass\n#hgl-{reason}\n")
-            );
+            let record = fs::read_to_string(&log).unwrap();
+            assert!(record.len() <= "# bypass\n".len());
+            assert_eq!(record, format!("#hgl:{reason}\n"), "{flags:?}");
             fs::remove_file(&log).unwrap();
         }
     }
@@ -202,7 +209,7 @@ int main() { puts(captured); }
     );
     assert_eq!(
         fs::read_to_string(work.join(LOG)).unwrap(),
-        "# bypass\n#hgl-implicit-pch\n# bypass\n#hgl-implicit-pch\n"
+        "#hgl:imp\n#hgl:imp\n"
     );
 }
 

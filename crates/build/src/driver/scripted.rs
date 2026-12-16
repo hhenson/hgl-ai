@@ -367,9 +367,16 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
             std::fs::write(cache.join("object"), "data").unwrap();
             let scratch = step.scratch.as_deref().unwrap();
             std::fs::create_dir_all(scratch).unwrap();
+            // A larger per-bypass marker would lose the entire summary,
+            // including the seed, to the 16 MiB log limit.
+            let calls = if seeded && step.name == "runtime-plain" {
+                700_000
+            } else {
+                1
+            };
             std::fs::write(
                 Path::new(scratch).join("ccache.stats"),
-                "# bypass\n#hgl-explicit-pch\n",
+                "#hgl:exp\n".repeat(calls),
             )
             .unwrap();
             if fails && step.name == "sdk-sanitize" {
@@ -383,6 +390,12 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
         let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
         assert_eq!(s.status == BuildStatus::Fail, fails);
         assert_eq!(cache.exists(), !active || fails);
+        if seeded {
+            let stats = s.steps[0].cxx_cache.as_ref().unwrap();
+            assert_eq!(stats.seed.as_deref(), Some("b".repeat(40).as_str()));
+            assert_eq!(stats.uncacheable, 700_000);
+            assert_eq!(stats.breakdown.as_ref().unwrap().explicit_pch, 700_000);
+        }
         assert_eq!(
             crate::summary::render(&s).contains(&format!(
                 "ccache 0/0 1 uncacheable (explicit PCH 1, implicit PCH 0, other bypass 0, ccache 0) selected seed {}",

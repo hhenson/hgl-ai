@@ -183,46 +183,86 @@ pub(crate) fn stats(ws: &Workspace, scratch: &str) -> Option<CxxStats> {
     (bytes.len() <= LIMIT as usize).then(|| parse(&bytes))
 }
 
+// ccache 4.14.4 statistics.cpp marks these call outcomes FLAG_UNCACHEABLE
+// or FLAG_ERROR. Storage events and direct/preprocessor misses are only
+// auxiliary counters, never evidence of a complete call on their own.
+fn uncacheable_outcome(line: &[u8]) -> bool {
+    matches!(
+        line,
+        b"autoconf_test"
+            | b"bad_compiler_arguments"
+            | b"bad_input_file"
+            | b"bad_output_file"
+            | b"called_for_link"
+            | b"called_for_preprocessing"
+            | b"compile_failed"
+            | b"compiler_check_failed"
+            | b"compiler_produced_no_output"
+            | b"compiler_produced_empty_output"
+            | b"compiler_produced_stdout"
+            | b"could_not_find_compiler"
+            | b"could_not_use_modules"
+            | b"could_not_use_precompiled_header"
+            | b"disabled"
+            | b"error_hashing_extra_file"
+            | b"internal_error"
+            | b"missing_cache_file"
+            | b"modified_input_file"
+            | b"multiple_source_files"
+            | b"no_input_file"
+            | b"output_to_stdout"
+            | b"preprocessor_error"
+            | b"recache"
+            | b"unsupported_code_directive"
+            | b"unsupported_compiler_option"
+            | b"unsupported_environment_variable"
+            | b"unsupported_source_encoding"
+            | b"unsupported_source_language"
+    )
+}
+
 fn parse(bytes: &[u8]) -> CxxStats {
     let mut stats = CxxStats::default();
     let mut breakdown = CxxUncacheable::default();
     let mut calls = 0_u32;
     let mut complete = bytes.ends_with(b"\n");
-    let mut lines = bytes.split(|&b| b == b'\n').peekable();
-    while let Some(line) = lines.next() {
+    // None outside a ccache record, otherwise count its terminal outcomes.
+    // Keep computing legacy totals even after attribution becomes unknown.
+    let mut outcomes = None;
+    for line in bytes
+        .strip_suffix(b"\n")
+        .unwrap_or(bytes)
+        .split(|&b| b == b'\n')
+    {
+        if line.starts_with(b"# ") || line.starts_with(b"#hgl:") {
+            complete &= outcomes.take().is_none_or(|n| n == 1);
+            calls += 1;
+            match line {
+                b"#hgl:exp" => breakdown.explicit_pch += 1,
+                b"#hgl:imp" => breakdown.implicit_pch += 1,
+                b"#hgl:oth" => breakdown.other_bypass += 1,
+                b"# bypass" => complete = false, // legacy launcher
+                _ if line.starts_with(b"# ") => outcomes = Some(0),
+                _ => complete = false,
+            }
+            continue;
+        }
+        complete &= outcomes.is_some();
         match line {
             b"direct_cache_hit" | b"preprocessed_cache_hit" => stats.hits += 1,
             b"cache_miss" => stats.misses += 1,
-            b"# bypass" => {
-                calls += 1;
-                // A legacy or incomplete bypass still counts towards the
-                // total. Never charge an unknown reason to ccache.
-                match lines.peek().copied() {
-                    Some(b"#hgl-explicit-pch") => breakdown.explicit_pch += 1,
-                    Some(b"#hgl-implicit-pch") => breakdown.implicit_pch += 1,
-                    Some(b"#hgl-other") => breakdown.other_bypass += 1,
-                    _ => {
-                        complete = false;
-                        continue;
-                    }
-                }
-                lines.next();
-            }
-            _ if line.starts_with(b"# ") => {
-                calls += 1;
-                complete &= lines
-                    .peek()
-                    .is_some_and(|l| !l.is_empty() && !l.starts_with(b"#"));
-            }
-            _ if line.starts_with(b"#hgl-") => complete = false,
-            _ => {}
+            _ if uncacheable_outcome(line) => breakdown.ccache += 1,
+            _ => continue,
+        }
+        if let Some(count) = &mut outcomes {
+            *count += 1;
         }
     }
+    complete &= outcomes.is_none_or(|n| n == 1);
     let cacheable = stats.hits + stats.misses;
     stats.uncacheable = calls.saturating_sub(cacheable);
     let bypasses = breakdown.explicit_pch + breakdown.implicit_pch + breakdown.other_bypass;
-    if complete && let Some(remainder) = calls.checked_sub(cacheable + bypasses) {
-        breakdown.ccache = remainder;
+    if complete && stats.uncacheable == bypasses + breakdown.ccache {
         stats.breakdown = Some(breakdown);
     }
     stats
@@ -236,9 +276,9 @@ mod attribution {
     fn breakdown_counts_calls_once_and_keeps_only_counts() {
         let stats = parse(
             b"# private.cpp\ndirect_cache_hit\n# b\npreprocessed_cache_hit\n\
-            # bypass\n#hgl-explicit-pch\n# c\ncache_miss\ndirect_cache_miss\n\
-            # bypass\n#hgl-other\n# d\nunsupported_code_directive\n\
-            # bypass\n#hgl-implicit-pch\n# bypass\n#hgl-other\n",
+            #hgl:exp\n# c\ncache_miss\ndirect_cache_miss\n\
+            #hgl:oth\n# d\nremote_storage_miss\nunsupported_code_directive\n\
+            #hgl:imp\n#hgl:oth\n",
         );
         assert_eq!((stats.hits, stats.misses, stats.uncacheable), (2, 1, 5));
         assert_eq!(
@@ -264,14 +304,41 @@ mod attribution {
         assert_eq!(parse(b"# bypass\n"), stats);
         for log in [
             "",
-            "# bypass\n#hgl-other\n# bypass\n",
-            "# bypass\n#hgl-unknown\n",
-            "# bypass\n#hgl-explicit-pch",
-            "# bypass\n#hgl-other\ncache_miss\n",
-            "# bypass\n#hgl-implicit-pch\n#hgl-other\n",
+            "#hgl:oth\n# bypass\n",
+            "#hgl:unknown\n",
+            "#hgl:exp",
+            "#hgl:oth\ncache_miss\n",
+            "#hgl:imp\nremote_storage_miss\n",
             "# truncated.cpp\n",
         ] {
             assert_eq!(parse(log.as_bytes()).breakdown, None, "{log}");
+        }
+    }
+
+    #[test]
+    fn incomplete_and_orphaned_counters_keep_totals_without_attribution() {
+        for (log, totals) in [
+            ("# unit.cpp\nremote_storage_miss\n", (0, 0, 1)),
+            (
+                "direct_cache_hit\n# unit.cpp\nunsupported_code_directive\n",
+                (1, 0, 0),
+            ),
+            (
+                "# a\ndirect_cache_miss\n# b\ncache_miss\ndirect_cache_hit\n",
+                (1, 1, 0),
+            ),
+            (
+                "# a\ncache_miss\n# b\npreprocessed_cache_miss\n#hgl:exp\n",
+                (0, 1, 2),
+            ),
+        ] {
+            let stats = parse(log.as_bytes());
+            assert_eq!(
+                (stats.hits, stats.misses, stats.uncacheable),
+                totals,
+                "{log}"
+            );
+            assert_eq!(stats.breakdown, None, "{log}");
         }
     }
 }
