@@ -2025,6 +2025,8 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
             families: Vec::new(),
             class: None,
             class_seq: None,
+            class_stream: None,
+            created_stream: None,
             local_branch: None,
         },
     )

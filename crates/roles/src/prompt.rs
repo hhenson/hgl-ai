@@ -848,6 +848,8 @@ mod tests {
             families: Vec::new(),
             class: None,
             class_seq: None,
+            class_stream: None,
+            created_stream: None,
             local_branch: None,
         }
     }

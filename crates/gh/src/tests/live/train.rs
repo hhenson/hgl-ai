@@ -7507,6 +7507,8 @@ async fn stacked_car_failing_reset_records_classified_error_alerts_and_recovers_
         families: vec![hgl_ai_proto::Family::Kimi],
         class: None,
         class_seq: None,
+        class_stream: None,
+        created_stream: None,
         seq: Some(1),
         notes_stream: None,
         handoff_seq: None,

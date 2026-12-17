@@ -296,6 +296,8 @@ async fn register_author(b: &Bus, repo: &str, family: hgl_ai_proto::Family) {
         families: vec![family],
         class: None,
         class_seq: None,
+        class_stream: None,
+        created_stream: None,
         seq: None,
         notes_stream: None,
         handoff_seq: None,

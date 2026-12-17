@@ -459,6 +459,8 @@ mod tests {
             families: vec![],
             class: None,
             class_seq: None,
+            class_stream: None,
+            created_stream: None,
             seq: Some(seq),
             notes_stream: None,
             handoff_seq: None,

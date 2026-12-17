@@ -67,6 +67,12 @@ pub struct TaskFile {
     /// (an older note delivered again) changes nothing (PROTO-21).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_seq: Option<u64>,
+    /// Generation of class_seq, independent of a later unclassed handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_stream: Option<i128>,
+    /// Generation of seq at creation, independent of later handoffs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_stream: Option<i128>,
     /// The stream sequence of the newest `assign` or `sendback` a turn in this tree ran
     /// (PROTO-21): verdicts go to the task's tree with the newest.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -347,6 +347,12 @@ pub struct TreeRecord {
     /// The stream sequence of the note that last set `class` (PROTO-21).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_seq: Option<u64>,
+    /// Generation of class_seq, independent of a later unclassed handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_stream: Option<i128>,
+    /// Generation of seq at creation, independent of later handoffs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_stream: Option<i128>,
     /// The stream sequence of the note whose turn made the tree (PROTO-14).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
@@ -372,6 +378,24 @@ pub struct TreeRecord {
 }
 
 impl TreeRecord {
+    /// The creation sequence belongs to an older stream on a reused checkout.
+    pub fn handoff_position(&self) -> (Option<i128>, Option<u64>) {
+        (
+            self.notes_stream,
+            self.handoff_seq.or(self.assign_seq).or(self.seq),
+        )
+    }
+
+    fn creation_position(&self) -> (Option<i128>, Option<u64>, &str) {
+        // Older records lack a separate creation stamp. A sequence above
+        // the latest handoff cannot belong to the handoff's stream.
+        let stream = self.created_stream.or_else(|| {
+            self.notes_stream
+                .filter(|_| self.handoff_seq.is_none_or(|h| self.seq <= Some(h)))
+        });
+        (stream, self.seq, &self.created_at)
+    }
+
     /// KV key; dots separate the parts, so the repo's own characters stay valid.
     pub fn key(&self) -> String {
         tree_key(&self.host, &self.seat, &self.task, self.review)
@@ -380,7 +404,7 @@ impl TreeRecord {
     /// Fold in `held`, the record already registered under this key, keeping what is
     /// fresher there: `families` only grow, and `handoff_seq` and `class` (by `class_seq`)
     /// never go back (hgl-ai#51). Of two trees made at this path (another `created_at` or
-    /// `seq`), the later made, by `(seq, created_at)`, is kept whole. A record of another
+    /// `seq`), the later made, by creation position, is kept whole. A record of another
     /// key changes nothing.
     pub fn merge_held(&mut self, held: &TreeRecord) {
         if (&held.host, &held.seat, &held.task, held.review)
@@ -388,14 +412,15 @@ impl TreeRecord {
         {
             return;
         }
-        if (&held.created_at, held.seq) != (&self.created_at, self.seq) {
-            if (held.notes_stream, held.seq, &held.created_at)
-                > (self.notes_stream, self.seq, &self.created_at)
-            {
+        if (&held.created_at, held.seq) != (&self.created_at, self.seq)
+            || matches!((held.created_stream, self.created_stream), (Some(a), Some(b)) if a != b)
+        {
+            if held.creation_position() > self.creation_position() {
                 *self = held.clone();
             }
             return;
         }
+        self.created_stream = self.created_stream.or(held.created_stream);
         for f in &held.families {
             if !self.families.contains(f) {
                 self.families.push(*f);
@@ -427,9 +452,10 @@ impl TreeRecord {
         match (held.class_seq, self.class_seq) {
             // No note sequence to order them: keep the held class, if it has one.
             (None, None) => self.class = held.class.or(self.class),
-            (h, s) if h > s => {
+            (Some(h), s) if Some((held.class_stream, h)) > s.map(|s| (self.class_stream, s)) => {
                 self.class = held.class;
-                self.class_seq = h;
+                self.class_seq = Some(h);
+                self.class_stream = held.class_stream;
             }
             _ => {}
         }

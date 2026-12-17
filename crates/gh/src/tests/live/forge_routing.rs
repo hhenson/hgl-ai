@@ -279,6 +279,8 @@ async fn hosts_and_trees(b: &Bus, repos: &[&str]) {
             families: vec![Family::Kimi],
             class: None,
             class_seq: None,
+            class_stream: None,
+            created_stream: None,
             seq: Some(1),
             notes_stream: None,
             handoff_seq: Some(1),

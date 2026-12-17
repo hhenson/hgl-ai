@@ -1667,6 +1667,8 @@ max_dump_age_secs = 7200
         families: vec![Family::Gemini],
         class: None,
         class_seq: None,
+        class_stream: None,
+        created_stream: None,
         seq: Some(100),
         notes_stream: None,
         handoff_seq: Some(100),

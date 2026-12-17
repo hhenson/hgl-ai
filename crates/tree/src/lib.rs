@@ -385,6 +385,7 @@ impl Trees {
         };
         file.seq = seq.map(|(_, n)| n);
         file.notes_stream = seq.and_then(|(stream, _)| stream);
+        file.created_stream = file.notes_stream;
         write_task(&dir, &file)?;
         let record = self.record(&dir, &file, dir_size(&dir));
         Ok(Created {
@@ -504,6 +505,8 @@ impl Trees {
             families: Vec::new(),
             class: None,
             class_seq: None,
+            class_stream: None,
+            created_stream: None,
             notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
@@ -736,6 +739,8 @@ impl Trees {
             families: Vec::new(),
             class: None,
             class_seq: None,
+            class_stream: None,
+            created_stream: None,
             notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
@@ -1422,6 +1427,8 @@ impl Trees {
                     families: Vec::new(),
                     class: None,
                     class_seq: None,
+                    class_stream: None,
+                    created_stream: None,
                     notes_stream: None,
                     handoff_seq: None,
                     assign_seq: None,
@@ -1451,6 +1458,8 @@ impl Trees {
             families: f.families.clone(),
             class: f.class,
             class_seq: f.class_seq,
+            class_stream: f.class_stream,
+            created_stream: f.created_stream,
             seq: f.seq,
             notes_stream: f.notes_stream,
             handoff_seq: f.handoff_seq,

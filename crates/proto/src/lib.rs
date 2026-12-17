@@ -504,6 +504,8 @@ mod tests {
             families: vec![Family::Gpt],
             class: Some(TaskClass::Simple),
             class_seq: Some(3),
+            class_stream: None,
+            created_stream: None,
             seq: Some(3),
             notes_stream: None,
             handoff_seq: Some(3),
@@ -513,6 +515,33 @@ mod tests {
             sequence_start: None,
         };
         let mut held = listed.clone();
+        let reused = TreeRecord {
+            seq: Some(40),
+            created_stream: Some(10),
+            notes_stream: Some(20),
+            handoff_seq: Some(1),
+            class_stream: Some(10),
+            class_seq: Some(40),
+            ..listed.clone()
+        };
+        let fresh = TreeRecord {
+            created_stream: Some(20),
+            notes_stream: Some(20),
+            ..listed.clone()
+        };
+        let escalated = TreeRecord {
+            handoff_seq: Some(2),
+            class: Some(TaskClass::Complex),
+            class_stream: Some(20),
+            class_seq: Some(2),
+            ..reused.clone()
+        };
+        for (earlier, later) in [(&reused, &fresh), (&reused, &escalated)] {
+            for (mut a, b) in [(earlier.clone(), later), (later.clone(), earlier)] {
+                a.merge_held(b);
+                assert_eq!(&a, later);
+            }
+        }
         held.families = vec![Family::Claude, Family::Gpt];
         held.class = Some(TaskClass::Standard);
         held.class_seq = Some(9);

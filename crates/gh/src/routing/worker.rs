@@ -321,7 +321,6 @@ pub fn holding_seats(
     issue: u64,
     ended: &BTreeMap<Seat, u64>,
 ) -> Vec<Seat> {
-    let handoff = |t: &TreeRecord| t.handoff_seq.max(t.seq);
     let live: Vec<&TreeRecord> = trees
         .iter()
         .filter(|t| {
@@ -330,13 +329,13 @@ pub fn holding_seats(
                 && t.task.issue == issue
                 && ended
                     .get(&t.seat)
-                    .is_none_or(|&end| handoff(t).is_some_and(|seq| seq > end))
+                    .is_none_or(|&end| t.handoff_position().1.is_some_and(|seq| seq > end))
         })
         .collect();
-    let newest = live.iter().filter_map(|t| handoff(t)).max();
+    let newest = live.iter().map(|t| t.handoff_position()).max();
     let mut seats: BTreeSet<Seat> = live
         .into_iter()
-        .filter(|t| handoff(t) == newest)
+        .filter(|t| Some(t.handoff_position()) == newest)
         .map(|t| t.seat.clone())
         .collect();
     for seat in hosts.iter().flat_map(|h| &h.seats) {
@@ -540,7 +539,13 @@ pub(crate) async fn merge_worker(
     }
     let blocked =
         super::rotation::blocked_hosts_for(bus, settings, &hosts, chrono::Utc::now()).await;
-    let mut availability = inspect(pool, &hosts, trees);
+    let forge_for = crate::forge::by_repo(gh, settings, bus);
+    // Load and pending assignments must come from the same reconciled observation.
+    let (mut snapshot, work, reviews) = Box::pin(crate::cap::observe(
+        &forge_for, bus, settings, &hosts, &task.repo,
+    ))
+    .await?;
+    let mut availability = inspect(pool, &hosts, &work.trees);
     availability.retain(|candidate| {
         candidate.seat != author
             && candidate.record.is_ok()
@@ -589,18 +594,12 @@ pub(crate) async fn merge_worker(
                 .is_ok_and(|record| reviewers.iter().any(|family| *family != record.family))
         });
     }
-    let forge_for = crate::forge::by_repo(gh, settings, bus);
-    // Keep the inventory and lifecycle scan out of the train recovery future.
-    let (mut snapshot, work, reviews) = Box::pin(crate::cap::observe(
-        &forge_for, bus, settings, &hosts, &task.repo,
-    ))
-    .await?;
     reviews.confirm(&forge_for, &mut snapshot).await?;
     let waiting = Waiting {
         pending: &work.pending,
         snapshot: Some(&snapshot),
     };
-    let labels = match state::current_implementor(trees, &task.repo, task.issue)
+    let labels = match state::current_implementor(&work.trees, &task.repo, task.issue)
         .and_then(|tree| tree.class)
     {
         Some(hgl_ai_proto::TaskClass::Complex) => vec!["complex".to_owned()],
@@ -1028,6 +1027,48 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn load_and_holders_follow_the_effective_handoff() {
+        let (mut cfg, hosts) = fixtures();
+        cfg.github.implementor_pool.max_active = 1;
+        let pool = &cfg.github.implementor_pool;
+        let mut prior = tree(1);
+        prior.seat = Seat::new("frontier").unwrap();
+        prior.seq = Some(40);
+        prior.notes_stream = Some(20);
+        prior.handoff_seq = Some(1);
+        let mut winner = tree(1);
+        winner.notes_stream = Some(20);
+        winner.handoff_seq = Some(2);
+        let mut trees = [prior, winner];
+        for (stream, seq, expected) in [(20, 1, 1), (10, 40, 1), (20, 3, 0)] {
+            trees[0].notes_stream = Some(stream);
+            trees[0].handoff_seq = Some(seq);
+            let full = &trees[expected].seat;
+            assert_eq!(
+                holding_seats(&trees, &[], "demo", 1, &BTreeMap::new()),
+                std::slice::from_ref(full)
+            );
+            let result = pick(
+                &[],
+                &[],
+                &inspect(pool, &hosts, &trees),
+                &Waiting::default(),
+                pool,
+                &cfg.models,
+            );
+            assert_eq!(
+                result
+                    .candidates
+                    .iter()
+                    .find(|c| &c.seat == full)
+                    .unwrap()
+                    .excluded_by,
+                Some(Exclusion::TaskLimit)
+            );
+        }
     }
 
     #[test]

@@ -121,6 +121,8 @@ mod tests {
             families: Vec::new(),
             class: None,
             class_seq: None,
+            class_stream: None,
+            created_stream: None,
             seq: None,
             notes_stream: None,
             handoff_seq: None,
