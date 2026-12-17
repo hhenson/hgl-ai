@@ -13,6 +13,16 @@ pub struct NotePosition {
     pub(super) marker_id: String,
 }
 
+/// Retained Notes from one broker snapshot. At a fixed stream identity
+/// and tail, a deletion between the endpoints decreases the message count.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotesRetention {
+    pub stream: String,
+    pub first: u64,
+    pub last: u64,
+    pub messages: u64,
+}
+
 fn shadow_inbox_ready(
     filter_subjects: &[String],
     max_ack_pending: i64,
@@ -131,17 +141,24 @@ impl Bus {
 
     /// Stream identity and retained sequence bounds for incremental readers.
     pub async fn notes_window(&self) -> Result<(String, u64, u64)> {
+        let notes = self.notes_retention().await?;
+        Ok((notes.stream, notes.first, notes.last))
+    }
+
+    /// Detect selective removal as well as prefix expiry and new messages.
+    pub async fn notes_retention(&self) -> Result<NotesRetention> {
         let stream = self
             .js
             .get_stream(STREAM_NOTES)
             .await
             .map_err(|e| missing(STREAM_NOTES, e))?;
         let info = stream.cached_info();
-        Ok((
-            info.created.unix_timestamp_nanos().to_string(),
-            info.state.first_sequence,
-            info.state.last_sequence,
-        ))
+        Ok(NotesRetention {
+            stream: info.created.unix_timestamp_nanos().to_string(),
+            first: info.state.first_sequence,
+            last: info.state.last_sequence,
+            messages: info.state.messages,
+        })
     }
 
     /// Close the position for a possibly in-flight send before deciding whether it

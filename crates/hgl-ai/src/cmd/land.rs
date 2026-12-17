@@ -8,6 +8,7 @@ use hgl_ai_gh::Settings;
 use hgl_ai_gh::exec::GhLaunch;
 use hgl_ai_gh::land::check as land_check;
 use hgl_ai_gh::land::citations;
+use hgl_ai_gh::land::owner;
 use hgl_ai_gh::land::queue as land_queue;
 
 use super::{Ctx, EXIT_OK, EXIT_UNREACHABLE};
@@ -20,6 +21,11 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
+    /// Publish an owner instruction with the console credential. Never merges directly.
+    Owner {
+        #[command(subcommand)]
+        action: OwnerAction,
+    },
     /// Serve open Land asks for the repositories enabled in the lander configuration.
     Serve,
     /// List open Land asks, oldest first, with their age at the current head.
@@ -50,8 +56,75 @@ enum Cmd {
     },
 }
 
+#[derive(clap::Subcommand)]
+enum OwnerAction {
+    /// Attest the task and contributor for this exact merge. Does not authorize landing.
+    Register(OwnerTarget),
+    /// Authorize one protected landing against the registration sequence.
+    Request {
+        registration: u64,
+        #[command(flatten)]
+        target: OwnerTarget,
+    },
+    /// Withdraw the registration and any unsubmitted request.
+    Withdraw {
+        registration: u64,
+        #[command(flatten)]
+        target: OwnerTarget,
+    },
+}
+
+#[derive(clap::Args)]
+struct OwnerTarget {
+    #[arg(value_parser = crate::cmd::repo_arg)]
+    repo: String,
+    pr: u64,
+    head: String,
+    main: String,
+    tree: String,
+    #[arg(long)]
+    task: u64,
+    #[arg(long)]
+    author: hgl_ai_proto::Seat,
+    #[arg(long)]
+    family: hgl_ai_proto::Family,
+    #[arg(long)]
+    by: String,
+}
+
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
+        Cmd::Owner { action } => {
+            let (t, action) = match action {
+                OwnerAction::Register(t) => (t, owner::Action::Register),
+                OwnerAction::Request {
+                    registration,
+                    target,
+                } => (target, owner::Action::Request(registration)),
+                OwnerAction::Withdraw {
+                    registration,
+                    target,
+                } => (target, owner::Action::Withdraw(registration)),
+            };
+            let cfg = ctx.load_config()?;
+            let settings = Settings::from_config(&cfg)?;
+            let bus = Bus::connect(&cfg).await?;
+            let target = owner::Target {
+                repo: t.repo,
+                pr: t.pr,
+                head: t.head,
+                main: t.main,
+                tree: t.tree,
+                task: t.task,
+                author: t.author,
+                family: t.family,
+            };
+            let seq = owner::publish(&bus, &settings, t.by, target, action)
+                .await
+                .map_err(super::gh::lift)?;
+            println!("{seq}");
+            Ok(EXIT_OK)
+        }
         Cmd::Serve => Box::pin(super::gh::serve_landings(ctx)).await,
         Cmd::Check { repo, pr, head } => {
             if let Some(head) = &head {

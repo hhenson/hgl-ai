@@ -417,12 +417,19 @@ fn each_removed_prerequisite_is_named() {
         let mut f = base.clone();
         f.pull.as_mut().unwrap().author = Some("HHenson".into());
         refused(&f, 7, Status::Fails, &format!("{at} the owner's"));
+        let authorized = |facts: &Facts| {
+            report_with_owner(facts, &Ok(Vec::new()), &shared(&c.repo), Some(Ok(())))
+        };
+        assert_eq!(line(&authorized(&f), 7).status, Status::Holds);
+        f.owner_question = Ok(Some("an owner question is open".into()));
+        assert_eq!(line(&authorized(&f), 7).status, Status::Fails);
 
         let mut f = base.clone();
         f.owner_question = Ok(Some("an owner question is open".into()));
         refused(&f, 7, Status::Fails, &format!("{at} owner question"));
 
         let ask = |head: &str| LandAsk {
+            owner: None,
             stream: "1".into(),
             repo: repo_key(&c.repo),
             pr: c.pr,
@@ -667,6 +674,54 @@ fn merge_only(r: &Recorded, c: &Case) -> Facts {
         signoff: true,
     }));
     f
+}
+
+#[test]
+fn exact_owner_reviews_preserve_typed_signoff_and_require_proof_to_carry_it() {
+    let r = merge_cases();
+    let c = case(&r, "hgl_core", 430);
+    let mut f = merge_only(&r, c);
+    let parent = f.main_merge().unwrap().parent.clone();
+    let target = crate::land::owner::Target {
+        repo: c.repo.clone(),
+        pr: c.pr,
+        head: OTHER.into(),
+        main: c.main.clone(),
+        tree: "a".repeat(40),
+        task: 421,
+        author: Seat::owner(),
+        family: Family::Claude,
+    };
+    for review in &mut f.evidence.reviews {
+        review.head = target.head.clone();
+    }
+    let controller = Seat::new(&r.controller).unwrap();
+    for at in [&target.head, &parent] {
+        let mut signed = note("architect", "", Some(at));
+        signed.note.kind = Kind::Receipt;
+        signed.note.body = serde_json::json!({
+            "kind": "signoff", "repo": c.repo, "pr": c.pr, "head": at,
+            "main": "b".repeat(40), "reviewer": "architect", "family": "claude",
+            "model": "fixture", "verdict": "clean", "evidence": "reviewed before main advanced",
+        })
+        .to_string();
+        let mut candidate = f.clone();
+        candidate.evidence.signoffs =
+            scoped_evidence([signed], &r.owner, &controller, &seats(c), Some(&target))
+                .remove(&(c.repo.clone(), c.pr))
+                .unwrap_or_default()
+                .signoffs;
+        assert_eq!(line(&alone(&candidate), 3).status, Status::Holds);
+        candidate.carry = Ok(None);
+        assert_eq!(
+            line(&alone(&candidate), 3).status,
+            if at == &parent {
+                Status::Missing
+            } else {
+                Status::Holds
+            }
+        );
+    }
 }
 
 #[test]

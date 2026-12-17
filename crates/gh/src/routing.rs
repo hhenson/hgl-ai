@@ -1892,6 +1892,13 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
             let trees = bus.trees().await?;
             crate::authors::record_round(bus, infos, &trees).await?;
             record_controller_readys(bus, settings, through).await?;
+            Box::pin(crate::authors::record_owner_requests(
+                |repo| forge::for_repo(gh, settings, repo),
+                settings,
+                bus,
+                through,
+            ))
+            .await?;
             if manual {
                 Ok(false)
             } else {

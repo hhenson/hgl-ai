@@ -6,7 +6,7 @@ use tokio::sync::oneshot;
 
 mod acknowledgement;
 
-async fn take_over(r: &Rig) -> LandLock {
+pub(super) async fn take_over(r: &Rig) -> LandLock {
     let old = r.b.lock_snapshot("lock.land.alpha").await.unwrap().unwrap();
     assert!(old.release_unchanged().await.unwrap());
     LandLock::acquire(&r.b, "alpha", "successor", Duration::ZERO)

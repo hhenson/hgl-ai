@@ -1,4 +1,4 @@
-//! Pin the obligations of a GPT review across the durable submission record.
+//! Pin GPT review and owner request obligations across the durable submission record.
 //! A host, ledger or build write need not advance the review Notes window.
 use super::*;
 use crate::gate::DispatchReview;
@@ -170,76 +170,152 @@ impl<'a> ReviewDispatch<'a> {
         Ok(())
     }
 
+    async fn check_forge(
+        &self,
+        forge: &impl Forge,
+        bus: &Bus,
+        tasks: &BTreeSet<u64>,
+        pull: &Read<LandPull>,
+        question: &Read<Option<String>>,
+    ) -> Result<()> {
+        let s = self.review.settings;
+        let repo = self.repo;
+        let gpt = matches!(&self.review.facts.authors, Some(Ok(a)) if policy::gpt(a));
+        if gpt
+            && Box::pin(policy::non_complex(forge, s, repo, tasks)).await?
+                != self.review.facts.simple
+        {
+            return Err(Error::LandingStopped("review task class changed".into()));
+        }
+        if pull.as_ref() != Ok(&Box::pin(forge.land_pull(repo, self.review.facts.pr.number)).await?)
+            || &Box::pin(read_question(
+                forge,
+                s,
+                bus,
+                repo,
+                &s.gate_rules(repo),
+                pull,
+            ))
+            .await
+                != question
+        {
+            return Err(Error::LandingStopped(
+                "reviewed pull or owner question changed at dispatch".into(),
+            ));
+        }
+        #[cfg(all(test, feature = "integration-tests"))]
+        dispatch_fixture::pause(&dispatch_fixture::AFTER_DISPATCH_QUESTION).await;
+        Box::pin(self.check_hosted(forge)).await?;
+        Box::pin(self.review.review_threads(forge, repo)).await?;
+        Ok(())
+    }
+}
+
+/// Keep all applicable evidence inside one lease refresh and one Notes window.
+pub(super) struct Checks<'a> {
+    pub(super) owner: Option<&'a OwnerDispatch<'a>>,
+    pub(super) review: &'a ReviewDispatch<'a>,
+    pub(super) pull: &'a Read<LandPull>,
+    pub(super) question: &'a Read<Option<String>>,
+    pub(super) scope: &'a Shared,
+}
+
+impl Checks<'_> {
     pub(super) async fn finish(
         &self,
         forge: &impl Forge,
+        s: &Settings,
         guard: crate::guard::Guard<'_>,
-        pull: &Read<LandPull>,
-        question: &Read<Option<String>>,
-        notes: (String, u64, u64),
+        notes: hgl_ai_bus::NotesRetention,
     ) -> Result<()> {
         let bus = guard
             .bus()
             .ok_or_else(|| crate::invalid("missing Land ask hub"))?;
-        let s = self.review.settings;
-        let repo = self.repo;
+        let review = self.review;
         #[cfg(all(test, feature = "integration-tests"))]
         dispatch_fixture::pause(&dispatch_fixture::AFTER_DISPATCH_READS).await;
         Box::pin(guard.check(STEP)).await?;
         #[cfg(all(test, feature = "integration-tests"))]
         dispatch_fixture::pause(&dispatch_fixture::REVIEW_GUARD_COMPLETE).await;
-        Box::pin(self.review.review_current(forge, bus, repo, self.main)).await?;
+        Box::pin(
+            review
+                .review
+                .review_current(forge, bus, review.repo, review.main),
+        )
+        .await?;
         #[cfg(all(test, feature = "integration-tests"))]
         dispatch_fixture::pause(&dispatch_fixture::AFTER_REVIEW_CHECKS).await;
-
-        // Recheck the specific records across the lease refresh. One retry
-        // permits an unrelated heartbeat without accepting replacement evidence.
+        if self.owner.is_some() {
+            #[cfg(all(test, feature = "integration-tests"))]
+            dispatch_fixture::pause(&dispatch_fixture::OWNER_BEFORE_FINAL_GUARD).await;
+            Box::pin(guard.check(STEP)).await?;
+            #[cfg(all(test, feature = "integration-tests"))]
+            dispatch_fixture::pause(&dispatch_fixture::OWNER_GUARD_COMPLETE).await;
+        }
+        // A heartbeat during an inbox scan must not spend the dispatch retry.
+        // Check the retained count too. An interior deletion preserves both
+        // endpoints. Only raw notes survive a retry, never eligibility.
+        let records = if let Some(owner) = self.owner {
+            let records = Box::pin(owner.target_notes(bus, s, notes.first, notes.last)).await?;
+            if Box::pin(bus.notes_retention()).await? != notes {
+                return Err(Error::LandingStopped(
+                    "Notes changed during owner review".into(),
+                ));
+            }
+            records
+        } else {
+            Vec::new()
+        };
         let mut before = Box::pin(bus.landing_evidence_position()).await?;
         for _attempt in 0..2 {
-            let tasks = Box::pin(self.validate(forge, bus)).await?;
+            let tasks = Box::pin(review.validate(forge, bus)).await?;
+            let protected = if let Some(owner) = self.owner {
+                Some((
+                    owner,
+                    Box::pin(owner.validate(s, bus, self.pull, self.scope, &records)).await?,
+                ))
+            } else {
+                None
+            };
             #[cfg(all(test, feature = "integration-tests"))]
             if _attempt == 0 {
                 dispatch_fixture::pause(&dispatch_fixture::BEFORE_REVIEW_LEASE_REFRESH).await;
+                if protected.is_some() {
+                    dispatch_fixture::pause(&dispatch_fixture::OWNER_BEFORE_LEASE_REFRESH).await;
+                }
             }
             Box::pin(guard.check(STEP)).await?;
-            if Box::pin(policy::non_complex(forge, s, repo, &tasks)).await?
-                != self.review.facts.simple
-            {
-                return Err(Error::LandingStopped("review task class changed".into()));
-            }
-            if pull.as_ref()
-                != Ok(&Box::pin(forge.land_pull(repo, self.review.facts.pr.number)).await?)
-                || &Box::pin(read_question(
+            if let Some((owner, evidence)) = protected {
+                Box::pin(owner.check_forge(
                     forge,
                     s,
                     bus,
-                    repo,
-                    &s.gate_rules(repo),
-                    pull,
+                    self.pull,
+                    &evidence,
+                    review.review.facts.simple,
                 ))
-                .await
-                    != question
-            {
-                return Err(Error::LandingStopped(
-                    "reviewed pull or owner question changed at dispatch".into(),
-                ));
+                .await?;
             }
-            Box::pin(self.check_hosted(forge)).await?;
-            Box::pin(self.review.review_threads(forge, repo)).await?;
+            Box::pin(review.check_forge(forge, bus, &tasks, self.pull, self.question)).await?;
             Box::pin(guard.check(STEP)).await?;
             let after = Box::pin(bus.landing_evidence_position()).await?;
+            let after_notes = Box::pin(bus.notes_retention()).await?;
+            if after_notes.stream != notes.stream
+                || after_notes.first != notes.first
+                || after_notes.last != notes.last
+                || (self.owner.is_some() && after_notes.messages != notes.messages)
+            {
+                return Err(Error::LandingStopped(
+                    "Notes changed before dispatch".into(),
+                ));
+            }
             if before == after {
-                if Box::pin(bus.notes_window()).await? != notes {
-                    return Err(Error::LandingStopped(
-                        "review Notes changed before dispatch".into(),
-                    ));
-                }
                 return Ok(());
             }
             before = after;
         }
         Err(Error::LandingStopped(
-            "review evidence still changing".into(),
+            "landing evidence still changing".into(),
         ))
     }
 }

@@ -129,8 +129,34 @@ pub(crate) async fn record(
 
 /// Union facts into a ledger, retrying compare-and-set conflicts. No other operation writes it.
 async fn union(bus: &Bus, repo: &str, pr: u64, facts: &Ledger) -> Result<()> {
+    union_if_current(bus, repo, pr, facts, None)
+        .await
+        .map(|_| ())
+}
+
+async fn union_if_current(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    facts: &Ledger,
+    owner: Option<(&crate::Settings, &crate::land::owner::Authority)>,
+) -> Result<bool> {
     let key = key(repo, pr);
+    // The console's ownland.REPO.PR and both authors.REPO.NUMBER
+    // ledgers share this filter. Take its token before *either* read. A
+    // replacement or withdrawal wins even against a delayed KV publish.
+    let filter = Bus::state_filter(&format!("*.{repo}."));
+    if owner.is_some() {
+        // Disjoint from numeric ledgers, even at the one-digit key limit.
+        bus.fence_check(&filter, &format!("authors.{repo}.p"))
+            .await?;
+    }
     for _ in 0..RECORD_ATTEMPTS {
+        let token = if owner.is_some() {
+            Some(bus.state_filter_revision(&filter).await?)
+        } else {
+            None
+        };
         let (mut ledger, revision) = match bus.state_get(&key).await? {
             Some(entry) => (
                 Ledger::parse(&entry.value)
@@ -147,11 +173,25 @@ async fn union(bus: &Bus, repo: &str, pr: u64, facts: &Ledger) -> Result<()> {
             .family_details
             .extend(facts.family_details.iter().cloned());
         if ledger == before {
-            return Ok(());
+            return Ok(true);
         }
-        match bus.state_update(&key, &ledger.render(), revision).await {
-            Ok(_) => return Ok(()),
-            Err(BusError::Conflict { .. }) => continue,
+        // Recheck after Forge verification and before each durable write,
+        // including retries after another writer changed the ledger.
+        if let Some((s, authority)) = owner
+            && !Box::pin(authority.active(s, bus)).await?
+        {
+            return Ok(false);
+        }
+        let result = match token {
+            Some(token) => {
+                bus.fenced_write(&key, Some(&ledger.render()), &filter, token)
+                    .await
+            }
+            None => bus.state_update(&key, &ledger.render(), revision).await,
+        };
+        match result {
+            Ok(_) => return Ok(true),
+            Err(BusError::Conflict { .. } | BusError::Fenced { .. }) => continue,
             Err(error) => return Err(error.into()),
         }
     }
@@ -213,6 +253,56 @@ pub(crate) async fn record_ready(bus: &Bus, note: &Note) -> Result<()> {
 pub(crate) const TASK_UNKNOWN: &str =
     "ROLE-11: task unknown; send a Ready addressed to the pull request number from the task's tree";
 
+/// The coordinator remains the only writer of the append-only ledgers.
+pub(crate) async fn record_owner_requests<F: crate::forge::Forge>(
+    forge_for: impl Fn(&str) -> Result<F>,
+    s: &crate::Settings,
+    bus: &Bus,
+    through: u64,
+) -> Result<()> {
+    for authority in crate::land::owner::registrations(s, bus, through).await? {
+        let work = &authority.work;
+        let t = &work.target;
+        if !registered(bus, t).await?
+            && Box::pin(work.verified(&forge_for(&t.repo)?, s, bus)).await?
+        {
+            register(bus, s, &authority).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn register(
+    bus: &Bus,
+    s: &crate::Settings,
+    authority: &crate::land::owner::Authority,
+) -> Result<()> {
+    let t = &authority.work.target;
+    let mut facts = Ledger::default();
+    facts.tasks.insert(t.task);
+    facts.contributor(t.author.as_str(), [t.family]);
+    // Publish the PR binding last so an interrupted registration cannot
+    // declare completion before the task carries the contributor.
+    if union_if_current(bus, &t.repo, t.task, &facts, Some((s, authority))).await? {
+        union_if_current(bus, &t.repo, t.pr, &facts, Some((s, authority))).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn registered(bus: &Bus, t: &crate::land::owner::Target) -> Result<bool> {
+    for number in [t.pr, t.task] {
+        let ledger = read(bus, &t.repo, number).await?;
+        if !ledger.tasks.contains(&t.task)
+            || !ledger
+                .family_details
+                .contains(&(t.family, t.author.to_string(), "-".into()))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The gate's read-only author set: a bound PR ledger plus task ledgers and live trees.
 pub(crate) async fn authors(
     bus: &Bus,
@@ -224,6 +314,7 @@ pub(crate) async fn authors(
     Ok(bound(bus, repo, pr, branch, closes).await?.families)
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct Authorship {
     pub seats: BTreeSet<String>,
     pub families: Vec<Family>,

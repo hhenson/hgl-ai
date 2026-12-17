@@ -473,7 +473,7 @@ pub mod main_node;
 mod note_auth;
 mod notes;
 use notes::NoteFence;
-pub use notes::NotePosition;
+pub use notes::{NotePosition, NotesRetention};
 pub mod relabel;
 use note_auth::Intake;
 pub mod power;

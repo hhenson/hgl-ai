@@ -60,7 +60,7 @@ fn reviewer<'a>(hosts: &'a [HostRecord], seat: &Seat) -> Option<&'a hgl_ai_proto
     .then_some(first)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct VerifiedReviews {
     reviews: BTreeMap<u64, Original>,
 }
