@@ -27,8 +27,19 @@ struct Revoked {
 #[derive(Deserialize)]
 struct User {
     name: String,
-    role: String,
+    role: PublisherRole,
     nkey: String,
+}
+
+/// The subset of hub user roles that can publish review evidence.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum PublisherRole {
+    Seat,
+    Controller,
+    Coord,
+    #[serde(other)]
+    Other,
 }
 
 impl ReviewPublishers {
@@ -64,7 +75,7 @@ impl ReviewPublishers {
         if reg.installing.is_some() {
             return keys;
         }
-        let unique = |role: &str, name: Option<&str>| {
+        let unique = |role: PublisherRole, name: Option<&str>| {
             let mut users = reg
                 .user
                 .iter()
@@ -84,7 +95,7 @@ impl ReviewPublishers {
                 .then_some(u.nkey.clone())
         };
         for (host, seats) in &self.bridges {
-            if let Some(key) = unique("seat", Some(host)) {
+            if let Some(key) = unique(PublisherRole::Seat, Some(host)) {
                 for seat in seats {
                     if self
                         .bridges
@@ -100,15 +111,15 @@ impl ReviewPublishers {
         }
         // A dedicated controller credential takes precedence over the host's
         // shared seat key. The release-only controller-bridge role cannot sign.
-        if reg.user.iter().any(|u| u.role == "controller") {
+        if reg.user.iter().any(|u| u.role == PublisherRole::Controller) {
             keys.remove(controller);
-            if let Some(key) = unique("controller", None) {
+            if let Some(key) = unique(PublisherRole::Controller, None) {
                 keys.insert(controller.clone(), key);
             }
         }
         if coord != controller {
             keys.remove(coord);
-            if let Some(key) = unique("coord", None) {
+            if let Some(key) = unique(PublisherRole::Coord, None) {
                 keys.insert(coord.clone(), key);
             }
         }
@@ -153,11 +164,8 @@ mod tests {
         assert_eq!(keys[&reviewer], "shared");
         assert_eq!(keys[&coord], "coordinator");
 
-        reg.user.push(User {
-            name: "dedicated".into(),
-            role: "controller".into(),
-            nkey: "own".into(),
-        });
+        reg.user
+            .push(toml::from_str("name = 'dedicated'\nrole = 'controller'\nnkey = 'own'").unwrap());
         assert_eq!(
             authority.resolve(&reg, &controller, &coord)[&controller],
             "own"
