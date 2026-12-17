@@ -142,12 +142,13 @@ async fn union_if_current(
     owner: Option<(&crate::Settings, &crate::land::owner::Authority)>,
 ) -> Result<bool> {
     let key = key(repo, pr);
-    // The console's owner-land.REPO.PR and both authors.REPO.NUMBER
+    // The console's ownland.REPO.PR and both authors.REPO.NUMBER
     // ledgers share this filter. Take its token before *either* read. A
     // replacement or withdrawal wins even against a delayed KV publish.
     let filter = Bus::state_filter(&format!("*.{repo}."));
     if owner.is_some() {
-        bus.fence_check(&filter, &format!("authors.{repo}.probe"))
+        // Disjoint from numeric ledgers, even at the one-digit key limit.
+        bus.fence_check(&filter, &format!("authors.{repo}.p"))
             .await?;
     }
     for _ in 0..RECORD_ATTEMPTS {

@@ -47,6 +47,12 @@ impl Rig {
     }
 
     async fn for_repo(repo: &'static str, accounts: bool) -> Self {
+        let r = Box::pin(Self::without_verdict(repo, accounts)).await;
+        r.verdict(&r.fx.repos.base, "pass").await;
+        r
+    }
+
+    async fn without_verdict(repo: &'static str, accounts: bool) -> Self {
         let mut users = Registry::default();
         let admin = users.issue("admin", Role::Admin, false).unwrap();
         let worker = users.issue("worker", Role::Seat, false).unwrap();
@@ -116,7 +122,7 @@ impl Rig {
         crate::authors::record(&b, repo, 7, [7], [hgl_ai_proto::Family::Gpt])
             .await
             .unwrap();
-        let r = Self {
+        Self {
             fx,
             s,
             b,
@@ -130,9 +136,7 @@ impl Rig {
             _http: http,
             head,
             rev,
-        };
-        r.verdict(&r.fx.repos.base, "pass").await;
-        r
+        }
     }
 
     async fn verdict(&self, main: &str, result: &str) {

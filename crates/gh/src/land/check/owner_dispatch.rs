@@ -9,7 +9,6 @@ pub(super) struct OwnerDispatch<'a> {
     authors: crate::authors::Authorship,
     builds: Protection,
     hosts: &'a [HostRecord],
-    receipts: Vec<StreamNote>,
     review: [u8; 32],
 }
 
@@ -49,12 +48,11 @@ impl<'a> OwnerDispatch<'a> {
             builds,
             review,
             hosts,
-            receipts: Box::pin(read_review_notes(bus, s)).await?,
         }))
     }
 
-    /// Recheck the task, review tier, pull and its question scope under
-    /// the landing guard. The second pull must still be the one we scoped.
+    /// Recheck the owner task and exact review decision. The shared guard
+    /// checks the pull, hosted CI, review threads and owner questions.
     pub(super) async fn check_forge(
         &self,
         forge: &impl Forge,
@@ -62,7 +60,7 @@ impl<'a> OwnerDispatch<'a> {
         bus: &Bus,
         pull: &Read<LandPull>,
         evidence: &Evidence,
-        non_complex: Option<bool>,
+        non_complex: bool,
     ) -> Result<()> {
         let t = &self.authority.work.target;
         let p = pull
@@ -71,10 +69,7 @@ impl<'a> OwnerDispatch<'a> {
         if !Box::pin(self.authority.work.matches(forge, s, p)).await? {
             return Err(Error::LandingStopped("owner task changed".into()));
         }
-        if policy::gpt(&self.authors.families) != non_complex.is_some() {
-            return Err(Error::LandingStopped("owner review scope changed".into()));
-        }
-        let verified = if non_complex.is_some() {
+        let verified = if policy::gpt(&self.authors.families) {
             Box::pin(policy::VerifiedReviews::read(
                 bus,
                 s,
@@ -90,37 +85,12 @@ impl<'a> OwnerDispatch<'a> {
         if review_digest(
             p,
             &self.authors.families,
-            non_complex.unwrap_or(false),
+            non_complex,
             evidence,
             verified.as_ref(),
         ) != self.review
         {
             return Err(Error::LandingStopped("owner review changed".into()));
-        }
-        // GPT reviews repeat the pull, question and thread checks in the shared guard.
-        if non_complex.is_some() {
-            return Ok(());
-        }
-        if Box::pin(forge.land_pull(&t.repo, t.pr)).await? != *p
-            || Box::pin(read_question(
-                forge,
-                s,
-                bus,
-                &t.repo,
-                &s.gate_rules(&t.repo),
-                pull,
-            ))
-            .await
-                != Ok(None)
-        {
-            return Err(Error::LandingStopped(
-                "owner pull or question changed".into(),
-            ));
-        }
-        let list = Box::pin(forge.review_threads(&t.repo, t.pr)).await?;
-        let threads = crate::gate::unresolved_threads(&list, &s.review_bot);
-        if threads.other > 0 || threads.bot_at(&t.head) > 0 {
-            return Err(Error::LandingStopped("owner review threads changed".into()));
         }
         Ok(())
     }
@@ -157,15 +127,12 @@ impl<'a> OwnerDispatch<'a> {
         let t = &self.authority.work.target;
         let hosts = bus.dispatch_hosts(chrono::Utc::now()).await?;
         let live = Seats::from_hosts(&hosts);
-        let mut evidence = scoped_evidence(
-            &self.receipts,
-            s.owner_for(&t.repo),
-            &s.controller,
-            &live,
-            Some(t),
-        )
-        .remove(&(t.repo.clone(), t.pr))
-        .unwrap_or_default();
+        // Read inside the Notes window. A sign-off or independent review
+        // can age out before the registration without moving the tail.
+        let mut evidence = Box::pin(read_scoped_evidence(bus, s, &live, Some(t)))
+            .await?
+            .remove(&(t.repo.clone(), t.pr))
+            .unwrap_or_default();
         evidence
             .reviews
             .retain(|r| !r.clean || !self.authors.seats.contains(&r.reviewer));

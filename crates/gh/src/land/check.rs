@@ -2465,6 +2465,7 @@ pub(crate) mod dispatch_fixture {
         pub(crate) static OWNER_BEFORE_LEASE_REFRESH: Arc<Barrier>;
         pub(crate) static OWNER_BEFORE_SCOPED_HOLDS: Arc<Barrier>;
         pub(crate) static OWNER_BEFORE_FINAL_GUARD: Arc<Barrier>;
+        pub(crate) static AFTER_DISPATCH_QUESTION: Arc<Barrier>;
     }
 
     pub(crate) async fn pause(point: &'static tokio::task::LocalKey<Arc<Barrier>>) {
@@ -2525,8 +2526,12 @@ pub(crate) async fn before_dispatch<F: Forge>(
     dispatch_fixture::pause(&dispatch_fixture::BEFORE_GUARD).await;
     guard.check("dispatching the checked Land ask").await?;
 
+    // All owner requests need the closing hosted, thread and question checks,
+    // including work reviewed under the independent-family rule.
     let scoped_review = if let Some(review) = review.filter(|r| {
-        matches!(&r.facts.authors, Some(Ok(a)) if policy::gpt(a)) && r.facts.receipts.is_some()
+        owner.is_some()
+            || (matches!(&r.facts.authors, Some(Ok(a)) if policy::gpt(a))
+                && r.facts.receipts.is_some())
     }) {
         Some(
             Box::pin(review_dispatch::ReviewDispatch::capture(
@@ -2534,6 +2539,10 @@ pub(crate) async fn before_dispatch<F: Forge>(
             ))
             .await?,
         )
+    } else if owner.is_some() {
+        return Err(Error::LandingStopped(
+            "missing owner dispatch review".into(),
+        ));
     } else {
         None
     };
@@ -2593,12 +2602,12 @@ pub(crate) async fn before_dispatch<F: Forge>(
             return Err(Error::LandingStopped(line.text()));
         }
     }
-    if protection.is_none() && scoped_review.is_none() {
+    let Some(review) = scoped_review.as_deref() else {
         return guard.confirm_lock("dispatching the checked Land ask").await;
-    }
+    };
     let checks = review_dispatch::Checks {
         owner: protection.as_deref(),
-        review: scoped_review.as_deref(),
+        review,
         pull: &pull,
         question: &question,
         scope: &shared,

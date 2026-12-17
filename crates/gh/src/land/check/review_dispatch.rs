@@ -1,4 +1,4 @@
-//! Pin the obligations of a GPT review across the durable submission record.
+//! Pin GPT review and owner request obligations across the durable submission record.
 //! A host, ledger or build write need not advance the review Notes window.
 use super::*;
 use crate::gate::DispatchReview;
@@ -180,7 +180,11 @@ impl<'a> ReviewDispatch<'a> {
     ) -> Result<()> {
         let s = self.review.settings;
         let repo = self.repo;
-        if Box::pin(policy::non_complex(forge, s, repo, tasks)).await? != self.review.facts.simple {
+        let gpt = matches!(&self.review.facts.authors, Some(Ok(a)) if policy::gpt(a));
+        if gpt
+            && Box::pin(policy::non_complex(forge, s, repo, tasks)).await?
+                != self.review.facts.simple
+        {
             return Err(Error::LandingStopped("review task class changed".into()));
         }
         if pull.as_ref() != Ok(&Box::pin(forge.land_pull(repo, self.review.facts.pr.number)).await?)
@@ -199,6 +203,8 @@ impl<'a> ReviewDispatch<'a> {
                 "reviewed pull or owner question changed at dispatch".into(),
             ));
         }
+        #[cfg(all(test, feature = "integration-tests"))]
+        dispatch_fixture::pause(&dispatch_fixture::AFTER_DISPATCH_QUESTION).await;
         Box::pin(self.check_hosted(forge)).await?;
         Box::pin(self.review.review_threads(forge, repo)).await?;
         Ok(())
@@ -208,7 +214,7 @@ impl<'a> ReviewDispatch<'a> {
 /// Keep all applicable evidence inside one lease refresh and one Notes window.
 pub(super) struct Checks<'a> {
     pub(super) owner: Option<&'a OwnerDispatch<'a>>,
-    pub(super) review: Option<&'a ReviewDispatch<'a>>,
+    pub(super) review: &'a ReviewDispatch<'a>,
     pub(super) pull: &'a Read<LandPull>,
     pub(super) question: &'a Read<Option<String>>,
     pub(super) scope: &'a Shared,
@@ -225,21 +231,20 @@ impl Checks<'_> {
         let bus = guard
             .bus()
             .ok_or_else(|| crate::invalid("missing Land ask hub"))?;
-        if let Some(review) = self.review {
-            #[cfg(all(test, feature = "integration-tests"))]
-            dispatch_fixture::pause(&dispatch_fixture::AFTER_DISPATCH_READS).await;
-            Box::pin(guard.check(STEP)).await?;
-            #[cfg(all(test, feature = "integration-tests"))]
-            dispatch_fixture::pause(&dispatch_fixture::REVIEW_GUARD_COMPLETE).await;
-            Box::pin(
-                review
-                    .review
-                    .review_current(forge, bus, review.repo, review.main),
-            )
-            .await?;
-            #[cfg(all(test, feature = "integration-tests"))]
-            dispatch_fixture::pause(&dispatch_fixture::AFTER_REVIEW_CHECKS).await;
-        }
+        let review = self.review;
+        #[cfg(all(test, feature = "integration-tests"))]
+        dispatch_fixture::pause(&dispatch_fixture::AFTER_DISPATCH_READS).await;
+        Box::pin(guard.check(STEP)).await?;
+        #[cfg(all(test, feature = "integration-tests"))]
+        dispatch_fixture::pause(&dispatch_fixture::REVIEW_GUARD_COMPLETE).await;
+        Box::pin(
+            review
+                .review
+                .review_current(forge, bus, review.repo, review.main),
+        )
+        .await?;
+        #[cfg(all(test, feature = "integration-tests"))]
+        dispatch_fixture::pause(&dispatch_fixture::AFTER_REVIEW_CHECKS).await;
         if self.owner.is_some() {
             #[cfg(all(test, feature = "integration-tests"))]
             dispatch_fixture::pause(&dispatch_fixture::OWNER_BEFORE_FINAL_GUARD).await;
@@ -249,11 +254,7 @@ impl Checks<'_> {
         }
         let mut before = Box::pin(bus.landing_evidence_position()).await?;
         for _attempt in 0..2 {
-            let checked = if let Some(review) = self.review {
-                Some((review, Box::pin(review.validate(forge, bus)).await?))
-            } else {
-                None
-            };
+            let tasks = Box::pin(review.validate(forge, bus)).await?;
             let protected = if let Some(owner) = self.owner {
                 Some((
                     owner,
@@ -264,9 +265,7 @@ impl Checks<'_> {
             };
             #[cfg(all(test, feature = "integration-tests"))]
             if _attempt == 0 {
-                if checked.is_some() {
-                    dispatch_fixture::pause(&dispatch_fixture::BEFORE_REVIEW_LEASE_REFRESH).await;
-                }
+                dispatch_fixture::pause(&dispatch_fixture::BEFORE_REVIEW_LEASE_REFRESH).await;
                 if protected.is_some() {
                     dispatch_fixture::pause(&dispatch_fixture::OWNER_BEFORE_LEASE_REFRESH).await;
                 }
@@ -279,13 +278,11 @@ impl Checks<'_> {
                     bus,
                     self.pull,
                     &evidence,
-                    self.review.map(|r| r.review.facts.simple),
+                    review.review.facts.simple,
                 ))
                 .await?;
             }
-            if let Some((review, tasks)) = checked {
-                Box::pin(review.check_forge(forge, bus, &tasks, self.pull, self.question)).await?;
-            }
+            Box::pin(review.check_forge(forge, bus, &tasks, self.pull, self.question)).await?;
             Box::pin(guard.check(STEP)).await?;
             let after = Box::pin(bus.landing_evidence_position()).await?;
             if before == after {

@@ -43,7 +43,9 @@ pub(crate) struct Registration {
 }
 
 fn generation_key(t: &Target) -> String {
-    format!("owner-land.{}.{}", t.repo, t.pr)
+    // Match the length and subject shape of authors.REPO.PR so the two
+    // keys fit the same state-key limit and repository write fence.
+    format!("ownland.{}.{}", t.repo, t.pr)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

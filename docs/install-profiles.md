@@ -607,7 +607,7 @@ lander-only. The owner alone requests these merges. The commands below
 require the console NKey on the role-restricted hub and the same served
 repository route and gates as the lander. Keep the switch off pending
 #2153. Exercise this procedure in isolation before cutover. Verify the
-updated hub grants first. Only the console may write `owner-land.REPO.PR`
+updated hub grants first. Only the console may write `ownland.REPO.PR`
 in hub state. Only the coordinator may write the author ledgers.
 
 1. Identify the actual task issue in the repository, the contributor seat

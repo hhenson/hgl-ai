@@ -46,7 +46,7 @@ pub const GATE_SPEED_FEED: &str = "gate-speed-console";
 /// Console-only heartbeat once the upgraded owner feed is open.
 pub const GATE_SPEED_CONSOLE: &str = "console.gate-speed.v2";
 /// Console-only generation for each owner landing, fenced with the author ledgers.
-pub const OWNER_LAND_KEYS: &str = "owner-land.>";
+pub const OWNER_LAND_KEYS: &str = "ownland.>";
 /// The protected feed is available and urgent delivery awaits a configured channel.
 pub const GATE_SPEED_NO_CHANNEL: &str = "no-notification-channel";
 

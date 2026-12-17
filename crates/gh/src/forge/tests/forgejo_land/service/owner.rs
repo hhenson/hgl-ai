@@ -1,6 +1,8 @@
 use super::*;
 use crate::land::owner::{self, Action, Target};
 
+mod dispatch;
+
 const LINUX_BUILD: &str = "20261215-101010-abc123";
 
 impl Rig {
@@ -12,28 +14,37 @@ impl Rig {
 
     async fn owner_pr(accounts: bool) -> (Self, Target) {
         let mut r = Box::pin(Self::with_accounts(accounts)).await;
-        let gate = r.s.gates.get_mut("alpha").unwrap();
+        let t = Box::pin(r.owner_target(42)).await;
+        (r, t)
+    }
+
+    async fn owner_target(&mut self, task: u64) -> Target {
+        let repo = self.fx.repo;
+        let gate = self.s.gates.get_mut(repo).unwrap();
         gate.verdicts.push("macos".into());
         gate.small_lines = 0;
-        r.fx.fake.set(|s| {
-            s.pulls.get_mut(&7).unwrap().author = Some(r.fx.owner.clone());
-            s.issue(42);
+        self.fx.fake.set(|s| {
+            s.pulls.get_mut(&7).unwrap().author = Some(self.fx.owner.clone());
+            s.issue(task);
         });
         // A Ready family but no task, as in the cutover preflight.
-        r.b.state_put("authors.alpha.7", "family gpt\n")
+        self.b
+            .state_put(&crate::authors::key(repo, 7), "family gpt\n")
             .await
             .unwrap();
-        let t = Target {
-            repo: "alpha".into(),
+        Target {
+            repo: repo.into(),
             pr: 7,
-            head: r.head.clone(),
-            main: r.fx.repos.base.clone(),
-            tree: git(&r.fx.repos.forge, &["rev-parse", "refs/pull/7/head^{tree}"]),
-            task: 42,
+            head: self.head.clone(),
+            main: self.fx.repos.base.clone(),
+            tree: git(
+                &self.fx.repos.forge,
+                &["rev-parse", "refs/pull/7/head^{tree}"],
+            ),
+            task,
             author: Seat::new("operator").unwrap(),
             family: hgl_ai_proto::Family::Gpt,
-        };
-        (r, t)
+        }
     }
 
     async fn command(&self, t: &Target, action: Action) -> crate::Result<u64> {

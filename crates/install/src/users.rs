@@ -1264,7 +1264,7 @@ mod tests {
                 "$KV.HGL_LOCKS.sequence-start.*",
                 "$KV.HGL_STATE.console.gate-speed.v2",
                 "$KV.HGL_STATE.decisions.log",
-                "$KV.HGL_STATE.owner-land.>",
+                "$KV.HGL_STATE.ownland.>",
                 "$KV.HGL_STATE.schedule.>",
                 "$KV.HGL_STATE.sequence.>",
                 "$KV.HGL_STATE.usage.dispatch",
@@ -2353,10 +2353,7 @@ mod tests {
                 && !deny.iter().any(|pattern| nats_match(pattern, subject))
         };
         for (subject, writer) in [
-            (
-                format!("$KV.{KV_STATE}.owner-land.example.7"),
-                Role::Console,
-            ),
+            (format!("$KV.{KV_STATE}.ownland.example.7"), Role::Console),
             (hgl_ai_proto::GATE_SPEED_PAGE.to_owned(), Role::Coord),
             (format!("$KV.{KV_STATE}.coord.gate-speed.lift"), Role::Coord),
             (

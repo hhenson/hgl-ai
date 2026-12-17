@@ -12,7 +12,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
     for key in [
         "coord.gate-speed.seed",
         hgl_ai_proto::GATE_SPEED_CONSOLE,
-        "owner-land.seed.1",
+        "ownland.seed.1",
     ] {
         state.put(key, "seed".into()).await.unwrap();
     }
@@ -94,7 +94,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             }
                             hgl_ai_proto::GATE_SPEED_KEYS => ("coord.gate-speed.seed", "seed.a"),
                             hgl_ai_proto::GATE_SPEED_CONSOLE => (keys.as_str(), "seed.a"),
-                            hgl_ai_proto::OWNER_LAND_KEYS => ("owner-land.seed.1", "seed.a"),
+                            hgl_ai_proto::OWNER_LAND_KEYS => ("ownland.seed.1", "seed.a"),
                             "inbox.release.>" => ("inbox.release.seed", "seed.a"),
                             "schedule.>" => ("schedule.seed", "seed.a"),
                             hgl_ai_proto::SEQUENCE_STATE_KEYS => ("sequence.seed", "seed.a"),
@@ -576,7 +576,7 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
                 // These rows narrow even a bucket-wide state write grant.
                 if s == &caps_subject || s == &operator_subject || s == &heads_subject {
                     role != Role::Coord
-                } else if s.starts_with(&format!("$KV.{}.owner-land.", hgl_ai_proto::KV_STATE)) {
+                } else if s.starts_with(&format!("$KV.{}.ownland.", hgl_ai_proto::KV_STATE)) {
                     role != Role::Console
                 } else {
                     !mine.iter().any(|m| matches(m, s))
