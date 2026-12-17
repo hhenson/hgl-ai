@@ -292,9 +292,9 @@ The build verdicts still apply to the exact merge tree.
 In the configured controller's inbox turn, run
 `hgl-ai thread resolve REPO PR THREAD HEAD --body-file FILE`. Use the starter
 comment number, full commit ID and a disposition (`-` reads standard input).
-The bridge authenticates the turn and uses its configured forge profile and
-isolated, seat-bound `controller` hub credential. The turn supplies no identity
-or finding revision. The bridge needs the writer credential beside its configuration
+The bridge authenticates the turn and uses its configured forge profile and an
+isolated hub credential bound to that controller's seat. The turn supplies no
+identity or finding revision. The bridge needs the writer credential beside its configuration
 and keeps its ordinary seat and inbox release credentials separate. The disposition
 may contain up to 32,663 bytes, leaving room in the 32 KiB reply for attribution
 and the retry marker. The proposal stays open until the resolver verifies the
