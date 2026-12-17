@@ -55,13 +55,14 @@ impl<'a> OwnerDispatch<'a> {
 
     /// Recheck the task, review tier, pull and its question scope under
     /// the landing guard. The second pull must still be the one we scoped.
-    async fn check_forge(
+    pub(super) async fn check_forge(
         &self,
         forge: &impl Forge,
         s: &Settings,
         bus: &Bus,
         pull: &Read<LandPull>,
         evidence: &Evidence,
+        non_complex: Option<bool>,
     ) -> Result<()> {
         let t = &self.authority.work.target;
         let p = pull
@@ -70,19 +71,35 @@ impl<'a> OwnerDispatch<'a> {
         if !Box::pin(self.authority.work.matches(forge, s, p)).await? {
             return Err(Error::LandingStopped("owner task changed".into()));
         }
-        let simple = policy::gpt(&self.authors.families)
-            && Box::pin(policy::simple(
-                forge,
+        if policy::gpt(&self.authors.families) != non_complex.is_some() {
+            return Err(Error::LandingStopped("owner review scope changed".into()));
+        }
+        let verified = if non_complex.is_some() {
+            Box::pin(policy::VerifiedReviews::read(
+                bus,
                 s,
                 &t.repo,
                 t.pr,
-                &self.authors.tasks,
-                Some(&t.main),
                 &t.head,
+                evidence.clean_at_head(&t.head),
             ))
-            .await?;
-        if review_digest(p, &self.authors.families, simple, evidence) != self.review {
+            .await?
+        } else {
+            None
+        };
+        if review_digest(
+            p,
+            &self.authors.families,
+            non_complex.unwrap_or(false),
+            evidence,
+            verified.as_ref(),
+        ) != self.review
+        {
             return Err(Error::LandingStopped("owner review changed".into()));
+        }
+        // GPT reviews repeat the pull, question and thread checks in the shared guard.
+        if non_complex.is_some() {
+            return Ok(());
         }
         if Box::pin(forge.land_pull(&t.repo, t.pr)).await? != *p
             || Box::pin(read_question(
@@ -127,7 +144,7 @@ impl<'a> OwnerDispatch<'a> {
             && evidence.objections.iter().all(|r| same(&r.seat))
     }
 
-    async fn validate(
+    pub(super) async fn validate(
         &self,
         s: &Settings,
         bus: &Bus,
@@ -175,46 +192,5 @@ impl<'a> OwnerDispatch<'a> {
             ));
         }
         Ok(Box::new(evidence))
-    }
-
-    pub(super) async fn finish(
-        self: Box<Self>,
-        forge: &impl Forge,
-        s: &Settings,
-        guard: crate::guard::Guard<'_>,
-        pull: &Read<LandPull>,
-        scope: &Shared,
-        notes: (String, u64, u64),
-    ) -> Result<()> {
-        let bus = guard
-            .bus()
-            .ok_or_else(|| crate::invalid("missing Land ask hub"))?;
-        let step = "dispatching the checked Land ask";
-        // Keep hub evidence stable across the closing Forge reads and lease
-        // refresh. A concurrent heartbeat gets one retry with the same proofs.
-        let mut before = Box::pin(bus.landing_evidence_position()).await?;
-        for _attempt in 0..2 {
-            let evidence = Box::pin(self.validate(s, bus, pull, scope)).await?;
-            #[cfg(all(test, feature = "integration-tests"))]
-            if _attempt == 0 {
-                dispatch_fixture::pause(&dispatch_fixture::OWNER_BEFORE_LEASE_REFRESH).await;
-            }
-            guard.check(step).await?;
-            Box::pin(self.check_forge(forge, s, bus, pull, &evidence)).await?;
-            guard.check(step).await?;
-            let after = Box::pin(bus.landing_evidence_position()).await?;
-            if before == after {
-                if bus.notes_window().await? != notes {
-                    return Err(Error::LandingStopped(
-                        "owner Notes changed before dispatch".into(),
-                    ));
-                }
-                return Ok(());
-            }
-            before = after;
-        }
-        Err(Error::LandingStopped(
-            "owner evidence still changing".into(),
-        ))
     }
 }

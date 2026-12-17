@@ -1565,7 +1565,13 @@ fn report_with_owner(
         lines[6] = match validation {
             Ok(()) if required => {
                 if let (Ok(pull), Ok(authors)) = (&f.pull, &f.authors) {
-                    owner_review = Some(review_digest(pull, authors, f.simple, &f.evidence));
+                    owner_review = Some(review_digest(
+                        pull,
+                        authors,
+                        f.simple,
+                        &f.evidence,
+                        f.verified.as_ref(),
+                    ));
                 }
                 holds_status(&f.pull, &f.owner_question, shared, true)
             }
@@ -2472,9 +2478,15 @@ pub(crate) mod dispatch_fixture {
 // Head, base, tree and gate settings are fixed throughout an attempt. Bind
 // the mutable review inputs (including objections and sign-off) to the
 // exact decision without fetching Git history again under the push fence.
-fn review_digest(p: &LandPull, authors: &[Family], simple: bool, evidence: &Evidence) -> [u8; 32] {
+fn review_digest(
+    p: &LandPull,
+    authors: &[Family],
+    simple: bool,
+    evidence: &Evidence,
+    verified: Option<&policy::VerifiedReviews>,
+) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    let data = serde_json::to_vec(&(&p.branch, &p.labels, authors, simple, evidence))
+    let data = serde_json::to_vec(&(&p.branch, &p.labels, authors, simple, evidence, verified))
         .expect("review evidence encodes");
     Sha256::digest(data).into()
 }
@@ -2581,21 +2593,17 @@ pub(crate) async fn before_dispatch<F: Forge>(
             return Err(Error::LandingStopped(line.text()));
         }
     }
-    let notes = (stream, first, last);
-    if let Some(dispatch) = scoped_review {
-        Box::pin(dispatch.finish(&forge, guard, &pull, &question, notes.clone())).await?;
+    if protection.is_none() && scoped_review.is_none() {
+        return guard.confirm_lock("dispatching the checked Land ask").await;
     }
-    let step = "dispatching the checked Land ask";
-    if let Some(dispatch) = protection {
-        #[cfg(all(test, feature = "integration-tests"))]
-        dispatch_fixture::pause(&dispatch_fixture::OWNER_BEFORE_FINAL_GUARD).await;
-        guard.check(step).await?;
-        #[cfg(all(test, feature = "integration-tests"))]
-        dispatch_fixture::pause(&dispatch_fixture::OWNER_GUARD_COMPLETE).await;
-        Box::pin(dispatch.finish(&forge, s, guard, &pull, &shared, notes)).await
-    } else {
-        guard.confirm_lock(step).await
-    }
+    let checks = review_dispatch::Checks {
+        owner: protection.as_deref(),
+        review: scoped_review.as_deref(),
+        pull: &pull,
+        question: &question,
+        scope: &shared,
+    };
+    Box::pin(checks.finish(&forge, s, guard, (stream, first, last))).await
 }
 
 mod review_dispatch;

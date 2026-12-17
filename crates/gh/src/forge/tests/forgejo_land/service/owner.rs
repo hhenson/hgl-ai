@@ -714,8 +714,14 @@ async fn change_evidence(r: &Rig, t: &Target, change: &str) {
             r.fx.fake
                 .set(|s| s.pulls.get_mut(&7).unwrap().author = Some("other".into()))
         }
-        seat if seat == SOL.0 || seat == ASTRA.0 => {
-            // Record a same-family contributor without publishing a note.
+        "Neon finding" => {
+            Box::pin(super::review_neon::neon(r, hgl_ai_proto::Verdict::Findings)).await;
+        }
+        "hosted failure" => r.fx.fake.set(|s| {
+            s.statuses.get_mut(&t.head).unwrap()[0]["status"] = "failure".into();
+        }),
+        seat if seat == SOL.0 || seat == ASTRA.0 || seat == "r3" => {
+            // Add a contributor without changing the family set or publishing a note.
             let tree = serde_json::from_value(json!({
                 "host": "test", "seat": seat, "review": false,
                 "task": {"repo": t.repo, "issue": t.task},
@@ -891,46 +897,85 @@ async fn owner_lease_refresh_preserves_protection_and_independence() {
 
 #[tokio::test]
 async fn owner_lease_refresh_binds_reviewer_runtime_and_effort() {
-    use crate::land::check::dispatch_fixture::OWNER_BEFORE_LEASE_REFRESH;
-    for change in ["runtime", "effort"] {
-        let (r, t) = Box::pin(Rig::owner_pr(false)).await;
-        let seq = Box::pin(r.register(&t)).await;
-        r.protect(&t, "linux").await;
-        r.protect(&t, "macos").await;
-        let mut original = r.b.hosts().await.unwrap().pop().unwrap();
-        let reviewer = original
-            .seats
-            .iter()
-            .position(|s| s.seat.as_str() == ASTRA.0)
-            .unwrap();
-        original.seats[reviewer].effort = Some("high".into());
-        r.b.host_put(&original).await.unwrap();
-        r.receipt(&t.head).await;
-        r.command(&t, Action::Request(seq)).await.unwrap();
+    use crate::land::check::dispatch_fixture::{
+        AFTER_REVIEW_CHECKS, BEFORE_REVIEW_LEASE_REFRESH, OWNER_BEFORE_LEASE_REFRESH,
+    };
+    for point in [
+        &AFTER_REVIEW_CHECKS,
+        &BEFORE_REVIEW_LEASE_REFRESH,
+        &OWNER_BEFORE_LEASE_REFRESH,
+    ] {
+        for change in ["runtime", "effort"] {
+            let (mut r, t) = Box::pin(Rig::owner_pr(false)).await;
+            r.fx.fake
+                .set(|s| s.set_labels(t.task, &["complexity:complex"]));
+            let seq = Box::pin(r.register(&t)).await;
+            r.protect(&t, "linux").await;
+            r.protect(&t, "macos").await;
+            let seat = if change == "runtime" {
+                Box::pin(super::review_neon::approved_first(&mut r)).await;
+                "r3"
+            } else {
+                r.receipt(&t.head).await;
+                ASTRA.0
+            };
+            let original = r.b.hosts().await.unwrap().pop().unwrap();
+            let reviewer = original
+                .seats
+                .iter()
+                .position(|s| s.seat.as_str() == seat)
+                .unwrap();
+            let request = r.command(&t, Action::Request(seq)).await.unwrap();
 
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let mut pass = Box::pin(OWNER_BEFORE_LEASE_REFRESH.scope(barrier.clone(), r.round()));
-        tokio::select! {
-            _ = &mut pass => panic!("missed owner lease refresh"),
-            _ = barrier.wait() => {}
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let mut pass = Box::pin(point.scope(barrier.clone(), r.round()));
+            tokio::select! {
+                _ = &mut pass => panic!("missed owner lease refresh"),
+                _ = barrier.wait() => {}
+            }
+            let position = r.b.notes_window().await.unwrap();
+            let mut changed = original.clone();
+            if change == "runtime" {
+                changed.seats[reviewer].runtime = hgl_ai_proto::Runtime::Codex;
+            } else {
+                changed.seats[reviewer].effort = Some("low".into());
+            }
+            r.b.host_put(&changed).await.unwrap();
+            assert_eq!(r.b.notes_window().await.unwrap(), position);
+            tokio::join!(barrier.wait(), pass);
+            assert_eq!(r.fx.repos.main(), r.fx.repos.base, "{change}");
+            r.untouched().await;
+            assert!(r.fx.repos.staged(7).is_some());
+            if std::ptr::eq(point, &AFTER_REVIEW_CHECKS) {
+                // Retrying while the reviewer is ineligible permanently refuses
+                // this owner request. Restoring eligibility cannot reopen it.
+                Box::pin(r.round()).await;
+                r.untouched().await;
+                assert_eq!(r.records().await[0]["state"], "refused");
+                r.b.host_put(&original).await.unwrap();
+                Box::pin(r.round()).await;
+                r.untouched().await;
+                let replacement = Box::pin(r.register(&t)).await;
+                let fresh = r.command(&t, Action::Request(replacement)).await.unwrap();
+                Box::pin(r.round()).await;
+                let mut records = r.records().await;
+                records.sort_by_key(|r| r["seq"].as_u64().unwrap());
+                assert_eq!(records.len(), 2);
+                assert_eq!(records[0]["seq"], request);
+                assert_eq!(records[0]["state"], "refused");
+                assert_eq!(records[1]["seq"], fresh);
+                assert_eq!(records[1]["state"], "landed");
+                let main = assert_landed_once(&r.fx, 7, &t.main);
+                assert_eq!(r.fx.repos.landings(), 1);
+                assert_eq!(logged_for(&r.b, &t.repo, 7).await, [main]);
+                continue;
+            } else {
+                // A deferred request can still land after eligibility returns.
+                r.b.host_put(&original).await.unwrap();
+            }
+            Box::pin(r.round()).await;
+            r.assert_once_for(&[42, 7]).await;
         }
-        let position = r.b.notes_window().await.unwrap();
-        let mut changed = original.clone();
-        if change == "runtime" {
-            changed.seats[reviewer].runtime = hgl_ai_proto::Runtime::Agy;
-        } else {
-            changed.seats[reviewer].effort = Some("low".into());
-        }
-        r.b.host_put(&changed).await.unwrap();
-        assert_eq!(r.b.notes_window().await.unwrap(), position);
-        tokio::join!(barrier.wait(), pass);
-        assert_eq!(r.fx.repos.main(), r.fx.repos.base, "{change}");
-        r.untouched().await;
-        assert!(r.fx.repos.staged(7).is_some());
-        // Restore the reviewer for a fresh decision on the staged tree.
-        r.b.host_put(&original).await.unwrap();
-        Box::pin(r.round()).await;
-        r.assert_once_for(&[42, 7]).await;
     }
 }
 
@@ -990,15 +1035,40 @@ async fn owner_dispatch_rechecks_forge_evidence() {
     .await;
 }
 
+#[tokio::test]
+async fn owner_refresh_keeps_neon_independent_and_hosted_checks_current() {
+    use crate::land::check::dispatch_fixture::OWNER_BEFORE_LEASE_REFRESH;
+    for change in ["r3", "Neon finding", "hosted failure"] {
+        Box::pin(change_before_authorization(
+            &OWNER_BEFORE_LEASE_REFRESH,
+            change,
+        ))
+        .await;
+    }
+}
+
 async fn change_before_authorization(
     point: &'static tokio::task::LocalKey<Arc<tokio::sync::Barrier>>,
     change: &str,
 ) {
-    let (r, t) = Box::pin(Rig::owner_pr(false)).await;
+    let (mut r, t) = Box::pin(Rig::owner_pr(false)).await;
     let seq = Box::pin(r.register(&t)).await;
     r.protect(&t, "linux").await;
     r.protect(&t, "macos").await;
-    r.receipt(&t.head).await;
+    if matches!(change, "r3" | "Neon finding" | "hosted failure") {
+        let gate = r.s.gates.get_mut("alpha").unwrap();
+        gate.hosted = hgl_ai_config::github::HostedChecks::Required;
+        gate.checks = vec!["build".into()];
+        r.fx.fake.set(|s| {
+            s.statuses.insert(
+                t.head.clone(),
+                vec![json!({"id":1,"context":"build","status":"success"})],
+            );
+        });
+        Box::pin(super::review_neon::approved_first(&mut r)).await;
+    } else {
+        r.receipt(&t.head).await;
+    }
     r.command(&t, Action::Request(seq)).await.unwrap();
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let mut pass = Box::pin(point.scope(barrier.clone(), r.round()));
@@ -1010,7 +1080,7 @@ async fn change_before_authorization(
     Box::pin(change_evidence(&r, &t, change)).await;
     assert_eq!(
         r.b.notes_window().await.unwrap() != position,
-        change == "Astra finding"
+        matches!(change, "Astra finding" | "Neon finding")
     );
     tokio::join!(barrier.wait(), pass);
     if change == "unrelated seat" {
@@ -1132,5 +1202,100 @@ async fn owner_protection_is_rechecked_at_dispatch() {
         r.untouched().await;
         Box::pin(r.round()).await;
         r.untouched().await;
+    }
+}
+
+#[tokio::test]
+async fn owner_authority_preserves_the_ordinary_review_round() {
+    use super::review_neon::{MODEL, neon, report, trust_reviewers};
+    use crate::land::check::Status;
+    use hgl_ai_proto::Verdict;
+    #[derive(Debug)]
+    enum Round {
+        Sol,
+        Astra,
+        StaleAstra,
+        Neon,
+        Finding,
+    }
+    use Round::*;
+    for (class, reviews, expected) in [
+        ("complex", &[Neon][..], true),
+        ("complex", &[], false),
+        ("complex", &[Sol], false),
+        ("complex", &[Sol, Astra], true),
+        ("standard", &[Sol], true),
+        ("simple", &[Sol], true),
+        ("complex", &[Astra], false),
+        ("complex", &[Sol, StaleAstra], false),
+        ("complex", &[Neon, Finding], false),
+        ("complex", &[Sol, Neon], true),
+        ("complex", &[Sol, Astra, Finding], false),
+    ] {
+        let (mut r, t) = Box::pin(Rig::owner_pr(false)).await;
+        r.fx.fake
+            .set(|s| s.set_labels(t.task, &[&format!("complexity:{class}")]));
+        let registration = Box::pin(r.register(&t)).await;
+        r.protect(&t, "linux").await;
+        r.protect(&t, "macos").await;
+        trust_reviewers(&mut r);
+        let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+        let mut agy = host.seats[0].clone();
+        agy.seat = Seat::new("r3").unwrap();
+        agy.runtime = hgl_ai_proto::Runtime::Agy;
+        agy.family = hgl_ai_proto::Family::Gemini;
+        agy.model = MODEL.into();
+        host.seats.push(agy);
+        r.b.host_put(&host).await.unwrap();
+        for review in reviews {
+            match review {
+                Sol => r.review(&t.head, SOL).await,
+                Astra => r.review(&t.head, ASTRA).await,
+                StaleAstra => r.review(&t.main, ASTRA).await,
+                Neon => {
+                    neon(&r, Verdict::Clean).await;
+                }
+                Finding => {
+                    neon(&r, Verdict::Findings).await;
+                }
+            }
+        }
+        let ordinary = Box::pin(report(&r)).await;
+        let clean =
+            ordinary.lines[1].status == Status::Holds && ordinary.lines[3].status == Status::Holds;
+        assert_eq!(clean, expected, "{class} {reviews:?} {}", ordinary.text());
+        assert_ne!(ordinary.lines[6].status, Status::Holds);
+        r.command(&t, Action::Request(registration)).await.unwrap();
+        Box::pin(r.round()).await;
+        if expected {
+            r.assert_once_for(&[42, 7]).await;
+        } else {
+            r.untouched().await;
+            assert!(r.fx.repos.staged(7).is_none(), "{class} {reviews:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_protection_spans_the_shared_review_refresh() {
+    use crate::land::check::dispatch_fixture::BEFORE_REVIEW_LEASE_REFRESH;
+    for change in [
+        SOL.0,
+        ASTRA.0,
+        "rewrite",
+        "macos",
+        "thread",
+        "label",
+        "task class",
+        "hold",
+        "forge hold",
+        "Astra finding",
+        "unrelated seat",
+    ] {
+        Box::pin(change_before_authorization(
+            &BEFORE_REVIEW_LEASE_REFRESH,
+            change,
+        ))
+        .await;
     }
 }
