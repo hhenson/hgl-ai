@@ -10,6 +10,7 @@ use futures::FutureExt as _;
 use hgl_ai_bridge::bus::NoteBus;
 use hgl_ai_bridge::note_send::{Draft, Handler, ImportedRecipe, ReviewRecipe, Sent, refusal};
 use hgl_ai_proto::build::PrRecipe;
+use hgl_ai_proto::review_thread::{Outcome as ThreadOutcome, Resolve};
 use hgl_ai_proto::{Kind, Note, NotePriority, ReadyAuthors, Seat};
 use hgl_ai_tree::{Git, TaskFile};
 
@@ -73,6 +74,15 @@ pub type AssignmentPublisher =
         &'a Draft,
     ) -> futures::future::BoxFuture<'a, Result<hgl_ai_bus::SendReceipt, String>>;
 
+/// Bridge configuration and authenticated seat passed alongside a turn's request.
+pub type ThreadResolver =
+    for<'a> fn(
+        &'a hgl_ai_config::Config,
+        &'a std::path::Path,
+        &'a Seat,
+        Resolve,
+    ) -> futures::future::BoxFuture<'a, Result<ThreadOutcome, String>>;
+
 /// Read the active owner review ID and the last update in Unix seconds.
 pub type OwnerApprovalReader = for<'a> fn(
     &'a hgl_ai_config::Config,
@@ -82,6 +92,7 @@ pub type OwnerApprovalReader = for<'a> fn(
 /// Application policies for drafts submitted to the turn endpoint.
 #[derive(Clone, Copy)]
 pub struct NotePublishers {
+    pub resolve_thread: ThreadResolver,
     pub assign: AssignmentPublisher,
     pub owner_approval: OwnerApprovalReader,
     pub route_review: fn(&hgl_ai_config::Github, &mut Note) -> Result<(), String>,
@@ -583,6 +594,7 @@ fn set_member<'a>(body: &str, set: &'a [TaskFile]) -> Option<&'a TaskFile> {
 
 /// `TurnContext` plus the bridge's bus, as the endpoint's handler.
 pub struct TurnHandler<'a, B: NoteBus> {
+    pub config_path: Option<&'a std::path::Path>,
     pub context: &'a TurnContext,
     pub publishers: Option<(&'a hgl_ai_config::Config, NotePublishers)>,
     pub bus: &'a B,
@@ -599,6 +611,31 @@ pub trait ReviewImporter: Send + Sync {
 }
 
 impl<B: NoteBus> Handler for TurnHandler<'_, B> {
+    fn resolve_thread(
+        &self,
+        request: Resolve,
+    ) -> futures::future::BoxFuture<'_, Result<ThreadOutcome, String>> {
+        Box::pin(async move {
+            let (cfg, publishers) = self.publishers.ok_or("no thread resolver")?;
+            let seat = &self.context.seat;
+            // Only the configured controller's bridge holds the writer. Never
+            // derive identity or configuration from the private request.
+            if self.context.task.is_some()
+                || self.context.role != hgl_ai_proto::Role::Controller
+                || seat != &self.context.controller
+                || cfg.controller().as_ref().ok() != Some(seat)
+                || cfg
+                    .seat(seat.as_str())
+                    .is_none_or(|s| s.role != hgl_ai_proto::Role::Controller)
+            {
+                return Ok(ThreadOutcome::Forbidden);
+            }
+            let path = self.config_path.ok_or("no bridge configuration path")?;
+            request.validate()?;
+            (publishers.resolve_thread)(cfg, path, seat, request).await
+        })
+    }
+
     fn send<'a>(
         &'a self,
         draft: Draft,
@@ -772,6 +809,96 @@ mod tests {
         }
     }
 
+    // This checks authentication over loopback. A paused runtime can advance
+    // the exchange deadline while the socket is waiting for the OS.
+    #[tokio::test]
+    async fn thread_resolver_authenticates_the_controller_inbox_before_calling_the_writer() {
+        use hgl_ai_bridge::note_send::submit_resolution;
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.github.controller = "lead".into();
+        cfg.seats.push(
+            serde_json::from_value(serde_json::json!({
+                "name":"lead", "role":"controller", "runtime":"codex", "headless":true
+            }))
+            .unwrap(),
+        );
+        let bus = FakeBus::default();
+        let policy = NotePublishers {
+            assign: |_, _, _, _| unreachable!(),
+            stage_review: |_, _| unreachable!(),
+            route_review: |_, _| unreachable!(),
+            owner_approval: |_, _| unreachable!(),
+            resolve_thread: |_, _, sender, draft| {
+                assert_eq!(sender, &seat("lead"));
+                assert_eq!(draft.thread, 42);
+                Box::pin(async {
+                    Ok(ThreadOutcome::FindingChanged {
+                        during: "closure".into(),
+                        reply_acknowledged: true,
+                    })
+                })
+            },
+        };
+        let draft = Resolve {
+            repo: "demo".into(),
+            pr: 7,
+            thread: 42,
+            head: "a".repeat(40),
+            reply: "fixed".into(),
+        };
+        let send = async |context: &TurnContext, valid: bool, draft: Resolve| {
+            let handler = TurnHandler {
+                context,
+                config_path: Some(std::path::Path::new("config.toml")),
+                publishers: Some((&cfg, policy)),
+                bus: &bus,
+                review: None,
+            };
+            let endpoint = Endpoint::bind().await.unwrap();
+            let (stop, rx) = watch::channel(false);
+            let client = async {
+                let token = if valid { endpoint.token() } else { "wrong" };
+                let result = submit_resolution(&endpoint.address(), token, draft).await;
+                stop.send(true).unwrap();
+                result
+            };
+            tokio::join!(endpoint.serve(rx, &handler), client).1
+        };
+        let mut ctx = task_ready_context(&cfg.github, &draft.head);
+        ctx.task = None;
+        assert_eq!(
+            send(&ctx, true, draft.clone()).await.unwrap(),
+            ThreadOutcome::Forbidden
+        );
+        ctx.seat = ctx.controller.clone();
+        ctx.role = hgl_ai_proto::Role::Controller;
+        assert!(
+            send(&ctx, false, draft.clone())
+                .await
+                .unwrap_err()
+                .contains("token")
+        );
+        assert!(
+            send(
+                &ctx,
+                true,
+                Resolve {
+                    head: "abc".into(),
+                    ..draft.clone()
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            send(&ctx, true, draft).await.unwrap(),
+            ThreadOutcome::FindingChanged {
+                during: "closure".into(),
+                reply_acknowledged: true,
+            }
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn only_the_controller_inbox_can_stage_a_pr_as_its_own_seat() {
         let mut cfg = hgl_ai_config::Config::new("test");
@@ -785,6 +912,7 @@ mod tests {
         );
         let bus = FakeBus::default();
         let policy = NotePublishers {
+            resolve_thread: |_, _, _, _| unreachable!(),
             owner_approval: |_, _| unreachable!(),
             assign: |_, _, _, _| unreachable!(),
             route_review: |_, _| unreachable!(),
@@ -804,6 +932,7 @@ mod tests {
         };
         let stage = async |context: &TurnContext, config: &hgl_ai_config::Config| {
             TurnHandler {
+                config_path: None,
                 context,
                 publishers: Some((config, policy)),
                 bus: &bus,
@@ -867,6 +996,7 @@ mod tests {
     async fn the_endpoint_checks_direct_receipts_and_inbox_readys_before_publication() {
         let cfg = hgl_ai_config::Config::new("test");
         let policy = NotePublishers {
+            resolve_thread: |_, _, _, _| unreachable!(),
             owner_approval: |_, _| unreachable!(),
             assign: |_, _, _, _| unreachable!(),
             stage_review: |_, _| unreachable!(),
@@ -1476,6 +1606,7 @@ mod tests {
             assign: |_, _, _, _| unreachable!(),
             stage_review: |_, _| unreachable!(),
             route_review: |_, _| Ok(()),
+            resolve_thread: |_, _, _, _| unreachable!(),
             owner_approval: |_, note| {
                 Box::pin(async move {
                     assert_eq!(note.issue, 2);

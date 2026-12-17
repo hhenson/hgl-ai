@@ -177,6 +177,18 @@ pub struct ThreadArgs {
 
 #[derive(clap::Subcommand)]
 enum ThreadCmd {
+    /// Resolve a Forgejo review thread in a controller inbox turn. Requires a full HEAD.
+    Resolve {
+        #[arg(value_parser = super::repo_arg)]
+        repo: String,
+        pr: u64,
+        /// Starter comment ID on this pull request.
+        thread: u64,
+        head: String,
+        /// Disposition to post, or - for standard input.
+        #[arg(long, value_name = "FILE")]
+        body_file: PathBuf,
+    },
     /// Threads, open questions first by priority (`id state kind priority issue title opened`).
     List {
         /// Only open threads.
@@ -213,6 +225,69 @@ enum ThreadCmd {
 
 pub async fn thread(ctx: &Ctx, a: ThreadArgs) -> anyhow::Result<i32> {
     match a.cmd {
+        ThreadCmd::Resolve {
+            repo,
+            pr,
+            thread,
+            head,
+            body_file,
+        } => {
+            use hgl_ai_bridge::note_send;
+            use hgl_ai_proto::review_thread::{Outcome, Resolve};
+
+            let endpoint = std::env::var(note_send::ENDPOINT_ENV)
+                .context("thread resolve requires the controller's bridge endpoint")?;
+            let token = std::env::var(note_send::TOKEN_ENV)
+                .context("thread resolve requires the bridge's turn token")?;
+            let draft = Resolve {
+                repo,
+                pr,
+                thread,
+                head,
+                reply: text(None, Some(body_file), "body")?,
+            };
+            draft.validate().map_err(anyhow::Error::msg)?;
+            let answer = note_send::submit_resolution(&endpoint, &token, draft)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            if ctx.json {
+                println!("{}", serde_json::to_string(&answer)?);
+            } else {
+                match &answer {
+                    Outcome::Resolved => println!("resolved"),
+                    Outcome::AlreadyResolved => println!("already resolved"),
+                    Outcome::Forbidden => eprintln!("thread resolution forbidden"),
+                    Outcome::NotFound => eprintln!("thread not found on this pull request"),
+                    Outcome::StaleHead { head } => eprintln!("stale head, current head is {head}"),
+                    Outcome::HeadMovedAfterWrite { operation, head } => {
+                        eprintln!("{operation} was written, then the head moved to {head}")
+                    }
+                    Outcome::FindingChanged {
+                        during,
+                        reply_acknowledged,
+                    } => {
+                        if *reply_acknowledged {
+                            eprintln!("Forgejo acknowledged the disposition");
+                        }
+                        eprintln!("finding changed during {during}, read the thread again")
+                    }
+                    Outcome::Indeterminate { reply_acknowledged } => {
+                        let effect = if *reply_acknowledged {
+                            "Forgejo acknowledged the disposition"
+                        } else {
+                            "the disposition may have been posted"
+                        };
+                        eprintln!(
+                            "Resolution indeterminate, {effect}. Check the thread and head before retrying."
+                        );
+                    }
+                }
+            }
+            return Ok(match answer {
+                Outcome::Resolved | Outcome::AlreadyResolved => EXIT_OK,
+                _ => super::EXIT_NOT_READY,
+            });
+        }
         ThreadCmd::List { open, kind, search } => {
             let cfg = ctx.load_config()?;
             let bus = Bus::connect(&cfg).await?;

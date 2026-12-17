@@ -364,6 +364,18 @@ fn oversized_error(path: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn a_status_only_post_keeps_created_when_the_response_body_breaks() {
+    let (base, _) = serve(|_| {
+        b"HTTP/1.1 201 Created\r\nContent-Length: 50\r\nConnection: close\r\n\r\n{".to_vec()
+    })
+    .await;
+    let http = Http::new().unwrap();
+    let request = Request::write(Method::Post, &base, None, None, 1024);
+    assert!(http.send(request).await.is_err());
+    assert_eq!(http.send_status(request).await.unwrap(), 201);
+}
+
+#[tokio::test]
 async fn an_oversized_error_or_write_reply_is_too_large_not_its_status() {
     let (base, _) = serve(oversized_error).await;
     let http = Http::new().unwrap();

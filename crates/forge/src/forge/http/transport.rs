@@ -235,6 +235,12 @@ impl fmt::Debug for Reply {
 /// [`Error::Unsupported`].
 pub trait Transport: Send + Sync {
     fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>>;
+
+    /// For writes whose effect is checked separately. The status is the
+    /// acknowledgement even if the response body never arrives.
+    fn send_status<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<u16>> {
+        Box::pin(async move { Ok(self.send(request).await?.status) })
+    }
 }
 
 /// The real transport: `reqwest`, no redirects (a token never follows one), a time limit.
@@ -278,27 +284,43 @@ fn transport_error(msg: &str) -> Error {
 
 impl Transport for Http {
     fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>> {
-        Box::pin(async move {
-            let method = match request.method {
-                Method::Get => reqwest::Method::GET,
-                Method::Post => reqwest::Method::POST,
-                Method::Patch => reqwest::Method::PATCH,
-                Method::Put => reqwest::Method::PUT,
-                Method::Delete => reqwest::Method::DELETE,
-            };
-            let mut req = self
-                .client
-                .request(method, request.url)
-                .header(reqwest::header::ACCEPT, request.accept);
-            if let Some(authorization) = request.authorization {
-                req = req.header(reqwest::header::AUTHORIZATION, authorization);
-            }
-            if let Some(body) = request.body {
-                req = req
-                    .header(reqwest::header::CONTENT_TYPE, JSON)
-                    .body(serde_json::to_vec(body).map_err(|_| transport_error("bad body"))?);
-            }
-            exchange(req, request.max).await
+        Box::pin(async move { read_reply(self.response(request).await?, request.max).await })
+    }
+
+    fn send_status<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<u16>> {
+        Box::pin(async move { Ok(self.response(request).await?.status().as_u16()) })
+    }
+}
+
+impl Http {
+    async fn response(&self, request: Request<'_>) -> Result<reqwest::Response> {
+        let method = match request.method {
+            Method::Get => reqwest::Method::GET,
+            Method::Post => reqwest::Method::POST,
+            Method::Patch => reqwest::Method::PATCH,
+            Method::Put => reqwest::Method::PUT,
+            Method::Delete => reqwest::Method::DELETE,
+        };
+        let mut req = self
+            .client
+            .request(method, request.url)
+            .header(reqwest::header::ACCEPT, request.accept);
+        if let Some(authorization) = request.authorization {
+            req = req.header(reqwest::header::AUTHORIZATION, authorization);
+        }
+        if let Some(body) = request.body {
+            req = req
+                .header(reqwest::header::CONTENT_TYPE, JSON)
+                .body(serde_json::to_vec(body).map_err(|_| transport_error("bad body"))?);
+        }
+        req.send().await.map_err(|e| {
+            transport_error(if e.is_timeout() {
+                "timed out"
+            } else if e.is_connect() {
+                "cannot connect"
+            } else {
+                "request failed"
+            })
         })
     }
 }
@@ -316,17 +338,8 @@ pub(crate) fn reply_headers(map: &reqwest::header::HeaderMap) -> Vec<(String, Op
         .collect()
 }
 
-/// Send `req` and read at most `max` bytes of its reply.
-async fn exchange(req: reqwest::RequestBuilder, max: usize) -> Result<Reply> {
-    let mut resp = req.send().await.map_err(|e| {
-        transport_error(if e.is_timeout() {
-            "timed out"
-        } else if e.is_connect() {
-            "cannot connect"
-        } else {
-            "request failed"
-        })
-    })?;
+/// Read at most `max` bytes of the reply.
+async fn read_reply(mut resp: reqwest::Response, max: usize) -> Result<Reply> {
     let status = resp.status().as_u16();
     let headers = reply_headers(resp.headers());
     if resp.content_length().is_some_and(|n| n > max as u64) {

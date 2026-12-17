@@ -298,6 +298,9 @@ fn build_bridge(
             deps,
             importer,
             Some(hgl_ai_roles::NotePublishers {
+                resolve_thread: |cfg, path, seat, request| {
+                    Box::pin(resolve_thread(cfg, path, seat, request))
+                },
                 owner_approval: |cfg, note| {
                     Box::pin(async move {
                         let settings = hgl_ai_gh::Settings::for_task_reads(cfg).ok()?;
@@ -319,6 +322,31 @@ fn build_bridge(
         Arc::new(Statvfs),
         opts,
     ))
+}
+
+/// The turn never selects the writer, the forge profile or the hub.
+async fn resolve_thread(
+    cfg: &Config,
+    path: &std::path::Path,
+    seat: &Seat,
+    request: hgl_ai_proto::review_thread::Resolve,
+) -> Result<hgl_ai_proto::review_thread::Outcome, String> {
+    use hgl_ai_bus::privilege::{Privilege, writer_credential};
+    use hgl_ai_proto::review_thread::Outcome;
+
+    let credential = writer_credential(cfg, path, Privilege::Controller)
+        .map_err(|_| "thread resolution requires an isolated controller credential")?;
+    if credential.seat() != Some(seat) {
+        return Ok(Outcome::Forbidden);
+    }
+    let settings =
+        hgl_ai_gh::Settings::from_config(cfg).map_err(|_| "invalid bridge forge configuration")?;
+    let bus = Bus::connect_configured(cfg, Some(credential))
+        .await
+        .map_err(|_| "could not connect to the hub as controller")?;
+    hgl_ai_gh::thread_resolve::dispatch(&settings, &bus, seat, request)
+        .await
+        .map_err(hgl_ai_bridge::note_send::refusal)
 }
 
 const CONFIG_POLL: Duration = Duration::from_millis(500);

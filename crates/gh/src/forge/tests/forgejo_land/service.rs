@@ -551,6 +551,100 @@ async fn seat_claiming_controller_can_trigger_only_an_independently_landable_hea
 }
 
 #[tokio::test]
+async fn thread_resolution_changes_only_the_native_land_findings_check() {
+    use crate::land::check::{self, Status};
+    use hgl_ai_proto::review_thread::{Outcome, Resolve};
+
+    let r = Rig::without_verdict("alpha", true).await;
+    let thread = r.fx.fake.thread(7, &r.s.owner);
+    let draft = Resolve {
+        repo: "alpha".into(),
+        pr: 7,
+        thread,
+        head: r.head.clone(),
+        reply: "Fixed in this revision.".into(),
+    };
+    forge::test_transport::CURRENT
+        .scope(r.fx.fake.clone(), async {
+            let report = async || {
+                let gh = crate::exec::GhCli::no_github();
+                let reader = forge::for_repo(&gh, &r.s, "alpha")
+                    .unwrap()
+                    .with_existing_findings(&r.seat);
+                Box::pin(check::check(
+                    &reader,
+                    &r.s,
+                    &r.seat,
+                    "alpha",
+                    7,
+                    Some(&r.head),
+                ))
+                .await
+                .unwrap()
+            };
+            let before = report().await;
+            assert_eq!(before.lines[3].status, Status::Fails, "{}", before.text());
+            assert!(
+                before.lines[3].record.contains("unresolved review threads"),
+                "{}",
+                before.text()
+            );
+            let resolve = async |seat: &Seat, draft| {
+                Box::pin(crate::thread_resolve::dispatch(
+                    &r.s,
+                    &r.controller,
+                    seat,
+                    draft,
+                ))
+                .await
+                .unwrap()
+            };
+            let controller = &r.s.controller;
+            assert_eq!(
+                resolve(&Seat::new("w1").unwrap(), draft.clone()).await,
+                Outcome::Forbidden
+            );
+            let stale = Resolve {
+                head: r.fx.repos.base.clone(),
+                ..draft.clone()
+            };
+            assert_eq!(
+                resolve(controller, stale).await,
+                Outcome::StaleHead {
+                    head: r.head.clone()
+                }
+            );
+            assert_eq!(r.fx.fake.state().reviews.len(), 1);
+            assert_eq!(resolve(controller, draft.clone()).await, Outcome::Resolved);
+            assert_eq!(resolve(controller, draft).await, Outcome::AlreadyResolved);
+            r.fx.fake.set(|s| {
+                assert_eq!(s.reviews.len(), 2);
+                assert_eq!(s.reviews[1].1["commit_id"], r.head);
+                assert!(
+                    s.reviews[1].2["body"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Fixed in this revision.")
+                );
+            });
+            let after = report().await;
+            assert_eq!(after.lines[3].status, Status::Holds, "{}", after.text());
+            r.fx.fake.set(|s| {
+                s.reviews.pop().unwrap();
+            });
+            let removed = report().await;
+            assert_eq!(removed.lines[3], before.lines[3], "{}", removed.text());
+            for i in [1, 4] {
+                assert_ne!(before.lines[i].status, Status::Holds, "{}", before.text());
+                assert_eq!(before.lines[i], after.lines[i]);
+                assert_eq!(before.lines[i], removed.lines[i]);
+            }
+            assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn service_refuses_incomplete_or_failed_evidence_once() {
     for case in [
         "old receipt",
