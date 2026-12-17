@@ -3142,6 +3142,7 @@ pub async fn request_review<G: crate::exec::Gh>(
             None
         };
         let answered = turns.as_ref().map_or(0, |t| t.answered);
+        let mut handoff_main = None;
         let mut routed = if let Some(turns) = turns {
             if turns.train_waiting() {
                 true
@@ -3162,8 +3163,12 @@ pub async fn request_review<G: crate::exec::Gh>(
                 } else {
                     None
                 };
-                Box::pin(turns.covered(&forge, repo, &main, |base| ahead.as_deref() == Some(base)))
-                    .await?
+                let covered = Box::pin(
+                    turns.covered(&forge, repo, &main, |base| ahead.as_deref() == Some(base)),
+                )
+                .await?;
+                handoff_main = Some(main);
+                covered
             }
         } else {
             receipts.iter().any(|r| {
@@ -3258,6 +3263,14 @@ pub async fn request_review<G: crate::exec::Gh>(
             )
         };
         let mut note = Note::new(settings.controller.clone(), recipient, kind, body);
+        if gpt {
+            // Preserve the requested revision across replay and main movement.
+            // Legacy receipts have no checkout stamp of their own.
+            note.base = Some(match handoff_main {
+                Some(main) => main,
+                None => crate::gate::main_head(gh, settings, repo).await?,
+            });
+        }
         if answered != 0 {
             note.body.push_str(&format!(
                 "Receipt {answered} no longer covers this position. Review against current main.\n"

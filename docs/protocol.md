@@ -1611,8 +1611,12 @@ findings even when a subsequent main advance requires review renewal.
 If the live reviewer binding changes, schedule a replacement without
 reopening resolved findings. Landing still requires current proof.
 Independent direct originals can cover the revision. Only an answer to
-a subsequent assignment completes a pending train handoff. A sleeping
-reviewer keeps completed coverage but cannot take new work.
+a subsequent assignment completes a pending train handoff. A checkout
+stamp binds that answer to its request. Without one, an unambiguous full
+answer must match the main commit in the signed handoff's `base` field.
+Reassignment ends live credit from the prior turn. Scheduling checks
+resolution against the assignment in force when the original arrived.
+A sleeping reviewer keeps completed coverage but cannot take new work.
 Ready waits on a pending delta only while its base is a live ancestor
 and, for an admitted car, its exact predecessor. A dropped or unrelated
 open tip cannot hold renewal. Landing requires the base on actual main.

@@ -5392,6 +5392,16 @@ mod tests {
                     let plan = fx.run(facts.plan(&fx.gh, &source)).await.unwrap();
                     if !renew {
                         assert!(matches!(plan, Action::AlreadyRouted), "{plan:?}");
+                        // Reassign the same seat. The old proof expires but its
+                        // resolution survives, so Ready can choose an awake seat.
+                        ask.body.push_str(" Renew the same head.");
+                        bridge.send(&ask).await.unwrap();
+                        let reassigned = Facts::load(&router, &fallback, &infos).await.unwrap();
+                        let action = fx.run(reassigned.plan(&fx.gh, &source)).await.unwrap();
+                        assert!(
+                            matches!(&action, Action::Review {to,..} if to.as_str()=="r1"),
+                            "{action:?}"
+                        );
                         continue;
                     }
                     assert!(

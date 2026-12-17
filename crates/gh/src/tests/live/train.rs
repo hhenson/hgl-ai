@@ -8673,6 +8673,15 @@ async fn moved_gpt_car_preserves_verified_independent_direct_coverage() {
 
 #[tokio::test]
 async fn moved_gpt_car_renews_a_resolved_objection_once_per_assigned_turn() {
+    Box::pin(renew_assigned_turn(false)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_requires_the_assigned_revision_for_legacy_handoff_completion() {
+    Box::pin(renew_assigned_turn(true)).await;
+}
+
+async fn renew_assigned_turn(legacy: bool) {
     use crate::gate::policy::{StageReviewers, VerifiedReviews};
     use hgl_ai_proto::{Family, Role, Verdict};
 
@@ -8832,13 +8841,47 @@ async fn moved_gpt_car_renews_a_resolved_objection_once_per_assigned_turn() {
         .await
         .unwrap();
     let assigned = bus.send(&ask).await.unwrap().seq;
+    let older = "e".repeat(40);
+    bus.send(&reply(Verdict::Clean, &older, next, next))
+        .await
+        .unwrap();
+    assert!(!renew(&main).await);
+    request().await;
+    let notes = bus
+        .read_page(std::slice::from_ref(&s.controller), 1, 100)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| n.note.body.contains("Review handoff:"))
+            .count(),
+        1
+    );
+    let pending = reviewers
+        .requests(&bus, 7, &head, &Default::default())
+        .await
+        .unwrap();
+    assert!(pending.blocked() && pending.train_waiting());
     let mut fresh = reply(Verdict::Clean, &main, next, next);
-    fresh.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
-        stream: Some(bus.notes_tail().await.unwrap().0),
-        request: assigned,
-        base: "origin/main".into(),
-        main: main.clone(),
-    }));
+    if legacy {
+        fresh.receipt_identity = None;
+        let mut empty = fresh.clone();
+        let mut statement = state::parse_receipt(&empty.body).unwrap();
+        statement.evidence.clear();
+        empty.body = serde_json::to_string(&statement).unwrap();
+        let missing = bus.send(&empty).await.unwrap().seq;
+        assert!(!proof(missing).await);
+        assert!(!renew(&main).await);
+    } else {
+        fresh.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+            stream: Some(bus.notes_tail().await.unwrap().0),
+            request: assigned,
+            base: "origin/main".into(),
+            main: main.clone(),
+        }));
+    }
     let seq = bus.send(&fresh).await.unwrap().seq;
     assert!(proof(seq).await);
     assert!(!renew(&main).await);

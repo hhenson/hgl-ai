@@ -1316,6 +1316,70 @@ async fn delayed_operator_handoff_cannot_reorder_findings() {
 }
 
 #[tokio::test]
+async fn same_seat_reassignment_preserves_resolution_without_reusing_credit() {
+    let r = Box::pin(Rig::new()).await;
+    reviewers(&r, "high").await;
+    let mut ask = request(&r).await;
+    let original = r.controller.send(&ask).await.unwrap().seq;
+    let history = async || {
+        let hosts = r.b.hosts().await.unwrap();
+        let pool = crate::gate::policy::StageReviewers {
+            settings: &r.s,
+            hosts: &hosts,
+            bus: Some(&r.b),
+            repo: "alpha",
+        };
+        pool.requests(&r.b, 7, &r.head, &Default::default())
+            .await
+            .unwrap()
+    };
+    Box::pin(publish(&r, &ask, original, Verdict::Findings, "objection")).await;
+    assert!(history().await.blocked());
+    Box::pin(publish(&r, &ask, original, Verdict::Clean, "resolved")).await;
+    assert_eq!(report(&r).await.lines[1].status, Status::Holds);
+    let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+    host.seats[0].model = "changed".into();
+    r.b.host_put(&host).await.unwrap();
+    let expired = history().await;
+    assert!(!expired.blocked() && expired.clean.is_none());
+    ask.body.push_str(" Renew.");
+    let replacement = r.controller.send(&ask).await.unwrap().seq;
+    assert!(history().await.blocked());
+    host.power = hgl_ai_proto::Power::Sleeping {
+        since: 1,
+        grace_until: 3,
+    };
+    r.b.host_put(&host).await.unwrap();
+    let parked = history().await;
+    assert!(!parked.blocked() && parked.clean.is_none());
+
+    // Restoring the original live identity cannot revive the old assignment.
+    reviewers(&r, "high").await;
+    assert_eq!(report(&r).await.lines[1].status, Status::Missing);
+    assert!(history().await.clean.is_none());
+    Box::pin(publish(
+        &r,
+        &ask,
+        replacement,
+        Verdict::Findings,
+        "new objection",
+    ))
+    .await;
+    Box::pin(publish(&r, &ask, original, Verdict::Clean, "late original")).await;
+    assert!(history().await.blocked());
+    Box::pin(publish(
+        &r,
+        &ask,
+        replacement,
+        Verdict::Clean,
+        "fresh proof",
+    ))
+    .await;
+    assert!(!history().await.blocked());
+    assert_eq!(report(&r).await.lines[1].status, Status::Holds);
+}
+
+#[tokio::test]
 async fn shared_review_authenticates_both_publishers_and_the_exact_turn() {
     let mut r = Box::pin(Rig::new()).await;
     reviewers(&r, "high").await;

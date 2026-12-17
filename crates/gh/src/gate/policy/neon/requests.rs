@@ -1,13 +1,12 @@
 //! Outstanding work depends on availability. Completed coverage depends on
 //! authenticated originals, including direct reviews without a typed turn.
 use super::*;
-use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(crate) struct Requests {
     pending: bool,
     objection: bool,
-    handoff: Option<u64>,
+    awaiting_handoff: bool,
     /// Last authenticated answer, even if a changed live binding prevents credit.
     pub answered: u64,
     pub clean: Option<VerifiedReviews>,
@@ -20,7 +19,7 @@ impl Requests {
 
     /// Ready can assign the requested review while the train waits for it.
     pub(crate) fn train_waiting(&self) -> bool {
-        self.blocked() || self.handoff.is_some()
+        self.blocked() || self.awaiting_handoff
     }
 
     /// For scheduling only. A delta can wait for its exact predecessor.
@@ -54,7 +53,6 @@ impl Requests {
 struct Turn {
     request: Option<StreamNote>,
     at_head: usize,
-    answered: bool,
 }
 
 impl StageReviewers<'_> {
@@ -70,6 +68,9 @@ impl StageReviewers<'_> {
         let keys = s.review_publishers.keys(&s.controller, &s.coord_seat);
         let pins = reviewer_keys(s, self.repo);
         let mut turns = BTreeMap::<Seat, Turn>::new();
+        let mut answered_requests = BTreeSet::new();
+        let mut handoff: Option<(u64, Option<String>)> = None;
+        let mut legacy_answers = BTreeMap::new();
         let mut state = Requests::default();
         let mut finding = 0;
         let mut candidates = Vec::new();
@@ -99,8 +100,8 @@ impl StageReviewers<'_> {
                     // A pin never substitutes for a stamped checkout's assignment.
                     let pin = pins.and_then(|p| p.get(n.sender.as_str()));
                     let direct = item.signed_sender() || pin.is_some();
-                    let turn = turns.get_mut(&n.sender).filter(|turn| {
-                        turn.request.as_ref().is_some_and(|request| {
+                    let request = turns.get(&n.sender).and_then(|turn| {
+                        turn.request.as_ref().filter(|request| {
                             item.seq > request.seq
                                 && checkout_matches(request, &r, n.receipt_checkout.as_deref())
                                 && n.receipt_checkout.as_ref().map_or(turn.at_head == 1, |c| {
@@ -108,7 +109,7 @@ impl StageReviewers<'_> {
                                 })
                         })
                     });
-                    if turn.is_none()
+                    if request.is_none()
                         && !(direct && n.receipt_checkout.is_none() && n.receipt_identity.is_some())
                     {
                         continue;
@@ -126,14 +127,21 @@ impl StageReviewers<'_> {
                     if !signed {
                         continue;
                     }
-                    if let Some(turn) = turn {
-                        turn.answered = true;
-                        // Only the answer to a subsequent assignment completes
-                        // a handoff. Direct originals can still cover the head.
-                        if let (Some(seq), Some(request)) = (state.handoff, &turn.request)
-                            && request.seq > seq
+                    if let Some(request) = request {
+                        // Checkout stamps identify the exact turn. A legacy
+                        // reply must establish the revision of the handoff
+                        // and pass the original evidence checks below.
+                        match handoff
+                            .as_ref()
+                            .filter(|(seq, _)| request.seq > *seq && n.receipt_checkout.is_none())
                         {
-                            state.handoff = None;
+                            Some((_, main)) if main.as_ref() != Some(&r.main) => {}
+                            Some(_) if r.verdict == Verdict::Clean => {
+                                legacy_answers.insert(item.seq, request.seq);
+                            }
+                            _ => {
+                                answered_requests.insert(request.seq);
+                            }
                         }
                     }
                     state.answered = state.answered.max(item.seq);
@@ -155,7 +163,6 @@ impl StageReviewers<'_> {
                     turn.at_head += usize::from(n.head.as_deref() == Some(head));
                     turn.request =
                         (n.head.as_deref() == Some(head) && n.review.is_some()).then_some(item);
-                    turn.answered = false;
                 } else if n.kind == Kind::Note
                     && n.sender == s.controller
                     && n.recipient == s.controller
@@ -163,7 +170,7 @@ impl StageReviewers<'_> {
                     && n.body.contains("Review handoff:")
                     && authenticated(bus, &keys, &item).await?
                 {
-                    state.handoff = Some(item.seq);
+                    handoff = Some((item.seq, n.base.clone()));
                 }
             }
             from = last + 1;
@@ -178,17 +185,30 @@ impl StageReviewers<'_> {
             head,
             candidates
                 .iter()
-                .filter(|(seq, _)| *seq > finding)
+                .filter(|(seq, _)| *seq > finding || legacy_answers.contains_key(seq))
                 .map(|(seq, seat)| (*seq, seat.as_str())),
-            Purpose::History,
+            Purpose::History { finding },
         ))
         .await?;
-        state.objection = finding != 0 && !history.completed;
+        for (reply, request) in legacy_answers {
+            if history.completed.contains(&reply) {
+                answered_requests.insert(request);
+            }
+        }
+        state.awaiting_handoff = handoff.is_some_and(|(seq, _)| {
+            answered_requests
+                .last()
+                .is_none_or(|request| *request <= seq)
+        });
+        state.objection =
+            finding != 0 && history.completed.last().is_none_or(|seq| *seq <= finding);
         state.clean = history.current;
-        state.pending = turns
-            .iter()
-            .any(|(seat, t)| t.request.is_some() && !t.answered && self.assigned(seat))
-            || bus.notes_tail().await?.0 != generation;
+        state.pending = turns.iter().any(|(seat, t)| {
+            t.request
+                .as_ref()
+                .is_some_and(|r| !answered_requests.contains(&r.seq))
+                && self.assigned(seat)
+        }) || bus.notes_tail().await?.0 != generation;
         Ok(state)
     }
 }

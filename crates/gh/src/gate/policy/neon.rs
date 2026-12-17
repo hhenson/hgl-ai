@@ -1,5 +1,5 @@
 //! Authenticate original review receipts, including on hubs with shared intake.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hgl_ai_bus::{Bus, StreamNote};
 use hgl_ai_proto::{Family, HostRecord, Kind, ReviewReceipt, Seat, Verdict, check_head, repo_key};
@@ -142,8 +142,13 @@ fn checkout_matches(
     }
 }
 
-/// A set sends one typed request per member. Another member's request,
-/// a superseded assignment or a request after the original cannot bind it.
+struct Assignment {
+    request: StreamNote,
+    current: bool,
+}
+
+/// Bind the request in force at the original's sequence. Later assignments
+/// end its authority for live proof without changing the historical answer.
 async fn assignment(
     bus: &Bus,
     s: &Settings,
@@ -151,7 +156,7 @@ async fn assignment(
     seq: u64,
     checkout: Option<&hgl_ai_proto::ReviewCheckout>,
     keys: &BTreeMap<Seat, Vec<String>>,
-) -> Result<Option<StreamNote>> {
+) -> Result<Option<Assignment>> {
     let mut from = 1;
     let mut found = None;
     let mut same_head = 0;
@@ -172,19 +177,26 @@ async fn assignment(
             if !authenticated(bus, keys, &item).await? {
                 continue;
             }
+            if item.seq >= seq {
+                return Ok(found.map(|request| Assignment {
+                    request,
+                    current: false,
+                }));
+            }
             if n.head.as_ref() == Some(&r.head) {
                 same_head += 1;
             }
-            // A later reassignment invalidates the former turn. An old
-            // statement without a task sequence cannot distinguish two turns.
-            found = (item.seq < seq
-                && (checkout.is_some() || same_head == 1)
+            // A statement without a task sequence cannot distinguish two turns.
+            found = ((checkout.is_some() || same_head == 1)
                 && checkout_matches(&item, r, checkout))
             .then_some(item);
         }
         from = last + 1;
     }
-    Ok(found)
+    Ok(found.map(|request| Assignment {
+        request,
+        current: true,
+    }))
 }
 
 fn binding(hosts: &[HostRecord], r: &ReviewReceipt) -> Option<Binding> {
@@ -195,7 +207,7 @@ fn binding(hosts: &[HostRecord], r: &ReviewReceipt) -> Option<Binding> {
 
 enum Purpose<'a> {
     Gate(&'a str),
-    History,
+    History { finding: u64 },
     PriorScope,
 }
 
@@ -203,7 +215,7 @@ enum Purpose<'a> {
 struct Verification {
     // Scheduling can renew a completed review that lost its live binding.
     // Only current originals may supply coverage, prior scope or landing credit.
-    completed: bool,
+    completed: BTreeSet<u64>,
     current: Option<VerifiedReviews>,
 }
 
@@ -278,7 +290,7 @@ impl VerifiedReviews {
         let keys = reviewer_keys(s, repo);
         let publishers = s.review_publishers.keys(&s.controller, &s.coord_seat);
         let mut proof = Self::default();
-        let mut completed = false;
+        let mut completed = BTreeSet::new();
         for (seq, reviewer) in candidates {
             if seq == 0 || proof.reviews.contains_key(&seq) {
                 continue;
@@ -294,17 +306,17 @@ impl VerifiedReviews {
             let Some(r) = crate::state::bound_receipt(s.owner_for(repo), note, optional) else {
                 continue;
             };
-            let live = binding(&hosts, &r).filter(|live| {
+            let mut live = binding(&hosts, &r).filter(|live| {
                 seats.accepts_review(item, &r)
                     && ((note.receipt_checkout.is_none() && note.receipt_effort.is_none())
                         || note.receipt_effort == live.1)
             });
-            if live.is_none() && !matches!(purpose, Purpose::History) {
+            if live.is_none() && !matches!(purpose, Purpose::History { .. }) {
                 continue;
             }
             let main = match purpose {
                 Purpose::Gate(main) => main,
-                Purpose::History | Purpose::PriorScope => &r.main,
+                Purpose::History { .. } | Purpose::PriorScope => &r.main,
             };
             // The caller checks delta ancestry against actual main. A full
             // review must name that main directly.
@@ -358,7 +370,7 @@ impl VerifiedReviews {
             }
             let mut confirmation = None;
             let assignment_seq = if needs_request {
-                let Some(request) = Box::pin(assignment(
+                let Some(Assignment { request, current }) = Box::pin(assignment(
                     bus,
                     s,
                     &r,
@@ -370,6 +382,12 @@ impl VerifiedReviews {
                 else {
                     continue;
                 };
+                if !current {
+                    if !matches!(purpose, Purpose::History { .. }) {
+                        continue;
+                    }
+                    live = None;
+                }
                 // A completed statement stands on its own. Its proof must
                 // not depend on access to the operator's inbox or change
                 // when a later confirmation arrives.
@@ -398,7 +416,12 @@ impl VerifiedReviews {
             } else {
                 None
             };
-            completed = true;
+            if let Purpose::History { finding } = purpose {
+                completed.insert(seq);
+                if seq <= finding {
+                    continue;
+                }
+            }
             let Some(live) = live else {
                 continue;
             };
@@ -415,7 +438,9 @@ impl VerifiedReviews {
                 },
             );
         }
-        if completed && bus.notes_tail().await?.0 != generation {
+        if (!completed.is_empty() || !proof.reviews.is_empty())
+            && bus.notes_tail().await?.0 != generation
+        {
             return Ok(Verification::default());
         }
         Ok(Verification {
