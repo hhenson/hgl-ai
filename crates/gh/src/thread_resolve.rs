@@ -119,7 +119,7 @@ pub async fn resolve<F: ForgeWrite>(
     };
     let body = format!("Resolved by {who}.\n\n{}", request.reply.trim());
     let (n, head, thread) = (request.number, &request.head, &request.thread);
-    match forge
+    let seen = match forge
         .reply_to_review_thread_as_read(
             repo,
             n,
@@ -133,10 +133,11 @@ pub async fn resolve<F: ForgeWrite>(
         )
         .await?
     {
-        ThreadReply::Posted(_) => {}
+        ThreadReply::Posted(_) => seen,
+        ThreadReply::Disposition { seen } => Some(seen),
         ThreadReply::HeadMoved { head } => return Ok(ThreadResolution::HeadMoved { head }),
         ThreadReply::NotFound => return Ok(ThreadResolution::NotFound),
-    }
+    };
     // Closed as far as what was read and authorized here, never further.
     match forge
         .resolve_review_thread_as_read(repo, n, head, thread, seen.as_deref(), fence)

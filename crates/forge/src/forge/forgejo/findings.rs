@@ -71,8 +71,39 @@ pub struct Pending {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Publication {
     pub attempt: String,
+    /// Digest of the conversation through the last covered comment.
+    pub version: String,
+    /// The provider's bare resolution operation has no disposition.
+    pub disposition: Option<Disposition>,
     /// Preserve the question's opener if a push invalidates this disposition.
     pub opened_after: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Disposition {
+    pub id: u64,
+    pub digest: String,
+}
+
+/// Opaque read returned to the caller. A reply adds its evidence without
+/// changing the conversation or publication that authorized the operation.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Read {
+    pub version: String,
+    /// Publication attempt and whether its disposition was intact at this read.
+    pub publication: Option<(String, bool)>,
+    /// Confirmed reply and the hub revision recording its settlement.
+    pub receipt: Option<(Disposition, u64)>,
+}
+
+impl Read {
+    pub fn encode(&self) -> Result<String> {
+        serde_json::to_string(self).map_err(|_| bad("cannot encode conversation version"))
+    }
+
+    pub fn decode(value: &str) -> Result<Self> {
+        serde_json::from_str(value).map_err(|_| crate::invalid("not a version this provider read"))
+    }
 }
 
 /// How long a reply claim is held. The owner posts only while its claim is younger than half
@@ -89,8 +120,10 @@ pub struct Resolved {
     pub covered: u64,
 }
 
-/// How many of its own replies a record remembers.
-const MAX_REPLIES: usize = 64;
+/// Reserve space for the rest of the record and 21 bytes per JSON u64.
+/// Refuse a new claim before posting if we cannot remember its ID. Evicting
+/// an ID would turn our own reply into an unreviewed question.
+pub(super) const MAX_REPLIES: usize = (hgl_ai_bus::MAX_VALUE_BYTES - 16 * 1024) / 21;
 
 /// The same boundary decides both who can resolve the outstanding comments
 /// and what a fresh publication must remember about them.
@@ -104,9 +137,6 @@ impl FindingRecord {
     pub fn add_reply(&mut self, id: u64) {
         if !self.replies.contains(&id) {
             self.replies.push(id);
-            if self.replies.len() > MAX_REPLIES {
-                self.replies.remove(0);
-            }
         }
     }
 
@@ -117,17 +147,29 @@ impl FindingRecord {
 
     /// Legacy closures apply across heads. A push invalidates a head-bound
     /// closure even when a newer comment has also arrived.
-    pub(super) fn coverage_at(&self, newest: u64, head: Option<&str>) -> Coverage {
+    pub(super) fn coverage_at(
+        &self,
+        newest: u64,
+        head: Option<&str>,
+        conversation: &super::Conversation,
+        own: &std::collections::BTreeSet<u64>,
+    ) -> Coverage {
         let Some(last) = &self.resolved else {
             return Coverage::Open { after: None };
         };
-        if let Some(p) = &self.publication
-            && !head.is_some_and(|h| last.head.eq_ignore_ascii_case(h))
-        {
-            // Without a prior boundary, include every comment from the starter.
-            return Coverage::Open {
-                after: Some(p.opened_after.unwrap_or(0)),
-            };
+        if let Some(p) = &self.publication {
+            // An edit can predate the most recent opener boundary. Include
+            // all outstanding authors when the covered prefix changed.
+            if conversation.version(own, last.covered) != p.version {
+                return Coverage::Open { after: Some(0) };
+            }
+            if !head.is_some_and(|h| last.head.eq_ignore_ascii_case(h))
+                || !conversation.has_disposition(p.disposition.as_ref())
+            {
+                return Coverage::Open {
+                    after: Some(p.opened_after.unwrap_or(0)),
+                };
+            }
         }
         if self.covers(newest) {
             Coverage::Resolved
@@ -335,11 +377,14 @@ pub async fn read(
             return Err(bad("unreadable resolution"));
         }
     }
-    if record
-        .publication
-        .as_ref()
-        .is_some_and(|p| !is_hex32(&p.attempt) || record.resolved.is_none())
-    {
+    if record.publication.as_ref().is_some_and(|p| {
+        !is_hex32(&p.attempt)
+            || !is_hex32(&p.version)
+            || record.resolved.is_none()
+            || p.disposition
+                .as_ref()
+                .is_some_and(|d| !is_hex32(&d.digest) || !record.replies.contains(&d.id))
+    }) {
         return Err(bad("unreadable resolution publication"));
     }
     if let Some(p) = &record.pending

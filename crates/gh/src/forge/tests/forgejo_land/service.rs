@@ -624,9 +624,15 @@ async fn thread_resolution_changes_only_the_native_land_findings_check() {
             });
             let after = report().await;
             assert_eq!(after.lines[3].status, Status::Holds, "{}", after.text());
+            r.fx.fake.set(|s| {
+                s.reviews.pop().unwrap();
+            });
+            let removed = report().await;
+            assert_eq!(removed.lines[3], before.lines[3], "{}", removed.text());
             for i in [1, 4] {
                 assert_ne!(before.lines[i].status, Status::Holds, "{}", before.text());
                 assert_eq!(before.lines[i], after.lines[i]);
+                assert_eq!(before.lines[i], removed.lines[i]);
             }
             assert_eq!(r.fx.repos.main(), r.fx.repos.base);
         })

@@ -554,34 +554,26 @@ impl Fx {
         }
     }
 
-    /// What a reader sees of the thread now (`ReviewThread::seen`).
-    fn seen_of(&self, thread: u64) -> String {
-        let s = self.fake.state.lock().unwrap();
-        let all: Vec<&Value> = s.reviews.iter().flat_map(|(_, _, c)| c.iter()).collect();
-        let first = all
-            .iter()
-            .find(|c| c["id"] == thread)
-            .expect("the thread's first comment");
-        let at = |c: &Value| {
-            (
-                c["path"].clone(),
-                c["position"].clone(),
-                c["original_position"].clone(),
+    async fn resolve_outcome(&self, store: &Memory, request: &Request) -> ResolveOutcome {
+        let forge = self.forge(None).with_existing_findings(store);
+        thread_resolve::outcome(
+            thread_resolve::resolve(
+                &forge,
+                &settings(),
+                "alpha",
+                &Asker::Owner,
+                request,
+                &none(),
             )
-        };
-        let version = all
-            .iter()
-            .filter(|c| at(c) == at(first))
-            .filter(|c| {
-                !c["body"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("<!-- hgl-ai reply ")
-            })
-            .filter_map(|c| c["id"].as_u64())
-            .max()
-            .unwrap_or(thread);
-        version.to_string()
+            .await,
+        )
+        .unwrap()
+    }
+
+    fn change_on_read(&self, at: usize, change: impl FnOnce(&mut State) + Send + 'static) {
+        let fake = self.fake.clone();
+        self.fake
+            .set(|s| s.on_reviews_read = Some((at, Box::new(move || fake.set(change)))));
     }
 }
 
@@ -886,7 +878,12 @@ async fn a_thread_is_opened_when_first_seen_and_unresolved_until_resolved() {
     assert_eq!(threads.len(), 1);
     assert!(!threads[0].resolved);
     assert_eq!(threads[0].id, tid(t));
-    assert_eq!(threads[0].seen.as_deref(), Some(fx.seen_of(t).as_str()));
+    assert!(
+        threads[0]
+            .seen
+            .as_ref()
+            .is_some_and(|seen| !seen.is_empty())
+    );
     // Opened, not resolved, and by the hub key of this forge, repository, PR and comment.
     let entries = store.entries.lock().unwrap().clone();
     assert_eq!(entries.len(), 1);
@@ -1018,6 +1015,192 @@ async fn thread_resolve_replies_once_per_authorized_version_at_the_same_head() {
     assert_eq!(resolve().await, ThreadResolution::AlreadyResolved);
     assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 2);
     assert!(forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+}
+
+#[tokio::test]
+async fn thread_resolve_claim_cannot_supersede_a_concurrent_publication() {
+    for identical in [false, true] {
+        let fx = Fx::new();
+        let store = Memory::default();
+        let t = fx.fake.thread("owner-login", "fix", "src/a.rs", 3);
+        let request = fx.request(t, HEAD);
+        // Pause after the first resolver reads the open thread, before
+        // it reads the hub revision it would claim.
+        fx.fake.set(|s| s.suspend_reviews_read = Some(2));
+        let mut first = Box::pin(fx.resolve_outcome(&store, &request));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut winner = request.clone();
+        if !identical {
+            winner.reply = "Change declined.".into();
+        }
+        assert_eq!(
+            fx.resolve_outcome(&store, &winner).await,
+            ResolveOutcome::Resolved
+        );
+        let published = findings::read(&store, &key(t)).await.unwrap();
+        fx.fake.resume_reviews_read.notify_one();
+        assert_eq!(
+            first.await,
+            if identical {
+                ResolveOutcome::AlreadyResolved
+            } else {
+                ResolveOutcome::FindingChanged {
+                    during: "reply publication".into(),
+                    reply_acknowledged: false,
+                }
+            }
+        );
+        assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+        assert_eq!(findings::read(&store, &key(t)).await.unwrap(), published);
+    }
+}
+
+#[tokio::test]
+async fn thread_resolve_pending_claim_is_a_typed_json_conflict() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.fake.thread("owner-login", "fix", "src/a.rs", 3);
+    let request = fx.request(t, HEAD);
+    fx.fake.set(|s| s.suspend_reviews_read = Some(2));
+    let mut first = Box::pin(fx.resolve_outcome(&store, &request));
+    assert!(futures::poll!(&mut first).is_pending());
+    let (mut record, rev) = findings::ensure_open(&store, &key(t)).await.unwrap();
+    record.pending = Some(findings::Pending {
+        owner: findings::nonce(),
+        head: HEAD.into(),
+        reply: findings::reply_digest("another disposition"),
+        at: fx.now(),
+    });
+    let claim = findings::replace(&store, &key(t), &record, rev)
+        .await
+        .unwrap()
+        .unwrap();
+    fx.fake.resume_reviews_read.notify_one();
+    assert_eq!(
+        serde_json::to_value(first.await).unwrap(),
+        json!({
+            "outcome":"finding_changed", "during":"pending reply claim", "reply_acknowledged":false
+        })
+    );
+    assert_eq!(
+        findings::read(&store, &key(t)).await.unwrap(),
+        Some((record, claim))
+    );
+    assert!(fx.fake.writes().is_empty());
+}
+
+#[tokio::test]
+async fn thread_resolve_requires_the_acknowledged_disposition_through_land() {
+    // Closure snapshot, pre-publication verification, post-publication
+    // verification and an independent read after a successful resolution.
+    for at in [5, 6, 7, 8] {
+        for delete in [false, true] {
+            let fx = Fx::new();
+            let store = Memory::default();
+            let t = fx.fake.thread("owner-login", "fix", "src/a.rs", 3);
+            let request = fx.request(t, HEAD);
+            fx.change_on_read(at, move |s| {
+                if delete {
+                    s.reviews.pop().unwrap();
+                } else {
+                    let body = &mut s.reviews[1].2[0]["body"];
+                    *body = json!(format!("changed {}", body.as_str().unwrap()));
+                }
+            });
+            let result = fx.resolve_outcome(&store, &request).await;
+            if at == 8 {
+                assert_eq!(result, ResolveOutcome::Resolved);
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        ResolveOutcome::FindingChanged {
+                            reply_acknowledged: true,
+                            ..
+                        }
+                    ),
+                    "{at}: {result:?}"
+                );
+            }
+            let forge = fx.forge(None).with_existing_findings(&store);
+            assert!(!forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+            assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+            assert_eq!(
+                fx.resolve_outcome(&store, &request).await,
+                ResolveOutcome::Resolved
+            );
+            assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 2);
+            assert!(forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+        }
+    }
+}
+
+#[tokio::test]
+async fn thread_resolve_edit_in_place_invalidates_authorization_marker_and_coverage() {
+    for at in [2, 3, 5, 6, 7, 8] {
+        let fx = Fx::new();
+        let store = Memory::default();
+        let t = fx.fake.thread("owner-login", "first", "src/a.rs", 3);
+        // Editing a comment older than the newest leaves both IDs unchanged.
+        fx.fake.thread("owner-login", "second", "src/a.rs", 3);
+        let request = fx.request(t, HEAD);
+        fx.change_on_read(at, |s| s.reviews[0].2[0]["body"] = json!("unseen edit"));
+        let result = fx.resolve_outcome(&store, &request).await;
+        let posted = at > 3;
+        if at == 8 {
+            assert_eq!(result, ResolveOutcome::Resolved);
+        } else {
+            assert!(
+                matches!(result, ResolveOutcome::FindingChanged {
+                reply_acknowledged, ..
+            } if reply_acknowledged == posted),
+                "{at}: {result:?}"
+            );
+        }
+        let forge = fx.forge(None).with_existing_findings(&store);
+        let threads = forge.review_threads("alpha", 7).await.unwrap();
+        assert!(!threads[0].resolved);
+        assert_eq!(
+            threads[0].first_comment.as_ref().unwrap().body,
+            "unseen edit"
+        );
+        assert_eq!(fx.fake.posts_to("pulls/7/reviews"), usize::from(posted));
+        assert_eq!(
+            fx.resolve_outcome(&store, &request).await,
+            ResolveOutcome::Resolved
+        );
+        assert_eq!(
+            fx.resolve_outcome(&store, &request).await,
+            ResolveOutcome::AlreadyResolved
+        );
+        assert_eq!(fx.fake.posts_to("pulls/7/reviews"), usize::from(posted) + 1);
+    }
+}
+
+#[tokio::test]
+async fn thread_resolve_retains_own_replies_across_the_old_history_limit() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.fake.thread("owner-login", "fix", "src/a.rs", 3);
+    for n in 1..=65 {
+        let head = format!("{n:040x}");
+        fx.fake.set(|s| s.head = head.clone());
+        let request = fx.request(t, &head);
+        assert_eq!(
+            fx.resolve_outcome(&store, &request).await,
+            ResolveOutcome::Resolved,
+            "head {n}"
+        );
+        if n >= 64 {
+            assert_eq!(
+                fx.resolve_outcome(&store, &request).await,
+                ResolveOutcome::AlreadyResolved
+            );
+        }
+        assert_eq!(fx.fake.posts_to("pulls/7/reviews"), n);
+    }
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert_eq!(record.resolved.unwrap().covered, t);
 }
 
 #[tokio::test]
@@ -2181,10 +2364,7 @@ async fn a_different_reply_waits_for_one_whose_outcome_is_unknown() {
         .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed", &none())
         .await
         .unwrap_err();
-    assert!(
-        err.to_string().contains("outcome is not known yet"),
-        "{err}"
-    );
+    assert!(matches!(err, Error::FindingChanged("pending reply claim")));
     assert!(fx.fake.writes().is_empty());
 }
 
@@ -2602,10 +2782,7 @@ async fn a_live_claim_is_never_taken_over_and_an_abandoned_one_is_recovered() {
         .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed", &none())
         .await
         .unwrap_err();
-    assert!(
-        err.to_string().contains("outcome is not known yet"),
-        "{err}"
-    );
+    assert!(matches!(err, Error::FindingChanged("pending reply claim")));
     assert!(fx.fake.writes().is_empty());
     // The claimer stopped before posting, and the pull request moved on.
     fx.advance(findings::CLAIM_TTL + 1);

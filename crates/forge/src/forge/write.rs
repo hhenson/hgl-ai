@@ -178,7 +178,14 @@ pub enum ThreadResolution {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadReply {
     Posted(PostedComment),
-    HeadMoved { head: String },
+    /// A verified disposition. Pass this provider receipt back as the opaque
+    /// read when closing so the closure requires exactly this reply.
+    Disposition {
+        seen: String,
+    },
+    HeadMoved {
+        head: String,
+    },
     NotFound,
 }
 
