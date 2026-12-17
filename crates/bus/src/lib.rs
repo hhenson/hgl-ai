@@ -1571,9 +1571,14 @@ pub struct DeliveryStamp {
 }
 
 impl DeliveryStamp {
-    pub fn checkout(file: &hgl_ai_proto::task_tree::TaskFile) -> Option<Self> {
+    /// A legacy checkout has only a sequence. Compare it in the caller's
+    /// stream without persisting a guessed generation on the checkout.
+    pub fn checkout(
+        file: &hgl_ai_proto::task_tree::TaskFile,
+        comparison_stream: i128,
+    ) -> Option<Self> {
         Some(Self {
-            stream_created: file.notes_stream.unwrap_or_default(),
+            stream_created: file.notes_stream.unwrap_or(comparison_stream),
             seq: file.effective_seq()?,
         })
     }

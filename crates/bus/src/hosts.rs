@@ -288,7 +288,8 @@ impl Bus {
         live_entry(store, key).await
     }
 
-    pub(super) async fn notes_created(&self) -> Result<i128> {
+    /// The current notes generation, in nanoseconds since the epoch.
+    pub async fn notes_created(&self) -> Result<i128> {
         self.notes_tail()
             .await?
             .0

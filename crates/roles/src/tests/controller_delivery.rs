@@ -299,6 +299,102 @@ async fn duplicates_of_acked_notes_are_not_held_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn replacement_tick_only_settles_its_own_deferred_notes() {
+    let mut h = harness();
+    headless_controller(&mut h);
+    let (tx, j) = h.start(&["claude"]);
+    for seq in [1, 2] {
+        h.bus.deliver_in_stream("claude", 10, seq, 1, disk_notice());
+    }
+    paused_until("old holds", || h.bus.progressed(1) && h.bus.progressed(2)).await;
+    h.bus.fail_ack(1, 1);
+    h.bus.deliver_in_stream("claude", 20, 2, 2, disk_notice());
+    h.bus.deliver_in_stream(
+        "claude",
+        20,
+        5,
+        1,
+        message(Kind::Tick, "console", "replacement tick"),
+    );
+    h.bus
+        .until("tick outcome", || !h.bus.events(5).is_empty())
+        .await;
+    assert_eq!(h.bus.events(5), [Ev::Ack]);
+    assert_eq!(h.bus.last_ack_attempt(1), None);
+    assert_eq!(h.bus.last_ack_attempt(2), Some(2));
+    let calls = h.calls("codex");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].stdin.matches("work_root uses").count(), 1);
+    stop_after_fetch(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn running_tick_cannot_settle_a_replacement_hold_at_the_same_sequence() {
+    let mut h = harness();
+    headless_controller(&mut h);
+    let (started, gate) = h.gate_first_turn();
+    let (tx, j) = h.start(&["claude"]);
+    h.bus.deliver_in_stream("claude", 10, 1, 1, disk_notice());
+    h.bus.wait_until(|| h.bus.progressed(1)).await;
+    h.bus.deliver_in_stream(
+        "claude",
+        10,
+        3,
+        1,
+        message(Kind::Tick, "console", "old tick"),
+    );
+    assert_eq!(started.next().await, "ready");
+    h.bus.deliver_in_stream("claude", 20, 1, 2, disk_notice());
+    h.bus.deliver_in_stream("claude", 20, 2, 1, disk_notice());
+    h.bus.wait_until(|| h.bus.progressed(2)).await;
+    gate.release();
+    h.bus.deliver_in_stream(
+        "claude",
+        20,
+        5,
+        1,
+        message(Kind::Tick, "console", "new tick"),
+    );
+    assert_eq!(h.bus.wait_settled(5).await, [Ev::Ack]);
+    assert!(h.bus.events(3).is_empty());
+    assert_eq!(h.bus.events(1), [Ev::Ack]);
+    assert_eq!(h.bus.last_ack_attempt(1), Some(2));
+    assert_eq!(h.bus.events(2), [Ev::Ack]);
+    assert_eq!(
+        h.calls("codex")[1].stdin.matches("work_root uses").count(),
+        2
+    );
+    stop(tx, j).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_tick_rechecks_the_broker_before_acknowledging_held_work() {
+    let mut h = harness();
+    headless_controller(&mut h);
+    let (started, gate) = h.gate_first_turn();
+    let (tx, j) = h.start(&["claude"]);
+    h.bus.deliver_in_stream("claude", 10, 1, 1, disk_notice());
+    h.bus.until("old hold", || h.bus.progressed(1)).await;
+    h.bus
+        .deliver_in_stream("claude", 10, 3, 1, message(Kind::Tick, "console", "tick"));
+    assert_eq!(started.next().await, "ready");
+    // Only a different seat has a delivery from the replacement stream.
+    h.bus
+        .deliver_in_stream("w1", 20, 7, 1, note(Kind::Note, "w1", 11, "new stream"));
+    gate.release();
+    h.bus
+        .until("retired batch cleared", || {
+            h.bus
+                .held_record("claude")
+                .is_some_and(|r| r.held.is_empty() && r.settling.is_empty())
+        })
+        .await;
+    assert_eq!(h.bus.last_ack_attempt(1), None);
+    assert!(h.bus.events(3).is_empty());
+    stop_after_fetch(tx, j).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn lost_ack_before_replacement_does_not_block_or_settle_reused_sequence() {
     for (restart, stream) in [(true, 20), (false, 20), (true, 10)] {
         let mut h = harness();

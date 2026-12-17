@@ -97,6 +97,11 @@ pub trait InboxBus: Send + Sync {
         slot: u64,
         expected_revision: u64,
     ) -> impl Future<Output = Result<u64>> + Send;
+    /// Current generation for deferred acknowledgements, even before any
+    /// delivery from a replacement consumer has reached this bridge.
+    fn inbox_stream(&self, seat: &Seat) -> impl Future<Output = Result<i128>> + Send {
+        async move { Ok(self.inbox_progress(seat).await?.stream_created) }
+    }
     /// Consumer floor bound to its notes stream, including a zero floor.
     fn inbox_progress(
         &self,
@@ -500,6 +505,9 @@ impl InboxBus for hgl_ai_bus::Bus {
     }
     async fn inbox_settled_through(&self, seat: &Seat) -> Result<Option<u64>> {
         hgl_ai_bus::Bus::inbox_settled_through(self, seat).await
+    }
+    async fn inbox_stream(&self, _seat: &Seat) -> Result<i128> {
+        self.notes_created().await
     }
     async fn inbox_progress(&self, seat: &Seat) -> Result<hgl_ai_bus::DeliveryStamp> {
         hgl_ai_bus::Bus::inbox_progress(self, seat).await

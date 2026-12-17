@@ -1185,6 +1185,105 @@ async fn a_cleanup_retry_replayed_across_a_restart_keeps_the_reassigned_tree() {
     stop_paused(tx, j).await;
 }
 
+fn legacy_checkout(h: &H) -> PathBuf {
+    let created = trees_of(&h.cfg, h.git.clone())
+        .create_for(
+            &seat("w1"),
+            &TaskKey {
+                repo: "demo".into(),
+                issue: 90,
+            },
+            &hgl_ai_tree::Create::Implement {
+                title: "legacy".into(),
+                base: None,
+            },
+            40,
+            &|| None,
+        )
+        .unwrap();
+    let mut file = created.file;
+    assert_eq!(file.notes_stream, None);
+    file.handoff_seq = Some(40);
+    file.assign_seq = Some(40);
+    hgl_ai_tree::write_task(&created.dir, &file).unwrap();
+    created.dir
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_checkout_survives_older_end_and_cleanup_retry() {
+    for journal in [false, true] {
+        let h = harness();
+        let dir = legacy_checkout(&h);
+        let sentinel = dir.join("src/local.txt");
+        std::fs::write(&sentinel, "keep").unwrap();
+        let end = note(Kind::Closed, "w1", 90, "closed");
+        if journal {
+            let p = h.root.join("data/bridge/cleanup/w1.json");
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, r#"[{"repo":"demo","issue":90,"review":false,"end":35,"end_stream":10,"error":"retry","tries":1}]"#).unwrap();
+        } else {
+            h.bus.deliver_in_stream("w1", 10, 35, 2, end.clone());
+        }
+        let (tx, j) = h.start(&["w1"]);
+        if journal {
+            paused_until("old removal retired", || owed(&h, 90).is_none()).await;
+        } else {
+            h.bus
+                .until("old end settled", || h.bus.events(35) == [Ev::Ack])
+                .await;
+        }
+        assert!(sentinel.exists(), "journal={journal}");
+        h.bus.deliver_in_stream("w1", 10, 42, 1, end);
+        h.bus
+            .until("later end settled", || h.bus.events(42) == [Ev::Ack])
+            .await;
+        stop_after_fetch(tx, j).await;
+        assert!(!dir.exists());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_assign_replays_after_the_running_followup() {
+    for kind in [Kind::Note, Kind::Sendback] {
+        let h = harness();
+        let dir = legacy_checkout(&h);
+        if kind == Kind::Sendback {
+            // A retained tree has a distinct creation sequence and a later
+            // handoff. Neither of them identifies the interrupted Assign.
+            let mut file = hgl_ai_tree::read_task(&dir).unwrap();
+            file.seq = Some(30);
+            file.handoff_seq = Some(41);
+            hgl_ai_tree::write_task(&dir, &file).unwrap();
+        }
+        let (started, gate) = h.gate_first_turn();
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .deliver_in_stream("w1", 10, 42, 1, note(kind, "w1", 90, "followup"));
+        assert_eq!(started.next().await, "ready");
+        h.bus
+            .deliver_in_stream("w1", 10, 40, 2, note(Kind::Assign, "w1", 90, "interrupted"));
+        // The next delivery settling proves the bridge handled the replay
+        // before the follow-up can exit.
+        h.bus
+            .deliver_in_stream("w1", 10, 43, 1, note(Kind::Closed, "w1", 91, "other task"));
+        assert_eq!(h.bus.wait_settled(43).await, [Ev::Ack]);
+        let early = h.bus.events(40);
+        gate.release();
+        assert_eq!(h.bus.wait_settled(42).await, [Ev::Ack]);
+        tokio::time::advance(h.opts.hub_retry).await;
+        assert_eq!(h.bus.wait_settled(40).await, [Ev::Ack]);
+        stop_after_fetch(tx, j).await;
+        assert!(early.is_empty(), "{early:?}");
+        assert_eq!(h.calls("codex").len(), 2, "{kind:?}");
+        assert!(h.calls("codex")[1].stdin.contains("interrupted"));
+        let file = hgl_ai_tree::read_task(&dir).unwrap();
+        assert_eq!(
+            (file.assign_done_stream, file.assign_done_seq),
+            (Some(10), Some(40))
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn cleanup_orders_end_and_reused_checkout_by_stream_across_restart() {
     for journal in [false, true] {

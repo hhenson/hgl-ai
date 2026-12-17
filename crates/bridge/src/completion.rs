@@ -277,9 +277,11 @@ impl<B: BusApi> Bridge<B> {
             }
             None => Vec::new(),
         };
-        // A tree turn has a single sequence space, including a delayed
-        // delivery still pending when the notes stream is replaced.
-        let stream = st.pending[idx].stamp().stream_created;
+        // The first listed review member owns the primary tree, even when
+        // another member was delivered first in a different stream.
+        let primary = members.first().copied().unwrap_or(idx);
+        let stream = st.pending[primary].stamp().stream_created;
+        let notes_stream = (stream > 0).then_some(stream);
         let mut group = Vec::new();
         let mut creates = Vec::new();
         let mut set_trees = Vec::new();
@@ -295,7 +297,7 @@ impl<B: BusApi> Bridge<B> {
                 && let (Target::Tree { task, .. }, Some(create)) = (&p.target, p.create)
             {
                 if !set_targets.contains(&p.target) {
-                    set_trees.push((d.seq(), task.clone(), create));
+                    set_trees.push((d.stamp(), task.clone(), create));
                     set_targets.push(p.target.clone());
                 }
                 group.push(d);
@@ -344,26 +346,12 @@ impl<B: BusApi> Bridge<B> {
                         let file = self.roles.read_task(&dir);
                         let start = file
                             .as_ref()
-                            .and_then(hgl_ai_bus::DeliveryStamp::checkout)
+                            .and_then(|f| hgl_ai_bus::DeliveryStamp::checkout(f, stream))
                             .max(creator)
                             .max(handoff);
-                        let file_assign = (!*review)
-                            .then(|| {
-                                file.as_ref().and_then(|f| {
-                                    if f.notes_stream.unwrap_or_default() != stream {
-                                        return None;
-                                    }
-                                    f.assign_seq
-                                        .or_else(|| {
-                                            f.handoff_seq.is_none().then_some(f.seq).flatten()
-                                        })
-                                        .filter(|a| {
-                                            f.assign_done_stream != f.notes_stream
-                                                || f.assign_done_seq < Some(*a)
-                                        })
-                                })
-                            })
-                            .flatten();
+                        let file_assign = file
+                            .as_ref()
+                            .and_then(|f| f.unfinished_assign(notes_stream));
                         (start, file_assign.max(group_assign))
                     }
                     _ => (
@@ -380,15 +368,19 @@ impl<B: BusApi> Bridge<B> {
                 seat.cfg.headless
                     && d.note().kind == Kind::Tick
                     && d.note().sender == Seat::console()
+                    && d.stamp().stream_created == st.release.state.notes_stream.unwrap_or_default()
             })
-            .map(|d| d.seq())
+            .map(|d| d.stamp())
             .max();
-        let tick_notes: Vec<_> = tick
-            .into_iter()
-            .flat_map(|seq| st.tick_batch.range(..seq))
+        let held = tick.into_iter().flat_map(|tick| {
+            st.tick_batch
+                .range(..tick.seq)
+                .filter(move |(_, d)| d.stamp().stream_created == tick.stream_created)
+        });
+        let tick_batch: Vec<_> = held.clone().map(|(_, d)| d.stamp()).collect();
+        let tick_notes: Vec<_> = held
             .map(|(_, d)| (d.seq(), d.delivered(), d.note().clone()))
             .collect();
-        let tick_seqs: Vec<u64> = tick_notes.iter().map(|(seq, _, _)| *seq).collect();
         let notes = group
             .iter()
             .map(|d| (d.seq(), d.delivered(), d.note().clone()))
@@ -396,7 +388,7 @@ impl<B: BusApi> Bridge<B> {
         let resolved_receipts: HashMap<u64, hgl_ai_proto::build::Summary> = group
             .iter()
             .map(|d| d.seq())
-            .chain(tick_seqs.iter().copied())
+            .chain(tick_batch.iter().map(|s| s.seq))
             .filter_map(|seq| {
                 st.resolved_receipts
                     .get(&seq)
@@ -425,7 +417,7 @@ impl<B: BusApi> Bridge<B> {
             })
         });
         let job = turn::Job {
-            notes_stream: (stream > 0).then_some(stream),
+            notes_stream,
             seat: seat.clone(),
             turn_id: turn_id.clone(),
             target: target.clone(),
@@ -448,11 +440,14 @@ impl<B: BusApi> Bridge<B> {
         drop(lost);
         drop(state);
         Some(Running {
-            tick_seqs,
+            tick_batch,
             turn_id,
             target,
             start,
-            assign,
+            assign: assign.map(|seq| hgl_ai_bus::DeliveryStamp {
+                stream_created: stream,
+                seq,
+            }),
             deliveries: Arc::new(Mutex::new(group)),
             stop: stop_tx,
             soft_limit_replies: soft_limit_tx,
@@ -601,10 +596,10 @@ impl<B: BusApi> Bridge<B> {
                 }
                 // Complete the batch before acknowledging the tick. A crash or a
                 // lost ack leaves the remaining originals and their tick replayable.
-                let complete = self.settle_tick_batch(seat, st, &r.tick_seqs, &ds).await;
+                let complete = self.settle_tick_batch(seat, st, &r.tick_batch, &ds).await;
                 if complete {
-                    for &seq in &r.tick_seqs {
-                        if let Some(resolved) = st.resolved_receipts.remove(&seq)
+                    for stamp in &r.tick_batch {
+                        if let Some(resolved) = st.resolved_receipts.remove(&stamp.seq)
                             && let Some(key) = resolved.dedup_key
                         {
                             st.record_completed_completion(key);
@@ -615,6 +610,12 @@ impl<B: BusApi> Bridge<B> {
                 // drops them.
                 let mut done = Vec::new();
                 for d in &ds {
+                    if seat.cfg.headless
+                        && d.stamp().stream_created
+                            != st.release.state.notes_stream.unwrap_or_default()
+                    {
+                        continue;
+                    }
                     if !complete && d.note().kind == Kind::Tick {
                         let _ = d.nak(self.opts.nak_delay).await;
                     } else {

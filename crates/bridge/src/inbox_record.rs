@@ -436,9 +436,24 @@ impl<D: DeliveryApi> SeatState<D> {
             false
         });
         state.notes_stream = Some(stream);
+        self.retire_old_handles(stream);
+        true
+    }
+
+    fn retire_old_handles(&mut self, stream: i128) {
         self.releasing
             .retain(|r| r.delivery.stamp().stream_created >= stream);
-        true
+        self.pending
+            .retain(|d| d.note().kind != Kind::Tick || d.stamp().stream_created >= stream);
+        self.tick_batch.retain(|seq, d| {
+            if d.stamp().stream_created >= stream {
+                return true;
+            }
+            self.watch.settling.remove(seq);
+            self.watch.adopted_owed.remove(seq);
+            self.resolved_receipts.remove(seq);
+            false
+        });
     }
 
     /// The watchdog record as the loop's state stands. Deliveries whose release decision
@@ -814,7 +829,11 @@ impl<B: BusApi> Bridge<B> {
             }
             let stream = st.release.state.notes_stream.max(remote.notes_stream);
             st.release.state = remote.clone();
-            st.observe_release_stream(stream.unwrap_or_default());
+            if stream == remote.notes_stream {
+                st.retire_old_handles(stream.unwrap_or_default());
+            } else {
+                st.observe_release_stream(stream.unwrap_or_default());
+            }
             st.release.revision = remote_rev;
             for item in &mut st.releasing {
                 if !item.persisted
@@ -1882,7 +1901,7 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
-    /// Acknowledge a tick's batch, `tick_seqs` from `tick_batch`, after the record moves
+    /// Acknowledge only the deliveries selected when the tick started, after the record moves
     /// it from held to settling under the tick's time. Without that write nothing is
     /// acknowledged and the batch stays held. An ack left unconfirmed stays settling (it
     /// may have been accepted) and is tried again with the next tick. Whether every
@@ -1891,38 +1910,54 @@ impl<B: BusApi> Bridge<B> {
         &self,
         seat: &Arc<SeatRt>,
         st: &mut SeatState<B::Delivery>,
-        tick_seqs: &[u64],
+        batch: &[DeliveryStamp],
         ds: &[Arc<B::Delivery>],
     ) -> bool {
-        if tick_seqs.is_empty() {
+        let Some(first) = batch.first() else {
             return true;
+        };
+        let stream = first.stream_created;
+        if stream != st.release.state.notes_stream.unwrap_or_default()
+            || batch
+                .iter()
+                .any(|s| st.tick_batch.get(&s.seq).is_none_or(|d| d.stamp() != *s))
+        {
+            return false;
         }
         let since = ds
             .iter()
-            .filter(|d| d.note().kind == Kind::Tick)
+            .filter(|d| d.note().kind == Kind::Tick && d.stamp().stream_created == stream)
             .map(|d| d.published_at())
             .max()
             .unwrap_or_else(Utc::now);
-        let before: BTreeMap<u64, DateTime<Utc>> = tick_seqs
+        let before: BTreeMap<u64, DateTime<Utc>> = batch
             .iter()
-            .filter_map(|s| st.watch.settling.get(s).map(|at| (*s, *at)))
+            .filter_map(|s| st.watch.settling.get(&s.seq).map(|at| (s.seq, *at)))
             .collect();
-        for seq in tick_seqs {
-            st.watch.settling.entry(*seq).or_insert(since);
+        for s in batch {
+            st.watch.settling.entry(s.seq).or_insert(since);
         }
         if self.sync_watch_record(seat.name(), st).await.is_err() {
-            for seq in tick_seqs {
-                st.watch.settling.remove(seq);
+            for s in batch {
+                st.watch.settling.remove(&s.seq);
             }
             st.watch.settling.extend(before);
             return false;
         }
         let mut complete = true;
         let mut acked_any = false;
-        for seq in tick_seqs {
-            if st.tick_batch[seq].ack().await.is_ok() {
-                st.watch.confirmed(st.tick_batch[seq].stamp());
-                st.tick_batch.remove(seq);
+        // A replacement can exist before the seat has received its first
+        // delivery. An old ACK subject can still reach the new consumer.
+        for s in batch {
+            let Ok(current) = self.bus.inbox_stream(seat.name()).await else {
+                return false;
+            };
+            if !st.observe_release_stream(current) || current != s.stream_created {
+                return false;
+            }
+            if st.tick_batch[&s.seq].ack().await.is_ok() {
+                st.watch.confirmed(*s);
+                st.tick_batch.remove(&s.seq);
                 acked_any = true;
             } else {
                 complete = false;

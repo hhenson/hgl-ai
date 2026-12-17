@@ -554,11 +554,11 @@ impl<B: BusApi> Bridge<B> {
                     task: task.clone(),
                     review: false,
                 })
-            && live(r.start.map(|s| s.seq).max(r.assign))
+            && live(r.start.max(r.assign).map(|s| s.seq))
         {
             // The same assignment in a running turn (or interrupted in this tree
             // while a follow-up runs ahead of its replay) must wait, not drop.
-            if r.start == Some(delivery) || r.assign == Some(seq) {
+            if r.start == Some(delivery) || r.assign == Some(delivery) {
                 return Err(BridgeError::Invalid("assignment tree in use".into()));
             }
             return Ok(Some(format!(
@@ -987,7 +987,7 @@ impl<B: BusApi> Bridge<B> {
                     .roles
                     .read_removal(&dir)
                     .as_ref()
-                    .and_then(hgl_ai_bus::DeliveryStamp::checkout);
+                    .and_then(|f| hgl_ai_bus::DeliveryStamp::checkout(f, stamp.stream_created));
                 if !ends(start) {
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, ?start, %target, "a tree made after this end; left alone");
                     continue;
@@ -1344,7 +1344,7 @@ impl<B: BusApi> Bridge<B> {
                     || file.as_ref().is_some_and(|f| {
                         // A tree a newer assignment reused keeps its own `seq`; its newer
                         // handoff or completed assign proves it (hgl-ai#872).
-                        hgl_ai_bus::DeliveryStamp::checkout(f)
+                        hgl_ai_bus::DeliveryStamp::checkout(f, o.stamp().stream_created)
                             .is_some_and(|start| start >= o.stamp())
                     })
                 {

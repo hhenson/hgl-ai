@@ -113,6 +113,19 @@ impl TaskFile {
         }
     }
 
+    /// An interrupted assignment can replay while a follow-up is using the
+    /// checkout. A legacy checkout has no stream to rule out that replay.
+    pub fn unfinished_assign(&self, stream: Option<i128>) -> Option<u64> {
+        if self.review || (self.notes_stream.is_some() && self.notes_stream != stream) {
+            return None;
+        }
+        self.assign_seq
+            .or_else(|| self.handoff_seq.is_none().then_some(self.seq).flatten())
+            .filter(|seq| {
+                self.assign_done_stream != self.notes_stream || self.assign_done_seq < Some(*seq)
+            })
+    }
+
     /// Highest stream sequence of an assignment or handoff recorded on this tree.
     pub fn effective_seq(&self) -> Option<u64> {
         if self.notes_stream.is_some() {

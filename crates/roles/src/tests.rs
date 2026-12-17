@@ -327,6 +327,29 @@ fn harness() -> H {
 }
 
 impl H {
+    /// Keep the first scripted turn running until the test writes a line.
+    #[cfg(feature = "integration-tests")]
+    fn gate_first_turn(
+        &self,
+    ) -> (
+        hgl_ai_test_hub::signal::Signal,
+        hgl_ai_test_hub::signal::Gate,
+    ) {
+        let path = self.calls.join("first-turn.fifo");
+        let started = hgl_ai_test_hub::signal::Signal::new(&self.calls.join("first-turn.started"));
+        let gate = hgl_ai_test_hub::signal::Gate::new(&path);
+        self.script(
+            "codex",
+            &format!(
+                "if [ \"$n\" = 1 ]; then echo ready > '{}'; read -r _ < '{}'; fi\ncat '{}'",
+                self.calls.join("first-turn.started").display(),
+                path.display(),
+                fixture("codex-ok.jsonl")
+            ),
+        );
+        (started, gate)
+    }
+
     /// A fake CLI: records its args, cwd, environment and stdin, then runs `body` (with
     /// `$n` its call number).
     fn script(&self, rt: &str, body: &str) {

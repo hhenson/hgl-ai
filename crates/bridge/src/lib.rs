@@ -513,7 +513,7 @@ struct FailedReport<D> {
 
 /// A turn in flight in a seat loop.
 struct Running<D> {
-    tick_seqs: Vec<u64>,
+    tick_batch: Vec<hgl_ai_bus::DeliveryStamp>,
     turn_id: String,
     target: Target,
     /// The highest stream sequence of this tree's work (`task.json` `effective_seq`, or
@@ -522,7 +522,7 @@ struct Running<D> {
     /// Unfinished `assign` stream sequence of this implementor turn (from `task.json`
     /// `assign_seq`/`seq` ahead of `assign_done_seq`, or the turn's own `assign` note);
     /// `None` when no assignment replay may defer on it.
-    assign: Option<u64>,
+    assign: Option<hgl_ai_bus::DeliveryStamp>,
     deliveries: Arc<Mutex<Vec<Arc<D>>>>,
     stop: watch::Sender<Stop>,
     soft_limit_replies: mpsc::UnboundedSender<hgl_ai_proto::SoftLimitAnswer>,

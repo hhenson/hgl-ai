@@ -1761,8 +1761,9 @@ async fn a_review_set_runs_one_turn_with_a_review_tree_for_each_member() {
     let (tx, j) = h.start(&["r1"]);
     let notes = set_reviews(&[(5, &a_head), (6, &b_head)]);
     // The second member's note first: the turn still runs in the first listed member's tree.
-    let b = h.bus.push("r1", notes[1].clone());
-    let a = h.bus.push("r1", notes[0].clone());
+    let (a, b) = (41, 40);
+    h.bus.deliver_in_stream("r1", 20, b, 1, notes[1].clone());
+    h.bus.deliver_in_stream("r1", 30, a, 1, notes[0].clone());
     eventually("both acked", || {
         h.bus.events(a) == [Ev::Ack] && h.bus.events(b) == [Ev::Ack]
     })
@@ -1794,9 +1795,19 @@ async fn a_review_set_runs_one_turn_with_a_review_tree_for_each_member() {
     let other = hgl_ai_tree::read_task(&second).unwrap();
     assert!(other.review);
     assert_eq!(other.head.as_deref(), Some(b_head.as_str()));
+    assert_eq!((task.notes_stream, task.seq), (Some(30), Some(a)));
+    assert_eq!((other.notes_stream, other.seq), (Some(20), Some(b)));
     let trees = h.bus.trees();
     assert!(trees.contains_key("build-1.r1.demo-5-review"));
     assert!(trees.contains_key("build-1.r1.demo-6-review"));
+    let end = note(Kind::Closed, "r1", 6, "closed");
+    h.bus.deliver_in_stream("r1", 10, 50, 2, end.clone());
+    assert_eq!(h.bus.wait_settled(50).await, [Ev::Ack]);
+    assert!(second.exists());
+    h.bus.deliver_in_stream("r1", 20, 51, 1, end);
+    assert_eq!(h.bus.wait_settled(51).await, [Ev::Ack]);
+    assert!(!second.exists());
+    assert!(first.exists());
     stop(tx, j).await;
 }
 

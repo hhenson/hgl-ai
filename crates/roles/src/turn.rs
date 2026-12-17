@@ -580,7 +580,7 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
             dirs.push(dir);
         }
         let mut made = Vec::with_capacity(job.set_trees.len());
-        for ((seq, task, create), dir) in job.set_trees.iter().zip(&dirs) {
+        for ((stamp, task, create), dir) in job.set_trees.iter().zip(&dirs) {
             if dir.join(TASK_FILE).exists() {
                 clear_review(self.host, self.bus, self.trees, seat, task, dir)
                     .await
@@ -592,9 +592,13 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                     .map_err(Outcome::PrepFailed)?;
             }
             let trees = self.trees.clone();
-            let (s, t, c, seq) = (seat.clone(), task.clone(), create.clone(), *seq);
+            let (s, t, c) = (seat.clone(), task.clone(), create.clone());
+            let position = (
+                (stamp.stream_created > 0).then_some(stamp.stream_created),
+                stamp.seq,
+            );
             let created = tokio::task::spawn_blocking(move || {
-                trees.create_for_checked(&s, &t, &c, (None, seq), &|| None, &|_| Ok(true))
+                trees.create_for_checked(&s, &t, &c, position, &|| None, &|_| Ok(true))
             })
             .await
             .map_err(|e| Outcome::PrepFailed(e.to_string()))?
@@ -975,7 +979,9 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                 .filter(|n| (job.notes_stream, Some(*n)) > (f.notes_stream, f.handoff_seq));
             if let Some(n) = handoff {
                 if f.notes_stream != job.notes_stream {
-                    f.assign_seq = None;
+                    // Only a legacy, unfinished assignment can precede the
+                    // first stamped Sendback. A known older stream cannot.
+                    f.assign_seq = f.unfinished_assign(job.notes_stream).filter(|a| *a < n);
                 }
                 f.notes_stream = job.notes_stream;
                 f.handoff_seq = Some(n);
