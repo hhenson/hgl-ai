@@ -470,8 +470,8 @@ pub struct ReviewThread {
     pub id: String,
     pub resolved: bool,
     pub first_comment: Option<ReviewThreadComment>,
-    /// What this read covered, opaque: on Forgejo the newest comment read other than the
-    /// provider's own replies. A resolve takes it back
+    /// Opaque provider version. Forgejo binds comment content (excluding
+    /// its own replies) and the observed publication. A resolve takes it back
     /// ([`ForgeWrite::resolve_review_thread_as_read`]) so it closes no comment read after it.
     /// `None` where the forge keeps resolution itself.
     pub seen: Option<String>,
@@ -1897,6 +1897,14 @@ impl<'a, G> Adapter<'a, G> {
         match (self, hub) {
             (Self::Forgejo(f), Some(hub)) => Self::Forgejo(f.with_findings(hub)),
             (adapter, _) => adapter,
+        }
+    }
+
+    /// Read through the hub without opening records as a side effect of inspection.
+    pub fn with_existing_findings(self, hub: &'a Bus) -> Self {
+        match self {
+            Self::Forgejo(f) => Self::Forgejo(f.with_existing_findings(hub)),
+            other => other,
         }
     }
 

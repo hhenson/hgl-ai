@@ -287,6 +287,32 @@ require Git's clean automatic merge. Only a typed architect receipt can carry a
 sign-off, and the file changes and objects must be identical.
 The build verdicts still apply to the exact merge tree.
 
+#### Forgejo review threads
+
+In the configured controller's inbox turn, run
+`hgl-ai thread resolve REPO PR THREAD HEAD --body-file FILE`. Use the starter
+comment number, full commit ID and a disposition (`-` reads standard input).
+The bridge authenticates the turn and uses its configured forge profile and an
+isolated hub credential bound to that controller's seat. The turn supplies no
+identity or finding revision. The bridge needs the writer credential beside its configuration
+and keeps its ordinary seat and inbox release credentials separate. The disposition
+may contain up to 32,663 bytes, leaving room in the 32 KiB reply for attribution
+and the retry marker. The proposal stays open until the resolver verifies the
+head, conversation and hub revision. Land and retries count a new disposition
+only at its verified head while the reply remains intact. A push, a new or
+edited question, or a deleted or edited disposition reopens the finding.
+Existing records from before this change retain their coverage.
+
+Exit 0 means resolved or already resolved. Exit 3 reports a refusal or an
+indeterminate result. With
+`--json`, `stale_head` precedes the disposition, `head_moved_after_write` names
+the write made and `finding_changed` requires a fresh review of the thread.
+For `finding_changed` and `indeterminate`, `reply_acknowledged` records whether
+the resolver can confirm the disposition. A lost answer can leave a posted
+reply. Check the thread and head before retrying. The writes are non-atomic.
+Check the findings line of `hgl-ai land check REPO PR HEAD`
+independently of receipts and builds.
+
 #### Ordered tasks
 
 Use the controller or console hub credential to register a sequence on an open Forgejo

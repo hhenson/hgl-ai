@@ -798,13 +798,13 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         Ok(ThreadResolution::Resolved)
     }
 
-    async fn reply_to_review_thread(
+    async fn reply_to_review_thread_as_read(
         &self,
         repo: &str,
         number: u64,
         expected_head: &str,
         thread: &str,
-        body: &str,
+        reply: crate::forge::write::ReviewReply<'_>,
         fence: &Fence<'_>,
     ) -> Result<ThreadReply> {
         input_head(expected_head)?;
@@ -827,7 +827,7 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
                     "repos/{}/pulls/{number}/comments/{comment}/replies",
                     self.full(repo)
                 ),
-                &json!({"body": body}),
+                &json!({"body": reply.body}),
             )
             .await?;
         self.check_thread_head_after(repo, number, expected_head, "reply_to_review_thread")

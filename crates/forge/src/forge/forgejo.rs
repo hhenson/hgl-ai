@@ -667,7 +667,7 @@ struct Conversation {
 impl Conversation {
     /// The first comment after `covered`, and its author when every comment after `covered`
     /// is by one identity (one login and one seat named on the first line); `None` otherwise.
-    fn opened_after(&self, covered: u64, own: &[u64]) -> (&Value, Option<String>) {
+    fn opened_after(&self, covered: u64, own: &BTreeSet<u64>) -> (&Value, Option<String>) {
         let later: Vec<&Value> = self
             .comments
             .iter()
@@ -705,11 +705,11 @@ impl Conversation {
 
     /// This provider's own replies in the conversation: those the record lists, and one
     /// carrying the marker of the record's pending claim (posted, not yet settled).
-    pub(super) fn own_replies(&self, record: Option<&findings::FindingRecord>) -> Vec<u64> {
+    fn own_replies(&self, record: Option<&findings::FindingRecord>) -> BTreeSet<u64> {
         let Some(record) = record else {
-            return Vec::new();
+            return BTreeSet::new();
         };
-        let mut own = record.replies.clone();
+        let mut own: BTreeSet<_> = record.replies.iter().copied().collect();
         if let Some(p) = &record.pending {
             let marker = findings::reply_marker(record, &p.head, &p.reply);
             own.extend(
@@ -724,13 +724,62 @@ impl Conversation {
     }
 
     /// The newest comment's ID that is not one of `own` (this provider's replies).
-    fn newest_other(&self, own: &[u64]) -> u64 {
+    fn newest_other(&self, own: &BTreeSet<u64>) -> u64 {
         self.comments
             .iter()
             .filter_map(|c| c.get("id").and_then(Value::as_u64))
             .filter(|id| !own.contains(id))
             .max()
             .unwrap_or(self.id)
+    }
+
+    /// Comments are in ID order. Hash the covered prefix independently of
+    /// subsequent appends so edits to earlier questions cannot pass as new ones.
+    fn version(&self, own: &BTreeSet<u64>, through: u64) -> String {
+        use sha2::Digest as _;
+        let mut hash = sha2::Sha256::new();
+        for comment in &self.comments {
+            let id = comment["id"].as_u64().expect("validated comment id");
+            if id <= through && !own.contains(&id) {
+                let fields = (
+                    id,
+                    &comment["user"]["login"],
+                    &comment["body"],
+                    &comment["updated_at"],
+                    &comment["original_commit_id"],
+                );
+                hash.update(serde_json::to_vec(&fields).expect("JSON comment fields"));
+            }
+        }
+        hex::encode(&hash.finalize()[..16])
+    }
+
+    fn has_disposition(&self, disposition: Option<&findings::Disposition>) -> bool {
+        disposition.is_none_or(|d| {
+            self.comments.iter().any(|c| {
+                c["id"].as_u64() == Some(d.id)
+                    && c["body"]
+                        .as_str()
+                        .is_some_and(|body| findings::reply_digest(body) == d.digest)
+            })
+        })
+    }
+
+    fn read(
+        &self,
+        record: Option<&findings::FindingRecord>,
+        own: &BTreeSet<u64>,
+    ) -> findings::Read {
+        findings::Read {
+            version: self.version(own, u64::MAX),
+            publication: record.and_then(|r| r.publication.as_ref()).map(|p| {
+                (
+                    p.attempt.clone(),
+                    self.has_disposition(p.disposition.as_ref()),
+                )
+            }),
+            receipt: None,
+        }
     }
 }
 
@@ -742,6 +791,7 @@ pub struct ForgejoForge<'a> {
     /// FORGE-5's finding records; without them every thread reads unresolved and none
     /// can be resolved.
     findings: Option<&'a dyn findings::FindingStore>,
+    open_on_read: bool,
     /// Unix seconds now, by this host's clock (scripted in tests): the age of a reply claim.
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// The lander's credential file, read when a landing needs it (FORGE-4).
@@ -793,6 +843,7 @@ impl<'a> ForgejoForge<'a> {
             resolved,
             token,
             findings: None,
+            open_on_read: true,
             clock: Arc::new(system_now),
             landing_token_file: credential.landing_token_file.clone(),
             landing_mirror: None,
@@ -812,6 +863,13 @@ impl<'a> ForgejoForge<'a> {
     pub fn with_findings(mut self, store: &'a dyn findings::FindingStore) -> Self {
         self.findings = Some(store);
         self
+    }
+
+    /// Inspect findings without creating records (authorization and read-only checks).
+    /// An authorized reply or closure can still open its own record.
+    pub fn with_existing_findings(mut self, store: &'a dyn findings::FindingStore) -> Self {
+        self.open_on_read = false;
+        self.with_findings(store)
     }
 
     /// Whether FORGE-5's records are kept (in the hub).
@@ -2031,7 +2089,12 @@ impl<'a> ForgejoForge<'a> {
         let Some(store) = self.findings else {
             return Ok(None);
         };
-        findings::seen(store, &self.thread_key(repo, number, c.id)).await
+        let key = self.thread_key(repo, number, c.id);
+        if self.open_on_read {
+            findings::seen(store, &key).await
+        } else {
+            Ok(findings::read(store, &key).await?.map(|(r, _)| r))
+        }
     }
 
     /// The commit `sha`, or `None` when absent; a reply naming another commit is an error.
@@ -2386,6 +2449,8 @@ impl Forge for ForgejoForge<'_> {
     }
 
     async fn review_threads(&self, repo: &str, number: u64) -> Result<Vec<ReviewThread>> {
+        use findings::Coverage;
+
         let conversations = self.conversations(repo, number).await?;
         let pr_url = format!(
             "{}/{}/pulls/{number}/files",
@@ -2393,31 +2458,29 @@ impl Forge for ForgejoForge<'_> {
             self.full(repo)
         );
         let mut out = Vec::with_capacity(conversations.len());
+        let mut current_head = None;
         for c in &conversations {
             // FORGE-5: the provider's record, never the forge's `resolver`.
             let record = self.thread_record(repo, number, c).await?;
-            let own = c.own_replies(record.as_ref());
-            let own = own.as_slice();
+            let own = &c.own_replies(record.as_ref());
             let newest = c.newest_other(own);
-            let resolved = record.as_ref().is_some_and(|r| r.covers(newest));
-            // A thread a closure covered and a later comment opened again is opened by the
-            // comments after the closure: their author, when they share one, else nobody (so
-            // only the owner or the controller may close it).
-            let reopened = record
-                .as_ref()
-                .and_then(|r| r.resolved.as_ref())
-                .filter(|_| !resolved)
-                .map(|r| r.covered);
-            let (first, author) = match reopened {
-                None => (&c.first, str_at(&c.first, "/user/login")),
-                Some(covered) => c.opened_after(covered, own),
+            // A publication can affect the opener even when it cannot cover
+            // the newest comment. Read the live head once for this PR.
+            if current_head.is_none() && record.as_ref().is_some_and(|r| r.publication.is_some()) {
+                current_head = Some(self.head_now(repo, number).await?);
+            }
+            let coverage = record.as_ref().map_or(Coverage::Open { after: None }, |r| {
+                r.coverage_at(newest, current_head.as_deref(), c, own)
+            });
+            let (first, author) = match coverage {
+                Coverage::Open { after: Some(id) } => c.opened_after(id, own),
+                _ => (&c.first, str_at(&c.first, "/user/login")),
             };
             out.push(ReviewThread {
-                // The starter comment names the thread, stably across reads; the newest other
-                // comment is what this read saw, which a resolve takes back and covers no further.
+                // The starter names the thread. The read binds all outstanding content.
                 id: c.id.to_string(),
-                seen: Some(newest.to_string()),
-                resolved,
+                seen: Some(c.read(record.as_ref(), own).encode()?),
+                resolved: matches!(coverage, Coverage::Resolved),
                 first_comment: Some(ReviewThreadComment {
                     author,
                     author_is_bot: false,
