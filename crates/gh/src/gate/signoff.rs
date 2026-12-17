@@ -48,6 +48,7 @@ pub(super) struct ReviewExclusions {
 
 pub(super) struct Answer<'a> {
     pub seq: u64,
+    pub owner_approval: Option<u64>,
     pub family: Family,
     pub main: &'a str,
     pub published_at: Option<i64>,
@@ -59,6 +60,7 @@ fn approved_before(
     reviews: &[PullReview],
     target: &LandingTarget,
     published_at: Option<i64>,
+    observed: Option<u64>,
 ) -> bool {
     let Some(cutoff) = published_at else {
         return false;
@@ -69,7 +71,7 @@ fn approved_before(
     let mut blocked = None;
     for review in reviews {
         let published = review.publication_second();
-        if merge::approved_at(review, target, cutoff) {
+        if merge::approved_at(review, target, cutoff, observed) {
             // A repeat with uncertain timing cannot invalidate a proven approval.
             approved = approved.max(published.filter(|at| *at < cutoff));
         } else {
@@ -157,7 +159,7 @@ pub(super) async fn review_exclusions<'a>(
             };
             let approved = match &answer {
                 None => reviews.first().is_some_and(|r| merge::approved(r, &target)),
-                Some(a) => approved_before(reviews, &target, a.published_at),
+                Some(a) => approved_before(reviews, &target, a.published_at, a.owner_approval),
             };
             if approved {
                 continue;
@@ -448,6 +450,7 @@ mod tests {
         use crate::forge::ReviewState;
         let approval = PullReview {
             id: 1,
+            updated_at: Some(1),
             dismissal: None,
             published_at: Some("1970-01-01T01:00:01+01:00".into()),
             author: "o".into(),
@@ -457,9 +460,9 @@ mod tests {
         };
         let target = LandingTarget::from_full("o/r", 7, &"a".repeat(40)).unwrap();
         let mut reviews = vec![approval.clone()];
-        assert!(approved_before(&reviews, &target, Some(2)));
-        assert!(!approved_before(&reviews, &target, Some(1)));
-        assert!(!approved_before(&reviews, &target, None));
+        assert!(approved_before(&reviews, &target, Some(2), None));
+        assert!(!approved_before(&reviews, &target, Some(1), None));
+        assert!(!approved_before(&reviews, &target, None, None));
         reviews.insert(
             0,
             PullReview {
@@ -469,23 +472,23 @@ mod tests {
                 ..approval
             },
         );
-        assert!(approved_before(&reviews, &target, Some(2)));
-        assert!(!approved_before(&reviews, &target, Some(3)));
-        assert!(!approved_before(&reviews, &target, Some(4)));
+        assert!(approved_before(&reviews, &target, Some(2), None));
+        assert!(!approved_before(&reviews, &target, Some(3), None));
+        assert!(!approved_before(&reviews, &target, Some(4), None));
         // The review with the lower ID was drafted first. Its later
         // publication decides, and conflicting same-second events do not.
         reviews[1].published_at = Some("1970-01-01T00:00:03Z".into());
-        assert!(!approved_before(&reviews, &target, Some(5)));
+        assert!(!approved_before(&reviews, &target, Some(5), None));
         reviews[1].published_at = Some("1970-01-01T00:00:04Z".into());
-        assert!(approved_before(&reviews, &target, Some(5)));
+        assert!(approved_before(&reviews, &target, Some(5), None));
         reviews[1].published_at = Some("1970-01-01T00:00:01Z".into());
         reviews[0].state = ReviewState::Approved;
-        assert!(approved_before(&reviews, &target, Some(3)));
+        assert!(approved_before(&reviews, &target, Some(3), None));
         reviews[0].commit = Some("b".repeat(40));
-        assert!(!approved_before(&reviews, &target, Some(3)));
+        assert!(!approved_before(&reviews, &target, Some(3), None));
         for unknown in [None, Some("bad".into())] {
             reviews[0].published_at = unknown;
-            assert!(!approved_before(&reviews, &target, Some(4)));
+            assert!(!approved_before(&reviews, &target, Some(4), None));
         }
     }
 
@@ -496,6 +499,7 @@ mod tests {
         for state in [ReviewState::Approved, ReviewState::Dismissed] {
             let mut history = [PullReview {
                 id: 1,
+                updated_at: Some(4),
                 published_at: Some("1970-01-01T00:00:01Z".into()),
                 author: target.owner.clone(),
                 state,
@@ -510,11 +514,12 @@ mod tests {
                 merge::approved(&history[0], &target),
                 state == ReviewState::Approved
             );
-            assert!(approved_before(&history, &target, Some(2)));
-            assert!(!approved_before(&history, &target, Some(3)));
-            assert!(!approved_before(&history, &target, Some(4)));
+            assert!(approved_before(&history, &target, Some(2), Some(1)));
+            assert!(!approved_before(&history, &target, Some(3), Some(1)));
+            assert!(!approved_before(&history, &target, Some(4), Some(1)));
             history[0].dismissal.as_mut().unwrap().first_at = None;
-            assert!(!approved_before(&history, &target, Some(2)));
+            assert!(!approved_before(&history, &target, Some(2), None));
+            assert!(!approved_before(&history, &target, Some(2), Some(2)));
         }
     }
 

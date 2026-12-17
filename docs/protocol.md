@@ -951,7 +951,10 @@ standing Ready while it is retained.
 
   The bridge signs `receipt_checkout` with the selected member's Notes stream
   creation time in nanoseconds (`stream`), request sequence, checkout ref and
-  resolved commit. Match these to the current stream, assignment,
+  resolved commit. For a clean in a Forgejo repository with the owner bar,
+  the bridge also records the ID of the live exact-head owner approval it
+  observes at issuance, when available, in `receipt_checkout.owner_approval`.
+  The draft cannot supply this field. Match the checkout to the current stream, assignment,
   reviewer, repo, PR, head and receipt `main`. Reassignment invalidates an
   old turn. Under #2335 a signed statement predating checkout stamps can
   establish completion for a unique full assignment. Check any identity and
@@ -1642,13 +1645,20 @@ second. On Forgejo, match a unique PR timeline review event to the
 review ID and owner. Use its creation time because `submitted_at` can
 date a pending draft. Missing or ambiguous publication evidence cannot
 establish prior approval. Forgejo can silently dismiss earlier decisions
-when the same owner approves or requests changes again. A later published
-decision bounds that earlier approval. A dismissal can also include every
+when the same owner approves or requests changes again. Deletion removes
+the intervening review and its timeline entry. A surviving repeat cannot
+date the first dismissal. Credit a now-dismissed approval only when the
+authenticated assigned checkout also records that exact approval ID.
+Without that observation, the approval must still be active and the
+last update of the visible decision must predate the clean. An update
+timestamp cannot establish when a dismissal first took effect.
+A dismissal can also include every
 active review by that owner, even newer ones. The timeline omits the scope
 and any restoration time. End historical credit at the first possible
-interruption, including that second. A dismissed approval with no dated
-transition gets no credit. A fresh approval starts a new interval.
-The live gate still uses the latest decisive owner review.
+recorded interruption, including that second. An undated dismissal event
+leaves the order unproven. A fresh approval starts a new interval.
+The observation affects only historical resolution. Turn completion
+remains independent and the live gate still uses the latest decisive owner review.
 The train checks renewal before merge prediction for
 every admitted head. Expired coverage after a resolved objection keeps
 the car waiting for review. A later unresolved finding still removes it.

@@ -77,6 +77,10 @@ pub type AssignmentPublisher =
 #[derive(Clone, Copy)]
 pub struct NotePublishers {
     pub assign: AssignmentPublisher,
+    pub owner_approval: for<'a> fn(
+        &'a hgl_ai_config::Config,
+        &'a Note,
+    ) -> futures::future::BoxFuture<'a, Option<u64>>,
     pub route_review: fn(&hgl_ai_config::Github, &mut Note) -> Result<(), String>,
     pub stage_review:
         fn(Seat, PrRecipe) -> futures::future::BoxFuture<'static, Result<u64, String>>,
@@ -180,6 +184,7 @@ impl TurnContext {
                         && let (Some(request), Some(main)) = (task.seq, &task.main)
                     {
                         note.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+                            owner_approval: None,
                             stream: task.stamp.as_ref().and_then(|stamp| stamp.stream.clone()),
                             request,
                             base: task.base.clone(),
@@ -265,6 +270,17 @@ impl TurnContext {
                 .ok_or("no Land check configured")?
                 .check(&note)
                 .await?;
+        }
+        if note.receipt_checkout.is_some()
+            && let Some((cfg, policy)) = publishers
+            && let Some(id) = (policy.owner_approval)(cfg, &note).await
+            && let Some(checkout) = &mut note.receipt_checkout
+        {
+            checkout.owner_approval = Some(id);
+            // Optional evidence must never prevent an otherwise valid receipt.
+            if hgl_ai_bus::check_note(&note).is_err() {
+                note.receipt_checkout.as_mut().unwrap().owner_approval = None;
+            }
         }
         let receipt = if note.kind == Kind::Assign
             && let Some(hub) = bus.jetstream_hub()
@@ -752,6 +768,7 @@ mod tests {
         );
         let bus = FakeBus::default();
         let policy = NotePublishers {
+            owner_approval: |_, _| unreachable!(),
             assign: |_, _, _, _| unreachable!(),
             route_review: |_, _| unreachable!(),
             stage_review: |sender, request| {
@@ -833,6 +850,7 @@ mod tests {
     async fn the_endpoint_checks_direct_receipts_and_inbox_readys_before_publication() {
         let cfg = hgl_ai_config::Config::new("test");
         let policy = NotePublishers {
+            owner_approval: |_, _| unreachable!(),
             assign: |_, _, _, _| unreachable!(),
             stage_review: |_, _| unreachable!(),
             route_review: |_, note| {
@@ -1427,6 +1445,7 @@ mod tests {
         assert_eq!(
             sent.note.receipt_checkout,
             Some(Box::new(hgl_ai_proto::ReviewCheckout {
+                owner_approval: None,
                 stream: Some("17001".into()),
                 request: 42,
                 base: "origin/topic".into(),
@@ -1435,6 +1454,32 @@ mod tests {
         );
         assert_eq!(sent.note.head, Some("e".repeat(40)));
         assert_eq!(sent.main, Some("b".repeat(40)));
+        let cfg = hgl_ai_config::Config::new("test");
+        let policy = NotePublishers {
+            assign: |_, _, _, _| unreachable!(),
+            stage_review: |_, _| unreachable!(),
+            route_review: |_, _| Ok(()),
+            owner_approval: |_, note| {
+                Box::pin(async move {
+                    assert_eq!(note.issue, 2);
+                    assert_eq!(note.head, Some("e".repeat(40)));
+                    assert_eq!(note.receipt_checkout.as_ref().unwrap().owner_approval, None);
+                    Some(17)
+                })
+            },
+        };
+        let stamped = ctx
+            .publish(
+                &bus,
+                receipt(r#"{"repo":"owner/demo","pr":2,"verdict":"clean","owner_approval":99}"#),
+                Some((&cfg, policy)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stamped.note.receipt_checkout.unwrap().owner_approval,
+            Some(17)
+        );
         for body in [
             r#"{"repo":"demo","pr":1,"verdict":"clean"}"#,
             r#"{"repo":"other","pr":2,"verdict":"clean"}"#,

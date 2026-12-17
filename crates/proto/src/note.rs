@@ -34,6 +34,10 @@ pub fn check_stamp(s: &str) -> Result<(), ProtoError> {
 /// Resolved by the bridge for this member, never supplied in a receipt draft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewCheckout {
+    /// Exact-head owner approval the bridge observed when issuing the clean.
+    /// Historical review scheduling only. Never supplies live sign-off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_approval: Option<u64>,
     /// Creation time of the Notes stream that delivered this member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<String>,
@@ -229,6 +233,7 @@ impl Note {
         if let Some(c) = &self.receipt_checkout {
             if !matches!(self.receipt_identity, Some((Role::Reviewer, _, _)))
                 || c.request == 0
+                || c.owner_approval == Some(0)
                 || c.base.is_empty()
             {
                 return Err(ProtoError::Note("invalid review checkout".into()));
@@ -592,6 +597,7 @@ mod tests {
         assert_ne!(low, note.msg_id());
         let before = note.msg_id();
         note.receipt_checkout = Some(Box::new(ReviewCheckout {
+            owner_approval: None,
             stream: None,
             request: 1,
             base: "origin/main".into(),
@@ -599,6 +605,10 @@ mod tests {
         }));
         assert_ne!(before, note.msg_id());
         let stamped = note.msg_id();
+        note.receipt_checkout.as_mut().unwrap().owner_approval = Some(8);
+        assert_ne!(stamped, note.msg_id());
+        note.receipt_checkout.as_mut().unwrap().owner_approval = None;
+        assert_eq!(stamped, note.msg_id());
         note.receipt_checkout.as_mut().unwrap().request = 2;
         assert_ne!(stamped, note.msg_id());
         note.validate().unwrap();

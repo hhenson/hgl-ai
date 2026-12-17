@@ -298,6 +298,13 @@ fn build_bridge(
             deps,
             importer,
             Some(hgl_ai_roles::NotePublishers {
+                owner_approval: |cfg, note| {
+                    Box::pin(async move {
+                        let settings = hgl_ai_gh::Settings::for_task_reads(cfg).ok()?;
+                        let gh = hgl_ai_gh::exec::GhCli::no_github();
+                        hgl_ai_gh::merge::receipt_owner_approval(&gh, &settings, note).await
+                    })
+                },
                 assign: super::note::bridge_assignment,
                 stage_review: |seat, request| Box::pin(super::gh::stage_review(seat, request)),
                 route_review: |g, note| {

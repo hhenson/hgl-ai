@@ -564,6 +564,7 @@ off_host_dir = "{}"
         let generation = self.bus.notes_tail().await.unwrap().0;
         note.receipt_checkout = request.map(|request| {
             Box::new(hgl_ai_proto::ReviewCheckout {
+                owner_approval: None,
                 stream: Some(generation),
                 request,
                 base: "origin/main".into(),
@@ -661,6 +662,7 @@ async fn owner_approval_publication_is_readable_from_the_service_profile() {
     assert_eq!(reviews.len(), 1);
     assert_eq!(reviews[0].state, ReviewState::Approved);
     assert_eq!(reviews[0].id, approval["id"]);
+    assert!(reviews[0].updated_at.is_some());
     let timeline = d.get(&format!("issues/{pr}/timeline")).await;
     let event = timeline
         .as_array()
@@ -696,12 +698,7 @@ async fn owner_approval_publication_is_readable_from_the_service_profile() {
             .iter()
             .any(|e| e["type"] == "dismiss_review")
     );
-    let first = reviews[1].publication_second().unwrap();
-    let second = reviews[0].publication_second().unwrap();
-    assert_eq!(
-        reviews[1].dismissal.unwrap().first_at,
-        (second > first).then_some(second)
-    );
+    assert_eq!(reviews[1].dismissal.unwrap().first_at, None);
 
     send(
         &d.client,
@@ -775,6 +772,50 @@ async fn owner_approval_publication_is_readable_from_the_service_profile() {
     assert_eq!(targets, [id, older]);
     let cutoff = bulk[0].dismissal.unwrap().first_at.unwrap();
     assert_eq!(restored[0].decision_at(cutoff), ReviewState::Dismissed);
+
+    // A deleted intervening rejection looks like an ordinary repeat.
+    // Verify the provider actually loses both the row and the event.
+    let reject = send(
+        &d.client,
+        post(
+            &endpoint,
+            admin,
+            json!({"event":"REQUEST_CHANGES","commit_id":head,"body":"please revise"}),
+        ),
+    )
+    .await;
+    let rejected = reject["id"].as_u64().unwrap();
+    let during = forge.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(during[0].state, ReviewState::ChangesRequested);
+    assert!(during[0].published_at.is_some());
+    assert_eq!(during[1].state, ReviewState::Dismissed);
+    send(
+        &d.client,
+        Req::with("DELETE", format!("{API}/{endpoint}/{rejected}"), admin, ""),
+    )
+    .await;
+    send(
+        &d.client,
+        post(
+            &endpoint,
+            admin,
+            json!({"event":"APPROVED","commit_id":head}),
+        ),
+    )
+    .await;
+    let after = forge.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(after[0].state, ReviewState::Approved);
+    assert_eq!(after[1].id, latest_id);
+    assert_eq!(after[1].state, ReviewState::Dismissed);
+    assert!(after.iter().all(|r| r.id != rejected));
+    let events = d.get(&format!("issues/{pr}/timeline")).await;
+    assert!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["review_id"] != rejected)
+    );
 }
 
 #[tokio::test]

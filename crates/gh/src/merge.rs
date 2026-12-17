@@ -59,8 +59,52 @@ pub(crate) fn approved(review: &PullReview, target: &LandingTarget) -> bool {
     approved_as(review, target, review.state)
 }
 
-pub(crate) fn approved_at(review: &PullReview, target: &LandingTarget, cutoff: i64) -> bool {
-    approved_as(review, target, review.decision_at(cutoff))
+/// Observe the live decision at receipt issuance. A later Forgejo read
+/// cannot distinguish silent supersession from a deleted rejection.
+pub async fn receipt_owner_approval<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    note: &hgl_ai_proto::Note,
+) -> Option<u64> {
+    let repo = note.repo.as_deref()?;
+    let receipt = crate::state::bound_receipt(s.owner_for(repo), note, false)?;
+    if receipt.kind != hgl_ai_proto::ReceiptKind::Review
+        || receipt.verdict != hgl_ai_proto::Verdict::Clean
+        || note.receipt_checkout.as_ref()?.main != receipt.main
+        || !s.gate_rules(repo).owner_bar
+        || s.github_serves(repo)
+    {
+        return None;
+    }
+    let target = LandingTarget::new(s, repo, receipt.pr, &receipt.head).ok()?;
+    let forge = forge::for_repo(gh, s, repo).ok()?;
+    let review = forge.latest_owner_review(&target).await.ok()??;
+    approved(&review, &target).then_some(review.id)
+}
+
+pub(crate) fn approved_at(
+    review: &PullReview,
+    target: &LandingTarget,
+    cutoff: i64,
+    observed: Option<u64>,
+) -> bool {
+    // A later repeat or even a dated dismissal may hide an earlier
+    // silent interruption. Only the assigned bridge's original observation
+    // can corroborate a now-dismissed approval. Known interruptions win.
+    let witnessed = observed == Some(review.id);
+    if !witnessed
+        && (review.state != ReviewState::Approved
+            || review.updated_at.is_none_or(|at| at >= cutoff))
+    {
+        return false;
+    }
+    let state = match review.dismissal {
+        Some(d) if witnessed && d.first_at.is_none() && review.state == ReviewState::Dismissed => {
+            d.decision
+        }
+        _ => review.decision_at(cutoff),
+    };
+    approved_as(review, target, state)
 }
 
 fn approved_as(review: &PullReview, target: &LandingTarget, state: ReviewState) -> bool {

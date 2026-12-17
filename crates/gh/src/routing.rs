@@ -5572,6 +5572,7 @@ mod tests {
             let assignment = bus.send(&request).await.unwrap().seq;
             let mut sol = receipt("r2", "gpt-6.2-sol", Some("d".repeat(40)));
             sol.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+                owner_approval: None,
                 stream: Some(bus.notes_tail().await.unwrap().0),
                 request: assignment,
                 main: "a".repeat(40),

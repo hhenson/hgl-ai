@@ -1425,6 +1425,11 @@ fn parse_review_state(state: Option<&str>) -> ReviewState {
 fn parse_pull_review(v: &Value) -> PullReview {
     PullReview {
         dismissal: None,
+        updated_at: v
+            .get("submitted_at")
+            .and_then(Value::as_str)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|at| at.timestamp()),
         published_at: v
             .get("submitted_at")
             .and_then(Value::as_str)

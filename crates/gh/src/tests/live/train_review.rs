@@ -54,6 +54,21 @@ async fn moved_gpt_car_keeps_findings_after_bulk_dismissal_and_silent_restore() 
 }
 
 #[tokio::test]
+async fn moved_gpt_car_keeps_findings_after_intervening_rejection_is_deleted() {
+    Box::pin(divergent(true, true, Signer::DeletedRejection)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_keeps_legacy_findings_after_deletion_and_repeat() {
+    Box::pin(divergent(true, true, Signer::LegacyDeletion)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_keeps_findings_after_deletion_and_silent_restore() {
+    Box::pin(divergent(true, true, Signer::DeletedThenRestored)).await;
+}
+
+#[tokio::test]
 async fn moved_gpt_car_keeps_findings_when_owner_publishes_an_old_draft_after_clean() {
     Box::pin(divergent(true, true, Signer::LateDraft)).await;
 }
@@ -84,6 +99,9 @@ async fn moved_gpt_car_keeps_findings_after_early_dismissal() {
 }
 
 enum Signer {
+    DeletedRejection,
+    DeletedThenRestored,
+    LegacyDeletion,
     BulkRestore,
     DismissAfter,
     DismissAndRepeat,
@@ -110,7 +128,12 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
         Signer::DismissBefore | Signer::RestoreAfter | Signer::BulkRestore
     );
     let still_dismissed = matches!(order, Signer::DismissBefore | Signer::DismissAfter);
-    let carried = prior_approval
+    let deleted = matches!(
+        order,
+        Signer::DeletedRejection | Signer::DeletedThenRestored | Signer::LegacyDeletion
+    );
+    let carried = deleted
+        || prior_approval
         || early_dismissal
         || matches!(
             order,
@@ -266,14 +289,25 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
         n.head = Some(r.head.clone());
         n.repo = Some("alpha".into());
         n.issue = 7;
-        if signer == "r1" && matches!(order, Signer::BeforeStamped) {
+        if signer == "r1"
+            && !matches!(order, Signer::LegacyDeletion)
+            && (carried || matches!(order, Signer::BeforeStamped))
+        {
             n.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
             n.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+                owner_approval: None,
                 stream: Some(bus.notes_tail().await.unwrap().0),
                 request,
                 base: "origin/main".into(),
                 main: revision.into(),
             }));
+            let observed = fx
+                .run(Box::pin(crate::merge::receipt_owner_approval(
+                    &fx.gh, &s, &n,
+                )))
+                .await;
+            assert_eq!(observed, prior_approval.then_some(1));
+            n.receipt_checkout.as_mut().unwrap().owner_approval = observed;
         }
         bus.send(&n).await.unwrap().seq
     };
@@ -307,7 +341,7 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
                 serde_json::json!({
                     "id": id, "user": {"login": s.owner},
                     "state": if published.is_some() { "APPROVED" } else { "PENDING" },
-                    "commit_id": head, "submitted_at": opened, "comments_count": 0
+                    "commit_id": head, "submitted_at": opened, "updated_at": published, "comments_count": 0
                 }),
                 serde_json::Value::Null,
             ));
@@ -346,8 +380,15 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
             }
         });
     };
-    if prior_approval || early_dismissal {
+    if prior_approval || early_dismissal || deleted {
         review(1, BEFORE, Some(BEFORE));
+    }
+    if deleted {
+        let at = "2002-01-01T00:00:00Z";
+        review(2, at, Some(at));
+        fx.api.set(|r| {
+            r.reviews.last_mut().unwrap().1["state"] = "REQUEST_CHANGES".into();
+        });
     }
     if matches!(order, Signer::BulkRestore) {
         review(2, "2001-06-01T00:00:00Z", Some("2001-06-01T00:00:00Z"));
@@ -375,13 +416,29 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
                 CarGate::Failed(crate::gate::GateFailure::Findings)
             );
         }
-        if matches!(order, Signer::BulkRestore) {
+        if deleted {
+            // Deletion removes the rejecting decision and its timeline
+            // entry, leaving only the silently dismissed first approval.
+            fx.api.set(|r| {
+                r.reviews.retain(|(_, v, _)| v["id"] != 2);
+                r.issue(7).timeline.retain(|v| v["review_id"] != 2);
+            });
+            if matches!(order, Signer::DeletedThenRestored) {
+                set_dismissed(1, false, AFTER);
+            } else {
+                review(3, AFTER, Some(AFTER));
+            }
+        } else if matches!(order, Signer::BulkRestore) {
             set_dismissed(2, false, AFTER);
         } else if matches!(order, Signer::RestoreAfter) {
             set_dismissed(1, false, AFTER);
         } else if !still_dismissed {
             // A pending Forgejo review retains its original submitted_at.
-            review(2, if draft { BEFORE } else { AFTER }, Some(AFTER));
+            review(
+                if draft { 2 } else { 3 },
+                if draft { BEFORE } else { AFTER },
+                Some(AFTER),
+            );
         }
     }
     let ready = async |tip: &str| {

@@ -577,6 +577,8 @@ pub struct PullReview {
     pub id: u64,
     /// Evidence of publication of the decisive review, in RFC 3339 format.
     pub published_at: Option<String>,
+    /// Last known update of the visible decision. Never dates an earlier transition.
+    pub updated_at: Option<i64>,
     pub author: String,
     /// Live state, including any subsequent restoration.
     pub state: ReviewState,

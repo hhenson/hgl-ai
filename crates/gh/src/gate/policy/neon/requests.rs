@@ -311,6 +311,7 @@ impl StageReviewers<'_> {
                     .map(|(&seq, answer)| crate::gate::signoff::Answer {
                         seq,
                         family: answer.family,
+                        owner_approval: answer.owner_approval,
                         main: &answer.main,
                         published_at: answer.published_at,
                     }),

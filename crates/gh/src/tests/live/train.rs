@@ -8902,6 +8902,7 @@ async fn renew_assigned_turn(legacy: bool) {
         assert!(!renew(&main).await);
     } else {
         fresh.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+            owner_approval: None,
             stream: Some(bus.notes_tail().await.unwrap().0),
             request: assigned,
             base: "origin/main".into(),
@@ -9286,6 +9287,7 @@ async fn replay_legacy_handoff(source: InitialHandoff) {
     receipt.head = Some(head.clone());
     receipt.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
     receipt.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+        owner_approval: None,
         stream: Some(bus.notes_tail().await.unwrap().0),
         request: renewed,
         base: "origin/main".into(),
@@ -9460,6 +9462,7 @@ async fn moved_gpt_review(case: &str) {
             prior.model.clone(),
         ));
         receipt.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+            owner_approval: None,
             stream: Some(b.notes_tail().await.unwrap().0),
             request: active,
             base: "origin/main".into(),
@@ -9484,6 +9487,7 @@ async fn moved_gpt_review(case: &str) {
             prior.model.clone(),
         ));
         receipt.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+            owner_approval: None,
             stream: Some(b.notes_tail().await.unwrap().0),
             request: active,
             base: "origin/main".into(),

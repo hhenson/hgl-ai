@@ -779,6 +779,7 @@ async fn verified_review_requires_exact_recorded_effort() {
     let mut ask = request(&r).await;
     ask.recipient = final_note.sender.clone();
     final_note.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+        owner_approval: None,
         stream: Some(r.b.notes_tail().await.unwrap().0),
         request: r.controller.send(&ask).await.unwrap().seq,
         base: "origin/main".into(),
@@ -1513,6 +1514,7 @@ async fn shared_review_authenticates_both_publishers_and_the_exact_turn() {
     ] {
         let mut n = review_note(&r, ("r3", MODEL), Family::Gemini, Verdict::Clean, wrong);
         n.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+            owner_approval: None,
             stream: Some(r.b.notes_tail().await.unwrap().0),
             request: current,
             main: r.fx.repos.base.clone(),

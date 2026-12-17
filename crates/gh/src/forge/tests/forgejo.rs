@@ -1751,7 +1751,7 @@ async fn owner_history_replays_owner_decisions_and_possible_bulk_dismissals_in_t
             ),
     );
     let history = fx.f.owner_reviews(&target, true).await.unwrap();
-    for (id, until) in [(8, 4), (5, 6), (7, 12)] {
+    for (id, until) in [(8, 6), (5, 6), (7, 12)] {
         let review = history.iter().find(|r| r.id == id).unwrap();
         assert_eq!(review.decision_at(until - 1), ReviewState::Approved);
         assert_eq!(review.decision_at(until), ReviewState::Dismissed);

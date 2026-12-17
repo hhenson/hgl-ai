@@ -187,6 +187,7 @@ pub(crate) async fn assign_review(b: &Bus, s: &crate::Settings, receipt: &mut No
     let seq = b.send(&request).await.unwrap().seq;
     if receipt.receipt_identity.is_some() {
         receipt.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+            owner_approval: None,
             stream: Some(b.notes_tail().await.unwrap().0),
             request: seq,
             base: "origin/main".into(),

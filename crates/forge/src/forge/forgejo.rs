@@ -496,6 +496,9 @@ fn parse_review(v: &Value) -> Result<PullReview> {
         // Forgejo 15 retains the pending draft's creation time in submitted_at.
         // Only the review event on this PR's timeline establishes publication.
         published_at: None,
+        updated_at: str_at(v, "/updated_at")
+            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+            .map(|at| at.timestamp()),
         author: str_at(v, "/user/login").unwrap_or_default(),
         state: if dismissed {
             ReviewState::Dismissed
@@ -547,7 +550,6 @@ fn bind_publications(reviews: &mut [PullReview], events: &[Value]) {
                 .or_insert(Some(event));
         }
     }
-    let mut decisions = BTreeSet::new();
     for review in reviews.iter_mut() {
         if let Some(Some(event)) = publications.get(&review.id)
             && event
@@ -556,23 +558,13 @@ fn bind_publications(reviews: &mut [PullReview], events: &[Value]) {
                 .is_some_and(|login| login.eq_ignore_ascii_case(&review.author))
         {
             review.published_at = str_at(event, "/created_at");
-            if matches!(
-                review.original_decision(),
-                ReviewState::Approved | ReviewState::ChangesRequested
-            ) && let Some(at) = review.publication_second()
-            {
-                decisions.insert(at);
-            }
         }
     }
     for review in reviews {
         let start = review.publication_second();
         let direct = dismissals.get(&review.id).copied();
-        // A new approval or rejection can silently dismiss earlier
-        // decisions. Only a strictly later publication dates that change.
-        let superseded = start
-            .filter(|_| review.state == ReviewState::Dismissed)
-            .and_then(|at| decisions.range(at + 1..).next().copied());
+        // A deleted rejection also loses its timeline entry. The next
+        // surviving review cannot date a silent dismissal.
         // priors:true can dismiss all this owner's active decisions, even
         // newer ones. Neither the flag nor a later restoration is recorded.
         // Keep every event, including repeats on an older ID.
@@ -584,11 +576,11 @@ fn bind_publications(reviews: &mut [PullReview], events: &[Value]) {
             }
         });
         // An undated event wins over every dated candidate.
-        if let Some(first_at) = [direct, bulk, superseded.map(Some)]
-            .into_iter()
-            .flatten()
-            .min()
-        {
+        if let Some(first_at) = [direct, bulk].into_iter().flatten().min() {
+            if first_at.is_none() {
+                // Even a receipt observation cannot order an undated event.
+                review.published_at = None;
+            }
             review.dismissal = Some(ReviewDismissal {
                 decision: review.original_decision(),
                 first_at,

@@ -217,6 +217,7 @@ enum Purpose<'a> {
 
 struct Completion {
     family: Family,
+    owner_approval: Option<u64>,
     published_at: Option<i64>,
     main: String,
     assignment: Option<u64>,
@@ -469,6 +470,10 @@ impl VerifiedReviews {
                     seq,
                     Completion {
                         family: r.family,
+                        owner_approval: note
+                            .receipt_checkout
+                            .as_ref()
+                            .and_then(|c| c.owner_approval),
                         assignment: assignment_seq,
                         published_at: item.published_at,
                         main: r.main.clone(),
@@ -598,6 +603,7 @@ mod tests {
         for base in [&r.main[..9], "v1.0", r.main.as_str()] {
             ask.note.base = Some(base.to_owned());
             let mut checkout = hgl_ai_proto::ReviewCheckout {
+                owner_approval: None,
                 stream: Some("123".into()),
                 request: 7,
                 base: base.to_owned(),
