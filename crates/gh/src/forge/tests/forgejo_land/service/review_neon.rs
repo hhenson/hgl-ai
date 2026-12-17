@@ -804,9 +804,13 @@ async fn verified_review_requires_exact_recorded_effort() {
 }
 
 async fn request(r: &Rig) -> Note {
+    request_for(r, "r3").await
+}
+
+async fn request_for(r: &Rig, seat: &str) -> Note {
     let mut n = Note::new(
         r.s.controller.clone(),
-        Seat::new("r3").unwrap(),
+        Seat::new(seat).unwrap(),
         NoteKind::Review,
         "Review this member",
     );
@@ -831,7 +835,19 @@ async fn publish(r: &Rig, request: &Note, seq: u64, verdict: Verdict, evidence: 
         "created_at": request.created_at
     }))
     .unwrap();
-    let note = review_note(r, ("r3", MODEL), Family::Gemini, verdict, evidence);
+    let hosts = r.b.hosts().await.unwrap();
+    let reviewer = hosts[0]
+        .seats
+        .iter()
+        .find(|seat| seat.seat == request.recipient)
+        .unwrap();
+    let note = review_note(
+        r,
+        (reviewer.seat.as_str(), &reviewer.model),
+        reviewer.family,
+        verdict,
+        evidence,
+    );
     let mut body = crate::state::parse_receipt(&note.body).unwrap();
     body.review_base = request
         .review
@@ -842,7 +858,6 @@ async fn publish(r: &Rig, request: &Note, seq: u64, verdict: Verdict, evidence: 
         "from":"r9", "repo":"other","issue":8,"head":r.fx.repos.base
     }))
     .unwrap();
-    let reviewer = &r.b.hosts().await.unwrap()[0].seats[0];
     let sent = hgl_ai_roles::publish_review_fixture(
         &r.seat,
         task,
@@ -924,6 +939,72 @@ async fn pin_and_authenticated_coordinator_bind_a_real_checkout_and_prior_scope(
     );
     assert!(next.review.as_ref().unwrap().earlier_scope.is_none());
     assert_eq!(report(&r).await.lines[1].status, Status::Missing);
+}
+
+// Replay the two independent GPT rounds with the fixture's registered
+// bridge seats. Neither model nor effort substitutes for publisher authority.
+#[tokio::test]
+async fn shared_bridge_checks_sol_and_high_astra_against_the_registry() {
+    use crate::gate::policy::VerifiedReviews;
+    let mut r = Box::pin(Rig::new()).await;
+    r.s.gates.get_mut("alpha").unwrap().reviewer_keys.clear();
+    let rounds = [
+        ("r23", SOL.1, false),
+        ("r6", ASTRA.1, false),
+        ("r22", SOL.1, true),
+        ("r1", ASTRA.1, true),
+    ];
+    review_host(
+        &r.b,
+        &rounds.map(|(seat, model, _)| (seat, "reviewer", "gpt", model)),
+    )
+    .await;
+    let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+    for seat in &mut host.seats {
+        if seat.model == ASTRA.1 {
+            seat.effort = Some("high".into());
+        }
+    }
+    r.b.host_put(&host).await.unwrap();
+    let mut originals = Vec::new();
+    for (seat, model, registered) in rounds {
+        let ask = request_for(&r, seat).await;
+        let request_seq = r.controller.send(&ask).await.unwrap().seq;
+        let seq = Box::pin(publish(&r, &ask, request_seq, Verdict::Clean, model)).await;
+        let proof = Box::pin(VerifiedReviews::read(
+            &r.lander,
+            &r.s,
+            "alpha",
+            7,
+            (&r.head, &r.fx.repos.base),
+            [(seq, seat)].into_iter(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(proof.is_some(), registered, "{seat}");
+        let read = report(&r).await;
+        let status = if registered {
+            Status::Holds
+        } else {
+            Status::Missing
+        };
+        assert_eq!(read.lines[1].status, status, "{}", read.text());
+        if registered {
+            originals.push((seq, seat));
+        }
+    }
+    let pair = Box::pin(VerifiedReviews::read(
+        &r.lander,
+        &r.s,
+        "alpha",
+        7,
+        (&r.head, &r.fx.repos.base),
+        originals.into_iter(),
+    ))
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(pair.originals().count(), 2);
 }
 
 #[tokio::test]

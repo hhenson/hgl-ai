@@ -40,6 +40,12 @@ pub(super) async fn files(
     read_changes(&s.clone_url_for(repo), main, head, auth.git_read()).await
 }
 
+#[derive(Default)]
+pub(super) struct ReviewExclusions {
+    pub current: Vec<Family>,
+    pub ineligible: BTreeSet<u64>,
+}
+
 /// GPT routing uses the same path requirement and exact or carried signers
 /// as the landing gate. Missing approval remains a separate landing check.
 pub(super) async fn review_exclusions(
@@ -47,10 +53,10 @@ pub(super) async fn review_exclusions(
     s: &Settings,
     bus: &Bus,
     repo: &str,
-    number: u64,
-    head: &str,
+    (number, head): (u64, &str),
     main: &str,
-) -> Result<Vec<Family>> {
+    answers: impl Iterator<Item = (u64, Family)> + Send,
+) -> Result<ReviewExclusions> {
     let rules = s.gate_rules(repo);
     if !rules.signoff_paths.is_empty() {
         let changes = Box::pin(files(forge, s, repo, main, head)).await;
@@ -61,7 +67,7 @@ pub(super) async fn review_exclusions(
         )
         .required()
         {
-            return Ok(Vec::new());
+            return Ok(ReviewExclusions::default());
         }
     }
     let pr = forge.fetch_pr(repo, number).await?;
@@ -75,10 +81,50 @@ pub(super) async fn review_exclusions(
         main: Some(main.into()),
         ..Facts::default()
     };
-    match Box::pin(check(forge, s, Some(bus), repo, &facts, &rules)).await? {
-        Signoff::Architect(families) => Ok(families.into_iter().collect()),
-        _ => Ok(Vec::new()),
+    let signoffs = read_signoffs(bus, s, repo, number).await?;
+    let mut result = ReviewExclusions::default();
+    if signoffs.is_empty() {
+        return Ok(result);
     }
+    // Resolve once per distinct prefix. A later exact sign-off may replace
+    // an earlier carried one, so today's signer set cannot decide history.
+    let mut prefix = signoffs.len();
+    let mut decision = Box::pin(decide(forge, s, repo, &facts, &rules, &signoffs)).await?;
+    if let Signoff::Architect(families) = &decision {
+        result.current.extend(families);
+    }
+    for (seq, family) in answers {
+        let end = signoffs.partition_point(|r| r.source_seq < seq);
+        if end == 0 {
+            continue;
+        }
+        if end != prefix {
+            decision = Box::pin(decide(forge, s, repo, &facts, &rules, &signoffs[..end])).await?;
+            prefix = end;
+        }
+        if matches!(&decision, Signoff::Architect(signers) if signers.contains(&family))
+            || matches!(decision, Signoff::Unverified(_))
+        {
+            result.ineligible.insert(seq);
+        }
+    }
+    Ok(result)
+}
+
+async fn read_signoffs(
+    bus: &Bus,
+    s: &Settings,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<SeenReceipt>> {
+    let hosts = bus.hosts().await?;
+    read_receipts(bus, s, |_, r| {
+        r.kind == ReceiptKind::Signoff
+            && r.repo == repo
+            && r.pr == number
+            && state::architect_family_matches(&hosts, r)
+    })
+    .await
 }
 
 pub(super) async fn check<F: Forge>(
@@ -89,20 +135,23 @@ pub(super) async fn check<F: Forge>(
     f: &Facts,
     rules: &GateRules,
 ) -> Result<Signoff> {
-    let pr = &f.pr;
-    let signoffs = if let Some(bus) = bus {
-        let hosts = bus.hosts().await?;
-        read_receipts(bus, s, |_, r| {
-            r.kind == ReceiptKind::Signoff
-                && r.repo == repo
-                && r.pr == pr.number
-                && state::architect_family_matches(&hosts, r)
-        })
-        .await?
-    } else {
-        Vec::new()
+    let signoffs = match bus {
+        Some(bus) => Box::pin(read_signoffs(bus, s, repo, f.pr.number)).await?,
+        None => Vec::new(),
     };
-    let families = signers_at(&signoffs, &pr.head);
+    Box::pin(decide(forge, s, repo, f, rules, &signoffs)).await
+}
+
+async fn decide(
+    forge: &impl Forge,
+    s: &Settings,
+    repo: &str,
+    f: &Facts,
+    rules: &GateRules,
+    signoffs: &[SeenReceipt],
+) -> Result<Signoff> {
+    let pr = &f.pr;
+    let families = signers_at(signoffs, &pr.head);
     if !families.is_empty() {
         return Ok(Signoff::Architect(families));
     }
@@ -162,7 +211,7 @@ pub(super) async fn check<F: Forge>(
             return Ok(Signoff::Missing);
         }
     }
-    Ok(Signoff::Architect(signers_at(&signoffs, signed)))
+    Ok(Signoff::Architect(signers_at(signoffs, signed)))
 }
 
 fn signers_at(signoffs: &[SeenReceipt], head: &str) -> BTreeSet<Family> {

@@ -60,6 +60,7 @@ impl Verification {
         forge: &impl crate::forge::Forge,
         repo: &str,
         main: &mut Option<String>,
+        ineligible: &BTreeSet<u64>,
     ) -> Result<bool> {
         let revisions: BTreeSet<_> = self
             .completed
@@ -67,6 +68,7 @@ impl Verification {
                 std::ops::Bound::Excluded(finding),
                 std::ops::Bound::Unbounded,
             ))
+            .filter(|(seq, _)| !ineligible.contains(*seq))
             .map(|(_, answer)| answer.revision.as_str())
             .collect();
         if revisions.is_empty() {
@@ -289,16 +291,30 @@ impl StageReviewers<'_> {
                 advances.push((request, base, reviewed));
             }
         }
-        if s.gate_rules(self.repo).owner_bar {
+        let exclusions = if s.gate_rules(self.repo).owner_bar {
             let tip = match main {
                 Some(tip) => tip,
                 None => main.insert(forge.main_head(self.repo).await?),
             };
-            state.excluded = Box::pin(crate::gate::signoff::review_exclusions(
-                forge, s, bus, self.repo, pr, head, tip,
+            Box::pin(crate::gate::signoff::review_exclusions(
+                forge,
+                s,
+                bus,
+                self.repo,
+                (pr, head),
+                tip,
+                history
+                    .completed
+                    .iter()
+                    .rev()
+                    .take_while(|(seq, _)| finding != 0 && **seq > finding)
+                    .map(|(&seq, answer)| (seq, answer.family)),
             ))
-            .await?;
-        }
+            .await?
+        } else {
+            Default::default()
+        };
+        state.excluded = exclusions.current;
         let mut pending: BTreeSet<_> = turns
             .iter()
             .filter_map(|(seat, t)| {
@@ -344,8 +360,9 @@ impl StageReviewers<'_> {
             }
         }
         state.awaiting_handoff = waiting.is_some();
-        state.objection =
-            finding != 0 && !Box::pin(history.resolves(finding, forge, self.repo, main)).await?;
+        state.objection = finding != 0
+            && !Box::pin(history.resolves(finding, forge, self.repo, main, &exclusions.ineligible))
+                .await?;
         state.clean = history.current.and_then(|mut proof| {
             proof
                 .reviews

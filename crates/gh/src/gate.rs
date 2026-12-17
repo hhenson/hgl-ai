@@ -2166,7 +2166,9 @@ async fn read_receipts_for_owner(
                     .iter_mut()
                     .find(|prior| prior.sender == seen.sender && prior.receipt == seen.receipt)
                 {
-                    prior.source_seq = prior.source_seq.max(seq);
+                    // Repeating an identical architect sign-off must not
+                    // move the start of its reviewer-family exclusion.
+                    prior.source_seq = prior.source_seq.min(seq);
                 } else {
                     out.push(seen);
                 }

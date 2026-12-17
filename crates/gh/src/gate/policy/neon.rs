@@ -216,6 +216,7 @@ enum Purpose<'a> {
 }
 
 struct Completion {
+    family: Family,
     assignment: Option<u64>,
     // Full reviews name the main they reviewed. A delta omits its base
     // and cannot resolve a finding until that base is on actual main.
@@ -465,6 +466,7 @@ impl VerifiedReviews {
                 completed.insert(
                     seq,
                     Completion {
+                        family: r.family,
                         assignment: assignment_seq,
                         revision: r.review_base.as_ref().unwrap_or(&r.main).clone(),
                     },

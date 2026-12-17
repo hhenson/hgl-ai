@@ -5408,6 +5408,22 @@ mod tests {
                     matches!(&plan, Action::Review {to,..} if to.as_str()=="r1"),
                     "{plan:?}"
                 );
+                // With the signer already in force the same answer completes
+                // the turn but cannot clear the new finding. A repeated
+                // sign-off must not move the original exclusion forward.
+                finding.evidence.push_str(" after sign-off");
+                objection.body = serde_json::to_string(&finding).unwrap();
+                bridge.send(&objection).await.unwrap();
+                body.evidence.push_str(" after sign-off");
+                reply.body = serde_json::to_string(&body).unwrap();
+                bridge.send(&reply).await.unwrap();
+                bridge
+                    .send_with_id(&notice, "repeat-signoff")
+                    .await
+                    .unwrap();
+                let pool = Facts::load(&router, &protected, &infos).await.unwrap();
+                let plan = fx.run(pool.plan(&fx.gh, &ready(980, &head))).await.unwrap();
+                assert!(matches!(plan, Action::AlreadyRouted), "{plan:?}");
                 for (main, renew) in [("a", false), ("c", true)] {
                     fx.api.set(|r| r.main = main.repeat(40));
                     let facts = Facts::load(&router, &s, &infos).await.unwrap();

@@ -1632,7 +1632,10 @@ resolution against the assignment in force when the original arrived.
 A sleeping reviewer keeps completed coverage but cannot take new work.
 Losing a host or changing roles leaves authenticated completion history
 intact. Ready and train exclude required architect signers' families
-from coverage. The train checks renewal before merge prediction for
+from coverage. Apply the sign-offs in force at each clean's original
+sequence when replaying objections. An excluded clean can complete the
+turn without resolving the finding. A later sign-off does not reopen
+a valid resolution. The train checks renewal before merge prediction for
 every admitted head. Expired coverage after a resolved objection keeps
 the car waiting for review. A later unresolved finding still removes it.
 Ready waits on a pending delta only while its base is a live ancestor

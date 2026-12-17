@@ -5,25 +5,49 @@ use hgl_ai_proto::{Family, ReceiptKind, Verdict};
 
 #[tokio::test]
 async fn moved_gpt_car_renews_before_a_clean_divergent_merge() {
-    Box::pin(divergent(true, false, false)).await;
+    Box::pin(divergent(true, false, Signer::None)).await;
 }
 
 #[tokio::test]
 async fn moved_gpt_car_renews_an_ordinary_admitted_head() {
-    Box::pin(divergent(false, false, false)).await;
+    Box::pin(divergent(false, false, Signer::None)).await;
 }
 
 #[tokio::test]
 async fn moved_gpt_car_renews_resolved_findings_but_leaves_on_later_findings() {
-    Box::pin(divergent(true, true, false)).await;
+    Box::pin(divergent(true, true, Signer::None)).await;
 }
 
 #[tokio::test]
 async fn moved_gpt_car_renews_a_clean_excluded_by_required_architect_signoff() {
-    Box::pin(divergent(false, false, true)).await;
+    Box::pin(divergent(false, false, Signer::After)).await;
 }
 
-async fn divergent(author_merge: bool, findings: bool, architect: bool) {
+#[tokio::test]
+async fn moved_gpt_car_keeps_findings_after_signer_first_legacy_clean() {
+    Box::pin(divergent(false, true, Signer::BeforeLegacy)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_keeps_findings_after_signer_first_stamped_clean() {
+    Box::pin(divergent(false, true, Signer::BeforeStamped)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_preserves_resolution_before_signoff() {
+    Box::pin(divergent(false, true, Signer::After)).await;
+}
+
+enum Signer {
+    None,
+    BeforeLegacy,
+    BeforeStamped,
+    After,
+}
+
+async fn divergent(author_merge: bool, findings: bool, order: Signer) {
+    let architect = !matches!(order, Signer::None);
+    let signer_first = matches!(order, Signer::BeforeLegacy | Signer::BeforeStamped);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     let url = path.to_str().unwrap();
@@ -75,6 +99,7 @@ async fn divergent(author_merge: bool, findings: bool, architect: bool) {
         &[
             ("r1", "reviewer", "gpt", model),
             ("arch", "architect", "gpt", model),
+            ("r2", "reviewer", "gemini", "gemini-4-neon"),
         ],
     )
     .await;
@@ -120,6 +145,25 @@ async fn divergent(author_merge: bool, findings: bool, architect: bool) {
         .unwrap()
         .lines
     };
+    let assign = async |seat: &str| {
+        let mut ask = Note::new(
+            s.controller.clone(),
+            Seat::new(seat).unwrap(),
+            Kind::Review,
+            "full",
+        );
+        ask.head = Some(head.clone());
+        ask.repo = Some("alpha".into());
+        ask.issue = 7;
+        crate::routing::stamp_review(&bus, &s, &mut ask)
+            .await
+            .unwrap();
+        bus.send(&ask).await.unwrap().seq
+    };
+    let request = assign("r1").await;
+    if findings && architect {
+        assign("r2").await;
+    }
     let send = async |verdict, revision: &str, signer: &str| {
         let mut r = state::parse_receipt(&fixture("receipt.json")).unwrap();
         r.head.clone_from(&head);
@@ -128,6 +172,10 @@ async fn divergent(author_merge: bool, findings: bool, architect: bool) {
         r.model = model.into();
         r.reviewer = Seat::new(signer).unwrap();
         r.verdict = verdict;
+        if signer == "r2" {
+            r.family = Family::Gemini;
+            r.model = "gemini-4-neon".into();
+        }
         if signer == "arch" {
             r.kind = ReceiptKind::Signoff;
         }
@@ -140,23 +188,24 @@ async fn divergent(author_merge: bool, findings: bool, architect: bool) {
         n.head = Some(head.clone());
         n.repo = Some("alpha".into());
         n.issue = 7;
+        if signer == "r1" && matches!(order, Signer::BeforeStamped) {
+            n.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
+            n.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+                stream: Some(bus.notes_tail().await.unwrap().0),
+                request,
+                base: "origin/main".into(),
+                main: revision.into(),
+            }));
+        }
         bus.send(&n).await.unwrap();
     };
-    let mut ask = Note::new(
-        s.controller.clone(),
-        Seat::new("r1").unwrap(),
-        Kind::Review,
-        "full",
-    );
-    ask.head = Some(head.clone());
-    ask.repo = Some("alpha".into());
-    ask.issue = 7;
-    crate::routing::stamp_review(&bus, &s, &mut ask)
-        .await
-        .unwrap();
-    bus.send(&ask).await.unwrap();
+    if signer_first {
+        send(Verdict::Clean, &b, "arch").await;
+    }
     if findings {
-        send(Verdict::Findings, &b, "r1").await;
+        send(Verdict::Findings, &b, if architect { "r2" } else { "r1" }).await;
+    }
+    if findings && (!architect || signer_first) {
         assert_eq!(
             inspect(&b).await,
             CarGate::Failed(crate::gate::GateFailure::Findings)
@@ -164,7 +213,9 @@ async fn divergent(author_merge: bool, findings: bool, architect: bool) {
     }
     send(Verdict::Clean, &b, "r1").await;
     let current = if architect {
-        send(Verdict::Clean, &b, "arch").await;
+        if !signer_first {
+            send(Verdict::Clean, &b, "arch").await;
+        }
         // Outside the configured paths the signer adds no exclusion.
         let http = super::super::git_http::GitHttp::start(path.join(".git")).await;
         let mut unprotected = s.clone();
@@ -252,6 +303,14 @@ async fn divergent(author_merge: bool, findings: bool, architect: bool) {
         .unwrap()
         .lines
     };
+    if signer_first {
+        assert_eq!(preview().await, ["#7: would leave after gate failure"]);
+        assert_eq!(pass(true).await, ["#7: would leave after gate failure"]);
+        assert_eq!(pass(false).await, ["#7: left after gate failure"]);
+        assert_eq!(notes().await, 0);
+        lock.release().await;
+        return;
+    }
     assert_eq!(preview().await, ["#7: would request review renewal"]);
     assert_eq!(pass(true).await, ["#7: would request review renewal"]);
     assert_eq!(notes().await, 0);
@@ -259,7 +318,7 @@ async fn divergent(author_merge: bool, findings: bool, architect: bool) {
     assert_eq!(pass(false).await, ["#7: gate waiting"]);
     assert_eq!(inspect(&current).await, blocked);
     assert_eq!(notes().await, 1);
-    if findings {
+    if findings && !architect {
         send(Verdict::Findings, &current, "r1").await;
         assert_eq!(preview().await, ["#7: would leave after gate failure"]);
         send(Verdict::Clean, &side, "r1").await;
