@@ -530,7 +530,7 @@ async fn verification(
 
 #[tokio::test]
 async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
-    let (_h, b) = review_hub().await;
+    let (hub, b) = review_hub().await;
     review_host(
         &b,
         &[
@@ -539,7 +539,8 @@ async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
         ],
     )
     .await;
-    let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
+    let mut fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
+    authorize_review_hub(&hub, &b, &mut fx.s);
     let main = "c".repeat(40);
     fx.api.set(|r| {
         r.main = main.clone();
@@ -569,7 +570,7 @@ async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
         "gpt".into(),
         "gpt-6.2-sol".into(),
     ));
-    assign_review(&b, &fx.s, &n).await;
+    assign_review(&b, &fx.s, &mut n).await;
     b.send(&n).await.unwrap();
     fx.run(async {
         let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
@@ -639,11 +640,12 @@ async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
 async fn both_gates_keep_later_findings_after_the_reviewers_role_or_family_changes() {
     use crate::land::check;
     use crate::testutil::forgejo::{Fixture, git::Repos};
-    let (_h, b) = review_hub().await;
+    let (hub, b) = review_hub().await;
     let git = Repos::new();
     let head = git.head(7);
     let remote = super::git_http::GitHttp::start(git.forge.clone()).await;
-    let fx = Fixture::with_clone_url("alpha", &remote.url);
+    let mut fx = Fixture::with_clone_url("alpha", &remote.url);
+    authorize_review_hub(&hub, &b, &mut fx.s);
     fx.api.set(|r| {
         r.main = git.base.clone();
         r.pull(7, &head);
@@ -678,8 +680,9 @@ async fn both_gates_keep_later_findings_after_the_reviewers_role_or_family_chang
         note.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
         note
     };
-    assign_review(&b, &fx.s, &receipt(sol.0, sol.3, "clean")).await;
-    b.send(&receipt(sol.0, sol.3, "clean")).await.unwrap();
+    let mut first = receipt(sol.0, sol.3, "clean");
+    assign_review(&b, &fx.s, &mut first).await;
+    b.send(&first).await.unwrap();
     let final_review = receipt(astra.0, astra.3, "clean");
     b.send(&final_review).await.unwrap();
     fx.run(async {
@@ -725,7 +728,7 @@ async fn both_gates_keep_later_findings_after_the_reviewers_role_or_family_chang
                     .is_err()
             );
         }
-        let mut fresh = receipt(sol.0, sol.3, "clean");
+        let mut fresh = first.clone();
         fresh.body.push(' ');
         b.send(&fresh).await.unwrap();
         facts.verified = verification(&b, &fx.s, &head, &git.base).await;
@@ -797,11 +800,12 @@ async fn a_superseded_dispatch_cannot_overwrite_the_landing_review() {
 async fn neither_gate_accepts_a_contributor_after_handoff_and_tree_retirement() {
     use crate::land::check;
     use crate::testutil::forgejo::{Fixture, git::Repos};
-    let (_h, b) = review_hub().await;
+    let (hub, b) = review_hub().await;
     let git = Repos::new();
     let head = git.head(7);
     let remote = super::git_http::GitHttp::start(git.forge.clone()).await;
-    let fx = Fixture::with_clone_url("alpha", &remote.url);
+    let mut fx = Fixture::with_clone_url("alpha", &remote.url);
+    authorize_review_hub(&hub, &b, &mut fx.s);
     fx.api.set(|r| {
         r.main = git.base.clone();
         r.pull(7, &head);
@@ -877,7 +881,7 @@ async fn neither_gate_accepts_a_contributor_after_handoff_and_tree_retirement() 
                 "gpt".into(),
                 "gpt-6.2-sol".into(),
             ));
-            assign_review(&b, &fx.s, &clean).await;
+            assign_review(&b, &fx.s, &mut clean).await;
             b.send(&clean).await.unwrap();
             facts.verified = verification(&b, &fx.s, &head, &git.base).await;
             let dispatch = crate::gate::DispatchReview {

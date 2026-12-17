@@ -57,6 +57,7 @@ struct Drill {
     fleet: Fleet,
     client: Client,
     bus: Bus,
+    bridge: Bus,
     mirror: PathBuf,
     helper_config: PathBuf,
     lander_token: PathBuf,
@@ -125,6 +126,13 @@ fn account(root: &Path, name: &str, role: hgl_ai_config::ForgeRole) -> PathBuf {
 impl Drill {
     async fn start(fleet: Fleet) -> Self {
         fleet.github_down(true);
+        let bus = fleet.bus().await;
+        let bridge = Bus::connect_with(
+            &fleet.hub_url,
+            hgl_ai_bus::parse_credential(&fleet.review_token).unwrap(),
+        )
+        .await
+        .unwrap();
         let root = fleet.dir.path();
         let file = account(root, "lander", hgl_ai_config::ForgeRole::Lander);
         let service = account(root, "service-bot", hgl_ai_config::ForgeRole::Service);
@@ -145,6 +153,11 @@ impl Drill {
             cfg.github.gate.insert(
                 REPO.into(),
                 example["github"]["gate"][REPO].clone().try_into().unwrap(),
+            );
+            cfg.server = Some(Default::default());
+            cfg.fleet.bridge_hosts.insert(
+                "review".into(),
+                [Seat::new("r1").unwrap(), Seat::new("controller").unwrap()].into(),
             );
         });
         let mut cfg = hgl_ai_config::Config::load(&fleet.config).unwrap();
@@ -268,7 +281,6 @@ off_host_dir = "{}"
             .as_u64()
             .unwrap();
         let head = pull["head"]["sha"].as_str().unwrap().to_owned();
-        let bus = fleet.bus().await;
         bus.state_put(
             &format!("authors.{REPO}.{pr}"),
             &format!("task {task}\nfamily gpt\n"),
@@ -281,6 +293,7 @@ off_host_dir = "{}"
             helper_config,
             client,
             bus,
+            bridge,
             mirror,
             base,
             pr,
@@ -510,16 +523,17 @@ off_host_dir = "{}"
         request.issue = self.pr;
         request.head = Some(self.head.clone());
         request.review = Some(hgl_ai_proto::ReviewStamp {
+            review_base: None,
             round: 1,
             earlier: None,
             findings: Vec::new(),
             set: None,
         });
-        self.bus.send(&request).await.unwrap();
-        self.review("gpt", "gpt-6.2-sol").await;
+        let seq = self.bridge.send(&request).await.unwrap().seq;
+        self.review("gpt", "gpt-6.2-sol", Some(seq)).await;
     }
 
-    async fn review(&self, family: &str, model: &str) {
+    async fn review(&self, family: &str, model: &str, request: Option<u64>) {
         self.bus.host_put(&serde_json::from_value(json!({
             "host":"review","updated_at":hgl_ai_proto::utc_now_stamp(),"memcap_gb":64,"work_root_free_gb":100,
             "seats":[{"seat":"r1","role":"reviewer","family":family,"runtime":"codex","model":model}]
@@ -540,7 +554,14 @@ off_host_dir = "{}"
         note.issue = self.pr;
         note.head = Some(self.head.clone());
         note.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, family.into(), model.into()));
-        self.bus.send(&note).await.unwrap();
+        note.receipt_checkout = request.map(|request| {
+            Box::new(hgl_ai_proto::ReviewCheckout {
+                request,
+                base: "origin/main".into(),
+                main: self.base.clone(),
+            })
+        });
+        self.bridge.send(&note).await.unwrap();
     }
 
     async fn verdict(&self, rev: u64, platform: &str, word: &str) {
@@ -580,7 +601,7 @@ async fn protected_standard_gpt_landing_needs_a_first_review_even_with_passing_b
     let d = Drill::start(fleet).await;
     d.passing_builds().await;
     refused(d.land(), "need a verified independent review at this head");
-    d.review("claude", "claude-opus-5-5").await;
+    d.review("claude", "claude-opus-5-5", None).await;
     refused(
         d.helper(),
         "need a verified independent review at this head",

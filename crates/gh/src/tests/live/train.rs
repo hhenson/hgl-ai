@@ -8639,6 +8639,11 @@ async fn moved_gpt_car_drops_pending_handoff_after_coordinator_delivery() {
     moved_gpt_review("handoff concurrent").await;
 }
 
+#[tokio::test]
+async fn moved_gpt_car_renews_an_answered_request_after_main_moves() {
+    moved_gpt_review("stale").await;
+}
+
 async fn moved_gpt_review(case: &str) {
     use hgl_ai_proto::Family;
     let Some(h) = hub() else { return };
@@ -8722,7 +8727,13 @@ async fn moved_gpt_review(case: &str) {
     if matches!(case, "delivered" | "contributor request") {
         b.send(&direct).await.unwrap();
     }
-    if case == "contributor receipt" {
+    if case == "stale" {
+        fx.api.set(|r| r.main = "c".repeat(40));
+        b.send(&direct).await.unwrap();
+        snapshot.train.cars[0].review_asked = Some(head.clone());
+        prior.main = "a".repeat(40);
+    }
+    if matches!(case, "contributor receipt" | "stale") {
         prior.head = head.clone();
         receipt.head = Some(head.clone());
         receipt.body = serde_json::to_string(&prior).unwrap();
@@ -8786,7 +8797,9 @@ async fn moved_gpt_review(case: &str) {
         .collect();
     assert_eq!(
         at_head.len(),
-        if case.starts_with("contributor") {
+        if case == "stale" {
+            3
+        } else if case.starts_with("contributor") {
             2
         } else {
             1

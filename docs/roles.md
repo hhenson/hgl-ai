@@ -473,9 +473,11 @@ In practice:
     compiler repository, Core and the plugin): reviewed by GPT.
   - GPT-written code goes to AGY Neon first, with Sol as fallback.
     Verify the retained original against authenticated intake or the configured
-    reviewer key. On shared intake without a pin, verify its signature and
-    bridge stamp against the preceding typed Review from the controller or
-    coordinator for that reviewer, repository, PR member and full head.
+    reviewer key. On shared intake verify the bridge and the assigning
+    controller or coordinator against the public hub registry and configured
+    bridge membership (PROTO-19). Match the signed checkout and request
+    sequence to the typed assignment for that reviewer, repository, PR
+    member, full head and delta predecessor if present.
     Check the current main or a landed delta base and the recorded Reviewer
     role, family, model and effort at dispatch. Use the original sequence
     for findings and clean verdicts.
@@ -483,7 +485,7 @@ In practice:
     statement may predate role and effort stamps. A conflicting stamp fails.
     The controller-to-operator handoff can confirm completion against the
     original typed assignment and signed verdict for that member, head and
-    main. Verify both controller signatures on shared intake. The original
+    main. Check the projected tree and both controller signatures. The original
     verdict sequence still orders findings. A Land ask grants no review credit.
   - Claude or Kimi code needs an independent family, including on compiler.
 - **Wide review (hgl-ai#2167).** The coordinator counts Sol-only landings in

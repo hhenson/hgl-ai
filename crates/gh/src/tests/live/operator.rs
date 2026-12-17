@@ -637,13 +637,14 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
     use crate::gate::policy::SolApproval;
     use crate::testutil::forgejo::git::Repos;
     use tokio::sync::oneshot;
-    let (_h, b) = review_hub().await;
+    let (hub, b) = review_hub().await;
     review_host(&b, &[("r1", "reviewer", "gpt", "gpt-6.2-sol")]).await;
     let git = Repos::new();
     let head = git.head(7);
     let first = "d".repeat(40);
     let remote = super::git_http::GitHttp::start(git.forge.clone()).await;
-    let fx = Fixture::with_clone_url("alpha", &remote.url);
+    let mut fx = Fixture::with_clone_url("alpha", &remote.url);
+    authorize_review_hub(&hub, &b, &mut fx.s);
     fx.api.set(|r| {
         r.main = git.base.clone();
         r.pull(7, &head);
@@ -673,7 +674,7 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
         "gpt".into(),
         "gpt-6.2-sol".into(),
     ));
-    assign_review(&b, &fx.s, &receipt).await;
+    assign_review(&b, &fx.s, &mut receipt).await;
     b.send(&receipt).await.unwrap();
     let mut approval = SolApproval {
         main: first.clone(),
@@ -768,6 +769,7 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
         });
         body["main"] = main.clone().into();
         receipt.body = body.to_string();
+        assign_review(&b, &fx.s, &mut receipt).await;
         b.send(&receipt).await.unwrap();
         let mut newest = ask.clone();
         newest.body = format!("Land: alpha#7 head {head} onto main {main}");

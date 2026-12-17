@@ -903,9 +903,11 @@ standing Ready while it is retained.
   GPT reviewer's waiver reason at that head for manual review. It does
   not count toward landing. An absent or malformed line leaves the receipt valid.
 
-  For a stack delta review, include `review_base` with the full predecessor SHA
-  used for the diff. The gate counts a clean delta receipt once that SHA is
-  reachable from the current `main`. Full reviews omit `review_base`.
+  For a stack delta, the assigner uses `note send --kind review --review-base SHA`.
+  The receipt's `review_base` must match that full diff predecessor in the
+  typed request. It must be reachable from current `main` before landing.
+  Full reviews omit `review_base`. The separate `--base` selects a checkout
+  branch or commit and defaults to `main`.
 
   `findings` and `disputes` are optional. In each finding, `rule` is an
   existing pre-check ID that should have caught it. Omit `rule` for an
@@ -927,16 +929,29 @@ standing Ready while it is retained.
   For a reviewer the bridge also stamps the resolved turn's effort, when
   configured, in `receipt_effort`. The note signature and deduplication ID
   cover this field. Its absence supplies no historical effort evidence.
-  Only a signature verified against the configured sender key, directly or
-  through a verified coordinator attestation, lets a clean stamp override the
-  live seat records. Otherwise a stamped clean or legacy Sol or Astra clean
-  needs a live reviewer with the same family and model. A bound finding with
-  a matching stamp or a legacy finding without one remains an objection
-  after reassignment even on ordinary intake.
-  For GPT-only work, an AGY Neon first review and a required high-effort
-  Astra final each need the original authenticated receipt and matching live
-  reviewer. Shared hubs verify these using the configured reviewer public keys.
-  A later eligible clean at the head must answer it.
+  For GPT-written work, verify an independent review at the full current
+  head and main or an eligible delta. Model and effort record who reviewed
+  the change. Selection preferences never require a second round. A later
+  finding blocks until an eligible clean answers it. Order verdicts by the
+  retained original sequence, including after forwarding and confirmation.
+  A bound finding survives reassignment.
+
+  Authenticated intake and configured reviewer keys still verify direct
+  originals. In the controller inbox these can supply repo and PR in the
+  body alone. Shared intake also accepts a bridge original with a matching
+  live Reviewer, role, family, model and effort. Verify the publisher against
+  the hub's public user registry and configured bridge membership. Verify the
+  controller or coordinator's typed assignment independently. A signer hint
+  or live advertisement alone grants no authority. Missing or ambiguous
+  bindings fail closed.
+
+  The bridge signs `receipt_checkout` with the selected member's request
+  sequence, checkout ref and resolved commit. Match these to the assignment,
+  reviewer, repo, PR, head and receipt `main`. Reassignment invalidates an
+  old turn. Under #2335 a signed pre-stamp statement can establish completion
+  for a unique full assignment. A signed controller handoff to the operator
+  can confirm that original verdict at the same revision and projected Git
+  tree. Neither a Land request nor a forwarded copy supplies approval.
   The authors' families are those the bridges record in the task's
   implementor trees (`families` in `task.json` and `HGL_TREES`).
 

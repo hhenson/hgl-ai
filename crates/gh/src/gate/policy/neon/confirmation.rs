@@ -2,10 +2,10 @@
 //! only for an already authenticated, assigned clean receipt. Neither the
 //! review sequence nor the author of the verdict comes from prose.
 use super::*;
-use hgl_ai_proto::{Role, Runtime};
+use hgl_ai_proto::Runtime;
 use std::sync::LazyLock;
 
-fn confirms(body: &str, request: u64, seq: u64, r: &ReviewReceipt) -> bool {
+fn confirms(body: &str, request: u64, seq: u64, r: &ReviewReceipt, projected: &str) -> bool {
     static HEADER: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"^\[([a-z]+)\] (?:Retained landing handoff for owner interim rule [0-9]+ and request [0-9]+\. )?",
@@ -32,7 +32,7 @@ fn confirms(body: &str, request: u64, seq: u64, r: &ReviewReceipt) -> bool {
     else {
         return false;
     };
-    if entries.next().is_some() || check_head(tree).is_err() {
+    if entries.next().is_some() || tree != projected || check_head(tree).is_err() {
         return false;
     }
     let assigned = format!("Assigned {} clean {seq}, Forge ", r.reviewer);
@@ -50,7 +50,7 @@ fn confirms(body: &str, request: u64, seq: u64, r: &ReviewReceipt) -> bool {
 pub(super) async fn read(
     bus: &Bus,
     s: &Settings,
-    hosts: &[HostRecord],
+    publishers: &BTreeMap<Seat, String>,
     request: &StreamNote,
     seq: u64,
     r: &ReviewReceipt,
@@ -65,6 +65,7 @@ pub(super) async fn read(
     }
     let operator = Seat::new("operator").expect("valid operator seat");
     let mut from = seq + 1;
+    let mut projection = None;
     while let (notes, Some(last)) = bus
         .read_page(std::slice::from_ref(&operator), from, 512)
         .await?
@@ -75,79 +76,30 @@ pub(super) async fn read(
                 && n.sender == s.controller
                 && n.recipient == operator
                 && item.msg_id.as_ref() == Some(&n.msg_id())
-                && confirms(&n.body, request.seq, seq, r)
-                && Box::pin(authenticated(bus, s, hosts, request, &item)).await?
+                && n.body.contains(&format!("clean {seq}, Forge "))
+                && authenticated(bus, publishers, &item).await?
             {
-                return Ok(Some(item.seq));
-            }
-        }
-        from = last + 1;
-    }
-    Ok(None)
-}
-
-async fn authenticated(
-    bus: &Bus,
-    s: &Settings,
-    hosts: &[HostRecord],
-    request: &StreamNote,
-    handoff: &StreamNote,
-) -> Result<bool> {
-    if let Some(permitted) = bus.permits_note_sender(
-        request.note.repo.as_deref().unwrap_or_default(),
-        &s.controller,
-    ) {
-        return Ok(permitted && request.signed_sender() && handoff.signed_sender());
-    }
-    // On shared intake only Ready and Receipt originals carry public key
-    // hints. Neither author nor reviewer need run on the controller's bridge.
-    // A hint grants no credit. Both scoped controller records must verify
-    // under that same key, independently of the PR that supplied the hint.
-    let mut bridges = hosts.iter().filter(|host| {
-        host.seats
-            .iter()
-            .any(|seat| seat.seat == s.controller && seat.role == Role::Controller)
-    });
-    let Some(bridge) = bridges.next() else {
-        return Ok(false);
-    };
-    if bridges.next().is_some() {
-        return Ok(false);
-    }
-    let mut tried = std::collections::BTreeSet::new();
-    let mut from = 1;
-    while let (notes, Some(last)) = bus.read_page(&s.review_inboxes(), from, 512).await? {
-        for item in notes {
-            if item.seq >= handoff.seq {
-                return Ok(false);
-            }
-            let role = match item.note.kind {
-                Kind::Ready => Role::Implementor,
-                Kind::Receipt => Role::Reviewer,
-                _ => continue,
-            };
-            if !bridge
-                .seats
-                .iter()
-                .any(|seat| seat.seat == item.note.sender && seat.role == role)
-                || item.msg_id.as_ref() != Some(&item.note.msg_id())
-            {
-                continue;
-            }
-            if let Some(key) = bus.original_signer(&item).await?
-                && tried.insert(key.clone())
-            {
-                let keys = [key];
-                if bus.signed_note(request.seq, &keys).await?.as_ref() == Some(&request.note) {
-                    return Ok(
-                        bus.signed_note(handoff.seq, &keys).await?.as_ref() == Some(&handoff.note)
-                    );
+                if projection.is_none() {
+                    let auth = crate::forge::fetch_auth(None, s, &r.repo)?;
+                    projection = crate::land::history::merged_tree_as(
+                        &s.clone_url_for(&r.repo),
+                        &r.head,
+                        main,
+                        auth.git_read(),
+                    )
+                    .await?;
+                }
+                let Some(tree) = projection.as_deref() else {
+                    return Ok(None);
+                };
+                if confirms(&n.body, request.seq, seq, r, tree) {
+                    return Ok(Some(item.seq));
                 }
             }
         }
         from = last + 1;
     }
-    Ok(false)
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -167,23 +119,27 @@ mod tests {
         r.pr = 2325;
         r.head = "de4fe8f075b2328b8851b9fa5af6304f133cefdb".into();
         r.main = "2b121dbc69b407596471773918da8f7428f0c624".into();
-        assert!(confirms(body, 109566, 109580, &r));
+        let tree = "f31d99024fb09dc2876c65122421f179a90399bd";
+        assert!(!confirms(body, 109566, 109580, &r, &r.head));
+        assert!(confirms(body, 109566, 109580, &r, tree));
         for runtime in Runtime::ALL {
             assert!(confirms(
                 &body.replace("[codex]", &format!("[{runtime}]")),
                 109566,
                 109580,
-                &r
+                &r,
+                tree
             ));
         }
         assert!(!confirms(
             &body.replace("[codex]", "[unknown]"),
             109566,
             109580,
-            &r
+            &r,
+            tree
         ));
-        assert!(!confirms(body, 109228, 109580, &r));
-        assert!(!confirms(body, 109566, 109233, &r));
+        assert!(!confirms(body, 109228, 109580, &r, tree));
+        assert!(!confirms(body, 109566, 109233, &r, tree));
         for (field, wrong) in [
             ("hgl-ai", "hgraph"),
             ("2325", "2326"),
@@ -194,16 +150,23 @@ mod tests {
             ("109580", "1095800"),
             ("I confirm", "Do not confirm"),
         ] {
-            assert!(!confirms(&body.replace(field, wrong), 109566, 109580, &r));
+            assert!(!confirms(
+                &body.replace(field, wrong),
+                109566,
+                109580,
+                &r,
+                tree
+            ));
         }
         r.repo = "hgraph".into();
+        let tree = "37a5d342d3360c27210fa48f7339e539b232a11c";
         r.pr = 2200;
         r.head = "ffa4f4de528d790d6c5fe61f06463f2cabb73cb9".into();
         r.main = "fae704f9a422cc2365caa315de129305724d4c7a".into();
-        assert!(confirms(body, 109228, 109233, &r));
+        assert!(confirms(body, 109228, 109233, &r, tree));
         r.reviewer = Seat::new("r23").unwrap();
-        assert!(!confirms(body, 109228, 109233, &r));
+        assert!(!confirms(body, 109228, 109233, &r, tree));
         r.pr = 2192;
-        assert!(!confirms(body, 109228, 109590, &r));
+        assert!(!confirms(body, 109228, 109590, &r, tree));
     }
 }

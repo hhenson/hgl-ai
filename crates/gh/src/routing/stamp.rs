@@ -126,6 +126,7 @@ impl StampHistory {
         let latest = mine.max_by_key(|seen| (seen.seq, &seen.head));
         let Some(latest) = latest else {
             return ReviewStamp {
+                review_base: None,
                 round: 1,
                 earlier: None,
                 findings: Vec::new(),
@@ -139,6 +140,7 @@ impl StampHistory {
             .collect();
         findings.sort_by_key(|seen| (seen.seq, &seen.reviewer));
         ReviewStamp {
+            review_base: None,
             round: u32::try_from(heads.len() + 1).unwrap_or(u32::MAX),
             earlier: Some(latest.head.clone()),
             findings: findings
@@ -323,6 +325,7 @@ mod tests {
         assert_eq!(
             stamp,
             ReviewStamp {
+                review_base: None,
                 round: 1,
                 earlier: None,
                 findings: vec![],
@@ -445,6 +448,7 @@ mod tests {
         let mut hand = request("controller", "Review alpha#7 please");
         // A claim in the sender's own hands is replaced.
         hand.review = Some(ReviewStamp {
+            review_base: None,
             round: 9,
             earlier: Some(h('f')),
             findings: vec![],

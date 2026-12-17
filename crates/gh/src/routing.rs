@@ -199,6 +199,8 @@ struct PullHistory {
     /// The latest review request still without a receipt at the previously reviewed
     /// head, which the pull request has left: a `ready` at the new head retargets it.
     outstanding: Option<(Seat, String)>,
+    /// Checkout revision of each full verdict, by original sequence.
+    full_mains: BTreeMap<u64, String>,
     /// The excluded base of a stack delta, by original receipt sequence.
     delta_bases: BTreeMap<u64, String>,
     prior_clean: Option<(Seat, String, Option<String>)>,
@@ -379,6 +381,8 @@ impl History {
                     *latest = (seq, receipt.verdict);
                     if let Some(base) = receipt.review_base {
                         past.delta_bases.insert(seq, base);
+                    } else {
+                        past.full_mains.insert(seq, receipt.main);
                     }
                 }
             }
@@ -997,12 +1001,39 @@ impl Facts<'_> {
                     return Ok(self.handoff(handoff));
                 }
                 let gpt = policy::gpt(&authors);
-                if past.reviews.keys().any(|(sha, seat)| {
-                    sha == head
-                        && (!gpt
-                            || (!author_seats.contains(seat.as_str()) && reviewers.assigned(seat)))
-                }) {
-                    return Ok(Action::AlreadyRouted);
+                let mut full = Vec::new();
+                for (review @ (sha, seat), request) in &past.reviews {
+                    if sha != head
+                        || (gpt
+                            && (author_seats.contains(seat.as_str()) || !reviewers.assigned(seat)))
+                    {
+                        continue;
+                    }
+                    // A renewed Ready can follow a main advance at unchanged
+                    // head. Keep pending turns, findings and stack deltas.
+                    if !gpt || !past.answered(review, *request) {
+                        return Ok(Action::AlreadyRouted);
+                    }
+                    let (seq, verdict) = past.receipts[review];
+                    let Some(main) = past
+                        .full_mains
+                        .get(&seq)
+                        .filter(|_| verdict == Verdict::Clean)
+                    else {
+                        return Ok(Action::AlreadyRouted);
+                    };
+                    full.push(main.as_str());
+                }
+                if !full.is_empty() {
+                    let forge = forge::for_repo(gh, self.settings, &key.repo)?;
+                    match forge.main_head(&key.repo).await {
+                        Ok(main) if full.contains(&main.as_str()) => {
+                            return Ok(Action::AlreadyRouted);
+                        }
+                        Ok(_) => {}
+                        Err(e) if stop_round(&e) => return Err(e),
+                        Err(_) => return Ok(self.forward()),
+                    }
                 }
                 if gpt {
                     let neon = pick_for_tier(requirement, Some(Model::Neon)).await?;
@@ -5140,6 +5171,7 @@ mod tests {
             let fx = Fixture::new(&["alpha"]);
             let head = "b".repeat(40);
             let mut s = fx.s.clone();
+            crate::live_tests::authorize_review_hub(&h, &bus, &mut s);
             s.gates
                 .entry("alpha".into())
                 .or_default()
@@ -5190,8 +5222,14 @@ mod tests {
             crate::routing::stamp_review(&bus, &s, &mut request)
                 .await
                 .unwrap();
-            bus.send(&request).await.unwrap();
-            let sol = receipt("r2", "gpt-6.2-sol", Some("d".repeat(40)));
+            request.review.as_mut().unwrap().review_base = Some("d".repeat(40));
+            let assignment = bus.send(&request).await.unwrap().seq;
+            let mut sol = receipt("r2", "gpt-6.2-sol", Some("d".repeat(40)));
+            sol.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+                request: assignment,
+                main: "a".repeat(40),
+                base: "origin/main".into(),
+            }));
             let seq = bus.send(&sol).await.unwrap().seq;
             bus.send(&receipt("r1", "gpt-6.3-astra", Some("d".repeat(40))))
                 .await
@@ -5232,7 +5270,8 @@ mod tests {
             // A full clean on complex work needs no extra request.
             let main = "a".repeat(40);
             fx.api.set(|r| r.main = main);
-            let full = receipt("r2", "gpt-6.2-sol", None);
+            let mut full = receipt("r2", "gpt-6.2-sol", None);
+            crate::live_tests::assign_review(&bus, &s, &mut full).await;
             let again = bus.send(&full).await.unwrap().seq;
             assert!(again > later);
             let source = bus
@@ -5362,6 +5401,21 @@ mod tests {
         f.settings = &unpinned;
         let fallback = fx.run(f.plan(&fx.gh, &n)).await.unwrap();
         assert!(matches!(fallback, Action::AlreadyRouted));
+
+        let past = f.history.pulls.values_mut().next().unwrap();
+        let review = (head.clone(), Seat::new("r2").unwrap());
+        past.receipts.insert(review, (2, Verdict::Clean));
+        past.full_mains.insert(2, "a".repeat(40));
+        fx.api.set(|r| r.main = "a".repeat(40));
+        assert!(matches!(
+            fx.run(f.plan(&fx.gh, &n)).await.unwrap(),
+            Action::AlreadyRouted
+        ));
+        fx.api.set(|r| r.main = "c".repeat(40));
+        assert!(matches!(
+            fx.run(f.plan(&fx.gh, &n)).await.unwrap(),
+            Action::Review { .. }
+        ));
     }
 
     #[tokio::test]

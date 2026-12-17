@@ -175,6 +175,16 @@ impl TurnContext {
                 if task.review {
                     // The reviewer's head is the one assigned to the review.
                     note.head = task.head.clone();
+                    if draft.kind == Kind::Receipt
+                        && self.role == hgl_ai_proto::Role::Reviewer
+                        && let (Some(request), Some(main)) = (task.seq, &task.main)
+                    {
+                        note.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+                            request,
+                            base: task.base.clone(),
+                            main: main.clone(),
+                        }));
+                    }
                 } else {
                     match self.tree_head().await {
                         Ok(head) => {
@@ -1267,6 +1277,7 @@ mod tests {
         // hgl-ai#1798: the stamp `hgl-ai note send` made goes with a review request, and
         // with no other kind; an invalid one is refused.
         let stamp = hgl_ai_proto::ReviewStamp {
+            review_base: None,
             round: 2,
             earlier: Some("d".repeat(40)),
             findings: vec![],
@@ -1355,6 +1366,8 @@ mod tests {
         let own = "d".repeat(40);
         let mut member = task_file(true, "review/pr", Some("e".repeat(40)), &own);
         member.issue = 2;
+        member.seq = Some(42);
+        member.base = "origin/topic".into();
         member.main = Some("b".repeat(40));
         let ctx = TurnContext {
             seat: seat("r1"),
@@ -1405,6 +1418,14 @@ mod tests {
         );
         assert_eq!(sent.note.receipt_effort.as_deref(), Some("high"));
         assert_eq!(sent.note.issue, 2);
+        assert_eq!(
+            sent.note.receipt_checkout,
+            Some(Box::new(hgl_ai_proto::ReviewCheckout {
+                request: 42,
+                base: "origin/topic".into(),
+                main: "b".repeat(40)
+            }))
+        );
         assert_eq!(sent.note.head, Some("e".repeat(40)));
         assert_eq!(sent.main, Some("b".repeat(40)));
         for body in [

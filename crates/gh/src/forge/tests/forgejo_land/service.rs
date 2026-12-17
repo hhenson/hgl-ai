@@ -26,6 +26,7 @@ struct Rig {
     s: Settings,
     b: Bus,
     seat: Bus,
+    controller: Box<Bus>,
     lander: Bus,
     admin: hgl_ai_bus::Credential,
     coord: String,
@@ -56,6 +57,7 @@ impl Rig {
         let mut users = Registry::default();
         let admin = users.issue("admin", Role::Admin, false).unwrap();
         let worker = users.issue("worker", Role::Seat, false).unwrap();
+        let controller = users.issue("dispatch", Role::Controller, false).unwrap();
         let landing = users.issue("lander", Role::Lander, false).unwrap();
         let coord = users.issue("coord", Role::Coord, false).unwrap();
         let console = users.issue("console", Role::Console, false).unwrap();
@@ -83,8 +85,10 @@ impl Rig {
         b.host_put(&host).await.unwrap();
         let seat = connect(&worker).await;
         let lander = connect(&landing).await;
+        let controller = Box::new(connect(&controller).await);
         let mut s = settings();
         let fx = Fx::for_repo(&s.owner, repo);
+        crate::live_tests::review_registry(&hub, &users, &mut s, &["r1", "r3", "r22"]);
         let head = fx.repos.head(7);
         s.repos = vec![repo.into()];
         s.pins.clear();
@@ -129,6 +133,7 @@ impl Rig {
             s,
             b,
             seat,
+            controller,
             lander,
             admin: hgl_ai_bus::parse_credential(&admin).unwrap().unwrap(),
             coord,

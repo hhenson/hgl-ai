@@ -282,6 +282,7 @@ struct Fleet {
     _forge: Running,
     hub_url: String,
     hub_token: String,
+    review_token: String,
     dir: tempfile::TempDir,
     config: PathBuf,
     forge_token: String,
@@ -312,6 +313,13 @@ impl Fleet {
         };
         let mut users = Registry::default();
         let hub_token = users.issue("admin", Role::Admin, false).unwrap();
+        let review_token = users.issue("review", Role::Seat, false).unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(
+            hgl_ai_install::users::registry_path(&root.join("data")),
+            toml::to_string(&users).unwrap(),
+        )
+        .unwrap();
         std::fs::create_dir_all(root.join("hub/store")).unwrap();
         let conf = render_conf(
             "127.0.0.1",
@@ -386,6 +394,7 @@ profile = "local"
             _hub: hub,
             _forge: forge,
             hub_token,
+            review_token,
             dir,
             config,
             forge_token,

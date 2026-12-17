@@ -343,7 +343,7 @@ impl SolApproval {
 pub(crate) struct Review {
     rule: Rule,
     // Used only to record the existing wide-review sample after selection.
-    other_model: bool,
+    other_model: Option<u64>,
     clean: Option<(u64, usize)>,
     finding: Option<u64>,
 }
@@ -356,7 +356,7 @@ impl Review {
     pub fn sol_only(self) -> Option<usize> {
         self.clean().filter(|_| {
             self.rule == Rule::Verified
-                && !self.other_model
+                && self.other_model <= self.finding
                 && self.verdict() == Some(Verdict::Clean)
         })
     }
@@ -413,7 +413,9 @@ impl<'a> Reviews<'a> {
                     .is_some_and(|proof| proof.eligible(head, seq, reviewer, family, model, base)))
         {
             r.clean = r.clean.max(Some((seq, index)));
-            r.other_model |= Model::parse(family, model) != Some(Model::Sol);
+            if Model::parse(family, model) != Some(Model::Sol) {
+                r.other_model = r.other_model.max(Some(seq));
+            }
         }
     }
 

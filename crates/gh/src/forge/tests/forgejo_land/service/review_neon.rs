@@ -764,17 +764,20 @@ async fn request(r: &Rig) -> Note {
     n
 }
 
-async fn publish(r: &Rig, request: &Note, verdict: Verdict, evidence: &str) -> u64 {
+async fn publish(r: &Rig, request: &Note, seq: u64, verdict: Verdict, evidence: &str) -> u64 {
     let task = serde_json::from_value(json!({
         "seat": request.recipient, "repo": request.repo, "issue": request.issue,
         "head": request.head, "review": true, "stamp": request.review,
-        "base":"origin/main","main": r.fx.repos.base, "start": r.head,
+        "seq":seq,"base":"origin/main","main": r.fx.repos.base, "start": r.head,
         "created_at": request.created_at
     }))
     .unwrap();
     let note = review_note(r, ("r3", MODEL), Family::Gemini, verdict, evidence);
     let mut body = crate::state::parse_receipt(&note.body).unwrap();
-    body.review_base.clone_from(&request.base);
+    body.review_base = request
+        .review
+        .as_ref()
+        .and_then(|stamp| stamp.review_base.clone());
     let draft = serde_json::from_value(json!({
         "kind":"receipt", "to":r.s.coord_seat, "body":serde_json::to_string(&body).unwrap(),
         "from":"r9", "repo":"other","issue":8,"head":r.fx.repos.base
@@ -801,8 +804,8 @@ async fn shared_bridge_lands_the_assigned_original_once_and_keeps_findings_order
     r.s.gates.get_mut("alpha").unwrap().reviewer_keys.clear();
     reviewers(&r, "high").await;
     let ask = request(&r).await;
-    r.b.send(&ask).await.unwrap();
-    let seq = Box::pin(publish(&r, &ask, Verdict::Clean, "initial")).await;
+    let request_seq = r.controller.send(&ask).await.unwrap().seq;
+    let seq = Box::pin(publish(&r, &ask, request_seq, Verdict::Clean, "initial")).await;
     let source =
         r.b.read_page(&r.s.review_inboxes(), seq, 1)
             .await
@@ -816,7 +819,14 @@ async fn shared_bridge_lands_the_assigned_original_once_and_keeps_findings_order
             .record
             .contains(&format!("r3 (gemini) seq {seq}"))
     );
-    Box::pin(publish(&r, &ask, Verdict::Findings, "unresolved")).await;
+    Box::pin(publish(
+        &r,
+        &ask,
+        request_seq,
+        Verdict::Findings,
+        "unresolved",
+    ))
+    .await;
     let mut copy = source.note.clone();
     copy.recipient = r.s.controller.clone();
     r.b.send_routed_by(
@@ -831,7 +841,7 @@ async fn shared_bridge_lands_the_assigned_original_once_and_keeps_findings_order
     r.ask().await;
     r.round().await;
     assert_eq!(r.fx.repos.main(), r.fx.repos.base);
-    let fresh = Box::pin(publish(&r, &ask, Verdict::Clean, "resolved")).await;
+    let fresh = Box::pin(publish(&r, &ask, request_seq, Verdict::Clean, "resolved")).await;
     let read = report(&r).await;
     assert!(
         read.lines[1].record.contains(&format!("seq {fresh}")),
@@ -872,10 +882,12 @@ async fn shared_bridge_requires_the_prior_member_assignment_and_current_binding(
             "base" => n.base = Some(r.head.clone()),
             _ => n.review = None,
         }
-        if wrong != "missing" {
-            r.b.send(&n).await.unwrap();
-        }
-        Box::pin(publish(&r, &ask, Verdict::Clean, wrong)).await;
+        let request_seq = if wrong != "missing" {
+            r.controller.send(&n).await.unwrap().seq
+        } else {
+            1
+        };
+        Box::pin(publish(&r, &ask, request_seq, Verdict::Clean, wrong)).await;
         let read = report(&r).await;
         assert_eq!(
             read.lines[1].status,
@@ -884,7 +896,7 @@ async fn shared_bridge_requires_the_prior_member_assignment_and_current_binding(
             read.text()
         );
     }
-    r.b.send(&ask).await.unwrap();
+    r.controller.send(&ask).await.unwrap();
     assert_eq!(report(&r).await.lines[1].status, Status::Missing);
     for wrong in [
         "empty statement",
@@ -920,10 +932,18 @@ async fn shared_bridge_requires_the_prior_member_assignment_and_current_binding(
         );
     }
     let mut delta = ask;
-    delta.base = Some(r.fx.repos.base.clone());
+    delta.base = Some("main".into());
+    delta.review.as_mut().unwrap().review_base = Some(r.fx.repos.base.clone());
     delta.body = "Review this delta".into();
-    r.b.send(&delta).await.unwrap();
-    let seq = Box::pin(publish(&r, &delta, Verdict::Clean, "landed delta")).await;
+    let request_seq = r.controller.send(&delta).await.unwrap().seq;
+    let seq = Box::pin(publish(
+        &r,
+        &delta,
+        request_seq,
+        Verdict::Clean,
+        "landed delta",
+    ))
+    .await;
     let read = report(&r).await;
     assert_eq!(read.lines[1].status, Status::Holds, "{}", read.text());
     assert!(read.lines[1].record.contains(&format!("seq {seq}")));
@@ -981,7 +1001,7 @@ async fn signed_assigned_statements_before_role_stamps_count_at_the_reviewed_rev
             .unwrap()
         };
         let before = r.seat.send(&n).await.unwrap().seq;
-        crate::live_tests::assign_review(&r.b, &r.s, &n).await;
+        crate::live_tests::assign_review(&r.controller, &r.s, &mut n).await;
         assert!(verify(main, before).await.is_none());
         n.body.push(' ');
         let seq = r.seat.send(&n).await.unwrap().seq;
@@ -1048,17 +1068,7 @@ async fn confirmed_handoff(r: &Rig, later_finding: bool) {
     r.b.host_put(&controller).await.unwrap();
     let mut ask = request(r).await;
     ask.recipient = Seat::new(SOL.0).unwrap();
-    let mut ready = Note::new(
-        Seat::new("w2").unwrap(),
-        r.s.coord_seat.clone(),
-        NoteKind::Ready,
-        "Ready",
-    );
-    ready.issue = 6;
-    ready.repo.clone_from(&ask.repo);
-    ready.head.clone_from(&ask.head);
-    r.seat.send(&ready).await.unwrap();
-    let request = r.b.send(&ask).await.unwrap().seq;
+    let request = r.controller.send(&ask).await.unwrap().seq;
     // Signed verdict predating technical stamps, without a statement
     // of completion. Only the authenticated operator handoff can supply it.
     let mut original = review_note(r, SOL, Family::Gpt, Verdict::Clean, "");
@@ -1066,28 +1076,24 @@ async fn confirmed_handoff(r: &Rig, later_finding: bool) {
     let seq = r.seat.send(&original).await.unwrap().seq;
     let main = &r.fx.repos.base;
     let head = &r.head;
+    let tree = git(
+        &r.fx.repos.forge,
+        &["rev-parse", &format!("{head}^{{tree}}")],
+    );
     let mut note = Note::new(
         r.s.controller.clone(),
         Seat::new("operator").unwrap(),
         NoteKind::Note,
         format!(
-            "[codex] I confirm these completed assigned independent reviews at the exact live revisions.\n\n- alpha #7 head {head}, main {main}, tree {head}. r1 typed {request} completed clean {seq}, Forge 42."
+            "[codex] I confirm these completed assigned independent reviews at the exact live revisions.\n\n- alpha #7 head {head}, main {main}, tree {tree}. r1 typed {request} completed clean {seq}, Forge 42."
         ),
     );
     note.repo = Some("hgl-ai".into());
     note.issue = 2335;
     assert_eq!(report(r).await.lines[1].status, Status::Missing);
-    let mut unbound = note.clone();
-    unbound.body.push_str(" No matching bridge record.");
-    r.b.send(&unbound).await.unwrap();
-    assert_eq!(report(r).await.lines[1].status, Status::Missing);
-    // Only an unrelated Ready advertises the controller bridge's signer.
-    ready.sender = Seat::new("w1").unwrap();
-    ready.repo = Some("other".into());
-    ready.issue = 8;
-    ready.head = Some(r.fx.repos.base.clone());
-    r.b.send(&ready).await.unwrap();
+    // No unrelated Ready or Receipt from the controller bridge.
     for wrong in [
+        "tree",
         "publisher",
         "sender",
         "assignment",
@@ -1097,6 +1103,7 @@ async fn confirmed_handoff(r: &Rig, later_finding: bool) {
     ] {
         let mut bad = note.clone();
         match wrong {
+            "tree" => bad.body = bad.body.replace(&tree, head),
             "sender" => bad.sender = r.s.coord_seat.clone(),
             "assignment" => bad.body = bad.body.replace(&format!("typed {request}"), "typed 999"),
             "main" => bad.body = bad.body.replace(main, head),
@@ -1104,7 +1111,11 @@ async fn confirmed_handoff(r: &Rig, later_finding: bool) {
             "receipt" => bad.body = bad.body.replace(&format!("clean {seq}"), "clean 999"),
             _ => bad.body.push_str(" Wrong publisher."),
         }
-        let sender = if wrong == "publisher" { &r.seat } else { &r.b };
+        let sender = if wrong == "publisher" {
+            &r.seat
+        } else {
+            &r.controller
+        };
         sender.send(&bad).await.unwrap();
         let read = report(r).await;
         assert_eq!(
@@ -1117,7 +1128,7 @@ async fn confirmed_handoff(r: &Rig, later_finding: bool) {
     if later_finding {
         review_round(r, ASTRA, Family::Gpt, Verdict::Findings, "open finding").await;
     }
-    let confirmation = r.b.send(&note).await.unwrap().seq;
+    let confirmation = r.controller.send(&note).await.unwrap().seq;
     let read = report(r).await;
     assert_eq!(read.lines[1].status, Status::Holds, "{}", read.text());
     assert!(
@@ -1152,4 +1163,71 @@ async fn operator_handoff_authenticates_both_controller_records_and_the_original
 async fn delayed_operator_handoff_cannot_reorder_findings() {
     let r = Box::pin(Rig::new()).await;
     Box::pin(confirmed_handoff(&r, true)).await;
+}
+
+#[tokio::test]
+async fn shared_review_authenticates_both_publishers_and_the_exact_turn() {
+    let mut r = Box::pin(Rig::new()).await;
+    reviewers(&r, "high").await;
+    let mut ask = request(&r).await;
+    ask.base = Some("main".into());
+    // A valid hub user claims the controller envelope on ordinary intake.
+    let forged = r.seat.send(&ask).await.unwrap().seq;
+    Box::pin(publish(&r, &ask, forged, Verdict::Clean, "wrong assigner")).await;
+    assert_eq!(report(&r).await.lines[1].status, Status::Missing);
+    ask.body.push_str(" First authorized request.");
+    let old = r.controller.send(&ask).await.unwrap().seq;
+    ask.body.push_str(" Reassigned.");
+    let current = r.controller.send(&ask).await.unwrap().seq;
+    Box::pin(publish(&r, &ask, old, Verdict::Clean, "late answer")).await;
+    assert_eq!(report(&r).await.lines[1].status, Status::Missing);
+
+    for wrong in ["publisher", "checkout", "absent", "delta", "envelope"] {
+        let mut n = review_note(&r, ("r3", MODEL), Family::Gemini, Verdict::Clean, wrong);
+        n.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+            request: current,
+            main: r.fx.repos.base.clone(),
+            base: "origin/main".into(),
+        }));
+        match wrong {
+            "checkout" => n.receipt_checkout.as_mut().unwrap().main = r.head.clone(),
+            "absent" => n.receipt_checkout = None,
+            "delta" => {
+                let mut body = crate::state::parse_receipt(&n.body).unwrap();
+                body.review_base = Some(r.fx.repos.base.clone());
+                n.body = serde_json::to_string(&body).unwrap();
+            }
+            "envelope" => {
+                n.issue = 0;
+                n.repo = None;
+            }
+            _ => {}
+        }
+        let publisher = if wrong == "publisher" { &r.b } else { &r.seat };
+        publisher.send(&n).await.unwrap();
+        let read = report(&r).await;
+        assert_eq!(
+            read.lines[1].status,
+            Status::Missing,
+            "{wrong}: {}",
+            read.text()
+        );
+    }
+    Box::pin(publish(&r, &ask, current, Verdict::Clean, "named base")).await;
+    assert_eq!(report(&r).await.lines[1].status, Status::Holds);
+    r.s.review_publishers = Default::default();
+    assert_eq!(report(&r).await.lines[1].status, Status::Missing);
+}
+
+#[tokio::test]
+async fn authenticated_controller_inbox_keeps_the_body_only_task_binding() {
+    let mut r = Box::pin(Rig::new()).await;
+    reviewers(&r, "high").await;
+    trust_reviewers(&mut r);
+    let mut n = review_note(&r, ("r3", MODEL), Family::Gemini, Verdict::Clean, "direct");
+    n.issue = 0;
+    n.repo = None;
+    r.seat.send(&n).await.unwrap();
+    let read = report(&r).await;
+    assert_eq!(read.lines[1].status, Status::Holds, "{}", read.text());
 }

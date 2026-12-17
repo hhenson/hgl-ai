@@ -31,6 +31,14 @@ pub fn check_stamp(s: &str) -> Result<(), ProtoError> {
         .ok_or_else(|| ProtoError::Note(format!("time {s:?}: expected YYYYMMDDTHHMMSSZ")))
 }
 
+/// Resolved by the bridge for this member, never supplied in a receipt draft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCheckout {
+    pub request: u64,
+    pub base: String,
+    pub main: String,
+}
+
 /// The note envelope (§4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Note {
@@ -68,6 +76,8 @@ pub struct Note {
     /// Resolved reviewer effort, stamped by the bridge and signed with the receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_checkout: Option<Box<ReviewCheckout>>,
     /// An implementor Ready's `task.json` authorship at send time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_authors: Option<ReadyAuthors>,
@@ -148,6 +158,7 @@ impl Note {
             ready_authors: None,
             receipt_identity: None,
             receipt_effort: None,
+            receipt_checkout: None,
             class: None,
             sendback_class: None,
             review: None,
@@ -211,6 +222,15 @@ impl Note {
             return Err(ProtoError::Note(
                 "receipt effort requires an identity".into(),
             ));
+        }
+        if let Some(c) = &self.receipt_checkout {
+            if !matches!(self.receipt_identity, Some((Role::Reviewer, _, _)))
+                || c.request == 0
+                || c.base.is_empty()
+            {
+                return Err(ProtoError::Note("invalid review checkout".into()));
+            }
+            check_head(&c.main)?;
         }
         if let Some(authors) = &self.ready_authors
             && (self.kind != Kind::Ready
@@ -396,6 +416,12 @@ impl Note {
             .receipt_effort
             .as_ref()
             .map(|e| format!("receipt-effort={e}"));
+        let checkout = self.receipt_checkout.as_ref().map(|c| {
+            format!(
+                "receipt-checkout={}",
+                serde_json::to_string(c).expect("checkout encodes")
+            )
+        });
         let ready_authors = self.ready_authors.as_ref().map(|authors| {
             format!(
                 "ready-authors={}:{}",
@@ -427,6 +453,7 @@ impl Note {
         .chain(self.sendback_class.map(|c| Some(c.as_str())))
         .chain(identity.as_deref().map(Some))
         .chain(effort.as_deref().map(Some))
+        .chain(checkout.as_deref().map(Some))
         .chain(ready_authors.as_deref().map(Some))
         .chain(review.as_deref().map(Some))
         {
@@ -552,6 +579,7 @@ mod tests {
         note.receipt_identity = Some((Role::Reviewer, "gpt".into(), "model".into()));
         let legacy = serde_json::to_value(&note).unwrap();
         assert!(legacy.get("receipt_effort").is_none());
+        assert!(legacy.get("receipt_checkout").is_none());
         assert_eq!(serde_json::from_value::<Note>(legacy).unwrap(), note);
         let original = note.msg_id();
         note.receipt_effort = Some("low".into());
@@ -559,6 +587,16 @@ mod tests {
         assert_ne!(low, original);
         note.receipt_effort = Some("high".into());
         assert_ne!(low, note.msg_id());
+        let before = note.msg_id();
+        note.receipt_checkout = Some(Box::new(ReviewCheckout {
+            request: 1,
+            base: "origin/main".into(),
+            main: "c".repeat(40),
+        }));
+        assert_ne!(before, note.msg_id());
+        let stamped = note.msg_id();
+        note.receipt_checkout.as_mut().unwrap().request = 2;
+        assert_ne!(stamped, note.msg_id());
         note.validate().unwrap();
         note.receipt_identity = None;
         assert!(note.validate().is_err());

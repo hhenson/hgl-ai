@@ -483,7 +483,7 @@ async fn owner_review_requires_the_original_to_cover_the_current_base() {
             .unwrap()
             .reviewer_keys
             .remove(SOL.0);
-        crate::live_tests::assign_review(&r.b, &r.s, &note).await;
+        crate::live_tests::assign_review(&r.controller, &r.s, &mut note).await;
         let original = r.seat.send(&note).await.unwrap();
         // A routed copy can neither repair a stale main nor move the
         // clean verdict past a later finding.

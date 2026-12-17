@@ -4,6 +4,8 @@ pub mod exec;
 pub mod forge;
 pub mod guard;
 pub mod meter;
+mod review_publishers;
+pub use review_publishers::ReviewPublishers;
 
 pub use forge::{Forge, ForgeProvider, ForgeWrite, ResolvedRepo, RoleCredential, http};
 
@@ -197,6 +199,7 @@ impl GateRules {
 /// What every command needs from the host configuration, checked once.
 #[derive(Debug, Clone)]
 pub struct Settings {
+    pub review_publishers: std::sync::Arc<ReviewPublishers>,
     /// This host's label: it names the holder of a landing lock.
     pub host: String,
     /// Local installation identity recorded by landing commands for stale recovery.
@@ -419,6 +422,7 @@ impl Settings {
             .unwrap_or_default();
         Ok(Settings {
             host: cfg.host.clone(),
+            review_publishers: std::sync::Arc::new(ReviewPublishers::new(cfg)),
             landing_host_id: None,
             owner: g.owner.clone(),
             resolved_repos,

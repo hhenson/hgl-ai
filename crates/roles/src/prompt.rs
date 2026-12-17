@@ -396,6 +396,12 @@ fn review_rounds(t: &TaskFile) -> String {
     };
     let head = t.head.as_deref().unwrap_or("?");
     let mut s = String::new();
+    if let Some(base) = &stamp.review_base {
+        let _ = writeln!(
+            s,
+            "Review the stack delta from `{base}` to `{head}`. Include `review_base` with that predecessor in the receipt."
+        );
+    }
     match stamp.earlier.as_deref() {
         None => s.push_str(
             "This is your first review of this pull request. Read the whole diff and report \
@@ -1614,6 +1620,7 @@ note = "console phases"
         use hgl_ai_proto::{ReviewStamp, StampedFinding};
         if n == 1 {
             return ReviewStamp {
+                review_base: None,
                 round: 1,
                 earlier: None,
                 findings: vec![],
@@ -1621,6 +1628,7 @@ note = "console phases"
             };
         }
         ReviewStamp {
+            review_base: None,
             round: n,
             earlier: Some("d".repeat(40)),
             findings: vec![StampedFinding::new(

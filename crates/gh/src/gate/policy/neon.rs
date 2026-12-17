@@ -73,6 +73,48 @@ struct Original {
     confirmation: Option<u64>,
 }
 
+/// Only restricted intake or an independently resolved public user can
+/// authenticate a shared note. A self-advertised signer is never authority.
+async fn authenticated(
+    bus: &Bus,
+    keys: &BTreeMap<Seat, String>,
+    item: &StreamNote,
+) -> Result<bool> {
+    if item.signed_sender() {
+        return Ok(true);
+    }
+    let Some(key) = keys.get(&item.note.sender) else {
+        return Ok(false);
+    };
+    Ok(bus
+        .signed_note(item.seq, std::slice::from_ref(key))
+        .await?
+        .as_ref()
+        == Some(&item.note))
+}
+
+fn checkout_matches(
+    request: &StreamNote,
+    r: &ReviewReceipt,
+    checkout: Option<&hgl_ai_proto::ReviewCheckout>,
+) -> bool {
+    let n = &request.note;
+    let Some(stamp) = &n.review else { return false };
+    if n.head.as_ref() != Some(&r.head) || stamp.review_base != r.review_base {
+        return false;
+    }
+    let base = n.base.as_deref().unwrap_or("main");
+    match checkout {
+        Some(c) => {
+            c.request == request.seq
+                && c.main == r.main
+                && (c.base == format!("origin/{base}") || (c.base == base && base == c.main))
+        }
+        // Pre-stamp statements can only attest an unambiguous full review.
+        None => base == "main" && r.review_base.is_none(),
+    }
+}
+
 /// A set sends one typed request per member. Another member's request,
 /// a superseded assignment or a request after the original cannot bind it.
 async fn assignment(
@@ -80,9 +122,12 @@ async fn assignment(
     s: &Settings,
     r: &ReviewReceipt,
     seq: u64,
+    checkout: Option<&hgl_ai_proto::ReviewCheckout>,
+    keys: &BTreeMap<Seat, String>,
 ) -> Result<Option<StreamNote>> {
     let mut from = 1;
     let mut found = None;
+    let mut same_head = 0;
     while let (notes, Some(last)) = bus
         .read_page(std::slice::from_ref(&r.reviewer), from, 512)
         .await?
@@ -97,13 +142,17 @@ async fn assignment(
             {
                 continue;
             }
-            // Note validation also checks set membership at the envelope head.
+            if !authenticated(bus, keys, &item).await? {
+                continue;
+            }
+            if n.head.as_ref() == Some(&r.head) {
+                same_head += 1;
+            }
+            // A later reassignment invalidates the former turn. An old
+            // statement without a task sequence cannot distinguish two turns.
             found = (item.seq < seq
-                && n.head.as_ref() == Some(&r.head)
-                && n.review.is_some()
-                && n.base
-                    .as_ref()
-                    .is_none_or(|b| b == r.review_base.as_ref().unwrap_or(&r.main)))
+                && (checkout.is_some() || same_head == 1)
+                && checkout_matches(&item, r, checkout))
             .then_some(item);
         }
         from = last + 1;
@@ -156,6 +205,7 @@ impl VerifiedReviews {
         let hosts = bus.dispatch_hosts(chrono::Utc::now()).await?;
         let seats = Seats::from_hosts(&hosts);
         let keys = reviewer_keys(s, repo);
+        let publishers = s.review_publishers.keys(&s.controller, &s.coord_seat);
         let mut proof = Self::default();
         for (seq, reviewer) in candidates {
             if seq == 0 || proof.reviews.contains_key(&seq) {
@@ -166,7 +216,10 @@ impl VerifiedReviews {
                 continue;
             };
             let note = &item.note;
-            let Some(r) = crate::state::bound_receipt(s.owner_for(repo), note, false) else {
+            let pin = keys.and_then(|k| k.get(reviewer));
+            let shared = !item.signed_sender() && pin.is_none();
+            let optional = !shared && note.recipient == s.controller;
+            let Some(r) = crate::state::bound_receipt(s.owner_for(repo), note, optional) else {
                 continue;
             };
             let Some(live) = binding(&hosts, &r) else {
@@ -180,6 +233,10 @@ impl VerifiedReviews {
                 || (r.review_base.is_none() && r.main != main)
                 || r.reviewer.as_str() != reviewer
                 || r.verdict != Verdict::Clean
+                || note
+                    .receipt_checkout
+                    .as_ref()
+                    .is_some_and(|c| c.main != r.main)
                 || crate::state::forwarded_from(item.msg_id.as_deref()).is_some()
                 || !seats.accepts_review(item, &r)
                 || ((note.receipt_identity.is_some() || note.receipt_effort.is_some())
@@ -190,12 +247,12 @@ impl VerifiedReviews {
             // Interim owner rule: a signed statement from the assigned
             // reviewer can predate role stamps. Never ignore a conflicting stamp.
             let interim = note.receipt_identity.is_none();
-            let mut needs_request = interim;
+            let needs_request = interim || shared || note.receipt_checkout.is_some();
             if interim && item.msg_id.as_ref() != Some(&note.msg_id()) {
                 continue;
             }
             if !item.signed_sender() {
-                if let Some(key) = keys.and_then(|keys| keys.get(reviewer)) {
+                if let Some(key) = pin {
                     if bus
                         .signed_note(seq, std::slice::from_ref(key))
                         .await?
@@ -208,25 +265,41 @@ impl VerifiedReviews {
                     // Shared intake only accepts a retained, assigned original.
                     if bus.permits_note_sender(repo, &r.reviewer).is_some()
                         || item.msg_id.as_deref() != Some(&note.msg_id())
-                        || bus.original_signer(item).await?.is_none()
+                        || (!interim && note.receipt_checkout.is_none())
+                        || !authenticated(bus, &publishers, item).await?
                     {
                         continue;
                     }
-                    needs_request = true;
                 }
             }
             let mut confirmation = None;
             let assignment_seq = if needs_request {
-                let Some(request) = Box::pin(assignment(bus, s, &r, seq)).await? else {
+                let Some(request) = Box::pin(assignment(
+                    bus,
+                    s,
+                    &r,
+                    seq,
+                    note.receipt_checkout.as_deref(),
+                    &publishers,
+                ))
+                .await?
+                else {
                     continue;
                 };
                 // A completed statement stands on its own. Its proof must
                 // not depend on access to the operator's inbox or change
                 // when a later confirmation arrives.
                 if interim && r.evidence.trim().is_empty() {
-                    confirmation =
-                        Box::pin(confirmation::read(bus, s, &hosts, &request, seq, &r, main))
-                            .await?;
+                    confirmation = Box::pin(confirmation::read(
+                        bus,
+                        s,
+                        &publishers,
+                        &request,
+                        seq,
+                        &r,
+                        main,
+                    ))
+                    .await?;
                     if confirmation.is_none() {
                         continue;
                     }
@@ -289,6 +362,41 @@ impl VerifiedReviews {
 mod tests {
     use super::*;
     use crate::gate::policy::{Reviews, Rule};
+
+    #[test]
+    fn sol_sample_excludes_other_models_before_the_latest_finding() {
+        let mut r = crate::state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+        r.family = Family::Gpt;
+        r.model = "gpt-6.3-astra".into();
+        let mut sol = r.clone();
+        sol.model = "gpt-6.2-sol".into();
+        let verified = VerifiedReviews::fixture([(1, r.clone()), (3, sol.clone()), (4, r.clone())]);
+        let mut rounds = Reviews::for_pull(Rule::Verified, Some(&verified));
+        for (seq, verdict, model) in [
+            (3, Verdict::Clean, &sol.model),
+            (2, Verdict::Findings, &r.model),
+            (1, Verdict::Clean, &r.model),
+        ] {
+            rounds.record_receipt(
+                &r.head,
+                seq,
+                seq as usize,
+                verdict,
+                true,
+                (r.family, model, r.reviewer.as_str(), None),
+            );
+        }
+        assert_eq!(rounds.at(&r.head).sol_only(), Some(3));
+        rounds.record_receipt(
+            &r.head,
+            4,
+            4,
+            Verdict::Clean,
+            true,
+            (r.family, &r.model, r.reviewer.as_str(), None),
+        );
+        assert_eq!(rounds.at(&r.head).sol_only(), None);
+    }
 
     #[test]
     fn independent_neon_at_the_reviewed_head_needs_no_second_round() {
