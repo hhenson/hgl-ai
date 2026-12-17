@@ -59,6 +59,11 @@ async fn moved_gpt_car_keeps_findings_after_intervening_rejection_is_deleted() {
 }
 
 #[tokio::test]
+async fn moved_gpt_car_keeps_findings_when_rejection_races_receipt_publication() {
+    Box::pin(divergent(true, true, Signer::RacingRejection)).await;
+}
+
+#[tokio::test]
 async fn moved_gpt_car_keeps_legacy_findings_after_deletion_and_repeat() {
     Box::pin(divergent(true, true, Signer::LegacyDeletion)).await;
 }
@@ -99,6 +104,7 @@ async fn moved_gpt_car_keeps_findings_after_early_dismissal() {
 }
 
 enum Signer {
+    RacingRejection,
     DeletedRejection,
     DeletedThenRestored,
     LegacyDeletion,
@@ -130,7 +136,10 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
     let still_dismissed = matches!(order, Signer::DismissBefore | Signer::DismissAfter);
     let deleted = matches!(
         order,
-        Signer::DeletedRejection | Signer::DeletedThenRestored | Signer::LegacyDeletion
+        Signer::DeletedRejection
+            | Signer::DeletedThenRestored
+            | Signer::LegacyDeletion
+            | Signer::RacingRejection
     );
     let carried = deleted
         || prior_approval
@@ -259,9 +268,55 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
         bus.send(&ask).await.unwrap().seq
     };
     let request = assign("r1").await;
+    const BEFORE: &str = "2001-01-01T00:00:00Z";
+    const AFTER: &str = "2099-01-01T00:00:00Z";
+    let review = |id: u64, opened: &str, published: Option<&str>| {
+        fx.api.set(|r| {
+            r.reviews.retain(|(_, v, _)| v["id"] != id);
+            // A fresh decisive review silently dismisses this owner's earlier decisions.
+            if published.is_some() && !matches!(order, Signer::LateDraft | Signer::MissingEvent) {
+                for (pr, v, _) in &mut r.reviews {
+                    if *pr == 7 && v["user"]["login"] == s.owner && v["state"] == "APPROVED" {
+                        v["dismissed"] = true.into();
+                    }
+                }
+            }
+            r.reviews.push((
+                7,
+                serde_json::json!({
+                    "id": id, "user": {"login": s.owner},
+                    "state": if published.is_some() { "APPROVED" } else { "PENDING" },
+                    "commit_id": head, "submitted_at": opened, "updated_at": published, "comments_count": 0
+                }),
+                serde_json::Value::Null,
+            ));
+            if let Some(at) = published
+                && !matches!(order, Signer::MissingEvent)
+            {
+                r.issue(7).timeline.push(serde_json::json!({
+                    "id": id + 100, "type": "review", "review_id": id,
+                    "user": {"login": s.owner}, "created_at": at
+                }));
+            }
+        });
+    };
     if findings && architect {
         assign("r2").await;
     }
+    let reject = || {
+        let at = "2002-01-01T00:00:00Z";
+        review(2, at, Some(at));
+        fx.api.set(|r| {
+            r.reviews.last_mut().unwrap().1["state"] = "REQUEST_CHANGES".into();
+        });
+    };
+    let observe = async |n: &Note| {
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
+            Box::pin(crate::gate::receipt_owner_approval(&forge, &s, n)).await
+        })
+        .await
+    };
     let send = async |verdict, revision: &str, signer: &str| {
         let mut r = state::parse_receipt(&fixture("receipt.json")).unwrap();
         r.head.clone_from(&head);
@@ -301,16 +356,26 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
                 base: "origin/main".into(),
                 main: revision.into(),
             }));
-            let observed = fx
-                .run(async {
-                    let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
-                    Box::pin(crate::gate::receipt_owner_approval(&forge, &s, &n)).await
-                })
-                .await;
-            assert_eq!(observed, prior_approval.then_some(1));
+            let observed = observe(&n).await.map(|(id, _)| id);
+            let racing = matches!(order, Signer::RacingRejection);
+            assert_eq!(observed, (prior_approval || racing).then_some(1));
             n.receipt_checkout.as_mut().unwrap().owner_approval = observed;
+            if racing {
+                reject();
+            }
         }
-        bus.send(&n).await.unwrap().seq
+        let sent = bus.send(&n).await.unwrap();
+        if n.receipt_checkout
+            .as_ref()
+            .is_some_and(|c| c.owner_approval.is_some())
+        {
+            let after = observe(&n).await;
+            assert_eq!(after.is_some(), prior_approval);
+            Box::pin(bus.publish_receipt_event(&n, sent, after))
+                .await
+                .unwrap();
+        }
+        sent.seq
     };
     if signer_first {
         send(Verdict::Clean, &b, "arch").await;
@@ -324,38 +389,6 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
             CarGate::Failed(crate::gate::GateFailure::Findings)
         );
     }
-    const BEFORE: &str = "2001-01-01T00:00:00Z";
-    const AFTER: &str = "2099-01-01T00:00:00Z";
-    let review = |id: u64, opened: &str, published: Option<&str>| {
-        fx.api.set(|r| {
-            r.reviews.retain(|(_, v, _)| v["id"] != id);
-            // A fresh decisive review silently dismisses this owner's earlier decisions.
-            if published.is_some() && !matches!(order, Signer::LateDraft | Signer::MissingEvent) {
-                for (pr, v, _) in &mut r.reviews {
-                    if *pr == 7 && v["user"]["login"] == s.owner && v["state"] == "APPROVED" {
-                        v["dismissed"] = true.into();
-                    }
-                }
-            }
-            r.reviews.push((
-                7,
-                serde_json::json!({
-                    "id": id, "user": {"login": s.owner},
-                    "state": if published.is_some() { "APPROVED" } else { "PENDING" },
-                    "commit_id": head, "submitted_at": opened, "updated_at": published, "comments_count": 0
-                }),
-                serde_json::Value::Null,
-            ));
-            if let Some(at) = published
-                && !matches!(order, Signer::MissingEvent)
-            {
-                r.issue(7).timeline.push(serde_json::json!({
-                    "id": id + 100, "type": "review", "review_id": id,
-                    "user": {"login": s.owner}, "created_at": at
-                }));
-            }
-        });
-    };
     let set_dismissed = |id: u64, flag: bool, at: &str| {
         fx.api.set(|r| {
             let (_, v, _) = r
@@ -384,12 +417,8 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
     if prior_approval || early_dismissal || deleted {
         review(1, BEFORE, Some(BEFORE));
     }
-    if deleted {
-        let at = "2002-01-01T00:00:00Z";
-        review(2, at, Some(at));
-        fx.api.set(|r| {
-            r.reviews.last_mut().unwrap().1["state"] = "REQUEST_CHANGES".into();
-        });
+    if deleted && !matches!(order, Signer::RacingRejection) {
+        reject();
     }
     if matches!(order, Signer::BulkRestore) {
         review(2, "2001-06-01T00:00:00Z", Some("2001-06-01T00:00:00Z"));

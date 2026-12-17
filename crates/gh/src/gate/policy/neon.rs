@@ -470,10 +470,13 @@ impl VerifiedReviews {
                     seq,
                     Completion {
                         family: r.family,
-                        owner_approval: note
-                            .receipt_checkout
-                            .as_ref()
-                            .and_then(|c| c.owner_approval),
+                        owner_approval: if finding != 0 && seq > finding {
+                            Box::pin(bus.confirmed_owner_approval(item))
+                                .await
+                                .unwrap_or(None)
+                        } else {
+                            None
+                        },
                         assignment: assignment_seq,
                         published_at: item.published_at,
                         main: r.main.clone(),

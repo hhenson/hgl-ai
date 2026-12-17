@@ -1662,3 +1662,60 @@ async fn shared_bridge_compiler_final_after_sol() {
         }
     }
 }
+
+#[tokio::test]
+async fn shared_bridge_receipt_event_requires_original_publisher_and_prior_decision() {
+    let r = Box::pin(Rig::with_accounts(true)).await;
+    for case in [
+        "original",
+        "foreign",
+        "duplicate",
+        "restored",
+        "different",
+        "unsigned",
+    ] {
+        let mut note = review_note(&r, SOL, Family::Gpt, Verdict::Clean, case);
+        crate::live_tests::assign_review(&r.controller, &r.s, &mut note).await;
+        note.receipt_checkout.as_mut().unwrap().owner_approval = Some(17);
+        let mut sent = r.seat.send(&note).await.unwrap();
+        let source = r
+            .lander
+            .retained_note_on(&note.subject(), sent.seq, &note.msg_id())
+            .await
+            .unwrap()
+            .unwrap();
+        let cutoff = source.published_at.unwrap();
+        assert_eq!(
+            r.lander.confirmed_owner_approval(&source).await.unwrap(),
+            None
+        );
+        if case == "unsigned" {
+            let mut event = hgl_ai_proto::Event::for_note(&note).unwrap();
+            event.note = Some(hgl_ai_proto::EventNoteRef {
+                seq: sent.seq,
+                kind: note.kind,
+                from: note.sender.clone(),
+            });
+            r.seat.publish_hub_event(&event).await.unwrap();
+        } else {
+            if case == "duplicate" {
+                sent = r.seat.send(&note).await.unwrap();
+                assert!(sent.duplicate);
+            }
+            let after = match case {
+                "restored" => (17, cutoff),
+                "different" => (18, cutoff - 1),
+                _ => (17, cutoff - 1),
+            };
+            let publisher = if case == "foreign" { &r.b } else { &r.seat };
+            Box::pin(publisher.publish_receipt_event(&note, sent, Some(after)))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            r.lander.confirmed_owner_approval(&source).await.unwrap(),
+            (case == "original").then_some(17),
+            "{case}"
+        );
+    }
+}

@@ -954,7 +954,12 @@ standing Ready while it is retained.
   resolved commit. For a clean in a Forgejo repository with the owner bar,
   the bridge also records the ID of the live exact-head owner approval it
   observes at issuance, when available, in `receipt_checkout.owner_approval`.
-  The draft cannot supply this field. Match the checkout to the current stream, assignment,
+  The draft cannot supply this field. After JetStream acknowledges the original
+  receipt, the bridge reads the decision again. If the same approval is live
+  and its last update predates the stored receipt second, the bridge includes
+  the original Notes sequence, sender and kind in the existing receipt event
+  and signs it with the receipt key. A duplicate send cannot confirm it.
+  Match the checkout to the current stream, assignment,
   reviewer, repo, PR, head and receipt `main`. Reassignment invalidates an
   old turn. Under #2335 a signed statement predating checkout stamps can
   establish completion for a unique full assignment. Check any identity and
@@ -1648,10 +1653,13 @@ establish prior approval. Forgejo can silently dismiss earlier decisions
 when the same owner approves or requests changes again. Deletion removes
 the intervening review and its timeline entry. A surviving repeat cannot
 date the first dismissal. Credit a now-dismissed approval only when the
-authenticated assigned checkout also records that exact approval ID.
-Without that observation, the approval must still be active and the
-last update of the visible decision must predate the clean. An update
-timestamp cannot establish when a dismissal first took effect.
+authenticated assigned checkout records that exact approval ID and the
+retained receipt event confirms it. Verify the event envelope, original
+sequence, message ID and signature with the original note key. A pre-send
+read alone cannot exclude a rejection before JetStream stored the clean.
+Missing corroboration leaves turn completion intact. In that case the
+approval must still be active and its last update must predate the clean.
+An update timestamp cannot establish when a dismissal first took effect.
 A dismissal can also include every
 active review by that owner, even newer ones. The timeline omits the scope
 and any restoration time. End historical credit at the first possible

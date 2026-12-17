@@ -73,14 +73,17 @@ pub type AssignmentPublisher =
         &'a Draft,
     ) -> futures::future::BoxFuture<'a, Result<hgl_ai_bus::SendReceipt, String>>;
 
+/// Read the active owner review ID and the last update in Unix seconds.
+pub type OwnerApprovalReader = for<'a> fn(
+    &'a hgl_ai_config::Config,
+    &'a Note,
+) -> futures::future::BoxFuture<'a, Option<(u64, i64)>>;
+
 /// Application policies for drafts submitted to the turn endpoint.
 #[derive(Clone, Copy)]
 pub struct NotePublishers {
     pub assign: AssignmentPublisher,
-    pub owner_approval: for<'a> fn(
-        &'a hgl_ai_config::Config,
-        &'a Note,
-    ) -> futures::future::BoxFuture<'a, Option<u64>>,
+    pub owner_approval: OwnerApprovalReader,
     pub route_review: fn(&hgl_ai_config::Github, &mut Note) -> Result<(), String>,
     pub stage_review:
         fn(Seat, PrRecipe) -> futures::future::BoxFuture<'static, Result<u64, String>>,
@@ -273,7 +276,7 @@ impl TurnContext {
         }
         if note.receipt_checkout.is_some()
             && let Some((cfg, policy)) = publishers
-            && let Some(id) = (policy.owner_approval)(cfg, &note).await
+            && let Some((id, _)) = (policy.owner_approval)(cfg, &note).await
             && let Some(checkout) = &mut note.receipt_checkout
         {
             checkout.owner_approval = Some(id);
@@ -306,7 +309,21 @@ impl TurnContext {
             }
         }
         if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
-            bus.publish_event_best_effort(event).boxed().await;
+            if !receipt.duplicate
+                && note
+                    .receipt_checkout
+                    .as_ref()
+                    .is_some_and(|c| c.owner_approval.is_some())
+                && let Some((cfg, policy)) = publishers
+                && let Some(hub) = bus.jetstream_hub()
+            {
+                let after = (policy.owner_approval)(cfg, &note).await;
+                if let Err(e) = Box::pin(hub.publish_receipt_event(&note, receipt, after)).await {
+                    hgl_ai_bus::event_publish_failed(&event, &e);
+                }
+            } else {
+                bus.publish_event_best_effort(event).boxed().await;
+            }
         }
         Ok(Sent {
             seq: receipt.seq,
@@ -1464,7 +1481,7 @@ mod tests {
                     assert_eq!(note.issue, 2);
                     assert_eq!(note.head, Some("e".repeat(40)));
                     assert_eq!(note.receipt_checkout.as_ref().unwrap().owner_approval, None);
-                    Some(17)
+                    Some((17, 1))
                 })
             },
         };
