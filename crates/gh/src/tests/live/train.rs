@@ -8642,6 +8642,19 @@ async fn moved_gpt_car_drops_pending_handoff_after_coordinator_delivery() {
 #[tokio::test]
 async fn moved_gpt_car_renews_an_answered_request_after_main_moves() {
     moved_gpt_review("stale").await;
+    moved_gpt_review("sleeping").await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_preserves_verified_independent_direct_coverage() {
+    for case in ["direct", "direct wrong key", "direct contributor"] {
+        Box::pin(moved_gpt_review(case)).await;
+    }
+}
+
+#[tokio::test]
+async fn moved_gpt_car_waits_for_the_exact_delta_predecessor() {
+    Box::pin(moved_gpt_review("delta")).await;
 }
 
 async fn moved_gpt_review(case: &str) {
@@ -8719,7 +8732,7 @@ async fn moved_gpt_review(case: &str) {
     crate::routing::stamp_review(&b, &s, &mut direct)
         .await
         .unwrap();
-    if case.starts_with("contributor") {
+    if case.starts_with("contributor") || case == "direct contributor" {
         b.state_put(
             &crate::authors::key("alpha", 7),
             "task 980\nfamily gpt r1 old-model\n",
@@ -8730,8 +8743,33 @@ async fn moved_gpt_review(case: &str) {
     if matches!(case, "delivered" | "contributor request") {
         b.send(&direct).await.unwrap();
     }
+    if case.starts_with("direct") {
+        let pin = if case == "direct wrong key" {
+            "untrusted".to_owned()
+        } else {
+            b.nkey_public().unwrap()
+        };
+        s.gates
+            .entry("alpha".into())
+            .or_default()
+            .reviewer_keys
+            .insert(sol.to_string(), pin);
+        fx.api.set(|r| r.main = "a".repeat(40));
+        prior.main = "a".repeat(40);
+        prior.head = head.clone();
+        receipt.body = serde_json::to_string(&prior).unwrap();
+        receipt.head = Some(head.clone());
+        receipt.issue = 0;
+        receipt.repo = None;
+        receipt.receipt_identity = Some((
+            hgl_ai_proto::Role::Reviewer,
+            "gpt".into(),
+            prior.model.clone(),
+        ));
+        b.send(&receipt).await.unwrap();
+    }
     let mut superseded = None;
-    if case == "stale" {
+    if matches!(case, "stale" | "sleeping") {
         fx.api.set(|r| r.main = "c".repeat(40));
         superseded = Some(b.send(&direct).await.unwrap().seq);
         direct.body.push_str(" renewed");
@@ -8750,7 +8788,61 @@ async fn moved_gpt_review(case: &str) {
         snapshot.train.cars[0].review_asked = Some(head.clone());
         prior.main = "a".repeat(40);
     }
-    if matches!(case, "contributor receipt" | "stale") {
+    if case == "delta" {
+        let base = "d".repeat(40);
+        let main = "a".repeat(40);
+        fx.api.set(|r| {
+            r.main.clone_from(&main);
+            r.pull(8, &base);
+            r.commit(&head, &base);
+        });
+        direct.review.as_mut().unwrap().review_base = Some(base.clone());
+        let active = b.send(&direct).await.unwrap().seq;
+        receipt.receipt_identity = Some((
+            hgl_ai_proto::Role::Reviewer,
+            "gpt".into(),
+            prior.model.clone(),
+        ));
+        receipt.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+            stream: Some(b.notes_tail().await.unwrap().0),
+            request: active,
+            base: "origin/main".into(),
+            main: main.clone(),
+        }));
+        prior.review_base = Some(base.clone());
+        prior.main.clone_from(&main);
+        prior.head.clone_from(&head);
+        receipt.head = Some(head.clone());
+        receipt.body = serde_json::to_string(&prior).unwrap();
+        b.send(&receipt).await.unwrap();
+        snapshot.train.cars[0].review_asked = Some(head.clone());
+        snapshot.train.cars.insert(0, test_car(8, &base));
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
+            let car = &snapshot.train.cars[1];
+            for (actual, ahead, renew) in [
+                (&main, &base, false),
+                (&main, &main, true),
+                (&base, &base, false),
+            ] {
+                assert_eq!(
+                    train::stale_answer(&forge, &b, &s, "alpha", car, (actual, ahead))
+                        .await
+                        .unwrap(),
+                    renew
+                );
+            }
+            assert!(
+                !crate::gate::receipts_on_main(&fx.gh, &s, &b, "alpha", 7)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.receipt.head == head)
+            );
+        })
+        .await;
+    }
+    if matches!(case, "contributor receipt" | "stale" | "sleeping") {
         prior.head = head.clone();
         receipt.head = Some(head.clone());
         receipt.body = serde_json::to_string(&prior).unwrap();
@@ -8762,6 +8854,13 @@ async fn moved_gpt_review(case: &str) {
                 .iter()
                 .any(|r| r.receipt.head == head)
         );
+    }
+    if case == "sleeping" {
+        host.power = hgl_ai_proto::Power::Sleeping {
+            since: 1,
+            grace_until: 3,
+        };
+        b.host_put(&host).await.unwrap();
     }
     if let Some(old) = superseded {
         let checkout = receipt.receipt_checkout.as_mut().unwrap();
@@ -8779,7 +8878,7 @@ async fn moved_gpt_review(case: &str) {
                     &s,
                     "alpha",
                     &snapshot.train.cars[0],
-                    &prior.main,
+                    (&prior.main, &prior.main),
                 )
                 .await
             })
@@ -8812,6 +8911,7 @@ async fn moved_gpt_review(case: &str) {
     if matches!(case, "handoff delivered" | "handoff concurrent") {
         b.send(&direct).await.unwrap();
     }
+    let index = usize::from(case == "delta");
     for _ in 0..2 {
         snapshot = train::read(&b, "alpha").await.unwrap();
         fx.run(train::request_review(
@@ -8821,12 +8921,15 @@ async fn moved_gpt_review(case: &str) {
             "alpha",
             &lock,
             &mut snapshot,
-            0,
+            index,
         ))
         .await
         .unwrap();
         assert!(snapshot.train.pending.is_none());
-        assert_eq!(snapshot.train.cars[0].review_asked.as_ref(), Some(&head));
+        assert_eq!(
+            snapshot.train.cars[index].review_asked.as_ref(),
+            Some(&head)
+        );
     }
     let notes = b
         .read_page(&[s.controller.clone(), sol, neon], 1, 100)
@@ -8839,15 +8942,22 @@ async fn moved_gpt_review(case: &str) {
         .collect();
     assert_eq!(
         at_head.len(),
-        if case == "stale" {
+        if matches!(case, "stale" | "sleeping") {
             5
-        } else if case.starts_with("contributor") {
+        } else if case.starts_with("contributor")
+            || matches!(case, "delta" | "direct wrong key" | "direct contributor")
+        {
             2
         } else {
             1
         },
         "{case}"
     );
+    if matches!(case, "direct" | "delta") {
+        assert_eq!(at_head.last().unwrap().note.kind, Kind::Receipt);
+        lock.release().await;
+        return;
+    }
     if matches!(
         case,
         "delivered" | "handoff delivered" | "handoff concurrent"

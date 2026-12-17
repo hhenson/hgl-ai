@@ -695,6 +695,15 @@ impl Bus {
         self.intake.permits_sender(repo, sender)
     }
 
+    /// Would restricted intake accept a direct note signed by this connection?
+    /// Shared intake requires the caller to verify its own publisher bindings.
+    pub fn permits_own_note_sender(&self, repo: &str, sender: &Seat) -> Option<bool> {
+        let Some(public) = self.nkey_public() else {
+            return Some(false);
+        };
+        self.intake.permits_signer(repo, sender, &public)
+    }
+
     /// The public NKey of this connection's hub credential, if connected via NKey.
     pub fn nkey_public(&self) -> Option<String> {
         self.note_signer.as_deref().map(nkeys::KeyPair::public_key)

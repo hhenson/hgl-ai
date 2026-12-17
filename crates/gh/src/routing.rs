@@ -1015,12 +1015,17 @@ impl Facts<'_> {
                 if gpt && let Some(bus) = self.bus {
                     let check = async {
                         let turns = reviewers.requests(bus, pr, head, &author_seats).await?;
-                        if turns.blocked() || turns.clean.is_empty() {
+                        if turns.blocked() || turns.clean.is_none() {
                             return Ok(turns.blocked());
                         }
                         let forge = forge::for_repo(gh, self.settings, &key.repo)?;
                         let main = forge.main_head(&key.repo).await?;
-                        Box::pin(turns.current(&forge, bus, &reviewers, pr, head, &main)).await
+                        Box::pin(turns.covered(&forge, &key.repo, &main, |base| {
+                            self.pulls
+                                .iter()
+                                .any(|p| p.number() != pr && p.current_head(&key.repo, base))
+                        }))
+                        .await
                     };
                     match Box::pin(check).await {
                         Ok(true) => return Ok(Action::AlreadyRouted),
@@ -5075,7 +5080,24 @@ mod tests {
         }
 
         async fn pending_reviewers(parked: bool) {
-            let (hub, bus) = crate::live_tests::review_hub().await;
+            use hgl_ai_install::{
+                nats::Auth,
+                users::{Registry, Role as HubRole},
+            };
+            let mut users = Registry::default();
+            let admin = users.issue("admin", HubRole::Admin, false).unwrap();
+            let coord = users.issue("coord", HubRole::Coord, false).unwrap();
+            let worker = users.issue("review", HubRole::Seat, false).unwrap();
+            let hub = crate::live_tests::hub_with_auth(&Auth::Users(&users)).unwrap();
+            let connect = async |c: &str| {
+                Bus::connect_with(&hub.url, hgl_ai_bus::parse_credential(c).unwrap())
+                    .await
+                    .unwrap()
+            };
+            let bus = connect(&admin).await;
+            bus.provision().await.unwrap();
+            let router = connect(&coord).await;
+            let bridge = connect(&worker).await;
             let fx = Fixture::new(&["alpha"]);
             let head = "b".repeat(40);
             fx.api.set(|r| {
@@ -5084,7 +5106,13 @@ mod tests {
                 r.issue(980).labels.push(1);
             });
             let (mut s, mut infos) = (fx.s.clone(), Vec::new());
-            crate::live_tests::authorize_review_hub(&hub, &bus, &mut s);
+            let controller = s.controller.clone();
+            crate::live_tests::review_registry(
+                &hub,
+                &users,
+                &mut s,
+                &["r1", "r2", "r4", controller.as_str()],
+            );
             s.review_pools.insert(
                 "alpha".into(),
                 hgl_ai_config::ReviewPool {
@@ -5135,8 +5163,8 @@ mod tests {
             crate::routing::stamp_review(&bus, &s, &mut ask)
                 .await
                 .unwrap();
-            bus.send(&ask).await.unwrap();
-            let current = Facts::load(&bus, &s, &infos).await.unwrap();
+            bridge.send(&ask).await.unwrap();
+            let current = Facts::load(&router, &s, &infos).await.unwrap();
             let first = fx
                 .run(current.plan(&fx.gh, &ready(980, &head)))
                 .await
@@ -5156,8 +5184,8 @@ mod tests {
                     .entry("alpha".into())
                     .or_default()
                     .reviewer_keys
-                    .insert("r1".into(), bus.nkey_public().unwrap());
-                let pool = Facts::load(&bus, &fallback, &infos).await.unwrap();
+                    .insert("r1".into(), bridge.nkey_public().unwrap());
+                let pool = Facts::load(&router, &fallback, &infos).await.unwrap();
                 let plan = fx.run(pool.plan(&fx.gh, &ready(980, &head))).await.unwrap();
                 assert!(!matches!(&plan, Action::Review { .. }), "{plan:?}");
 
@@ -5184,23 +5212,63 @@ mod tests {
                 finding.verdict = Verdict::Findings;
                 let mut objection = reply.clone();
                 objection.body = serde_json::to_string(&finding).unwrap();
-                bus.send(&objection).await.unwrap();
-                let facts = Facts::load(&bus, &s, &infos).await.unwrap();
+                bridge.send(&objection).await.unwrap();
+                let facts = Facts::load(&router, &s, &infos).await.unwrap();
                 let action = fx
                     .run(facts.plan(&fx.gh, &ready(980, &head)))
                     .await
                     .unwrap();
                 assert!(!matches!(action, Action::Review { .. }));
-                bus.send(&reply).await.unwrap();
+                bridge.send(&reply).await.unwrap();
                 for (main, renew) in [("a", false), ("c", true)] {
                     fx.api.set(|r| r.main = main.repeat(40));
-                    let facts = Facts::load(&bus, &s, &infos).await.unwrap();
+                    let facts = Facts::load(&router, &s, &infos).await.unwrap();
                     let plan = fx
                         .run(facts.plan(&fx.gh, &ready(980, &head)))
                         .await
                         .unwrap();
                     assert_eq!(matches!(plan, Action::Review { .. }), renew, "{plan:?}");
                     assert_eq!(matches!(plan, Action::AlreadyRouted), !renew, "{plan:?}");
+                }
+                // Keep the original reviewer on its registered, sleeping host.
+                // Only the independently pinned replacement can take new work.
+                let mut sleeping = bus.hosts().await.unwrap().pop().unwrap();
+                let mut awake = sleeping.clone();
+                awake.host = "replacement".into();
+                awake.seats = vec![sleeping.seats.remove(0)];
+                sleeping.power = hgl_ai_proto::Power::Sleeping {
+                    since: 1,
+                    grace_until: 3,
+                };
+                bus.host_put(&sleeping).await.unwrap();
+                bus.host_put(&awake).await.unwrap();
+                fallback.review_publishers = s.review_publishers.clone();
+                let source = ready(980, &head);
+                for (main, renew) in [("a", false), ("c", true)] {
+                    fx.api.set(|r| r.main = main.repeat(40));
+                    let facts = Facts::load(&router, &fallback, &infos).await.unwrap();
+                    let plan = fx.run(facts.plan(&fx.gh, &source)).await.unwrap();
+                    if !renew {
+                        assert!(matches!(plan, Action::AlreadyRouted), "{plan:?}");
+                        continue;
+                    }
+                    assert!(
+                        matches!(&plan, Action::Review {to,..} if to.as_str()=="r1"),
+                        "{plan:?}"
+                    );
+                    let note = review_note(&fallback.coord_seat, &plan, &source, "");
+                    let seq = bridge.send(&source).await.unwrap().seq;
+                    let sent = router
+                        .send_routed_by(
+                            &fallback.coord_seat,
+                            &StreamNote::new(seq, source.clone()),
+                            &note,
+                            &routed_id(seq),
+                        )
+                        .await
+                        .unwrap();
+                    let key = router.nkey_public().unwrap();
+                    assert_eq!(bus.signed_note(sent.seq, &[key]).await.unwrap(), Some(note));
                 }
             }
         }

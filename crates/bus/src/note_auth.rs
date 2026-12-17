@@ -157,6 +157,16 @@ impl Intake {
         })
     }
 
+    pub(super) fn permits_signer(&self, repo: &str, sender: &Seat, public: &str) -> Option<bool> {
+        self.restricted.as_ref().map(|policy| {
+            policy
+                .seats
+                .get(sender)
+                .is_some_and(|key| key.public_key() == public)
+                && policy.repos.iter().any(|r| r.eq_ignore_ascii_case(repo))
+        })
+    }
+
     pub(super) fn set_coord(&mut self, coord: Seat) {
         if self.restricted.is_none() {
             self.coord = Some(coord);
@@ -279,6 +289,18 @@ mod tests {
         assert_eq!(intake.permits_sender("other", &reviewer), Some(false));
         assert_eq!(
             intake.permits_sender("alpha", &Seat::new("r2").unwrap()),
+            Some(false)
+        );
+        assert_eq!(
+            intake.permits_signer("alpha", &coord, &router.public_key()),
+            Some(true)
+        );
+        assert_eq!(
+            intake.permits_signer("alpha", &coord, &key.public_key()),
+            Some(false)
+        );
+        assert_eq!(
+            intake.permits_signer("other", &coord, &router.public_key()),
             Some(false)
         );
         let mut note = Note::new(reviewer, cfg.controller().unwrap(), Kind::Receipt, "review");

@@ -863,19 +863,39 @@ async fn pin_and_authenticated_coordinator_bind_a_real_checkout_and_prior_scope(
     reviewers(&r, "high").await;
     trust_reviewers(&mut r);
     crate::live_tests::revoke_publisher(&r._hub, "review");
-    let hosts = r.b.hosts().await.unwrap();
-    let reviewers = crate::gate::policy::StageReviewers {
-        settings: &r.s,
-        hosts: &hosts,
-        bus: Some(&r.b),
-        repo: "alpha",
+    let connect = async |cred: &str| {
+        Bus::connect_with(r.b.url(), hgl_ai_bus::parse_credential(cred).unwrap())
+            .await
+            .unwrap()
     };
-    assert!(reviewers.eligible(crate::gate::policy::Model::Neon, &Seat::new("r3").unwrap()));
-    let coord = Bus::connect_with(r.b.url(), hgl_ai_bus::parse_credential(&r.coord).unwrap())
-        .await
-        .unwrap();
+    let coord = connect(&r.coord).await;
+    let alternate = connect(&r.alternate_coord).await;
+    let hosts = r.b.hosts().await.unwrap();
+    let selectable = |bus: &Bus| {
+        crate::gate::policy::StageReviewers {
+            settings: &r.s,
+            hosts: &hosts,
+            bus: Some(bus),
+            repo: "alpha",
+        }
+        .eligible(crate::gate::policy::Model::Neon, &Seat::new("r3").unwrap())
+    };
+    assert!(!selectable(&alternate));
+    assert!(!selectable(&r.b));
+    assert!(selectable(&coord));
     let mut ask = request(&r).await;
     ask.sender = r.s.coord_seat.clone();
+    let wrong = alternate.send(&ask).await.unwrap().seq;
+    Box::pin(publish(
+        &r,
+        &ask,
+        wrong,
+        Verdict::Clean,
+        "wrong coordinator",
+    ))
+    .await;
+    assert_eq!(report(&r).await.lines[1].status, Status::Missing);
+    ask.body.push_str(" authenticated");
     let seq = coord.send(&ask).await.unwrap().seq;
     Box::pin(publish(&r, &ask, seq, Verdict::Clean, "complete")).await;
     assert_eq!(report(&r).await.lines[1].status, Status::Holds);
@@ -1320,7 +1340,7 @@ async fn shared_review_authenticates_both_publishers_and_the_exact_turn() {
     };
     let authors = Default::default();
     let pending = pool.requests(&r.b, 7, &r.head, &authors).await.unwrap();
-    assert!(pending.blocked() && pending.clean.is_empty());
+    assert!(pending.blocked() && pending.clean.is_none());
 
     for wrong in [
         "generation",
@@ -1365,7 +1385,7 @@ async fn shared_review_authenticates_both_publishers_and_the_exact_turn() {
     Box::pin(publish(&r, &ask, current, Verdict::Clean, "named base")).await;
     assert_eq!(report(&r).await.lines[1].status, Status::Holds);
     let done = pool.requests(&r.b, 7, &r.head, &authors).await.unwrap();
-    assert!(!done.blocked() && !done.clean.is_empty());
+    assert!(!done.blocked() && done.clean.is_some());
     let mut other = hosts[0].clone();
     other.host = "elsewhere".into();
     r.b.host_put(&other).await.unwrap();

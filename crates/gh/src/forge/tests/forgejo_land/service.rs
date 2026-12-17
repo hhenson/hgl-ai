@@ -30,6 +30,7 @@ struct Rig {
     lander: Bus,
     admin: hgl_ai_bus::Credential,
     coord: String,
+    alternate_coord: String,
     console: String,
     builder: String,
     _hub: Hub,
@@ -67,6 +68,7 @@ impl Rig {
             .unwrap();
         let landing = users.issue("lander", Role::Lander, false).unwrap();
         let coord = users.issue("coord", Role::Coord, false).unwrap();
+        let alternate_coord = users.issue("other-router", Role::Coord, false).unwrap();
         let console = users.issue("console", Role::Console, false).unwrap();
         let builder = users.issue("builder", Role::Builder, false).unwrap();
         let auth = if accounts {
@@ -144,6 +146,7 @@ impl Rig {
             lander,
             admin: hgl_ai_bus::parse_credential(&admin).unwrap().unwrap(),
             coord,
+            alternate_coord,
             console,
             builder,
             _hub: hub,

@@ -3032,7 +3032,7 @@ pub(crate) async fn stale_answer(
     s: &crate::Settings,
     repo: &str,
     car: &Car,
-    main: &str,
+    (main, ahead): (&str, &str),
 ) -> Result<bool> {
     use crate::gate::policy;
     if !s.gate_rules(repo).receipt {
@@ -3051,10 +3051,10 @@ pub(crate) async fn stale_answer(
         repo,
     };
     let turns = Box::pin(reviewers.requests(bus, car.pr, &car.head, &authors.seats)).await?;
-    if turns.blocked() || turns.handoff > turns.answered || turns.clean.is_empty() {
+    if turns.blocked() || turns.handoff > turns.answered || turns.clean.is_none() {
         return Ok(false);
     }
-    Ok(!Box::pin(turns.current(forge, bus, &reviewers, car.pr, &car.head, main)).await?)
+    Ok(!Box::pin(turns.covered(forge, repo, main, |base| base == ahead)).await?)
 }
 
 /// GPT work needs a fresh first-round selection. Other work can ask the original reviewer about the merge.
@@ -3128,7 +3128,13 @@ pub async fn request_review<G: crate::exec::Gh>(
             bus: Some(bus),
             repo,
         };
-        let receipts = crate::gate::receipts_on_main(gh, settings, bus, repo, car.pr).await?;
+        // Only the non-GPT merge-only path needs the original-head history.
+        // Filtering by landed bases here would discard a waiting stack delta.
+        let receipts = if gpt {
+            Vec::new()
+        } else {
+            crate::gate::receipts_on_main(gh, settings, bus, repo, car.pr).await?
+        };
         let mut from = 1;
         let turns = if gpt {
             Some(Box::pin(reviewers.requests(bus, car.pr, &car.head, &authors.seats)).await?)
@@ -3139,12 +3145,25 @@ pub async fn request_review<G: crate::exec::Gh>(
         let mut routed = if let Some(turns) = turns {
             if turns.blocked() || turns.handoff > turns.answered {
                 true
-            } else if turns.clean.is_empty() {
+            } else if turns.clean.is_none() {
                 false
             } else {
                 let forge = crate::forge::for_repo(gh, settings, repo)?;
                 let main = crate::gate::main_head(gh, settings, repo).await?;
-                Box::pin(turns.current(&forge, bus, &reviewers, car.pr, &car.head, &main)).await?
+                let ahead = if let Some(prior) = index
+                    .checked_sub(1)
+                    .and_then(|i| snapshot.train.cars.get(i))
+                    && turns.clean.as_ref().is_some_and(|proof| {
+                        proof
+                            .originals()
+                            .any(|r| r.review_base.as_ref() == Some(&prior.head))
+                    }) {
+                    predecessor_head_with_forge(&forge, repo, prior).await?
+                } else {
+                    None
+                };
+                Box::pin(turns.covered(&forge, repo, &main, |base| ahead.as_deref() == Some(base)))
+                    .await?
             }
         } else {
             receipts.iter().any(|r| {
@@ -3241,7 +3260,7 @@ pub async fn request_review<G: crate::exec::Gh>(
         let mut note = Note::new(settings.controller.clone(), recipient, kind, body);
         if answered != 0 {
             note.body.push_str(&format!(
-                "Main advanced after receipt {answered}. Review against current main.\n"
+                "Receipt {answered} no longer covers this position. Review against current main.\n"
             ));
         }
         note.repo = Some(repo.to_string());
@@ -5014,7 +5033,7 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                                 settings,
                                 repo,
                                 &car,
-                                &main,
+                                (&main, &ahead),
                             ))
                             .await?))
                     && !inspector.receipt_carries(&car, &ahead).await?
@@ -5752,7 +5771,7 @@ async fn step_pass<G: crate::exec::Gh>(
                             settings,
                             repo,
                             &car,
-                            &main,
+                            (&main, base),
                         ))
                         .await?))
                 && matches!(

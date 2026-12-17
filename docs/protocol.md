@@ -945,8 +945,9 @@ standing Ready while it is retained.
   controller or coordinator's typed assignment independently. A signer hint
   or live advertisement alone grants no authority. Missing or ambiguous
   bindings fail closed. A reviewer pin covers only the reviewer. Automatic
-  selection also requires authority for the assigning coordinator. At final
-  dispatch recheck the publisher bindings and retained Notes count.
+  selection checks the routing connection's signing key against the
+  configured coordinator binding. At final dispatch recheck the publisher
+  bindings and retained Notes count.
 
   The bridge signs `receipt_checkout` with the selected member's Notes stream
   creation time in nanoseconds (`stream`), request sequence, checkout ref and
@@ -1607,6 +1608,10 @@ Only a verified earlier assignment and signed checkout establish
 `earlier_scope`. Without a match on main and delta predecessor the reviewer
 reads the whole assigned diff. A later verified clean resolves earlier
 findings even when a subsequent main advance requires review renewal.
+Count verified independent direct originals when scheduling reviews. A
+sleeping reviewer keeps completed coverage but cannot take new work.
+A verified delta on the live predecessor waits for its base to land.
+Only actual main can satisfy the landing gate.
 
 A pre-check sendback carries `sendback_class: "precheck"`. It goes to the current
 author and carries no task difficulty. Review sendbacks omit this field and

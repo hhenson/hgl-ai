@@ -38,11 +38,15 @@ impl StageReviewers<'_> {
         self.assigned(seat)
             && model.serves(self.hosts, seat)
             && self.bus.is_none_or(|bus| {
-                bus.permits_note_sender(self.repo, &s.coord_seat)
+                bus.permits_own_note_sender(self.repo, &s.coord_seat)
                     .unwrap_or_else(|| {
                         s.review_publishers
                             .keys(&s.controller, &s.coord_seat)
-                            .contains_key(&s.coord_seat)
+                            .get(&s.coord_seat)
+                            .is_some_and(|keys| {
+                                bus.nkey_public()
+                                    .is_some_and(|signer| keys.contains(&signer))
+                            })
                     })
             })
     }
@@ -191,7 +195,7 @@ fn binding(hosts: &[HostRecord], r: &ReviewReceipt) -> Option<Binding> {
 
 enum Purpose<'a> {
     Gate(&'a str),
-    ResolveFinding,
+    History,
     PriorScope,
 }
 
@@ -282,7 +286,7 @@ impl VerifiedReviews {
             };
             let main = match purpose {
                 Purpose::Gate(main) => main,
-                Purpose::ResolveFinding | Purpose::PriorScope => &r.main,
+                Purpose::History | Purpose::PriorScope => &r.main,
             };
             // The caller checks delta ancestry against actual main. A full
             // review must name that main directly.
