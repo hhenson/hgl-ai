@@ -1784,7 +1784,7 @@ async fn interrupted_legacy_relabel_keeps_the_copied_origin_after_stream_replace
 #[tokio::test]
 async fn relabel_recovers_a_copied_tree_and_preserves_the_original_stream() {
     for retired in [false, true] {
-        recover_copied_tree(retired).await;
+        Box::pin(recover_copied_tree(retired)).await;
     }
 }
 
