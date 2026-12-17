@@ -57,6 +57,7 @@ struct Drill {
     fleet: Fleet,
     client: Client,
     bus: Bus,
+    bridge: Bus,
     mirror: PathBuf,
     helper_config: PathBuf,
     lander_token: PathBuf,
@@ -125,6 +126,13 @@ fn account(root: &Path, name: &str, role: hgl_ai_config::ForgeRole) -> PathBuf {
 impl Drill {
     async fn start(fleet: Fleet) -> Self {
         fleet.github_down(true);
+        let bus = fleet.bus().await;
+        let bridge = Bus::connect_with(
+            &fleet.hub_url,
+            hgl_ai_bus::parse_credential(&fleet.review_token).unwrap(),
+        )
+        .await
+        .unwrap();
         let root = fleet.dir.path();
         let file = account(root, "lander", hgl_ai_config::ForgeRole::Lander);
         let service = account(root, "service-bot", hgl_ai_config::ForgeRole::Service);
@@ -146,8 +154,18 @@ impl Drill {
                 REPO.into(),
                 example["github"]["gate"][REPO].clone().try_into().unwrap(),
             );
+            cfg.hub.token_file = root.join("routing.cred").display().to_string();
+            cfg.fleet.review_registry = Some(root.join("server/review-authority/hub-users.toml"));
+            cfg.fleet.review_coordinator_user = Some("routing".into());
+            cfg.fleet.bridge_hosts.insert(
+                "review".into(),
+                [Seat::new("r1").unwrap(), Seat::new("controller").unwrap()].into(),
+            );
         });
         let mut cfg = hgl_ai_config::Config::load(&fleet.config).unwrap();
+        assert!(cfg.server.is_none());
+        cfg.hub.token_file = root.join("landing.cred").display().to_string();
+        cfg.paths.data_dir = root.join("landing-data").display().to_string();
         cfg.forge_install = Some(
             toml::from_str(&format!(
                 r#"
@@ -268,9 +286,6 @@ off_host_dir = "{}"
             .as_u64()
             .unwrap();
         let head = pull["head"]["sha"].as_str().unwrap().to_owned();
-        let bus = Bus::connect_url(&fleet.hub_url, Some(fleet.hub_token.clone()))
-            .await
-            .unwrap();
         bus.state_put(
             &format!("authors.{REPO}.{pr}"),
             &format!("task {task}\nfamily gpt\n"),
@@ -283,6 +298,7 @@ off_host_dir = "{}"
             helper_config,
             client,
             bus,
+            bridge,
             mirror,
             base,
             pr,
@@ -502,10 +518,29 @@ off_host_dir = "{}"
     }
 
     async fn receipt(&self) {
-        self.review("gpt", "gpt-6.2-sol").await;
+        let mut request = Note::new(
+            Seat::new("controller").unwrap(),
+            Seat::new("r1").unwrap(),
+            Kind::Review,
+            "Review this pull request",
+        );
+        request.repo = Some(REPO.into());
+        request.issue = self.pr;
+        request.head = Some(self.head.clone());
+        request.review = Some(hgl_ai_proto::ReviewStamp {
+            stream: None,
+            earlier_scope: None,
+            review_base: None,
+            round: 1,
+            earlier: None,
+            findings: Vec::new(),
+            set: None,
+        });
+        let seq = self.bridge.send(&request).await.unwrap().seq;
+        self.review("gpt", "gpt-6.2-sol", Some(seq)).await;
     }
 
-    async fn review(&self, family: &str, model: &str) {
+    async fn review(&self, family: &str, model: &str, request: Option<u64>) {
         self.bus.host_put(&serde_json::from_value(json!({
             "host":"review","updated_at":hgl_ai_proto::utc_now_stamp(),"memcap_gb":64,"work_root_free_gb":100,
             "seats":[{"seat":"r1","role":"reviewer","family":family,"runtime":"codex","model":model}]
@@ -526,7 +561,17 @@ off_host_dir = "{}"
         note.issue = self.pr;
         note.head = Some(self.head.clone());
         note.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, family.into(), model.into()));
-        self.bus.send(&note).await.unwrap();
+        let generation = self.bus.notes_tail().await.unwrap().0;
+        note.receipt_checkout = request.map(|request| {
+            Box::new(hgl_ai_proto::ReviewCheckout {
+                owner_approval: None,
+                stream: Some(generation),
+                request,
+                base: "origin/main".into(),
+                main: self.base.clone(),
+            })
+        });
+        self.bridge.send(&note).await.unwrap();
     }
 
     async fn verdict(&self, rev: u64, platform: &str, word: &str) {
@@ -559,20 +604,232 @@ fn refused(o: Output, why: &str) {
 }
 
 #[tokio::test]
+async fn owner_approval_publication_is_readable_from_the_service_profile() {
+    use hgl_ai_gh::forge::{Forge, LandingTarget, ReviewState};
+
+    let Some(fleet) = Fleet::start().await else {
+        return;
+    };
+    let d = Drill::start(fleet).await;
+    let cfg = hgl_ai_config::Config::load(&d.fleet.config).unwrap();
+    let service = std::fs::read_to_string(&cfg.github.profile_tokens["local"]).unwrap();
+    let admin = &d.fleet.forge_token;
+    let post = |path: &str, token: &str, body: Value| {
+        Req::with("POST", format!("{API}/{path}"), token, &body.to_string())
+    };
+    send(
+        &d.client,
+        post(
+            "contents",
+            admin,
+            json!({
+                "branch":"main","new_branch":"codex/history","message":"add history",
+                "files":[{"operation":"create","path":"docs/history.md","content":"TmV4dAo="}]
+            }),
+        ),
+    )
+    .await;
+    // The owner may approve a PR opened by another account.
+    let pull = send(
+        &d.client,
+        post(
+            "pulls",
+            &service,
+            json!({
+                "base":"main","head":"codex/history","title":"History"
+            }),
+        ),
+    )
+    .await;
+    let pr = pull["number"].as_u64().unwrap();
+    let head = pull["head"]["sha"].as_str().unwrap();
+    let approval = send(
+        &d.client,
+        post(
+            &format!("pulls/{pr}/reviews"),
+            admin,
+            json!({
+                "event":"APPROVED","commit_id":head
+            }),
+        ),
+    )
+    .await;
+    let settings = hgl_ai_gh::Settings::from_config(&cfg).unwrap();
+    let gh = hgl_ai_gh::exec::GhCli::no_github();
+    let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, REPO).unwrap();
+    let target = LandingTarget::new(&settings, REPO, pr, head).unwrap();
+    let reviews = forge.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].state, ReviewState::Approved);
+    assert_eq!(reviews[0].id, approval["id"]);
+    assert!(reviews[0].updated_at.is_some());
+    let timeline = d.get(&format!("issues/{pr}/timeline")).await;
+    let event = timeline
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "review" && e["review_id"] == approval["id"])
+        .unwrap();
+    assert_eq!(
+        reviews[0].published_at.as_deref().unwrap(),
+        event["created_at"]
+    );
+
+    let endpoint = format!("pulls/{pr}/reviews");
+    let next = send(
+        &d.client,
+        post(
+            &endpoint,
+            admin,
+            json!({"event":"APPROVED","commit_id":head}),
+        ),
+    )
+    .await;
+    let id = next["id"].as_u64().unwrap();
+    let reviews = forge.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(reviews[0].id, id);
+    assert_eq!(reviews[1].id, approval["id"]);
+    assert_eq!(reviews[1].state, ReviewState::Dismissed);
+    let timeline = d.get(&format!("issues/{pr}/timeline")).await;
+    assert!(
+        !timeline
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "dismiss_review")
+    );
+    assert_eq!(reviews[1].dismissal.unwrap().first_at, None);
+
+    send(
+        &d.client,
+        post(
+            &format!("{endpoint}/{id}/dismissals"),
+            admin,
+            json!({"message":"reconsider","priors":true}),
+        ),
+    )
+    .await;
+    let dismissed = forge.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(dismissed[0].state, ReviewState::Dismissed);
+    let transition = dismissed[0].dismissal.unwrap();
+    assert_eq!(transition.decision, ReviewState::Approved);
+    let at = transition.first_at.unwrap();
+
+    send(
+        &d.client,
+        post(&format!("{endpoint}/{id}/undismissals"), admin, json!({})),
+    )
+    .await;
+    let restored = forge.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(restored[0].state, ReviewState::Approved);
+    assert_eq!(restored[0].dismissal, Some(transition));
+    assert_eq!(restored[0].decision_at(at), ReviewState::Dismissed);
+
+    // Target the already superseded review. Forgejo's priors option also
+    // dismisses newer active reviews, without naming them on the timeline.
+    let latest = send(
+        &d.client,
+        post(
+            &endpoint,
+            admin,
+            json!({"event":"APPROVED","commit_id":head}),
+        ),
+    )
+    .await;
+    let latest_id = latest["id"].as_u64().unwrap();
+    let older = approval["id"].as_u64().unwrap();
+    send(
+        &d.client,
+        post(
+            &format!("{endpoint}/{older}/dismissals"),
+            admin,
+            json!({"message":"dismiss together","priors":true}),
+        ),
+    )
+    .await;
+    let bulk = forge.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(bulk[0].id, latest_id);
+    assert_eq!(bulk[0].state, ReviewState::Dismissed);
+    send(
+        &d.client,
+        post(
+            &format!("{endpoint}/{latest_id}/undismissals"),
+            admin,
+            json!({}),
+        ),
+    )
+    .await;
+    let restored = forge.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(restored[0].state, ReviewState::Approved);
+    let timeline = d.get(&format!("issues/{pr}/timeline")).await;
+    let targets: Vec<_> = timeline
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "dismiss_review")
+        .map(|e| e["review_id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(targets, [id, older]);
+    let cutoff = bulk[0].dismissal.unwrap().first_at.unwrap();
+    assert_eq!(restored[0].decision_at(cutoff), ReviewState::Dismissed);
+
+    // A deleted intervening rejection looks like an ordinary repeat.
+    // Verify the provider actually loses both the row and the event.
+    let reject = send(
+        &d.client,
+        post(
+            &endpoint,
+            admin,
+            json!({"event":"REQUEST_CHANGES","commit_id":head,"body":"please revise"}),
+        ),
+    )
+    .await;
+    let rejected = reject["id"].as_u64().unwrap();
+    let during = forge.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(during[0].state, ReviewState::ChangesRequested);
+    assert!(during[0].published_at.is_some());
+    assert_eq!(during[1].state, ReviewState::Dismissed);
+    send(
+        &d.client,
+        Req::with("DELETE", format!("{API}/{endpoint}/{rejected}"), admin, ""),
+    )
+    .await;
+    send(
+        &d.client,
+        post(
+            &endpoint,
+            admin,
+            json!({"event":"APPROVED","commit_id":head}),
+        ),
+    )
+    .await;
+    let after = forge.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(after[0].state, ReviewState::Approved);
+    assert_eq!(after[1].id, latest_id);
+    assert_eq!(after[1].state, ReviewState::Dismissed);
+    assert!(after.iter().all(|r| r.id != rejected));
+    let events = d.get(&format!("issues/{pr}/timeline")).await;
+    assert!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["review_id"] != rejected)
+    );
+}
+
+#[tokio::test]
 async fn protected_standard_gpt_landing_needs_a_first_review_even_with_passing_builds() {
     let Some(fleet) = Fleet::start().await else {
         return;
     };
     let d = Drill::start(fleet).await;
     d.passing_builds().await;
-    refused(
-        d.land(),
-        "need a clean Neon or fallback Sol review at this head",
-    );
-    d.review("claude", "claude-opus-5-5").await;
+    refused(d.land(), "need a verified independent review at this head");
+    d.review("claude", "claude-opus-5-5", None).await;
     refused(
         d.helper(),
-        "need a clean Neon or fallback Sol review at this head",
+        "need a verified independent review at this head",
     );
     assert_eq!(d.main().await, d.base);
     assert!(d.bus.state_get("landed.log").await.unwrap().is_none());
@@ -591,18 +848,33 @@ async fn protected_standard_gpt_landing_needs_a_first_review_even_with_passing_b
     d.acknowledged_once(&first, None).await;
 }
 
-// The fixture user owns the token and runs the real helper. Only the caller
-// moves to a subordinate UID. It must see the file, fail to open it, and send
-// its request through the pipe before the helper can land anything.
+// The fixture user runs the fixed-profile helper. A separate server UID
+// publishes the view. A third UID sends the request through a pipe.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn separate_caller_cannot_read_the_lander_token() {
     use std::os::unix::fs::PermissionsExt;
-    let caller = || {
+    if std::env::var_os("HGL_AI_FIXTURE_REGISTRY_WRITER").is_some() {
+        let users: hgl_ai_install::users::Registry =
+            serde_json::from_reader(std::io::stdin()).unwrap();
+        let env = hgl_ai_install::Env::with_profile(
+            "server/server.toml".into(),
+            hgl_ai_config::install::InstallProfile::legacy().clone(),
+        )
+        .unwrap();
+        users
+            .save(&hgl_ai_install::RealSystem::new(env), Path::new("server"))
+            .unwrap();
+        return;
+    }
+    let namespace = || {
         let mut cmd = Command::new("podman");
-        cmd.env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .args(["unshare", "unshare", "--setuid", "1"]);
+        cmd.env_clear().env("PATH", "/usr/bin:/bin").arg("unshare");
+        cmd
+    };
+    let caller = || {
+        let mut cmd = namespace();
+        cmd.args(["unshare", "--setuid", "1"]);
         cmd
     };
     let unavailable = |why: &str| {
@@ -631,6 +903,55 @@ async fn separate_caller_cannot_read_the_lander_token() {
     // Allow traversal from the inherited working directory. A denied open
     // must be due to the private file, not an unsearchable parent.
     std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o711)).unwrap();
+    std::fs::set_permissions(d.fleet.dir.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    let root = d.fleet.dir.path();
+    let server = root.join("server");
+    let users: hgl_ai_install::users::Registry =
+        toml::from_str(&std::fs::read_to_string(server.join("hub-users.toml")).unwrap()).unwrap();
+    let writer = root.join("writer");
+    std::fs::copy(std::env::current_exe().unwrap(), &writer).unwrap();
+    std::fs::set_permissions(&writer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for dir in [&server, &server.join("review-authority")] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    ok(&namespace()
+        .current_dir(root)
+        .args(["chown", "2", "server", "server/review-authority"])
+        .output()
+        .unwrap());
+    let publish = |registry: &hgl_ai_install::users::Registry| {
+        let mut child = namespace()
+            .current_dir(root)
+            .args([
+                "unshare",
+                "--setuid",
+                "2",
+                "sh",
+                "-ec",
+                r#"test "$(id -u)" = 2
+               export HGL_AI_FIXTURE_REGISTRY_WRITER=1 HOME=.
+               exec ./writer --exact landing::separate_caller_cannot_read_the_lander_token"#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(child.stdin.take().unwrap(), registry).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(ok(&out).contains("1 passed"));
+        assert!(std::fs::File::open(server.join("hub-users.toml")).is_err());
+    };
+    publish(&Default::default());
+    refused(
+        d.helper(),
+        "need a verified independent review at this head",
+    );
+    assert_eq!(d.main().await, d.base);
+    publish(&users);
+    ok(&d
+        .fleet
+        .run(&["gh", "land", REPO, &d.pr.to_string(), &d.head, "--dry-run"]));
     let mut initiator = caller()
         .current_dir(home)
         .args([
@@ -641,6 +962,11 @@ async fn separate_caller_cannot_read_the_lander_token() {
             test "$(stat -c %u:%a lander.token)" = 0:600
             test -s lander.token && test ! -r lander.token || exit 1
             if ( : < lander.token ) 2>/dev/null; then exit 1; fi
+            test "$(stat -c %u:%a ../server/review-authority/hub-users.toml)" = 2:644
+            test ! -r ../server/hub-users.toml
+            test ! -r ../landing.cred
+            grep -q '^name = "review"$' ../server/review-authority/hub-users.toml
+            test ! -w ../server/review-authority/hub-users.toml
             printf '%s' "$1"
         "#,
             "caller",
@@ -654,6 +980,12 @@ async fn separate_caller_cannot_read_the_lander_token() {
         .stdin(initiator.stdout.take().unwrap())
         .output()
         .unwrap();
+    // Restore ownership for TempDir cleanup only after the helper has exited.
+    ok(&namespace()
+        .current_dir(root)
+        .args(["chown", "-R", "0", "server"])
+        .output()
+        .unwrap());
     assert!(initiator.wait().unwrap().success());
     ok(&result);
     d.acknowledged_once(&d.landing().await, None).await;

@@ -55,8 +55,37 @@ pub(crate) fn is_displayable_failure(text: &str) -> bool {
         && hgl_ai_proto::redact::is_plain(text)
 }
 
-fn approved(review: &PullReview, target: &LandingTarget) -> bool {
-    review.state == ReviewState::Approved
+pub(crate) fn approved(review: &PullReview, target: &LandingTarget) -> bool {
+    approved_as(review, target, review.state)
+}
+
+pub(crate) fn approved_at(
+    review: &PullReview,
+    target: &LandingTarget,
+    cutoff: i64,
+    observed: Option<u64>,
+) -> bool {
+    // A later repeat or even a dated dismissal may hide an earlier
+    // silent interruption. Only the assigned bridge's original observation
+    // can corroborate a now-dismissed approval. Known interruptions win.
+    let witnessed = observed == Some(review.id);
+    if !witnessed
+        && (review.state != ReviewState::Approved
+            || review.updated_at.is_none_or(|at| at >= cutoff))
+    {
+        return false;
+    }
+    let state = match review.dismissal {
+        Some(d) if witnessed && d.first_at.is_none() && review.state == ReviewState::Dismissed => {
+            d.decision
+        }
+        _ => review.decision_at(cutoff),
+    };
+    approved_as(review, target, state)
+}
+
+fn approved_as(review: &PullReview, target: &LandingTarget, state: ReviewState) -> bool {
+    state == ReviewState::Approved
         && review.commit.as_deref() == Some(target.head.as_str())
         && review.author.eq_ignore_ascii_case(&target.owner)
 }

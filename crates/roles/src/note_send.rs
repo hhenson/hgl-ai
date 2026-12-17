@@ -83,14 +83,55 @@ pub type ThreadResolver =
         Resolve,
     ) -> futures::future::BoxFuture<'a, Result<ThreadOutcome, String>>;
 
+/// Read the active owner review ID and the last update in Unix seconds.
+pub type OwnerApprovalReader = for<'a> fn(
+    &'a hgl_ai_config::Config,
+    &'a Note,
+) -> futures::future::BoxFuture<'a, Option<(u64, i64)>>;
+
 /// Application policies for drafts submitted to the turn endpoint.
 #[derive(Clone, Copy)]
 pub struct NotePublishers {
     pub resolve_thread: ThreadResolver,
     pub assign: AssignmentPublisher,
+    pub owner_approval: OwnerApprovalReader,
     pub route_review: fn(&hgl_ai_config::Github, &mut Note) -> Result<(), String>,
     pub stage_review:
         fn(Seat, PrRecipe) -> futures::future::BoxFuture<'static, Result<u64, String>>,
+}
+
+/// Exercise the production turn publisher from a service integration fixture.
+#[cfg(feature = "test-util")]
+pub async fn publish_review_fixture(
+    bus: &hgl_ai_bus::Bus,
+    task: TaskFile,
+    reviewer: &hgl_ai_proto::SeatRecord,
+    controller: Seat,
+    draft: Draft,
+) -> Result<Sent, String> {
+    assert!(task.review && task.seat == reviewer.seat && draft.kind == Kind::Receipt);
+    TurnContext {
+        seat: reviewer.seat.clone(),
+        task: Some(task),
+        set: Vec::new(),
+        checkout: PathBuf::new(),
+        git: Git::default(),
+        owner: String::new(),
+        repo_owners: Default::default(),
+        family: reviewer.family.as_str().into(),
+        model: reviewer.model.clone(),
+        runtime: reviewer.runtime.as_str().into(),
+        effort: reviewer.effort.clone(),
+        controller,
+        ready_destination: None,
+        coord: None,
+        role: reviewer.role,
+        land_check: None,
+        handed_on: AtomicBool::default(),
+        ready_sent: Mutex::default(),
+    }
+    .publish(bus, draft, None)
+    .await
 }
 
 impl TurnContext {
@@ -152,6 +193,18 @@ impl TurnContext {
                 if task.review {
                     // The reviewer's head is the one assigned to the review.
                     note.head = task.head.clone();
+                    if draft.kind == Kind::Receipt
+                        && self.role == hgl_ai_proto::Role::Reviewer
+                        && let (Some(request), Some(main)) = (task.seq, &task.main)
+                    {
+                        note.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+                            owner_approval: None,
+                            stream: task.stamp.as_ref().and_then(|stamp| stamp.stream.clone()),
+                            request,
+                            base: task.base.clone(),
+                            main: main.clone(),
+                        }));
+                    }
                 } else {
                     match self.tree_head().await {
                         Ok(head) => {
@@ -232,6 +285,17 @@ impl TurnContext {
                 .check(&note)
                 .await?;
         }
+        if note.receipt_checkout.is_some()
+            && let Some((cfg, policy)) = publishers
+            && let Some((id, _)) = (policy.owner_approval)(cfg, &note).await
+            && let Some(checkout) = &mut note.receipt_checkout
+        {
+            checkout.owner_approval = Some(id);
+            // Optional evidence must never prevent an otherwise valid receipt.
+            if hgl_ai_bus::check_note(&note).is_err() {
+                note.receipt_checkout.as_mut().unwrap().owner_approval = None;
+            }
+        }
         let receipt = if note.kind == Kind::Assign
             && let Some(hub) = bus.jetstream_hub()
         {
@@ -256,7 +320,21 @@ impl TurnContext {
             }
         }
         if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
-            bus.publish_event_best_effort(event).boxed().await;
+            if !receipt.duplicate
+                && note
+                    .receipt_checkout
+                    .as_ref()
+                    .is_some_and(|c| c.owner_approval.is_some())
+                && let Some((cfg, policy)) = publishers
+                && let Some(hub) = bus.jetstream_hub()
+            {
+                let after = (policy.owner_approval)(cfg, &note).await;
+                if let Err(e) = Box::pin(hub.publish_receipt_event(&note, receipt, after)).await {
+                    hgl_ai_bus::event_publish_failed(&event, &e);
+                }
+            } else {
+                bus.publish_event_best_effort(event).boxed().await;
+            }
         }
         Ok(Sent {
             seq: receipt.seq,
@@ -749,6 +827,7 @@ mod tests {
             assign: |_, _, _, _| unreachable!(),
             stage_review: |_, _| unreachable!(),
             route_review: |_, _| unreachable!(),
+            owner_approval: |_, _| unreachable!(),
             resolve_thread: |_, _, sender, draft| {
                 assert_eq!(sender, &seat("lead"));
                 assert_eq!(draft.thread, 42);
@@ -834,6 +913,7 @@ mod tests {
         let bus = FakeBus::default();
         let policy = NotePublishers {
             resolve_thread: |_, _, _, _| unreachable!(),
+            owner_approval: |_, _| unreachable!(),
             assign: |_, _, _, _| unreachable!(),
             route_review: |_, _| unreachable!(),
             stage_review: |sender, request| {
@@ -917,6 +997,7 @@ mod tests {
         let cfg = hgl_ai_config::Config::new("test");
         let policy = NotePublishers {
             resolve_thread: |_, _, _, _| unreachable!(),
+            owner_approval: |_, _| unreachable!(),
             assign: |_, _, _, _| unreachable!(),
             stage_review: |_, _| unreachable!(),
             route_review: |_, note| {
@@ -1362,6 +1443,9 @@ mod tests {
         // hgl-ai#1798: the stamp `hgl-ai note send` made goes with a review request, and
         // with no other kind; an invalid one is refused.
         let stamp = hgl_ai_proto::ReviewStamp {
+            stream: None,
+            earlier_scope: None,
+            review_base: None,
             round: 2,
             earlier: Some("d".repeat(40)),
             findings: vec![],
@@ -1450,6 +1534,11 @@ mod tests {
         let own = "d".repeat(40);
         let mut member = task_file(true, "review/pr", Some("e".repeat(40)), &own);
         member.issue = 2;
+        member.seq = Some(42);
+        member.stamp = Some(
+            serde_json::from_value(serde_json::json!({"round": 1, "stream": "17001"})).unwrap(),
+        );
+        member.base = "origin/topic".into();
         member.main = Some("b".repeat(40));
         let ctx = TurnContext {
             seat: seat("r1"),
@@ -1500,8 +1589,45 @@ mod tests {
         );
         assert_eq!(sent.note.receipt_effort.as_deref(), Some("high"));
         assert_eq!(sent.note.issue, 2);
+        assert_eq!(
+            sent.note.receipt_checkout,
+            Some(Box::new(hgl_ai_proto::ReviewCheckout {
+                owner_approval: None,
+                stream: Some("17001".into()),
+                request: 42,
+                base: "origin/topic".into(),
+                main: "b".repeat(40)
+            }))
+        );
         assert_eq!(sent.note.head, Some("e".repeat(40)));
         assert_eq!(sent.main, Some("b".repeat(40)));
+        let cfg = hgl_ai_config::Config::new("test");
+        let policy = NotePublishers {
+            assign: |_, _, _, _| unreachable!(),
+            stage_review: |_, _| unreachable!(),
+            route_review: |_, _| Ok(()),
+            resolve_thread: |_, _, _, _| unreachable!(),
+            owner_approval: |_, note| {
+                Box::pin(async move {
+                    assert_eq!(note.issue, 2);
+                    assert_eq!(note.head, Some("e".repeat(40)));
+                    assert_eq!(note.receipt_checkout.as_ref().unwrap().owner_approval, None);
+                    Some((17, 1))
+                })
+            },
+        };
+        let stamped = ctx
+            .publish(
+                &bus,
+                receipt(r#"{"repo":"owner/demo","pr":2,"verdict":"clean","owner_approval":99}"#),
+                Some((&cfg, policy)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stamped.note.receipt_checkout.unwrap().owner_approval,
+            Some(17)
+        );
         for body in [
             r#"{"repo":"demo","pr":1,"verdict":"clean"}"#,
             r#"{"repo":"other","pr":2,"verdict":"clean"}"#,

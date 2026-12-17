@@ -26,10 +26,11 @@ struct Rig {
     s: Settings,
     b: Bus,
     seat: Bus,
+    controller: Box<Bus>,
     lander: Bus,
     admin: hgl_ai_bus::Credential,
-    controller: String,
     coord: String,
+    alternate_coord: String,
     console: String,
     builder: String,
     _hub: Hub,
@@ -56,17 +57,18 @@ impl Rig {
     async fn without_verdict(repo: &'static str, accounts: bool) -> Self {
         let mut users = Registry::default();
         let admin = users.issue("admin", Role::Admin, false).unwrap();
+        let worker = users.issue("review", Role::Seat, false).unwrap();
         let controller = users
             .issue_for_seat(
-                "lead",
+                "dispatch",
                 Role::Controller,
                 false,
                 Some(&settings().controller),
             )
             .unwrap();
-        let worker = users.issue("worker", Role::Seat, false).unwrap();
         let landing = users.issue("lander", Role::Lander, false).unwrap();
         let coord = users.issue("coord", Role::Coord, false).unwrap();
+        let alternate_coord = users.issue("other-router", Role::Coord, false).unwrap();
         let console = users.issue("console", Role::Console, false).unwrap();
         let builder = users.issue("builder", Role::Builder, false).unwrap();
         let auth = if accounts {
@@ -92,8 +94,10 @@ impl Rig {
         b.host_put(&host).await.unwrap();
         let seat = connect(&worker).await;
         let lander = connect(&landing).await;
+        let controller = Box::new(connect(&controller).await);
         let mut s = settings();
         let fx = Fx::for_repo(&s.owner, repo);
+        crate::live_tests::review_registry(&hub, &users, &mut s, &["r1", "r3", "r22"]);
         let head = fx.repos.head(7);
         s.repos = vec![repo.into()];
         s.pins.clear();
@@ -122,6 +126,8 @@ impl Rig {
         let g = s.gates.entry(repo.into()).or_default();
         g.reviewer_keys
             .insert(ASTRA.0.into(), b.nkey_public().unwrap());
+        g.reviewer_keys
+            .insert(SOL.0.into(), seat.nkey_public().unwrap());
         g.lander_serves = true;
         g.verdicts = vec!["linux".into()];
         let recipe = format!("repo = '{repo}'\n[[step]]\nname = 'test'\nrun = 'true'\n");
@@ -136,10 +142,11 @@ impl Rig {
             s,
             b,
             seat,
+            controller,
             lander,
             admin: hgl_ai_bus::parse_credential(&admin).unwrap().unwrap(),
-            controller,
             coord,
+            alternate_coord,
             console,
             builder,
             _hub: hub,
@@ -193,12 +200,12 @@ impl Rig {
         note.repo = Some(self.fx.repo.into());
         note.issue = pr;
         note.head = Some(head.into());
+        note.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
         if seat == ASTRA.0 {
-            note.receipt_identity =
-                Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
             note.receipt_effort = Some("high".into());
         }
-        self.b.send(&note).await.unwrap();
+        let publisher = if seat == ASTRA.0 { &self.b } else { &self.seat };
+        publisher.send(&note).await.unwrap();
     }
 
     async fn ask(&self) {
@@ -368,16 +375,15 @@ impl Rig {
 }
 
 #[tokio::test]
-async fn complex_gpt_ask_requires_an_astra_final_after_sol_on_this_head() {
+async fn complex_gpt_ask_accepts_verified_sol_alone_at_this_head() {
     let mut r = Rig::new().await;
     r.s.gates.get_mut("alpha").unwrap().small_lines = 0;
-    r.review(&r.head, SOL).await;
     r.review(&r.fx.repos.base, ASTRA).await;
     r.ask().await;
     r.round().await;
     assert_eq!(r.fx.repos.main(), r.fx.repos.base);
-    assert!(r.notices().await[0].contains("Astra final"));
-    r.review(&r.head, ASTRA).await;
+    assert!(r.notices().await[0].contains("verified independent review"));
+    r.review(&r.head, SOL).await;
     r.round().await;
     r.assert_once().await;
 }
@@ -550,12 +556,6 @@ async fn thread_resolution_changes_only_the_native_land_findings_check() {
     use hgl_ai_proto::review_thread::{Outcome, Resolve};
 
     let r = Rig::without_verdict("alpha", true).await;
-    let writer = Bus::connect_with(
-        &r._hub.url,
-        hgl_ai_bus::parse_credential(&r.controller).unwrap(),
-    )
-    .await
-    .unwrap();
     let thread = r.fx.fake.thread(7, &r.s.owner);
     let draft = Resolve {
         repo: "alpha".into(),
@@ -590,9 +590,14 @@ async fn thread_resolution_changes_only_the_native_land_findings_check() {
                 before.text()
             );
             let resolve = async |seat: &Seat, draft| {
-                Box::pin(crate::thread_resolve::dispatch(&r.s, &writer, seat, draft))
-                    .await
-                    .unwrap()
+                Box::pin(crate::thread_resolve::dispatch(
+                    &r.s,
+                    &r.controller,
+                    seat,
+                    draft,
+                ))
+                .await
+                .unwrap()
             };
             let controller = &r.s.controller;
             assert_eq!(
@@ -811,6 +816,7 @@ async fn service_waits_for_the_new_tree_after_main_advances() {
     r.ask().await;
     r.receipt(&r.head).await;
     let main = r.fx.repos.advance_main();
+    r.review_at(7, &r.head, &main, SOL).await;
     r.round().await;
     assert_eq!(r.records().await[0]["state"], "waiting");
     assert!(recovery_pending(&r.lander, &r.s, r.fx.repo).await.unwrap());

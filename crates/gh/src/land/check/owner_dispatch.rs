@@ -60,7 +60,6 @@ impl<'a> OwnerDispatch<'a> {
         bus: &Bus,
         pull: &Read<LandPull>,
         evidence: &Evidence,
-        non_complex: bool,
     ) -> Result<()> {
         let t = &self.authority.work.target;
         let p = pull
@@ -75,21 +74,14 @@ impl<'a> OwnerDispatch<'a> {
                 s,
                 &t.repo,
                 t.pr,
-                &t.head,
+                (&t.head, &t.main),
                 evidence.clean_at_head(&t.head),
             ))
             .await?
         } else {
             None
         };
-        if review_digest(
-            p,
-            &self.authors.families,
-            non_complex,
-            evidence,
-            verified.as_ref(),
-        ) != self.review
-        {
+        if review_digest(p, &self.authors.families, evidence, verified.as_ref()) != self.review {
             return Err(Error::LandingStopped("owner review changed".into()));
         }
         Ok(())

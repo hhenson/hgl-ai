@@ -292,24 +292,7 @@ impl Bus {
         {
             return self.send_with_id(note, msg_id).await;
         }
-        let stream = self
-            .js
-            .get_stream_no_info(STREAM_NOTES)
-            .await
-            .map_err(|e| nats("opening the notes stream", e))?;
-        let stored = self
-            .stream_raw(STREAM_NOTES, &stream, source.seq, None)
-            .await?;
-        let signer = stored.and_then(|m| {
-            if parse_note(m.subject.as_str(), &m.payload, self.coord_seat())
-                .ok()
-                .as_ref()
-                != Some(&source.note)
-            {
-                return None;
-            }
-            note_auth::original_signer(&m.headers, &m.payload, m.time.unix_timestamp())
-        });
+        let signer = self.original_signer(source).await?;
         // Legacy publishers still route to unrestricted clients.
         self.publish_note(
             note,
@@ -318,6 +301,29 @@ impl Bus {
             Some((coordinator, signer.as_deref().unwrap_or("unverified"))),
         )
         .await
+    }
+
+    /// Check the original publisher signature over the retained handoff.
+    /// The signer establishes integrity. Seat authority is checked separately.
+    pub async fn original_signer(&self, source: &StreamNote) -> Result<Option<String>> {
+        let stream = self
+            .js
+            .get_stream_no_info(STREAM_NOTES)
+            .await
+            .map_err(|e| nats("opening the notes stream", e))?;
+        let stored = self
+            .stream_raw(STREAM_NOTES, &stream, source.seq, None)
+            .await?;
+        Ok(stored.and_then(|m| {
+            if parse_note(m.subject.as_str(), &m.payload, self.coord_seat())
+                .ok()
+                .as_ref()
+                != Some(&source.note)
+            {
+                return None;
+            }
+            note_auth::original_signer(&m.headers, &m.payload, m.time.unix_timestamp())
+        }))
     }
 
     /// Read a durable inbox without creating or updating it, spending a delivery,

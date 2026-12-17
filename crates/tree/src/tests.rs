@@ -391,6 +391,9 @@ fn review_conflict_is_a_result_not_an_error() {
 fn review_tree_fetches_the_earlier_head_of_the_stamp() {
     use hgl_ai_proto::ReviewStamp;
     let stamp = |earlier: &str| ReviewStamp {
+        stream: None,
+        earlier_scope: None,
+        review_base: None,
         round: 2,
         earlier: Some(earlier.to_string()),
         findings: vec![],

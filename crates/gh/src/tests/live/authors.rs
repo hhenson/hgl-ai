@@ -509,10 +509,28 @@ async fn both_gates_refuse_an_unreadable_contributor_tree() {
     }
 }
 
+async fn verification(
+    b: &Bus,
+    s: &crate::Settings,
+    head: &str,
+    main: &str,
+) -> Option<crate::gate::policy::VerifiedReviews> {
+    let receipts = crate::gate::receipts(b, s, "alpha", 7).await.unwrap();
+    crate::gate::policy::VerifiedReviews::read(
+        b,
+        s,
+        "alpha",
+        7,
+        (head, main),
+        crate::gate::clean_at_head(&receipts, head),
+    )
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
+    let (hub, b) = review_hub().await;
     review_host(
         &b,
         &[
@@ -521,7 +539,8 @@ async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
         ],
     )
     .await;
-    let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
+    let mut fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
+    authorize_review_hub(&hub, &b, &mut fx.s);
     let main = "c".repeat(40);
     fx.api.set(|r| {
         r.main = main.clone();
@@ -534,6 +553,7 @@ async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
         .await
         .unwrap();
     let mut body = crate::testutil::json("receipt.json");
+    body["main"] = main.clone().into();
     body["family"] = "gpt".into();
     body["model"] = "gpt-6.2-sol".into();
     let mut n = Note::new(
@@ -550,6 +570,7 @@ async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
         "gpt".into(),
         "gpt-6.2-sol".into(),
     ));
+    assign_review(&b, &fx.s, &mut n).await;
     b.send(&n).await.unwrap();
     fx.run(async {
         let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
@@ -557,7 +578,10 @@ async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
             pr: crate::gate::fetch_pr(&fx.gh, &fx.s, "alpha", 7)
                 .await
                 .unwrap(),
-            simple: true,
+            verified: verification(&b, &fx.s, HEAD, &main).await,
+            receipts: Some(Ok(crate::gate::receipts(&b, &fx.s, "alpha", 7)
+                .await
+                .unwrap())),
             authors: Some(Ok(vec![Family::Gpt])),
             ..Default::default()
         };
@@ -596,7 +620,7 @@ async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
                 .len(),
             3
         );
-        // No authenticated high-effort final was supplied.
+        // The selected original and task class are pinned through dispatch.
         assert!(dispatch.confirm(&forge, &b, "alpha", &main).await.is_err());
         tree.seat = astra.sender;
         b.tree_put(&tree).await.unwrap();
@@ -615,12 +639,12 @@ async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
 async fn both_gates_keep_later_findings_after_the_reviewers_role_or_family_changes() {
     use crate::land::check;
     use crate::testutil::forgejo::{Fixture, git::Repos};
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
+    let (hub, b) = review_hub().await;
     let git = Repos::new();
     let head = git.head(7);
     let remote = super::git_http::GitHttp::start(git.forge.clone()).await;
-    let fx = Fixture::with_clone_url("alpha", &remote.url);
+    let mut fx = Fixture::with_clone_url("alpha", &remote.url);
+    authorize_review_hub(&hub, &b, &mut fx.s);
     fx.api.set(|r| {
         r.main = git.base.clone();
         r.pull(7, &head);
@@ -655,12 +679,15 @@ async fn both_gates_keep_later_findings_after_the_reviewers_role_or_family_chang
         note.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
         note
     };
-    b.send(&receipt(sol.0, sol.3, "clean")).await.unwrap();
+    let mut first = receipt(sol.0, sol.3, "clean");
+    assign_review(&b, &fx.s, &mut first).await;
+    b.send(&first).await.unwrap();
     let final_review = receipt(astra.0, astra.3, "clean");
     b.send(&final_review).await.unwrap();
     fx.run(async {
         let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
-        let facts = crate::gate::Facts {
+        let mut facts = crate::gate::Facts {
+            verified: verification(&b, &fx.s, &head, &git.base).await,
             pr: crate::gate::fetch_pr(&fx.gh, &fx.s, "alpha", 7)
                 .await
                 .unwrap(),
@@ -700,9 +727,15 @@ async fn both_gates_keep_later_findings_after_the_reviewers_role_or_family_chang
                     .is_err()
             );
         }
-        b.send_with_id(&receipt(sol.0, sol.3, "clean"), "fresh-first")
-            .await
-            .unwrap();
+        let mut fresh = first.clone();
+        fresh.body.push(' ');
+        b.send(&fresh).await.unwrap();
+        facts.verified = verification(&b, &fx.s, &head, &git.base).await;
+        let dispatch = crate::gate::DispatchReview {
+            settings: &fx.s,
+            facts: &facts,
+            closes: None,
+        };
         dispatch
             .confirm(&forge, &b, "alpha", &git.base)
             .await
@@ -766,12 +799,12 @@ async fn a_superseded_dispatch_cannot_overwrite_the_landing_review() {
 async fn neither_gate_accepts_a_contributor_after_handoff_and_tree_retirement() {
     use crate::land::check;
     use crate::testutil::forgejo::{Fixture, git::Repos};
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
+    let (hub, b) = review_hub().await;
     let git = Repos::new();
     let head = git.head(7);
     let remote = super::git_http::GitHttp::start(git.forge.clone()).await;
-    let fx = Fixture::with_clone_url("alpha", &remote.url);
+    let mut fx = Fixture::with_clone_url("alpha", &remote.url);
+    authorize_review_hub(&hub, &b, &mut fx.s);
     fx.api.set(|r| {
         r.main = git.base.clone();
         r.pull(7, &head);
@@ -804,7 +837,7 @@ async fn neither_gate_accepts_a_contributor_after_handoff_and_tree_retirement() 
         .unwrap();
     assert_eq!(authors.families, [Family::Gpt]);
     assert!(authors.seats.contains("w4"));
-    // The same unsigned stamp cannot override a missing seat (r5),
+    // The same role stamp cannot override a missing seat (r5),
     // implementor (r6), different family (r7), or different model (r8).
     let mut records = ["w1", "w2", "w3", "w4", "r4"]
         .map(|seat| (seat, "reviewer", "gpt", "gpt-6.2-sol"))
@@ -818,18 +851,12 @@ async fn neither_gate_accepts_a_contributor_after_handoff_and_tree_retirement() 
 
     fx.run(async {
         let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
-        let facts = crate::gate::Facts {
+        let mut facts = crate::gate::Facts {
             pr: crate::gate::fetch_pr(&fx.gh, &fx.s, "alpha", 7)
                 .await
                 .unwrap(),
-            simple: true,
             authors: Some(Ok(vec![Family::Gpt])),
             ..Default::default()
-        };
-        let dispatch = crate::gate::DispatchReview {
-            settings: &fx.s,
-            facts: &facts,
-            closes: None,
         };
         for sender in ["w1", "w2", "w3", "w4", "r5", "r6", "r7", "r8", "r4"] {
             let mut body = crate::testutil::json("receipt.json");
@@ -852,7 +879,14 @@ async fn neither_gate_accepts_a_contributor_after_handoff_and_tree_retirement() 
                 "gpt".into(),
                 "gpt-6.2-sol".into(),
             ));
+            assign_review(&b, &fx.s, &mut clean).await;
             b.send(&clean).await.unwrap();
+            facts.verified = verification(&b, &fx.s, &head, &git.base).await;
+            let dispatch = crate::gate::DispatchReview {
+                settings: &fx.s,
+                facts: &facts,
+                closes: None,
+            };
             let independent = sender == "r4";
             assert_eq!(
                 dispatch

@@ -87,7 +87,7 @@ impl<'a> ReviewDispatch<'a> {
             })
     }
 
-    async fn validate(&self, forge: &impl Forge, bus: &Bus) -> Result<BTreeSet<u64>> {
+    async fn validate(&self, forge: &impl Forge, bus: &Bus) -> Result<()> {
         let s = self.review.settings;
         let repo = self.repo;
         let facts = self.review.facts;
@@ -141,7 +141,7 @@ impl<'a> ReviewDispatch<'a> {
                 "review dispatch scope changed".into(),
             ));
         }
-        Ok(authors.tasks)
+        Ok(())
     }
 
     async fn check_hosted(&self, forge: &impl Forge) -> Result<()> {
@@ -174,19 +174,11 @@ impl<'a> ReviewDispatch<'a> {
         &self,
         forge: &impl Forge,
         bus: &Bus,
-        tasks: &BTreeSet<u64>,
         pull: &Read<LandPull>,
         question: &Read<Option<String>>,
     ) -> Result<()> {
         let s = self.review.settings;
         let repo = self.repo;
-        let gpt = matches!(&self.review.facts.authors, Some(Ok(a)) if policy::gpt(a));
-        if gpt
-            && Box::pin(policy::non_complex(forge, s, repo, tasks)).await?
-                != self.review.facts.simple
-        {
-            return Err(Error::LandingStopped("review task class changed".into()));
-        }
         if pull.as_ref() != Ok(&Box::pin(forge.land_pull(repo, self.review.facts.pr.number)).await?)
             || &Box::pin(read_question(
                 forge,
@@ -268,7 +260,7 @@ impl Checks<'_> {
         };
         let mut before = Box::pin(bus.landing_evidence_position()).await?;
         for _attempt in 0..2 {
-            let tasks = Box::pin(review.validate(forge, bus)).await?;
+            Box::pin(review.validate(forge, bus)).await?;
             let protected = if let Some(owner) = self.owner {
                 Some((
                     owner,
@@ -286,27 +278,26 @@ impl Checks<'_> {
             }
             Box::pin(guard.check(STEP)).await?;
             if let Some((owner, evidence)) = protected {
-                Box::pin(owner.check_forge(
-                    forge,
-                    s,
-                    bus,
-                    self.pull,
-                    &evidence,
-                    review.review.facts.simple,
-                ))
-                .await?;
+                Box::pin(owner.check_forge(forge, s, bus, self.pull, &evidence)).await?;
             }
-            Box::pin(review.check_forge(forge, bus, &tasks, self.pull, self.question)).await?;
+            Box::pin(review.check_forge(forge, bus, self.pull, self.question)).await?;
             Box::pin(guard.check(STEP)).await?;
             let after = Box::pin(bus.landing_evidence_position()).await?;
             let after_notes = Box::pin(bus.notes_retention()).await?;
-            if after_notes.stream != notes.stream
-                || after_notes.first != notes.first
-                || after_notes.last != notes.last
-                || (self.owner.is_some() && after_notes.messages != notes.messages)
-            {
+            if after_notes != notes {
                 return Err(Error::LandingStopped(
                     "Notes changed before dispatch".into(),
+                ));
+            }
+            if review
+                .review
+                .facts
+                .verified
+                .as_ref()
+                .is_some_and(|v| !v.publishers_current(s))
+            {
+                return Err(Error::LandingStopped(
+                    "review publishers changed before dispatch".into(),
                 ));
             }
             if before == after {

@@ -301,6 +301,16 @@ fn build_bridge(
                 resolve_thread: |cfg, path, seat, request| {
                     Box::pin(resolve_thread(cfg, path, seat, request))
                 },
+                owner_approval: |cfg, note| {
+                    Box::pin(async move {
+                        let settings = hgl_ai_gh::Settings::for_task_reads(cfg).ok()?;
+                        let gh = hgl_ai_gh::exec::GhCli::no_github();
+                        let forge =
+                            hgl_ai_gh::forge::for_repo(&gh, &settings, note.repo.as_deref()?)
+                                .ok()?;
+                        hgl_ai_gh::gate::receipt_owner_approval(&forge, &settings, note).await
+                    })
+                },
                 assign: super::note::bridge_assignment,
                 stage_review: |seat, request| Box::pin(super::gh::stage_review(seat, request)),
                 route_review: |g, note| {

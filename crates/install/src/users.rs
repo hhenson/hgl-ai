@@ -768,6 +768,38 @@ mod tests {
     }
 
     #[test]
+    fn review_readers_get_only_active_publishers_and_bound_controllers() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::Linux);
+        let data = f.env.home.join("data");
+        let view = data.join("review-authority");
+        let mut reg = Registry::default();
+        let seat = hgl_ai_proto::Seat::new("dispatch").unwrap();
+        reg.issue("operator", Role::Controller, false).unwrap();
+        reg.issue("bridge", Role::Seat, false).unwrap();
+        reg.issue("router", Role::Coord, false).unwrap();
+        reg.issue("admin", Role::Admin, false).unwrap();
+        reg.issue_for_seat("dispatcher", Role::Controller, false, Some(&seat))
+            .unwrap();
+        reg.save(&f, &data).unwrap();
+        assert!(!view.exists());
+        f.mkdir(&view).unwrap();
+        reg.save(&f, &data).unwrap();
+        let public = Registry::load(&f, &view).unwrap();
+        assert_eq!(public.users.len(), 3);
+        assert_eq!(public.get("dispatcher").unwrap().seat.as_ref(), Some(&seat));
+        assert!(public.get("router").is_some());
+        assert_eq!(f.mode(&registry_path(&data)).unwrap() & 0o777, 0o600);
+        assert_eq!(f.mode(&registry_path(&view)).unwrap() & 0o777, 0o644);
+        reg.revoke("bridge", &public.get("bridge").unwrap().nkey);
+        reg.save(&f, &data).unwrap();
+        assert!(Registry::load(&f, &view).unwrap().get("bridge").is_none());
+        reg.installing = Some("incomplete".into());
+        reg.save(&f, &data).unwrap();
+        assert!(Registry::load(&f, &view).unwrap().users.is_empty());
+    }
+
+    #[test]
     fn registry_issue_rotate_remove() {
         let d = tempfile::tempdir().unwrap();
         let f = Fake::new(d.path(), Os::Linux);

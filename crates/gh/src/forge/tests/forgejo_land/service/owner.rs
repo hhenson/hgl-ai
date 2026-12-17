@@ -450,7 +450,7 @@ async fn registration_and_ordinary_land_cannot_authorize_owner_work() {
 
 #[tokio::test]
 async fn owner_review_requires_the_original_to_cover_the_current_base() {
-    for current in [false, true] {
+    for (current, finding) in [(false, false), (true, true), (true, false)] {
         let (mut r, t) = Box::pin(Rig::owner_pr(false)).await;
         r.s.coord_seat = Seat::new("coord").unwrap();
         let registration = Box::pin(r.register(&t)).await;
@@ -477,17 +477,28 @@ async fn owner_review_requires_the_original_to_cover_the_current_base() {
         note.repo = Some(t.repo.clone());
         note.issue = t.pr;
         note.head = Some(t.head.clone());
-        let original = r.b.send(&note).await.unwrap();
+        note.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), SOL.1.into()));
+        r.s.gates
+            .get_mut("alpha")
+            .unwrap()
+            .reviewer_keys
+            .remove(SOL.0);
+        crate::live_tests::assign_review(&r.controller, &r.s, &mut note).await;
+        let original = r.seat.send(&note).await.unwrap();
+        // A routed copy can neither repair a stale main nor move the
+        // clean verdict past a later finding.
+        if finding {
+            Box::pin(change_evidence(&r, &t, "Astra finding")).await;
+        }
         note.recipient = r.s.controller.clone();
         review.main = t.main.clone();
         note.body = serde_json::to_string(&review).unwrap();
         r.b.send_with_id(&note, &crate::routing::routed_id(original.seq))
             .await
             .unwrap();
-        r.review(&t.head, ASTRA).await;
         r.command(&t, Action::Request(registration)).await.unwrap();
         Box::pin(r.round()).await;
-        if current {
+        if current && !finding {
             r.assert_once_for(&[42, 7]).await;
         } else {
             r.untouched().await;
@@ -523,14 +534,11 @@ async fn owner_request_refuses_stale_and_incomplete_evidence_before_staging() {
             }
             r.protect(&mac, "macos").await;
         }
-        if case == "old review" {
-            r.review(&t.head, SOL).await;
-            r.review(&t.main, ASTRA).await;
-        } else if case == "old review base" {
-            r.review_at(7, &t.head, &"d".repeat(40), SOL).await;
-            r.review(&t.head, ASTRA).await;
-        } else {
-            r.receipt(&t.head).await;
+        // Isolate the invalid review. A second independent clean would suffice.
+        match case {
+            "old review" => r.review(&t.main, ASTRA).await,
+            "old review base" => r.review_at(t.pr, &t.head, &"d".repeat(40), SOL).await,
+            _ => r.review(&t.head, SOL).await,
         }
         match case {
             "missing task" => t.task = 404,
@@ -611,6 +619,12 @@ async fn final_owner_pull_read_rechecks_astra_independence() {
     Box::pin(changes_during_final_pull(&[ASTRA.0])).await;
 }
 
+// Only the affected reviewer should supply a clean receipt. Otherwise a
+// fresh decision could still land on the other independent review.
+fn reviewer_for_change(change: &str) -> (&'static str, &'static str) {
+    if change == ASTRA.0 { ASTRA } else { SOL }
+}
+
 async fn changes_during_final_pull(changes: &[&str]) {
     use crate::land::check::dispatch_fixture::AFTER_START_PUSH;
     for &change in changes {
@@ -618,7 +632,7 @@ async fn changes_during_final_pull(changes: &[&str]) {
         let seq = Box::pin(r.register(&t)).await;
         r.protect(&t, "linux").await;
         r.protect(&t, "macos").await;
-        r.receipt(&t.head).await;
+        r.review(&t.head, reviewer_for_change(change)).await;
         r.command(&t, Action::Request(seq)).await.unwrap();
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let mut pass = Box::pin(AFTER_START_PUSH.scope(barrier.clone(), r.round()));
@@ -928,7 +942,7 @@ async fn owner_lease_refresh_binds_reviewer_runtime_and_effort() {
                 Box::pin(super::review_neon::approved_first(&mut r)).await;
                 "r3"
             } else {
-                r.receipt(&t.head).await;
+                r.review(&t.head, ASTRA).await;
                 ASTRA.0
             };
             let original = r.b.hosts().await.unwrap().pop().unwrap();
@@ -958,7 +972,10 @@ async fn owner_lease_refresh_binds_reviewer_runtime_and_effort() {
             assert_eq!(r.fx.repos.main(), r.fx.repos.base, "{change}");
             r.untouched().await;
             assert!(r.fx.repos.staged(7).is_some());
-            if std::ptr::eq(point, &AFTER_REVIEW_CHECKS) {
+            // Both changes stop the in-flight dispatch. Only effort conflicts
+            // with a stamped field when the next round re-reads the receipt.
+            assert_eq!(r.records().await[0]["state"], "waiting");
+            if change == "effort" && std::ptr::eq(point, &AFTER_REVIEW_CHECKS) {
                 // Retrying while the reviewer is ineligible permanently refuses
                 // this owner request. Restoring eligibility cannot reopen it.
                 Box::pin(r.round()).await;
@@ -981,7 +998,7 @@ async fn owner_lease_refresh_binds_reviewer_runtime_and_effort() {
                 assert_eq!(r.fx.repos.landings(), 1);
                 assert_eq!(logged_for(&r.b, &t.repo, 7).await, [main]);
                 continue;
-            } else {
+            } else if change == "effort" {
                 // A deferred request can still land after eligibility returns.
                 r.b.host_put(&original).await.unwrap();
             }
@@ -1079,7 +1096,7 @@ async fn change_before_authorization(
         });
         Box::pin(super::review_neon::approved_first(&mut r)).await;
     } else {
-        r.receipt(&t.head).await;
+        r.review(&t.head, reviewer_for_change(change)).await;
     }
     r.command(&t, Action::Request(seq)).await.unwrap();
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
@@ -1095,7 +1112,7 @@ async fn change_before_authorization(
         matches!(change, "Astra finding" | "Neon finding")
     );
     tokio::join!(barrier.wait(), pass);
-    if change == "unrelated seat" {
+    if matches!(change, "unrelated seat" | "task class") {
         r.assert_once_for(&[42, 7]).await;
         return;
     }
@@ -1108,7 +1125,7 @@ async fn change_before_authorization(
     assert!(r.fx.repos.staged(7).is_some());
     assert_eq!(r.records().await[0]["state"], "waiting");
     Box::pin(r.round()).await;
-    if matches!(change, "controller host" | "task class" | "rewrite") {
+    if matches!(change, "controller host" | "rewrite") {
         // Only a fresh decision may use the changed but eligible evidence.
         r.assert_once_for(&[42, 7]).await;
         return;
@@ -1134,7 +1151,7 @@ async fn owner_evidence_must_survive_the_final_dispatch_guard() {
         let seq = Box::pin(r.register(&t)).await;
         r.protect(&t, "linux").await;
         r.protect(&t, "macos").await;
-        r.receipt(&t.head).await;
+        r.review(&t.head, reviewer_for_change(change)).await;
         r.command(&t, Action::Request(seq)).await.unwrap();
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let mut pass = Box::pin(OWNER_GUARD_COMPLETE.scope(barrier.clone(), r.round()));
@@ -1219,7 +1236,7 @@ async fn owner_protection_is_rechecked_at_dispatch() {
 
 #[tokio::test]
 async fn owner_authority_preserves_the_ordinary_review_round() {
-    use super::review_neon::{MODEL, neon, report, trust_reviewers};
+    use super::review_neon::{MODEL, neon, report};
     use crate::land::check::Status;
     use hgl_ai_proto::Verdict;
     #[derive(Debug)]
@@ -1234,12 +1251,15 @@ async fn owner_authority_preserves_the_ordinary_review_round() {
     for (class, reviews, expected) in [
         ("complex", &[Neon][..], true),
         ("complex", &[], false),
-        ("complex", &[Sol], false),
+        ("complex", &[Sol], true),
         ("complex", &[Sol, Astra], true),
         ("standard", &[Sol], true),
         ("simple", &[Sol], true),
-        ("complex", &[Astra], false),
-        ("complex", &[Sol, StaleAstra], false),
+        ("complex", &[Astra], true),
+        ("complex", &[StaleAstra], false),
+        ("complex", &[Sol, StaleAstra], true),
+        ("complex", &[Sol, Finding], false),
+        ("complex", &[Finding, Sol], true),
         ("complex", &[Neon, Finding], false),
         ("complex", &[Sol, Neon], true),
         ("complex", &[Sol, Astra, Finding], false),
@@ -1250,7 +1270,11 @@ async fn owner_authority_preserves_the_ordinary_review_round() {
         let registration = Box::pin(r.register(&t)).await;
         r.protect(&t, "linux").await;
         r.protect(&t, "macos").await;
-        trust_reviewers(&mut r);
+        r.s.gates
+            .get_mut("alpha")
+            .unwrap()
+            .reviewer_keys
+            .insert("r3".into(), r.seat.nkey_public().unwrap());
         let mut host = r.b.hosts().await.unwrap().pop().unwrap();
         let mut agy = host.seats[0].clone();
         agy.seat = Seat::new("r3").unwrap();
