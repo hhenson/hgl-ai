@@ -385,14 +385,17 @@ impl<B: BusApi> Bridge<B> {
             .iter()
             .map(|d| (d.seq(), d.delivered(), d.note().clone()))
             .collect();
-        let resolved_receipts: HashMap<u64, hgl_ai_proto::build::Summary> = group
+        // A single inbox turn may contain two streams with the same sequence.
+        // Keep the exact delivery attached to its position in the prompt.
+        let resolved_receipts = group
             .iter()
-            .map(|d| d.seq())
-            .chain(tick_batch.iter().map(|s| s.seq))
-            .filter_map(|seq| {
+            .map(|d| d.stamp())
+            .chain(tick_batch.iter().copied())
+            .enumerate()
+            .filter_map(|(index, stamp)| {
                 st.resolved_receipts
-                    .get(&seq)
-                    .map(|r| (seq, r.summary.clone()))
+                    .get(&stamp)
+                    .map(|r| (index, (stamp, r.summary.clone())))
             })
             .collect();
         let (stop_tx, stop_rx) = watch::channel(Stop::None);
@@ -599,7 +602,7 @@ impl<B: BusApi> Bridge<B> {
                 let complete = self.settle_tick_batch(seat, st, &r.tick_batch, &ds).await;
                 if complete {
                     for stamp in &r.tick_batch {
-                        if let Some(resolved) = st.resolved_receipts.remove(&stamp.seq)
+                        if let Some(resolved) = st.resolved_receipts.remove(stamp)
                             && let Some(key) = resolved.dedup_key
                         {
                             st.record_completed_completion(key);
@@ -614,12 +617,13 @@ impl<B: BusApi> Bridge<B> {
                         && d.stamp().stream_created
                             != st.release.state.notes_stream.unwrap_or_default()
                     {
+                        st.resolved_receipts.remove(&d.stamp());
                         continue;
                     }
                     if !complete && d.note().kind == Kind::Tick {
                         let _ = d.nak(self.opts.nak_delay).await;
                     } else {
-                        if let Some(resolved) = st.resolved_receipts.remove(&d.seq())
+                        if let Some(resolved) = st.resolved_receipts.remove(&d.stamp())
                             && let Some(key) = resolved.dedup_key
                         {
                             st.record_completed_completion(key);
@@ -635,7 +639,7 @@ impl<B: BusApi> Bridge<B> {
                 let mut moot = Vec::new();
                 for d in ds {
                     if end.is_none_or(|e| d.stamp() < e) {
-                        st.resolved_receipts.remove(&d.seq());
+                        st.resolved_receipts.remove(&d.stamp());
                         moot.push(PendingRelease::ack(d));
                     } else {
                         let _ = d.nak(self.opts.nak_delay).await;
@@ -714,7 +718,7 @@ impl<B: BusApi> Bridge<B> {
             }
             Outcome::Shutdown => {
                 for d in &ds {
-                    st.resolved_receipts.remove(&d.seq());
+                    st.resolved_receipts.remove(&d.stamp());
                 }
                 nak_all(&ds, self.opts.nak_delay).await;
             }
@@ -776,7 +780,7 @@ impl<B: BusApi> Bridge<B> {
                     );
                 }
                 for d in newest(ds.to_vec()) {
-                    st.resolved_receipts.remove(&d.seq());
+                    st.resolved_receipts.remove(&d.stamp());
                     if let Err(e) = d.nak(rule.wait()).await {
                         tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), seq = d.seq(), "holding the note for its retry: {e}");
                     }
@@ -825,7 +829,7 @@ impl<B: BusApi> Bridge<B> {
         let now = Instant::now();
         st.failed_acks.retain(|_, until| *until > now);
         for d in deliveries {
-            st.resolved_receipts.remove(&d.seq());
+            st.resolved_receipts.remove(&d.stamp());
             if *seat.lost.borrow() {
                 break;
             }

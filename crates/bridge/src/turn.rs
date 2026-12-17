@@ -51,6 +51,9 @@ pub struct Plan {
     pub create: Option<Create>,
 }
 
+pub type ResolvedSummaries =
+    std::collections::HashMap<usize, (hgl_ai_bus::DeliveryStamp, hgl_ai_proto::build::Summary)>;
+
 pub struct Job {
     pub notes_stream: Option<i128>,
     pub seat: Arc<SeatRt>,
@@ -66,8 +69,8 @@ pub struct Job {
     pub notes: Vec<(u64, u64, Note)>,
     pub sequence_start: Option<Box<hgl_ai_proto::SequenceAdmission>>,
     pub tick_notes: Vec<(u64, u64, Note)>,
-    /// Resolved build summaries for protected build receipts and coordinator recovery notices.
-    pub resolved_receipts: std::collections::HashMap<u64, hgl_ai_proto::build::Summary>,
+    /// By prompt position (notes then tick_notes), resolved from the exact delivery.
+    pub resolved_receipts: ResolvedSummaries,
     pub hold: Option<String>,
     pub mode: Option<String>,
     pub binding_idx: usize,

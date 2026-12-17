@@ -451,7 +451,7 @@ impl<D: DeliveryApi> SeatState<D> {
             }
             self.watch.settling.remove(seq);
             self.watch.adopted_owed.remove(seq);
-            self.resolved_receipts.remove(seq);
+            self.resolved_receipts.remove(&d.stamp());
             false
         });
     }
@@ -1564,8 +1564,7 @@ impl<B: BusApi> Bridge<B> {
         ds: impl IntoIterator<Item = PendingRelease<B::Delivery>>,
     ) {
         for item in ds {
-            let seq = item.delivery.seq();
-            st.resolved_receipts.remove(&seq);
+            st.resolved_receipts.remove(&item.delivery.stamp());
             if let Some(existing) = st
                 .releasing
                 .iter_mut()

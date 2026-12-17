@@ -458,8 +458,8 @@ struct SeatState<D> {
     hold: dispatch_hold::HoldView,
     /// Deliveries in `deferred` for the hold, not yet looked at: later ones queue behind.
     hold_deferred: std::collections::BTreeSet<u64>,
-    /// Validated protected build receipts and coordinator recovery notices, keyed by seq.
-    resolved_receipts: HashMap<u64, hgl_ai_proto::build::ResolvedReceipt>,
+    /// Validated protected build receipts and coordinator recovery notices, keyed by delivery.
+    resolved_receipts: HashMap<hgl_ai_bus::DeliveryStamp, hgl_ai_proto::build::ResolvedReceipt>,
     /// Recently completed build completion identities handled cleanly by this seat (bounded).
     completed_completions: std::collections::VecDeque<hgl_ai_proto::build::CompletionDedupKey>,
 }

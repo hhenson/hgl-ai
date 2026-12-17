@@ -70,7 +70,7 @@ pub struct Context<'a> {
     /// An implementor tree whose branch the bridge commits and pushes (`[bridge] work`).
     pub work: Option<Work<'a>>,
     /// Resolved build summaries for protected build receipts and coordinator recovery notices.
-    pub resolved_receipts: &'a std::collections::HashMap<u64, hgl_ai_proto::build::Summary>,
+    pub resolved_receipts: &'a hgl_ai_bridge::turn::ResolvedSummaries,
     /// This host's `[builder] worktree`: an implementor's `hgl-ai build run` goes to the
     /// host's builder and returns (hgl-ai#1797).
     pub builder_worktree: bool,
@@ -779,8 +779,9 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
         }
         let rendered = c
             .resolved_receipts
-            .get(seq)
-            .map(hgl_ai_proto::render::render)
+            .get(&i)
+            .filter(|(stamp, _)| stamp.seq == *seq)
+            .map(|(_, summary)| hgl_ai_proto::render::render(summary))
             .or_else(|| render_receipt(n));
         s.push_str(&truncate(
             rendered.as_deref().unwrap_or_else(|| n.body.trim_end()),
@@ -854,10 +855,9 @@ mod tests {
         }
     }
 
-    fn empty_receipts() -> &'static std::collections::HashMap<u64, hgl_ai_proto::build::Summary> {
-        static EMPTY: std::sync::LazyLock<
-            std::collections::HashMap<u64, hgl_ai_proto::build::Summary>,
-        > = std::sync::LazyLock::new(std::collections::HashMap::new);
+    fn empty_receipts() -> &'static hgl_ai_bridge::turn::ResolvedSummaries {
+        static EMPTY: std::sync::LazyLock<hgl_ai_bridge::turn::ResolvedSummaries> =
+            std::sync::LazyLock::new(std::collections::HashMap::new);
         &EMPTY
     }
 

@@ -388,12 +388,12 @@ impl<B: BusApi> Bridge<B> {
             }
         } else if seat.cfg.headless && self.defer_delivery(st, &d).await {
             if let Some(resolved) = resolved_receipt {
-                st.resolved_receipts.insert(seq, resolved);
+                st.resolved_receipts.insert(d.stamp(), resolved);
             }
             st.tick_batch.insert(seq, d);
         } else {
             if let Some(resolved) = resolved_receipt {
-                st.resolved_receipts.insert(seq, resolved);
+                st.resolved_receipts.insert(d.stamp(), resolved);
             }
             st.pending.push(d);
         }
@@ -452,24 +452,25 @@ impl<B: BusApi> Bridge<B> {
             return Ok(true);
         }
         let seq = d.seq();
-        let active_matches = |other_seq: u64| {
-            other_seq != seq
+        let active_matches = |stamp: hgl_ai_bus::DeliveryStamp| {
+            stamp != d.stamp()
                 && st
                     .resolved_receipts
-                    .get(&other_seq)
+                    .get(&stamp)
                     .and_then(|r| r.dedup_key.as_ref())
                     == Some(key)
         };
-        if st.pending.iter().any(|p| active_matches(p.seq()))
-            || st.tick_batch.keys().any(|s| active_matches(*s))
+        if st.pending.iter().any(|p| active_matches(p.stamp()))
+            || st.tick_batch.values().any(|s| active_matches(s.stamp()))
             || st
                 .releasing
                 .iter()
-                .any(|r| active_matches(r.delivery.seq()))
-            || st
-                .running
-                .as_ref()
-                .is_some_and(|r| lock(&r.deliveries).iter().any(|x| active_matches(x.seq())))
+                .any(|r| active_matches(r.delivery.stamp()))
+            || st.running.as_ref().is_some_and(|r| {
+                lock(&r.deliveries)
+                    .iter()
+                    .any(|x| active_matches(x.stamp()))
+            })
         {
             return Ok(true);
         }
