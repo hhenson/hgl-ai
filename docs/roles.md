@@ -40,7 +40,7 @@ In practice:
 - **ROLE-1 — Owner.** Decides language and specification questions, release
   tags, priorities, and the fleet's budget and mode.
 - **ROLE-2 — Controller** (seat `controller` by default, or `[github] controller`; whatever
-  runtime holds it). The only role that approves, asks for merges and updates configured
+  runtime holds it). The only fleet role that approves, asks for merges and updates configured
   submodule pins. Judges receipts, adds a few probes of its own, sends back or approves,
   and asks for one landing at a time against the current `main`.
   After the gates pass at the exact head, send the Land ask to `operator`
@@ -60,7 +60,9 @@ In practice:
     (hgl-ai#1592). For unmerged work verify closure or supersession before
     sending `closed` to release the tree.
 
-  Keep owner-authored merges and publication with the owner. No admin
+  Keep owner-authored merges and publication with the owner. On a served
+  repository only the owner may [register and request](install-profiles.md#lander-service)
+  an owner-authored merge through the sole lander. No admin
   merges or bypasses (hgl-ai#342).
 - **Screen** (seat and hub role `screen`; the first-stage controller,
   hgl-ai#1751). The bridge checks a fast model's shadow decisions against

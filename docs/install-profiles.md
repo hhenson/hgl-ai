@@ -602,6 +602,43 @@ The restricted `sudo` helper remains an exception path after an exclusive
 handoff. Never run it alongside the service. The controller needs no new
 credential or grant.
 
+**Owner-authored work (#2322, q-4385a650).** Keep both Forge allowlists
+lander-only. The owner alone requests these merges. The commands below
+require the console NKey on the role-restricted hub and the same served
+repository route and gates as the lander. Keep the switch off pending
+#2153. Exercise this procedure in isolation before cutover. Verify the
+updated hub grants first. Only the console may write `ownland.REPO.PR`
+in hub state. Only the coordinator may write the author ledgers.
+
+1. Identify the actual task issue in the repository, the contributor seat
+   and family, the current PR head and main, and the tree from merging
+   head onto main. Use the owner's handle for `BY`. Register with
+   `hgl-ai land owner register REPO PR HEAD MAIN TREE --task ISSUE --author SEAT --family FAMILY --by BY`.
+   Save the returned Notes sequence as `REG`. The coordinator verifies the
+   owner PR and task and adds attribution to both author ledgers. Check
+   `authors.REPO.PR` and `authors.REPO.ISSUE` before requesting execution.
+2. Obtain fresh review at that head and main, applicable sign-off, and
+   protected Linux and macOS passes for this PR, pair, tree and current
+   recipe. Ordinary Land still refuses the owner. Registration alone does
+   nothing to either Git repository.
+3. Only the owner runs
+   `hgl-ai land owner request REG REPO PR HEAD MAIN TREE --task ISSUE --author SEAT --family FAMILY --by BY`.
+   Save the request sequence. Both messages travel on the console-only
+   `hgl.notes.owner.lander` subject. Check the lander's
+   `controller.runbook.lander.ask.STREAM.SEQ` record for the registration,
+   target, writer and outcome. A sequence confirms publication only.
+   The service takes the usual repository lease and rechecks protection
+   before pushing. Verify both mains, hub main, ledger and notifications.
+4. Use `withdraw` in place of `request` with identical arguments to cancel
+   outstanding authority. A new registration supersedes the old one.
+   Both commands change the registration generation before publishing
+   their Notes message. This stops pending attribution writes and leaves
+   committed history intact. If publication fails, check the generation
+   and register again before requesting a landing.
+   Register again after a refusal or changed target. These requests are
+   outside the operator's `land pending` queue. The stopped-runner check
+   covers them and the normal recovery journal, including after withdrawal.
+
 **Reviewed bootstrap.** After L2 lands, the authorized operator records
 the following on #2148. Keep secrets and private paths out of the record.
 

@@ -194,7 +194,7 @@ enum Command {
     Cap(cmd::cap::Args),
     /// GitHub services and gates.
     Gh(cmd::gh::Args),
-    /// The operator's open landing requests.
+    /// Check landing requests, submit owner instructions or serve the landing queue.
     Land(cmd::land::Args),
     /// Ask the owner a question; prints its id.
     Ask(Box<cmd::owner::AskArgs>),
@@ -554,6 +554,42 @@ mod tests {
             assert!(parse(None).is_ok());
             assert!(parse(Some("--fix")).is_err());
             assert!(parse(Some("--local")).is_err());
+        }
+    }
+
+    #[test]
+    fn owner_landing_requires_an_explicit_target_on_every_command() {
+        let target = [
+            "demo",
+            "7",
+            &"a".repeat(40),
+            &"b".repeat(40),
+            &"c".repeat(40),
+            "--task",
+            "42",
+            "--author",
+            "owner",
+            "--family",
+            "gpt",
+            "--by",
+            "Owner",
+        ];
+        for action in ["register", "request", "withdraw"] {
+            let command = ["hgl-ai", "land", "owner", action];
+            let parse = |registration: Option<&str>, args: &[&str]| {
+                Cli::try_parse_from(
+                    command
+                        .into_iter()
+                        .chain(registration)
+                        .chain(args.iter().copied()),
+                )
+            };
+            let registration = (action != "register").then_some("31");
+            assert!(parse(registration, &target).is_ok(), "{action}");
+            assert!(parse(registration, &target[..5]).is_err());
+            if registration.is_some() {
+                assert!(parse(None, &target).is_err());
+            }
         }
     }
 

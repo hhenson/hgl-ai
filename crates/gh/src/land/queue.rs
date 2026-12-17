@@ -20,6 +20,7 @@ pub const OVERDUE_AFTER: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandAsk {
+    pub(crate) owner: Option<Box<super::owner::Authority>>,
     /// Notes stream incarnation. Empty only for an unpublished or offline ask.
     pub stream: String,
     pub repo: String,
@@ -103,6 +104,7 @@ pub(crate) fn ask(note: &Note, controller: &Seat, operator: &Seat) -> Option<Lan
         return None;
     }
     Some(LandAsk {
+        owner: None,
         stream: String::new(),
         repo,
         pr,
@@ -282,6 +284,15 @@ tokio::task_local! {
 }
 
 impl History {
+    /// Only the sole lander and its handover check include owner requests.
+    /// Use the same Notes incarnation and upper bound as the ordinary fold.
+    pub(super) async fn service_view(&mut self, bus: &Bus, s: &Settings) -> Result<Refreshed> {
+        let mut view = self.refresh(bus, s).await?;
+        let owner = super::owner::requests(bus, s, &view.stream, self.through).await?;
+        view.asks.extend(owner);
+        Ok(view)
+    }
+
     pub(super) fn position(self) -> (String, u64) {
         (self.stream, self.through)
     }
