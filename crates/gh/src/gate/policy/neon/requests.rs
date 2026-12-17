@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 pub(crate) struct Requests {
     pending: bool,
     objection: bool,
-    pub handoff: u64,
+    handoff: Option<u64>,
     /// Last authenticated answer, even if a changed live binding prevents credit.
     pub answered: u64,
     pub clean: Option<VerifiedReviews>,
@@ -16,6 +16,11 @@ pub(crate) struct Requests {
 impl Requests {
     pub(crate) fn blocked(&self) -> bool {
         self.pending || self.objection
+    }
+
+    /// Ready can assign the requested review while the train waits for it.
+    pub(crate) fn train_waiting(&self) -> bool {
+        self.blocked() || self.handoff.is_some()
     }
 
     /// For scheduling only. A delta can wait for its exact predecessor.
@@ -47,9 +52,8 @@ impl Requests {
 
 #[derive(Default)]
 struct Turn {
-    sequence: u64,
+    request: Option<StreamNote>,
     at_head: usize,
-    active: bool,
     answered: bool,
 }
 
@@ -65,7 +69,6 @@ impl StageReviewers<'_> {
         let generation = bus.notes_tail().await?.0;
         let keys = s.review_publishers.keys(&s.controller, &s.coord_seat);
         let pins = reviewer_keys(s, self.repo);
-        let seats = Seats::from_hosts(self.hosts);
         let mut turns = BTreeMap::<Seat, Turn>::new();
         let mut state = Requests::default();
         let mut finding = 0;
@@ -89,11 +92,7 @@ impl StageReviewers<'_> {
                     ) else {
                         continue;
                     };
-                    if r.kind != hgl_ai_proto::ReceiptKind::Review
-                        || r.repo != self.repo
-                        || r.pr != pr
-                        || (r.verdict == Verdict::Findings && !seats.accepts_review(&item, &r))
-                    {
+                    if r.repo != self.repo || r.pr != pr || !Seats::review_stamp_matches(n, &r) {
                         continue;
                     }
                     // Only authenticated replies can close the outstanding turn.
@@ -101,15 +100,13 @@ impl StageReviewers<'_> {
                     let pin = pins.and_then(|p| p.get(n.sender.as_str()));
                     let direct = item.signed_sender() || pin.is_some();
                     let turn = turns.get_mut(&n.sender).filter(|turn| {
-                        turn.active
-                            && item.seq > turn.sequence
-                            && match &n.receipt_checkout {
-                                Some(c) => {
-                                    c.request == turn.sequence
-                                        && c.stream.as_ref() == Some(&generation)
-                                }
-                                None => turn.at_head == 1,
-                            }
+                        turn.request.as_ref().is_some_and(|request| {
+                            item.seq > request.seq
+                                && checkout_matches(request, &r, n.receipt_checkout.as_deref())
+                                && n.receipt_checkout.as_ref().map_or(turn.at_head == 1, |c| {
+                                    c.stream.as_ref() == Some(&generation)
+                                })
+                        })
                     });
                     if turn.is_none()
                         && !(direct && n.receipt_checkout.is_none() && n.receipt_identity.is_some())
@@ -131,6 +128,13 @@ impl StageReviewers<'_> {
                     }
                     if let Some(turn) = turn {
                         turn.answered = true;
+                        // Only the answer to a subsequent assignment completes
+                        // a handoff. Direct originals can still cover the head.
+                        if let (Some(seq), Some(request)) = (state.handoff, &turn.request)
+                            && request.seq > seq
+                        {
+                            state.handoff = None;
+                        }
                     }
                     state.answered = state.answered.max(item.seq);
                     match r.verdict {
@@ -148,9 +152,9 @@ impl StageReviewers<'_> {
                     && authenticated(bus, &keys, &item).await?
                 {
                     let turn = turns.entry(n.recipient.clone()).or_default();
-                    turn.sequence = item.seq;
                     turn.at_head += usize::from(n.head.as_deref() == Some(head));
-                    turn.active = n.head.as_deref() == Some(head) && n.review.is_some();
+                    turn.request =
+                        (n.head.as_deref() == Some(head) && n.review.is_some()).then_some(item);
                     turn.answered = false;
                 } else if n.kind == Kind::Note
                     && n.sender == s.controller
@@ -159,14 +163,14 @@ impl StageReviewers<'_> {
                     && n.body.contains("Review handoff:")
                     && authenticated(bus, &keys, &item).await?
                 {
-                    state.handoff = item.seq;
+                    state.handoff = Some(item.seq);
                 }
             }
             from = last + 1;
         }
         // Recheck original assignment, checkout and role before using history.
         // A later clean may resolve an objection even after main has moved.
-        state.clean = Box::pin(VerifiedReviews::verify(
+        let history = Box::pin(VerifiedReviews::verify(
             bus,
             s,
             self.repo,
@@ -179,10 +183,11 @@ impl StageReviewers<'_> {
             Purpose::History,
         ))
         .await?;
-        state.objection = finding != 0 && state.clean.is_none();
+        state.objection = finding != 0 && !history.completed;
+        state.clean = history.current;
         state.pending = turns
             .iter()
-            .any(|(seat, t)| t.active && !t.answered && self.assigned(seat))
+            .any(|(seat, t)| t.request.is_some() && !t.answered && self.assigned(seat))
             || bus.notes_tail().await?.0 != generation;
         Ok(state)
     }

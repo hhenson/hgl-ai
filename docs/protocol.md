@@ -1608,10 +1608,14 @@ Only a verified earlier assignment and signed checkout establish
 `earlier_scope`. Without a match on main and delta predecessor the reviewer
 reads the whole assigned diff. A later verified clean resolves earlier
 findings even when a subsequent main advance requires review renewal.
-Count verified independent direct originals when scheduling reviews. A
-sleeping reviewer keeps completed coverage but cannot take new work.
-A verified delta on the live predecessor waits for its base to land.
-Only actual main can satisfy the landing gate.
+If the live reviewer binding changes, schedule a replacement without
+reopening resolved findings. Landing still requires current proof.
+Independent direct originals can cover the revision. Only an answer to
+a subsequent assignment completes a pending train handoff. A sleeping
+reviewer keeps completed coverage but cannot take new work.
+Ready waits on a pending delta only while its base is a live ancestor
+and, for an admitted car, its exact predecessor. A dropped or unrelated
+open tip cannot hold renewal. Landing requires the base on actual main.
 
 A pre-check sendback carries `sendback_class: "precheck"`. It goes to the current
 author and carries no task difficulty. Review sendbacks omit this field and

@@ -1015,17 +1015,42 @@ impl Facts<'_> {
                 if gpt && let Some(bus) = self.bus {
                     let check = async {
                         let turns = reviewers.requests(bus, pr, head, &author_seats).await?;
-                        if turns.blocked() || turns.clean.is_none() {
+                        let Some(proof) = turns.clean.as_ref().filter(|_| !turns.blocked()) else {
                             return Ok(turns.blocked());
-                        }
+                        };
                         let forge = forge::for_repo(gh, self.settings, &key.repo)?;
                         let main = forge.main_head(&key.repo).await?;
-                        Box::pin(turns.covered(&forge, &key.repo, &main, |base| {
-                            self.pulls
-                                .iter()
-                                .any(|p| p.number() != pr && p.current_head(&key.repo, base))
-                        }))
-                        .await
+                        if Box::pin(turns.covered(&forge, &key.repo, &main, |_| false)).await? {
+                            return Ok(true);
+                        }
+                        // Off-main deltas wait only on this PR's live dependency.
+                        // A dropped or unrelated pull can still be open at the old SHA.
+                        let bases = proof
+                            .originals()
+                            .filter_map(|r| r.review_base.as_deref())
+                            .collect::<BTreeSet<_>>();
+                        if bases.is_empty() {
+                            return Ok(false);
+                        }
+                        let order = crate::gate::order::Preference::for_gate(
+                            bus,
+                            &key.repo,
+                            self.settings.train_allowed(&key.repo),
+                        )
+                        .await?;
+                        for base in bases {
+                            if base != head
+                                && self.pulls.iter().any(|p| {
+                                    p.number() != pr
+                                        && p.current_head(&key.repo, base)
+                                        && order.permits_predecessor(pr, head, p.number(), base)
+                                })
+                                && forge.is_ancestor(&key.repo, base, head).await?
+                            {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
                     };
                     match Box::pin(check).await {
                         Ok(true) => return Ok(Action::AlreadyRouted),
@@ -5123,7 +5148,12 @@ mod tests {
                 },
             );
             let branch = "codex/q980-fix";
-            let mut f = facts(&mut s, &mut infos, &[(7, &head, branch)], &[(980, branch)]);
+            let base = "d".repeat(40);
+            let mut pulls = vec![(7, head.as_str(), branch)];
+            if parked {
+                pulls.push((8, base.as_str(), "codex/q981-prior"));
+            }
+            let mut f = facts(&mut s, &mut infos, &pulls, &[(980, branch)]);
             f.trees[0].families = vec![Family::Gpt];
             f.hosts[0].host = "review".into();
             bus.tree_put(&f.trees[0]).await.unwrap();
@@ -5217,6 +5247,75 @@ mod tests {
                         );
                     }
                 }
+                // The clean resolved the finding. Losing its live model should
+                // request renewal even at the same reviewed main.
+                let mut host = bus
+                    .hosts()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|h| h.host == "review")
+                    .unwrap();
+                host.seats[0].model = "gpt-6.3-sol".into();
+                bus.host_put(&host).await.unwrap();
+                s.gates.get_mut("alpha").unwrap().train = true;
+                let check = async |wait: bool| {
+                    let facts = Facts::load(&router, &s, &infos).await.unwrap();
+                    let plan = fx
+                        .run(facts.plan(&fx.gh, &ready(980, &head)))
+                        .await
+                        .unwrap();
+                    assert_eq!(matches!(plan, Action::AlreadyRouted), wait, "{plan:?}");
+                    assert_eq!(matches!(plan, Action::Review { .. }), !wait, "{plan:?}");
+                };
+                fx.api.set(|r| r.main.clone_from(&body.main));
+                check(false).await;
+
+                // The saved delta base remains open throughout these transitions.
+                // Only the live dependency or a landed base covers this pull.
+                body.model.clone_from(&host.seats[0].model);
+                body.review_base = Some(base.clone());
+                let mut delta = Note::new(
+                    body.reviewer.clone(),
+                    s.controller.clone(),
+                    Kind::Receipt,
+                    serde_json::to_string(&body).unwrap(),
+                );
+                delta.head = Some(head.clone());
+                delta.receipt_identity = Some((Role::Reviewer, "gpt".into(), body.model.clone()));
+                bridge.send(&delta).await.unwrap();
+                fx.api.set(|r| {
+                    r.pull(8, &base);
+                    r.commit(&head, &base);
+                });
+                check(true).await;
+                for (prior, wait) in [(8, true), (9, false)] {
+                    let admitted = serde_json::json!({"cars":[
+                        {"pr":prior, "head":base}, {"pr":7, "head":head}
+                    ], "left":[]});
+                    bus.state_put("train.alpha", &admitted.to_string())
+                        .await
+                        .unwrap();
+                    check(wait).await;
+                }
+                let dropped = serde_json::json!({"cars":[], "left":[{
+                    "pr":8, "why":"dropped", "dropped_head":base
+                }]});
+                bus.state_put("train.alpha", &dropped.to_string())
+                    .await
+                    .unwrap();
+                check(false).await;
+                fx.api.set(|r| r.commit(&head, &body.main));
+                check(false).await;
+                bus.state_put("train.alpha", r#"{"cars":[],"left":[]}"#)
+                    .await
+                    .unwrap();
+                check(false).await;
+                fx.api.set(|r| {
+                    r.main = "c".repeat(40);
+                    r.commit(&"c".repeat(40), &base);
+                });
+                check(true).await;
             } else {
                 assert!(matches!(first, Action::AlreadyRouted), "{first:?}");
                 // A reviewer pin cannot authenticate the coordinator assignment.

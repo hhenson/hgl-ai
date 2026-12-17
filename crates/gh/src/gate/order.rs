@@ -82,6 +82,20 @@ impl Preference {
                             .is_some_and(|h| h == head)
                 })
     }
+
+    /// An admitted car has a specific predecessor. Before admission, the
+    /// caller must establish the dependency from the current pull's ancestry.
+    pub(crate) fn permits_predecessor(&self, pr: u64, head: &str, prior: u64, base: &str) -> bool {
+        if self.dropped(prior, base) {
+            return false;
+        }
+        let cars = &self.train.cars;
+        match cars.iter().position(|c| c.pr == pr && c.head == head) {
+            None => true,
+            Some(0) => false,
+            Some(index) => cars[index - 1].pr == prior && cars[index - 1].head == base,
+        }
+    }
 }
 
 // Read only the durable fields needed by gate admission. The train owns

@@ -3051,7 +3051,7 @@ pub(crate) async fn stale_answer(
         repo,
     };
     let turns = Box::pin(reviewers.requests(bus, car.pr, &car.head, &authors.seats)).await?;
-    if turns.blocked() || turns.handoff > turns.answered || turns.answered == 0 {
+    if turns.train_waiting() || turns.answered == 0 {
         return Ok(false);
     }
     Ok(!Box::pin(turns.covered(forge, repo, main, |base| base == ahead)).await?)
@@ -3143,7 +3143,7 @@ pub async fn request_review<G: crate::exec::Gh>(
         };
         let answered = turns.as_ref().map_or(0, |t| t.answered);
         let mut routed = if let Some(turns) = turns {
-            if turns.blocked() || turns.handoff > turns.answered {
+            if turns.train_waiting() {
                 true
             } else if turns.clean.is_none() {
                 false

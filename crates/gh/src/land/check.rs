@@ -255,22 +255,31 @@ impl Seats {
         self.review_identity(&item.note, r, item.signed_sender())
     }
 
+    /// Check the recorded identity without assuming the live model is unchanged.
+    pub(crate) fn review_stamp_matches(
+        note: &hgl_ai_proto::Note,
+        r: &hgl_ai_proto::ReviewReceipt,
+    ) -> bool {
+        r.kind == ReceiptKind::Review
+            && note
+                .receipt_identity
+                .as_ref()
+                .is_none_or(|(role, family, model)| {
+                    *role == Role::Reviewer && family == r.family.as_str() && model == &r.model
+                })
+    }
+
     fn review_identity(
         &self,
         note: &hgl_ai_proto::Note,
         r: &hgl_ai_proto::ReviewReceipt,
         signed_sender: bool,
     ) -> bool {
-        if r.kind != ReceiptKind::Review {
+        if !Self::review_stamp_matches(note, r) {
             return false;
         }
-        if let Some((role, family, model)) = &note.receipt_identity {
-            if *role != Role::Reviewer || family != r.family.as_str() || model != &r.model {
-                return false;
-            }
-            if signed_sender {
-                return true;
-            }
+        if note.receipt_identity.is_some() && signed_sender {
+            return true;
         }
         // Ordinary intake and legacy receipts cannot establish the historic
         // role after reassignment. Keep the bound objection until a later

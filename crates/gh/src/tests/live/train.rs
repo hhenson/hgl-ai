@@ -8672,6 +8672,185 @@ async fn moved_gpt_car_preserves_verified_independent_direct_coverage() {
 }
 
 #[tokio::test]
+async fn moved_gpt_car_renews_a_resolved_objection_once_per_assigned_turn() {
+    use crate::gate::policy::{StageReviewers, VerifiedReviews};
+    use hgl_ai_proto::{Family, Role, Verdict};
+
+    let (hub, bus) = review_hub().await;
+    let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
+    let mut s = fx.s.clone();
+    authorize_review_hub(&hub, &bus, &mut s);
+    s.gates
+        .entry("alpha".into())
+        .or_default()
+        .reviewer_keys
+        .insert("r1".into(), bus.nkey_public().unwrap());
+    let head = "b".repeat(40);
+    let main = "a".repeat(40);
+    fx.api.set(|r| {
+        r.main.clone_from(&main);
+        r.pull(7, &head);
+    });
+    register_author(&bus, "alpha", Family::Gpt).await;
+    crate::authors::record(&bus, "alpha", 7, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    let first = "gpt-6.2-sol";
+    let next = "gpt-6.3-sol";
+    review_host(&bus, &[("r1", "reviewer", "gpt", first)]).await;
+    let mut body = state::parse_receipt(&fixture("receipt.json")).unwrap();
+    body.family = Family::Gpt;
+    body.head.clone_from(&head);
+    let reply = |verdict, revision: &str, model: &str, stamp: &str| {
+        let mut r = body.clone();
+        r.verdict = verdict;
+        r.main = revision.into();
+        r.model = model.into();
+        let mut n = Note::new(
+            r.reviewer.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&r).unwrap(),
+        );
+        n.head = Some(head.clone());
+        n.receipt_identity = Some((Role::Reviewer, "gpt".into(), stamp.into()));
+        n
+    };
+    let lock = LandLock::acquire(&bus, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&bus, "alpha").await.unwrap();
+    let mut car = test_car(7, &head);
+    car.own = HEAD.into();
+    car.merge = Some(train::MergeKind::Author);
+    car.review_asked = Some(head.clone());
+    snapshot.train.cars.push(car.clone());
+    train::write(&bus, "alpha", &lock, &mut snapshot)
+        .await
+        .unwrap();
+    let renew = async |revision: &str| {
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
+            train::stale_answer(&forge, &bus, &s, "alpha", &car, (revision, revision))
+                .await
+                .unwrap()
+        })
+        .await
+    };
+    let proof = async |seq| {
+        VerifiedReviews::read(
+            &bus,
+            &s,
+            "alpha",
+            7,
+            (&head, &main),
+            std::iter::once((seq, "r1")),
+        )
+        .await
+        .unwrap()
+        .is_some()
+    };
+    let request = async || {
+        let mut saved = train::read(&bus, "alpha").await.unwrap();
+        fx.run(train::request_review(
+            &fx.gh, &s, &bus, "alpha", &lock, &mut saved, 0,
+        ))
+        .await
+        .unwrap();
+    };
+    bus.send(&reply(Verdict::Findings, &main, first, first))
+        .await
+        .unwrap();
+    assert!(!renew(&main).await);
+    bus.send(&reply(Verdict::Clean, &main, first, next))
+        .await
+        .unwrap();
+    assert!(!renew(&main).await);
+    let clean = bus
+        .send(&reply(Verdict::Clean, &main, first, first))
+        .await
+        .unwrap()
+        .seq;
+    assert!(proof(clean).await);
+    assert!(!renew(&main).await);
+    review_host(&bus, &[("r1", "reviewer", "gpt", next)]).await;
+    assert!(!proof(clean).await);
+    assert!(renew(&main).await);
+    request().await;
+
+    // Neither a stale direct original nor a conflicting current stamp
+    // completes the newly published handoff.
+    let old = "d".repeat(40);
+    let stale = bus
+        .send(&reply(Verdict::Clean, &old, next, next))
+        .await
+        .unwrap()
+        .seq;
+    assert!(!renew(&main).await);
+    request().await;
+    bus.send(&reply(Verdict::Clean, &main, next, first))
+        .await
+        .unwrap();
+    assert!(!renew(&main).await);
+    request().await;
+    let hosts = bus.hosts().await.unwrap();
+    let reviewers = StageReviewers {
+        settings: &s,
+        hosts: &hosts,
+        bus: Some(&bus),
+        repo: "alpha",
+    };
+    let turns = reviewers
+        .requests(&bus, 7, &head, &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(turns.answered, stale);
+    assert!(turns.train_waiting());
+    let notes = bus
+        .read_page(std::slice::from_ref(&s.controller), 1, 100)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| n.note.body.contains("Review handoff:"))
+            .count(),
+        1
+    );
+
+    let mut ask = Note::new(
+        s.controller.clone(),
+        body.reviewer.clone(),
+        Kind::Review,
+        "renew",
+    );
+    ask.repo = Some("alpha".into());
+    ask.issue = 7;
+    ask.head = Some(head.clone());
+    crate::routing::stamp_review(&bus, &s, &mut ask)
+        .await
+        .unwrap();
+    let assigned = bus.send(&ask).await.unwrap().seq;
+    let mut fresh = reply(Verdict::Clean, &main, next, next);
+    fresh.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+        stream: Some(bus.notes_tail().await.unwrap().0),
+        request: assigned,
+        base: "origin/main".into(),
+        main: main.clone(),
+    }));
+    let seq = bus.send(&fresh).await.unwrap().seq;
+    assert!(proof(seq).await);
+    assert!(!renew(&main).await);
+    assert!(renew(&"c".repeat(40)).await);
+    bus.send(&reply(Verdict::Findings, &main, next, next))
+        .await
+        .unwrap();
+    assert!(!renew(&"c".repeat(40)).await);
+    lock.release().await;
+}
+
+#[tokio::test]
 async fn moved_gpt_car_waits_for_the_exact_delta_predecessor() {
     Box::pin(moved_gpt_review("delta")).await;
 }

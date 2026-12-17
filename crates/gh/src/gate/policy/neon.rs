@@ -199,6 +199,14 @@ enum Purpose<'a> {
     PriorScope,
 }
 
+#[derive(Default)]
+struct Verification {
+    // Scheduling can renew a completed review that lost its live binding.
+    // Only current originals may supply coverage, prior scope or landing credit.
+    completed: bool,
+    current: Option<VerifiedReviews>,
+}
+
 impl VerifiedReviews {
     #[cfg(test)]
     pub fn fixture(reviews: impl IntoIterator<Item = (u64, ReviewReceipt)>) -> Self {
@@ -239,7 +247,11 @@ impl VerifiedReviews {
         (head, main): (&str, &str),
         candidates: impl Iterator<Item = (u64, &'a str)> + Send,
     ) -> Result<Option<Self>> {
-        Self::verify(bus, s, repo, pr, head, candidates, Purpose::Gate(main)).await
+        Ok(
+            Self::verify(bus, s, repo, pr, head, candidates, Purpose::Gate(main))
+                .await?
+                .current,
+        )
     }
 
     // Historical verification checks the original checkout at its own main.
@@ -252,13 +264,13 @@ impl VerifiedReviews {
         head: &str,
         candidates: impl Iterator<Item = (u64, &'a str)> + Send,
         purpose: Purpose<'_>,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Verification> {
         let mut candidates = candidates.peekable();
         if check_head(head).is_err()
             || matches!(purpose, Purpose::Gate(m) if check_head(m).is_err())
             || candidates.peek().is_none()
         {
-            return Ok(None);
+            return Ok(Verification::default());
         }
         let generation = bus.notes_tail().await?.0;
         let hosts = bus.dispatch_hosts(chrono::Utc::now()).await?;
@@ -266,6 +278,7 @@ impl VerifiedReviews {
         let keys = reviewer_keys(s, repo);
         let publishers = s.review_publishers.keys(&s.controller, &s.coord_seat);
         let mut proof = Self::default();
+        let mut completed = false;
         for (seq, reviewer) in candidates {
             if seq == 0 || proof.reviews.contains_key(&seq) {
                 continue;
@@ -281,9 +294,14 @@ impl VerifiedReviews {
             let Some(r) = crate::state::bound_receipt(s.owner_for(repo), note, optional) else {
                 continue;
             };
-            let Some(live) = binding(&hosts, &r) else {
+            let live = binding(&hosts, &r).filter(|live| {
+                seats.accepts_review(item, &r)
+                    && ((note.receipt_checkout.is_none() && note.receipt_effort.is_none())
+                        || note.receipt_effort == live.1)
+            });
+            if live.is_none() && !matches!(purpose, Purpose::History) {
                 continue;
-            };
+            }
             let main = match purpose {
                 Purpose::Gate(main) => main,
                 Purpose::History | Purpose::PriorScope => &r.main,
@@ -303,9 +321,7 @@ impl VerifiedReviews {
                     .as_ref()
                     .is_some_and(|c| c.main != r.main || c.stream.as_ref() != Some(&generation))
                 || crate::state::forwarded_from(item.msg_id.as_deref()).is_some()
-                || !seats.accepts_review(item, &r)
-                || ((note.receipt_checkout.is_some() || note.receipt_effort.is_some())
-                    && note.receipt_effort != live.1)
+                || !Seats::review_stamp_matches(note, &r)
             {
                 continue;
             }
@@ -331,7 +347,9 @@ impl VerifiedReviews {
                     // Shared intake only accepts a retained, assigned original.
                     if bus.permits_note_sender(repo, &r.reviewer).is_some()
                         || item.msg_id.as_deref() != Some(&note.msg_id())
-                        || s.review_publishers.host(&r.reviewer) != Some(live.2.as_str())
+                        || self::reviewer(&hosts, &r.reviewer).is_none_or(|(host, _)| {
+                            s.review_publishers.host(&r.reviewer) != Some(host)
+                        })
                         || !authenticated(bus, &publishers, item).await?
                     {
                         continue;
@@ -380,6 +398,10 @@ impl VerifiedReviews {
             } else {
                 None
             };
+            completed = true;
+            let Some(live) = live else {
+                continue;
+            };
             if shared {
                 proof.track(&publishers, &r.reviewer);
             }
@@ -393,7 +415,13 @@ impl VerifiedReviews {
                 },
             );
         }
-        Ok((!proof.reviews.is_empty() && bus.notes_tail().await?.0 == generation).then_some(proof))
+        if completed && bus.notes_tail().await?.0 != generation {
+            return Ok(Verification::default());
+        }
+        Ok(Verification {
+            completed,
+            current: (!proof.reviews.is_empty()).then_some(proof),
+        })
     }
 
     fn track(&mut self, publishers: &BTreeMap<Seat, Vec<String>>, seat: &Seat) {
@@ -422,6 +450,7 @@ impl VerifiedReviews {
         )
         .await?;
         Ok(proof
+            .current
             .and_then(|p| p.reviews.into_values().next())
             .map(|v| (v.receipt.main, v.receipt.review_base)))
     }
