@@ -860,6 +860,101 @@ async fn delayed_saved_term_survives_an_unrelated_tick_settlement() {
     stop_paused(tx, j).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cannot_start_waits_only_for_the_current_stream_across_restart() {
+    for restart in [false, true] {
+        let mut h = harness();
+        headless_controller(&mut h);
+        let (started, gate) = h.gate_first_turn();
+        let (tx, j) = h.start(&["claude"]);
+        let alert = |body| message(Kind::Note, "coord", body);
+        h.bus
+            .deliver_in_stream("claude", 10, 3, 1, alert("[coord] Alert: busy"));
+        assert_eq!(started.next().await, "ready");
+
+        // Both handles reach the same pending inbox turn before its binary disappears.
+        h.bus
+            .deliver_in_stream("claude", 10, 4, 1, alert("[coord] Alert: retired"));
+        h.bus.until("old note buffered", || h.bus.admitted(4)).await;
+        let current = alert("[coord] Alert: current");
+        h.bus.deliver_in_stream("claude", 20, 1, 1, current.clone());
+        h.bus.until("new note buffered", || h.bus.admitted(1)).await;
+        let bin = h.bin.join("codex");
+        let saved = h.bin.join("saved-codex");
+        std::fs::rename(&bin, &saved).unwrap();
+        if restart {
+            h.bus.fail_term(1, usize::MAX);
+        }
+        gate.release();
+        if restart {
+            h.bus
+                .until("cannot-start persisted", || {
+                    h.bus
+                        .release_record("claude")
+                        .is_some_and(|r| r.decisions.contains_key(&1))
+                })
+                .await;
+        } else {
+            assert_eq!(h.bus.wait_settled(1).await, [Ev::Term]);
+        }
+        std::fs::rename(saved, bin).unwrap();
+        let id = hgl_ai_proto::cannot_start_notice_id(&seat("claude"), &[1]);
+        let index = if restart {
+            assert!(h.bus.events(1).is_empty());
+            assert!(h.bus.sent_containing("cannot start a turn in").is_empty());
+            h.bus.release_record("claude").unwrap()
+        } else {
+            h.bus
+                .release_records("claude")
+                .into_iter()
+                .find(|r| r.decisions.contains_key(&1))
+                .unwrap()
+        };
+        assert_eq!(index.notes_stream, Some(20));
+        assert_eq!(index.notices.len(), 1);
+        assert_eq!(index.notices[&id].wait_for, [1].into());
+        assert_eq!(index.notices[&id].after_seq, 1);
+        assert!(
+            index
+                .decision_for(hgl_ai_bus::DeliveryStamp {
+                    stream_created: 20,
+                    seq: 4
+                })
+                .is_none()
+        );
+        let (tx, j) = if restart {
+            stop(tx, j).await;
+            h.bus.fail_term(1, 0);
+            h.bus.deliver_in_stream("claude", 20, 1, 2, current);
+            h.start(&["claude"])
+        } else {
+            (tx, j)
+        };
+        h.bus
+            .until("current TERM and notice cleared", || {
+                h.bus.events(1).contains(&Ev::Term)
+                    && h.bus.release_record("claude").is_some_and(|r| r.is_empty())
+            })
+            .await;
+        let notices = h.bus.sent_containing("cannot start a turn in");
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].body.contains("seq 1 "));
+        assert!(!notices[0].body.contains("seq 4 "));
+        assert!(h.bus.events(4).is_empty());
+        h.bus
+            .deliver_in_stream("claude", 20, 4, 1, alert("[coord] Alert: unrelated"));
+        assert_eq!(h.bus.wait_settled(4).await, [Ev::Ack]);
+        stop(tx, j).await;
+        assert_eq!(
+            h.calls("codex")
+                .iter()
+                .filter(|c| c.stdin.contains("Alert: unrelated"))
+                .count(),
+            1
+        );
+    }
+}
+
 /// r6 6159253333 (inbox_record.rs:46): `CannotStart` stays distinct from `DeadLetter`
 /// across failed release writes, partial termination and restart. No notice is sent while
 /// any delivery sharing it remains unterminated, and after restart the matching

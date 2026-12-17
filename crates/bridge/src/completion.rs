@@ -746,13 +746,25 @@ impl<B: BusApi> Bridge<B> {
                 // `MAX_CANNOT_START_GROUP` deliveries so even huge batches always fit
                 // inside the first release index chunk. Ordinary seats have no durable
                 // release index and keep one cannot-start notice per failed turn.
-                let ds = newest(ds);
+                // A queued turn can span a Notes replacement. Once grouped,
+                // even a discarded handle would leave its bare sequence in
+                // the shared notice ID and durable TERM wait set.
+                let mut ds = ds;
+                if seat.cfg.headless {
+                    ds.retain(|d| {
+                        if st.release.state.notes_stream == Some(d.stamp().stream_created) {
+                            return true;
+                        }
+                        st.resolved_receipts.remove(&d.stamp());
+                        false
+                    });
+                }
                 let releases = cannot_start_releases(
                     &self.cfg.host,
                     seat.name(),
                     &r.target,
                     &msg,
-                    ds,
+                    newest(ds),
                     seat.cfg.headless.then_some(MAX_CANNOT_START_GROUP),
                 );
                 self.release(seat, st, releases).await;
