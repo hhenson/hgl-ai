@@ -310,6 +310,28 @@ async fn other_stream_followup_waits_for_the_checkout_creator() {
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
+async fn successor_binds_matching_registry_completion_before_ack() {
+    use hgl_ai_tree::Registry;
+    let h = harness();
+    let note = note(Kind::Assign, "w1", 11, "handover");
+    let tree: hgl_ai_proto::TreeRecord = serde_json::from_value(serde_json::json!({
+        "host":"prior", "seat":"w1", "task":note.task(), "path":"unused",
+        "created_at":"20260401T080000Z", "seq":4, "assign_done_seq":4, "notes_stream":10
+    }))
+    .unwrap();
+    h.bus.tree_put(&tree).await.unwrap();
+    h.bus.deliver_in_stream("w1", 10, 4, 2, note);
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .until("successor settled", || h.bus.events(4) == [Ev::Ack])
+        .await;
+    assert_eq!(h.bus.completed_assignment(&seat("w1"), &tree.task), Some(4));
+    assert!(h.calls("codex").is_empty());
+    stop_after_fetch(tx, j).await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(start_paused = true)]
 async fn deferred_completion_keeps_its_handle_until_shared_evidence_survives() {
     let h = harness();
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));

@@ -614,7 +614,10 @@ impl<B: BusApi> Bridge<B> {
                         || file.assign_seq == Some(seq)
                         || file.handoff_seq == Some(seq)))
             {
-                if !local || !registered || shared < Some(seq) {
+                let repair_shared = shared < Some(seq)
+                    && file.assign_done_seq == Some(seq)
+                    && file.notes_stream.unwrap_or_default() == delivery.stream_created;
+                if !local || !registered || repair_shared {
                     self.roles
                         .mark_assign_done(
                             self,
@@ -656,6 +659,16 @@ impl<B: BusApi> Bridge<B> {
         }
         for rec in records {
             if rec.assign_done_seq.is_some_and(|done| done >= seq) {
+                // A handover during a marker outage can leave just the
+                // other host's registry proof. Bind only that exact delivery
+                // before settling it on the successor.
+                if rec.assign_done_seq == Some(seq)
+                    && rec.notes_stream == Some(delivery.stream_created)
+                {
+                    self.bus
+                        .assign_done_put(seat.name(), task, delivery)
+                        .await?;
+                }
                 return Ok(Some(format!(
                     "seat {} already completed assign seq {} on {}",
                     seat.name(),
