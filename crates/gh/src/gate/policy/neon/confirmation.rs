@@ -56,8 +56,14 @@ pub(super) async fn read(
     r: &ReviewReceipt,
     main: &str,
 ) -> Result<Option<u64>> {
+    let routed = request.note.sender == s.coord_seat
+        && crate::state::forwarded_from(request.msg_id.as_deref()).is_some_and(|source| {
+            source > 0
+                && source < request.seq
+                && request.msg_id.as_ref() == Some(&crate::state::routed_id(source))
+        });
     if (request.note.sender != s.controller && request.note.sender != s.coord_seat)
-        || request.msg_id.as_ref() != Some(&request.note.msg_id())
+        || (!routed && request.msg_id.as_ref() != Some(&request.note.msg_id()))
         || r.main != main
         || r.review_base.is_some()
     {

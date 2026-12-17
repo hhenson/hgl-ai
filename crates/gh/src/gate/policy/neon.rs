@@ -34,7 +34,17 @@ impl StageReviewers<'_> {
     }
 
     pub fn eligible(&self, model: Model, seat: &Seat) -> bool {
-        self.assigned(seat) && model.serves(self.hosts, seat)
+        let s = self.settings;
+        self.assigned(seat)
+            && model.serves(self.hosts, seat)
+            && self.bus.is_none_or(|bus| {
+                bus.permits_note_sender(self.repo, &s.coord_seat)
+                    .unwrap_or_else(|| {
+                        s.review_publishers
+                            .keys(&s.controller, &s.coord_seat)
+                            .contains_key(&s.coord_seat)
+                    })
+            })
     }
 
     // A manual assignment can use a reviewer outside the automatic preferences.
@@ -77,6 +87,8 @@ type Binding = (hgl_ai_proto::Runtime, Option<String>, String);
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct VerifiedReviews {
     reviews: BTreeMap<u64, Original>,
+    #[serde(skip)]
+    publishers: BTreeMap<Seat, Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -177,6 +189,12 @@ fn binding(hosts: &[HostRecord], r: &ReviewReceipt) -> Option<Binding> {
         .map(|(host, s)| (s.runtime, s.effort.clone(), host.to_owned()))
 }
 
+enum Purpose<'a> {
+    Gate(&'a str),
+    ResolveFinding,
+    PriorScope,
+}
+
 impl VerifiedReviews {
     #[cfg(test)]
     pub fn fixture(reviews: impl IntoIterator<Item = (u64, ReviewReceipt)>) -> Self {
@@ -195,7 +213,18 @@ impl VerifiedReviews {
                     )
                 })
                 .collect(),
+            ..Default::default()
         }
+    }
+
+    pub(crate) fn publishers_current(&self, s: &Settings) -> bool {
+        if self.publishers.is_empty() {
+            return true;
+        }
+        let live = s.review_publishers.keys(&s.controller, &s.coord_seat);
+        self.publishers
+            .iter()
+            .all(|(seat, keys)| live.get(seat) == Some(keys))
     }
 
     pub async fn read<'a>(
@@ -206,8 +235,25 @@ impl VerifiedReviews {
         (head, main): (&str, &str),
         candidates: impl Iterator<Item = (u64, &'a str)> + Send,
     ) -> Result<Option<Self>> {
+        Self::verify(bus, s, repo, pr, head, candidates, Purpose::Gate(main)).await
+    }
+
+    // Historical verification checks the original checkout at its own main.
+    // Only prompt history can use findings, and requires a stamped checkout.
+    async fn verify<'a>(
+        bus: &Bus,
+        s: &Settings,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        candidates: impl Iterator<Item = (u64, &'a str)> + Send,
+        purpose: Purpose<'_>,
+    ) -> Result<Option<Self>> {
         let mut candidates = candidates.peekable();
-        if check_head(head).is_err() || check_head(main).is_err() || candidates.peek().is_none() {
+        if check_head(head).is_err()
+            || matches!(purpose, Purpose::Gate(m) if check_head(m).is_err())
+            || candidates.peek().is_none()
+        {
             return Ok(None);
         }
         let generation = bus.notes_tail().await?.0;
@@ -234,6 +280,10 @@ impl VerifiedReviews {
             let Some(live) = binding(&hosts, &r) else {
                 continue;
             };
+            let main = match purpose {
+                Purpose::Gate(main) => main,
+                Purpose::ResolveFinding | Purpose::PriorScope => &r.main,
+            };
             // The caller checks delta ancestry against actual main. A full
             // review must name that main directly.
             if r.repo != repo
@@ -241,14 +291,16 @@ impl VerifiedReviews {
                 || r.head != head
                 || (r.review_base.is_none() && r.main != main)
                 || r.reviewer.as_str() != reviewer
-                || r.verdict != Verdict::Clean
+                || (!matches!(purpose, Purpose::PriorScope) && r.verdict != Verdict::Clean)
+                || (matches!(purpose, Purpose::PriorScope)
+                    && (note.receipt_checkout.is_none() || note.receipt_identity.is_none()))
                 || note
                     .receipt_checkout
                     .as_ref()
                     .is_some_and(|c| c.main != r.main || c.stream.as_ref() != Some(&generation))
                 || crate::state::forwarded_from(item.msg_id.as_deref()).is_some()
                 || !seats.accepts_review(item, &r)
-                || ((note.receipt_identity.is_some() || note.receipt_effort.is_some())
+                || ((note.receipt_checkout.is_some() || note.receipt_effort.is_some())
                     && note.receipt_effort != live.1)
             {
                 continue;
@@ -314,10 +366,19 @@ impl VerifiedReviews {
                         continue;
                     }
                 }
+                if !request.signed_sender() {
+                    proof.track(&publishers, &request.note.sender);
+                }
+                if confirmation.is_some() {
+                    proof.track(&publishers, &s.controller);
+                }
                 Some(request.seq)
             } else {
                 None
             };
+            if shared {
+                proof.track(&publishers, &r.reviewer);
+            }
             proof.reviews.insert(
                 seq,
                 Original {
@@ -329,6 +390,36 @@ impl VerifiedReviews {
             );
         }
         Ok((!proof.reviews.is_empty() && bus.notes_tail().await?.0 == generation).then_some(proof))
+    }
+
+    fn track(&mut self, publishers: &BTreeMap<Seat, Vec<String>>, seat: &Seat) {
+        if let Some(keys) = publishers.get(seat) {
+            self.publishers.insert(seat.clone(), keys.clone());
+        }
+    }
+
+    pub(crate) async fn prior_scope(
+        bus: &Bus,
+        s: &Settings,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        seat: &Seat,
+        seq: u64,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let proof = Self::verify(
+            bus,
+            s,
+            repo,
+            pr,
+            head,
+            std::iter::once((seq, seat.as_str())),
+            Purpose::PriorScope,
+        )
+        .await?;
+        Ok(proof
+            .and_then(|p| p.reviews.into_values().next())
+            .map(|v| (v.receipt.main, v.receipt.review_base)))
     }
 
     pub(crate) fn served_by(&self, hosts: &[HostRecord]) -> bool {

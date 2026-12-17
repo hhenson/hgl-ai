@@ -420,6 +420,9 @@ server-owned `review-authority` directory exists under the server data directory
 Give readers search access through the parent directories and read access to
 that view only. Keep the directories and file protected from reader writes.
 The private registry and credentials keep their existing modes.
+After enabling the directory on an existing server, run
+`hgl-ai server user apply` on that server. A successful apply also repairs an
+interrupted publication when no user changes are pending.
 
 In each trusted client profile, `fleet.review_registry` names the absolute
 path to the live `review-authority/hub-users.toml` file. Use the directory

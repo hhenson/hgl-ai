@@ -3026,23 +3026,35 @@ async fn alert_stalled_author(
 
 /// An old full verdict no longer answers the gate after main advances.
 /// Only revisit a recorded request when it actually has a stale answer.
-async fn stale_answer(
+pub(crate) async fn stale_answer(
+    forge: &impl crate::forge::Forge,
     bus: &Bus,
     s: &crate::Settings,
     repo: &str,
     car: &Car,
     main: &str,
 ) -> Result<bool> {
-    let receipts = crate::gate::receipts(bus, s, repo, car.pr).await?;
-    let latest = receipts
-        .iter()
-        .filter(|r| r.receipt.head == car.head)
-        .max_by_key(|r| r.source_seq);
-    Ok(latest.is_some_and(|r| {
-        r.receipt.verdict == hgl_ai_proto::Verdict::Clean
-            && r.receipt.review_base.is_none()
-            && r.receipt.main != main
-    }))
+    use crate::gate::policy;
+    if !s.gate_rules(repo).receipt {
+        return Ok(false);
+    }
+    let pr = forge.fetch_pr(repo, car.pr).await?;
+    let authors = policy::review_authors(bus, repo, car.pr, &pr.branch).await?;
+    if pr.head != car.head || !policy::gpt(&authors.families) {
+        return Ok(false);
+    }
+    let hosts = bus.hosts().await?;
+    let reviewers = policy::StageReviewers {
+        settings: s,
+        hosts: &hosts,
+        bus: Some(bus),
+        repo,
+    };
+    let turns = Box::pin(reviewers.requests(bus, car.pr, &car.head, &authors.seats)).await?;
+    if turns.blocked() || turns.handoff > turns.answered || turns.clean.is_empty() {
+        return Ok(false);
+    }
+    Ok(!Box::pin(turns.current(forge, bus, &reviewers, car.pr, &car.head, main)).await?)
 }
 
 /// GPT work needs a fresh first-round selection. Other work can ask the original reviewer about the merge.
@@ -3123,38 +3135,25 @@ pub async fn request_review<G: crate::exec::Gh>(
         } else {
             None
         };
-        let verified = if gpt
-            && crate::gate::clean_at_head(&receipts, &car.head)
-                .next()
-                .is_some()
-        {
-            let main = crate::gate::main_head(gh, settings, repo).await?;
-            Box::pin(policy::VerifiedReviews::read(
-                bus,
-                settings,
-                repo,
-                car.pr,
-                (&car.head, &main),
-                crate::gate::clean_at_head(&receipts, &car.head),
-            ))
-            .await?
-        } else {
-            None
-        };
-        let mut routed = receipts.iter().any(|r| {
-            r.receipt.head == car.head
-                && independent(&r.receipt.reviewer)
-                && (!gpt
-                    || verified
-                        .as_ref()
-                        .is_some_and(|v| v.matches(r.source_seq, &r.receipt)))
-                && r.sender == r.receipt.reviewer.as_str()
-                && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
-        });
         let answered = turns.as_ref().map_or(0, |t| t.answered);
-        if let Some(turns) = turns {
-            routed |= turns.pending || turns.handoff > turns.answered;
-        }
+        let mut routed = if let Some(turns) = turns {
+            if turns.blocked() || turns.handoff > turns.answered {
+                true
+            } else if turns.clean.is_empty() {
+                false
+            } else {
+                let forge = crate::forge::for_repo(gh, settings, repo)?;
+                let main = crate::gate::main_head(gh, settings, repo).await?;
+                Box::pin(turns.current(&forge, bus, &reviewers, car.pr, &car.head, &main)).await?
+            }
+        } else {
+            receipts.iter().any(|r| {
+                r.receipt.head == car.head
+                    && independent(&r.receipt.reviewer)
+                    && r.sender == r.receipt.reviewer.as_str()
+                    && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
+            })
+        };
         while !gpt && !routed {
             let (notes, last) = bus.read_note_history_page_with_ids(from, 1000).await?;
             routed = notes.iter().any(|(item, _)| {
@@ -5009,7 +5008,15 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                 if car.merge == Some(MergeKind::Author)
                     && (car.review_asked.as_deref() != Some(car.head.as_str())
                         || (gate == CarGate::Wait
-                            && Box::pin(stale_answer(bus, settings, repo, &car, &main)).await?))
+                            && Box::pin(stale_answer(
+                                &crate::forge::for_repo(gh, settings, repo)?,
+                                bus,
+                                settings,
+                                repo,
+                                &car,
+                                &main,
+                            ))
+                            .await?))
                     && !inspector.receipt_carries(&car, &ahead).await?
                 {
                     if !dry_run {
@@ -5739,7 +5746,15 @@ async fn step_pass<G: crate::exec::Gh>(
             if car.merge == Some(MergeKind::Author)
                 && (car.review_asked.as_deref() != Some(car.head.as_str())
                     || (verdict == CarGate::Wait
-                        && Box::pin(stale_answer(bus, settings, repo, &car, &main)).await?))
+                        && Box::pin(stale_answer(
+                            &crate::forge::for_repo(gh, settings, repo)?,
+                            bus,
+                            settings,
+                            repo,
+                            &car,
+                            &main,
+                        ))
+                        .await?))
                 && matches!(
                     history::predict_position(
                         url,

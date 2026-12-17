@@ -29,6 +29,26 @@ impl<B: BusApi> Bridge<B> {
         if st.hold.held() && self.hold_check(seat, st, false).await {
             return None;
         }
+        let mut review_stream = None;
+        if st.pending.iter().any(|d| d.note().review.is_some())
+            && let Some(bus) = self.bus.jetstream_hub()
+        {
+            let generation = match bus.notes_tail().await {
+                Ok((stream, _)) => stream.parse::<i64>().ok(),
+                Err(e) => {
+                    tracing::warn!(%e, "cannot bind review deliveries to Notes");
+                    None
+                }
+            };
+            st.pending.retain(|d| {
+                d.note().review.is_none()
+                    || !obsolete_review(d.published_at().timestamp_nanos_opt(), generation)
+            });
+            if st.pending.is_empty() {
+                return None;
+            }
+            review_stream = Some(generation);
+        }
         let mut plans: Vec<turn::Plan> = st
             .pending
             .iter()
@@ -88,29 +108,15 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         // Stamp each checkout before grouping, including secondary members.
-        // Broker errors or an old delivery must not stall unrelated work.
-        if st.pending.iter().any(|d| d.note().review.is_some())
-            && let Some(bus) = self.bus.jetstream_hub()
-        {
-            let generation = match bus.notes_tail().await {
-                Ok((stream, _)) => stream.parse::<i64>().ok(),
-                Err(e) => {
-                    tracing::warn!(%e, "cannot bind review deliveries to Notes");
-                    None
-                }
-            };
+        if let Some(generation) = review_stream {
             for ((plan, d), hold) in plans.iter_mut().zip(&st.pending).zip(&mut held) {
                 if let Some(Create::Review {
                     stamp: Some(stamp), ..
                 }) = &mut plan.create
                 {
                     stamp.stream = generation
-                        .filter(|created| {
-                            d.published_at()
-                                .timestamp_nanos_opt()
-                                .is_some_and(|t| t >= *created)
-                        })
-                        .map(|created| created.to_string());
+                        .zip(d.published_at().timestamp_nanos_opt())
+                        .map(|(created, _)| created.to_string());
                     *hold |= stamp.stream.is_none();
                 }
             }
@@ -1023,6 +1029,23 @@ pub(crate) fn cannot_start_releases<D: DeliveryApi>(
         }
     }
     out
+}
+
+// A known replacement stream can reuse a sequence. Drop the obsolete
+// delivery locally without acknowledging or settling anything in that stream.
+fn obsolete_review(published: Option<i64>, generation: Option<i64>) -> bool {
+    published
+        .zip(generation)
+        .is_some_and(|(at, start)| at < start)
+}
+
+#[test]
+fn only_a_known_older_delivery_is_retired() {
+    assert!(obsolete_review(Some(9), Some(10)));
+    assert!(!obsolete_review(Some(10), Some(10)));
+    assert!(!obsolete_review(Some(11), Some(10)));
+    assert!(!obsolete_review(Some(9), None));
+    assert!(!obsolete_review(None, Some(10)));
 }
 
 /// The review sets among `pending` (hgl-ai#1769), by repository and set id: the pull

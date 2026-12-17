@@ -242,7 +242,19 @@ impl Registry {
         }
         sys.write(&p, text.as_bytes(), token::MODE)
             .map_err(io_at(&p))?;
-        if enabled && self.installing.is_none() {
+        self.refresh_review_view(sys, data_dir)
+    }
+
+    pub(crate) fn refresh_review_view(&self, sys: &dyn System, data_dir: &Path) -> Result<()> {
+        let readers = data_dir.join("review-authority");
+        if !sys.exists(&readers) {
+            return Ok(());
+        }
+        let view = registry_path(&readers);
+        if self.installing.is_some() {
+            sys.write(&view, b"user = []\n", 0o644)
+                .map_err(io_at(&view))?;
+        } else {
             let public = Registry {
                 users: self
                     .users

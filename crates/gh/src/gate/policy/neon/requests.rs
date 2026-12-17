@@ -5,10 +5,48 @@ use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(crate) struct Requests {
-    pub pending: bool,
+    pending: bool,
+    objection: bool,
     pub handoff: u64,
     pub answered: u64,
     pub clean: Vec<(u64, Seat)>,
+}
+
+impl Requests {
+    pub(crate) fn blocked(&self) -> bool {
+        self.pending || self.objection
+    }
+
+    pub(crate) async fn current(
+        &self,
+        forge: &impl crate::forge::Forge,
+        bus: &Bus,
+        reviewers: &StageReviewers<'_>,
+        pr: u64,
+        head: &str,
+        main: &str,
+    ) -> Result<bool> {
+        let verified = Box::pin(VerifiedReviews::read(
+            bus,
+            reviewers.settings,
+            reviewers.repo,
+            pr,
+            (head, main),
+            self.clean.iter().map(|(seq, seat)| (*seq, seat.as_str())),
+        ))
+        .await?;
+        if let Some(proof) = verified {
+            for receipt in proof.originals() {
+                if let Some(base) = &receipt.review_base
+                    && !crate::gate::stack::on_main(forge, reviewers.repo, main, base).await?
+                {
+                    continue;
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Default)]
@@ -71,6 +109,7 @@ impl StageReviewers<'_> {
                 }
             }
         }
+        let mut finding = 0;
         let mut next = turns
             .values()
             .filter(|turn| turn.active)
@@ -115,11 +154,27 @@ impl StageReviewers<'_> {
                 state.answered = state.answered.max(item.seq);
                 match r.verdict {
                     Verdict::Clean => state.clean.push((item.seq, r.reviewer)),
-                    Verdict::Findings => state.pending = true,
+                    Verdict::Findings => finding = finding.max(item.seq),
                 }
             }
         }
-        state.pending |= turns.values().any(|t| t.active && !t.answered)
+        if finding != 0 {
+            state.clean.retain(|(seq, _)| *seq > finding);
+            // A verified answer can resolve the objection even if main has
+            // since advanced and the answer itself now needs renewal.
+            state.objection = Box::pin(VerifiedReviews::verify(
+                bus,
+                s,
+                self.repo,
+                pr,
+                head,
+                state.clean.iter().map(|(seq, seat)| (*seq, seat.as_str())),
+                Purpose::ResolveFinding,
+            ))
+            .await?
+            .is_none();
+        }
+        state.pending = turns.values().any(|t| t.active && !t.answered)
             || bus.notes_tail().await?.0 != generation;
         Ok(state)
     }

@@ -480,10 +480,7 @@ impl History {
     }
 }
 
-/// The `Nats-Msg-Id` of what the coordinator sends for the input at `seq`.
-pub(crate) fn routed_id(seq: u64) -> String {
-    format!("coord-routing-{seq}")
-}
+pub(crate) use crate::state::routed_id;
 
 /// A validated receipt's identity apart from its recipient and redundant task fields.
 pub(crate) fn original(n: &Note) -> u64 {
@@ -854,24 +851,41 @@ impl Facts<'_> {
             } else {
                 &pool.seats
             };
-            let Some(model) = stage else {
-                return Ok(self.pick_reviewer(pull, seats, &authors, past, requirement));
+            let mut action = if let Some(model) = stage {
+                let seats: Vec<_> = seats
+                    .iter()
+                    .filter(|seat| {
+                        !author_seats.contains(seat.as_str()) && reviewers.eligible(model, seat)
+                    })
+                    .cloned()
+                    .collect();
+                // Same-family eligibility is confined to the requested stage.
+                let mut action = self.pick_reviewer(pull, &seats, &[], past, requirement);
+                if let Action::Review {
+                    first: Some(first), ..
+                } = &mut action
+                {
+                    first.authors = vec![Family::Gpt];
+                }
+                action
+            } else {
+                self.pick_reviewer(pull, seats, &authors, past, requirement)
             };
-            let seats: Vec<_> = seats
-                .iter()
-                .filter(|seat| {
-                    !author_seats.contains(seat.as_str()) && reviewers.eligible(model, seat)
-                })
-                .cloned()
-                .collect();
-            // Same-family eligibility is confined to the requested stage. The
-            // usual role, implementor, capability, sleep and load checks still apply.
-            let mut action = self.pick_reviewer(pull, &seats, &[], past, requirement);
-            if let Action::Review {
-                first: Some(first), ..
-            } = &mut action
+            if let Some(bus) = self.bus
+                && let Action::Review {
+                    to,
+                    stamp: Some(stamp),
+                    ..
+                } = &mut action
             {
-                first.authors = vec![Family::Gpt];
+                Box::pin(self.history.stamps.authenticate_scope(
+                    bus,
+                    self.settings,
+                    &key,
+                    to,
+                    stamp,
+                ))
+                .await?;
             }
             Ok(action)
         };
@@ -1001,32 +1015,12 @@ impl Facts<'_> {
                 if gpt && let Some(bus) = self.bus {
                     let check = async {
                         let turns = reviewers.requests(bus, pr, head, &author_seats).await?;
-                        if turns.pending || turns.clean.is_empty() {
-                            return Ok(turns.pending);
+                        if turns.blocked() || turns.clean.is_empty() {
+                            return Ok(turns.blocked());
                         }
                         let forge = forge::for_repo(gh, self.settings, &key.repo)?;
                         let main = forge.main_head(&key.repo).await?;
-                        let verified = Box::pin(policy::VerifiedReviews::read(
-                            bus,
-                            self.settings,
-                            &key.repo,
-                            pr,
-                            (head, &main),
-                            turns.clean.iter().map(|(seq, seat)| (*seq, seat.as_str())),
-                        ))
-                        .await?;
-                        if let Some(proof) = verified {
-                            for receipt in proof.originals() {
-                                if let Some(base) = &receipt.review_base
-                                    && !crate::gate::stack::on_main(&forge, &key.repo, &main, base)
-                                        .await?
-                                {
-                                    continue;
-                                }
-                                return Ok(true);
-                            }
-                        }
-                        Ok(false)
+                        Box::pin(turns.current(&forge, bus, &reviewers, pr, head, &main)).await
                     };
                     match Box::pin(check).await {
                         Ok(true) => return Ok(Action::AlreadyRouted),
@@ -5154,7 +5148,7 @@ mod tests {
                 );
             } else {
                 assert!(matches!(first, Action::AlreadyRouted), "{first:?}");
-                // A live Neon with no trusted publisher cannot displace a usable Sol.
+                // A reviewer pin cannot authenticate the coordinator assignment.
                 let mut fallback = s.clone();
                 fallback.review_publishers = Default::default();
                 fallback
@@ -5165,10 +5159,7 @@ mod tests {
                     .insert("r1".into(), bus.nkey_public().unwrap());
                 let pool = Facts::load(&bus, &fallback, &infos).await.unwrap();
                 let plan = fx.run(pool.plan(&fx.gh, &ready(980, &head))).await.unwrap();
-                assert!(
-                    matches!(&plan, Action::Review {to, ..} if to.as_str()=="r1"),
-                    "{plan:?}"
-                );
+                assert!(!matches!(&plan, Action::Review { .. }), "{plan:?}");
 
                 let mut body =
                     state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
@@ -5189,6 +5180,17 @@ mod tests {
                 reply.head = Some(head.clone());
                 reply.receipt_identity =
                     Some((Role::Reviewer, "gemini".into(), body.model.clone()));
+                let mut finding = body.clone();
+                finding.verdict = Verdict::Findings;
+                let mut objection = reply.clone();
+                objection.body = serde_json::to_string(&finding).unwrap();
+                bus.send(&objection).await.unwrap();
+                let facts = Facts::load(&bus, &s, &infos).await.unwrap();
+                let action = fx
+                    .run(facts.plan(&fx.gh, &ready(980, &head)))
+                    .await
+                    .unwrap();
+                assert!(!matches!(action, Action::Review { .. }));
                 bus.send(&reply).await.unwrap();
                 for (main, renew) in [("a", false), ("c", true)] {
                     fx.api.set(|r| r.main = main.repeat(40));

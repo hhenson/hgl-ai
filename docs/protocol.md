@@ -944,7 +944,9 @@ standing Ready while it is retained.
   the hub's public user registry and configured bridge membership. Verify the
   controller or coordinator's typed assignment independently. A signer hint
   or live advertisement alone grants no authority. Missing or ambiguous
-  bindings fail closed.
+  bindings fail closed. A reviewer pin covers only the reviewer. Automatic
+  selection also requires authority for the assigning coordinator. At final
+  dispatch recheck the publisher bindings and retained Notes count.
 
   The bridge signs `receipt_checkout` with the selected member's Notes stream
   creation time in nanoseconds (`stream`), request sequence, checkout ref and
@@ -1601,6 +1603,10 @@ A `review` request carries `review`, stamped at send from the pull request's
 receipts (hgl-ai#1798): `round`, `earlier` (the reviewer's latest receipt head, round 2
 on) and `findings` (receipt sequence, reviewer, link, bounded text). The sender cannot
 set it, a merge-only request has none, and no other kind may carry it.
+Only a verified earlier assignment and signed checkout establish
+`earlier_scope`. Without a match on main and delta predecessor the reviewer
+reads the whole assigned diff. A later verified clean resolves earlier
+findings even when a subsequent main advance requires review renewal.
 
 A pre-check sendback carries `sendback_class: "precheck"`. It goes to the current
 author and carries no task difficulty. Review sendbacks omit this field and

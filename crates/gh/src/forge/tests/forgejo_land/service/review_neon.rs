@@ -361,6 +361,14 @@ async fn final_dispatch_pins_the_shared_mac_origin_and_verdict() {
     }
 }
 
+#[tokio::test]
+async fn final_guard_keeps_both_publishers_and_the_interior_assignment() {
+    use crate::land::check::dispatch_fixture::BEFORE_REVIEW_LEASE_REFRESH;
+    for change in ["review", "dispatch", "assignment"] {
+        Box::pin(review_change(&BEFORE_REVIEW_LEASE_REFRESH, change)).await;
+    }
+}
+
 async fn review_change(
     point: &'static tokio::task::LocalKey<std::sync::Arc<tokio::sync::Barrier>>,
     change: &str,
@@ -414,7 +422,19 @@ async fn shared_dispatch(r: &Rig, pr: u64) {
 
 async fn prepare_review(change: &str) -> Box<Rig> {
     let mut r = Box::pin(Rig::new()).await;
-    if matches!(change, "unchanged standard" | "reclassified") {
+    if matches!(change, "review" | "dispatch" | "assignment") {
+        r.s.gates.get_mut("alpha").unwrap().reviewer_keys.clear();
+        reviewers(&r, "high").await;
+        let ask = request(&r).await;
+        let mut ready = ask.clone();
+        ready.sender = Seat::new("w1").unwrap();
+        ready.recipient = r.s.controller.clone();
+        ready.kind = NoteKind::Ready;
+        ready.review = None;
+        r.seat.send(&ready).await.unwrap();
+        let seq = r.controller.send(&ask).await.unwrap().seq;
+        Box::pin(publish(&r, &ask, seq, Verdict::Clean, "initial")).await;
+    } else if matches!(change, "unchanged standard" | "reclassified") {
         r.b.state_put(&crate::authors::key("alpha", 7), "task 42\nfamily gpt\n")
             .await
             .unwrap();
@@ -487,7 +507,33 @@ async fn prepare_review(change: &str) -> Box<Rig> {
 
 async fn change_evidence(r: &Rig, change: &str) {
     let (origin, platform, mac) = mac_verdict(r, change);
-    if change.starts_with("hosted ") {
+    if matches!(change, "review" | "dispatch") {
+        crate::live_tests::revoke_publisher(&r._hub, change);
+    } else if change == "assignment" {
+        let seq =
+            r.b.read_page(&[Seat::new("r3").unwrap()], 1, 100)
+                .await
+                .unwrap()
+                .0
+                .into_iter()
+                .find(|n| n.note.kind == NoteKind::Review)
+                .unwrap()
+                .seq;
+        let hgl_ai_bus::Credential::Nkey { seed, .. } = &r.admin else {
+            unreachable!()
+        };
+        let client = async_nats::ConnectOptions::with_nkey(seed.clone())
+            .connect(r.b.url())
+            .await
+            .unwrap();
+        let notes = async_nats::jetstream::new(client)
+            .get_stream(hgl_ai_proto::STREAM_NOTES)
+            .await
+            .unwrap();
+        let before = r.b.notes_window().await.unwrap();
+        assert!(notes.delete_message(seq).await.unwrap());
+        assert_eq!(before, r.b.notes_window().await.unwrap());
+    } else if change.starts_with("hosted ") {
         r.fx.fake.set(|s| {
             let statuses = s.statuses.get_mut(&r.head).unwrap();
             match change {
@@ -730,6 +776,14 @@ async fn verified_review_requires_exact_recorded_effort() {
     let r = Box::pin(Rig::new()).await;
     r.ask().await;
     let mut final_note = review_note(&r, ASTRA, Family::Gpt, Verdict::Clean, "effort");
+    let mut ask = request(&r).await;
+    ask.recipient = final_note.sender.clone();
+    final_note.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+        stream: Some(r.b.notes_tail().await.unwrap().0),
+        request: r.controller.send(&ask).await.unwrap().seq,
+        base: "origin/main".into(),
+        main: r.fx.repos.base.clone(),
+    }));
     for effort in [None, Some("low")] {
         final_note.receipt_effort = effort.map(str::to_owned);
         r.b.send(&final_note).await.unwrap();
@@ -801,6 +855,55 @@ async fn publish(r: &Rig, request: &Note, seq: u64, verdict: Verdict, evidence: 
     assert!(!sent.duplicate);
     assert_eq!(sent.main.as_ref(), Some(&r.fx.repos.base));
     sent.seq
+}
+
+#[tokio::test]
+async fn pin_and_authenticated_coordinator_bind_a_real_checkout_and_prior_scope() {
+    let mut r = Box::pin(Rig::new()).await;
+    reviewers(&r, "high").await;
+    trust_reviewers(&mut r);
+    crate::live_tests::revoke_publisher(&r._hub, "review");
+    let hosts = r.b.hosts().await.unwrap();
+    let reviewers = crate::gate::policy::StageReviewers {
+        settings: &r.s,
+        hosts: &hosts,
+        bus: Some(&r.b),
+        repo: "alpha",
+    };
+    assert!(reviewers.eligible(crate::gate::policy::Model::Neon, &Seat::new("r3").unwrap()));
+    let coord = Bus::connect_with(r.b.url(), hgl_ai_bus::parse_credential(&r.coord).unwrap())
+        .await
+        .unwrap();
+    let mut ask = request(&r).await;
+    ask.sender = r.s.coord_seat.clone();
+    let seq = coord.send(&ask).await.unwrap().seq;
+    Box::pin(publish(&r, &ask, seq, Verdict::Clean, "complete")).await;
+    assert_eq!(report(&r).await.lines[1].status, Status::Holds);
+    let mut next = ask.clone();
+    next.head = Some("d".repeat(40));
+    crate::routing::stamp_review(&r.b, &r.s, &mut next)
+        .await
+        .unwrap();
+    assert_eq!(
+        next.review.as_ref().unwrap().earlier_scope,
+        Some((r.fx.repos.base.clone(), None))
+    );
+
+    let mut delta = ask.clone();
+    delta.review.as_mut().unwrap().review_base = Some("c".repeat(40));
+    delta.body.push_str(" delta");
+    let id = coord.send(&delta).await.unwrap().seq;
+    // A reply claiming full coverage for a delta turn cannot narrow the next prompt.
+    Box::pin(publish(&r, &ask, id, Verdict::Clean, "omitted predecessor")).await;
+    crate::routing::stamp_review(&r.b, &r.s, &mut next)
+        .await
+        .unwrap();
+    assert_eq!(
+        next.review.as_ref().unwrap().earlier.as_ref(),
+        Some(&r.head)
+    );
+    assert!(next.review.as_ref().unwrap().earlier_scope.is_none());
+    assert_eq!(report(&r).await.lines[1].status, Status::Missing);
 }
 
 #[tokio::test]
@@ -1066,6 +1169,7 @@ async fn confirmed_handoff(r: &Rig, later_finding: bool) {
     )
     .await;
     let mut reviewers = r.b.hosts().await.unwrap().pop().unwrap();
+    reviewers.seats[0].effort = Some("high".into());
     let mut controller = reviewers.clone();
     controller.host = "handoff".into();
     controller.seats = reviewers.seats.drain(2..4).collect();
@@ -1080,7 +1184,17 @@ async fn confirmed_handoff(r: &Rig, later_finding: bool) {
         let coord = Bus::connect_with(r.b.url(), hgl_ai_bus::parse_credential(&r.coord).unwrap())
             .await
             .unwrap();
-        coord.send(&ask).await.unwrap().seq
+        let mut ready = ask.clone();
+        ready.sender = Seat::new("w1").unwrap();
+        ready.kind = NoteKind::Ready;
+        ready.recipient = r.s.coord_seat.clone();
+        ready.review = None;
+        let source = r.seat.send(&ready).await.unwrap().seq;
+        coord
+            .send_with_id(&ask, &crate::routing::routed_id(source))
+            .await
+            .unwrap()
+            .seq
     };
     // Signed verdict predating technical stamps, without a statement
     // of completion. Only the authenticated operator handoff can supply it.
@@ -1206,7 +1320,7 @@ async fn shared_review_authenticates_both_publishers_and_the_exact_turn() {
     };
     let authors = Default::default();
     let pending = pool.requests(&r.b, 7, &r.head, &authors).await.unwrap();
-    assert!(pending.pending && pending.clean.is_empty());
+    assert!(pending.blocked() && pending.clean.is_empty());
 
     for wrong in [
         "generation",
@@ -1251,7 +1365,7 @@ async fn shared_review_authenticates_both_publishers_and_the_exact_turn() {
     Box::pin(publish(&r, &ask, current, Verdict::Clean, "named base")).await;
     assert_eq!(report(&r).await.lines[1].status, Status::Holds);
     let done = pool.requests(&r.b, 7, &r.head, &authors).await.unwrap();
-    assert!(!done.pending && !done.clean.is_empty());
+    assert!(!done.blocked() && !done.clean.is_empty());
     let mut other = hosts[0].clone();
     other.host = "elsewhere".into();
     r.b.host_put(&other).await.unwrap();

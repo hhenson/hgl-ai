@@ -8730,9 +8730,23 @@ async fn moved_gpt_review(case: &str) {
     if matches!(case, "delivered" | "contributor request") {
         b.send(&direct).await.unwrap();
     }
+    let mut superseded = None;
     if case == "stale" {
         fx.api.set(|r| r.main = "c".repeat(40));
-        b.send(&direct).await.unwrap();
+        superseded = Some(b.send(&direct).await.unwrap().seq);
+        direct.body.push_str(" renewed");
+        let active = b.send(&direct).await.unwrap().seq;
+        receipt.receipt_identity = Some((
+            hgl_ai_proto::Role::Reviewer,
+            "gpt".into(),
+            prior.model.clone(),
+        ));
+        receipt.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+            stream: Some(b.notes_tail().await.unwrap().0),
+            request: active,
+            base: "origin/main".into(),
+            main: "a".repeat(40),
+        }));
         snapshot.train.cars[0].review_asked = Some(head.clone());
         prior.main = "a".repeat(40);
     }
@@ -8747,6 +8761,30 @@ async fn moved_gpt_review(case: &str) {
                 .unwrap()
                 .iter()
                 .any(|r| r.receipt.head == head)
+        );
+    }
+    if let Some(old) = superseded {
+        let checkout = receipt.receipt_checkout.as_mut().unwrap();
+        checkout.request = old;
+        checkout.main = "c".repeat(40);
+        prior.main.clone_from(&checkout.main);
+        receipt.body = serde_json::to_string(&prior).unwrap();
+        b.send(&receipt).await.unwrap();
+        assert!(
+            fx.run(async {
+                let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
+                train::stale_answer(
+                    &forge,
+                    &b,
+                    &s,
+                    "alpha",
+                    &snapshot.train.cars[0],
+                    &prior.main,
+                )
+                .await
+            })
+            .await
+            .unwrap()
         );
     }
     if matches!(case, "delivered" | "unsent") {
@@ -8802,7 +8840,7 @@ async fn moved_gpt_review(case: &str) {
     assert_eq!(
         at_head.len(),
         if case == "stale" {
-            3
+            5
         } else if case.starts_with("contributor") {
             2
         } else {

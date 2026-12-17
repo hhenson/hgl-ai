@@ -284,13 +284,20 @@ impl Checks<'_> {
             Box::pin(guard.check(STEP)).await?;
             let after = Box::pin(bus.landing_evidence_position()).await?;
             let after_notes = Box::pin(bus.notes_retention()).await?;
-            if after_notes.stream != notes.stream
-                || after_notes.first != notes.first
-                || after_notes.last != notes.last
-                || (self.owner.is_some() && after_notes.messages != notes.messages)
-            {
+            if after_notes != notes {
                 return Err(Error::LandingStopped(
                     "Notes changed before dispatch".into(),
+                ));
+            }
+            if review
+                .review
+                .facts
+                .verified
+                .as_ref()
+                .is_some_and(|v| !v.publishers_current(s))
+            {
+                return Err(Error::LandingStopped(
+                    "review publishers changed before dispatch".into(),
                 ));
             }
             if before == after {

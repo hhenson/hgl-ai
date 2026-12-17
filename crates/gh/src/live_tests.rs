@@ -114,6 +114,9 @@ pub(crate) fn authorize_review_hub(h: &Hub, b: &Bus, s: &mut crate::Settings) {
             false,
         )
         .unwrap();
+    users
+        .issue("coord", hgl_ai_install::users::Role::Coord, false)
+        .unwrap();
     review_registry(
         h,
         &users,
@@ -133,6 +136,15 @@ pub(crate) fn authorize_review_hub(h: &Hub, b: &Bus, s: &mut crate::Settings) {
             s.controller.clone().as_str(),
         ],
     );
+}
+
+pub(crate) fn revoke_publisher(h: &Hub, name: &str) {
+    let path = hgl_ai_install::users::registry_path(h.inner.dir());
+    let mut users: hgl_ai_install::users::Registry =
+        toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(users.get(name).is_some());
+    users.users.retain(|u| u.name != name);
+    std::fs::write(path, toml::to_string(&users).unwrap()).unwrap();
 }
 
 pub(crate) fn review_registry(

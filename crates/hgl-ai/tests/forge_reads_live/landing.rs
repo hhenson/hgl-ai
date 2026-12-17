@@ -632,18 +632,33 @@ async fn protected_standard_gpt_landing_needs_a_first_review_even_with_passing_b
     d.acknowledged_once(&first, None).await;
 }
 
-// The fixture user owns the token and runs the real helper. Only the caller
-// moves to a subordinate UID. It must see the file, fail to open it, and send
-// its request through the pipe before the helper can land anything.
+// The fixture user runs the fixed-profile helper. A separate server UID
+// publishes the view. A third UID sends the request through a pipe.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn separate_caller_cannot_read_the_lander_token() {
     use std::os::unix::fs::PermissionsExt;
-    let caller = || {
+    if std::env::var_os("HGL_AI_FIXTURE_REGISTRY_WRITER").is_some() {
+        let users: hgl_ai_install::users::Registry =
+            serde_json::from_reader(std::io::stdin()).unwrap();
+        let env = hgl_ai_install::Env::with_profile(
+            "server/server.toml".into(),
+            hgl_ai_config::install::InstallProfile::legacy().clone(),
+        )
+        .unwrap();
+        users
+            .save(&hgl_ai_install::RealSystem::new(env), Path::new("server"))
+            .unwrap();
+        return;
+    }
+    let namespace = || {
         let mut cmd = Command::new("podman");
-        cmd.env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .args(["unshare", "unshare", "--setuid", "1"]);
+        cmd.env_clear().env("PATH", "/usr/bin:/bin").arg("unshare");
+        cmd
+    };
+    let caller = || {
+        let mut cmd = namespace();
+        cmd.args(["unshare", "--setuid", "1"]);
         cmd
     };
     let unavailable = |why: &str| {
@@ -673,6 +688,54 @@ async fn separate_caller_cannot_read_the_lander_token() {
     // must be due to the private file, not an unsearchable parent.
     std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o711)).unwrap();
     std::fs::set_permissions(d.fleet.dir.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    let root = d.fleet.dir.path();
+    let server = root.join("server");
+    let users: hgl_ai_install::users::Registry =
+        toml::from_str(&std::fs::read_to_string(server.join("hub-users.toml")).unwrap()).unwrap();
+    let writer = root.join("writer");
+    std::fs::copy(std::env::current_exe().unwrap(), &writer).unwrap();
+    std::fs::set_permissions(&writer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for dir in [&server, &server.join("review-authority")] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    ok(&namespace()
+        .current_dir(root)
+        .args(["chown", "2", "server", "server/review-authority"])
+        .output()
+        .unwrap());
+    let publish = |registry: &hgl_ai_install::users::Registry| {
+        let mut child = namespace()
+            .current_dir(root)
+            .args([
+                "unshare",
+                "--setuid",
+                "2",
+                "sh",
+                "-ec",
+                r#"test "$(id -u)" = 2
+               export HGL_AI_FIXTURE_REGISTRY_WRITER=1 HOME=.
+               exec ./writer --exact landing::separate_caller_cannot_read_the_lander_token"#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(child.stdin.take().unwrap(), registry).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(ok(&out).contains("1 passed"));
+        assert!(std::fs::File::open(server.join("hub-users.toml")).is_err());
+    };
+    publish(&Default::default());
+    refused(
+        d.helper(),
+        "need a verified independent review at this head",
+    );
+    assert_eq!(d.main().await, d.base);
+    publish(&users);
+    ok(&d
+        .fleet
+        .run(&["gh", "land", REPO, &d.pr.to_string(), &d.head, "--dry-run"]));
     let mut initiator = caller()
         .current_dir(home)
         .args([
@@ -683,6 +746,7 @@ async fn separate_caller_cannot_read_the_lander_token() {
             test "$(stat -c %u:%a lander.token)" = 0:600
             test -s lander.token && test ! -r lander.token || exit 1
             if ( : < lander.token ) 2>/dev/null; then exit 1; fi
+            test "$(stat -c %u:%a ../server/review-authority/hub-users.toml)" = 2:644
             test ! -r ../server/hub-users.toml
             test ! -r ../landing.cred
             grep -q '^name = "review"$' ../server/review-authority/hub-users.toml
@@ -700,6 +764,12 @@ async fn separate_caller_cannot_read_the_lander_token() {
         .stdin(initiator.stdout.take().unwrap())
         .output()
         .unwrap();
+    // Restore ownership for TempDir cleanup only after the helper has exited.
+    ok(&namespace()
+        .current_dir(root)
+        .args(["chown", "-R", "0", "server"])
+        .output()
+        .unwrap());
     assert!(initiator.wait().unwrap().success());
     ok(&result);
     d.acknowledged_once(&d.landing().await, None).await;
