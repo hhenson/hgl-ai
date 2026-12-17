@@ -226,7 +226,7 @@ impl Checks<'_> {
         forge: &impl Forge,
         s: &Settings,
         guard: crate::guard::Guard<'_>,
-        notes: (String, u64, u64),
+        notes: hgl_ai_bus::NotesRetention,
     ) -> Result<()> {
         let bus = guard
             .bus()
@@ -253,11 +253,11 @@ impl Checks<'_> {
             dispatch_fixture::pause(&dispatch_fixture::OWNER_GUARD_COMPLETE).await;
         }
         // A heartbeat during an inbox scan must not spend the dispatch retry.
-        // The stream identity, retention floor and tail cover the scan and
-        // both attempts. Only the raw notes survive a retry, never eligibility.
+        // Check the retained count too. An interior deletion preserves both
+        // endpoints. Only raw notes survive a retry, never eligibility.
         let records = if let Some(owner) = self.owner {
-            let records = Box::pin(owner.target_notes(bus, s, notes.1, notes.2)).await?;
-            if Box::pin(bus.notes_window()).await? != notes {
+            let records = Box::pin(owner.target_notes(bus, s, notes.first, notes.last)).await?;
+            if Box::pin(bus.notes_retention()).await? != notes {
                 return Err(Error::LandingStopped(
                     "Notes changed during owner review".into(),
                 ));
@@ -299,7 +299,12 @@ impl Checks<'_> {
             Box::pin(review.check_forge(forge, bus, &tasks, self.pull, self.question)).await?;
             Box::pin(guard.check(STEP)).await?;
             let after = Box::pin(bus.landing_evidence_position()).await?;
-            if Box::pin(bus.notes_window()).await? != notes {
+            let after_notes = Box::pin(bus.notes_retention()).await?;
+            if after_notes.stream != notes.stream
+                || after_notes.first != notes.first
+                || after_notes.last != notes.last
+                || (self.owner.is_some() && after_notes.messages != notes.messages)
+            {
                 return Err(Error::LandingStopped(
                     "Notes changed before dispatch".into(),
                 ));

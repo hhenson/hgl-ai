@@ -26,6 +26,8 @@ async fn independent(mixed: bool) -> (Rig, Target) {
             .await
             .unwrap();
     }
+    // Keep an older unrelated record when deleting only the review.
+    r.review_for(8, &r.fx.repos.head(8), SOL).await;
     Box::pin(super::super::review_neon::approved_first(&mut r)).await;
     (r, t)
 }
@@ -55,6 +57,7 @@ async fn signed() -> (Rig, Target) {
     note.repo = Some(t.repo.clone());
     note.issue = t.pr;
     note.head = Some(t.head.clone());
+    r.review_for(8, &r.fx.repos.head(8), SOL).await;
     r.b.send(&note).await.unwrap();
     (r, t)
 }
@@ -143,7 +146,16 @@ async fn mixed_owner_rechecks_hosted_ci() {
     Box::pin(hosted(true, true)).await;
 }
 
-async fn expire(r: Rig, t: Target, during_retry: bool) {
+enum Expiry {
+    Prefix,
+    PrefixOnRetry,
+    Interior,
+    InteriorOnRetry,
+    Registration,
+}
+
+async fn expire(r: Rig, t: Target, expiry: Expiry) {
+    let receipt = r.b.notes_tail().await.unwrap().1;
     let seq = Box::pin(request(&r, &t)).await;
     let hgl_ai_bus::Credential::Nkey { seed, .. } = &r.admin else {
         unreachable!()
@@ -156,20 +168,39 @@ async fn expire(r: Rig, t: Target, during_retry: bool) {
         .get_stream(hgl_ai_proto::STREAM_NOTES)
         .await
         .unwrap();
-    let point = if during_retry {
-        &OWNER_BEFORE_LEASE_REFRESH
-    } else {
-        &OWNER_BEFORE_SCOPED_HOLDS
+    let point = match expiry {
+        Expiry::Prefix | Expiry::Registration => &OWNER_BEFORE_SCOPED_HOLDS,
+        _ => &OWNER_BEFORE_LEASE_REFRESH,
     };
     Box::pin(during_dispatch(&r, point, async {
-        if during_retry {
+        if matches!(expiry, Expiry::PrefixOnRetry | Expiry::InteriorOnRetry) {
+            let before = r.b.landing_evidence_position().await.unwrap();
             let host = r.b.hosts().await.unwrap().pop().unwrap();
             r.b.host_put(&host).await.unwrap();
+            assert_ne!(r.b.landing_evidence_position().await.unwrap(), before);
         }
-        // Age out just the earlier evidence, retaining registration and request.
-        assert!(r.b.notes_window().await.unwrap().1 < seq);
-        notes.purge().sequence(seq).await.unwrap();
-        assert_eq!(r.b.notes_window().await.unwrap().1, seq);
+        let window = r.b.notes_window().await.unwrap();
+        assert!(window.1 < receipt && receipt < seq && seq < window.2);
+        match expiry {
+            Expiry::Prefix | Expiry::PrefixOnRetry => {
+                notes.purge().sequence(seq).await.unwrap();
+                assert_eq!(r.b.notes_window().await.unwrap().1, seq);
+            }
+            Expiry::Interior | Expiry::InteriorOnRetry | Expiry::Registration => {
+                let deleted = if matches!(expiry, Expiry::Registration) {
+                    seq
+                } else {
+                    receipt
+                };
+                let before = r.b.notes_retention().await.unwrap();
+                assert!(notes.delete_message(deleted).await.unwrap());
+                assert_eq!(r.b.notes_window().await.unwrap(), window);
+                assert_eq!(
+                    r.b.notes_retention().await.unwrap().messages,
+                    before.messages - 1
+                );
+            }
+        }
     }))
     .await;
     r.untouched().await;
@@ -180,19 +211,37 @@ async fn expire(r: Rig, t: Target, during_retry: bool) {
 #[tokio::test]
 async fn expired_signoff_cannot_authorize_owner_dispatch() {
     let (r, t) = Box::pin(signed()).await;
-    Box::pin(expire(r, t, false)).await;
+    Box::pin(expire(r, t, Expiry::Prefix)).await;
 }
 
 #[tokio::test]
 async fn expired_independent_receipt_cannot_authorize_owner_dispatch() {
     let (r, t) = Box::pin(independent(false)).await;
-    Box::pin(expire(r, t, false)).await;
+    Box::pin(expire(r, t, Expiry::Prefix)).await;
 }
 
 #[tokio::test]
 async fn a_heartbeat_cannot_reuse_expired_independent_evidence() {
     let (r, t) = Box::pin(independent(false)).await;
-    Box::pin(expire(r, t, true)).await;
+    Box::pin(expire(r, t, Expiry::PrefixOnRetry)).await;
+}
+
+#[tokio::test]
+async fn a_heartbeat_cannot_reuse_a_selectively_deleted_independent_receipt() {
+    let (r, t) = Box::pin(independent(false)).await;
+    Box::pin(expire(r, t, Expiry::InteriorOnRetry)).await;
+}
+
+#[tokio::test]
+async fn selectively_deleted_signoff_stops_dispatch_without_a_retry() {
+    let (r, t) = Box::pin(signed()).await;
+    Box::pin(expire(r, t, Expiry::Interior)).await;
+}
+
+#[tokio::test]
+async fn selectively_deleted_registration_stops_dispatch_after_replay() {
+    let (r, t) = Box::pin(independent(false)).await;
+    Box::pin(expire(r, t, Expiry::Registration)).await;
 }
 
 #[tokio::test]

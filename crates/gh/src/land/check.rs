@@ -2526,6 +2526,13 @@ pub(crate) async fn before_dispatch<F: Forge>(
     let rules = s.gate_rules(repo);
     let pull = Ok(Box::pin(forge.land_pull(repo, target.number)).await?);
     let question = Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await;
+    // Include the protected registration and request replay in the same
+    // retention check as the owner review inbox scan.
+    let owner_notes = if ask.owner.is_some() {
+        Some(Box::pin(bus.notes_retention()).await?)
+    } else {
+        None
+    };
     let (confirmed, owner) =
         Box::pin(ask.confirm(s, bus, repo, target.number, &target.head, main)).await?;
     let hosts = if owner.is_some() {
@@ -2593,13 +2600,14 @@ pub(crate) async fn before_dispatch<F: Forge>(
         .as_ref()
         .map_or(hosts.as_slice(), |r| r.hosts.as_slice());
     let shared = Box::pin(shared_facts(bus, s, repo, &rules, scoped_hosts, Vec::new())).await?;
-    let (stream, first, last) = bus.notes_window().await?;
-    if stream != confirmed.0
-        || last != confirmed.1
-        || !(first..=last).contains(&ask.seq)
+    let notes = bus.notes_retention().await?;
+    if owner_notes.is_some_and(|before| before != notes)
+        || notes.stream != confirmed.0
+        || notes.last != confirmed.1
+        || !(notes.first..=notes.last).contains(&ask.seq)
         || ask
             .owner
-            .is_some_and(|(registration, _)| registration < first)
+            .is_some_and(|(registration, _)| registration < notes.first)
     {
         return Err(Error::LandingStopped(
             "Notes changed before dispatch".into(),
@@ -2623,7 +2631,7 @@ pub(crate) async fn before_dispatch<F: Forge>(
         question: &question,
         scope: &shared,
     };
-    Box::pin(checks.finish(&forge, s, guard, (stream, first, last))).await
+    Box::pin(checks.finish(&forge, s, guard, notes)).await
 }
 
 mod review_dispatch;
