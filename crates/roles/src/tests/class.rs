@@ -1,6 +1,40 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
+async fn a_fresh_checkout_takes_the_creators_class_after_an_unstamped_predecessor() {
+    use hgl_ai_tree::Registry as _;
+    for kind in [Kind::Assign, Kind::Sendback] {
+        let h = harness();
+        h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+        let mut n = note(kind, "w1", 23, "new checkout");
+        n.class = Some(TaskClass::Complex);
+        let prior = serde_json::from_value(serde_json::json!({
+            "host":"build-0", "seat":"w2", "task":n.task(), "seq":40,
+            "class":TaskClass::Simple, "class_seq":40, "handoff_seq":40,
+            "path":"elsewhere", "created_at":"20261127T100000Z"
+        }))
+        .unwrap();
+        h.bus.tree_put(&prior).await.unwrap();
+        let (tx, j) = h.start(&["w1"]);
+        h.bus.deliver_in_stream("w1", 20, 1, 1, n);
+        h.bus
+            .until("creator settled", || h.bus.events(1) == [Ev::Ack])
+            .await;
+        let f = hgl_ai_tree::read_task(&h.work().join("w1/demo-23")).unwrap();
+        let t = &h.bus.trees()["build-1.w1.demo-23"];
+        assert_eq!(
+            (f.class, f.class_stream, f.class_seq),
+            (Some(TaskClass::Complex), Some(20), Some(1))
+        );
+        assert_eq!(
+            (t.class, t.class_stream, t.class_seq),
+            (f.class, f.class_stream, f.class_seq)
+        );
+        stop_after_fetch(tx, j).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn class_evidence_follows_its_own_generation_through_reuse() {
     let h = harness();
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));

@@ -862,7 +862,9 @@ standing Ready while it is retained.
   pair (`created_stream`, `seq`) intact. Only a class-setting note advances
   (`class_stream`, `class_seq`). Bind a legacy class sequence to the
   checkout's existing `notes_stream` before advancing the handoff. Without
-  either stamp, preserve sequence order on the first stamped delivery.
+  either stamp, preserve sequence order on the first stamped delivery
+  to a kept checkout. A fresh checkout inherits the unstamped predecessor's
+  class without its cursor. Its creating Assign or Sendback can set a class.
   Keep `assign_done_stream` and
   `assign_done_seq` together through tree merges. A later Sendback cannot
   change the origin of a completed assignment. Preserve the origin on

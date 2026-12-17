@@ -178,9 +178,14 @@ pub fn task_class(
     notes: &[(u64, u64, Note)],
     made_by: Option<u64>,
 ) -> Classed {
-    // With no generation on the legacy checkout, keep sequence ordering
-    // on its first stamped delivery. Known origins still order by stream.
-    let recorded = (recorded.0, recorded.1.map(|(s, n)| (s.or(stream), n)));
+    // A kept legacy checkout compares by sequence on its first stamped
+    // delivery. A fresh checkout inherits the previous seat's class but
+    // cannot bind an unstamped predecessor's cursor to the new stream.
+    let at = match recorded.1 {
+        Some((None, _)) if made_by.is_some() && stream.is_some() => None,
+        pos => pos.map(|(s, n)| (s.or(stream), n)),
+    };
+    let recorded = (recorded.0, at);
     let mut by_seq: Vec<&(u64, u64, Note)> = notes.iter().collect();
     by_seq.sort_by_key(|(seq, _, _)| *seq);
     by_seq.iter().fold(recorded, |(c, at), (seq, _, n)| {
@@ -705,7 +710,7 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                                 // Read before this tree's own record replaces the old one.
                                 if made && !*review && created.file.class.is_none() {
                                     let recs = self.tree_records(task).await;
-                                    start = Some((newest_class(&recs, task, stream), Some(seq)));
+                                    start = Some((newest_class(&recs, task, None), Some(seq)));
                                 }
                                 if !created.reused
                                     && let Err(e) = self.bus.tree_put(&created.record).await
