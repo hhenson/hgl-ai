@@ -47,6 +47,7 @@ pub struct TurnContext {
     pub family: String,
     pub model: String,
     pub runtime: String,
+    pub effort: Option<String>,
     pub controller: Seat,
     /// Checked once for the task. A bad typed route still permits forge text to the controller.
     pub ready_destination: Option<Result<Seat, String>>,
@@ -111,6 +112,9 @@ impl TurnContext {
             draft.body.clone(),
         );
         if draft.kind == Kind::Receipt {
+            if self.role == hgl_ai_proto::Role::Reviewer {
+                note.receipt_effort.clone_from(&self.effort);
+            }
             note.receipt_identity = Some((self.role, self.family.clone(), self.model.clone()));
         }
         note.priority = draft.priority;
@@ -651,6 +655,7 @@ mod tests {
             family: "gpt".into(),
             model: "gpt-6.2-sol".into(),
             runtime: "codex".into(),
+            effort: None,
             controller: seat("controller"),
             coord: None,
             role: hgl_ai_proto::Role::Reviewer,
@@ -675,6 +680,7 @@ mod tests {
             family: "gpt".into(),
             model: "test".into(),
             runtime: "codex".into(),
+            effort: None,
             controller: controller.clone(),
             coord: g.coordinator(false).ok(),
             role: hgl_ai_proto::Role::Implementor,
@@ -1007,6 +1013,7 @@ mod tests {
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
+            effort: None,
             controller: seat("controller"),
             coord: None,
             role: hgl_ai_proto::Role::Reviewer,
@@ -1057,6 +1064,7 @@ mod tests {
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
+            effort: None,
             controller: seat("controller"),
             coord: None,
             role: hgl_ai_proto::Role::Reviewer,
@@ -1101,6 +1109,7 @@ mod tests {
             family: "gpt".into(),
             model: "model".into(),
             runtime: "codex".into(),
+            effort: None,
             controller: seat("controller"),
             coord: None,
             role: hgl_ai_proto::Role::Reviewer,
@@ -1144,6 +1153,7 @@ mod tests {
             family: "claude".into(),
             model: "model".into(),
             runtime: "claude".into(),
+            effort: None,
             controller: seat("controller"),
             coord: None,
             role: hgl_ai_proto::Role::Reviewer,
@@ -1186,6 +1196,7 @@ mod tests {
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
+            effort: None,
             controller: seat("controller"),
             coord: None,
             role: hgl_ai_proto::Role::Reviewer,
@@ -1267,6 +1278,7 @@ mod tests {
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
+            effort: None,
             controller: seat("controller"),
             coord: None,
             role: hgl_ai_proto::Role::Reviewer,
@@ -1321,6 +1333,7 @@ mod tests {
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
+            effort: Some("high".into()),
             controller: seat("controller"),
             coord: None,
             role: hgl_ai_proto::Role::Reviewer,
@@ -1356,6 +1369,7 @@ mod tests {
             sent.note.receipt_identity,
             Some((ctx.role, ctx.family.clone(), ctx.model.clone()))
         );
+        assert_eq!(sent.note.receipt_effort.as_deref(), Some("high"));
         assert_eq!(sent.note.issue, 2);
         assert_eq!(sent.note.head, Some("e".repeat(40)));
         assert_eq!(sent.main, Some("b".repeat(40)));
@@ -1443,6 +1457,7 @@ mod tests {
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
+            effort: None,
             controller: seat("controller"),
             coord: None,
             role: hgl_ai_proto::Role::Reviewer,

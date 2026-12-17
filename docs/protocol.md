@@ -924,12 +924,18 @@ standing Ready while it is retained.
   a fenced block) for the pull request, whose `reviewer` is the seat that sent
   the note. The bridge stamps the sender's role, family and model in the
   envelope's `receipt_identity` field. The stamp must match the receipt.
+  For a reviewer the bridge also stamps the resolved turn's effort, when
+  configured, in `receipt_effort`. The note signature and deduplication ID
+  cover this field. Its absence supplies no historical effort evidence.
   Only a signature verified against the configured sender key, directly or
   through a verified coordinator attestation, lets a clean stamp override the
   live seat records. Otherwise a stamped clean or legacy Sol or Astra clean
   needs a live reviewer with the same family and model. A bound finding with
   a matching stamp or a legacy finding without one remains an objection
   after reassignment even on ordinary intake.
+  For GPT-only work, an AGY Neon first review and a required high-effort
+  Astra final each need the original authenticated receipt and matching live
+  reviewer. Shared hubs verify these using the configured reviewer public keys.
   A later eligible clean at the head must answer it.
   The authors' families are those the bridges record in the task's
   implementor trees (`families` in `task.json` and `HGL_TREES`).

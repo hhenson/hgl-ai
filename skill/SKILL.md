@@ -251,10 +251,12 @@ or a gate failing twice, post a terse status report: landed, in flight,
 blocked, backlog changes. Check every Ready and final review route against
 the selected projection per tick step 1, including after restacks. Judge
 receipts on that projection. Under ROLE-11 (#2324), route GPT-only work to
-independent Neon first, with Sol as fallback. Require a valid clean first
+independent AGY Neon first, with Sol as fallback. Require a valid clean first
 review at the exact head. Only complex GPT-only code with Sol as the sole valid
 reviewer at that head needs a later clean high-effort Astra final from
-another reviewer. This applies to the compiler too. All other work, including
+another reviewer. ROLE-11 overrides conflicting preferences and notes,
+including on compiler PRs. A later first-round finding requires a fresh
+clean first review. All other work, including
 mixed-family implementations, requires a reviewer outside every contributor
 family. Only the lander merges to protected `main`.
 For owner-authored PRs follow the protected procedure in

@@ -289,6 +289,7 @@ fn the_gates_own_lines_read_as_states_and_reasons() {
     let s = crate::testutil::settings();
     let rules = s.gate_rules("alpha");
     let receipt = |verdict: &str| SeenReceipt {
+        source_seq: 1,
         sender: "r1".into(),
         receipt: serde_json::from_value(serde_json::json!({
             "repo": "alpha", "pr": 7, "head": HEAD, "main": BASE, "reviewer": "r1",
@@ -410,6 +411,7 @@ fn why_a_listed_pull_request_has_not_entered() {
 #[test]
 fn a_receipt_counts_at_its_head_from_the_seat_it_names() {
     let receipt = |sender: &str, head: &str, verdict: &str| SeenReceipt {
+        source_seq: 1,
         sender: sender.into(),
         receipt: serde_json::from_value(serde_json::json!({
             "repo": "alpha", "pr": 7, "head": head, "main": BASE, "reviewer": "r1",

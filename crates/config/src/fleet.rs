@@ -460,9 +460,11 @@ pub fn render_head(cfg: &crate::Config) -> String {
     }
     head.pop();
     head.push_str(
-        ".\n- ROLE-11 requires clean review at the current head. For GPT-only work use independent Neon \
-         first, Sol as fallback. Require a later clean high-effort Astra final only for complex GPT-only \
-         code with Sol as the sole valid reviewer at that head. All other work, including mixed-family \
+        ".\n- ROLE-11 overrides conflicting preferences and notes, including on compiler PRs. \
+         Preferences rank eligible seats only. Require a clean review at the current head. \
+         GPT-only work needs independent AGY Neon first at each head, with Sol as fallback. \
+         Require a later clean high-effort Astra final from another seat only for complex GPT-only \
+         code with Sol as the sole valid reviewer at that head. Other work, including mixed-family \
          work, requires a reviewer outside every contributor family",
     );
     let names = |pick: &dyn Fn(&crate::RepoGate) -> bool| {
@@ -749,6 +751,26 @@ seats = []
         c.fleet.owner_only = (0..MAX_ROWS).map(|i| format!("action {i}")).collect();
         c.validate().unwrap();
         assert!(render(&c).len() <= MAX_POLICY);
+    }
+
+    #[test]
+    fn compiler_preferences_cannot_add_a_review_round() {
+        let mut c = parse("").unwrap();
+        c.fleet.prefer.push(Preference {
+            work: Some("review: final pre-land check, required for every compiler PR".into()),
+            seats: vec![Seat::new("r1").unwrap()],
+            ..Default::default()
+        });
+        let policy = render(&c);
+        let (rules, preferences) = policy.split_once("Work preferences").unwrap();
+        assert!(rules.contains(
+            "ROLE-11 overrides conflicting preferences and notes, including on compiler PRs"
+        ));
+        assert!(rules.contains("independent AGY Neon first at each head, with Sol as fallback"));
+        assert!(rules.contains(
+            "high-effort Astra final from another seat only for complex GPT-only code with Sol as the sole valid reviewer at that head"
+        ));
+        assert!(preferences.contains("seats r1"));
     }
 
     #[test]
