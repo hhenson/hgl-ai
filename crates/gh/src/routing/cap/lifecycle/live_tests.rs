@@ -1413,7 +1413,7 @@ async fn followup_progress_cannot_displace_a_newer_proven_handoff() {
             crate::routing::worker::live_holders(&b, &trees, &hosts, "demo", 1)
                 .await
                 .unwrap(),
-            [note.recipient.clone()]
+            std::slice::from_ref(&note.recipient)
         );
         let snapshot = publish(&b, &mut History::default()).await;
         assert_eq!(snapshot.pending.len(), 1);
@@ -1447,7 +1447,7 @@ async fn ordinary_activity_is_busy_but_grants_no_resend_exemption() {
         crate::routing::worker::live_holders(&b, &[], &hosts, "demo", 1)
             .await
             .unwrap(),
-        [note.recipient.clone()]
+        std::slice::from_ref(&note.recipient)
     );
     let snapshot = publish(&b, &mut History::default()).await;
     assert!(snapshot.pending.is_empty());

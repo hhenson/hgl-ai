@@ -590,8 +590,11 @@ pub(crate) async fn merge_worker(
         });
     }
     let forge_for = crate::forge::by_repo(gh, settings, bus);
-    let (mut snapshot, work, reviews) =
-        crate::cap::observe(&forge_for, bus, settings, &hosts, &task.repo).await?;
+    // Keep the inventory and lifecycle scan out of the train recovery future.
+    let (mut snapshot, work, reviews) = Box::pin(crate::cap::observe(
+        &forge_for, bus, settings, &hosts, &task.repo,
+    ))
+    .await?;
     reviews.confirm(&forge_for, &mut snapshot).await?;
     let waiting = Waiting {
         pending: &work.pending,
