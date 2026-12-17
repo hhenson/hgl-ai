@@ -5071,12 +5071,12 @@ mod tests {
         use super::*;
         #[tokio::test]
         async fn shared_hub_keeps_an_unpinned_pending_request() {
-            pending_reviewers(false).await;
+            Box::pin(pending_reviewers(false)).await;
         }
 
         #[tokio::test]
         async fn parked_neon_requests_do_not_block_awake_replacements() {
-            pending_reviewers(true).await;
+            Box::pin(pending_reviewers(true)).await;
         }
 
         async fn pending_reviewers(parked: bool) {
@@ -5174,6 +5174,49 @@ mod tests {
                     matches!(&first, Action::Review {to,..} if to.as_str()=="r1"),
                     "{first:?}"
                 );
+                // A direct original from r1 has no typed turn. Only a matching
+                // finding can prevent replacement, until a later clean answers it.
+                s.gates
+                    .entry("alpha".into())
+                    .or_default()
+                    .reviewer_keys
+                    .insert("r1".into(), bridge.nkey_public().unwrap());
+                let mut body =
+                    state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+                body.family = Family::Gpt;
+                body.model = "gpt-6.2-sol".into();
+                body.head.clone_from(&head);
+                body.main = "a".repeat(40);
+                fx.api.set(|r| r.main = "c".repeat(40));
+                for (verdict, stamp, blocked) in [
+                    (Verdict::Findings, "gpt-6.3-astra", false),
+                    (Verdict::Findings, "gpt-6.2-sol", true),
+                    (Verdict::Clean, "gpt-6.2-sol", false),
+                ] {
+                    body.verdict = verdict;
+                    let mut reply = Note::new(
+                        body.reviewer.clone(),
+                        s.controller.clone(),
+                        Kind::Receipt,
+                        serde_json::to_string(&body).unwrap(),
+                    );
+                    reply.head = Some(head.clone());
+                    reply.receipt_identity = Some((Role::Reviewer, "gpt".into(), stamp.into()));
+                    bridge.send(&reply).await.unwrap();
+                    let facts = Facts::load(&router, &s, &infos).await.unwrap();
+                    let plan = fx
+                        .run(facts.plan(&fx.gh, &ready(980, &head)))
+                        .await
+                        .unwrap();
+                    if blocked {
+                        assert!(matches!(plan, Action::AlreadyRouted), "{plan:?}");
+                    } else {
+                        assert!(
+                            matches!(&plan, Action::Review {to,..} if to.as_str()=="r1"),
+                            "{plan:?}"
+                        );
+                    }
+                }
             } else {
                 assert!(matches!(first, Action::AlreadyRouted), "{first:?}");
                 // A reviewer pin cannot authenticate the coordinator assignment.

@@ -3024,8 +3024,8 @@ async fn alert_stalled_author(
     Ok(())
 }
 
-/// An old full verdict no longer answers the gate after main advances.
-/// Only revisit a recorded request when it actually has a stale answer.
+/// Renew an answered request when the original no longer covers this position.
+/// Losing the live reviewer binding removes credit without erasing the answer.
 pub(crate) async fn stale_answer(
     forge: &impl crate::forge::Forge,
     bus: &Bus,
@@ -3051,7 +3051,7 @@ pub(crate) async fn stale_answer(
         repo,
     };
     let turns = Box::pin(reviewers.requests(bus, car.pr, &car.head, &authors.seats)).await?;
-    if turns.blocked() || turns.handoff > turns.answered || turns.clean.is_none() {
+    if turns.blocked() || turns.handoff > turns.answered || turns.answered == 0 {
         return Ok(false);
     }
     Ok(!Box::pin(turns.covered(forge, repo, main, |base| base == ahead)).await?)

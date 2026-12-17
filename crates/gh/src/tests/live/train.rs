@@ -8646,6 +8646,25 @@ async fn moved_gpt_car_renews_an_answered_request_after_main_moves() {
 }
 
 #[tokio::test]
+async fn moved_gpt_car_renews_when_an_answer_loses_its_live_binding() {
+    for case in [
+        "shared effort",
+        "shared model",
+        "pinned effort",
+        "pinned model",
+    ] {
+        Box::pin(moved_gpt_review(case)).await;
+    }
+}
+
+#[tokio::test]
+async fn moved_gpt_car_only_honors_identity_consistent_direct_findings() {
+    for case in ["direct finding", "direct mismatched finding"] {
+        Box::pin(moved_gpt_review(case)).await;
+    }
+}
+
+#[tokio::test]
 async fn moved_gpt_car_preserves_verified_independent_direct_coverage() {
     for case in ["direct", "direct wrong key", "direct contributor"] {
         Box::pin(moved_gpt_review(case)).await;
@@ -8710,6 +8729,11 @@ async fn moved_gpt_review(case: &str) {
         .find(|h| h.host == "review")
         .unwrap();
     host.seats[1].runtime = hgl_ai_proto::Runtime::Agy;
+    let drift = case.starts_with("shared ") || case.starts_with("pinned ");
+    if drift {
+        host.seats[0].effort = Some("high".into());
+        receipt.receipt_effort = host.seats[0].effort.clone();
+    }
     b.host_put(&host).await.unwrap();
 
     let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
@@ -8743,7 +8767,7 @@ async fn moved_gpt_review(case: &str) {
     if matches!(case, "delivered" | "contributor request") {
         b.send(&direct).await.unwrap();
     }
-    if case.starts_with("direct") {
+    if case.starts_with("direct") || case.starts_with("pinned ") {
         let pin = if case == "direct wrong key" {
             "untrusted".to_owned()
         } else {
@@ -8754,9 +8778,14 @@ async fn moved_gpt_review(case: &str) {
             .or_default()
             .reviewer_keys
             .insert(sol.to_string(), pin);
+    }
+    if case.starts_with("direct") {
         fx.api.set(|r| r.main = "a".repeat(40));
         prior.main = "a".repeat(40);
         prior.head = head.clone();
+        if case.ends_with("finding") {
+            prior.verdict = hgl_ai_proto::Verdict::Findings;
+        }
         receipt.body = serde_json::to_string(&prior).unwrap();
         receipt.head = Some(head.clone());
         receipt.issue = 0;
@@ -8766,10 +8795,27 @@ async fn moved_gpt_review(case: &str) {
             "gpt".into(),
             prior.model.clone(),
         ));
-        b.send(&receipt).await.unwrap();
+        if case == "direct mismatched finding" {
+            receipt.receipt_identity.as_mut().unwrap().2 = "gpt-6.3-astra".into();
+        }
+        let seq = b.send(&receipt).await.unwrap().seq;
+        if case.ends_with("finding") {
+            let reviewers = crate::gate::policy::StageReviewers {
+                settings: &s,
+                hosts: std::slice::from_ref(&host),
+                bus: Some(&b),
+                repo: "alpha",
+            };
+            let turns = Box::pin(reviewers.requests(&b, 7, &head, &Default::default()))
+                .await
+                .unwrap();
+            let valid = case == "direct finding";
+            assert_eq!(turns.answered, if valid { seq } else { 0 });
+            assert_eq!(turns.blocked(), valid);
+        }
     }
     let mut superseded = None;
-    if matches!(case, "stale" | "sleeping") {
+    if drift || matches!(case, "stale" | "sleeping") {
         fx.api.set(|r| r.main = "c".repeat(40));
         superseded = Some(b.send(&direct).await.unwrap().seq);
         direct.body.push_str(" renewed");
@@ -8842,11 +8888,11 @@ async fn moved_gpt_review(case: &str) {
         })
         .await;
     }
-    if matches!(case, "contributor receipt" | "stale" | "sleeping") {
+    if drift || matches!(case, "contributor receipt" | "stale" | "sleeping") {
         prior.head = head.clone();
         receipt.head = Some(head.clone());
         receipt.body = serde_json::to_string(&prior).unwrap();
-        b.send(&receipt).await.unwrap();
+        let seq = b.send(&receipt).await.unwrap().seq;
         assert!(
             crate::gate::receipts(&b, &s, "alpha", 7)
                 .await
@@ -8854,6 +8900,45 @@ async fn moved_gpt_review(case: &str) {
                 .iter()
                 .any(|r| r.receipt.head == head)
         );
+        if drift {
+            for changed in [false, true] {
+                if changed {
+                    if case.ends_with("effort") {
+                        host.seats[0].effort = Some("medium".into());
+                    } else {
+                        host.seats[0].model = "gpt-6.3-astra".into();
+                    }
+                    b.host_put(&host).await.unwrap();
+                }
+                let proof = Box::pin(crate::gate::policy::VerifiedReviews::read(
+                    &b,
+                    &s,
+                    "alpha",
+                    7,
+                    (&head, &prior.main),
+                    std::iter::once((seq, "r1")),
+                ))
+                .await
+                .unwrap();
+                assert_eq!(proof.is_some(), !changed, "{case}");
+                let renew = fx
+                    .run(async {
+                        let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
+                        train::stale_answer(
+                            &forge,
+                            &b,
+                            &s,
+                            "alpha",
+                            &snapshot.train.cars[0],
+                            (&prior.main, &prior.main),
+                        )
+                        .await
+                        .unwrap()
+                    })
+                    .await;
+                assert_eq!(renew, changed, "{case}");
+            }
+        }
     }
     if case == "sleeping" {
         host.power = hgl_ai_proto::Power::Sleeping {
@@ -8942,10 +9027,13 @@ async fn moved_gpt_review(case: &str) {
         .collect();
     assert_eq!(
         at_head.len(),
-        if matches!(case, "stale" | "sleeping") {
+        if drift || matches!(case, "stale" | "sleeping") {
             5
         } else if case.starts_with("contributor")
-            || matches!(case, "delta" | "direct wrong key" | "direct contributor")
+            || matches!(
+                case,
+                "delta" | "direct wrong key" | "direct contributor" | "direct mismatched finding"
+            )
         {
             2
         } else {
@@ -8953,7 +9041,7 @@ async fn moved_gpt_review(case: &str) {
         },
         "{case}"
     );
-    if matches!(case, "direct" | "delta") {
+    if matches!(case, "direct" | "delta" | "direct finding") {
         assert_eq!(at_head.last().unwrap().note.kind, Kind::Receipt);
         lock.release().await;
         return;

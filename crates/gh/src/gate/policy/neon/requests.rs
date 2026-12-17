@@ -8,6 +8,7 @@ pub(crate) struct Requests {
     pending: bool,
     objection: bool,
     pub handoff: u64,
+    /// Last authenticated answer, even if a changed live binding prevents credit.
     pub answered: u64,
     pub clean: Option<VerifiedReviews>,
 }
@@ -64,6 +65,7 @@ impl StageReviewers<'_> {
         let generation = bus.notes_tail().await?.0;
         let keys = s.review_publishers.keys(&s.controller, &s.coord_seat);
         let pins = reviewer_keys(s, self.repo);
+        let seats = Seats::from_hosts(self.hosts);
         let mut turns = BTreeMap::<Seat, Turn>::new();
         let mut state = Requests::default();
         let mut finding = 0;
@@ -90,6 +92,7 @@ impl StageReviewers<'_> {
                     if r.kind != hgl_ai_proto::ReceiptKind::Review
                         || r.repo != self.repo
                         || r.pr != pr
+                        || (r.verdict == Verdict::Findings && !seats.accepts_review(&item, &r))
                     {
                         continue;
                     }
