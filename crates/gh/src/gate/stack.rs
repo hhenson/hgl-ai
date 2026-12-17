@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Result, order::Preference, resp};
 use crate::forge::{Forge, OpenPrHead};
+use std::sync::{Arc, Mutex};
 
 pub(crate) struct Rank {
     pub position: usize,
@@ -67,6 +68,55 @@ pub(crate) fn blocks(
     !rank.waits_for_drop && !mine.is_disjoint(histories[&earlier.head].borrow())
 }
 
+type CommitRange = Arc<BTreeSet<String>>;
+
+/// Successful SHA-to-SHA ranges shared by the candidates in one Land check.
+/// Open PR lists and mutable metadata are still read through the forge.
+#[derive(Default)]
+pub(crate) struct CommitRanges {
+    entries: Mutex<BTreeMap<(String, String, String), CommitRange>>,
+}
+
+impl CommitRanges {
+    async fn read(
+        &self,
+        forge: &impl Forge,
+        repo: &str,
+        main: &str,
+        head: &str,
+    ) -> Result<CommitRange> {
+        let key = (repo.to_owned(), main.to_owned(), head.to_owned());
+        if let Some(range) = self
+            .entries
+            .lock()
+            .expect("commit ranges")
+            .get(&key)
+            .cloned()
+        {
+            return Ok(range);
+        }
+        let range = Arc::new(forge.unlanded_commits(repo, main, head).await?);
+        self.entries
+            .lock()
+            .expect("commit ranges")
+            .insert(key, range.clone());
+        Ok(range)
+    }
+}
+
+async fn read_range(
+    forge: &impl Forge,
+    repo: &str,
+    main: &str,
+    head: &str,
+    ranges: Option<&CommitRanges>,
+) -> Result<CommitRange> {
+    match ranges {
+        Some(ranges) => ranges.read(forge, repo, main, head).await,
+        None => forge.unlanded_commits(repo, main, head).await.map(Arc::new),
+    }
+}
+
 /// A speculative train position can include an open predecessor already ahead of it.
 /// Every landing, including the train front, checks against actual main.
 pub(crate) async fn predecessor(
@@ -78,6 +128,33 @@ pub(crate) async fn predecessor(
     position: Option<&str>,
     order: &Preference,
 ) -> Result<Option<u64>> {
+    predecessor_with_ranges(
+        forge,
+        repo,
+        number,
+        head,
+        main,
+        PredecessorContext { position, order },
+        None,
+    )
+    .await
+}
+
+pub(crate) struct PredecessorContext<'a> {
+    pub position: Option<&'a str>,
+    pub order: &'a Preference,
+}
+
+pub(crate) async fn predecessor_with_ranges(
+    forge: &impl Forge,
+    repo: &str,
+    number: u64,
+    head: &str,
+    main: &str,
+    context: PredecessorContext<'_>,
+    ranges: Option<&CommitRanges>,
+) -> Result<Option<u64>> {
+    let PredecessorContext { position, order } = context;
     let mut others = Vec::new();
     for pr in forge.open_pr_heads(repo).await? {
         if pr.number == 0 {
@@ -93,7 +170,7 @@ pub(crate) async fn predecessor(
     if others.is_empty() {
         return Ok(None);
     }
-    let mine = forge.unlanded_commits(repo, main, head).await?;
+    let mine = read_range(forge, repo, main, head, ranges).await?;
     if mine.is_empty() {
         return Ok(None);
     }
@@ -102,7 +179,7 @@ pub(crate) async fn predecessor(
         if pr.head != head {
             histories.insert(
                 pr.head.clone(),
-                forge.unlanded_commits(repo, main, &pr.head).await?,
+                read_range(forge, repo, main, &pr.head, ranges).await?,
             );
         }
     }
@@ -124,7 +201,7 @@ pub(crate) async fn predecessor(
         }
         if let Some(base) = position.filter(|base| *base != main) {
             if ahead.is_none() {
-                ahead = Some(forge.unlanded_commits(repo, main, base).await?);
+                ahead = Some(read_range(forge, repo, main, base, ranges).await?);
             }
             if ahead.as_ref().is_some_and(|ahead| ahead.contains(other)) {
                 continue;
