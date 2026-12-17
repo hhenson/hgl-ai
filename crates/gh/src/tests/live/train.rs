@@ -8810,7 +8810,14 @@ async fn renew_assigned_turn(legacy: bool) {
         repo: "alpha",
     };
     let turns = reviewers
-        .requests(&bus, 7, &head, &Default::default())
+        .requests(
+            &bus,
+            7,
+            &head,
+            &Default::default(),
+            &crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap(),
+            &mut Some(main.clone()),
+        )
         .await
         .unwrap();
     assert_eq!(turns.answered, stale);
@@ -8860,7 +8867,14 @@ async fn renew_assigned_turn(legacy: bool) {
         1
     );
     let pending = reviewers
-        .requests(&bus, 7, &head, &Default::default())
+        .requests(
+            &bus,
+            7,
+            &head,
+            &Default::default(),
+            &crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap(),
+            &mut Some(main.clone()),
+        )
         .await
         .unwrap();
     assert!(pending.blocked() && pending.train_waiting());
@@ -8890,6 +8904,191 @@ async fn renew_assigned_turn(legacy: bool) {
         .await
         .unwrap();
     assert!(!renew(&"c".repeat(40)).await);
+    lock.release().await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_replays_a_legacy_answer_after_main_advances_before_assignment() {
+    use crate::gate::policy::VerifiedReviews;
+    use hgl_ai_proto::{Family, Verdict};
+
+    struct Waiting;
+    impl train::Inspect for Waiting {
+        async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
+            Ok(train::CarGate::Wait)
+        }
+    }
+
+    // The car already contains all three tips, so the pass can renew
+    // review without needing another merge first.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    git(path, &["init", "--quiet", "--template=", "-b", "main"]);
+    let commit = |name| {
+        git(path, &["commit", "--allow-empty", "-qm", name]);
+        git(path, &["rev-parse", "HEAD"])
+    };
+    let old = commit("before A");
+    let a = commit("A");
+    let b = commit("B");
+    let c = commit("C");
+    let side = "f".repeat(40);
+    git(path, &["switch", "-c", "car"]);
+    let head = commit("car");
+    let (hub, bus) = review_hub().await;
+    let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
+    let mut s = fx.s.clone();
+    authorize_review_hub(&hub, &bus, &mut s);
+    s.gates
+        .entry("alpha".into())
+        .or_default()
+        .reviewer_keys
+        .insert("r1".into(), bus.nkey_public().unwrap());
+    register_author(&bus, "alpha", Family::Gpt).await;
+    crate::authors::record(&bus, "alpha", 7, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    let model = "gpt-6.2-sol";
+    review_host(&bus, &[("r1", "reviewer", "gpt", model)]).await;
+    fx.api.set(|r| {
+        r.main.clone_from(&a);
+        r.commit(&a, &old);
+        r.commit(&b, &a);
+        r.commit(&c, &b);
+        r.commit(&side, &a);
+        r.pull(7, &head).branch = Some("car".into());
+    });
+    let lock = LandLock::acquire(&bus, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&bus, "alpha").await.unwrap();
+    let mut car = test_car(7, &head);
+    car.own.clone_from(&old);
+    car.merge = Some(train::MergeKind::Author);
+    car.ahead = Some(a.clone());
+    snapshot.train.cars.push(car);
+    train::write(&bus, "alpha", &lock, &mut snapshot)
+        .await
+        .unwrap();
+    let pass = async |dry_run| {
+        let mut saved = train::read(&bus, "alpha").await.unwrap();
+        fx.run(Box::pin(train::step_existing(
+            &fx.gh,
+            &s,
+            &bus,
+            "alpha",
+            &lock,
+            &mut saved,
+            &Waiting,
+            &[],
+            path.to_str().unwrap(),
+            dry_run,
+        )))
+        .await
+        .unwrap()
+        .lines
+    };
+    let handoffs = async || {
+        bus.read_page(std::slice::from_ref(&s.controller), 1, 100)
+            .await
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|n| n.note.body.contains("Review handoff:"))
+            .map(|n| n.note.base.unwrap())
+            .collect::<Vec<_>>()
+    };
+    let mut r = state::parse_receipt(&fixture("receipt.json")).unwrap();
+    r.family = Family::Gpt;
+    r.model = model.into();
+    r.head.clone_from(&head);
+    r.verdict = Verdict::Clean;
+    let reply = async |revision: &str| {
+        let mut r = r.clone();
+        r.main = revision.into();
+        let mut n = Note::new(
+            r.reviewer.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&r).unwrap(),
+        );
+        n.head = Some(head.clone());
+        bus.send(&n).await.unwrap().seq
+    };
+    let proof = async |seq, revision: &str| {
+        VerifiedReviews::read(
+            &bus,
+            &s,
+            "alpha",
+            7,
+            (&head, revision),
+            std::iter::once((seq, "r1")),
+        )
+        .await
+        .unwrap()
+        .is_some()
+    };
+    let replay = async || {
+        let hosts = bus.hosts().await.unwrap();
+        let reviewers = crate::gate::policy::StageReviewers {
+            settings: &s,
+            hosts: &hosts,
+            bus: Some(&bus),
+            repo: "alpha",
+        };
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
+            Box::pin(reviewers.requests(&bus, 7, &head, &Default::default(), &forge, &mut None))
+                .await
+                .unwrap()
+        })
+        .await
+    };
+    let preview = ["#7: would request merge-only review"];
+    let execute = ["#7: requested merge-only review"];
+    let wait = ["#7: gate waiting"];
+    assert_eq!(pass(true).await, preview);
+    assert!(handoffs().await.is_empty());
+    assert_eq!(pass(false).await, execute);
+    assert_eq!(handoffs().await, [a.as_str()]);
+    fx.api.set(|r| r.main.clone_from(&b));
+    let mut ask = Note::new(
+        s.controller.clone(),
+        r.reviewer.clone(),
+        Kind::Review,
+        "full review",
+    );
+    ask.repo = Some("alpha".into());
+    ask.issue = 7;
+    ask.head = Some(head.clone());
+    crate::routing::stamp_review(&bus, &s, &mut ask)
+        .await
+        .unwrap();
+    bus.send(&ask).await.unwrap();
+    let stale = reply(&old).await;
+    assert!(!proof(stale, &b).await);
+    assert!(replay().await.blocked());
+    let off_main = reply(&side).await;
+    assert!(!proof(off_main, &b).await);
+    assert!(replay().await.blocked());
+    assert_eq!(pass(true).await, wait);
+    assert_eq!(pass(false).await, wait);
+    let answer = reply(&b).await;
+    assert!(proof(answer, &b).await);
+    assert!(!replay().await.train_waiting());
+    assert_eq!(pass(true).await, wait);
+    assert_eq!(pass(false).await, wait);
+    fx.api.set(|r| r.main.clone_from(&c));
+    assert!(!proof(answer, &c).await);
+    assert!(!replay().await.train_waiting());
+    assert_eq!(pass(true).await, preview);
+    assert_eq!(handoffs().await, [a.as_str()]);
+    assert_eq!(pass(false).await, execute);
+    let replacement = replay().await;
+    assert!(replacement.train_waiting() && !replacement.blocked());
+    assert_eq!(pass(true).await, wait);
+    assert_eq!(pass(false).await, wait);
+    assert_eq!(handoffs().await, [a, c]);
     lock.release().await;
 }
 
@@ -9028,9 +9227,16 @@ async fn moved_gpt_review(case: &str) {
                 bus: Some(&b),
                 repo: "alpha",
             };
-            let turns = Box::pin(reviewers.requests(&b, 7, &head, &Default::default()))
-                .await
-                .unwrap();
+            let turns = Box::pin(reviewers.requests(
+                &b,
+                7,
+                &head,
+                &Default::default(),
+                &crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap(),
+                &mut None,
+            ))
+            .await
+            .unwrap();
             let valid = case == "direct finding";
             assert_eq!(turns.answered, if valid { seq } else { 0 });
             assert_eq!(turns.blocked(), valid);

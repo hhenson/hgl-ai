@@ -3050,7 +3050,15 @@ pub(crate) async fn stale_answer(
         bus: Some(bus),
         repo,
     };
-    let turns = Box::pin(reviewers.requests(bus, car.pr, &car.head, &authors.seats)).await?;
+    let turns = Box::pin(reviewers.requests(
+        bus,
+        car.pr,
+        &car.head,
+        &authors.seats,
+        forge,
+        &mut Some(main.into()),
+    ))
+    .await?;
     if turns.train_waiting() || turns.answered == 0 {
         return Ok(false);
     }
@@ -3136,13 +3144,24 @@ pub async fn request_review<G: crate::exec::Gh>(
             crate::gate::receipts_on_main(gh, settings, bus, repo, car.pr).await?
         };
         let mut from = 1;
+        let mut handoff_main = None;
         let turns = if gpt {
-            Some(Box::pin(reviewers.requests(bus, car.pr, &car.head, &authors.seats)).await?)
+            let forge = crate::forge::for_repo(gh, settings, repo)?;
+            Some(
+                Box::pin(reviewers.requests(
+                    bus,
+                    car.pr,
+                    &car.head,
+                    &authors.seats,
+                    &forge,
+                    &mut handoff_main,
+                ))
+                .await?,
+            )
         } else {
             None
         };
         let answered = turns.as_ref().map_or(0, |t| t.answered);
-        let mut handoff_main = None;
         let mut routed = if let Some(turns) = turns {
             if turns.train_waiting() {
                 true
@@ -3150,7 +3169,10 @@ pub async fn request_review<G: crate::exec::Gh>(
                 false
             } else {
                 let forge = crate::forge::for_repo(gh, settings, repo)?;
-                let main = crate::gate::main_head(gh, settings, repo).await?;
+                let main = match handoff_main.take() {
+                    Some(main) => main,
+                    None => crate::gate::main_head(gh, settings, repo).await?,
+                };
                 let ahead = if let Some(prior) = index
                     .checked_sub(1)
                     .and_then(|i| snapshot.train.cars.get(i))

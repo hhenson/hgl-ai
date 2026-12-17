@@ -1329,9 +1329,16 @@ async fn same_seat_reassignment_preserves_resolution_without_reusing_credit() {
             bus: Some(&r.b),
             repo: "alpha",
         };
-        pool.requests(&r.b, 7, &r.head, &Default::default())
-            .await
-            .unwrap()
+        pool.requests(
+            &r.b,
+            7,
+            &r.head,
+            &Default::default(),
+            &forge::for_repo(&crate::exec::GhCli::no_github(), &r.s, "alpha").unwrap(),
+            &mut None,
+        )
+        .await
+        .unwrap()
     };
     Box::pin(publish(&r, &ask, original, Verdict::Findings, "objection")).await;
     assert!(history().await.blocked());
@@ -1403,7 +1410,17 @@ async fn shared_review_authenticates_both_publishers_and_the_exact_turn() {
         repo: "alpha",
     };
     let authors = Default::default();
-    let pending = pool.requests(&r.b, 7, &r.head, &authors).await.unwrap();
+    let pending = pool
+        .requests(
+            &r.b,
+            7,
+            &r.head,
+            &authors,
+            &forge::for_repo(&crate::exec::GhCli::no_github(), &r.s, "alpha").unwrap(),
+            &mut None,
+        )
+        .await
+        .unwrap();
     assert!(pending.blocked() && pending.clean.is_none());
 
     for wrong in [
@@ -1448,7 +1465,17 @@ async fn shared_review_authenticates_both_publishers_and_the_exact_turn() {
     }
     Box::pin(publish(&r, &ask, current, Verdict::Clean, "named base")).await;
     assert_eq!(report(&r).await.lines[1].status, Status::Holds);
-    let done = pool.requests(&r.b, 7, &r.head, &authors).await.unwrap();
+    let done = pool
+        .requests(
+            &r.b,
+            7,
+            &r.head,
+            &authors,
+            &forge::for_repo(&crate::exec::GhCli::no_github(), &r.s, "alpha").unwrap(),
+            &mut None,
+        )
+        .await
+        .unwrap();
     assert!(!done.blocked() && done.clean.is_some());
     let mut other = hosts[0].clone();
     other.host = "elsewhere".into();

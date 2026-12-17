@@ -1613,7 +1613,10 @@ reopening resolved findings. Landing still requires current proof.
 Independent direct originals can cover the revision. Only an answer to
 a subsequent assignment completes a pending train handoff. A checkout
 stamp binds that answer to its request. Without one, an unambiguous full
-answer must match the main commit in the signed handoff's `base` field.
+answer can complete the turn at the signed handoff's `base` commit.
+If the assignment follows moving `main`, a verified clean also completes
+the turn when its reviewed revision descends from that commit and is on
+actual main. A later advance requires fresh full coverage for landing.
 Reassignment ends live credit from the prior turn. Scheduling checks
 resolution against the assignment in force when the original arrived.
 A sleeping reviewer keeps completed coverage but cannot take new work.

@@ -1014,12 +1014,18 @@ impl Facts<'_> {
                 let gpt = policy::gpt(&authors);
                 if gpt && let Some(bus) = self.bus {
                     let check = async {
-                        let turns = reviewers.requests(bus, pr, head, &author_seats).await?;
+                        let forge = forge::for_repo(gh, self.settings, &key.repo)?;
+                        let mut main = None;
+                        let turns = reviewers
+                            .requests(bus, pr, head, &author_seats, &forge, &mut main)
+                            .await?;
                         let Some(proof) = turns.clean.as_ref().filter(|_| !turns.blocked()) else {
                             return Ok(turns.blocked());
                         };
-                        let forge = forge::for_repo(gh, self.settings, &key.repo)?;
-                        let main = forge.main_head(&key.repo).await?;
+                        let main = match main {
+                            Some(main) => main,
+                            None => forge.main_head(&key.repo).await?,
+                        };
                         if Box::pin(turns.covered(&forge, &key.repo, &main, |_| false)).await? {
                             return Ok(true);
                         }

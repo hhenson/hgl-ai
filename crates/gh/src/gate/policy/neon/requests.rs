@@ -62,6 +62,8 @@ impl StageReviewers<'_> {
         pr: u64,
         head: &str,
         authors: &BTreeSet<String>,
+        forge: &impl crate::forge::Forge,
+        main: &mut Option<String>,
     ) -> Result<Requests> {
         let s = self.settings;
         let generation = bus.notes_tail().await?.0;
@@ -135,10 +137,11 @@ impl StageReviewers<'_> {
                             .as_ref()
                             .filter(|(seq, _)| request.seq > *seq && n.receipt_checkout.is_none())
                         {
-                            Some((_, main)) if main.as_ref() != Some(&r.main) => {}
-                            Some(_) if r.verdict == Verdict::Clean => {
-                                legacy_answers.insert(item.seq, request.seq);
+                            Some((_, Some(base))) if r.verdict == Verdict::Clean => {
+                                legacy_answers
+                                    .insert(item.seq, (request.seq, base.clone(), r.main));
                             }
+                            Some((_, base)) if base.as_ref() != Some(&r.main) => {}
                             _ => {
                                 answered_requests.insert(request.seq);
                             }
@@ -190,25 +193,57 @@ impl StageReviewers<'_> {
             Purpose::History { finding },
         ))
         .await?;
-        for (reply, request) in legacy_answers {
-            if history.completed.contains(&reply) {
+        let mut advances = Vec::new();
+        for (reply, (request, base, reviewed)) in legacy_answers {
+            if !history.completed.contains(&reply) {
+                continue;
+            }
+            if base == reviewed {
                 answered_requests.insert(request);
+            } else {
+                advances.push((request, base, reviewed));
             }
         }
-        state.awaiting_handoff = handoff.is_some_and(|(seq, _)| {
-            answered_requests
-                .last()
-                .is_none_or(|request| *request <= seq)
-        });
+        let mut pending: BTreeSet<_> = turns
+            .iter()
+            .filter_map(|(seat, t)| {
+                let seq = t.request.as_ref()?.seq;
+                (!answered_requests.contains(&seq) && self.assigned(seat)).then_some(seq)
+            })
+            .collect();
+        let mut waiting = handoff
+            .map(|(seq, _)| seq)
+            .filter(|seq| answered_requests.last().is_none_or(|r| r <= seq));
+        // The full assignment checks out moving main. Only an authenticated
+        // answer between the signed handoff and actual main can close that
+        // turn on replay. This never extends the receipt's landing coverage.
+        for (request, base, reviewed) in advances.into_iter().rev() {
+            let follows_handoff = waiting.is_some_and(|seq| request > seq);
+            if !(pending.contains(&request) || follows_handoff)
+                || check_head(&base).is_err()
+                || check_head(&reviewed).is_err()
+            {
+                continue;
+            }
+            let tip = match main {
+                Some(tip) => tip,
+                None => main.insert(forge.main_head(self.repo).await?),
+            };
+            if tip != &base
+                && crate::gate::stack::on_main(forge, self.repo, tip, &reviewed).await?
+                && forge.is_ancestor(self.repo, &base, &reviewed).await?
+            {
+                pending.remove(&request);
+                if follows_handoff {
+                    waiting = None;
+                }
+            }
+        }
+        state.awaiting_handoff = waiting.is_some();
         state.objection =
             finding != 0 && history.completed.last().is_none_or(|seq| *seq <= finding);
         state.clean = history.current;
-        state.pending = turns.iter().any(|(seat, t)| {
-            t.request
-                .as_ref()
-                .is_some_and(|r| !answered_requests.contains(&r.seq))
-                && self.assigned(seat)
-        }) || bus.notes_tail().await?.0 != generation;
+        state.pending = !pending.is_empty() || bus.notes_tail().await?.0 != generation;
         Ok(state)
     }
 }
