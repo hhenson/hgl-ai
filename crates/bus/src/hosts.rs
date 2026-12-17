@@ -362,7 +362,7 @@ impl Bus {
         let key = rec.key();
         check_kv_key(&key)?;
         let store = self.store(&self.trees, KV_TREES).await?;
-        for attempt in 0..APPEND_ATTEMPTS {
+        for _ in 0..APPEND_ATTEMPTS {
             let entry = live_entry(store, &key).await?;
             let held = entry
                 .as_ref()
@@ -410,7 +410,9 @@ impl Bus {
             };
             match done {
                 Ok(()) => return Ok(merged),
-                Err((true, _)) => tokio::time::sleep(backoff(attempt)).await,
+                // Another writer advanced the key. Reread its revision and
+                // recompute both the merge and the registration origin.
+                Err((true, _)) => continue,
                 Err((false, e)) => return Err(nats(&format!("writing tree {key}"), e)),
             }
         }

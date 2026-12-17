@@ -1,6 +1,7 @@
 use super::*;
 
 const ADMISSION_WRITE: &str = "lock.dispatch.commit";
+const ADMISSION_WAIT: Duration = Duration::from_secs(3);
 const ASSIGNMENT_FENCE: &str = "assignment-fence/";
 
 /// A single use predecessor in the bucket being changed. A dispatcher
@@ -186,46 +187,115 @@ impl Bus {
         })
     }
 
+    /// True on lease removal, false on acquisition or refresh. Role-account
+    /// imports need pulls, but older single-account grants only allow push.
+    async fn admission_changes(&self) -> Result<futures::stream::BoxStream<'static, Result<bool>>> {
+        const WHAT: &str = "watching admission lease";
+        let store = self.store(&self.locks, KV_LOCKS).await?;
+        if self.uses_local_nkey_api() {
+            let changes = store
+                .watch(ADMISSION_WRITE)
+                .await
+                .map_err(|e| nats(WHAT, e))?;
+            return Ok(changes
+                .map(|change| {
+                    change
+                        .map(|e| e.operation != kv::Operation::Put)
+                        .map_err(|e| nats(WHAT, e))
+                })
+                .boxed());
+        }
+        let consumer = reader::open(
+            &store.stream,
+            pull::Config {
+                filter_subject: format!("{}{ADMISSION_WRITE}", store.prefix),
+                deliver_policy: DeliverPolicy::New,
+                ack_policy: AckPolicy::None,
+                headers_only: true,
+                inactive_threshold: READER_IDLE,
+                memory_storage: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| nats(WHAT, e))?;
+        let changes = consumer
+            .batch()
+            .max_messages(READ_BATCH)
+            .expires(ADMISSION_WAIT)
+            .messages()
+            .await
+            .map_err(|e| nats(WHAT, e))?;
+        Ok(changes
+            .map(|change| {
+                change
+                    .map(|m| !kv_read::is_put(m.headers.as_ref()))
+                    .map_err(|e| nats(WHAT, e))
+            })
+            .boxed())
+    }
+
+    async fn admission_lease(&self) -> Result<Lease> {
+        let acquire = || Box::pin(self.lock_acquire(ADMISSION_WRITE, "admission"));
+        match acquire().await {
+            Err(BusError::Held { .. }) => {}
+            other => return other,
+        }
+
+        // Subscribe before trying again so a release during setup cannot
+        // strand us. Refreshes do not free the lease. Bound the whole wait
+        // in case a holder disappears without writing a release marker.
+        #[cfg(feature = "integration-tests")]
+        self.before_write("admission:subscribe").await;
+        let mut releases = self
+            .admission_changes()
+            .await?
+            .filter(|change| futures::future::ready(!matches!(change, Ok(false))));
+        let deadline = tokio::time::Instant::now() + ADMISSION_WAIT;
+        loop {
+            let held = match acquire().await {
+                Err(e @ BusError::Held { .. }) => e,
+                other => return other,
+            };
+            #[cfg(feature = "integration-tests")]
+            self.before_write("admission:waiting").await;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(held);
+            }
+            let Ok(Some(release)) = tokio::time::timeout_at(deadline, releases.next()).await else {
+                return Err(held);
+            };
+            release?;
+        }
+    }
+
     pub(super) async fn admission_write<T, F: Future<Output = Result<T>>>(
         &self,
         bucket: &'static str,
         mut write: impl FnMut(AdmissionCommit) -> F,
     ) -> Result<T> {
-        for attempt in 0..APPEND_ATTEMPTS {
-            let mut lease = match Box::pin(self.lock_acquire(ADMISSION_WRITE, "admission")).await {
-                Ok(lease) => lease,
-                Err(BusError::Held { .. }) => {
-                    tokio::time::sleep(backoff(attempt)).await;
-                    continue;
+        let mut lease = Box::pin(self.admission_lease()).await?;
+        let result = async {
+            for _ in 0..APPEND_ATTEMPTS {
+                // Reserve before checking the lease and invalidating the
+                // notes position. Losing either predecessor forces a fresh
+                // read, including the original KV precondition.
+                let commit = self.commit_position(bucket).await?;
+                lease.refresh().await?;
+                self.invalidate_assignment().await?;
+                match write(commit).await {
+                    Err(BusError::Fenced { .. }) => continue,
+                    other => return other,
                 }
-                Err(e) => return Err(e),
-            };
-            let result = async {
-                for _ in 0..APPEND_ATTEMPTS {
-                    // Reserve before checking the lease and invalidating the
-                    // notes position. Losing either predecessor forces a fresh
-                    // read, including the original KV precondition.
-                    let commit = self.commit_position(bucket).await?;
-                    lease.refresh().await?;
-                    self.invalidate_assignment().await?;
-                    match write(commit).await {
-                        Err(BusError::Fenced { .. }) => continue,
-                        other => return other,
-                    }
-                }
-                Err(BusError::Conflict {
-                    key: bucket.into(),
-                    expected: 0,
-                })
             }
-            .await;
-            lease.release().await?;
-            return result;
+            Err(BusError::Conflict {
+                key: bucket.into(),
+                expected: 0,
+            })
         }
-        Err(BusError::Conflict {
-            key: ADMISSION_WRITE.into(),
-            expected: 0,
-        })
+        .await;
+        lease.release().await?;
+        result
     }
 
     async fn invalidate_assignment(&self) -> Result<()> {

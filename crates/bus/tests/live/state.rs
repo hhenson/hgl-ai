@@ -541,6 +541,39 @@ async fn ended_tasks_are_shared_and_a_later_end_stands(layout: Layout) {
     );
 }
 
+async fn admission_lease_release_before_and_after_subscription(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let owner = hub.ready().await;
+    let writer = hub.bus().await;
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 2268,
+    };
+    let worker = seat("w1");
+    for (seq, target) in [(1, "admission:subscribe"), (2, "admission:waiting")] {
+        let mut lease = owner
+            .lock_acquire("lock.dispatch.commit", "owner")
+            .await
+            .unwrap();
+        let pause = writer.pause_write_fixture(target, 0);
+        let mut write = Box::pin(writer.ended_put(&worker, &task, seq));
+        tokio::select! {
+            _ = pause.wait() => {}
+            result = &mut write => panic!("missed {target}: {result:?}"),
+        }
+        lease.refresh().await.unwrap();
+        assert!(lease.release().await.unwrap());
+        let (_, result) = tokio::join!(pause.wait(), write);
+        assert_eq!(result.unwrap(), seq);
+        assert_eq!(
+            owner.ended_get(&worker, &task).await.unwrap().unwrap().seq,
+            seq
+        );
+    }
+}
+
 async fn kv_snapshots(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
         return;
@@ -945,7 +978,10 @@ async fn bridge_sightings_survive_presence_and_retire_on_relabel(layout: Layout)
     assert!(bus.bridge_sightings().await.unwrap().is_empty());
 }
 
-live_cases! { deployed_single_account: OldUsers; { coordination_reads_use_granted_subjects } }
+live_cases! { deployed_single_account: OldUsers; {
+    coordination_reads_use_granted_subjects,
+    admission_lease_release_before_and_after_subscription,
+} }
 
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     lander_retirement_expires_only_the_observed_ask_and_its_marker,
@@ -964,6 +1000,7 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     idempotent_append_retries_a_committed_line,
     bridge_host_names_the_serving_host,
     ended_tasks_are_shared_and_a_later_end_stands,
+    admission_lease_release_before_and_after_subscription,
     kv_snapshots,
     coordination_reads_use_granted_subjects,
 } }
