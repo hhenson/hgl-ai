@@ -535,8 +535,9 @@ standing Ready while it is retained.
   `<host>.<seat>.<repo>-<issue>` with its path, branch, creation time and
   last measured size. The daily report re-registers each tree by a revision
   compare-and-set merged with the record held, so a fresher record never goes
-  back: `families` only grow, `handoff_seq` and `class_seq` never fall, and of
-  two trees made at that key the later made (by `seq`, then creation time) stays.
+  back. `families` only grow. Compare each handoff and class update by its
+  own stream generation and sequence. Of two trees made at that key the later
+  made (by `created_stream`, then `seq`, then creation time) stays.
   It writes a tree only while that tree's `task.json` still names it, checked
   under a per-key lock that a removal holds across its deregistering, so a tree
   removed after the listing is not registered again.
@@ -857,12 +858,15 @@ standing Ready while it is retained.
   the creation time of the delivery's notes stream in Unix nanoseconds.
   Compare the stream first, then the handoff sequence. The turn's `through`
   cursor includes ordinary follow-ups. Only an `assign` or `sendback` advances
-  `handoff_seq` and proves ownership. Keep `assign_done_stream` and
+  `handoff_seq` and proves ownership. A later handoff leaves the creation
+  pair (`created_stream`, `seq`) intact. Only a class-setting note advances
+  (`class_stream`, `class_seq`). Keep `assign_done_stream` and
   `assign_done_seq` together through tree merges. A later Sendback cannot
   change the origin of a completed assignment. Preserve the origin on
   republication and remap host keys in `notes_streams` even when relabel
   resumes after source removal. If a copy survives stream replacement before
   source removal, verify the whole copy before retaining its inferred origin.
+  A relabel preserves the checkout's displacement even while both copies exist.
 - **PROTO-17 — Failover.** A seat may list fallback bindings. A quota refusal
   is known from the CLI's structured output (an error event or result and its
   status), never from text on stderr. On one, the bridge holds the notes and
@@ -1342,6 +1346,14 @@ landing fails; a repository with no `main` (HTTP 404) is left out with a warning
 `HGL_ENDED/<seat>.<repo>-<issue>` holds `{"seq", "ended_at", "stream"}`.
 The stream creation time and sequence identify the delivery that ended the task.
 A later end replaces an earlier one. A record outlives the notes stream by a day.
+
+`HGL_ENDED/<seat>.<repo>-<issue>.buffer.<stream>.<seq>` records a bridge
+buffering an Assign or Sendback. The bridge writes the marker before making
+the delivery runnable and checks retention after the write. If the inbox
+disappears, capacity retains the matching checkpointed reservation until
+handoff, end or closure. Buffering alone cannot transfer ownership. Before
+planning a turn, the bridge discards expired deliveries without a matching
+reservation. A new assignment must pass admission again.
 
 `HGL_ENDED/<seat>.<repo>-<issue>.assign` records the latest clean Assign or
 Sendback handoff with the same format, retention and compare-and-set rule.

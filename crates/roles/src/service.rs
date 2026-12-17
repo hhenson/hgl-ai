@@ -204,6 +204,10 @@ impl<B: BusApi> RoleService<B> for Service {
         self.salvage(host, seat, record).boxed()
     }
 
+    fn reserves_work_slot(&self, seat: &SeatConfig) -> bool {
+        seat.role == Role::Implementor
+    }
+
     fn plan(&self, seat: &SeatConfig, note: &Note) -> Plan {
         Service::plan(self, seat, note)
     }

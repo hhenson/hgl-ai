@@ -326,6 +326,23 @@ impl<B: BusApi> Bridge<B> {
                     return;
                 }
             }
+            if matches!(d.note().kind, Kind::Assign | Kind::Sendback)
+                && self.roles.reserves_work_slot(seat.config())
+                && let Some(bus) = self.bus.jetstream_hub()
+            {
+                match Box::pin(bus.buffer_handoff(seat.name(), &task, d.stamp())).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(seat = %seat.name(), %task, seq, "handoff expired before buffering");
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(seat = %seat.name(), %task, seq, "recording buffered handoff: {e}");
+                        st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                        return;
+                    }
+                }
+            }
             if wide_review {
                 let mut done =
                     known_end == Some(seq) || lock(&seat.cleanup).audit(&task, seq).is_some();

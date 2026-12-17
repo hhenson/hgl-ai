@@ -174,6 +174,7 @@ fn fold(pending: &mut Vec<Assignment>, seq: u64, note: &Note) {
                 class: note.class,
                 branch: note.branch.clone(),
                 in_flight: true,
+                buffered: false,
             });
         }
         // Landed only ends a matching checkout. Wait for the bridge’s HGL_ENDED record.
@@ -244,6 +245,7 @@ impl Work {
                         class: None,
                         branch: None,
                         in_flight: false,
+                        buffered: false,
                     });
                 }
             }
@@ -281,13 +283,14 @@ impl Work {
     fn reservations(&self) -> Vec<Assignment> {
         let mut all = self.pending.clone();
         all.extend(self.trees.iter().map(|t| Assignment {
-            stream: lifecycle::origin(&self.registrations, &capacity::tree_id(t)),
+            stream: lifecycle::origin(&self.registrations, &capacity::tree_generation(t)),
             task: t.task.clone(),
             seat: t.seat.clone(),
             class: t.class,
             branch: t.branch.clone(),
-            seq: t.handoff_seq.or(t.seq).unwrap_or(0),
+            seq: t.handoff_position().1.unwrap_or(0),
             in_flight: false,
+            buffered: false,
         }));
         all
     }
@@ -365,8 +368,8 @@ impl Prior {
                 || !self.closed.contains(&(
                     t.task.issue,
                     t.seat.clone(),
-                    lifecycle::origin(&work.registrations, &capacity::tree_id(t)),
-                    t.handoff_seq.or(t.seq).unwrap_or(0),
+                    lifecycle::origin(&work.registrations, &capacity::tree_generation(t)),
+                    t.handoff_position().1.unwrap_or(0),
                 ))
         });
         work.pending.retain(|a| {
@@ -1669,7 +1672,7 @@ async fn assignment<F: Forge>(
             .max_by_key(|t| lifecycle::tree_position(&registered.origins, t))
         {
             return Ok(Preflight::Resend(Reservation {
-                registration: Some(capacity::tree_id(t)),
+                registration: Some(capacity::tree_generation(t)),
                 position: lifecycle::tree_position(&registered.origins, t),
             }));
         }

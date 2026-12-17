@@ -80,6 +80,119 @@ async fn settled_after_checkpoint_recovers_only_matching_completion() {
 }
 
 #[tokio::test]
+async fn buffered_assignment_holds_last_slot_across_expiry_and_replacement() {
+    for replace in [false, true] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let note = assignment_note(1);
+        let task = note.task().unwrap();
+        let mut inbox = b.inbox(&note.recipient).await.unwrap();
+        let seq = b.send(&note).await.unwrap().seq;
+        let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+        assert_eq!(d.seq, seq);
+        let mut history = History::default();
+        let before = publish(&b, &mut history).await;
+        assert!(before.pending[0].in_flight);
+        assert!(
+            b.buffer_handoff(&note.recipient, &task, d.stamp())
+                .await
+                .unwrap()
+        );
+        if replace {
+            recreate(&h.url).await;
+        } else {
+            let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+            js.get_stream(STREAM_NOTES)
+                .await
+                .unwrap()
+                .purge()
+                .await
+                .unwrap();
+        }
+        let mut snapshot = publish(&b, &mut History::default()).await;
+        assert_eq!(snapshot.repos["demo"].tasks, [1]);
+        assert!(snapshot.pending[0].in_flight && snapshot.pending[0].buffered);
+        assert!(
+            b.retired_handoffs(&note.recipient, vec![(task.clone(), d.stamp())])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut fx = Fixture::new(&["demo"]);
+        fx.s.open_pr_caps.insert("demo".into(), 1);
+        fx.api.set(|r| {
+            r.issue(1);
+            r.issue(2);
+        });
+        snapshot.feature_intake = true;
+        snapshot.repos.get_mut("demo").unwrap().cap = Some(1);
+        b.state_put(KEY, &serde_json::to_string(&snapshot).unwrap())
+            .await
+            .unwrap();
+        let dispatch = Dispatch::new(&fx.s, &b, GhLaunch::Unattended);
+        let mut other = assignment_note(2);
+        other.recipient = Seat::new("other").unwrap();
+        let result = fx
+            .run(dispatch.send(&other, None, None, async |pos| {
+                b.send_with_id_after(&other, "second", &pos).await
+            }))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Admission::Refused(why) if why.contains("cap reached: demo 1 of 1"))
+        );
+        b.assign_done_delivery(&note.recipient, &task, d.stamp())
+            .await
+            .unwrap();
+        let admitted = publish(&b, &mut History::default()).await;
+        assert_eq!(admitted.repos["demo"].tasks, [1]);
+        assert!(!admitted.pending[0].in_flight);
+        b.ended_put(&note.recipient, &task, seq + 1).await.unwrap();
+        assert!(
+            publish(&b, &mut History::default())
+                .await
+                .pending
+                .is_empty()
+        );
+        assert!(
+            !b.retired_handoffs(&note.recipient, vec![(task.clone(), d.stamp())])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn unobserved_buffer_cannot_start_after_replacement_reuses_its_sequence() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let note = assignment_note(1);
+    let seat = &note.recipient;
+    let task = note.task().unwrap();
+    let mut inbox = b.inbox(seat).await.unwrap();
+    b.send(&note).await.unwrap();
+    let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    assert!(b.buffer_handoff(seat, &task, d.stamp()).await.unwrap());
+    assert!(
+        b.retired_handoffs(seat, vec![(task.clone(), d.stamp())])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    recreate(&h.url).await;
+    assert_eq!(b.send(&note).await.unwrap().seq, d.seq);
+    let snapshot = publish(&b, &mut History::default()).await;
+    assert_eq!(snapshot.repos["demo"].tasks, [1]);
+    assert!(
+        !b.retired_handoffs(seat, vec![(task.clone(), d.stamp())])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn expired_deliveries_require_exact_completion_evidence() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
@@ -820,10 +933,49 @@ async fn displaced_tree_stays_displaced_across_recreation() {
             .is_empty()
     );
     assert!(
-        crate::routing::worker::live_holders(&b, &[old], &[], "demo", 1)
+        crate::routing::worker::live_holders(&b, std::slice::from_ref(&old), &[], "demo", 1)
             .await
             .unwrap()
             .is_empty()
+    );
+    // A copy interrupted before source purge and a subsequent full relabel
+    // must both preserve the displacement, even without a successor record.
+    let mut copy = old.clone();
+    copy.host = "next".into();
+    b.tree_put(&copy).await.unwrap();
+    assert!(
+        publish(&b, &mut History::default())
+            .await
+            .pending
+            .is_empty()
+    );
+    b.tree_del_of(&copy).await.unwrap();
+    b.plan_tree_relabel("test", "next", true)
+        .await
+        .unwrap()
+        .apply()
+        .await
+        .unwrap();
+    assert!(
+        publish(&b, &mut History::default())
+            .await
+            .pending
+            .is_empty()
+    );
+    let trees = b.trees_strict().await.unwrap();
+    assert_eq!(trees[0].host, "next");
+    assert!(
+        crate::routing::worker::live_holders(&b, &trees, &[], "demo", 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    copy.notes_stream = Some(created(&b.notes_tail().await.unwrap().0).unwrap());
+    copy.handoff_seq = Some(9);
+    b.tree_put(&copy).await.unwrap();
+    assert_eq!(
+        publish(&b, &mut History::default()).await.pending[0].seat,
+        copy.seat
     );
 }
 

@@ -52,6 +52,34 @@ impl<B: BusApi> Bridge<B> {
         if st.hold.held() && self.hold_check(seat, st, false).await {
             return None;
         }
+        if self.roles.reserves_work_slot(seat.config())
+            && let Some(bus) = self.bus.jetstream_hub()
+        {
+            // Validate before planning so a retired creator cannot supply
+            // a checkout to another delivery. A read error leaves it held.
+            let handoffs = st
+                .pending
+                .iter()
+                .filter(|d| matches!(d.note().kind, Kind::Assign | Kind::Sendback))
+                .filter_map(|d| Some((d.note().task()?, d.stamp())))
+                .collect();
+            match Box::pin(bus.retired_handoffs(seat.name(), handoffs)).await {
+                Ok(retired) => {
+                    for (task, stamp) in retired {
+                        tracing::warn!(seat = %seat.name(), %task, seq = stamp.seq, "retired handoff has no capacity reservation");
+                        st.pending.retain(|d| d.stamp() != stamp);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(seat = %seat.name(), "checking handoff reservations: {e}");
+                    st.busy.insert(
+                        self.plan(seat, st.pending[0].note()).target,
+                        Instant::now() + self.opts.hub_retry,
+                    );
+                    return None;
+                }
+            }
+        }
         let mut plans: Vec<turn::Plan> = st
             .pending
             .iter()

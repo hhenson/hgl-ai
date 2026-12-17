@@ -39,14 +39,13 @@ pub(super) async fn restore(bus: &Bus, stream: &str) -> Result<(Vec<Assignment>,
     let mut kept = Vec::new();
     for mut a in prior.pending {
         let origin = a.stream.unwrap_or(previous);
-        // The old inbox no longer exists. Admit only completed deliveries
-        // from that stream, and never compare its cursor with the new one.
+        // Only completion promotes a buffered delivery to an admission.
         if a.in_flight
-            && !bus
+            && bus
                 .completed_in_stream(&a.seat, &a.task, a.seq, origin)
                 .await?
         {
-            continue;
+            a.in_flight = false;
         }
         if bus
             .ended_marker(&a.seat, &a.task)
@@ -56,7 +55,6 @@ pub(super) async fn restore(bus: &Bus, stream: &str) -> Result<(Vec<Assignment>,
             continue;
         }
         // Preserve the original position across any number of replacements.
-        a.in_flight = false;
         a.stream = Some(origin);
         kept.push(a);
     }
@@ -90,8 +88,8 @@ pub(super) fn origin(origins: &capacity::Registrations, id: &str) -> Option<i128
 
 pub(super) fn tree_position(origins: &capacity::Registrations, t: &TreeRecord) -> (i128, u64) {
     (
-        origin(origins, &capacity::tree_id(t)).unwrap_or(0),
-        t.handoff_seq.or(t.seq).unwrap_or(0),
+        origin(origins, &capacity::tree_generation(t)).unwrap_or(0),
+        t.handoff_position().1.unwrap_or(0),
     )
 }
 
@@ -139,16 +137,23 @@ pub(in crate::routing) async fn registered(
         observe(&a.task, &a.seat, position);
     }
     for t in trees.iter().filter(|t| !t.review && matches(&t.task)) {
-        let seq = t.handoff_seq.or(t.seq);
+        let seq = t.handoff_position().1;
         let key = t.key();
         let id = capacity::tree_id(t);
+        let generation = capacity::tree_generation(t);
+        if origins.contains_key(&generation) {
+            continue;
+        }
         let origin = registration(
             bus,
             &t.seat,
             &t.task,
             seq,
             start,
-            previous.registrations.get(&id),
+            previous
+                .registrations
+                .get(&generation)
+                .or_else(|| previous.registrations.get(&id)),
             async {
                 match t.notes_stream {
                     Some(stream) => Ok(Some(stream)),
@@ -157,7 +162,7 @@ pub(in crate::routing) async fn registered(
             },
         )
         .await?;
-        origins.insert(id, origin.map(|s| s.to_string()));
+        origins.insert(generation, origin.map(|s| s.to_string()));
         let Some(origin) = origin else { continue };
         let position = (origin, seq.unwrap_or(0));
         observe(&t.task, &t.seat, position);
@@ -228,7 +233,7 @@ pub(in crate::routing) async fn registered(
         let current =
             *position == tree || (*winner == t.seat && newest_tree[&(&t.task, &t.seat)] == tree);
         if !current {
-            origins.insert(capacity::tree_id(t), None);
+            origins.insert(capacity::tree_generation(t), None);
         }
         current
     });
@@ -328,12 +333,24 @@ pub(super) async fn reservations(
             if !a.in_flight || done == Some(position) {
                 queued.push(Assignment {
                     in_flight: false,
+                    buffered: false,
                     ..a.clone()
                 });
                 // An admitted generation covers its predecessors, never its successors.
                 break;
             }
-            if a.seq >= first && a.seq > settled[seat] {
+            if position.0 != start || a.seq < first {
+                let stamp = hgl_ai_bus::DeliveryStamp {
+                    stream_created: position.0,
+                    seq: a.seq,
+                };
+                if a.buffered || bus.buffered_handoff(seat, task, stamp).await? {
+                    queued.push(Assignment {
+                        buffered: true,
+                        ..a.clone()
+                    });
+                }
+            } else if a.seq > settled[seat] {
                 queued.push(a.clone());
             }
         }

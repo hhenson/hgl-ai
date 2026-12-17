@@ -50,6 +50,23 @@ pub struct Snapshot {
 
 pub type Registrations = BTreeMap<String, Option<String>>;
 
+/// Admission follows the checkout across a host relabel, including the
+/// interval where both copies are visible. KV origin metadata still uses
+/// the physical tree_id below.
+pub fn tree_generation(t: &crate::TreeRecord) -> String {
+    serde_json::to_string(&(
+        "checkout",
+        &t.seat,
+        &t.task,
+        &t.created_at,
+        t.created_stream,
+        t.seq,
+        t.notes_stream,
+        t.handoff_seq,
+    ))
+    .unwrap()
+}
+
 /// Stable across heartbeat, repair and size updates. A handoff is a new admission.
 pub fn tree_id(t: &crate::TreeRecord) -> String {
     if let Some(stream) = t.notes_stream {
@@ -102,6 +119,10 @@ pub struct Assignment {
     /// the next coordinator round or a matching end.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_flight: bool,
+    /// A runnable delivery outlived its inbox. Retain the evidence past
+    /// marker expiry, without promoting it to an ownership transfer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub buffered: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]

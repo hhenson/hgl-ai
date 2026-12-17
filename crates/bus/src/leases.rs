@@ -1,5 +1,14 @@
 use super::*;
 
+fn buffered_key(seat: &Seat, task: &TaskKey, stamp: DeliveryStamp) -> String {
+    format!(
+        "{}.buffer.{}.{}",
+        ended_key(seat, task).to_ascii_lowercase(),
+        stamp.stream_created,
+        stamp.seq
+    )
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredEnd {
     #[serde(flatten)]
@@ -400,6 +409,68 @@ impl Bus {
             .end_record(format!("{}.assign", ended_key(seat, task)))
             .await?
             .map(|(r, at)| (r.record.seq, at)))
+    }
+
+    /// Leave evidence before buffering, then verify retention. A capacity
+    /// reader that sees the note disappear must already see the marker
+    /// for any delivery that became runnable.
+    pub async fn buffer_handoff(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        stamp: DeliveryStamp,
+    ) -> Result<bool> {
+        let key = buffered_key(seat, task, stamp);
+        self.advance_end_record(key, stamp.seq, Some(stamp.stream_created), None)
+            .await?;
+        self.handoff_at(seat, task, stamp.seq, stamp.stream_created)
+            .await
+    }
+
+    pub async fn buffered_handoff(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        stamp: DeliveryStamp,
+    ) -> Result<bool> {
+        Ok(self
+            .end_record(buffered_key(seat, task, stamp))
+            .await?
+            .is_some())
+    }
+
+    /// If history vanished before the coordinator ever observed a delivery,
+    /// its marker alone cannot reserve capacity. A retired delivery may run
+    /// only while the checkpoint still covers that exact position.
+    pub async fn retired_handoffs(
+        &self,
+        seat: &Seat,
+        mut handoffs: Vec<(TaskKey, DeliveryStamp)>,
+    ) -> Result<Vec<(TaskKey, DeliveryStamp)>> {
+        if handoffs.is_empty() {
+            return Ok(handoffs);
+        }
+        let (stream, first, last) = self.notes_window().await?;
+        handoffs.retain(|(_, stamp)| {
+            stream != stamp.stream_created.to_string() || !(first..=last).contains(&stamp.seq)
+        });
+        if !handoffs.is_empty()
+            && let Some(entry) = self.state_get(hgl_ai_proto::capacity::KEY).await?
+        {
+            let snapshot: hgl_ai_proto::capacity::Snapshot = serde_json::from_str(&entry.value)
+                .map_err(|e| nats("reading buffered handoff reservation", e))?;
+            let origin = snapshot.stream.parse().ok();
+            handoffs.retain(|(task, stamp)| {
+                !snapshot.pending.iter().any(|a| {
+                    a.seat == *seat
+                        && a.task.issue == task.issue
+                        && a.task.repo.eq_ignore_ascii_case(&task.repo)
+                        && a.seq == stamp.seq
+                        && a.stream.or(origin) == Some(stamp.stream_created)
+                })
+            });
+        }
+        Ok(handoffs)
     }
 
     /// Across replacement only an identified generation is evidence.
