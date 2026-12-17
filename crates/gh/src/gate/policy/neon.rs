@@ -1,12 +1,14 @@
 //! Authenticate original review receipts, including on hubs with shared intake.
 use std::collections::BTreeMap;
 
-use hgl_ai_bus::Bus;
+use hgl_ai_bus::{Bus, StreamNote};
 use hgl_ai_proto::{Family, HostRecord, Kind, ReviewReceipt, Seat, Verdict, check_head, repo_key};
 
 use super::Model;
 use crate::land::check::Seats;
 use crate::{Result, Settings};
+
+mod confirmation;
 
 fn reviewer_keys<'a>(s: &'a Settings, repo: &str) -> Option<&'a BTreeMap<String, String>> {
     s.gates.get(&repo_key(repo)).map(|g| &g.reviewer_keys)
@@ -68,7 +70,7 @@ struct Original {
     receipt: ReviewReceipt,
     binding: Option<(hgl_ai_proto::Runtime, Option<String>)>,
     assignment: Option<u64>,
-    confirmation: bool,
+    confirmation: Option<u64>,
 }
 
 /// A set sends one typed request per member. Another member's request,
@@ -78,8 +80,7 @@ async fn assignment(
     s: &Settings,
     r: &ReviewReceipt,
     seq: u64,
-    controller_key: Option<&str>,
-) -> Result<Option<u64>> {
+) -> Result<Option<StreamNote>> {
     let mut from = 1;
     let mut found = None;
     while let (notes, Some(last)) = bus
@@ -103,19 +104,11 @@ async fn assignment(
                 && n.base
                     .as_ref()
                     .is_none_or(|b| b == r.review_base.as_ref().unwrap_or(&r.main)))
-            .then_some((item.seq, n.sender == s.controller));
+            .then_some(item);
         }
         from = last + 1;
     }
-    let Some((request, controller)) = found else {
-        return Ok(None);
-    };
-    if let Some(key) = controller_key
-        && (!controller || bus.signed_note(request, &[key.to_owned()]).await?.is_none())
-    {
-        return Ok(None);
-    }
-    Ok(Some(request))
+    Ok(found)
 }
 
 fn binding(
@@ -140,7 +133,7 @@ impl VerifiedReviews {
                             receipt,
                             binding: None,
                             assignment: None,
-                            confirmation: false,
+                            confirmation: None,
                         },
                     )
                 })
@@ -173,12 +166,7 @@ impl VerifiedReviews {
                 continue;
             };
             let note = &item.note;
-            let confirmation =
-                crate::state::confirmed_review(s.owner_for(repo), &s.controller, note);
-            let confirmed = confirmation.is_some();
-            let Some(r) = confirmation
-                .or_else(|| crate::state::bound_receipt(s.owner_for(repo), note, false))
-            else {
+            let Some(r) = crate::state::bound_receipt(s.owner_for(repo), note, false) else {
                 continue;
             };
             let Some(live) = binding(&hosts, &r) else {
@@ -193,34 +181,20 @@ impl VerifiedReviews {
                 || r.reviewer.as_str() != reviewer
                 || r.verdict != Verdict::Clean
                 || crate::state::forwarded_from(item.msg_id.as_deref()).is_some()
-                || (!confirmed && !seats.accepts_review(item, &r))
-                || (!confirmed && note.receipt_identity.is_some() && note.receipt_effort != live.1)
+                || !seats.accepts_review(item, &r)
+                || ((note.receipt_identity.is_some() || note.receipt_effort.is_some())
+                    && note.receipt_effort != live.1)
             {
                 continue;
             }
             // Interim owner rule: a signed statement from the assigned
             // reviewer can predate role stamps. Never ignore a conflicting stamp.
-            let interim = confirmed || note.receipt_identity.is_none();
+            let interim = note.receipt_identity.is_none();
             let mut needs_request = interim;
-            if interim
-                && (r.evidence.trim().is_empty() || item.msg_id.as_ref() != Some(&note.msg_id()))
-            {
+            if interim && item.msg_id.as_ref() != Some(&note.msg_id()) {
                 continue;
             }
-            let mut controller_key = None;
-            if confirmed {
-                // The controller is the attester, not the reviewer. On a
-                // shared hub verify both its signature and the signature on
-                // its earlier assignment under that same publisher.
-                if !item.signed_sender() {
-                    controller_key = bus.original_signer(item).await?;
-                    if controller_key.is_none()
-                        || bus.permits_note_sender(repo, &s.controller).is_some()
-                    {
-                        continue;
-                    }
-                }
-            } else if !item.signed_sender() {
+            if !item.signed_sender() {
                 if let Some(key) = keys.and_then(|keys| keys.get(reviewer)) {
                     if bus
                         .signed_note(seq, std::slice::from_ref(key))
@@ -241,13 +215,23 @@ impl VerifiedReviews {
                     needs_request = true;
                 }
             }
+            let mut confirmation = None;
             let assignment_seq = if needs_request {
-                let Some(request) =
-                    Box::pin(assignment(bus, s, &r, seq, controller_key.as_deref())).await?
-                else {
+                let Some(request) = Box::pin(assignment(bus, s, &r, seq)).await? else {
                     continue;
                 };
-                Some(request)
+                // A completed statement stands on its own. Its proof must
+                // not depend on access to the operator's inbox or change
+                // when a later confirmation arrives.
+                if interim && r.evidence.trim().is_empty() {
+                    confirmation =
+                        Box::pin(confirmation::read(bus, s, &hosts, &request, seq, &r, main))
+                            .await?;
+                    if confirmation.is_none() {
+                        continue;
+                    }
+                }
+                Some(request.seq)
             } else {
                 None
             };
@@ -257,7 +241,7 @@ impl VerifiedReviews {
                     receipt: r,
                     binding: Some(live),
                     assignment: assignment_seq,
-                    confirmation: confirmed,
+                    confirmation,
                 },
             );
         }
@@ -276,14 +260,8 @@ impl VerifiedReviews {
             .is_some_and(|original| &original.receipt == r)
     }
 
-    /// Confirmation time is not review time. Without the reviewer's own
-    /// sequence, never use a confirmation to clear a finding after the ask.
-    pub fn cutoff(&self, seq: u64) -> u64 {
-        self.reviews
-            .get(&seq)
-            .filter(|r| r.confirmation)
-            .and_then(|r| r.assignment)
-            .unwrap_or(seq)
+    pub fn confirmation(&self, seq: u64) -> Option<u64> {
+        self.reviews.get(&seq)?.confirmation
     }
 
     pub fn eligible(

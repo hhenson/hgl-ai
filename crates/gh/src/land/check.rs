@@ -193,9 +193,6 @@ pub struct Evidence {
     /// Unparseable review records must not turn an older clean into free capacity.
     pub unread: Vec<Option<String>>,
     pub reviews: Vec<Review>,
-    // Kept out of ordinary receipts and carry. Only VerifiedReviews can
-    // authenticate a controller's confirmation of another seat's work.
-    pub(crate) confirmations: Vec<Review>,
     pub signoffs: Vec<Signed>,
     pub objections: Vec<Objection>,
 }
@@ -377,22 +374,6 @@ pub fn evidence(
     for item in notes {
         let seq = item.seq;
         let note = &item.note;
-        if let Some(r) = crate::state::confirmed_review(owner, controller, note) {
-            out.entry((repo_key(&r.repo), r.pr))
-                .or_default()
-                .confirmations
-                .push(Review {
-                    seq,
-                    reviewer: r.reviewer.to_string(),
-                    family: r.family,
-                    head: r.head,
-                    clean: true,
-                    model: r.model,
-                    waiver_reason: None,
-                    review_base: None,
-                });
-            continue;
-        }
         if let Some(r) = crate::gate::bound_receipt(owner, note, note.recipient == *controller) {
             let entry = out.entry((repo_key(&r.repo), r.pr)).or_default();
             let head = r.head.to_ascii_lowercase();
@@ -882,17 +863,17 @@ fn receipt_line<'a>(
         Some((r, source))
     };
     if let Some((r, source)) = clean(head).map(|r| (r, String::new())).or_else(carried) {
-        let record = match f.verified.as_ref().map(|v| v.cutoff(r.seq)) {
-            Some(request) if request != r.seq => {
-                format!("controller confirmation of clean review requested at seq {request} from")
-            }
-            _ => "clean receipt from".into(),
-        };
+        let confirmed = f
+            .verified
+            .as_ref()
+            .and_then(|proof| proof.confirmation(r.seq))
+            .map(|seq| format!("controller confirmation seq {seq} of "))
+            .unwrap_or_default();
         let line = Line::new(
             2,
             Status::Holds,
             format!(
-                "{}{record} {} ({}) seq {}; excluded families {}",
+                "{}{confirmed}clean receipt from {} ({}) seq {}; excluded families {}",
                 source,
                 r.reviewer,
                 r.family,
@@ -1078,12 +1059,7 @@ fn findings_line(
     }
     if !open.is_empty() {
         let since = match clean {
-            Some(c) => match f.verified.as_ref().map(|v| v.cutoff(c.seq)) {
-                Some(request) if request != c.seq => {
-                    format!("after the confirmed review's assignment seq {request}")
-                }
-                _ => format!("newer than the clean receipt seq {}", c.seq),
-            },
+            Some(c) => format!("newer than the clean receipt seq {}", c.seq),
             None => "and no clean receipt after them".into(),
         };
         fails.insert(
@@ -1821,11 +1797,7 @@ impl<F: Forge> Gather<'_, F> {
         let exempt = matches!(scope, FactsScope::Land) && !rest.needs_receipt(self.rules.receipt);
         let needs_cutoff = head.as_ref().is_some_and(|head| {
             evidence.objections.iter().any(|o| o.head == *head)
-                && evidence
-                    .reviews
-                    .iter()
-                    .chain(&evidence.confirmations)
-                    .any(|r| r.head == *head && r.clean)
+                && evidence.reviews.iter().any(|r| r.head == *head && r.clean)
         });
         let mut simple = false;
         let mut verified = None;
@@ -1835,9 +1807,6 @@ impl<F: Forge> Gather<'_, F> {
             Ok(p) => {
                 match crate::authors::authors_or_branch_tasks(self.bus, repo, pr, &p.branch).await {
                     Ok(bound) => {
-                        if policy::gpt(&bound.families) {
-                            evidence.reviews.append(&mut evidence.confirmations);
-                        }
                         evidence
                             .reviews
                             .retain(|r| !r.clean || !bound.seats.contains(&r.reviewer));

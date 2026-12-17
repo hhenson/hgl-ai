@@ -479,11 +479,10 @@ In practice:
     for findings and clean verdicts.
     Under the interim rule in #2335, an assigned reviewer's signed PROTO-19
     statement may predate role and effort stamps. A conflicting stamp fails.
-    A controller can also confirm completion in its own review inbox with
-    a signed PROTO-19 receipt naming the assigned reviewer and exact head
-    and main. On shared intake the same controller publisher must have
-    signed the typed request. A confirmation cannot clear findings that
-    arrived after the request. A Land ask alone grants no review credit.
+    The controller-to-operator handoff can confirm completion against the
+    original typed assignment and signed verdict for that member, head and
+    main. Verify both controller signatures on shared intake. The original
+    verdict sequence still orders findings. A Land ask grants no review credit.
   - Claude or Kimi code needs an independent family, including on compiler.
 - **Wide review (hgl-ai#2167).** The coordinator counts Sol-only landings in
   `review.sol-only.<repo>`. The Land ask or merge dispatch records the selected

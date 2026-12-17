@@ -326,52 +326,7 @@ pub(crate) fn bound_receipt(
     bind_receipt(owner, note, task_optional, parse_receipt(&note.body)?).ok()
 }
 
-/// An interim confirmation uses the existing review body. The controller
-/// attests to the named reviewer's work, never to its own review or a sign-off.
-/// This only checks the envelope. Selection authenticates the retained source
-/// and checks the preceding assignment before granting any authority.
-pub(crate) fn confirmed_review(
-    owner: &str,
-    controller: &Seat,
-    note: &Note,
-) -> Option<ReviewReceipt> {
-    if note.kind != Kind::Receipt
-        || note.sender != *controller
-        || note.recipient != *controller
-        || note
-            .receipt_identity
-            .as_ref()
-            .is_some_and(|(role, _, _)| *role != Role::Controller)
-        || note.receipt_effort.is_some()
-    {
-        return None;
-    }
-    let r = parse_receipt(&note.body)?;
-    if r.reviewer == *controller
-        || r.reviewer.is_reserved()
-        || r.kind != ReceiptKind::Review
-        || r.verdict != Verdict::Clean
-        || r.review_base.is_some()
-        || r.evidence.trim().is_empty()
-    {
-        return None;
-    }
-    bind_scope(owner, note, false, r).ok()
-}
-
 fn bind_receipt(
-    owner: &str,
-    note: &Note,
-    task_optional: bool,
-    receipt: ReviewReceipt,
-) -> Result<ReviewReceipt> {
-    if receipt.reviewer != note.sender {
-        return Err(invalid("receipt reviewer does not match sender"));
-    }
-    bind_scope(owner, note, task_optional, receipt)
-}
-
-fn bind_scope(
     owner: &str,
     note: &Note,
     task_optional: bool,
@@ -390,11 +345,12 @@ fn bind_scope(
         .map(|r| receipt_repo(owner, r))
         .transpose()?;
     // Direct controller receipts may leave the PR and repo in their body.
-    ((receipt.kind == ReceiptKind::Review
-        || (!receipt.reviewer.is_reserved()
-            && note.repo.is_some()
-            && note.issue == receipt.pr
-            && receipt.verdict == Verdict::Clean))
+    (receipt.reviewer == note.sender
+        && (receipt.kind == ReceiptKind::Review
+            || (!receipt.reviewer.is_reserved()
+                && note.repo.is_some()
+                && note.issue == receipt.pr
+                && receipt.verdict == Verdict::Clean))
         && repo.map_or(task_optional, |r| r == receipt.repo)
         && (receipt.pr == note.issue || (task_optional && note.issue == 0))
         && receipt.pr != 0

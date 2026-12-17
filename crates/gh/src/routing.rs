@@ -43,14 +43,6 @@ const MAX_MERGE_ONLY_COMMITS: usize = 64;
 /// (hgl-ai#1769); a receipt may name any of them.
 pub fn redirect(g: &Github, note: &mut Note, review_tasks: &[TaskKey]) -> Result<()> {
     let to_controller = note.recipient.as_str() == g.controller;
-    if to_controller
-        && review_tasks.is_empty()
-        && state::confirmed_review(&g.owner, &note.recipient, note).is_some()
-    {
-        // A controller confirmation stays in its original inbox. It cannot
-        // start a reviewer turn or be forwarded as the reviewer's own note.
-        return Ok(());
-    }
     let ready_coordinator = if note.kind == Kind::Ready
         && note
             .repo
@@ -2696,7 +2688,8 @@ fn check_incoming_receipt(settings: &Settings, item: &StreamNote) -> Result<()> 
 
 /// Park a routed Ready when a pre-check rule list is installed.
 async fn screen_review(bus: &Bus, source: &Note, action: &Action) -> Result<Option<u64>> {
-    // Only the original Ready can be screened against its standing comment.
+    // A final is triggered by a reviewer receipt. Only the original Ready
+    // can be screened against its implementor's standing Ready comment.
     if source.kind != Kind::Ready {
         return Ok(None);
     }

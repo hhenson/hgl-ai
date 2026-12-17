@@ -412,8 +412,7 @@ impl<'a> Reviews<'a> {
                     .verified
                     .is_some_and(|proof| proof.eligible(head, seq, reviewer, family, model, base)))
         {
-            let cutoff = self.verified.map_or(seq, |proof| proof.cutoff(seq));
-            r.clean = r.clean.max(Some((cutoff, index)));
+            r.clean = r.clean.max(Some((seq, index)));
             r.other_model |= Model::parse(family, model) != Some(Model::Sol);
         }
     }

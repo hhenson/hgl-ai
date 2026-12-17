@@ -86,33 +86,28 @@ pub struct NotePublishers {
 #[cfg(feature = "test-util")]
 pub async fn publish_review_fixture(
     bus: &hgl_ai_bus::Bus,
-    task: Option<TaskFile>,
-    publisher: &hgl_ai_proto::SeatRecord,
+    task: TaskFile,
+    reviewer: &hgl_ai_proto::SeatRecord,
     controller: Seat,
     draft: Draft,
 ) -> Result<Sent, String> {
-    assert_eq!(draft.kind, Kind::Receipt);
-    if let Some(t) = &task {
-        assert!(t.review && t.seat == publisher.seat);
-    } else {
-        assert_eq!(publisher.seat, controller);
-    }
+    assert!(task.review && task.seat == reviewer.seat && draft.kind == Kind::Receipt);
     TurnContext {
-        seat: publisher.seat.clone(),
-        task,
+        seat: reviewer.seat.clone(),
+        task: Some(task),
         set: Vec::new(),
         checkout: PathBuf::new(),
         git: Git::default(),
         owner: String::new(),
         repo_owners: Default::default(),
-        family: publisher.family.as_str().into(),
-        model: publisher.model.clone(),
-        runtime: publisher.runtime.as_str().into(),
-        effort: publisher.effort.clone(),
+        family: reviewer.family.as_str().into(),
+        model: reviewer.model.clone(),
+        runtime: reviewer.runtime.as_str().into(),
+        effort: reviewer.effort.clone(),
         controller,
         ready_destination: None,
         coord: None,
-        role: publisher.role,
+        role: reviewer.role,
         land_check: None,
         handed_on: AtomicBool::default(),
         ready_sent: Mutex::default(),
