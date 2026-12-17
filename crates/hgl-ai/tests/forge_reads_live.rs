@@ -289,6 +289,15 @@ struct Fleet {
 }
 
 impl Fleet {
+    async fn bus(&self) -> Bus {
+        Bus::connect_with(
+            &self.hub_url,
+            hgl_ai_bus::parse_credential(&self.hub_token).unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
     async fn start() -> Option<Fleet> {
         hgl_ai_test_hub::nats_server(true)?;
         let Some(bin) = forgejo_bin() else {
@@ -297,10 +306,21 @@ impl Fleet {
         };
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let root = dir.path();
-        let hub_token = format!("forge{}", std::process::id());
-        let hub = hgl_ai_test_hub::HubOptions::flags()
+        use hgl_ai_install::{
+            nats::{Auth, render_conf},
+            users::{Registry, Role},
+        };
+        let mut users = Registry::default();
+        let hub_token = users.issue("admin", Role::Admin, false).unwrap();
+        std::fs::create_dir_all(root.join("hub/store")).unwrap();
+        let conf = render_conf(
+            "127.0.0.1",
+            0,
+            &root.join("hub/store"),
+            &Auth::Users(&users),
+        );
+        let hub = hgl_ai_test_hub::HubOptions::conf(conf)
             .dir(root.join("hub"))
-            .auth_token(&hub_token)
             .log_file(root.join("nats.log"))
             .start();
         let forge_dir = root.join("forge");
@@ -483,9 +503,7 @@ async fn each_forge_profile_reads_with_its_own_token_and_github_is_asked_only_fo
         "the GitHub repository was read through gh"
     );
     fleet.check_launches(&launches);
-    let bus = Bus::connect_url(&fleet.hub_url, Some(fleet.hub_token.clone()))
-        .await
-        .unwrap();
+    let bus = fleet.bus().await;
     let prs = bus.state_get("prs").await.unwrap().unwrap().value;
     let row = |repo: &str, number: &str| {
         prs.lines().any(|l| {

@@ -102,6 +102,8 @@ impl Rig {
         let g = s.gates.entry(repo.into()).or_default();
         g.reviewer_keys
             .insert(ASTRA.0.into(), b.nkey_public().unwrap());
+        g.reviewer_keys
+            .insert(SOL.0.into(), seat.nkey_public().unwrap());
         g.lander_serves = true;
         g.verdicts = vec!["linux".into()];
         let recipe = format!("repo = '{repo}'\n[[step]]\nname = 'test'\nrun = 'true'\n");
@@ -157,7 +159,7 @@ impl Rig {
         receipt.family = hgl_ai_proto::Family::Gpt;
         receipt.model = model.into();
         receipt.head = head.into();
-        receipt.main = self.fx.repos.base.clone();
+        receipt.main = self.fx.repos.main();
         let mut note = Note::new(
             receipt.reviewer.clone(),
             self.s.controller.clone(),
@@ -167,12 +169,12 @@ impl Rig {
         note.repo = Some(self.fx.repo.into());
         note.issue = pr;
         note.head = Some(head.into());
+        note.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
         if seat == ASTRA.0 {
-            note.receipt_identity =
-                Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
             note.receipt_effort = Some("high".into());
         }
-        self.b.send(&note).await.unwrap();
+        let publisher = if seat == ASTRA.0 { &self.b } else { &self.seat };
+        publisher.send(&note).await.unwrap();
     }
 
     async fn ask(&self) {
@@ -337,16 +339,15 @@ impl Rig {
 }
 
 #[tokio::test]
-async fn complex_gpt_ask_requires_an_astra_final_after_sol_on_this_head() {
+async fn complex_gpt_ask_accepts_verified_sol_alone_at_this_head() {
     let mut r = Rig::new().await;
     r.s.gates.get_mut("alpha").unwrap().small_lines = 0;
-    r.review(&r.head, SOL).await;
     r.review(&r.fx.repos.base, ASTRA).await;
     r.ask().await;
     r.round().await;
     assert_eq!(r.fx.repos.main(), r.fx.repos.base);
-    assert!(r.notices().await[0].contains("Astra final"));
-    r.review(&r.head, ASTRA).await;
+    assert!(r.notices().await[0].contains("verified independent review"));
+    r.review(&r.head, SOL).await;
     r.round().await;
     r.assert_once().await;
 }
@@ -685,6 +686,7 @@ async fn service_waits_for_the_new_tree_after_main_advances() {
     r.ask().await;
     r.receipt(&r.head).await;
     let main = r.fx.repos.advance_main();
+    r.review(&r.head, SOL).await;
     r.round().await;
     assert_eq!(r.records().await[0]["state"], "waiting");
     assert!(recovery_pending(&r.lander, &r.s, r.fx.repo).await.unwrap());

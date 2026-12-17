@@ -16,6 +16,7 @@ async fn direct_before_ack() -> (Rig, String) {
     ));
     assert!(intent(&r).await.service_ask.is_none());
     let main = r.fx.repos.main();
+    r.review(&r.head, SOL).await;
     r.verdict(&main, "pass").await;
     r.ask().await;
     (r, main)
@@ -834,13 +835,17 @@ async fn staging_alone_leaves_the_ask_waiting_without_fencing_a_peer() {
             &format!("{main}:refs/heads/main"),
         ],
     );
+    r.review(&r.head, SOL).await;
+    r.round().await;
+    assert_eq!(r.records().await[0]["state"], "waiting");
     queue_peer(&mut r, &main).await;
     r.round().await;
     r.round().await;
     let records = r.records().await;
     let old = records.iter().find(|v| v["pr"] == 7).unwrap();
     assert_eq!(old["active"], false, "{old}");
-    assert_eq!(old["state"], "waiting");
+    // The peer advanced main again. The original full review is now stale.
+    assert_eq!(old["state"], "refused", "{old}");
     assert_eq!(posts(&r), 0);
     assert_landed_once(&r.fx, 8, &main);
     assert_eq!(repos.landings(), before_peer + 1);

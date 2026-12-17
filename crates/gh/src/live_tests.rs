@@ -88,6 +88,37 @@ pub(super) async fn bus(h: &Hub) -> Bus {
     b
 }
 
+async fn review_hub() -> (Hub, Bus) {
+    use hgl_ai_install::{
+        nats::Auth,
+        users::{Registry, Role},
+    };
+    let mut users = Registry::default();
+    let admin = users.issue("admin", Role::Admin, false).unwrap();
+    let h = hub_with_auth(&Auth::Users(&users)).unwrap();
+    let b = Bus::connect_with(&h.url, hgl_ai_bus::parse_credential(&admin).unwrap())
+        .await
+        .unwrap();
+    b.provision().await.unwrap();
+    (h, b)
+}
+
+async fn assign_review(b: &Bus, s: &crate::Settings, receipt: &Note) {
+    let mut request = Note::new(
+        s.controller.clone(),
+        receipt.sender.clone(),
+        Kind::Review,
+        "Review",
+    );
+    request.repo.clone_from(&receipt.repo);
+    request.issue = receipt.issue;
+    request.head.clone_from(&receipt.head);
+    crate::routing::stamp_review(b, s, &mut request)
+        .await
+        .unwrap();
+    b.send(&request).await.unwrap();
+}
+
 /// Ordinary test hubs have no configured sender keys. Advertise the live
 /// identities used by the receipt checks there.
 pub(super) async fn review_host(bus: &Bus, seats: &[(&str, &str, &str, &str)]) {

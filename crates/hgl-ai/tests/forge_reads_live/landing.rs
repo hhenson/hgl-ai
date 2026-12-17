@@ -268,9 +268,7 @@ off_host_dir = "{}"
             .as_u64()
             .unwrap();
         let head = pull["head"]["sha"].as_str().unwrap().to_owned();
-        let bus = Bus::connect_url(&fleet.hub_url, Some(fleet.hub_token.clone()))
-            .await
-            .unwrap();
+        let bus = fleet.bus().await;
         bus.state_put(
             &format!("authors.{REPO}.{pr}"),
             &format!("task {task}\nfamily gpt\n"),
@@ -502,6 +500,22 @@ off_host_dir = "{}"
     }
 
     async fn receipt(&self) {
+        let mut request = Note::new(
+            Seat::new("controller").unwrap(),
+            Seat::new("r1").unwrap(),
+            Kind::Review,
+            "Review this pull request",
+        );
+        request.repo = Some(REPO.into());
+        request.issue = self.pr;
+        request.head = Some(self.head.clone());
+        request.review = Some(hgl_ai_proto::ReviewStamp {
+            round: 1,
+            earlier: None,
+            findings: Vec::new(),
+            set: None,
+        });
+        self.bus.send(&request).await.unwrap();
         self.review("gpt", "gpt-6.2-sol").await;
     }
 
@@ -565,14 +579,11 @@ async fn protected_standard_gpt_landing_needs_a_first_review_even_with_passing_b
     };
     let d = Drill::start(fleet).await;
     d.passing_builds().await;
-    refused(
-        d.land(),
-        "need a clean Neon or fallback Sol review at this head",
-    );
+    refused(d.land(), "need a verified independent review at this head");
     d.review("claude", "claude-opus-5-5").await;
     refused(
         d.helper(),
-        "need a clean Neon or fallback Sol review at this head",
+        "need a verified independent review at this head",
     );
     assert_eq!(d.main().await, d.base);
     assert!(d.bus.state_get("landed.log").await.unwrap().is_none());

@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::{Family, HostRecord, Seat, Verdict, check_head, repo_key};
+use hgl_ai_proto::{Family, HostRecord, Kind, ReviewReceipt, Seat, Verdict, check_head, repo_key};
 
 use super::Model;
 use crate::land::check::Seats;
@@ -17,40 +17,117 @@ fn reviewer_keys<'a>(s: &'a Settings, repo: &str) -> Option<&'a BTreeMap<String,
 pub(crate) struct StageReviewers<'a> {
     pub hosts: &'a [HostRecord],
     pub bus: Option<&'a Bus>,
-    pub settings: &'a Settings,
     pub repo: &'a str,
 }
 
 impl StageReviewers<'_> {
-    pub fn eligible(&self, model: Model, seat: &Seat) -> bool {
+    fn available(&self, seat: &Seat) -> bool {
         !HostRecord::sleeping_seat(self.hosts, seat)
-            && model.serves_stage(self.hosts, seat)
             && self
                 .bus
                 .and_then(|bus| bus.permits_note_sender(self.repo, seat))
-                .unwrap_or_else(|| {
-                    model == Model::Sol
-                        || reviewer_keys(self.settings, self.repo)
-                            .is_some_and(|keys| keys.contains_key(seat.as_str()))
-                })
+                != Some(false)
     }
 
-    pub fn first(&self, seat: &Seat) -> bool {
-        self.eligible(Model::Neon, seat) || self.eligible(Model::Sol, seat)
+    pub fn eligible(&self, model: Model, seat: &Seat) -> bool {
+        self.assigned(seat) && model.serves(self.hosts, seat)
     }
+
+    // A manual assignment can use a reviewer outside the automatic preferences.
+    pub fn assigned(&self, seat: &Seat) -> bool {
+        self.available(seat) && reviewer(self.hosts, seat).is_some()
+    }
+}
+
+/// All live advertisements must describe the same reviewer binding.
+fn reviewer<'a>(hosts: &'a [HostRecord], seat: &Seat) -> Option<&'a hgl_ai_proto::SeatRecord> {
+    let mut records = hosts
+        .iter()
+        .flat_map(|h| &h.seats)
+        .filter(|s| &s.seat == seat);
+    let first = records.next()?;
+    (first.role == hgl_ai_proto::Role::Reviewer
+        && !first.model.trim().is_empty()
+        && (Model::receipt(first.family, &first.model) != Some(Model::Neon)
+            || first.runtime == hgl_ai_proto::Runtime::Agy)
+        && records.all(|s| {
+            s.role == first.role
+                && s.family == first.family
+                && s.model == first.model
+                && s.effort == first.effort
+                && s.runtime == first.runtime
+        }))
+    .then_some(first)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct VerifiedReviews {
-    // Never authorize a routed copy with a different delta base.
-    reviews: BTreeMap<u64, hgl_ai_proto::ReviewReceipt>,
+    reviews: BTreeMap<u64, Original>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct Original {
+    receipt: ReviewReceipt,
+    effort: Option<String>,
+    assignment: Option<u64>,
+}
+
+/// A set sends one typed request per member. Another member's request,
+/// a superseded assignment or a request after the original cannot bind it.
+async fn assignment(bus: &Bus, s: &Settings, r: &ReviewReceipt, seq: u64) -> Result<Option<u64>> {
+    let mut from = 1;
+    let mut found = None;
+    while let (notes, Some(last)) = bus
+        .read_page(std::slice::from_ref(&r.reviewer), from, 512)
+        .await?
+    {
+        for item in notes {
+            let n = &item.note;
+            if n.kind != Kind::Review
+                || (n.sender != s.controller && n.sender != s.coord_seat)
+                || n.recipient != r.reviewer
+                || n.issue != r.pr
+                || n.repo.as_deref() != Some(&r.repo)
+            {
+                continue;
+            }
+            // Note validation also checks set membership at the envelope head.
+            found = (item.seq < seq
+                && n.head.as_ref() == Some(&r.head)
+                && n.review.is_some()
+                && n.base
+                    .as_ref()
+                    .is_none_or(|b| b == r.review_base.as_ref().unwrap_or(&r.main)))
+            .then_some(item.seq);
+        }
+        from = last + 1;
+    }
+    Ok(found)
+}
+
+fn serves(hosts: &[HostRecord], r: &ReviewReceipt, effort: Option<&str>) -> bool {
+    reviewer(hosts, &r.reviewer).is_some_and(|s| {
+        s.family == r.family && s.model == r.model && s.effort.as_deref() == effort
+    })
 }
 
 impl VerifiedReviews {
     #[cfg(test)]
-    pub fn fixture(reviews: impl IntoIterator<Item = (u64, hgl_ai_proto::ReviewReceipt)>) -> Self {
+    pub fn fixture(reviews: impl IntoIterator<Item = (u64, ReviewReceipt)>) -> Self {
         Self {
-            reviews: reviews.into_iter().collect(),
+            reviews: reviews
+                .into_iter()
+                .map(|(seq, receipt)| {
+                    (
+                        seq,
+                        Original {
+                            receipt,
+                            effort: None,
+                            assignment: None,
+                        },
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -59,19 +136,19 @@ impl VerifiedReviews {
         s: &Settings,
         repo: &str,
         pr: u64,
-        head: &str,
+        (head, main): (&str, &str),
         candidates: impl Iterator<Item = (u64, &'a str)> + Send,
     ) -> Result<Option<Self>> {
         let mut candidates = candidates.peekable();
-        if check_head(head).is_err() || candidates.peek().is_none() {
+        if check_head(head).is_err() || check_head(main).is_err() || candidates.peek().is_none() {
             return Ok(None);
         }
         let hosts = bus.dispatch_hosts(chrono::Utc::now()).await?;
         let seats = Seats::from_hosts(&hosts);
         let keys = reviewer_keys(s, repo);
-        let mut reviews = BTreeMap::new();
+        let mut proof = Self::default();
         for (seq, reviewer) in candidates {
-            if seq == 0 || reviews.contains_key(&seq) {
+            if seq == 0 || proof.reviews.contains_key(&seq) {
                 continue;
             }
             let (notes, _) = bus.read_page(&s.review_inboxes(), seq, 1).await?;
@@ -79,75 +156,72 @@ impl VerifiedReviews {
                 continue;
             };
             let note = &item.note;
-            let Some(r) = crate::state::bound_receipt(
-                s.owner_for(repo),
-                note,
-                note.recipient == s.controller,
-            ) else {
+            let Some(r) = crate::state::bound_receipt(s.owner_for(repo), note, false) else {
                 continue;
             };
+            // The caller checks delta ancestry against actual main. A full
+            // review must name that main directly.
             if r.repo != repo
                 || r.pr != pr
                 || r.head != head
+                || (r.review_base.is_none() && r.main != main)
                 || r.reviewer.as_str() != reviewer
                 || r.verdict != Verdict::Clean
+                || crate::state::forwarded_from(item.msg_id.as_deref()).is_some()
                 || note.receipt_identity.is_none()
                 || !seats.accepts_review(item, &r)
-                || !seats.live_reviewer(&r)
+                || !serves(&hosts, &r, note.receipt_effort.as_deref())
             {
                 continue;
             }
-            let Some(model @ (Model::Neon | Model::Astra)) = Model::receipt(r.family, &r.model)
-            else {
-                continue;
-            };
-            if !model.serves_stage(&hosts, &r.reviewer)
-                || (model == Model::Astra
-                    && !matches!(note.receipt_effort.as_deref(), Some("high" | "xhigh")))
-            {
-                continue;
-            }
+            let mut assignment_seq = None;
             if !item.signed_sender() {
-                let Some(key) = keys.and_then(|keys| keys.get(reviewer)) else {
-                    continue;
-                };
-                if bus
-                    .signed_note(seq, std::slice::from_ref(key))
-                    .await?
-                    .as_ref()
-                    != Some(note)
-                {
-                    continue;
+                if let Some(key) = keys.and_then(|keys| keys.get(reviewer)) {
+                    if bus
+                        .signed_note(seq, std::slice::from_ref(key))
+                        .await?
+                        .as_ref()
+                        != Some(note)
+                    {
+                        continue;
+                    }
+                } else {
+                    // Shared intake trusts the bridge's technical role stamp
+                    // only for the retained, assigned original.
+                    if bus.permits_note_sender(repo, &r.reviewer).is_some()
+                        || item.msg_id.as_deref() != Some(&note.msg_id())
+                        || bus.original_signer(item).await?.is_none()
+                    {
+                        continue;
+                    }
+                    let Some(request) = Box::pin(assignment(bus, s, &r, seq)).await? else {
+                        continue;
+                    };
+                    assignment_seq = Some(request);
                 }
             }
-            reviews.insert(seq, r);
+            proof.reviews.insert(
+                seq,
+                Original {
+                    receipt: r,
+                    effort: note.receipt_effort.clone(),
+                    assignment: assignment_seq,
+                },
+            );
         }
-        Ok((!reviews.is_empty()).then_some(Self { reviews }))
+        Ok((!proof.reviews.is_empty()).then_some(proof))
     }
 
-    /// The signed originals are pinned by the Notes window. Their live
-    /// reviewer assignments can still change independently.
-    pub(crate) fn served_by(&self, hosts: &[hgl_ai_proto::HostRecord]) -> bool {
-        let seats = Seats::from_hosts(hosts);
-        self.reviews.values().all(|r| {
-            seats.live_reviewer(r)
-                && Model::receipt(r.family, &r.model)
-                    .is_some_and(|m| m.serves_stage(hosts, &r.reviewer))
-        })
+    pub(crate) fn served_by(&self, hosts: &[HostRecord]) -> bool {
+        self.reviews
+            .values()
+            .all(|original| serves(hosts, &original.receipt, original.effort.as_deref()))
     }
 
-    pub fn stage(
-        &self,
-        seq: u64,
-        seat: &hgl_ai_proto::Seat,
-        model: Model,
-        base: Option<&String>,
-    ) -> bool {
-        self.reviews.get(&seq).is_some_and(|r| {
-            &r.reviewer == seat
-                && Model::receipt(r.family, &r.model) == Some(model)
-                && r.review_base.as_ref() == base
-        })
+    pub fn matches(&self, seq: u64, r: &ReviewReceipt) -> bool {
+        self.reviews
+            .get(&seq)
+            .is_some_and(|original| &original.receipt == r)
     }
 
     pub fn eligible(
@@ -159,8 +233,10 @@ impl VerifiedReviews {
         model: &str,
         base: Option<&str>,
     ) -> bool {
-        self.reviews.get(&seq).is_some_and(|r| {
+        self.reviews.get(&seq).is_some_and(|original| {
+            let r = &original.receipt;
             r.head == head
+                && r.verdict == Verdict::Clean
                 && r.reviewer.as_str() == reviewer
                 && r.family == family
                 && r.model == model

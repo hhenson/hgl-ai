@@ -205,12 +205,11 @@ In practice:
   supports the remote exception of not needing a full test run. This should be documented as a
   balancing act to reduce wasted builds a local build is faster than remote, if the balance were
   the other way we would wait for the remote build instead.", hgl-ai#342).
-- **ROLE-11 — Review at landing (hgl-ai#2167).** For GPT-only work, request an independent
-  AGY Neon review at each head. Use Sol as the GPT-only fallback. Only complex
-  work reviewed solely by Sol requires a later clean high-effort Astra final
-  from another reviewer at that head. Standard and simple work need no final.
-  The same rule applies to compiler PRs. A new first-round finding requires
-  a fresh clean first review. A second-family recommendation is advisory.
+- **ROLE-11 — Review at landing (hgl-ai#2335).** For GPT-only work, require
+  a verified clean review by an independent reviewer at the exact head.
+  The recorded model does not require another round, including on compiler
+  PRs. Later findings block until answered by an eligible clean review.
+  A second-family recommendation is advisory.
   Other work, including mixed-family work, requires a clean receipt from a family
   outside the authors' families at that head or by the carry rules below.
   The bridges record authors' families in `HGL_TREES`. Both gates exclude every
@@ -437,9 +436,8 @@ In practice:
   named in the receipt, and does not hold the pull request. After round 2 a P2
   outside the fix's diff is a follow-up issue by rule. A fix that goes beyond the
   findings is said so in the receipt and what it added is reviewed in full. A
-  reviewer new to the pull request is in round 1 whenever asked. When ROLE-11 calls for a final,
-  Astra follows clean Sol. The receipt
-  binds the new exact head (ROLE-9); ROLE-10, ROLE-11 and ROLE-20 stay in force.
+  reviewer new to the pull request is in round 1 whenever asked. The receipt
+  binds the new exact head (ROLE-9). ROLE-10, ROLE-11 and ROLE-20 stay in force.
   Code carries it: every `review` request (the pool's or `hgl-ai note send --kind
   review`) is stamped at send with the round (1, or one more than the heads this
   reviewer has reviewed there; a merge-only review is not a round), the full earlier
@@ -472,12 +470,13 @@ In practice:
   - Code written by Gemini Neon or Hydrogen seats (including the C++ runtime, the
     compiler repository, Core and the plugin): reviewed by GPT.
   - GPT-written code goes to AGY Neon first, with Sol as fallback.
-    Manual and automatic pools follow ROLE-11. Neither a second first review
-    nor a per-PR grant is required. Verify original Neon and required Astra
-    receipts against authenticated intake or trusted public signing keys by
-    seat in `[github.gate.<repo>.reviewer_keys]` on shared hubs. Check live
-    reviewer roles and models at dispatch. A required Astra final needs
-    high or xhigh effort on both the signed receipt and the live seat.
+    Verify the retained original against authenticated intake or the configured
+    reviewer key. On shared intake without a pin, verify its signature and
+    bridge stamp against the preceding typed Review from the controller or
+    coordinator for that reviewer, repository, PR member and full head.
+    Check the current main or a landed delta base and the recorded Reviewer
+    role, family, model and effort at dispatch. Use the original sequence
+    for findings and clean verdicts.
   - Claude or Kimi code needs an independent family, including on compiler.
 - **Wide review (hgl-ai#2167).** The coordinator counts Sol-only landings in
   `review.sol-only.<repo>`. The Land ask or merge dispatch records the selected

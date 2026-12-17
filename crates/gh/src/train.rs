@@ -3055,7 +3055,7 @@ pub async fn request_review<G: crate::exec::Gh>(
             "train head changed before review request".into(),
         ));
     }
-    use crate::gate::policy::{self, Model};
+    use crate::gate::policy;
     let plan = if let Some(p) = &snapshot.train.pending {
         if p.op != Operation::Review
             || p.pr != car.pr
@@ -3088,31 +3088,23 @@ pub async fn request_review<G: crate::exec::Gh>(
         let reviewers = policy::StageReviewers {
             hosts: &hosts,
             bus: Some(bus),
-            settings,
             repo,
         };
         let receipts = crate::gate::receipts_on_main(gh, settings, bus, repo, car.pr).await?;
-        // Coordinator routing and the train share review requests. Do not
-        // start another review tree for a request or authenticated receipt
-        // already recorded at this head.
         let mut from = 1;
-        let sol = |r: &crate::gate::SeenReceipt| {
-            Model::parse(r.receipt.family, &r.receipt.model) == Some(Model::Sol)
-        };
-        let verified = if gpt {
+        let verified = if gpt
+            && crate::gate::clean_at_head(&receipts, &car.head)
+                .next()
+                .is_some()
+        {
+            let main = crate::gate::main_head(gh, settings, repo).await?;
             Box::pin(policy::VerifiedReviews::read(
                 bus,
                 settings,
                 repo,
                 car.pr,
-                &car.head,
-                receipts
-                    .iter()
-                    .filter(|r| {
-                        r.receipt.head == car.head
-                            && r.receipt.family == hgl_ai_proto::Family::Gemini
-                    })
-                    .map(|r| (r.source_seq, r.sender.as_str())),
+                (&car.head, &main),
+                crate::gate::clean_at_head(&receipts, &car.head),
             ))
             .await?
         } else {
@@ -3122,15 +3114,9 @@ pub async fn request_review<G: crate::exec::Gh>(
             r.receipt.head == car.head
                 && independent(&r.receipt.reviewer)
                 && (!gpt
-                    || sol(r)
-                    || verified.as_ref().is_some_and(|v| {
-                        v.stage(
-                            r.source_seq,
-                            &r.receipt.reviewer,
-                            Model::Neon,
-                            r.receipt.review_base.as_ref(),
-                        )
-                    }))
+                    || verified
+                        .as_ref()
+                        .is_some_and(|v| v.matches(r.source_seq, &r.receipt)))
                 && r.sender == r.receipt.reviewer.as_str()
                 && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
         });
@@ -3143,7 +3129,7 @@ pub async fn request_review<G: crate::exec::Gh>(
                     && n.head.as_deref() == Some(car.head.as_str())
                     && ((n.kind == Kind::Review
                         && independent(&n.recipient)
-                        && (!gpt || reviewers.first(&n.recipient))
+                        && (!gpt || reviewers.assigned(&n.recipient))
                         && (n.sender == settings.controller || n.sender == settings.coord_seat))
                         || (n.kind == Kind::Note
                             && n.sender == settings.controller
@@ -3171,12 +3157,12 @@ pub async fn request_review<G: crate::exec::Gh>(
         });
         let (recipient, kind, body) = if gpt {
             // Prior receipts cannot rank the current pool. Leave tier, capacity,
-            // independence and publisher checks to a fresh selection at this head.
+            // independence and availability checks to a fresh selection at this head.
             (
                 settings.controller.clone(),
                 Kind::Note,
                 format!(
-                    "[{}] Review handoff: {repo}#{} at {}\n\nSelect an eligible first reviewer for a full review at the new head. Prefer AGY Neon, with Sol as fallback. Verify publisher trust for Neon and any required high-effort Astra final on complex Sol-only work.\n",
+                    "[{}] Review handoff: {repo}#{} at {}\n\nSelect an eligible first reviewer for a full review at the new head. Prefer AGY Neon, with Sol as fallback.\n",
                     settings.controller_runtime, car.pr, car.head
                 ),
             )

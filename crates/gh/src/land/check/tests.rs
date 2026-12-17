@@ -267,10 +267,9 @@ fn a_gpt_waiver_is_reported_only_when_item_two_is_missing_and_never_counts() {
     f.evidence.reviews[0].head.clone_from(&c.head);
     assert_eq!(line(&alone(&f), 2), line(&baseline, 2));
     f.evidence.reviews[0].clean = false;
-    // A later Sol finding also invalidates the Sol stage.
     assert_eq!(
         line(&alone(&f), 2).record,
-        "need a clean Neon or fallback Sol review at this head"
+        "need a verified independent review at this head"
     );
 }
 
@@ -1960,7 +1959,7 @@ fn gate_and_land_agree_on_the_same_evidence() {
 }
 
 #[test]
-fn compiler_needs_a_final_only_for_complex_gpt_with_sol_alone() {
+fn compiler_accepts_each_verified_review_without_a_model_specific_final() {
     let r = recorded();
     let mut f = facts(&r, case(&r, "hgl-compiler", 1560));
     f.authors = Ok(vec![Family::Gpt]);
@@ -1972,9 +1971,8 @@ fn compiler_needs_a_final_only_for_complex_gpt_with_sol_alone() {
         }),
     ));
     assert_eq!(alone(&f).outcome, Outcome::Ready);
-    f.evidence.reviews.retain(|r| !r.model.ends_with("-astra"));
-    let report = refused(&f, 2, Status::Missing, "Sol alone");
-    assert!(line(&report, 2).record.contains("Astra final"));
+    f.evidence.reviews.retain(|r| r.model.ends_with("-sol"));
+    assert_eq!(alone(&f).outcome, Outcome::Ready);
     f.simple = true;
     let report = alone(&f);
     assert_eq!(report.outcome, Outcome::Ready);
@@ -1988,10 +1986,10 @@ fn compiler_needs_a_final_only_for_complex_gpt_with_sol_alone() {
     );
     f.evidence.reviews = reviews;
     assert!(alone(&f).sol.is_none(), "Astra already reviewed this head");
-    f.evidence.reviews.retain(|r| !r.model.ends_with("-sol"));
-    refused(&f, 2, Status::Missing, "no Sol");
+    f.evidence.reviews.retain(|r| r.model.ends_with("-astra"));
+    assert_eq!(alone(&f).outcome, Outcome::Ready);
     f.simple = false;
-    refused(&f, 2, Status::Missing, "no pre-review");
+    assert_eq!(alone(&f).outcome, Outcome::Ready);
 }
 
 #[test]
@@ -2018,27 +2016,19 @@ fn an_absent_reviewer_needs_a_matching_send_time_identity() {
 }
 
 #[test]
-fn stamped_findings_survive_reassignment_and_reset_the_sending_stage() {
+fn stamped_findings_survive_reassignment_and_block_earlier_approvals() {
     let mut seats = Seats::default();
     seats.insert("r1", Role::Implementor, Family::Claude);
     seats.insert("r2", Role::Reviewer, Family::Kimi);
     for (sender, model) in [("r2", "gpt-6.3-astra"), ("r1", "gpt-6.2-sol")] {
-        let mut rounds = policy::Reviews::new(policy::Rule::Final);
-        rounds.record(
+        let mut rounds = policy::Reviews::for_pull(policy::Rule::Independent, None);
+        rounds.record_receipt(
             OTHER,
             1,
             0,
             Verdict::Clean,
             true,
-            (Some(policy::Model::Sol), "r1"),
-        );
-        rounds.record(
-            OTHER,
-            2,
-            1,
-            Verdict::Clean,
-            true,
-            (Some(policy::Model::Astra), "r2"),
+            (Family::Gpt, "gpt-6.2-sol", "r1", None),
         );
         let mut r = crate::state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
         r.verdict = Verdict::Findings;
@@ -2058,16 +2048,15 @@ fn stamped_findings_survive_reassignment_and_reset_the_sending_stage() {
         legacy.receipt_identity = None;
         assert!(seats.review_identity(&legacy, &r, false));
         assert!(seats.review_identity(&note, &r, true));
-        rounds.record(
+        rounds.record_receipt(
             OTHER,
             3,
             2,
             r.verdict,
-            true,
-            (policy::Model::parse(r.family, &r.model), sender),
+            false,
+            (r.family, &r.model, sender, None),
         );
         assert_eq!(rounds.at(OTHER).verdict(), Some(Verdict::Findings));
-        assert_eq!(rounds.follows_first(OTHER, 4, "r3"), sender == "r2");
         r.verdict = Verdict::Clean;
         assert!(!seats.accepts_review(&ordinary, &r));
         assert!(!seats.review_identity(&legacy, &r, false));

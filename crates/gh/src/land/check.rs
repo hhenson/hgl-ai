@@ -204,14 +204,7 @@ impl Evidence {
     ) -> impl Iterator<Item = (u64, &'a str)> {
         self.reviews
             .iter()
-            .filter(move |r| {
-                r.clean
-                    && r.head == head
-                    && matches!(
-                        policy::Model::receipt(r.family, &r.model),
-                        Some(policy::Model::Neon | policy::Model::Astra)
-                    )
-            })
+            .filter(move |r| r.clean && r.head == head)
             .map(|r| (r.seq, r.reviewer.as_str()))
     }
 }
@@ -1812,14 +1805,14 @@ impl<F: Forge> Gather<'_, F> {
                             .reviews
                             .retain(|r| !r.clean || !bound.seats.contains(&r.reviewer));
                         if policy::gpt(&bound.families)
-                            && let (Ok(_), Some(head)) = (&self.main, head.as_deref())
+                            && let (Ok(main), Some(head)) = (&self.main, head.as_deref())
                         {
                             verified = Box::pin(policy::VerifiedReviews::read(
                                 self.bus,
                                 self.s,
                                 repo,
                                 pr,
-                                head,
+                                (head, main),
                                 evidence.clean_at_head(head),
                             ))
                             .await?;

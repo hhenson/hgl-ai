@@ -637,8 +637,7 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
     use crate::gate::policy::SolApproval;
     use crate::testutil::forgejo::git::Repos;
     use tokio::sync::oneshot;
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
+    let (_h, b) = review_hub().await;
     review_host(&b, &[("r1", "reviewer", "gpt", "gpt-6.2-sol")]).await;
     let git = Repos::new();
     let head = git.head(7);
@@ -674,6 +673,7 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
         "gpt".into(),
         "gpt-6.2-sol".into(),
     ));
+    assign_review(&b, &fx.s, &receipt).await;
     b.send(&receipt).await.unwrap();
     let mut approval = SolApproval {
         main: first.clone(),
@@ -766,6 +766,9 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
             r.commit(&main, &git.base);
             r.main = main.clone();
         });
+        body["main"] = main.clone().into();
+        receipt.body = body.to_string();
+        b.send(&receipt).await.unwrap();
         let mut newest = ask.clone();
         newest.body = format!("Land: alpha#7 head {head} onto main {main}");
         let report = Box::pin(land::check::check(

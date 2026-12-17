@@ -5,8 +5,7 @@
 //!   that bringing it up to date made;
 //! - it targets `main`, is open, is not a draft, and has no conflict or blocking review thread;
 //! - for hgl-ai, the tier label meets the minimum at the head being landed;
-//! - unless exempt, it has the ROLE-11 reviews. GPT work uses Neon or Sol,
-//!   with a high-effort Astra final for complex Sol-only work.
+//! - unless exempt, it has the required independent review.
 //!   The PR ledger must name its task;
 //!   families come from PR and task ledgers plus live trees of those tasks, `closes`, or the
 //!   PR's current branch. It can keep its parent's receipt if updating from main only brings
@@ -205,19 +204,12 @@ pub struct SeenReceipt {
     pub receipt: ReviewReceipt,
 }
 
-fn clean_at_head<'a>(
+pub(crate) fn clean_at_head<'a>(
     seen: &'a [SeenReceipt],
     head: &'a str,
 ) -> impl Iterator<Item = (u64, &'a str)> {
     seen.iter()
-        .filter(move |r| {
-            r.receipt.verdict == Verdict::Clean
-                && r.receipt.head == head
-                && matches!(
-                    policy::Model::receipt(r.receipt.family, &r.receipt.model),
-                    Some(policy::Model::Neon | policy::Model::Astra)
-                )
-        })
+        .filter(move |r| r.receipt.verdict == Verdict::Clean && r.receipt.head == head)
         .map(|r| (r.source_seq, r.sender.as_str()))
 }
 
@@ -1460,7 +1452,7 @@ fn judge_reviews<'a>(
         if r.receipt.reviewer.as_str() == r.sender && hgl_ai_proto::check_head(head).is_ok() {
             reviews.record_receipt(
                 head,
-                if verified.is_some() {
+                if policy::gpt(authors) {
                     r.source_seq
                 } else {
                     index as u64
@@ -2337,7 +2329,7 @@ async fn fill<F: Forge>(
                             s,
                             repo,
                             n,
-                            &head,
+                            (&head, main),
                             clean_at_head(&eligible, &head),
                         ))
                         .await?;
@@ -3385,7 +3377,7 @@ impl DispatchReview<'_> {
                 self.settings,
                 repo,
                 pr,
-                head,
+                (head, main),
                 clean_at_head(&eligible, head),
             ))
             .await?;
@@ -4412,7 +4404,7 @@ mod tests {
     }
 
     #[test]
-    fn gpt_gate_requires_ordered_clean_rounds_at_the_exact_head() {
+    fn gpt_gate_accepts_any_verified_model_and_orders_findings_at_the_exact_head() {
         let mut f = allowed();
         f.authors = Some(Ok(vec![Family::Gpt]));
         let mut sol = receipt();
@@ -4443,41 +4435,14 @@ mod tests {
             )
         };
         assert!(passes(true, vec![sol.clone()]));
-        assert!(!passes(true, vec![seen("r1", receipt())]));
-        assert!(!passes(false, vec![sol.clone()]));
-        assert!(!passes(false, vec![astra.clone(), sol.clone()]));
-        assert!(!passes(false, vec![sol.clone(), seen("r2", stale)]));
-        let mut sol_finding = sol.clone();
-        sol_finding.receipt.verdict = Verdict::Findings;
-        assert!(!passes(
-            false,
-            vec![sol.clone(), sol_finding.clone(), astra.clone()]
-        ));
+        assert!(passes(true, vec![seen("r1", receipt())]));
+        assert!(passes(false, vec![sol.clone()]));
+        assert!(passes(false, vec![astra.clone()]));
+        assert!(!passes(false, vec![seen("r2", stale)]));
         assert!(passes(
             false,
-            vec![sol.clone(), sol_finding, sol.clone(), astra.clone()]
+            vec![sol.clone(), seen("r2", findings.clone()), astra.clone()]
         ));
-        let mut switched = sol.clone();
-        switched.receipt.model = astra.receipt.model.clone();
-        assert!(!passes(false, vec![sol.clone(), switched.clone()]));
-        // A later Astra from the Sol seat cannot erase the other seat's final.
-        assert!(passes(
-            false,
-            vec![sol.clone(), astra.clone(), switched.clone()]
-        ));
-        let mut sol_b = astra.clone();
-        sol_b.receipt.model = sol.receipt.model.clone();
-        assert!(passes(false, vec![sol.clone(), sol_b, astra.clone()]));
-        assert!(!passes(
-            false,
-            vec![
-                sol.clone(),
-                astra.clone(),
-                seen("r2", findings.clone()),
-                switched
-            ]
-        ));
-        assert!(passes(false, vec![sol.clone(), astra.clone()]));
         assert!(!passes(false, vec![sol, astra, seen("r2", findings)]));
     }
 

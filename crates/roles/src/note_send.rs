@@ -82,6 +82,40 @@ pub struct NotePublishers {
         fn(Seat, PrRecipe) -> futures::future::BoxFuture<'static, Result<u64, String>>,
 }
 
+/// Exercise the production turn publisher from a service integration fixture.
+#[cfg(feature = "test-util")]
+pub async fn publish_review_fixture(
+    bus: &hgl_ai_bus::Bus,
+    task: TaskFile,
+    reviewer: &hgl_ai_proto::SeatRecord,
+    controller: Seat,
+    draft: Draft,
+) -> Result<Sent, String> {
+    assert!(task.review && task.seat == reviewer.seat && draft.kind == Kind::Receipt);
+    TurnContext {
+        seat: reviewer.seat.clone(),
+        task: Some(task),
+        set: Vec::new(),
+        checkout: PathBuf::new(),
+        git: Git::default(),
+        owner: "org".into(),
+        repo_owners: Default::default(),
+        family: reviewer.family.as_str().into(),
+        model: reviewer.model.clone(),
+        runtime: reviewer.runtime.as_str().into(),
+        effort: reviewer.effort.clone(),
+        controller,
+        ready_destination: None,
+        coord: None,
+        role: reviewer.role,
+        land_check: None,
+        handed_on: AtomicBool::default(),
+        ready_sent: Mutex::default(),
+    }
+    .publish(bus, draft, None)
+    .await
+}
+
 impl TurnContext {
     /// Stamp `draft` and publish it; the error is the refusal shown to the turn.
     #[cfg(test)]

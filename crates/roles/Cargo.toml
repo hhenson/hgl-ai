@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [features]
+test-util = []
 integration-tests = ["hgl-ai-bridge/integration-tests"]
 
 [dependencies]

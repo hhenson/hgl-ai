@@ -67,7 +67,7 @@ impl<'a> Reviews<'a> {
                 self.settings,
                 self.repo,
                 pr.number,
-                &pr.head,
+                (&pr.head, main),
                 ev.clean_at_head(&pr.head),
             )
             .await?

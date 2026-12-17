@@ -158,7 +158,7 @@ async fn neon_original_requires_the_matching_pull_head_identity_and_model() {
             &r.s,
             repo,
             pr,
-            head,
+            (head, &r.fx.repos.base),
             [(seq, reviewer)].into_iter(),
         )
         .await
@@ -178,7 +178,7 @@ async fn neon_original_requires_the_matching_pull_head_identity_and_model() {
                 &r.s,
                 "alpha",
                 7,
-                &r.head,
+                (&r.head, &r.fx.repos.base),
                 [(seq, "r3")].into_iter()
             )
             .await
@@ -209,23 +209,37 @@ async fn neon_unsigned_original_with_matching_live_reviewer_is_refused() {
     );
     r.b.send(&note).await.unwrap();
     let read = report(&r).await;
-    assert!(read.lines[1].record.contains("Sol"), "{}", read.text());
+    assert!(
+        read.lines[1].record.contains("verified independent review"),
+        "{}",
+        read.text()
+    );
 }
 
 #[tokio::test]
 async fn neon_routed_copy_cannot_claim_an_unrelated_approved_sequence() {
     let mut r = Rig::new().await;
     reviewers(&r, "high").await;
-    let seq = review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "different review").await;
+    let seq = review_round(
+        &r,
+        ASTRA,
+        Family::Gpt,
+        Verdict::Findings,
+        "different review",
+    )
+    .await;
     let copy = review_note(&r, ("r3", MODEL), Family::Gemini, Verdict::Clean, "copy");
     r.b.send_with_id(&copy, &format!("coord-routing-{seq}"))
         .await
         .unwrap();
     trust_reviewers(&mut r);
-    review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "final").await;
     let read = report(&r).await;
     assert_eq!(read.lines[1].status, Status::Missing, "{}", read.text());
-    assert!(read.lines[1].record.contains("Sol"), "{}", read.text());
+    assert!(
+        read.lines[1].record.contains("verified independent review"),
+        "{}",
+        read.text()
+    );
 }
 
 #[tokio::test]
@@ -642,9 +656,8 @@ async fn neon_findings_require_a_new_clean_first_review() {
     approved_first(&mut r).await;
     assert_eq!(report(&r).await.lines[1].status, Status::Holds);
     neon(&r, Verdict::Findings).await;
-    review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "final").await;
     let read = report(&r).await;
-    assert_eq!(read.lines[1].status, Status::Missing, "{}", read.text());
+    assert_eq!(read.lines[1].status, Status::Holds, "{}", read.text());
     assert_eq!(read.lines[3].status, Status::Fails);
     assert!(read.lines[3].record.contains("r3"));
     review_round(
@@ -704,7 +717,7 @@ async fn neon_still_requires_protection_and_no_hold_or_conflict() {
     );
     r.verdict(&conflict, "pass").await;
     let read = report(&r).await;
-    assert_eq!(read.lines[1].status, Status::Holds, "{}", read.text());
+    assert_eq!(read.lines[1].status, Status::Missing, "{}", read.text());
     assert_eq!(read.lines[5].status, Status::Fails, "{}", read.text());
     r.round().await;
     assert_eq!(repos.main(), conflict);
@@ -712,26 +725,206 @@ async fn neon_still_requires_protection_and_no_hold_or_conflict() {
 }
 
 #[tokio::test]
-async fn complex_sol_fallback_requires_verified_effort_on_the_actual_final() {
+async fn verified_review_requires_exact_recorded_effort() {
     let r = Box::pin(Rig::new()).await;
-    r.review(&r.head, SOL).await;
     r.ask().await;
     let mut final_note = review_note(&r, ASTRA, Family::Gpt, Verdict::Clean, "effort");
     for effort in [None, Some("low")] {
         final_note.receipt_effort = effort.map(str::to_owned);
         r.b.send(&final_note).await.unwrap();
-        assert!(report(&r).await.lines[1].record.contains("Astra final"));
+        assert_eq!(report(&r).await.lines[1].status, Status::Missing);
     }
     final_note.receipt_effort = Some("high".into());
     r.seat.send(&final_note).await.unwrap();
-    assert!(report(&r).await.lines[1].record.contains("Astra final"));
+    assert_eq!(report(&r).await.lines[1].status, Status::Missing);
     r.review(&r.head, ASTRA).await;
     let mut host = r.b.hosts().await.unwrap().pop().unwrap();
-    host.seats[1].effort = Some("low".into());
+    host.seats[1].effort = Some("medium".into());
     r.b.host_put(&host).await.unwrap();
-    assert!(report(&r).await.lines[1].record.contains("Astra final"));
+    assert_eq!(report(&r).await.lines[1].status, Status::Missing);
     host.seats[1].effort = Some("high".into());
     r.b.host_put(&host).await.unwrap();
     r.round().await;
     r.assert_once().await;
+}
+
+async fn request(r: &Rig) -> Note {
+    let mut n = Note::new(
+        r.s.controller.clone(),
+        Seat::new("r3").unwrap(),
+        NoteKind::Review,
+        "Review this member",
+    );
+    n.repo = Some("alpha".into());
+    n.issue = 7;
+    n.head = Some(r.head.clone());
+    crate::routing::stamp_review(&r.b, &r.s, &mut n)
+        .await
+        .unwrap();
+    n
+}
+
+async fn publish(r: &Rig, request: &Note, verdict: Verdict, evidence: &str) -> u64 {
+    let task = serde_json::from_value(json!({
+        "seat": request.recipient, "repo": request.repo, "issue": request.issue,
+        "head": request.head, "review": true, "stamp": request.review,
+        "base":"origin/main","main": r.fx.repos.base, "start": r.head,
+        "created_at": request.created_at
+    }))
+    .unwrap();
+    let note = review_note(r, ("r3", MODEL), Family::Gemini, verdict, evidence);
+    let mut body = crate::state::parse_receipt(&note.body).unwrap();
+    body.review_base.clone_from(&request.base);
+    let draft = serde_json::from_value(json!({
+        "kind":"receipt", "to":r.s.coord_seat, "body":serde_json::to_string(&body).unwrap(),
+        "from":"r9", "repo":"other","issue":8,"head":r.fx.repos.base
+    }))
+    .unwrap();
+    let reviewer = &r.b.hosts().await.unwrap()[0].seats[0];
+    let sent = hgl_ai_roles::publish_review_fixture(
+        &r.seat,
+        task,
+        reviewer,
+        r.s.controller.clone(),
+        draft,
+    )
+    .await
+    .unwrap();
+    assert!(!sent.duplicate);
+    assert_eq!(sent.main.as_ref(), Some(&r.fx.repos.base));
+    sent.seq
+}
+
+#[tokio::test]
+async fn shared_bridge_lands_the_assigned_original_once_and_keeps_findings_ordered() {
+    let mut r = Box::pin(Rig::new()).await;
+    r.s.gates.get_mut("alpha").unwrap().reviewer_keys.clear();
+    reviewers(&r, "high").await;
+    let ask = request(&r).await;
+    r.b.send(&ask).await.unwrap();
+    let seq = Box::pin(publish(&r, &ask, Verdict::Clean, "initial")).await;
+    let source =
+        r.b.read_page(&r.s.review_inboxes(), seq, 1)
+            .await
+            .unwrap()
+            .0
+            .remove(0);
+    let read = report(&r).await;
+    assert_eq!(read.lines[1].status, Status::Holds, "{}", read.text());
+    assert!(
+        read.lines[1]
+            .record
+            .contains(&format!("r3 (gemini) seq {seq}"))
+    );
+    Box::pin(publish(&r, &ask, Verdict::Findings, "unresolved")).await;
+    let mut copy = source.note.clone();
+    copy.recipient = r.s.controller.clone();
+    r.b.send_routed_by(
+        &r.s.coord_seat,
+        &source,
+        &copy,
+        &format!("coord-routing-{seq}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report(&r).await.lines[3].status, Status::Fails);
+    r.ask().await;
+    r.round().await;
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    let fresh = Box::pin(publish(&r, &ask, Verdict::Clean, "resolved")).await;
+    let read = report(&r).await;
+    assert!(
+        read.lines[1].record.contains(&format!("seq {fresh}")),
+        "{}",
+        read.text()
+    );
+    r.round().await;
+    r.assert_once().await;
+}
+
+#[tokio::test]
+async fn shared_bridge_requires_the_prior_member_assignment_and_current_binding() {
+    let r = Box::pin(Rig::new()).await;
+    reviewers(&r, "high").await;
+    let ask = request(&r).await;
+    for wrong in [
+        "missing", "sender", "seat", "repo", "member", "head", "base", "round",
+    ] {
+        let mut n = ask.clone();
+        match wrong {
+            "missing" => {}
+            "sender" => n.sender = Seat::new("w1").unwrap(),
+            "seat" => n.recipient = Seat::new("r4").unwrap(),
+            "repo" => n.repo = Some("beta".into()),
+            "member" => {
+                n.issue = 8;
+                n.review.as_mut().unwrap().set = Some(hgl_ai_proto::ReviewSet {
+                    id: 1,
+                    members: [7, 8]
+                        .map(|pr| hgl_ai_proto::SetMember {
+                            pr,
+                            head: r.head.clone(),
+                        })
+                        .into(),
+                });
+            }
+            "head" => n.head = Some(r.fx.repos.base.clone()),
+            "base" => n.base = Some(r.head.clone()),
+            _ => n.review = None,
+        }
+        if wrong != "missing" {
+            r.b.send(&n).await.unwrap();
+        }
+        Box::pin(publish(&r, &ask, Verdict::Clean, wrong)).await;
+        let read = report(&r).await;
+        assert_eq!(
+            read.lines[1].status,
+            Status::Missing,
+            "{wrong}: {}",
+            read.text()
+        );
+    }
+    r.b.send(&ask).await.unwrap();
+    assert_eq!(report(&r).await.lines[1].status, Status::Missing);
+    for wrong in [
+        "unstamped",
+        "role",
+        "model",
+        "effort",
+        "main",
+        "delta",
+        "verdict",
+    ] {
+        let mut n = review_note(&r, ("r3", MODEL), Family::Gemini, Verdict::Clean, wrong);
+        let mut receipt = crate::state::parse_receipt(&n.body).unwrap();
+        match wrong {
+            "unstamped" => n.receipt_identity = None,
+            "role" => n.receipt_identity.as_mut().unwrap().0 = SeatRole::Implementor,
+            "model" => n.receipt_identity.as_mut().unwrap().2 = "other".into(),
+            "effort" => n.receipt_effort = Some("high".into()),
+            "main" => receipt.main = r.head.clone(),
+            "delta" => receipt.review_base = Some(r.head.clone()),
+            _ => receipt.verdict = Verdict::Findings,
+        }
+        n.body = serde_json::to_string(&receipt).unwrap();
+        r.seat.send(&n).await.unwrap();
+        let read = report(&r).await;
+        assert_eq!(
+            read.lines[1].status,
+            Status::Missing,
+            "{wrong}: {}",
+            read.text()
+        );
+    }
+    let mut delta = ask;
+    delta.base = Some(r.fx.repos.base.clone());
+    delta.body = "Review this delta".into();
+    r.b.send(&delta).await.unwrap();
+    let seq = Box::pin(publish(&r, &delta, Verdict::Clean, "landed delta")).await;
+    let read = report(&r).await;
+    assert_eq!(read.lines[1].status, Status::Holds, "{}", read.text());
+    assert!(read.lines[1].record.contains(&format!("seq {seq}")));
+    change_evidence(&r, "r3").await;
+    let read = report(&r).await;
+    assert_eq!(read.lines[1].status, Status::Missing, "{}", read.text());
 }
