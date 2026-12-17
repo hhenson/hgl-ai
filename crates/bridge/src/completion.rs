@@ -27,31 +27,12 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
-    /// Start the next turn from `pending`: the first group of notes sharing a target that
-    /// is not busy. A note of a task whose tree a queued `assign` or `review` makes joins
-    /// that tree's turn. While the gate is closed (ROLE-18, ROLE-19) a note that would make
-    /// a new tree stays held in `pending`, kept alive, until it opens: an `assign` under
-    /// `drain` or low disk, any new tree (a review, a moved task's tree) under low disk.
-    /// Nothing starts during a quota hold, or while the dispatch hold covers the seat
-    /// (hgl-ai#1154), read again right before a turn starts.
-    pub(crate) async fn start_next(
-        self: &Arc<Self>,
-        seat: &Arc<SeatRt>,
+    /// A retired handoff may only start from an existing reservation.
+    async fn retain_reserved_handoffs(
+        &self,
+        seat: &SeatRt,
         st: &mut SeatState<B::Delivery>,
-        control: &SeatControl,
-    ) -> Option<Running<B::Delivery>> {
-        if st.pending.is_empty() {
-            return None;
-        }
-        let now = Instant::now();
-        self.back_to_primary(seat).await;
-        if lock(&seat.quota_until).is_some_and(|t| t > now) {
-            return None;
-        }
-        // Held: read again only once stale.
-        if st.hold.held() && self.hold_check(seat, st, false).await {
-            return None;
-        }
+    ) -> bool {
         if self.roles.reserves_work_slot(seat.config())
             && let Some(bus) = self.bus.jetstream_hub()
         {
@@ -76,9 +57,39 @@ impl<B: BusApi> Bridge<B> {
                         self.plan(seat, st.pending[0].note()).target,
                         Instant::now() + self.opts.hub_retry,
                     );
-                    return None;
+                    return false;
                 }
             }
+        }
+        !st.pending.is_empty()
+    }
+
+    /// Start the next turn from `pending`: the first group of notes sharing a target that
+    /// is not busy. A note of a task whose tree a queued `assign` or `review` makes joins
+    /// that tree's turn. While the gate is closed (ROLE-18, ROLE-19) a note that would make
+    /// a new tree stays held in `pending`, kept alive, until it opens: an `assign` under
+    /// `drain` or low disk, any new tree (a review, a moved task's tree) under low disk.
+    /// Nothing starts during a quota hold, or while the dispatch hold covers the seat
+    /// (hgl-ai#1154), read again right before a turn starts.
+    pub(crate) async fn start_next(
+        self: &Arc<Self>,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+        control: &SeatControl,
+    ) -> Option<Running<B::Delivery>> {
+        if st.pending.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        self.back_to_primary(seat).await;
+        if lock(&seat.quota_until).is_some_and(|t| t > now) {
+            return None;
+        }
+        // Held: read again only once stale.
+        if (st.hold.held() && self.hold_check(seat, st, false).await)
+            || !self.retain_reserved_handoffs(seat, st).await
+        {
+            return None;
         }
         let mut plans: Vec<turn::Plan> = st
             .pending
