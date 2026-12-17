@@ -1036,13 +1036,20 @@ async fn confirmed_handoff(r: &Rig, later_finding: bool) {
             (ASTRA.0, "reviewer", "gpt", ASTRA.1),
             (r.s.controller.as_str(), "controller", "gpt", ASTRA.1),
             ("w1", "implementor", "gpt", SOL.1),
+            ("w2", "implementor", "gpt", SOL.1),
         ],
     )
     .await;
+    let mut reviewers = r.b.hosts().await.unwrap().pop().unwrap();
+    let mut controller = reviewers.clone();
+    controller.host = "handoff".into();
+    controller.seats = reviewers.seats.drain(2..4).collect();
+    r.b.host_put(&reviewers).await.unwrap();
+    r.b.host_put(&controller).await.unwrap();
     let mut ask = request(r).await;
     ask.recipient = Seat::new(SOL.0).unwrap();
     let mut ready = Note::new(
-        Seat::new("w1").unwrap(),
+        Seat::new("w2").unwrap(),
         r.s.coord_seat.clone(),
         NoteKind::Ready,
         "Ready",
@@ -1050,9 +1057,7 @@ async fn confirmed_handoff(r: &Rig, later_finding: bool) {
     ready.issue = 6;
     ready.repo.clone_from(&ask.repo);
     ready.head.clone_from(&ask.head);
-    let mut stale = ready.clone();
-    stale.head = Some(r.fx.repos.base.clone());
-    r.b.send(&stale).await.unwrap();
+    r.seat.send(&ready).await.unwrap();
     let request = r.b.send(&ask).await.unwrap().seq;
     // Signed verdict predating technical stamps, without a statement
     // of completion. Only the authenticated operator handoff can supply it.
@@ -1076,6 +1081,11 @@ async fn confirmed_handoff(r: &Rig, later_finding: bool) {
     unbound.body.push_str(" No matching bridge record.");
     r.b.send(&unbound).await.unwrap();
     assert_eq!(report(r).await.lines[1].status, Status::Missing);
+    // Only an unrelated Ready advertises the controller bridge's signer.
+    ready.sender = Seat::new("w1").unwrap();
+    ready.repo = Some("other".into());
+    ready.issue = 8;
+    ready.head = Some(r.fx.repos.base.clone());
     r.b.send(&ready).await.unwrap();
     for wrong in [
         "publisher",

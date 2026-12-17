@@ -2,18 +2,22 @@
 //! only for an already authenticated, assigned clean receipt. Neither the
 //! review sequence nor the author of the verdict comes from prose.
 use super::*;
-use hgl_ai_proto::Role;
+use hgl_ai_proto::{Role, Runtime};
 use std::sync::LazyLock;
 
 fn confirms(body: &str, request: u64, seq: u64, r: &ReviewReceipt) -> bool {
     static HEADER: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"^\[codex\] (?:Retained landing handoff for owner interim rule [0-9]+ and request [0-9]+\. )?",
+            r"^\[([a-z]+)\] (?:Retained landing handoff for owner interim rule [0-9]+ and request [0-9]+\. )?",
             r"I confirm these completed assigned independent reviews at the exact live revisions\.$"
         )).expect("handoff header")
     });
     let mut lines = body.lines();
-    if !lines.next().is_some_and(|line| HEADER.is_match(line)) {
+    if !lines
+        .next()
+        .and_then(|line| HEADER.captures(line))
+        .is_some_and(|header| header[1].parse::<Runtime>().is_ok())
+    {
         return false;
     }
     // The handoff covers several repos. Never join a revision on one
@@ -96,8 +100,9 @@ async fn authenticated(
         return Ok(permitted && request.signed_sender() && handoff.signed_sender());
     }
     // On shared intake only Ready and Receipt originals carry public key
-    // hints. Use a retained original for this repo and head on the controller's
-    // bridge to verify both controller signatures. It grants no review credit.
+    // hints. Neither author nor reviewer need run on the controller's bridge.
+    // A hint grants no credit. Both scoped controller records must verify
+    // under that same key, independently of the PR that supplied the hint.
     let mut bridges = hosts.iter().filter(|host| {
         host.seats
             .iter()
@@ -109,18 +114,16 @@ async fn authenticated(
     if bridges.next().is_some() {
         return Ok(false);
     }
+    let mut tried = std::collections::BTreeSet::new();
     let mut from = 1;
     while let (notes, Some(last)) = bus.read_page(&s.review_inboxes(), from, 512).await? {
         for item in notes {
             if item.seq >= handoff.seq {
                 return Ok(false);
             }
-            if item.note.repo != request.note.repo || item.note.head != request.note.head {
-                continue;
-            }
             let role = match item.note.kind {
                 Kind::Ready => Role::Implementor,
-                Kind::Receipt if item.note.issue == request.note.issue => Role::Reviewer,
+                Kind::Receipt => Role::Reviewer,
                 _ => continue,
             };
             if !bridge
@@ -131,7 +134,9 @@ async fn authenticated(
             {
                 continue;
             }
-            if let Some(key) = bus.original_signer(&item).await? {
+            if let Some(key) = bus.original_signer(&item).await?
+                && tried.insert(key.clone())
+            {
                 let keys = [key];
                 if bus.signed_note(request.seq, &keys).await?.as_ref() == Some(&request.note) {
                     return Ok(
@@ -163,6 +168,20 @@ mod tests {
         r.head = "de4fe8f075b2328b8851b9fa5af6304f133cefdb".into();
         r.main = "2b121dbc69b407596471773918da8f7428f0c624".into();
         assert!(confirms(body, 109566, 109580, &r));
+        for runtime in Runtime::ALL {
+            assert!(confirms(
+                &body.replace("[codex]", &format!("[{runtime}]")),
+                109566,
+                109580,
+                &r
+            ));
+        }
+        assert!(!confirms(
+            &body.replace("[codex]", "[unknown]"),
+            109566,
+            109580,
+            &r
+        ));
         assert!(!confirms(body, 109228, 109580, &r));
         assert!(!confirms(body, 109566, 109233, &r));
         for (field, wrong) in [

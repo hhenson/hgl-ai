@@ -1056,7 +1056,14 @@ impl Facts<'_> {
                             return Ok(self.forward());
                         };
                         let forge = forge::for_repo(gh, self.settings, &key.repo)?;
-                        let main = forge.main_head(&key.repo).await?;
+                        let main = match forge.main_head(&key.repo).await {
+                            Ok(main) => main,
+                            Err(e) if stop_round(&e) => return Err(e),
+                            Err(_) if receipt.review_base.is_some() => {
+                                return Ok(Action::RetryDelta);
+                            }
+                            Err(_) => return Ok(self.forward()),
+                        };
                         let verified = Box::pin(policy::VerifiedReviews::read(
                             bus,
                             self.settings,
@@ -5106,6 +5113,15 @@ mod tests {
 
         #[tokio::test]
         async fn failed_delta_comparisons_leave_the_inbox_and_retry_once() {
+            Box::pin(receipt_read_failure("commits")).await;
+        }
+
+        #[tokio::test]
+        async fn unreadable_main_does_not_block_later_notes() {
+            Box::pin(receipt_read_failure("branches/main")).await;
+        }
+
+        async fn receipt_read_failure(endpoint: &str) {
             use crate::forge::http::{Method, Reply};
             use crate::testutil::forgejo::Hook;
             use hgl_ai_install::{
@@ -5182,9 +5198,9 @@ mod tests {
                 .unwrap();
             let later = bus.send(&ready(981, &head)).await.unwrap().seq;
             for n in [1, 2] {
-                // The ancestry endpoint omits its required total count.
+                // Invalid branch response or ancestry without a total count.
                 fx.api
-                    .on(Method::Get, "commits", n, Hook::Fail(Reply::new(200, "[]")));
+                    .on(Method::Get, endpoint, n, Hook::Fail(Reply::new(200, "[]")));
             }
             let run = || fx.run(round(&fx.gh, &s, &bus, &infos));
             run().await.unwrap();
@@ -5232,6 +5248,13 @@ mod tests {
                 .unwrap()
                 .seats
                 .reverse();
+            if endpoint == "branches/main" {
+                fx.api
+                    .on(Method::Get, endpoint, 3, Hook::Fail(Reply::new(200, "[]")));
+                let current = Facts::load(&bus, &s, &infos).await.unwrap();
+                let plan = fx.run(current.plan_item(&fx.gh, &source)).await.unwrap();
+                assert!(matches!(plan, Action::Forward { .. }), "{plan:?}");
+            }
             for settings in [&s, &changed] {
                 let current = Facts::load(&bus, settings, &infos).await.unwrap();
                 let plan = fx.run(current.plan_item(&fx.gh, &source)).await.unwrap();
@@ -5244,7 +5267,7 @@ mod tests {
                     .iter()
                     .filter(|c| c.path.ends_with("/commits"))
                     .count(),
-                2
+                if endpoint == "commits" { 2 } else { 0 }
             );
             assert!(
                 bus.retained_note(None, again + 1, &routed_id(again))
