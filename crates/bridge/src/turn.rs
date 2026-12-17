@@ -60,8 +60,8 @@ pub struct Job {
     /// The exact id its soft-limit warnings and answers name.
     pub turn_id: String,
     pub target: Target,
-    /// The tree to create, with the stream sequence of the note asking for it.
-    pub create: Option<(u64, Create)>,
+    /// The tree to create, with the exact delivery that selected it.
+    pub create: Option<(hgl_ai_bus::DeliveryStamp, Create)>,
     /// The other trees of a review set this turn takes with its own (hgl-ai#1769): each
     /// member's task and the review tree to create, with its own delivery stamp.
     pub set_trees: Vec<(hgl_ai_bus::DeliveryStamp, TaskKey, Create)>,

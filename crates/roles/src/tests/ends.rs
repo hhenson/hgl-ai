@@ -1243,6 +1243,59 @@ async fn legacy_checkout_survives_older_end_and_cleanup_retry() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn older_sendback_cannot_roll_back_a_legacy_handoff_before_cleanup() {
+    for prior in [Some(10), Some(20), None] {
+        let h = harness();
+        let dir = legacy_checkout(&h);
+        let mut file = hgl_ai_tree::read_task(&dir).unwrap();
+        file.notes_stream = prior;
+        hgl_ai_tree::write_task(&dir, &file).unwrap();
+        h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .deliver_in_stream("w1", 20, 35, 2, note(Kind::Sendback, "w1", 90, "delayed"));
+        assert_eq!(h.bus.wait_settled(35).await, [Ev::Ack]);
+        let replacement = prior == Some(10);
+        let file = hgl_ai_tree::read_task(&dir).unwrap();
+        assert_eq!(file.notes_stream, prior.map(|_| 20));
+        let expected = if replacement {
+            (Some(35), None)
+        } else {
+            (Some(40), Some(40))
+        };
+        assert_eq!(
+            (file.handoff_seq, file.unfinished_assign(Some(20))),
+            expected,
+            "{prior:?}"
+        );
+        let rec = &h.bus.trees()["build-1.w1.demo-90"];
+        assert_eq!((rec.handoff_seq, rec.assign_seq), expected);
+        h.bus
+            .deliver_in_stream("w1", 20, 37, 2, note(Kind::Closed, "w1", 90, "closed"));
+        assert_eq!(h.bus.wait_settled(37).await, [Ev::Ack]);
+        assert_eq!(dir.exists(), !replacement);
+        if !replacement {
+            h.bus
+                .deliver_in_stream("w1", 20, 40, 2, note(Kind::Assign, "w1", 90, "unfinished"));
+            assert_eq!(h.bus.wait_settled(40).await, [Ev::Ack]);
+            assert!(
+                h.calls("codex")
+                    .last()
+                    .unwrap()
+                    .stdin
+                    .contains("unfinished")
+            );
+            let file = hgl_ai_tree::read_task(&dir).unwrap();
+            assert_eq!(
+                (file.assign_done_stream, file.assign_done_seq),
+                (Some(20), Some(40))
+            );
+        }
+        stop_after_fetch(tx, j).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn legacy_assign_replays_after_the_running_followup() {
     for kind in [Kind::Note, Kind::Sendback] {
         let h = harness();

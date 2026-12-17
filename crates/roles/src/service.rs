@@ -212,7 +212,10 @@ impl<B: BusApi> RoleService<B> for Service {
         Service::plan(self, seat, note)
     }
 
-    fn choose_create(&self, creates: Vec<(u64, Option<Create>)>) -> Option<(u64, Create)> {
+    fn choose_create(
+        &self,
+        creates: Vec<(hgl_ai_bus::DeliveryStamp, Option<Create>)>,
+    ) -> Option<(hgl_ai_bus::DeliveryStamp, Create)> {
         turn::choose_create(creates)
     }
 

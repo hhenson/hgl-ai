@@ -608,11 +608,10 @@ impl<B: BusApi> Bridge<B> {
                 && live(r.handoff_seq.or(r.assign_seq).or(r.seq))
         });
         let shared = self.bus.assign_done_get(seat.name(), task).await?;
-        let proven = shared == Some(seq)
-            && self
-                .bus
-                .completed_in_stream(seat.name(), task, delivery)
-                .await?;
+        let proven = self
+            .bus
+            .completed_in_stream(seat.name(), task, delivery)
+            .await?;
         // A task file that exists but cannot be read may need its own
         // marker repaired. Don't turn a failed read into a foreign replay.
         let file = self.roles.task_file(seat.name(), task, false)?;
@@ -680,7 +679,7 @@ impl<B: BusApi> Bridge<B> {
         }
         // A newer Sendback can complete on its own while the assignment
         // from an interrupted group is still waiting for redelivery.
-        if shared == Some(seq) {
+        if proven || shared == Some(seq) {
             return Ok(Some(format!(
                 "seat {} already completed assign seq {seq}",
                 seat.name()

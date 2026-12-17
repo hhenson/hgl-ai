@@ -1371,8 +1371,12 @@ batch revision it reconciled, after publishing the durable checkpoint.
 
 `HGL_ENDED/<seat>.<repo>-<issue>.assign` records the latest clean Assign or
 Sendback handoff with the same format, retention and compare-and-set rule.
-The bridge waits for this write before acknowledging successful work. It
-leaves the task open. A successor uses it to finish a pending tree registration after
+The bridge first records the exact completion at the same key with suffix
+`.<stream>.<seq>.done`. A later Sendback can advance the latest handoff
+while the Assign still needs tree repair. The exact record survives until
+the bucket's retention limit. The bridge waits for both writes before
+acknowledging successful work. The task stays open. A successor uses
+the shared record to finish a pending tree registration after
 handover. Upgrade all bridges that can serve a seat before relying on this
 recovery during a registry outage. When recovering a queued assignment across
 stream replacement, match both stream and sequence. Before acknowledging an

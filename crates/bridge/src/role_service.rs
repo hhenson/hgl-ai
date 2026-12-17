@@ -52,7 +52,10 @@ pub trait RoleService<B: BusApi>: Send + Sync + 'static {
 
     fn reserves_work_slot(&self, seat: &SeatConfig) -> bool;
     fn plan(&self, seat: &SeatConfig, note: &Note) -> Plan;
-    fn choose_create(&self, creates: Vec<(u64, Option<Create>)>) -> Option<(u64, Create)>;
+    fn choose_create(
+        &self,
+        creates: Vec<(hgl_ai_bus::DeliveryStamp, Option<Create>)>,
+    ) -> Option<(hgl_ai_bus::DeliveryStamp, Create)>;
     fn turn<'a>(&'a self, host: &'a Bridge<B>, job: Job) -> BoxFuture<'a, TurnOut>;
     fn mark_assign_done<'a>(
         &'a self,

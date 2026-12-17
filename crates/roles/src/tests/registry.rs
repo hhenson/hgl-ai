@@ -1,5 +1,56 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn grouped_sendback_keeps_exact_assign_completion_during_registry_repair() {
+    let h = harness();
+    let (started, gate) = h.gate_first_turn();
+    let key = "build-1.w1.demo-987";
+    let assign = note(Kind::Assign, "w1", 987, "original");
+    let task = assign.task().unwrap();
+    h.bus.deliver_in_stream("w1", 10, 1, 1, assign.clone());
+    h.bus
+        .deliver_in_stream("w1", 10, 2, 1, note(Kind::Sendback, "w1", 987, "grouped"));
+    let (tx, j) = h.start(&["w1"]);
+    assert_eq!(started.next().await, "ready");
+    assert!(h.calls("codex")[0].stdin.contains("grouped"));
+    let trees = Trees::new(&h.cfg, h.git.clone()).unwrap();
+    let held = FileLock::registry(trees.layout().root(), key)
+        .await
+        .unwrap();
+    gate.release();
+    assert_eq!(h.bus.wait_settled(2).await, [Ev::Ack]);
+    assert_eq!(h.bus.completed_assignment(&seat("w1"), &task), Some(2));
+    assert!(h.bus.events(1).is_empty());
+    stop_after_fetch(tx, j).await;
+    drop(held);
+
+    let dir = h.work().join("w1/demo-987");
+    let file = hgl_ai_tree::read_task(&dir).unwrap();
+    assert_eq!((file.assign_seq, file.handoff_seq), (Some(1), Some(2)));
+    assert_eq!(file.assign_done_seq, None);
+    assert_eq!(h.bus.trees()[key].assign_done_seq, None);
+    h.bus.deliver_in_stream("w1", 10, 1, 2, assign);
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .until("replayed assign settled", || {
+            h.bus.events(1).contains(&Ev::Ack)
+        })
+        .await;
+    stop_after_fetch(tx, j).await;
+    assert_eq!(h.calls("codex").len(), 1);
+    let file = hgl_ai_tree::read_task(&dir).unwrap();
+    assert_eq!(
+        (file.assign_done_stream, file.assign_done_seq),
+        (Some(10), Some(1))
+    );
+    let rec = &h.bus.trees()[key];
+    assert_eq!(
+        (rec.assign_done_stream, rec.assign_done_seq),
+        (Some(10), Some(1))
+    );
+    assert_eq!(h.bus.completed_assignment(&seat("w1"), &task), Some(2));
+}
+
 /// A CLI that wins the shared lock can deregister the tree before
 /// completion. The seat keeps serving and checks again under that lock.
 #[tokio::test(start_paused = true)]

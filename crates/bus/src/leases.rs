@@ -3,6 +3,10 @@ use hgl_ai_proto::capacity::{self, Assignment};
 
 const STARTS: &str = "_dispatch.starts";
 
+fn completion_key(seat: &Seat, task: &TaskKey, stream: i128, seq: u64) -> String {
+    format!("{}.assign.{stream}.{seq}.done", ended_key(seat, task))
+}
+
 fn buffered_key(seat: &Seat, task: &TaskKey, stamp: DeliveryStamp, token: &str) -> String {
     use sha2::{Digest, Sha256};
     // A delayed writer cannot replace a successor's marker. Keep the
@@ -585,10 +589,20 @@ impl Bus {
         seq: u64,
         stream: i128,
     ) -> Result<bool> {
-        Ok(self
+        let matches = |(r, _): (StoredEnd, i128)| r.record.seq == seq && r.stream == Some(stream);
+        // Older bridges wrote only the latest clean handoff. A later
+        // Sendback may have advanced it while tree repair was blocked.
+        if self
             .end_record(format!("{}.assign", ended_key(seat, task)))
             .await?
-            .is_some_and(|(r, _)| r.record.seq == seq && r.stream == Some(stream)))
+            .is_some_and(matches)
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .end_record(completion_key(seat, task, stream, seq))
+            .await?
+            .is_some_and(matches))
     }
 
     async fn end_record(&self, key: String) -> Result<Option<(StoredEnd, i128)>> {
@@ -647,6 +661,15 @@ impl Bus {
         task: &TaskKey,
         delivery: DeliveryStamp,
     ) -> Result<u64> {
+        // Preserve the exact delivery first. Both writes are idempotent
+        // even when a newer handoff wins the shared cursor during repair.
+        self.advance_end_record(
+            completion_key(seat, task, delivery.stream_created, delivery.seq),
+            delivery.seq,
+            Some(delivery.stream_created),
+            None,
+        )
+        .await?;
         self.advance_end_record(
             format!("{}.assign", ended_key(seat, task)),
             delivery.seq,

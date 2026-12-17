@@ -509,6 +509,40 @@ async fn ended_tasks_are_shared_and_a_later_end_stands(layout: Layout) {
     );
     assert_eq!(other.assign_done_put(&seat("w1"), &t, 8).await.unwrap(), 9);
     assert_eq!(bus.assign_done_get(&seat("w2"), &t).await.unwrap(), None);
+    // A later Sendback advances the latest handoff while repair of
+    // the Assign is interrupted. Another host can still prove both.
+    let worker = seat("w2");
+    let stream = bus.notes_created().await.unwrap();
+    let stamp = |seq| hgl_ai_bus::DeliveryStamp {
+        stream_created: stream,
+        seq,
+    };
+    for seq in [1, 2, 1] {
+        bus.assign_done_delivery(&worker, &t, stamp(seq))
+            .await
+            .unwrap();
+    }
+    assert_eq!(other.assign_done_get(&worker, &t).await.unwrap(), Some(2));
+    for seq in [1, 2] {
+        assert!(
+            other
+                .completed_in_stream(&worker, &t, seq, stream)
+                .await
+                .unwrap()
+        );
+    }
+    assert!(
+        !other
+            .completed_in_stream(&worker, &t, 1, stream + 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !other
+            .completed_in_stream(&worker, &t, 3, stream)
+            .await
+            .unwrap()
+    );
     assert_eq!(bus.ended_get(&seat("w1"), &t).await.unwrap(), None);
     assert_eq!(bus.ended_put(&seat("w1"), &t, 10).await.unwrap(), 10);
     assert_eq!(

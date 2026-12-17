@@ -315,7 +315,7 @@ impl<B: BusApi> Bridge<B> {
                     let pr = st.pending[*j].note().issue;
                     (
                         listed.iter().position(|l| *l == pr).unwrap_or(usize::MAX),
-                        st.pending[*j].seq(),
+                        st.pending[*j].stamp(),
                     )
                 });
                 if let Some(first) = present.first() {
@@ -330,22 +330,25 @@ impl<B: BusApi> Bridge<B> {
         // another member was delivered first in a different stream.
         let primary = members.first().copied().unwrap_or(idx);
         let stream = st.pending[primary].stamp().stream_created;
-        let notes_stream = (stream > 0).then_some(stream);
         let mut group = Vec::new();
         let mut creates = Vec::new();
-        let mut set_trees = Vec::new();
+        let mut set_trees: Vec<(hgl_ai_bus::DeliveryStamp, TaskKey, Create)> = Vec::new();
         let mut set_targets = Vec::new();
         let mut rest = Vec::new();
         for (j, ((d, p), h)) in st.pending.drain(..).zip(plans).zip(held).enumerate() {
             if work_stream(&target, d.stamp().stream_created) != work_stream(&target, stream) {
                 rest.push(d);
             } else if p.target == target && !h {
-                creates.push((d.seq(), p.create));
+                creates.push((d.stamp(), p.create));
                 group.push(d);
             } else if members.contains(&j)
                 && let (Target::Tree { task, .. }, Some(create)) = (&p.target, p.create)
             {
-                if !set_targets.contains(&p.target) {
+                if let Some(index) = set_targets.iter().position(|t| *t == p.target) {
+                    if d.stamp() > set_trees[index].0 {
+                        set_trees[index] = (d.stamp(), task.clone(), create);
+                    }
+                } else {
                     set_trees.push((d.stamp(), task.clone(), create));
                     set_targets.push(p.target.clone());
                 }
@@ -356,7 +359,7 @@ impl<B: BusApi> Bridge<B> {
         }
         st.pending = rest;
         // A deferred or redelivered note may have arrived after a newer one.
-        group.sort_by_key(|d| d.seq());
+        group.sort_by_key(|d| d.stamp());
         if let Target::Tree { task, review } = &target {
             // A turn of the task after its end is a restart: the tree is its now, not a
             // removal still owed (older notes of the task are moot, so these are later).
@@ -368,10 +371,11 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         let create = self.roles.choose_create(creates);
-        let creator = create.as_ref().map(|(seq, _)| hgl_ai_bus::DeliveryStamp {
-            stream_created: stream,
-            seq: *seq,
-        });
+        // A plain follow-up may lead the group. Only the selected creator
+        // identifies the generation of the checkout and its running turn.
+        let creator = create.as_ref().map(|(stamp, _)| *stamp);
+        let stream = creator.map_or(stream, |stamp| stamp.stream_created);
+        let notes_stream = (stream > 0).then_some(stream);
         // A Sendback can reuse a checkout without a creation plan. Protect
         // that handoff even while the turn is still writing the task file.
         let handoff = group
@@ -609,7 +613,7 @@ impl<B: BusApi> Bridge<B> {
                                 && n.sender.as_str() == self.cfg.github.coord_seat
                                 && n.task().as_ref() == Some(task)
                         })
-                        .max_by_key(|d| d.seq())
+                        .max_by_key(|d| d.stamp())
                 {
                     let seq = d.seq();
                     let recorded = match &out.audit_tree {
@@ -624,7 +628,8 @@ impl<B: BusApi> Bridge<B> {
                     if !recorded {
                         st.deferred
                             .push((d.clone(), Instant::now() + self.opts.hub_retry));
-                        ds.retain(|item| item.seq() != seq);
+                        let stamp = d.stamp();
+                        ds.retain(|item| item.stamp() != stamp);
                     }
                 }
                 if end.is_none()

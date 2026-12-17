@@ -109,21 +109,21 @@ fn adoption_proof(
     .then_some(Adoption::Merged)
 }
 
-/// Of a group's creates, by the stream sequence of the note asking, whatever order they
+/// Of a group's creates, by the delivery position of the note asking, whatever order they
 /// arrived in (a naked note comes back after later ones): the review sent last (the latest
 /// head), else the latest PR verdict's branch with every verdict head to check, else
 /// the implement sent first. A new implementor tree still starts at the earliest
 /// creating note's sequence.
-pub fn choose_create(creates: Vec<(u64, Option<Create>)>) -> Option<(u64, Create)> {
-    let mut review: Option<(u64, Create)> = None;
-    let mut implement: Option<(u64, Create)> = None;
+pub fn choose_create<P: Copy + Ord>(creates: Vec<(P, Option<Create>)>) -> Option<(P, Create)> {
+    let mut review: Option<(P, Create)> = None;
+    let mut implement: Option<(P, Create)> = None;
     let mut pr = None;
     let mut verdict_heads = Vec::new();
-    let mut first = u64::MAX;
+    let first = creates
+        .iter()
+        .filter_map(|(pos, c)| c.as_ref().map(|_| *pos))
+        .min()?;
     for (seq, c) in creates {
-        if c.is_some() {
-            first = first.min(seq);
-        }
         match c {
             Some(c @ Create::Review { .. }) if review.as_ref().is_none_or(|(s, _)| seq > *s) => {
                 review = Some((seq, c))
@@ -259,6 +259,16 @@ pub fn reused_start(
 /// that moved the task to this seat (PROTO-21).
 pub fn newest_handoff(notes: &[(u64, u64, Note)]) -> Option<u64> {
     handoffs(notes).max()
+}
+
+// Like DeliveryStamp::checkout, compare an unstamped checkout by sequence
+// in the incoming stream. Only an equal or newer delivery can bind it.
+fn prior_handoff(file: &TaskFile, stream: Option<i128>) -> (Option<i128>, Option<u64>) {
+    if file.notes_stream.is_none() && stream.is_some() {
+        (stream, file.effective_seq())
+    } else {
+        (file.notes_stream, file.handoff_seq)
+    }
 }
 
 /// The stream sequences of the `assign` and `sendback` notes among these.
@@ -689,10 +699,10 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                 let mut start: Option<(Classed, Option<u64>)> = None;
                 let mut made = false;
                 let mut file = match &job.create {
-                    Some((seq, c)) => {
+                    Some((stamp, c)) => {
                         let trees = self.trees.clone();
-                        let (s, t, c, seq) = (name.clone(), task.clone(), c.clone(), *seq);
-                        let stream = job.notes_stream;
+                        let (s, t, c, seq) = (name.clone(), task.clone(), c.clone(), stamp.seq);
+                        let stream = (stamp.stream_created > 0).then_some(stamp.stream_created);
                         // No GitHub call during a hold (ROLE-19).
                         let title = job.hold.is_none().then(|| self.deps.title.clone());
                         let lookup = job.hold.is_none().then(|| self.deps.pulls.clone());
@@ -749,7 +759,7 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                 } else {
                     handoffs(&job.notes)
                         .filter(|n| {
-                            (job.notes_stream, Some(*n)) > (file.notes_stream, file.handoff_seq)
+                            (job.notes_stream, Some(*n)) > prior_handoff(&file, job.notes_stream)
                         })
                         .map(|n| (job.notes_stream, n))
                         .collect()
@@ -1012,7 +1022,11 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
             let handoff = implementor
                 .then(|| newest_handoff(&job.notes))
                 .flatten()
-                .filter(|n| (job.notes_stream, Some(*n)) > (f.notes_stream, f.handoff_seq));
+                .filter(|n| {
+                    let next = (job.notes_stream, Some(*n));
+                    let prior = prior_handoff(f, job.notes_stream);
+                    next > prior || (next == prior && f.notes_stream != job.notes_stream)
+                });
             if let Some(n) = handoff {
                 if f.notes_stream != job.notes_stream {
                     f.created_stream = f.created_stream.or(f.notes_stream);

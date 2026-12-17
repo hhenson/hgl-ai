@@ -1751,6 +1751,39 @@ fn pushed_heads(h: &H) -> (String, String) {
     (push("set-a", "a.txt"), push("set-b", "b.txt"))
 }
 
+#[tokio::test(start_paused = true)]
+async fn primary_review_uses_the_selected_creators_delivery_stamp() {
+    for (kind, old, new) in [(Kind::Review, 40, 1), (Kind::Note, 1, 2)] {
+        let h = harness();
+        let (a, b) = pushed_heads(&h);
+        h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+        let mut first = note(kind, "r1", 5, "earlier delivery");
+        if kind == Kind::Review {
+            first.head = Some(a);
+        }
+        let mut review = note(Kind::Review, "r1", 5, "new review");
+        review.head = Some(b.clone());
+        h.bus.deliver_in_stream("r1", 10, old, 1, first);
+        h.bus.deliver_in_stream("r1", 20, new, 1, review);
+        let (tx, j) = h.start(&["r1"]);
+        assert_eq!(h.bus.wait_settled(old).await, [Ev::Ack]);
+        assert_eq!(h.bus.wait_settled(new).await, [Ev::Ack]);
+        assert_eq!(h.calls("claude").len(), 1);
+        let dir = h.work().join("r1/demo-5-review");
+        let f = hgl_ai_tree::read_task(&dir).unwrap();
+        assert_eq!(f.head, Some(b));
+        assert_eq!((f.notes_stream, f.seq), (Some(20), Some(new)));
+        let end = note(Kind::Closed, "r1", 5, "closed");
+        h.bus.deliver_in_stream("r1", 10, 3, 2, end.clone());
+        assert_eq!(h.bus.wait_settled(3).await, [Ev::Ack]);
+        assert!(dir.exists());
+        h.bus.deliver_in_stream("r1", 20, 4, 1, end);
+        assert_eq!(h.bus.wait_settled(4).await, [Ev::Ack]);
+        assert!(!dir.exists());
+        stop_after_fetch(tx, j).await;
+    }
+}
+
 /// hgl-ai#1769: a review set's notes run one turn, in the first member's review tree, with
 /// a review tree for each other member beside it; the first tree's task lists them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

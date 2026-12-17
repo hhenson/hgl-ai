@@ -223,7 +223,7 @@ struct Inner {
     revision: AtomicU64,
     /// `HGL_ENDED`: key -> seq
     ended: Mutex<HashMap<String, u64>>,
-    completions: Mutex<HashMap<String, (i128, u64)>>,
+    completions: Mutex<HashMap<String, BTreeSet<hgl_ai_bus::DeliveryStamp>>>,
     /// Make the `HGL_ENDED` reads, or writes, fail.
     ended_reads_down: AtomicBool,
     ended_writes_down: AtomicBool,
@@ -923,7 +923,7 @@ impl FakeBus {
     pub fn completed_assignment(&self, seat: &Seat, task: &TaskKey) -> Option<u64> {
         g(&self.0.completions)
             .get(&ended_key(seat, task))
-            .map(|&(_, seq)| seq)
+            .and_then(|stamps| stamps.last().map(|stamp| stamp.seq))
     }
 
     #[cfg(feature = "integration-tests")]
@@ -1742,8 +1742,9 @@ impl TaskBus for FakeBus {
         delivery: hgl_ai_bus::DeliveryStamp,
     ) -> Result<bool> {
         self.ended_up(&self.0.ended_reads_down)?;
-        Ok(g(&self.0.completions).get(&ended_key(seat, task)).copied()
-            == Some((delivery.stream_created, delivery.seq)))
+        Ok(g(&self.0.completions)
+            .get(&ended_key(seat, task))
+            .is_some_and(|stamps| stamps.contains(&delivery)))
     }
     async fn repair_tree_assignment(&self, observed: &TreeRecord, seq: u64) -> Result<()> {
         if self.0.tree_put_down.load(Ordering::SeqCst) {
@@ -1771,12 +1772,11 @@ impl TaskBus for FakeBus {
         task: &TaskKey,
         delivery: hgl_ai_bus::DeliveryStamp,
     ) -> Result<()> {
-        let stamp = (delivery.stream_created, delivery.seq);
         self.ended_up(&self.0.ended_writes_down)?;
-        let mut e = g(&self.0.completions);
-        let v = e.entry(ended_key(seat, task)).or_insert(stamp);
-        *v = (*v).max(stamp);
-        drop(e);
+        g(&self.0.completions)
+            .entry(ended_key(seat, task))
+            .or_default()
+            .insert(delivery);
         self.0.watch.bump();
         Ok(())
     }
