@@ -1353,13 +1353,19 @@ A later end replaces an earlier one. A record outlives the notes stream by a day
 `HGL_ENDED/<seat>.<repo>-<issue>.buffer.<stream>.<seq>.<lease>` records
 a bridge buffering an Assign or Sendback. The suffix is the SHA-256 hex
 digest of the seat lease token. The bridge writes the marker before making
-the delivery runnable. After writing and again before planning, check the
-exact retained message, including its stream, seat, task and kind. A missing
-message can run only with a matching checkpoint and live buffer marker.
+the delivery runnable and verifies the exact stream, seat, task and kind.
 Capacity rechecks the marker against the current lease on every recovery.
 Renewal preserves it. Expiry or takeover ends temporary retention, even if
 an older checkpoint recorded buffering. Buffering alone cannot transfer
 ownership. Admitted work keeps its slot until landing or closure.
+
+Before planning, the bridge requires a live buffer marker and a reservation
+for the exact delivery. For work outside the capacity checkpoint, it reserves
+the retained delivery in `HGL_ENDED/_dispatch.starts` under the admission
+write fence. A missing delivery without either reservation loses its marker
+before the bridge discards it. Dispatch includes these starts in capacity
+and checks their revision at publication. The coordinator clears only the
+batch revision it reconciled, after publishing the durable checkpoint.
 
 `HGL_ENDED/<seat>.<repo>-<issue>.assign` records the latest clean Assign or
 Sendback handoff with the same format, retention and compare-and-set rule.

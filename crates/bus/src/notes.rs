@@ -466,8 +466,21 @@ impl Bus {
         seq: u64,
         origin: i128,
     ) -> Result<bool> {
+        Ok(self
+            .retained_handoff(seat, task, seq, origin)
+            .await?
+            .is_some())
+    }
+
+    pub(super) async fn retained_handoff(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        seq: u64,
+        origin: i128,
+    ) -> Result<Option<Note>> {
         if seq == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         let stream = self
             .js
@@ -475,13 +488,14 @@ impl Bus {
             .await
             .map_err(|e| missing(STREAM_NOTES, e))?;
         if stream.cached_info().created.unix_timestamp_nanos() != origin {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(m) = self.stream_raw(STREAM_NOTES, &stream, seq, None).await? else {
-            return Ok(false);
+            return Ok(None);
         };
-        let matches =
-            parse_note(m.subject.as_str(), &m.payload, self.coord_seat()).is_ok_and(|note| {
+        let note = parse_note(m.subject.as_str(), &m.payload, self.coord_seat())
+            .ok()
+            .filter(|note| {
                 note.recipient == *seat
                     && note.task().is_some_and(|t| {
                         t.issue == task.issue && t.repo.eq_ignore_ascii_case(&task.repo)
@@ -491,7 +505,10 @@ impl Bus {
                         hgl_ai_proto::Kind::Assign | hgl_ai_proto::Kind::Sendback
                     )
             });
-        Ok(matches && self.notes_tail().await?.0 == origin.to_string())
+        if note.is_some() && self.notes_tail().await?.0 != origin.to_string() {
+            return Ok(None);
+        }
+        Ok(note)
     }
 
     /// Inspect an exact stream position. `None` is missing history, distinct from

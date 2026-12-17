@@ -190,6 +190,7 @@ pub(crate) struct Work {
     pub trees: Vec<TreeRecord>,
     pub pending: Vec<Assignment>,
     pub(super) registrations: capacity::Registrations,
+    pub(super) starts_revision: u64,
 }
 
 impl Work {
@@ -203,10 +204,22 @@ impl Work {
         // Retained notes outlive their reservations, including assignments from
         // before HGL_ENDED. Read each inbox once, before the trees: the bridge
         // can admit work and acknowledge the note during this observation.
-        let mut queued = lifecycle::reservations(bus, hosts, pending, stream).await?;
+        let start = lifecycle::created(stream)?;
+        let (starts, starts_revision) = bus.handoff_starts().await?;
+        let mut candidates = pending.to_vec();
+        for claim in starts {
+            if !candidates.iter().any(|a| {
+                a.seat == claim.seat
+                    && a.task == claim.task
+                    && a.seq == claim.seq
+                    && Some(a.stream.unwrap_or(start)) == claim.stream
+            }) {
+                candidates.push(claim);
+            }
+        }
+        let mut queued = lifecycle::reservations(bus, hosts, &candidates, stream).await?;
         let trees = bus.trees_strict().await?;
         let registered = lifecycle::registered(bus, &trees, hosts, stream, None).await?;
-        let start = lifecycle::created(stream)?;
         for a in &mut queued {
             a.stream.get_or_insert(start);
         }
@@ -273,6 +286,7 @@ impl Work {
             trees: live,
             pending: queued,
             registrations: registered.origins,
+            starts_revision,
         })
     }
 
@@ -574,6 +588,7 @@ impl History {
             &serde_json::to_string(&snapshot).expect("caps encode"),
         )
         .await?;
+        bus.checkpoint_handoff_starts(work.starts_revision).await?;
         Ok((snapshot, work))
     }
 }
@@ -1218,6 +1233,7 @@ impl Dispatch<'_> {
         .await?;
         let result = async {
             let (stream, _) = self.bus.notes_tail().await?;
+            let starts_revision = self.bus.handoff_starts().await?.1;
             let mut hosts = self.bus.hosts().await?;
             let forge_for = self.adapters();
             let mut preflight = Box::pin(assignment(
@@ -1358,7 +1374,9 @@ impl Dispatch<'_> {
             {
                 return Ok(Admission::Refused(refused(why)));
             }
-            if self.bus.state_last(KEY).await?.1 != revision {
+            if self.bus.state_last(KEY).await?.1 != revision
+                || self.bus.handoff_starts().await?.1 != starts_revision
+            {
                 return Ok(Admission::Refused(refused(
                     "capacity changed during admission".into(),
                 )));

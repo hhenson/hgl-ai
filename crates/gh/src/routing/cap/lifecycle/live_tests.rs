@@ -123,6 +123,7 @@ async fn buffered_assignment_holds_last_slot_across_expiry_and_replacement() {
                 .unwrap()
         );
         lease.refresh().await.unwrap();
+        let token = lease.record().token.clone();
         if replace {
             recreate(&h.url).await;
         } else {
@@ -138,7 +139,7 @@ async fn buffered_assignment_holds_last_slot_across_expiry_and_replacement() {
         assert_eq!(snapshot.repos["demo"].tasks, [1]);
         assert!(snapshot.pending[0].in_flight);
         assert!(
-            b.retired_handoffs(&note.recipient, vec![(task.clone(), d.stamp())])
+            b.reserve_handoffs(&note.recipient, &token, vec![(task.clone(), d.stamp())])
                 .await
                 .unwrap()
                 .is_empty()
@@ -162,7 +163,7 @@ async fn buffered_assignment_holds_last_slot_across_expiry_and_replacement() {
                 .is_empty()
         );
         assert!(
-            !b.retired_handoffs(&note.recipient, vec![(task.clone(), d.stamp())])
+            !b.reserve_handoffs(&note.recipient, &token, vec![(task.clone(), d.stamp())])
                 .await
                 .unwrap()
                 .is_empty()
@@ -190,17 +191,16 @@ async fn unobserved_buffer_cannot_start_after_replacement_reuses_its_sequence() 
             .unwrap()
     );
     assert!(
-        b.retired_handoffs(seat, vec![(task.clone(), d.stamp())])
+        b.handoff_at(seat, &task, d.seq, d.stamp().stream_created)
             .await
             .unwrap()
-            .is_empty()
     );
     recreate(&h.url).await;
     assert_eq!(b.send(&note).await.unwrap().seq, d.seq);
     let snapshot = publish(&b, &mut History::default()).await;
     assert_eq!(snapshot.repos["demo"].tasks, [1]);
     assert!(
-        !b.retired_handoffs(seat, vec![(task.clone(), d.stamp())])
+        !b.reserve_handoffs(seat, &lease.record().token, vec![(task.clone(), d.stamp())])
             .await
             .unwrap()
             .is_empty()
@@ -234,10 +234,9 @@ async fn selective_deletion_requires_a_checkpoint_to_keep_the_last_slot() {
                 .unwrap()
         );
         assert!(
-            b.retired_handoffs(seat, handoff())
+            b.handoff_at(seat, &task, seq, d.stamp().stream_created)
                 .await
                 .unwrap()
-                .is_empty()
         );
         if checkpoint {
             assert_eq!(
@@ -272,7 +271,7 @@ async fn selective_deletion_requires_a_checkpoint_to_keep_the_last_slot() {
             assert!(matches!(result, Admission::Sent(_)));
         }
         assert_eq!(
-            b.retired_handoffs(seat, handoff())
+            b.reserve_handoffs(seat, &lease.record().token, handoff())
                 .await
                 .unwrap()
                 .is_empty(),
@@ -282,6 +281,175 @@ async fn selective_deletion_requires_a_checkpoint_to_keep_the_last_slot() {
         let after = publish(&b, &mut History::default()).await;
         assert!(!after.repos["demo"].tasks.contains(&1));
     }
+}
+
+#[tokio::test]
+async fn deletion_after_lookup_cannot_steal_the_starting_handoffs_slot() {
+    for lose_fence in [false, true] {
+        Box::pin(race_handoff_start(lose_fence)).await;
+    }
+}
+
+async fn race_handoff_start(lose_fence: bool) {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let before = publish(&b, &mut History::default()).await;
+    let mut note = assignment_note(1);
+    note.class = Some(hgl_ai_proto::TaskClass::Complex);
+    let seat = &note.recipient;
+    let task = note.task().unwrap();
+    let lease = b
+        .lock_acquire(&hgl_ai_proto::seat_lock_key(seat), "bridge")
+        .await
+        .unwrap();
+    let token = &lease.record().token;
+    let mut inbox = b.inbox(seat).await.unwrap();
+    b.send(&note).await.unwrap();
+    let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let handoff = || vec![(task.clone(), d.stamp())];
+    assert!(
+        b.buffer_handoff(seat, &task, d.stamp(), token)
+            .await
+            .unwrap()
+    );
+    // The exact lookup succeeded. Remove the note before the start write.
+    let pause = b.pause_write_fixture("commit:_dispatch.starts", 0);
+    let mut start = Box::pin(b.reserve_handoffs(seat, token, handoff()));
+    tokio::select! {
+        _ = pause.wait() => {}
+        result = &mut start => panic!("missing handoff commit: {result:?}"),
+    }
+    let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+    js.get_stream(STREAM_NOTES)
+        .await
+        .unwrap()
+        .delete_message(d.seq)
+        .await
+        .unwrap();
+    if lose_fence {
+        // The publisher fences the suspended start and consumes the last
+        // slot. A late write must fail and retry against the missing note.
+        let writer = b
+            .lock_snapshot("lock.dispatch.commit")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(writer.release_unchanged().await.unwrap());
+        assert!(matches!(
+            try_last_slot(&b, json!(before)).await,
+            Admission::Sent(_)
+        ));
+        pause.wait().await;
+        assert!(start.await.is_err());
+        assert_eq!(
+            b.reserve_handoffs(seat, token, handoff()).await.unwrap(),
+            handoff()
+        );
+        assert!(b.handoff_starts().await.unwrap().0.is_empty());
+        assert!(!b.buffered_handoff(seat, &task, d.stamp()).await.unwrap());
+        return;
+    }
+    pause.wait().await;
+    assert!(start.await.unwrap().is_empty());
+    let (starts, revision) = b.handoff_starts().await.unwrap();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].class, note.class);
+    assert!(revision > 0);
+    assert!(
+        matches!(try_last_slot(&b, json!(before)).await, Admission::Refused(why) if why.contains("cap reached: demo 1 of 1"))
+    );
+    assert!(
+        b.reserve_handoffs(seat, token, handoff())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Another start between the coordinator's read and cleanup preserves
+    // both claims. Only the checkpoint that read them both can retire them.
+    let second = assignment_note(3);
+    b.send(&second).await.unwrap();
+    let next = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let other = second.task().unwrap();
+    assert!(
+        b.buffer_handoff(seat, &other, next.stamp(), token)
+            .await
+            .unwrap()
+    );
+    assert!(
+        b.reserve_handoffs(seat, token, vec![(other, next.stamp())])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    b.checkpoint_handoff_starts(revision).await.unwrap();
+    assert_eq!(b.handoff_starts().await.unwrap().0.len(), 2);
+    let snapshot = publish(&b, &mut History::default()).await;
+    assert_eq!(snapshot.repos["demo"].tasks, [1, 3]);
+    assert!(b.handoff_starts().await.unwrap().0.is_empty());
+    assert!(
+        b.reserve_handoffs(seat, token, handoff())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        publish(&b, &mut History::default()).await.repos["demo"].tasks,
+        [1, 3]
+    );
+}
+
+#[tokio::test]
+async fn discarding_a_missing_handoff_retires_evidence_for_a_scan_in_progress() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let note = assignment_note(1);
+    let seat = &note.recipient;
+    let task = note.task().unwrap();
+    let mut lease = b
+        .lock_acquire(&hgl_ai_proto::seat_lock_key(seat), "bridge")
+        .await
+        .unwrap();
+    let token = &lease.record().token;
+    let mut inbox = b.inbox(seat).await.unwrap();
+    b.send(&note).await.unwrap();
+    let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    assert!(
+        b.buffer_handoff(seat, &task, d.stamp(), token)
+            .await
+            .unwrap()
+    );
+    // Stop at the boundary between scanning history and reconciling buffers.
+    let mut scan = History {
+        stream: d.stamp().stream_created.to_string(),
+        ..Default::default()
+    };
+    let (page, last) = b.read_note_history_page(1, 1000).await.unwrap();
+    for n in page {
+        fold(&mut scan.pending, n.seq, &n.note);
+    }
+    scan.through = last.unwrap();
+    assert_eq!(scan.pending.len(), 1);
+    let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+    js.get_stream(STREAM_NOTES)
+        .await
+        .unwrap()
+        .delete_message(d.seq)
+        .await
+        .unwrap();
+    let retired = b
+        .reserve_handoffs(seat, token, vec![(task.clone(), d.stamp())])
+        .await
+        .unwrap();
+    assert_eq!(retired, [(task.clone(), d.stamp())]);
+    lease.refresh().await.unwrap();
+    assert!(!b.buffered_handoff(seat, &task, d.stamp()).await.unwrap());
+    assert!(publish(&b, &mut scan).await.pending.is_empty());
+    let snapshot = publish(&b, &mut History::default()).await;
+    assert!(snapshot.pending.is_empty());
+    assert!(matches!(
+        try_last_slot(&b, json!(snapshot)).await,
+        Admission::Sent(_)
+    ));
 }
 
 #[tokio::test]
@@ -313,7 +481,7 @@ async fn a_dead_bridge_cannot_pin_a_buffer_in_the_checkpoint() {
     let _successor = b.lock_take_over(&key, "successor", "bridge").await.unwrap();
     assert!(!b.buffered_handoff(seat, &task, d.stamp()).await.unwrap());
     assert_eq!(
-        b.retired_handoffs(seat, vec![(task, d.stamp())])
+        b.reserve_handoffs(seat, &lease.record().token, vec![(task, d.stamp())])
             .await
             .unwrap()
             .len(),

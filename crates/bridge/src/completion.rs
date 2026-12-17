@@ -48,7 +48,8 @@ impl<B: BusApi> Bridge<B> {
                 return !st.pending.is_empty();
             }
             let checked = Box::pin(async {
-                let retired = bus.retired_handoffs(seat.name(), handoffs).await?;
+                let token = self.confirm_seat_lease(seat).await?;
+                let retired = bus.reserve_handoffs(seat.name(), &token, handoffs).await?;
                 self.confirm_seat_lease(seat).await?;
                 Ok::<_, BusError>(retired)
             })

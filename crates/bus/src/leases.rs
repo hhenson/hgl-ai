@@ -1,4 +1,7 @@
 use super::*;
+use hgl_ai_proto::capacity::{self, Assignment};
+
+const STARTS: &str = "_dispatch.starts";
 
 fn buffered_key(seat: &Seat, task: &TaskKey, stamp: DeliveryStamp, token: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -458,47 +461,119 @@ impl Bus {
                 .is_some())
     }
 
-    /// If history vanished before the coordinator ever observed a delivery,
-    /// its marker alone cannot reserve capacity. A retired delivery may run
-    /// only while its bridge owns the buffer and the checkpoint covers
-    /// that exact position. First/last bounds cannot rule out deletions.
-    pub async fn retired_handoffs(
+    /// Handoffs authorized since the last capacity checkpoint. A reader
+    /// must include these even if Notes has lost the original delivery.
+    pub async fn handoff_starts(&self) -> Result<(Vec<Assignment>, u64)> {
+        let store = self.store(&self.ended, KV_ENDED).await?;
+        let Some(entry) = live_entry(store, STARTS).await? else {
+            return Ok((Vec::new(), 0));
+        };
+        let starts =
+            serde_json::from_slice(&entry.value).map_err(|e| nats("reading handoff starts", e))?;
+        Ok((starts, entry.revision))
+    }
+
+    /// Only the coordinator calls this, after storing the checkpoint
+    /// containing this batch. A concurrent addition keeps the whole batch.
+    pub async fn checkpoint_handoff_starts(&self, revision: u64) -> Result<()> {
+        if revision == 0 {
+            return Ok(());
+        }
+        let store = self.store(&self.ended, KV_ENDED).await?;
+        match store.purge_expect_revision(STARTS, Some(revision)).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => Ok(()),
+            Err(e) => Err(nats("retiring checkpointed handoffs", e)),
+        }
+    }
+
+    /// A retained message can disappear during the remaining dispatch reads.
+    /// Reserve its exact position before planning. If the delivery has already
+    /// disappeared, only a prior reservation can authorize the live buffer.
+    pub async fn reserve_handoffs(
         &self,
         seat: &Seat,
+        token: &str,
         handoffs: Vec<(TaskKey, DeliveryStamp)>,
     ) -> Result<Vec<(TaskKey, DeliveryStamp)>> {
-        let mut missing = Vec::new();
-        for (task, stamp) in handoffs {
-            if !self
-                .handoff_at(seat, &task, stamp.seq, stamp.stream_created)
+        if token.is_empty()
+            || self
+                .lock_get(&hgl_ai_proto::seat_lock_key(seat))
                 .await?
-            {
-                missing.push((task, stamp));
-            }
+                .is_none_or(|lease| lease.token != token)
+        {
+            return Ok(handoffs);
         }
-        if missing.is_empty() {
-            return Ok(missing);
-        }
-        let Some(entry) = self.state_get(hgl_ai_proto::capacity::KEY).await? else {
-            return Ok(missing);
-        };
-        let snapshot: hgl_ai_proto::capacity::Snapshot = serde_json::from_str(&entry.value)
-            .map_err(|e| nats("reading buffered handoff reservation", e))?;
-        let origin = snapshot.stream.parse().ok();
         let mut retired = Vec::new();
-        for (task, stamp) in missing {
-            let reserved = snapshot.pending.iter().any(|a| {
-                a.seat == *seat
-                    && a.task.issue == task.issue
-                    && a.task.repo.eq_ignore_ascii_case(&task.repo)
-                    && a.seq == stamp.seq
-                    && a.stream.or(origin) == Some(stamp.stream_created)
-            });
-            if !reserved || !self.buffered_handoff(seat, &task, stamp).await? {
+        for (task, stamp) in handoffs {
+            let key = buffered_key(seat, &task, stamp, token);
+            if !Box::pin(self.admission_write(KV_ENDED, |commit| {
+                self.reserve_handoff(seat, &task, stamp, &key, commit)
+            }))
+            .await?
+            {
                 retired.push((task, stamp));
             }
         }
         Ok(retired)
+    }
+
+    async fn reserve_handoff(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        stamp: DeliveryStamp,
+        key: &str,
+        commit: notes::AdmissionCommit,
+    ) -> Result<bool> {
+        if self.end_record(key.to_owned()).await?.is_none() {
+            return Ok(false);
+        }
+        let matches = |a: &Assignment, origin| {
+            a.seat == *seat
+                && a.task.issue == task.issue
+                && a.task.repo.eq_ignore_ascii_case(&task.repo)
+                && a.seq == stamp.seq
+                && a.stream.or(origin) == Some(stamp.stream_created)
+        };
+        // Read the starts first. A concurrent checkpoint can only remove
+        // them after its own durable write, never in the opposite order.
+        let (mut starts, _) = self.handoff_starts().await?;
+        if starts.iter().any(|a| matches(a, None)) {
+            return Ok(true);
+        }
+        if let Some(entry) = self.state_get(capacity::KEY).await? {
+            let snapshot: capacity::Snapshot = serde_json::from_str(&entry.value)
+                .map_err(|e| nats("reading buffered handoff reservation", e))?;
+            let origin = snapshot.stream.parse().ok();
+            if snapshot.pending.iter().any(|a| matches(a, origin)) {
+                return Ok(true);
+            }
+        }
+        let Some(note) = self
+            .retained_handoff(seat, task, stamp.seq, stamp.stream_created)
+            .await?
+        else {
+            // A scan may already have read this note. Remove only our own
+            // lease's evidence before discarding the last runnable copy.
+            commit.write(self, key, &[]).await?;
+            return Ok(false);
+        };
+        starts.push(Assignment {
+            stream: Some(stamp.stream_created),
+            task: TaskKey {
+                repo: hgl_ai_proto::repo_key(&task.repo),
+                issue: task.issue,
+            },
+            seat: seat.clone(),
+            seq: stamp.seq,
+            branch: note.branch,
+            class: note.class,
+            in_flight: true,
+        });
+        let bytes = serde_json::to_vec(&starts).map_err(|e| nats("encoding handoff starts", e))?;
+        commit.write(self, STARTS, &bytes).await?;
+        Ok(true)
     }
 
     /// Across replacement only an identified generation is evidence.
