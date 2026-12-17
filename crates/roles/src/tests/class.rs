@@ -20,16 +20,29 @@ async fn a_fresh_checkout_takes_the_creators_class_after_an_unstamped_predecesso
         h.bus
             .until("creator settled", || h.bus.events(1) == [Ev::Ack])
             .await;
-        let f = hgl_ai_tree::read_task(&h.work().join("w1/demo-23")).unwrap();
-        let t = &h.bus.trees()["build-1.w1.demo-23"];
-        assert_eq!(
-            (f.class, f.class_stream, f.class_seq),
-            (Some(TaskClass::Complex), Some(20), Some(1))
-        );
-        assert_eq!(
-            (t.class, t.class_stream, t.class_seq),
-            (f.class, f.class_stream, f.class_seq)
-        );
+        let check = || {
+            let f = hgl_ai_tree::read_task(&h.work().join("w1/demo-23")).unwrap();
+            let t = &h.bus.trees()["build-1.w1.demo-23"];
+            assert_eq!(
+                (f.class, f.class_stream, f.class_seq),
+                (Some(TaskClass::Complex), Some(20), Some(1))
+            );
+            assert_eq!(
+                (t.class, t.class_stream, t.class_seq),
+                (f.class, f.class_stream, f.class_seq)
+            );
+        };
+        check();
+        // The other seat's unstamped 40 is still registered on every reuse.
+        for (seq, class) in [(2, None), (3, Some(TaskClass::Complex))] {
+            let mut n = note(Kind::Sendback, "w1", 23, "reuse checkout");
+            n.class = class;
+            h.bus.deliver_in_stream("w1", 20, seq, 1, n);
+            h.bus
+                .until("reuse settled", || h.bus.events(seq) == [Ev::Ack])
+                .await;
+            check();
+        }
         stop_after_fetch(tx, j).await;
     }
 }

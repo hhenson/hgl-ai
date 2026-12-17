@@ -204,11 +204,11 @@ pub fn task_class(
 
 /// The task's class in these `HGL_TREES` records: of its implementor trees on any host and
 /// seat, the one a note set last, by stream sequence (as `TreeRecord::merge_held` orders it).
-pub fn newest_class(recs: &[TreeRecord], task: &TaskKey, stream: Option<i128>) -> Classed {
+pub fn newest_class(recs: &[TreeRecord], task: &TaskKey) -> Classed {
     recs.iter()
         .filter(|r| &r.task == task && !r.review && r.class.is_some())
-        .max_by_key(|r| (r.class_position(stream), &r.created_at))
-        .map_or((None, None), |r| (r.class, r.class_position(stream)))
+        .max_by_key(|r| (r.class_position(None), &r.created_at))
+        .map_or((None, None), |r| (r.class, r.class_position(None)))
 }
 
 /// Where a kept implementor tree's class starts from when a turn brings it newer handoffs
@@ -229,8 +229,16 @@ pub fn reused_start(
 ) -> (Classed, Option<u64>) {
     let stream = handoffs.iter().max().and_then(|p| p.0);
     let own = (own.0, own.1.map(|(s, n)| (s.or(stream), n)));
-    let newest = newest_class(recs, task, stream);
-    let from = if newest.1 > own.1 { newest } else { own };
+    // Only this kept checkout can migrate its legacy cursor to the
+    // incoming stream. Another checkout can supply a missing class,
+    // but its unstamped sequence cannot order notes in this stream.
+    let (class, position) = newest_class(recs, task);
+    let position = position.filter(|(s, _)| s.is_some() || stream.is_none());
+    let from = if position > own.1 || own.0.is_none() {
+        (class, position)
+    } else {
+        own
+    };
     let Some(&last) = handoffs.iter().max() else {
         return (from, None);
     };
@@ -710,7 +718,7 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                                 // Read before this tree's own record replaces the old one.
                                 if made && !*review && created.file.class.is_none() {
                                     let recs = self.tree_records(task).await;
-                                    start = Some((newest_class(&recs, task, None), Some(seq)));
+                                    start = Some((newest_class(&recs, task), Some(seq)));
                                 }
                                 if !created.reused
                                     && let Err(e) = self.bus.tree_put(&created.record).await
@@ -2446,6 +2454,27 @@ mod tests {
         assert_eq!(
             start(&[rec("w1", Some(Simple), Some(3), Some(8))], 9),
             (own, None)
+        );
+        // On the first stamped handoff only the local legacy cursor
+        // migrates. A remote cursor needs its own stream evidence.
+        let stamped = |local, records: &[TreeRecord]| {
+            reused_start(
+                local,
+                Some((Some(20), 3)),
+                &w1.key(),
+                records,
+                &task,
+                &[(Some(20), 9)],
+            )
+            .0
+        };
+        assert_eq!(stamped(own, &both), (Some(Simple), Some((Some(20), 3))));
+        assert_eq!(stamped((None, None), &both), (Some(Complex), None));
+        let mut proved = w2;
+        proved.notes_stream = Some(20);
+        assert_eq!(
+            stamped(own, &[proved]),
+            (Some(Complex), Some((Some(20), 7)))
         );
     }
 
