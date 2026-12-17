@@ -9,7 +9,7 @@ use hgl_ai_proto::{
         Platform, VerdictValue, VerdictWord, check_build_id, move_key, run_key, verdict_key,
         verdict_platform,
     },
-    check_head,
+    check_handle, check_head, check_state_key,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -70,9 +70,16 @@ pub(crate) struct Authority {
 }
 
 impl Registration {
-    fn valid(&self, s: &Settings, stream: &str) -> bool {
+    fn validate(&self, s: &Settings, stream: &str) -> Result<()> {
         let t = &self.target;
-        self.stream == stream
+        // Validate the entire write set on publication and replay. A task
+        // number can be wider than the PR even when its generation key fits.
+        check_handle(&self.by)?;
+        check_state_key(&generation_key(t))?;
+        for number in [t.pr, t.task] {
+            check_state_key(&crate::authors::key(&t.repo, number))?;
+        }
+        if self.stream == stream
             && !self.generation.is_empty()
             && s.repos.contains(&t.repo)
             && !s.github_serves(&t.repo)
@@ -85,7 +92,11 @@ impl Registration {
                 .all(|id| check_head(id).is_ok())
             && (!t.author.is_reserved() || t.author.is_owner())
             && t.family.as_str() != "unknown"
-            && !self.by.is_empty()
+        {
+            Ok(())
+        } else {
+            Err(invalid("invalid owner landing registration"))
+        }
     }
 
     pub(super) async fn matches(
@@ -155,7 +166,7 @@ async fn entries(bus: &Bus, s: &Settings, stream: &str, through: u64) -> Result<
                 continue;
             };
             let t = &work.target;
-            if !work.valid(s, stream)
+            if work.validate(s, stream).is_err()
                 || n.by.as_ref() != Some(&work.by)
                 || n.repo.as_ref() != Some(&t.repo)
                 || n.issue != t.pr
@@ -247,11 +258,11 @@ pub async fn publish(
             _ => current.map(|row| row.value).unwrap_or_default(),
         },
     };
-    if !registration.valid(s, &stream)
-        || (!matches!(action, Action::Withdraw(_))
-            && !s
-                .lander_repos()?
-                .contains(&registration.target.repo.as_str()))
+    registration.validate(s, &stream)?;
+    if !matches!(action, Action::Withdraw(_))
+        && !s
+            .lander_repos()?
+            .contains(&registration.target.repo.as_str())
     {
         return Err(invalid("invalid owner landing or repository not served"));
     }

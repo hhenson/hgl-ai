@@ -2,6 +2,7 @@ use super::*;
 use crate::land::owner::{self, Action, Target};
 
 mod dispatch;
+mod retention;
 
 const LINUX_BUILD: &str = "20261215-101010-abc123";
 

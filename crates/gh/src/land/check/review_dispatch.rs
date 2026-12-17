@@ -252,13 +252,27 @@ impl Checks<'_> {
             #[cfg(all(test, feature = "integration-tests"))]
             dispatch_fixture::pause(&dispatch_fixture::OWNER_GUARD_COMPLETE).await;
         }
+        // A heartbeat during an inbox scan must not spend the dispatch retry.
+        // The stream identity, retention floor and tail cover the scan and
+        // both attempts. Only the raw notes survive a retry, never eligibility.
+        let records = if let Some(owner) = self.owner {
+            let records = Box::pin(owner.target_notes(bus, s, notes.1, notes.2)).await?;
+            if Box::pin(bus.notes_window()).await? != notes {
+                return Err(Error::LandingStopped(
+                    "Notes changed during owner review".into(),
+                ));
+            }
+            records
+        } else {
+            Vec::new()
+        };
         let mut before = Box::pin(bus.landing_evidence_position()).await?;
         for _attempt in 0..2 {
             let tasks = Box::pin(review.validate(forge, bus)).await?;
             let protected = if let Some(owner) = self.owner {
                 Some((
                     owner,
-                    Box::pin(owner.validate(s, bus, self.pull, self.scope)).await?,
+                    Box::pin(owner.validate(s, bus, self.pull, self.scope, &records)).await?,
                 ))
             } else {
                 None
@@ -285,12 +299,12 @@ impl Checks<'_> {
             Box::pin(review.check_forge(forge, bus, &tasks, self.pull, self.question)).await?;
             Box::pin(guard.check(STEP)).await?;
             let after = Box::pin(bus.landing_evidence_position()).await?;
+            if Box::pin(bus.notes_window()).await? != notes {
+                return Err(Error::LandingStopped(
+                    "Notes changed before dispatch".into(),
+                ));
+            }
             if before == after {
-                if Box::pin(bus.notes_window()).await? != notes {
-                    return Err(Error::LandingStopped(
-                        "Notes changed before dispatch".into(),
-                    ));
-                }
                 return Ok(());
             }
             before = after;

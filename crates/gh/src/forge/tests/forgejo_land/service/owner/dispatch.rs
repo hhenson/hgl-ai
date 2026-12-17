@@ -70,7 +70,7 @@ async fn request(r: &Rig, t: &Target) -> u64 {
     seq
 }
 
-async fn during_dispatch(
+pub(super) async fn during_dispatch(
     r: &Rig,
     point: &'static tokio::task::LocalKey<Arc<tokio::sync::Barrier>>,
     change: impl Future<Output = ()>,
@@ -143,7 +143,7 @@ async fn mixed_owner_rechecks_hosted_ci() {
     Box::pin(hosted(true, true)).await;
 }
 
-async fn expire(r: Rig, t: Target) {
+async fn expire(r: Rig, t: Target, during_retry: bool) {
     let seq = Box::pin(request(&r, &t)).await;
     let hgl_ai_bus::Credential::Nkey { seed, .. } = &r.admin else {
         unreachable!()
@@ -156,7 +156,16 @@ async fn expire(r: Rig, t: Target) {
         .get_stream(hgl_ai_proto::STREAM_NOTES)
         .await
         .unwrap();
-    Box::pin(during_dispatch(&r, &OWNER_BEFORE_SCOPED_HOLDS, async {
+    let point = if during_retry {
+        &OWNER_BEFORE_LEASE_REFRESH
+    } else {
+        &OWNER_BEFORE_SCOPED_HOLDS
+    };
+    Box::pin(during_dispatch(&r, point, async {
+        if during_retry {
+            let host = r.b.hosts().await.unwrap().pop().unwrap();
+            r.b.host_put(&host).await.unwrap();
+        }
         // Age out just the earlier evidence, retaining registration and request.
         assert!(r.b.notes_window().await.unwrap().1 < seq);
         notes.purge().sequence(seq).await.unwrap();
@@ -171,13 +180,19 @@ async fn expire(r: Rig, t: Target) {
 #[tokio::test]
 async fn expired_signoff_cannot_authorize_owner_dispatch() {
     let (r, t) = Box::pin(signed()).await;
-    Box::pin(expire(r, t)).await;
+    Box::pin(expire(r, t, false)).await;
 }
 
 #[tokio::test]
 async fn expired_independent_receipt_cannot_authorize_owner_dispatch() {
     let (r, t) = Box::pin(independent(false)).await;
-    Box::pin(expire(r, t)).await;
+    Box::pin(expire(r, t, false)).await;
+}
+
+#[tokio::test]
+async fn a_heartbeat_cannot_reuse_expired_independent_evidence() {
+    let (r, t) = Box::pin(independent(false)).await;
+    Box::pin(expire(r, t, true)).await;
 }
 
 #[tokio::test]

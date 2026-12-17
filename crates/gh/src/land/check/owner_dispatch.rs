@@ -114,12 +114,47 @@ impl<'a> OwnerDispatch<'a> {
             && evidence.objections.iter().all(|r| same(&r.seat))
     }
 
+    /// Keep raw target notes only. Eligibility depends on live seat records
+    /// and must be judged again after any host change.
+    pub(super) async fn target_notes(
+        &self,
+        bus: &Bus,
+        s: &Settings,
+        first: u64,
+        through: u64,
+    ) -> Result<Vec<StreamNote>> {
+        let t = &self.authority.work.target;
+        let owner = s.owner_for(&t.repo);
+        let records = read_review_notes(bus, s, first, through, |note| {
+            // Direct controller receipts may identify the PR only in JSON.
+            if let Some(r) = crate::gate::bound_receipt(owner, note, note.recipient == s.controller)
+            {
+                return r.pr == t.pr && repo_key(&r.repo) == t.repo;
+            }
+            // Preserve unreadable receipts and plain architect statements,
+            // even when the sender is not currently an architect.
+            (note.kind == hgl_ai_proto::Kind::Receipt
+                && note.issue == t.pr
+                && note.repo.as_deref().is_some_and(|r| repo_key(r) == t.repo))
+                || plain(note).is_some_and(|(_, repo, pr, _)| repo == t.repo && pr == t.pr)
+        })
+        .await?;
+        #[cfg(all(test, feature = "integration-tests"))]
+        let _ = dispatch_fixture::OWNER_INBOX_SCANS.try_with(|scans| {
+            scans
+                .borrow_mut()
+                .push(records.iter().map(|r| r.seq).collect());
+        });
+        Ok(records)
+    }
+
     pub(super) async fn validate(
         &self,
         s: &Settings,
         bus: &Bus,
         pull: &Read<LandPull>,
         scope: &Shared,
+        records: &[StreamNote],
     ) -> Result<Box<Evidence>> {
         let p = pull
             .as_ref()
@@ -127,12 +162,10 @@ impl<'a> OwnerDispatch<'a> {
         let t = &self.authority.work.target;
         let hosts = bus.dispatch_hosts(chrono::Utc::now()).await?;
         let live = Seats::from_hosts(&hosts);
-        // Read inside the Notes window. A sign-off or independent review
-        // can age out before the registration without moving the tail.
-        let mut evidence = Box::pin(read_scoped_evidence(bus, s, &live, Some(t)))
-            .await?
-            .remove(&(t.repo.clone(), t.pr))
-            .unwrap_or_default();
+        let mut evidence =
+            scoped_evidence(records, s.owner_for(&t.repo), &s.controller, &live, Some(t))
+                .remove(&(t.repo.clone(), t.pr))
+                .unwrap_or_default();
         evidence
             .reviews
             .retain(|r| !r.clean || !self.authors.seats.contains(&r.reviewer));

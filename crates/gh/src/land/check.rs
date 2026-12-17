@@ -1755,7 +1755,7 @@ async fn read_scoped_evidence(
     exact: Option<&super::owner::Target>,
 ) -> Result<BTreeMap<(String, u64), Evidence>> {
     Ok(scoped_evidence(
-        read_review_notes(bus, s).await?,
+        read_review_notes(bus, s, 1, u64::MAX, |_| true).await?,
         exact.map_or(&s.owner, |t| s.owner_for(&t.repo)),
         &s.controller,
         seats,
@@ -1763,16 +1763,26 @@ async fn read_scoped_evidence(
     ))
 }
 
-async fn read_review_notes(bus: &Bus, s: &Settings) -> Result<Vec<StreamNote>> {
+async fn read_review_notes(
+    bus: &Bus,
+    s: &Settings,
+    mut from: u64,
+    through: u64,
+    retain: impl Fn(&Note) -> bool,
+) -> Result<Vec<StreamNote>> {
     let read = s.review_inboxes();
     let mut notes = Vec::new();
-    let mut from = 1;
-    loop {
-        let (page, last) = bus.read_page(&read, from, PAGE).await?;
-        notes.extend(page);
+    while from <= through {
+        let limit = (through - from).min(PAGE as u64 - 1) as usize + 1;
+        let (page, last) = bus.read_page(&read, from, limit).await?;
+        notes.extend(
+            page.into_iter()
+                .take_while(|n| n.seq <= through)
+                .filter(|n| retain(&n.note)),
+        );
         match last {
-            Some(last) => from = last + 1,
-            None => break,
+            Some(last) if last < through => from = last + 1,
+            _ => break,
         }
     }
     Ok(notes)
@@ -2466,6 +2476,7 @@ pub(crate) mod dispatch_fixture {
         pub(crate) static OWNER_BEFORE_SCOPED_HOLDS: Arc<Barrier>;
         pub(crate) static OWNER_BEFORE_FINAL_GUARD: Arc<Barrier>;
         pub(crate) static AFTER_DISPATCH_QUESTION: Arc<Barrier>;
+        pub(crate) static OWNER_INBOX_SCANS: std::cell::RefCell<Vec<Vec<u64>>>;
     }
 
     pub(crate) async fn pause(point: &'static tokio::task::LocalKey<Arc<Barrier>>) {
