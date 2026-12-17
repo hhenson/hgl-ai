@@ -1641,8 +1641,12 @@ records its publication before the original JetStream publication
 second. On Forgejo, match a unique PR timeline review event to the
 review ID and owner. Use its creation time because `submitted_at` can
 date a pending draft. Missing or ambiguous publication evidence cannot
-establish prior approval. The live gate still uses the latest decisive
-owner review.
+establish prior approval. A review's first recorded dismissal ends its
+proven approval interval, including the dismissal second. Forgejo can
+dismiss earlier reviews without individual events and emits no restoration
+event. A dismissed review without a dated transition gets no historical
+credit. A fresh approval starts a new interval. The live gate still uses
+the latest decisive owner review.
 The train checks renewal before merge prediction for
 every admitted head. Expired coverage after a resolved objection keeps
 the car waiting for review. A later unresolved finding still removes it.

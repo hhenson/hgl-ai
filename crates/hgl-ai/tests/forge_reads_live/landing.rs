@@ -672,6 +672,49 @@ async fn owner_approval_publication_is_readable_from_the_service_profile() {
         reviews[0].published_at.as_deref().unwrap(),
         event["created_at"]
     );
+
+    let endpoint = format!("pulls/{pr}/reviews");
+    let next = send(
+        &d.client,
+        post(
+            &endpoint,
+            admin,
+            json!({"event":"APPROVED","commit_id":head}),
+        ),
+    )
+    .await;
+    let id = next["id"].as_u64().unwrap();
+    let reviews = forge.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(reviews[0].id, id);
+    assert_eq!(reviews[1].id, approval["id"]);
+    assert_eq!(reviews[1].state, ReviewState::Dismissed);
+    assert_eq!(reviews[1].dismissal.unwrap().first_at, None);
+
+    send(
+        &d.client,
+        post(
+            &format!("{endpoint}/{id}/dismissals"),
+            admin,
+            json!({"message":"reconsider","priors":true}),
+        ),
+    )
+    .await;
+    let dismissed = forge.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(dismissed[0].state, ReviewState::Dismissed);
+    let transition = dismissed[0].dismissal.unwrap();
+    assert_eq!(transition.decision, ReviewState::Approved);
+    let at = transition.first_at.unwrap();
+    assert_eq!(dismissed[1].dismissal.unwrap().first_at, None);
+
+    send(
+        &d.client,
+        post(&format!("{endpoint}/{id}/undismissals"), admin, json!({})),
+    )
+    .await;
+    let restored = forge.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(restored[0].state, ReviewState::Approved);
+    assert_eq!(restored[0].dismissal, Some(transition));
+    assert_eq!(restored[0].decision_at(at), ReviewState::Dismissed);
 }
 
 #[tokio::test]

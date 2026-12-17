@@ -56,7 +56,15 @@ pub(crate) fn is_displayable_failure(text: &str) -> bool {
 }
 
 pub(crate) fn approved(review: &PullReview, target: &LandingTarget) -> bool {
-    review.state == ReviewState::Approved
+    approved_as(review, target, review.state)
+}
+
+pub(crate) fn approved_at(review: &PullReview, target: &LandingTarget, cutoff: i64) -> bool {
+    approved_as(review, target, review.decision_at(cutoff))
+}
+
+fn approved_as(review: &PullReview, target: &LandingTarget, state: ReviewState) -> bool {
+    state == ReviewState::Approved
         && review.commit.as_deref() == Some(target.head.as_str())
         && review.author.eq_ignore_ascii_case(&target.owner)
 }

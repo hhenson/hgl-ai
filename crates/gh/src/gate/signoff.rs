@@ -73,7 +73,7 @@ fn approved_before(
             .as_deref()
             .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
             .map(|at| at.timestamp());
-        if merge::approved(review, target) {
+        if merge::approved_at(review, target, cutoff) {
             // A repeat with uncertain timing cannot invalidate a proven approval.
             approved = approved.max(published.filter(|at| *at < cutoff));
         } else {
@@ -452,6 +452,7 @@ mod tests {
         use crate::forge::ReviewState;
         let approval = PullReview {
             id: 1,
+            dismissal: None,
             published_at: Some("1970-01-01T01:00:01+01:00".into()),
             author: "o".into(),
             state: ReviewState::Approved,
@@ -489,6 +490,35 @@ mod tests {
         for unknown in [None, Some("bad".into())] {
             reviews[0].published_at = unknown;
             assert!(!approved_before(&reviews, &target, Some(4)));
+        }
+    }
+
+    #[test]
+    fn owner_history_ends_at_first_dismissal_even_after_restoration() {
+        use crate::forge::{ReviewDismissal, ReviewState};
+        let target = LandingTarget::from_full("o/r", 7, &"a".repeat(40)).unwrap();
+        for state in [ReviewState::Approved, ReviewState::Dismissed] {
+            let mut history = [PullReview {
+                id: 1,
+                published_at: Some("1970-01-01T00:00:01Z".into()),
+                author: target.owner.clone(),
+                state,
+                dismissal: Some(ReviewDismissal {
+                    decision: ReviewState::Approved,
+                    first_at: Some(3),
+                }),
+                commit: Some(target.head.clone()),
+                body: String::new(),
+            }];
+            assert_eq!(
+                merge::approved(&history[0], &target),
+                state == ReviewState::Approved
+            );
+            assert!(approved_before(&history, &target, Some(2)));
+            assert!(!approved_before(&history, &target, Some(3)));
+            assert!(!approved_before(&history, &target, Some(4)));
+            history[0].dismissal.as_mut().unwrap().first_at = None;
+            assert!(!approved_before(&history, &target, Some(2)));
         }
     }
 

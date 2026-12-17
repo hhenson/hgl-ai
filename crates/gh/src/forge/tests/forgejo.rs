@@ -1662,6 +1662,49 @@ async fn owner_history_binds_only_a_unique_publication_by_the_same_reviewer_on_t
 }
 
 #[tokio::test]
+async fn owner_history_uses_only_the_first_proven_dismissal_of_each_review() {
+    let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
+    let reviews = (1..=4)
+        .map(|id| {
+            json!({
+                "id":id, "user":{"login":"org-alpha"}, "commit_id":HEAD,
+                "state":if id == 4 { "REQUEST_CHANGES" } else { "APPROVED" },
+                "dismissed":id != 2
+            })
+        })
+        .collect::<Vec<_>>();
+    let events = json!([
+        {"id":11,"type":"dismiss_review","review_id":2,"created_at":"1970-01-01T00:00:05Z"},
+        {"id":12,"type":"dismiss_review","review_id":2,"created_at":"1970-01-01T00:00:03Z"},
+        {"id":13,"type":"dismiss_review","review_id":3,"created_at":"bad"},
+        {"id":14,"type":"dismiss_review","review_id":3,"created_at":"1970-01-01T00:00:05Z"},
+        {"id":15,"type":"dismiss_review","review_id":4,"created_at":"1970-01-01T00:00:05Z"}
+    ]);
+    let fx = forgejo(
+        script()
+            .page(
+                &format!("{R}/pulls/7/reviews?limit=50"),
+                &json!(reviews).to_string(),
+                4,
+                None,
+            )
+            .page(
+                &format!("{R}/issues/7/timeline?limit=50"),
+                &events.to_string(),
+                5,
+                None,
+            ),
+    );
+    let history = fx.f.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(history[0].decision_at(2), ReviewState::ChangesRequested);
+    assert_eq!(history[1].decision_at(2), ReviewState::Dismissed);
+    assert_eq!(history[2].state, ReviewState::Approved);
+    assert_eq!(history[2].decision_at(2), ReviewState::Approved);
+    assert_eq!(history[2].decision_at(3), ReviewState::Dismissed);
+    assert_eq!(history[3].decision_at(2), ReviewState::Dismissed);
+}
+
+#[tokio::test]
 async fn owner_history_keeps_current_approval_without_a_readable_timeline() {
     let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
     let reviews = json!([{

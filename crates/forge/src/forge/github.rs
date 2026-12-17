@@ -1424,6 +1424,7 @@ fn parse_review_state(state: Option<&str>) -> ReviewState {
 
 fn parse_pull_review(v: &Value) -> PullReview {
     PullReview {
+        dismissal: None,
         published_at: v
             .get("submitted_at")
             .and_then(Value::as_str)

@@ -58,8 +58,9 @@ use super::{
     ChangedPath, CheckRun, Comment, CommitMeta, DiffFileStat, FilePatch, Forge, IssueRef,
     LabelAction, LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot,
     LandingTarget, LineCountBound, MergePoll, OpenPrHead, PrFile, PullRequest, PullReview,
-    ResolvedRepo, ReviewActivity, ReviewEvent, ReviewState, ReviewThread, ReviewThreadComment,
-    RoleCredential, Submission, TierDiff, TierDiffFile, TierIssue, TierPullSnapshot,
+    ResolvedRepo, ReviewActivity, ReviewDismissal, ReviewEvent, ReviewState, ReviewThread,
+    ReviewThreadComment, RoleCredential, Submission, TierDiff, TierDiffFile, TierIssue,
+    TierPullSnapshot,
 };
 use crate::guard::Guard;
 
@@ -484,22 +485,27 @@ fn parse_review(v: &Value) -> Result<PullReview> {
         .and_then(Value::as_u64)
         .filter(|id| *id != 0)
         .ok_or_else(|| resp("review", "no review id"))?;
-    let state = if v.get("dismissed").and_then(Value::as_bool) == Some(true) {
-        ReviewState::Dismissed
-    } else {
-        match v.get("state").and_then(Value::as_str) {
-            Some("APPROVED") => ReviewState::Approved,
-            Some("REQUEST_CHANGES") => ReviewState::ChangesRequested,
-            _ => ReviewState::Other,
-        }
+    let decision = match v.get("state").and_then(Value::as_str) {
+        Some("APPROVED") => ReviewState::Approved,
+        Some("REQUEST_CHANGES") => ReviewState::ChangesRequested,
+        _ => ReviewState::Other,
     };
+    let dismissed = v.get("dismissed").and_then(Value::as_bool) == Some(true);
     Ok(PullReview {
         id,
         // Forgejo 15 retains the pending draft's creation time in submitted_at.
         // Only the review event on this PR's timeline establishes publication.
         published_at: None,
         author: str_at(v, "/user/login").unwrap_or_default(),
-        state,
+        state: if dismissed {
+            ReviewState::Dismissed
+        } else {
+            decision
+        },
+        dismissal: dismissed.then_some(ReviewDismissal {
+            decision,
+            first_at: None,
+        }),
         commit: str_at(v, "/commit_id"),
         body: str_at(v, "/body").unwrap_or_default(),
     })
@@ -507,7 +513,24 @@ fn parse_review(v: &Value) -> Result<PullReview> {
 
 fn bind_publications(reviews: &mut [PullReview], events: &[Value]) {
     let mut publications = BTreeMap::new();
+    let mut dismissals = BTreeMap::new();
     for event in events {
+        if event["type"] == "dismiss_review" {
+            // The actor may be an administrator. Only review_id identifies
+            // the affected review. Never assign this time to its predecessors.
+            let Some(id) = event["review_id"].as_u64().filter(|id| *id != 0) else {
+                return;
+            };
+            let at = event["created_at"]
+                .as_str()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.timestamp());
+            // Option::min retains uncertainty if any timestamp is missing.
+            dismissals
+                .entry(id)
+                .and_modify(|first: &mut Option<i64>| *first = (*first).min(at))
+                .or_insert(at);
+        }
         if event["type"] == "review"
             && let Some(id) = event["review_id"].as_u64()
         {
@@ -519,6 +542,18 @@ fn bind_publications(reviews: &mut [PullReview], events: &[Value]) {
         }
     }
     for review in reviews {
+        if let Some(&first_at) = dismissals.get(&review.id) {
+            // A dismissal survives on the timeline even after the live
+            // dismissed flag is cleared. Neither updated_at nor a later
+            // review establishes the restoration time.
+            review
+                .dismissal
+                .get_or_insert(ReviewDismissal {
+                    decision: review.state,
+                    first_at: None,
+                })
+                .first_at = first_at;
+        }
         if let Some(Some(event)) = publications.get(&review.id)
             && event
                 .pointer("/user/login")
@@ -2816,7 +2851,10 @@ impl Forge for ForgejoForge<'_> {
         // must not hide the current decision or prevent turn completion.
         if with_publication_times
             && reviews.iter().any(|r| {
-                r.state == ReviewState::Approved && r.commit.as_deref() == Some(&target.head)
+                (r.state == ReviewState::Approved
+                    || r.dismissal
+                        .is_some_and(|d| d.decision == ReviewState::Approved))
+                    && r.commit.as_deref() == Some(&target.head)
             })
             && let Ok(events) = self
                 .list(

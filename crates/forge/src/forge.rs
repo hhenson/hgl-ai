@@ -562,6 +562,15 @@ pub enum ReviewState {
     Other,
 }
 
+/// The decision a dismissal affected. Forgejo reports the current flag
+/// separately and does not publish a corresponding restoration event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewDismissal {
+    pub decision: ReviewState,
+    /// First dismissal second, if the timeline establishes it.
+    pub first_at: Option<i64>,
+}
+
 /// One pull request review returned by the forge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullReview {
@@ -569,9 +578,23 @@ pub struct PullReview {
     /// Evidence of publication of the decisive review, in RFC 3339 format.
     pub published_at: Option<String>,
     pub author: String,
+    /// Live state, including any subsequent restoration.
     pub state: ReviewState,
+    pub dismissal: Option<ReviewDismissal>,
     pub commit: Option<String>,
     pub body: String,
+}
+
+impl PullReview {
+    /// A later restoration cannot date the end of a historical dismissal.
+    /// Only a cutoff strictly before the first dismissal proves continuity.
+    pub fn decision_at(&self, cutoff: i64) -> ReviewState {
+        match self.dismissal {
+            None => self.state,
+            Some(d) if d.first_at.is_some_and(|at| at > cutoff) => d.decision,
+            Some(_) => ReviewState::Dismissed,
+        }
+    }
 }
 
 /// The PR read after both hosts confirmed the staged merge.

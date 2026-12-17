@@ -58,7 +58,31 @@ async fn moved_gpt_car_keeps_findings_without_owner_publication_evidence() {
     Box::pin(divergent(true, true, Signer::MissingEvent)).await;
 }
 
+#[tokio::test]
+async fn moved_gpt_car_renews_after_late_dismissal_and_repeat_approval() {
+    Box::pin(divergent(true, true, Signer::DismissAndRepeat)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_renews_after_late_dismissal_without_repeat() {
+    Box::pin(divergent(true, true, Signer::DismissAfter)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_keeps_findings_after_early_dismissal_and_late_restore() {
+    Box::pin(divergent(true, true, Signer::RestoreAfter)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_keeps_findings_after_early_dismissal() {
+    Box::pin(divergent(true, true, Signer::DismissBefore)).await;
+}
+
 enum Signer {
+    DismissAfter,
+    DismissAndRepeat,
+    DismissBefore,
+    RestoreAfter,
     LateDraft,
     MissingEvent,
     LateOwner,
@@ -71,8 +95,14 @@ enum Signer {
 
 async fn divergent(author_merge: bool, findings: bool, order: Signer) {
     let architect = !matches!(order, Signer::None);
-    let prior_approval = matches!(order, Signer::EarlyOwner);
+    let prior_approval = matches!(
+        order,
+        Signer::EarlyOwner | Signer::DismissAfter | Signer::DismissAndRepeat
+    );
+    let early_dismissal = matches!(order, Signer::DismissBefore | Signer::RestoreAfter);
+    let still_dismissed = matches!(order, Signer::DismissBefore | Signer::DismissAfter);
     let carried = prior_approval
+        || early_dismissal
         || matches!(
             order,
             Signer::LateOwner | Signer::LateDraft | Signer::MissingEvent
@@ -274,8 +304,25 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
             }
         });
     };
-    if prior_approval {
+    let set_dismissed = |flag: bool, at: &str| {
+        fx.api.set(|r| {
+            let (_, v, _) = r.reviews.iter_mut().find(|(_, v, _)| v["id"] == 1).unwrap();
+            v["dismissed"] = flag.into();
+            v["updated_at"] = at.into();
+            // Restoration changes the flag without publishing an event.
+            if flag {
+                r.issue(7).timeline.push(serde_json::json!({
+                    "id": 111, "type": "dismiss_review", "review_id": 1,
+                    "user": {"login": "admin"}, "created_at": at
+                }));
+            }
+        });
+    };
+    if prior_approval || early_dismissal {
         review(1, BEFORE, Some(BEFORE));
+    }
+    if early_dismissal {
+        set_dismissed(true, "2002-01-01T00:00:00Z");
     }
     let draft = matches!(order, Signer::LateDraft | Signer::MissingEvent);
     if draft {
@@ -289,10 +336,22 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
                 CarGate::Failed(crate::gate::GateFailure::Findings)
             );
         }
-        // A pending Forgejo review retains its original submitted_at.
-        // Current approval still overrides a carried sign-off at the gate.
-        review(2, if draft { BEFORE } else { AFTER }, Some(AFTER));
-        assert_eq!(inspect(&b).await, CarGate::Ready);
+        if matches!(order, Signer::DismissAfter | Signer::DismissAndRepeat) {
+            assert_eq!(inspect(&b).await, CarGate::Ready);
+            set_dismissed(true, "2098-01-01T00:00:00Z");
+            assert_eq!(
+                inspect(&b).await,
+                CarGate::Failed(crate::gate::GateFailure::Findings)
+            );
+        }
+        if matches!(order, Signer::RestoreAfter) {
+            set_dismissed(false, AFTER);
+        } else if !still_dismissed {
+            // A pending Forgejo review retains its original submitted_at.
+            review(2, if draft { BEFORE } else { AFTER }, Some(AFTER));
+        }
+    }
+    let ready = async |tip: &str| {
         fx.run(async {
             let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
             let hosts = bus.hosts().await.unwrap();
@@ -313,11 +372,21 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
             .await
             .unwrap();
             assert_eq!(turns.answered, clean);
-            assert!(turns.excluded.is_empty());
+            assert_eq!(turns.excluded.contains(&Family::Gpt), still_dismissed);
             assert_eq!(turns.objection, !prior_approval);
-            assert!(turns.covered(&forge, "alpha", &b, |_| false).await.unwrap());
+            assert_eq!(turns.blocked(), !prior_approval);
+            assert_eq!(
+                turns
+                    .covered(&forge, "alpha", tip, |_| false)
+                    .await
+                    .unwrap(),
+                tip == b && !still_dismissed
+            );
         })
         .await;
+    };
+    if carried {
+        Box::pin(ready(&b)).await;
     }
     let current = if architect && !carried {
         if !signer_first {
@@ -365,7 +434,9 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
         .await;
         b.clone()
     } else {
-        assert_eq!(inspect(&b).await, CarGate::Ready);
+        if !still_dismissed {
+            assert_eq!(inspect(&b).await, CarGate::Ready);
+        }
         let c = commit("independent");
         fx.api.set(|r| {
             r.commit(&c, &b);
@@ -384,6 +455,9 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
         ));
         c
     };
+    if carried {
+        Box::pin(ready(&current)).await;
+    }
     let blocked = inspect(&current).await;
     assert_eq!(
         blocked,
