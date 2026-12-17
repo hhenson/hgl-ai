@@ -16,7 +16,7 @@ async fn direct_before_ack() -> (Rig, String) {
     ));
     assert!(intent(&r).await.service_ask.is_none());
     let main = r.fx.repos.main();
-    r.review(&r.head, SOL).await;
+    r.review_at(7, &r.head, &main, SOL).await;
     r.verdict(&main, "pass").await;
     r.ask().await;
     (r, main)
@@ -835,7 +835,7 @@ async fn staging_alone_leaves_the_ask_waiting_without_fencing_a_peer() {
             &format!("{main}:refs/heads/main"),
         ],
     );
-    r.review(&r.head, SOL).await;
+    r.review_at(7, &r.head, &main, SOL).await;
     r.round().await;
     assert_eq!(r.records().await[0]["state"], "waiting");
     queue_peer(&mut r, &main).await;

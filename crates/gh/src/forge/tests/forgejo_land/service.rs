@@ -151,7 +151,12 @@ impl Rig {
         self.review_for(7, head, reviewer).await;
     }
 
-    async fn review_for(&self, pr: u64, head: &str, (seat, model): (&str, &str)) {
+    async fn review_for(&self, pr: u64, head: &str, reviewer: (&str, &str)) {
+        self.review_at(pr, head, &self.fx.repos.base, reviewer)
+            .await;
+    }
+
+    async fn review_at(&self, pr: u64, head: &str, main: &str, (seat, model): (&str, &str)) {
         let mut receipt = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
         receipt.repo = self.fx.repo.into();
         receipt.pr = pr;
@@ -159,7 +164,7 @@ impl Rig {
         receipt.family = hgl_ai_proto::Family::Gpt;
         receipt.model = model.into();
         receipt.head = head.into();
-        receipt.main = self.fx.repos.main();
+        receipt.main = main.into();
         let mut note = Note::new(
             receipt.reviewer.clone(),
             self.s.controller.clone(),
@@ -686,7 +691,7 @@ async fn service_waits_for_the_new_tree_after_main_advances() {
     r.ask().await;
     r.receipt(&r.head).await;
     let main = r.fx.repos.advance_main();
-    r.review(&r.head, SOL).await;
+    r.review_at(7, &r.head, &main, SOL).await;
     r.round().await;
     assert_eq!(r.records().await[0]["state"], "waiting");
     assert!(recovery_pending(&r.lander, &r.s, r.fx.repo).await.unwrap());
