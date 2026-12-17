@@ -3,9 +3,9 @@ use super::*;
 use crate::land::check::{self, Status};
 use hgl_ai_proto::{Family, Role as SeatRole, Verdict};
 
-const MODEL: &str = "gemini-4-neon";
+pub(super) const MODEL: &str = "gemini-4-neon";
 
-fn trust_reviewers(r: &mut Rig) {
+pub(super) fn trust_reviewers(r: &mut Rig) {
     r.s.gates.get_mut("alpha").unwrap().reviewer_keys = BTreeMap::from([
         ("r3".into(), r.seat.nkey_public().unwrap()),
         (ASTRA.0.into(), r.b.nkey_public().unwrap()),
@@ -27,11 +27,11 @@ async fn reviewers(r: &Rig, effort: &str) {
     r.b.host_put(&host).await.unwrap();
 }
 
-async fn neon(r: &Rig, verdict: Verdict) -> u64 {
+pub(super) async fn neon(r: &Rig, verdict: Verdict) -> u64 {
     review_round(r, ("r3", MODEL), Family::Gemini, verdict, "initial review").await
 }
 
-async fn approved_first(r: &mut Rig) {
+pub(super) async fn approved_first(r: &mut Rig) {
     reviewers(r, "high").await;
     trust_reviewers(r);
     neon(r, Verdict::Clean).await;
@@ -85,7 +85,7 @@ fn review_note(
     note
 }
 
-async fn report(r: &Rig) -> check::Report {
+pub(super) async fn report(r: &Rig) -> check::Report {
     forge::test_transport::CURRENT
         .scope(r.fx.fake.clone(), async {
             let gh = crate::exec::GhCli::no_github();

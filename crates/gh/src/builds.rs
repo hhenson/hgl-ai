@@ -580,6 +580,14 @@ impl LandingTrees {
         }
     }
 
+    /// Reuse a prediction from the authenticated scratch fetch of these exact commits.
+    pub(crate) fn remember(&self, head: &str, base: &str, tree: Option<String>) {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((head.to_owned(), base.to_owned()), tree);
+    }
+
     /// The tree of `head` merged onto `base`; `None` on a conflict or when Git cannot say,
     /// so the gate asks for a build as it would without this.
     pub(crate) async fn of(&self, head: &str, base: &str) -> Option<String> {
@@ -601,10 +609,7 @@ impl LandingTrees {
             }
             None => None,
         };
-        self.seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(pair, tree.clone());
+        self.remember(head, base, tree.clone());
         tree
     }
 }
