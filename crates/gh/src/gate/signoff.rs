@@ -40,6 +40,28 @@ pub(super) async fn files(
     read_changes(&s.clone_url_for(repo), main, head, auth.git_read()).await
 }
 
+/// Observe the live decision at receipt issuance. A later Forgejo read
+/// cannot distinguish silent supersession from a deleted rejection.
+pub async fn receipt_owner_approval(
+    forge: &impl Forge,
+    s: &Settings,
+    note: &hgl_ai_proto::Note,
+) -> Option<u64> {
+    let repo = note.repo.as_deref()?;
+    let receipt = state::bound_receipt(s.owner_for(repo), note, false)?;
+    if receipt.kind != ReceiptKind::Review
+        || receipt.verdict != Verdict::Clean
+        || note.receipt_checkout.as_ref()?.main != receipt.main
+        || !s.gate_rules(repo).owner_bar
+        || s.github_serves(repo)
+    {
+        return None;
+    }
+    let target = LandingTarget::new(s, repo, receipt.pr, &receipt.head).ok()?;
+    let review = forge.latest_owner_review(&target).await.ok()??;
+    merge::approved(&review, &target).then_some(review.id)
+}
+
 #[derive(Default)]
 pub(super) struct ReviewExclusions {
     pub current: Vec<Family>,

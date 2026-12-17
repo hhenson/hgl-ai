@@ -59,29 +59,6 @@ pub(crate) fn approved(review: &PullReview, target: &LandingTarget) -> bool {
     approved_as(review, target, review.state)
 }
 
-/// Observe the live decision at receipt issuance. A later Forgejo read
-/// cannot distinguish silent supersession from a deleted rejection.
-pub async fn receipt_owner_approval<G: Gh>(
-    gh: &G,
-    s: &Settings,
-    note: &hgl_ai_proto::Note,
-) -> Option<u64> {
-    let repo = note.repo.as_deref()?;
-    let receipt = crate::state::bound_receipt(s.owner_for(repo), note, false)?;
-    if receipt.kind != hgl_ai_proto::ReceiptKind::Review
-        || receipt.verdict != hgl_ai_proto::Verdict::Clean
-        || note.receipt_checkout.as_ref()?.main != receipt.main
-        || !s.gate_rules(repo).owner_bar
-        || s.github_serves(repo)
-    {
-        return None;
-    }
-    let target = LandingTarget::new(s, repo, receipt.pr, &receipt.head).ok()?;
-    let forge = forge::for_repo(gh, s, repo).ok()?;
-    let review = forge.latest_owner_review(&target).await.ok()??;
-    approved(&review, &target).then_some(review.id)
-}
-
 pub(crate) fn approved_at(
     review: &PullReview,
     target: &LandingTarget,

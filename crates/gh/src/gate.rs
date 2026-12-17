@@ -39,6 +39,8 @@ pub(crate) mod signoff;
 pub(crate) mod stack;
 pub(crate) mod waiver;
 
+pub use signoff::receipt_owner_approval;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use hgl_ai_bus::Bus;

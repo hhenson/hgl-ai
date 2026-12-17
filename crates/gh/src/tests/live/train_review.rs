@@ -302,9 +302,10 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
                 main: revision.into(),
             }));
             let observed = fx
-                .run(Box::pin(crate::merge::receipt_owner_approval(
-                    &fx.gh, &s, &n,
-                )))
+                .run(async {
+                    let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
+                    Box::pin(crate::gate::receipt_owner_approval(&forge, &s, &n)).await
+                })
                 .await;
             assert_eq!(observed, prior_approval.then_some(1));
             n.receipt_checkout.as_mut().unwrap().owner_approval = observed;
