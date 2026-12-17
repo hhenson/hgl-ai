@@ -244,6 +244,21 @@ pub struct CxxStats {
     pub hits: u32,
     pub misses: u32,
     pub uncacheable: u32,
+    /// Absent on older builders and when the log cannot account for every call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakdown: Option<CxxUncacheable>,
+}
+
+/// Mutually exclusive counts summing to `CxxStats::uncacheable`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CxxUncacheable {
+    /// Explicit request, regardless of whether the compiler loaded the PCH.
+    pub explicit_pch: u32,
+    /// GCC emitted a positive pch_preprocess marker.
+    pub implicit_pch: u32,
+    pub other_bypass: u32,
+    /// Uncacheable calls handled by ccache itself.
+    pub ccache: u32,
 }
 
 /// The failed execution preceding a retry. Its log is addressed as STEP@first.
@@ -263,6 +278,9 @@ pub struct FailedAttempt {
 pub struct StepSummary {
     pub name: String,
     pub status: StepStatus,
+    /// Per-attempt timeout from the dispatched command, including file recipes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_limit_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_attempt: Option<Box<FailedAttempt>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -336,6 +354,7 @@ impl StepSummary {
         StepSummary {
             name: name.into(),
             status,
+            time_limit_secs: None,
             first_attempt: None,
             flaky: false,
             index: None,

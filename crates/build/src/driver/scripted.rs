@@ -239,6 +239,25 @@ impl Build {
 }
 
 #[test]
+fn unpinned_progress_carries_the_invocation_timeout() {
+    let mut build = Build::new(&[("test", &[])]);
+    build.recipe.steps[0].time = Some("2h".into());
+    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+        assert_eq!(spec.time.as_secs(), 7200);
+        pass()
+    });
+    let mut observed = false;
+    build.run::<1>(&exec, &Cancel::default(), |s| {
+        if statuses(s) == [StepStatus::Running] {
+            assert_eq!(s.recipe_rev, None);
+            assert_eq!(s.steps[0].time_limit_secs, Some(7200));
+            observed = true;
+        }
+    });
+    assert!(observed);
+}
+
+#[test]
 fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
     let recipe = Recipe::parse(include_str!("../../tests/fixtures/ccache.toml")).unwrap();
     let shared = &recipe.steps[0];
@@ -367,7 +386,26 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
             std::fs::write(cache.join("object"), "data").unwrap();
             let scratch = step.scratch.as_deref().unwrap();
             std::fs::create_dir_all(scratch).unwrap();
-            std::fs::write(Path::new(scratch).join("ccache.stats"), "# bypassed\n").unwrap();
+            if seeded && step.name == "sdk-sanitize" {
+                // Exactly 16 MiB of hits. Ambiguity must cost no data bytes.
+                let hits = "# ordinary.cpp\ndirect_cache_hit\n".repeat(1 << 19);
+                assert_eq!(hits.len(), 16 << 20);
+                std::fs::write(Path::new(scratch).join("ccache.stats"), hits).unwrap();
+                std::fs::create_dir(Path::new(scratch).join("ccache.stats.ambiguous")).unwrap();
+                return pass();
+            }
+            // A larger per-bypass marker would lose the entire summary,
+            // including the seed, to the 16 MiB log limit.
+            let calls = if seeded && step.name == "runtime-plain" {
+                700_000
+            } else {
+                1
+            };
+            std::fs::write(
+                Path::new(scratch).join("ccache.stats"),
+                "#\0:exp\n".repeat(calls),
+            )
+            .unwrap();
             if fails && step.name == "sdk-sanitize" {
                 return StepRun {
                     exit: Some(2),
@@ -379,9 +417,19 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
         let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
         assert_eq!(s.status == BuildStatus::Fail, fails);
         assert_eq!(cache.exists(), !active || fails);
+        if seeded {
+            let stats = s.steps[0].cxx_cache.as_ref().unwrap();
+            assert_eq!(stats.seed.as_deref(), Some("b".repeat(40).as_str()));
+            assert_eq!(stats.uncacheable, 700_000);
+            assert_eq!(stats.breakdown.as_ref().unwrap().explicit_pch, 700_000);
+            let full = s.steps[1].cxx_cache.as_ref().unwrap();
+            assert_eq!(full.seed, stats.seed);
+            assert_eq!((full.hits, full.misses, full.uncacheable), (1 << 19, 0, 0));
+            assert_eq!(full.breakdown, None);
+        }
         assert_eq!(
             crate::summary::render(&s).contains(&format!(
-                "ccache 0/0 1 uncacheable selected seed {}",
+                "ccache 0/0 700000 uncacheable (explicit PCH 700000, implicit PCH 0, other bypass 0, ccache 0) selected seed {}",
                 "b".repeat(40)
             )),
             seeded
@@ -597,6 +645,37 @@ fn statuses(s: &Summary) -> Vec<StepStatus> {
 }
 
 #[test]
+fn retry_republishes_the_running_step_with_one_attempt_budget() {
+    fn check<const WIDTH: usize>() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut build = Build::new(&[("test", &[])]);
+        build.recipe.steps[0].time = Some("60s".into());
+        let first = AtomicBool::new(true);
+        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| {
+            if first.swap(false, Ordering::SeqCst) {
+                StepRun {
+                    exit: Some(1),
+                    wall: std::time::Duration::from_secs(50),
+                    ..Default::default()
+                }
+            } else {
+                pass()
+            }
+        });
+        let mut progress = Vec::new();
+        let done = build.run::<WIDTH>(&exec, &Cancel::default(), |s| {
+            if statuses(s) == [StepStatus::Running] {
+                progress.push((first.load(Ordering::SeqCst), s.steps[0].time_limit_secs));
+            }
+        });
+        assert_eq!(progress, [(true, Some(60)), (false, Some(60))]);
+        assert!(done.summary.steps[0].flaky);
+    }
+    check::<1>();
+    check::<2>();
+}
+
+#[test]
 fn gate_retries_before_fail_fast_and_keeps_both_logs() {
     use hgl_ai_proto::build::{VerdictValue, VerdictWord};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -767,7 +846,15 @@ fn passes_limits_stops_and_cancellation_do_not_retry() {
             }
             result.clone()
         });
-        let s = build.run::<1>(&exec, &cancel, |_| {}).summary;
+        let mut starts = 0;
+        let s = build
+            .run::<1>(&exec, &cancel, |s| {
+                if statuses(s) == [StepStatus::Running] {
+                    starts += 1;
+                }
+            })
+            .summary;
+        assert_eq!(starts, 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(s.steps[0].first_attempt.is_none());
         assert!(!s.steps[0].flaky);

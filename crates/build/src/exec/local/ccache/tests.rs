@@ -27,6 +27,16 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
                 [ "$*" = 'module.cpp -E -fpch-preprocess' ] || exit 1
                 case "$PROBE" in
                     pch) echo '#pragma GCC pch_preprocess "header.h.gch"' ;;
+                    quoted) echo '#pragma GCC pch_preprocess "our"header.h.gch"' ;;
+                    raw)
+                        echo 'auto s = R"('
+                        echo '#pragma GCC pch_preprocess "raw.gch"'
+                        echo ')";' ;;
+                    prefix) echo '#pragma GCC pch_preprocess_extra "ordinary"' ;;
+                    prefix_then_pch)
+                        echo '#pragma GCC pch_preprocess_extra "ordinary"'
+                        echo '#pragma GCC pch_preprocess "force.h.gch"' ;;
+                    unquoted) echo '#pragma GCC pch_preprocess ordinary' ;;
                     failed) exit 1 ;;
                 esac
                 exit 0 ;;
@@ -51,6 +61,11 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
     for (host, key, value) in [
         ("linux", "PROBE", "ordinary"),
         ("linux", "PROBE", "pch"),
+        ("linux", "PROBE", "quoted"),
+        ("linux", "PROBE", "raw"),
+        ("linux", "PROBE", "prefix"),
+        ("linux", "PROBE", "prefix_then_pch"),
+        ("linux", "PROBE", "unquoted"),
         ("linux", "PROBE", "failed"),
         ("linux", "PROBE", "structured"),
         ("linux", "GCC_EXEC_PREFIX", "other"),
@@ -86,6 +101,7 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
         fs::remove_file(root.join("calls")).unwrap();
         let key = root.join("key");
         if host == "linux" && value == "ordinary" {
+            assert!(!root.join(LOG).exists());
             assert_eq!(
                 fs::read_to_string(&key).unwrap(),
                 format!("{0}/cc1plus:{0}/as", root.display())
@@ -93,8 +109,235 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
             fs::remove_file(key).unwrap();
         } else {
             assert!(!key.exists());
+            let marker = if matches!(value, "pch" | "quoted" | "prefix_then_pch") {
+                "imp"
+            } else {
+                "oth"
+            };
+            assert_eq!(
+                fs::read_to_string(root.join(LOG)).unwrap(),
+                format!("#\0:{marker}\n")
+            );
+            fs::remove_file(root.join(LOG)).unwrap();
         }
     }
+}
+
+#[test]
+fn explicit_pch_requests_are_distinct_from_other_flag_bypasses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let launcher = publish(&root).unwrap();
+    let log = root.join(LOG);
+    for host in ["linux", "macos"] {
+        for (flags, reason) in [
+            (&["-include", "ordinary.h"][..], "oth"),
+            (&["-includeordinary.h"], "oth"),
+            (&["-imacros", "ordinary.h", "-Winvalid-pch"], "oth"),
+            (&["-o", "-include-pch"], "oth"),
+            (&["-MF", "-include-pch"], "oth"),
+            (&["-I", "-include-pch"], "oth"),
+            (&["-iframework", "-include-pch"], "oth"),
+            (&["-iprefix", "-include-pch"], "oth"),
+            (&["-iwithprefix", "-include-pch"], "oth"),
+            (&["-iwithprefixbefore", "-include-pch"], "oth"),
+            (&["-index-store-path", "-include-pch"], "oth"),
+            (&["-include-pch=ordinary.h"], "oth"),
+            (&["-include", "-pch=ordinary.h"], "oth"),
+            (&["-o", "-Wp,-include-pch,force.pch"], "oth"),
+            (&["-Wp,-include,ordinary.h"], "oth"),
+            (&["-Wp,-dependency-file,-include-pch,-MT,ordinary.o"], "oth"),
+            (
+                &[
+                    "-Xclang",
+                    "-fdebug-compilation-dir",
+                    "-Xclang",
+                    "-include-pch",
+                ],
+                "oth",
+            ),
+            (&["-Wp,-dependency-file,,-include-pch,force.pch"], "oth"),
+            (&["-Wp,-MD,-include-pch"], "oth"),
+            (&["-Wp,,-MD,-include-pch"], "oth"),
+            (&["-Wp,,,-MMD,-include-pch"], "oth"),
+            (&["-Wp,,-include-pch,force.pch"], "exp"),
+            (&["@flags.rsp"], "unk"),
+            (&["-Xclang", "-unknown", "-Xclang", "-include-pch"], "unk"),
+            (
+                &[
+                    "-Xclang",
+                    "-dependency-file",
+                    "-Wp,-include-pch,force.pch",
+                    "-Xclang",
+                    "deps.d",
+                ],
+                "exp",
+            ),
+            (
+                &[
+                    "-Xclang",
+                    "-dependency-file",
+                    "-Wp,-D,DUMMY",
+                    "-Xclang",
+                    "-include-pch",
+                ],
+                "oth",
+            ),
+            (
+                &["-Xclang", "-dependency-file", "-Xclang", "-include-pch"],
+                "oth",
+            ),
+            (
+                &["-Xpreprocessor", "-MF", "-Xpreprocessor", "-include-pch"],
+                "oth",
+            ),
+            (
+                &["-Wp,-dependency-file,-include-pch,-include-pch,force.pch"],
+                "exp",
+            ),
+            (&["-Wp,-include-pch,force.pch"], "exp"),
+            (&["-Wp,-D,FLAG,-include-pch,force.pch"], "exp"),
+            (&["-include-pch", "private.pch"], "exp"),
+            (
+                &["-Xclang", "-include-pch", "-Xclang", "private.pch"],
+                "exp",
+            ),
+            (&["-include", "private.gch"], "exp"),
+            (
+                &["-Btools", "-Winvalid-pch", "-include", "private.h"],
+                "exp",
+            ),
+            (&["-include", "private.h", "-Winvalid-pch"], "exp"),
+        ] {
+            // echo proves the compiler receives its original argument list.
+            let out = Command::new(&launcher)
+                .env_clear()
+                .env("TMPDIR", &root)
+                .env("HGL_AI_CXX_HOST", host)
+                .env("HGL_AI_CCACHE", "/usr/bin/false")
+                .env("CCACHE_STATSLOG", &log)
+                .arg("/bin/echo")
+                .args(["-c", "unit.cpp"])
+                .args(flags)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                format!("-c unit.cpp {}\n", flags.join(" "))
+            );
+            let record = fs::read_to_string(&log).unwrap();
+            assert!(record.len() <= "# bypass\n".len());
+            assert_eq!(record, format!("#\0:{reason}\n"), "{flags:?}");
+            fs::remove_file(&log).unwrap();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Apple Clang"]
+fn apple_paths_depfiles_and_forced_includes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let out = replay_shell()
+        .current_dir(&root)
+        .env("CXX", publish(&root).unwrap())
+        .env("HGL_AI_REAL_CXX", "/usr/bin/clang++")
+        .env("HGL_AI_CXX_HOST", "macos")
+        .env("HGL_AI_CCACHE", "/usr/bin/false")
+        .env("CCACHE_STATSLOG", root.join(LOG))
+        .arg("-ec")
+        .arg(
+            r#"
+            mkdir -p ./-include-pch/Example.framework/Headers
+            echo '#define EXAMPLE 17' > ./-include-pch/Example.framework/Headers/X.h
+            echo '#include <Example/X.h>' > framework.cpp
+            echo 'static_assert(EXAMPLE == 17, "missing framework");' >> framework.cpp
+            if "$HGL_AI_REAL_CXX" -c framework.cpp 2>/dev/null; then exit 1; fi
+            "$CXX" -c framework.cpp -iframework -include-pch
+            echo 'int ordinary;' > ordinary.cpp
+            for opt in -iprefix -iwithprefix -iwithprefixbefore -index-store-path; do
+                "$CXX" -c ordinary.cpp "$opt" -include-pch
+            done
+            mkdir deps
+            cd deps
+            for opt in -MD -MMD; do
+                for empty in '' ',' ',,'; do
+                    "$CXX" -c ../ordinary.cpp "-Wp,$empty$opt,-include-pch"
+                    grep -q '^ordinary.o:' ./-include-pch
+                    mv ./-include-pch "deps$opt$empty.d"
+                done
+            done
+            echo '#define VALUE 17' > ./-pch=ordinary.h
+            echo 'static_assert(VALUE == 17, "missing header");' > unit.cpp
+            "$CXX" -c unit.cpp -include-pch=ordinary.h -o joined.o
+            "$CXX" -c unit.cpp -include -pch=ordinary.h -o separate.o
+            cmp joined.o separate.o
+            "$CXX" -x c++-header ./-pch=ordinary.h -o force.pch
+            "$CXX" -c unit.cpp -include-pch force.pch
+        "#,
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = fs::read_to_string(root.join(LOG)).unwrap();
+    assert_eq!(log, format!("{}#\0:exp\n", "#\0:oth\n".repeat(13)));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Apple Clang"]
+fn apple_forwarding_and_response_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let launcher = publish(&root).unwrap();
+    let output = replay_shell()
+        .current_dir(&root)
+        .env("CXX", launcher)
+        .env("HGL_AI_REAL_CXX", "/usr/bin/clang++")
+        .env("HGL_AI_CXX_HOST", "macos")
+        .env("HGL_AI_CCACHE", "/usr/bin/false")
+        .env("CCACHE_STATSLOG", root.join(LOG))
+        .arg("-ec")
+        .arg(r#"
+            echo '#define PCH_VALUE 17' > force.h
+            echo 'static_assert(PCH_VALUE == 17, "missing PCH");' > unit.cpp
+            echo 'int f() { return 3; }' > ordinary.cpp
+            "$CXX" -x c++-header force.h -o force.pch
+            if "$HGL_AI_REAL_CXX" -c unit.cpp 2>/dev/null; then exit 1; fi
+            for flag in -fno-pch-timestamp -fno-validate-pch -fpch-instantiate-templates; do
+                CCACHE_STATSLOG=pch.stats "$CXX" -c unit.cpp -Xclang "$flag" -Xclang -include-pch -Xclang force.pch
+            done
+            "$CXX" -c unit.cpp -o output.o -Xclang -dependency-file -Wp,-include-pch,force.pch -Xclang deps.d -Xclang -MT -Xclang output.o
+            grep -q '^output.o:' deps.d
+            "$CXX" -c ordinary.cpp -Xclang -dependency-file -Wp,-D,DUMMY -Xclang -include-pch -Xclang -MT -Xclang ordinary.o
+            grep -q '^ordinary.o:' ./-include-pch
+            "$CXX" -c ordinary.cpp -Xclang -fdebug-compilation-dir -Xclang -include-pch
+            echo '-include-pch force.pch' > flags.rsp
+            "$CXX" -c unit.cpp @flags.rsp
+        "#)
+        .output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let pch = parse(&fs::read(root.join("pch.stats")).unwrap());
+    assert_eq!(pch.uncacheable, 3);
+    assert_eq!(pch.breakdown.map(|counts| counts.explicit_pch), Some(3));
+    let log = fs::read(root.join(LOG)).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&log),
+        "#\0:exp\n#\0:oth\n#\0:oth\n#\0:unk\n"
+    );
+    let stats = parse(&log);
+    assert_eq!(stats.uncacheable, 4);
+    assert_eq!(stats.breakdown, None);
 }
 
 fn replay_shell() -> Command {
@@ -143,7 +386,7 @@ int main() { puts(captured); }
     );
     assert_eq!(
         fs::read_to_string(work.join(LOG)).unwrap(),
-        "# bypass\n# bypass\n"
+        "#\0:imp\n#\0:imp\n"
     );
 }
 
@@ -219,6 +462,34 @@ fn cross_job_objects_follow_compiler_inputs() {
         if i > 1 {
             fs::remove_file(job.join(LOG)).unwrap();
         }
+        if i == 0 {
+            #[cfg(target_os = "macos")]
+            {
+                extensionless_bypass(&ws, &work.join("extensionless"), &env);
+                mixed_bypass_logs(&ws, &work, &env);
+            }
+            // With any prefix the filename can mimic two complete records.
+            // The launcher still runs ccache and flags the ambiguity once.
+            let dir = "fixture\ninternal_error\n# suffix";
+            fs::create_dir(work.join(dir)).unwrap();
+            fs::write(work.join(dir).join("input.cpp"), "int extra;\n").unwrap();
+            let out = replay_shell()
+                .current_dir(&work)
+                .envs(env.iter().cloned())
+                .env("CCACHE_STATSLOG", work.join(LOG))
+                .env("INPUT", format!("{dir}/input.cpp"))
+                .args(["-ec", r#""$CXX" -c "$INPUT" -o extra.o"#])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stats = stats(&ws, work.to_str().unwrap()).unwrap();
+            assert_eq!((stats.hits, stats.misses, stats.uncacheable), (0, 1, 1));
+            assert_eq!(stats.breakdown, None);
+        }
         #[cfg(target_os = "linux")]
         if i == 1 {
             rebuilt_implicit_pch(&work, &env);
@@ -261,10 +532,10 @@ int main() { printf("%s %s %d\n", captured, stamp, f()); }
                 test "$digest" = kept
                 set -- -std=c++23 -g "-DFLAG=$FLAG"
                 "$CXX" "$@" -isystem system -x c++-header "$PCH" -o "$PCH.$SUFFIX"
-                "$CXX" "$@" -isystem system -include "$PCH" -MD -MF module.d -c module.cpp -o module.o
+                "$CXX" "$@" -isystem system -Winvalid-pch -include "$PCH" -MD -MF module.d -c module.cpp -o module.o
                 "$CXX" "$@" -MD -MF entry.d -c entry.cpp -o entry.o
                 "$CXX" module.o entry.o -o demo
-                "$HGL_AI_REAL_CXX" "$@" -isystem system -include "$PCH" -c module.cpp -o reference.o
+                "$HGL_AI_REAL_CXX" "$@" -isystem system -Winvalid-pch -include "$PCH" -c module.cpp -o reference.o
                 "$HGL_AI_REAL_CXX" "$@" -c entry.cpp -o value.o
                 "$HGL_AI_REAL_CXX" reference.o value.o -o reference
                 ./demo > actual
@@ -284,12 +555,174 @@ int main() { printf("%s %s %d\n", captured, stamp, f()); }
         );
         let counts = stats(&ws, &path).unwrap();
         assert_eq!(
+            counts.breakdown,
+            Some(CxxUncacheable {
+                explicit_pch: 1,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
             (counts.hits, counts.misses, counts.uncacheable),
             (hits, 1 - hits, 1),
             "job {i}: {}",
             fs::read_to_string(job.join(LOG)).unwrap()
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+fn mixed_bypass_logs(ws: &Workspace, root: &Path, env: &[(String, String)]) {
+    for output in [false, true] {
+        let work = root.join(if output { "output" } else { "source" });
+        let input = "bypass\ninternal_error\n# suffix/input.cpp";
+        fs::create_dir_all(work.join(input).parent().unwrap()).unwrap();
+        fs::write(work.join(input), format!("int raw_{};", u8::from(output))).unwrap();
+        let out = replay_shell()
+            .current_dir(&work)
+            .envs(env.iter().cloned())
+            .env("CCACHE_STATSLOG", work.join(LOG))
+            .env("INPUT", input)
+            .env("OUTPUT", output.to_string())
+            .arg("-ec")
+            .arg(
+                r#"
+                if [ "$OUTPUT" = true ]; then
+                    echo 'int unrelated;' > unrelated.cpp
+                    "$CXX" -c unrelated.cpp -o bypass
+                    test -s bypass
+                else
+                    echo 'int traced;' > bypass
+                    "$CXX" -x c++ -c bypass -ftime-trace -o trace.o
+                    test -s trace.o
+                fi
+                "$HGL_AI_CCACHE" "$HGL_AI_REAL_CXX" -c "$INPUT" -o raw.o
+                test -s raw.o
+            "#,
+            )
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let counts = stats(ws, work.to_str().unwrap()).unwrap();
+        let totals = if output { (0, 2, 1) } else { (0, 1, 2) };
+        assert_eq!((counts.hits, counts.misses, counts.uncacheable), totals);
+        assert_eq!(counts.breakdown, None, "output={output}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn extensionless_bypass(ws: &Workspace, work: &Path, env: &[(String, String)]) {
+    fs::create_dir(work).unwrap();
+    let out = replay_shell()
+        .current_dir(work)
+        .envs(env.iter().cloned())
+        .env("CCACHE_STATSLOG", work.join(LOG))
+        .arg("-ec")
+        .arg(
+            r#"
+            echo 'int traced;' > bypass
+            echo 'int ordinary;' > ordinary.cpp
+            "$CXX" -x c++ -c bypass -ftime-trace -o trace.o
+            "$CXX" -x c++ -c bypass -fmodules -o modules.o
+            "$CXX" -x c++ -c bypass -o - > stdout.o
+            "$CXX" -c ordinary.cpp -o ordinary.o
+            test -s trace.o && test -s modules.o && test -s stdout.o && test -s ordinary.o
+        "#,
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let literal = fs::read(work.join(LITERAL_LOG)).unwrap();
+    assert_eq!(
+        literal,
+        b"# bypass\nunsupported_compiler_option\n# bypass\ncould_not_use_modules\n\
+          # bypass\noutput_to_stdout\n"
+    );
+    let raw = fs::read(work.join(LOG)).unwrap();
+    assert!(raw.starts_with(b"# ordinary.cpp\ncache_miss\n"));
+    let counts = stats(ws, work.to_str().unwrap()).unwrap();
+    assert_eq!((counts.hits, counts.misses, counts.uncacheable), (0, 1, 3));
+    assert_eq!(counts.breakdown.unwrap().ccache, 3);
+}
+
+#[test]
+fn stats_logs_share_the_cutoff_and_reject_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let path = root.to_str().unwrap();
+    let ws = Workspace {
+        src: path.into(),
+        build: path.into(),
+        tmp: path.into(),
+        job: Some(path.into()),
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    assert_eq!(stats(&ws, path), None);
+    let literal = root.join(LITERAL_LOG);
+    let record = b"# bypass\nunsupported_compiler_option\n";
+    fs::write(&literal, record).unwrap();
+    assert_eq!(stats(&ws, path).unwrap().breakdown.unwrap().ccache, 1);
+    let raw = root.join(LOG);
+    let mut log = b"# input.cpp\ncache_miss\n".to_vec();
+    log.resize((16 << 20) - record.len() - 1, b'x');
+    log.push(b'\n');
+    fs::write(&raw, log).unwrap();
+    let counts = stats(&ws, path).unwrap();
+    assert_eq!((counts.misses, counts.uncacheable), (1, 1));
+    #[cfg(target_os = "macos")]
+    {
+        // The cache stand-in writes nothing. Only the launcher sees this
+        // ambiguous output name, with both logs already at the shared cap.
+        let status = Command::new(publish(&root).unwrap())
+            .current_dir(&root)
+            .env_clear()
+            .env("HGL_AI_CXX_HOST", "macos")
+            .env("HGL_AI_CCACHE", "/usr/bin/true")
+            .env("CCACHE_STATSLOG", &raw)
+            .args([
+                "/usr/bin/clang++",
+                "-c",
+                "ordinary.cpp",
+                "-o",
+                "result\n# out.o",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let flagged = stats(&ws, path).expect("ambiguity must not exceed the cutoff");
+        assert_eq!(
+            (flagged.hits, flagged.misses, flagged.uncacheable),
+            (0, 1, 1)
+        );
+        assert_eq!(flagged.breakdown, None);
+    }
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&literal)
+        .unwrap()
+        .write_all(b"\n")
+        .unwrap();
+    assert_eq!(stats(&ws, path), None);
+    fs::remove_file(&literal).unwrap();
+    fs::write(&raw, b"# ordinary.cpp\ncache_miss\n").unwrap();
+    let warning = root.join("ccache.stats.ambiguous");
+    #[cfg(target_os = "macos")]
+    fs::remove_dir(&warning).unwrap();
+    std::os::unix::fs::symlink("missing", &warning).unwrap();
+    let flagged = stats(&ws, path).unwrap();
+    assert_eq!(flagged.misses, 1);
+    assert_eq!(flagged.breakdown, None);
+    std::os::unix::fs::symlink(&raw, &literal).unwrap();
+    assert_eq!(stats(&ws, path), None);
 }
 
 // Two successive first-parent commits have the same tree. Give the third
@@ -361,6 +794,7 @@ fn three_builds(local: &Local, root: &Path, source: &Source, config: &CxxCache, 
             String::from_utf8_lossy(&out.stderr)
         );
         let counts = stats(&ws, &path).unwrap();
+        assert_eq!(counts.breakdown, Some(CxxUncacheable::default()));
         let log = fs::read_to_string(job.join(LOG)).unwrap();
         let hits = if i == 1 { 0 } else { 3 };
         assert_eq!(

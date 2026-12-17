@@ -2,6 +2,7 @@
 //! `HGL_STATE` (OWN-7, hgl-ai#721). `publish` compare-and-sets `controller.runbook` on its
 //! revision, then copies the winner to its history key `controller.runbook.r<N>`.
 
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 use hgl_ai_bus::{Bus, BusError};
@@ -34,6 +35,13 @@ enum Cmd {
         /// Print the document that would be published; write nothing.
         #[arg(long)]
         dry_run: bool,
+        #[command(flatten)]
+        guard: Guard,
+    },
+    /// Restore only the missing archive of the current document.
+    Repair {
+        #[command(flatten)]
+        guard: Guard,
     },
     /// Print the current revision, or revision N from the history.
     Show {
@@ -44,17 +52,64 @@ enum Cmd {
     Log,
 }
 
+#[derive(clap::Args)]
+struct Guard {
+    /// Print the hub snapshot, proposed document and approval digest as JSON.
+    #[arg(long, conflicts_with = "approve")]
+    preview: bool,
+    /// Require the digest from a reviewed --preview before any write.
+    #[arg(long, value_name = "SHA256")]
+    approve: Option<String>,
+}
+
+impl Guard {
+    // The same snapshot supplies the active-key CAS. The only volatile field
+    // in a new publication is its UTC write time. Retain the full base date.
+    fn reviewed(
+        &self,
+        hub: &Hub,
+        rev: u64,
+        operation: &str,
+        next: Option<&Runbook>,
+    ) -> anyhow::Result<bool> {
+        let mut candidate = next.cloned();
+        if let Some(d) = &mut candidate {
+            d.date.clear();
+        }
+        let mut snapshot = serde_json::json!({
+            "destination": hub.destination, "operation": operation, "key_revision": rev, "active": hub.current,
+            "archive": hub.current_archive, "latest_archive": hub.max_archived,
+            "candidate": candidate,
+        });
+        let digest = hex::encode(Sha256::digest(serde_json::to_vec(&snapshot)?));
+        if self.preview {
+            snapshot["approval"] = digest.into();
+            println!("{snapshot}");
+            return Ok(false);
+        }
+        if self.approve.as_deref() != Some(&digest) {
+            return Err(NotReady(
+                "missing or stale runbook approval; review --preview again".into(),
+            )
+            .into());
+        }
+        Ok(true)
+    }
+}
+
 /// What a publish does, decided before any write.
 #[derive(Debug, PartialEq, Eq)]
 enum Plan {
-    /// The text is already current; `repair` archives the current revision first.
+    /// The text is already current; `repair` requires separate archive recovery.
     Unchanged { revision: u64, repair: bool },
-    /// Replace the current key with `doc`; `repair` archives the current revision first.
+    /// Replace the current key with `doc`; `repair` requires separate archive recovery.
     Publish { doc: Runbook, repair: bool },
 }
 
 /// What the hub holds before a publish.
 struct Hub {
+    destination: String,
+    identity: i128,
     current: Option<Runbook>,
     /// The archive of the current revision, when it has one.
     current_archive: Option<Runbook>,
@@ -146,8 +201,19 @@ fn plan(hub: &Hub, r: &Request<'_>) -> Result<Plan, String> {
     Ok(Plan::Publish { doc, repair })
 }
 
+// A restored store may keep its creation time. Include the endpoint, but
+// never print a connection string or rely on it alone for bucket identity.
+fn destination(bus: &Bus, identity: i128) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"HGL_STATE/runbook/v1");
+    hash.update(identity.to_be_bytes());
+    hash.update(bus.url().as_bytes());
+    hex::encode(hash.finalize())
+}
+
 /// Read what [`plan`] needs.
 async fn hub_state(bus: &Bus) -> anyhow::Result<(Hub, u64)> {
+    let identity = bus.state_identity().await?;
     let (current, rev) = current(bus).await?;
     let current_archive = match &current {
         Some(c) => read_doc(bus, &runbook::revision_key(c.revision)).await?,
@@ -162,6 +228,8 @@ async fn hub_state(bus: &Bus) -> anyhow::Result<(Hub, u64)> {
         .unwrap_or(0);
     Ok((
         Hub {
+            destination: destination(bus, identity),
+            identity,
             current,
             current_archive,
             max_archived,
@@ -180,12 +248,19 @@ async fn read_doc(bus: &Bus, key: &str) -> anyhow::Result<Option<Runbook>> {
 }
 
 /// Archive `doc` at its history key, create-only: an archive already there must be `doc`.
-async fn archive(bus: &Bus, doc: &Runbook) -> anyhow::Result<()> {
+async fn archive(bus: &Bus, doc: &Runbook, identity: i128) -> anyhow::Result<()> {
     let key = runbook::revision_key(doc.revision);
-    match bus.state_create(&key, &doc.to_json()).await {
+    // A tombstone still has a revision. Never overwrite a live entry.
+    let (entry, revision) = bus.state_last(&key).await?;
+    let expected = if entry.is_some() { 0 } else { revision };
+    match bus
+        .runbook_cas(&key, &doc.to_json(), expected, identity)
+        .await
+    {
         Ok(_) => Ok(()),
         Err(BusError::Conflict { .. }) => match read_doc(bus, &key).await? {
-            Some(a) if &a == doc => Ok(()),
+            Some(a) if &a == doc && bus.state_identity().await? == identity => Ok(()),
+            None => Err(NotReady(format!("state moved before {key}; preview repair")).into()),
             _ => Err(NotReady(format!("{key} holds another document; resolve the history")).into()),
         },
         Err(e) => Err(e.into()),
@@ -232,7 +307,12 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             reason,
             author,
             dry_run,
+            guard,
         } => {
+            anyhow::ensure!(
+                !dry_run || (!guard.preview && guard.approve.is_none()),
+                "use --dry-run separately"
+            );
             let f = std::fs::File::open(&file)
                 .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
             let body = read_bounded(f, &file.display().to_string(), runbook::MAX_TEXT)?;
@@ -268,9 +348,18 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 }
                 return Ok(EXIT_OK);
             }
-            let (Plan::Unchanged { repair, .. } | Plan::Publish { repair, .. }) = &plan;
-            if *repair && let Some(c) = &hub.current {
-                archive(&bus, c).await?;
+            let next = match &plan {
+                Plan::Unchanged { .. } => None,
+                Plan::Publish { doc, .. } => Some(doc),
+            };
+            if hub.current.is_some() && hub.current_archive.is_none() {
+                return Err(NotReady(
+                    "current archive missing; use runbook repair --preview".into(),
+                )
+                .into());
+            }
+            if !guard.reviewed(&hub, rev, "publish", next)? {
+                return Ok(EXIT_OK);
             }
             let doc = match plan {
                 Plan::Unchanged { revision, .. } => {
@@ -279,15 +368,25 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 }
                 Plan::Publish { doc, .. } => doc,
             };
-            bus.state_replace(KEY, &doc.to_json(), rev)
+            anyhow::ensure!(
+                bus.state_identity().await? == hub.identity,
+                "publication destination changed"
+            );
+            bus.runbook_cas(KEY, &doc.to_json(), rev, hub.identity)
                 .await
                 .map_err(|e| match e {
                     BusError::Conflict { .. } => anyhow::Error::from(NotReady(format!(
-                        "another publish changed {KEY}; read it and publish again"
+                        "state moved before writing {KEY}; preview again"
                     ))),
                     other => other.into(),
                 })?;
-            archive(&bus, &doc).await?;
+            anyhow::ensure!(
+                bus.state_identity().await? == hub.identity,
+                "destination changed after publication; reconcile the archive"
+            );
+            // The controller keeps serving the previous archive until this
+            // succeeds. Do not advance again on an unarchived revision.
+            archive(&bus, &doc, hub.identity).await?;
             if ctx.json {
                 println!(
                     "{}",
@@ -296,6 +395,40 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             } else {
                 println!("published revision {}", doc.revision);
             }
+            Ok(EXIT_OK)
+        }
+        Cmd::Repair { guard } => {
+            let bus = Bus::connect(&cfg).await?;
+            let (hub, rev) = hub_state(&bus).await?;
+            let doc = hub
+                .current
+                .as_ref()
+                .ok_or_else(|| NotReady("no active runbook".into()))?;
+            anyhow::ensure!(
+                hub.current_archive.is_none() && hub.max_archived < doc.revision,
+                "repair requires a missing current archive and no later history"
+            );
+            if !guard.reviewed(&hub, rev, "repair", None)? {
+                return Ok(EXIT_OK);
+            }
+            // Publishers refuse to advance an unarchived base. Concurrent
+            // repairs can only create the same immutable history entry.
+            anyhow::ensure!(
+                current(&bus).await? == (Some(doc.clone()), rev)
+                    && bus.state_identity().await? == hub.identity,
+                "active runbook moved before repair"
+            );
+            archive(&bus, doc, hub.identity).await?;
+            let (checked, after) = hub_state(&bus).await?;
+            anyhow::ensure!(
+                after == rev
+                    && checked.destination == hub.destination
+                    && checked.current == hub.current
+                    && checked.current_archive == hub.current
+                    && checked.max_archived == doc.revision,
+                "runbook changed during repair; reconcile history"
+            );
+            print_doc(ctx, doc);
             Ok(EXIT_OK)
         }
         Cmd::Show { revision } => {
@@ -354,6 +487,8 @@ mod tests {
 
     fn hub(current: Option<&Runbook>, archived: Option<&Runbook>, max: u64) -> Hub {
         Hub {
+            destination: "fixture".into(),
+            identity: 1,
             current: current.cloned(),
             current_archive: archived.cloned(),
             max_archived: max,
@@ -431,7 +566,7 @@ mod tests {
                 "{author:?} {source:?} {reason:?}"
             );
         }
-        // A valid unchanged retry still repairs the archive.
+        // An unchanged preview still flags the missing archive.
         assert_eq!(
             publish(&missing_archive, "a").unwrap(),
             Plan::Unchanged {
@@ -482,7 +617,7 @@ mod tests {
         other.text = "rewritten".into();
         assert!(publish(&hub(Some(&one), Some(&other), 1), "b").is_err());
         assert!(publish(&hub(Some(&one), Some(&one), 3), "b").is_err());
-        // An archive the last publish did not write is repaired, by a real publish only.
+        // A missing archive requires repair even for an unchanged plan.
         assert_eq!(
             publish(&hub(Some(&one), None, 0), "a").unwrap(),
             Plan::Unchanged {

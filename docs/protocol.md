@@ -930,12 +930,18 @@ standing Ready while it is retained.
   a fenced block) for the pull request, whose `reviewer` is the seat that sent
   the note. The bridge stamps the sender's role, family and model in the
   envelope's `receipt_identity` field. The stamp must match the receipt.
+  For a reviewer the bridge also stamps the resolved turn's effort, when
+  configured, in `receipt_effort`. The note signature and deduplication ID
+  cover this field. Its absence supplies no historical effort evidence.
   Only a signature verified against the configured sender key, directly or
   through a verified coordinator attestation, lets a clean stamp override the
   live seat records. Otherwise a stamped clean or legacy Sol or Astra clean
   needs a live reviewer with the same family and model. A bound finding with
   a matching stamp or a legacy finding without one remains an objection
   after reassignment even on ordinary intake.
+  For GPT-only work, an AGY Neon first review and a required high-effort
+  Astra final each need the original authenticated receipt and matching live
+  reviewer. Shared hubs verify these using the configured reviewer public keys.
   A later eligible clean at the head must answer it.
   The authors' families are those the bridges record in the task's
   implementor trees (`families` in `task.json` and `HGL_TREES`).
@@ -1021,7 +1027,8 @@ standing Ready while it is retained.
 | `coord.disk` | coordinator service | JSON `{"hosts": {host: {level, last_alert}}, "pending": [...]}`: each low host's level and the disk reports (PROTO-26) not yet published, each anchored to the status subject's last sequence. |
 | `coord.task-heads` | coordinator service | Only the coordinator writes this JSON map from build ID to `repo, pr, branch, head, sender, issue, seq`. Observations survive a missing builder heartbeat or a reoffer gap. The sequence bounds retention of never-claimed deliveries. Apply the hub permissions before enabling task stops. |
 | `coord.operator` | coordinator service | JSON `{stream, checked_at, ack_floor, last_ack_at, open}`. UTC timestamps. The broker may omit the last ack time. Each open ask has `seq, repo, pr, head, asked_at, acknowledged, alerted`. `resolved` lists asks an exact PR read found closed or moved. Only the coordinator writes it. An invalid value is replaced. Recheck the live inbox and PR before acting on this snapshot. |
-| `coord.fleet-health` | coordinator service | JSON `{"next": N, "active": {incident key: {note_id, since, notified}}, "nightly_through": T}`. Each fault has one controller note. T is the last retired nightly slot in Unix seconds. A fault absent from a tick is removed, so its return is a new fault (hgl-ai#1423). |
+| `coord.fleet-health` | coordinator service | Shared JSON `{"next": N, "active": {incident key: {note_id, since, notified}}, "nightly_through": T}`. T is the last retired nightly slot in Unix seconds. Each active incident reserves one controller note ID. A pending alert resumes under the shared reservation even when the current threshold would hide it. Running overdue builds retain the incident until settlement or a host change, including after recipe evidence ages out. Outstanding queue claims can also retain a queue entry without a current finding (hgl-ai#1423). |
+| `coord.fleet-health-overdue` | coordinator service | JSON `{"next": N, "active": {incident key: {fault, elapsed_secs, timeout_secs, delivery_id?}}}`. The recovery entry stores the original overdue observation and fault before projection to the shared ledger or publication. If handoff finds a different pending shared reservation, `delivery_id` preserves that broker ID for both publishers. A shared delivery flag or retained note is delivery evidence. Settlement removes the recovery entry. Deploy retention support with scheduled recipe thresholds disabled first. Once enabled, the rollback target must also have retention support (hgl-ai#2172). |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and forge read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
 | `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev>[@<delivery>] [until=<UTC>\|tree=<40 hex>] [scope=full] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree, and `scope=full` marks a full verdict: every step ran, none left out by path, in the key whose `<pair>` is over `<head> <main> r<rev> full` (hgl-ai#1073). A cold comparison verdict uses `<head> <main> r<rev> cold`, or `cold full` for a cold full build, so it sits beside and never displaces the warm verdict (hgl-ai#1066). The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once the forge reports the pull request merged or closed; swept 15 days after the hub wrote it. |
@@ -1424,6 +1431,14 @@ bridge and each builder lane writes its own incarnation in file-backed
 acquisitions it owns. A renewal records its preceding worklist so even a late
 write, timed by JetStream, leaves the original work available for recovery. The console reads the coordinator’s public `power`
 projection. Legacy advertisements with no power field read as `awake`.
+The projection and builder telemetry expose each member’s `power_observation`.
+Compare revisions within one source (`hosts` for a direct heartbeat or `power`
+for a reservation). At the same reservation revision, `effective_at` advances
+from the hub write time to the heartbeat expiry in Unix seconds when the
+service becomes presumed asleep. An unrelated member update leaves it unchanged.
+When both buckets advertise one bridge, `bridge_power` includes the other
+bucket’s latest observation as `alternate`. The page resolves revisions across
+HTTP and watch within each bucket before comparing heartbeat stamps.
 
 A sleep notification records `sleeping`. A heartbeat gap of two minutes on
 a capable service yields `presumed-asleep` from the last hub write. Both carry

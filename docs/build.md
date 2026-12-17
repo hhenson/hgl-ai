@@ -339,6 +339,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   The launcher preserves semantic paths and the compiler's exit status.
   A step reports hits over cacheable calls alongside the uncacheable count,
   including bypassed objects, independently of Cargo freshness.
+  When the log reconciles, `cxx_cache.breakdown` splits that count into
+  `explicit_pch`, `implicit_pch`, `other_bypass` and the `ccache` remainder.
+  Explicit requests include `-include-pch`, a forced PCH file or the compiler
+  recipe's `-Winvalid-pch` with `-include`. They do not prove a PCH loaded.
+  Only a positive GCC preprocessing marker counts as implicit. A plain forced
+  include or inconclusive probe counts as another bypass. Opaque arguments
+  such as response files leave the breakdown unknown and keep the aggregate
+  counts. Missing breakdowns are unknown, including on older summaries.
+  No compiler arguments or paths are reported in these counts.
 - Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there),
   `CARGO_TARGET_DIR` and `TMPDIR`. Local task runs reuse one Cargo target and intermediate
   directory per checkout path and selected toolchain, across commits and dirty edits.
@@ -896,6 +905,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     The builder removes the temporary copy before acknowledging the delivery,
     including on replay. Once publication wins the run revision, later stops are refused.
     Use `build wait ID` for the result.
+
+    Console telemetry shows a running build as stale only when the last hub
+    write is older than every running step's per-attempt timeout. Progress
+    records carry the dispatched `time_limit_secs`, including for `--recipe FILE`.
+    A retry publishes progress when its budget starts, before checkout verification.
+    For older records the console looks up the pinned recipe. With no pin it
+    uses the current hub recipe's matching step on that platform as an estimate.
+    An unknown limit or sleeping host prevents expiry. This display rule leaves
+    the build record unchanged.
+
     Foreground builds stop with their turn or a signal.
     On the host that ran a foreground or native builder job, use
     `hgl-ai build stop --stale ID` to close a confirmed orphan without waiting for

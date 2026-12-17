@@ -7,6 +7,8 @@ use crate::forge::ChangedPath;
 use hgl_ai_proto::Kind;
 use serde::Deserialize;
 
+mod neon;
+
 const FIXTURE: &str = include_str!("fixtures/recorded.json");
 const OTHER: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -142,6 +144,7 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
             .collect()),
         merges: Ok(Merge::Clean),
         simple: false,
+        verified: None,
         authors: Ok(case.authors.iter().map(|a| family(a)).collect()),
         evidence,
         carry: Ok(None),
@@ -267,7 +270,7 @@ fn a_gpt_waiver_is_reported_only_when_item_two_is_missing_and_never_counts() {
     // A later Sol finding also invalidates the Sol stage.
     assert_eq!(
         line(&alone(&f), 2).record,
-        "need a clean Sol review at this head"
+        "need a clean Neon or fallback Sol review at this head"
     );
 }
 
@@ -1899,6 +1902,7 @@ fn gate_and_land_agree_on_the_same_evidence() {
                     Verdict::Findings
                 };
                 SeenReceipt {
+                    source_seq: review.seq,
                     sender: review.reviewer.clone(),
                     receipt,
                 }
@@ -1956,11 +1960,17 @@ fn gate_and_land_agree_on_the_same_evidence() {
 }
 
 #[test]
-fn gpt_land_check_needs_sol_then_astra_unless_simple() {
+fn compiler_needs_a_final_only_for_complex_gpt_with_sol_alone() {
     let r = recorded();
     let mut f = facts(&r, case(&r, "hgl-compiler", 1560));
     f.authors = Ok(vec![Family::Gpt]);
     let reviews = f.evidence.reviews.clone();
+    let fixture = case(&r, "hgl-compiler", 1560);
+    f.verified = Some(policy::VerifiedReviews::fixture(
+        fixture.notes.iter().filter_map(|n| {
+            crate::state::parse_receipt(&n.note.body).map(|review| (n.seq, review))
+        }),
+    ));
     assert_eq!(alone(&f).outcome, Outcome::Ready);
     f.evidence.reviews.retain(|r| !r.model.ends_with("-astra"));
     let report = refused(&f, 2, Status::Missing, "Sol alone");
@@ -2057,7 +2067,7 @@ fn stamped_findings_survive_reassignment_and_reset_the_sending_stage() {
             (policy::Model::parse(r.family, &r.model), sender),
         );
         assert_eq!(rounds.at(OTHER).verdict(), Some(Verdict::Findings));
-        assert_eq!(rounds.follows_sol(OTHER, 4, "r3"), sender == "r2");
+        assert_eq!(rounds.follows_first(OTHER, 4, "r3"), sender == "r2");
         r.verdict = Verdict::Clean;
         assert!(!seats.accepts_review(&ordinary, &r));
         assert!(!seats.review_identity(&legacy, &r, false));

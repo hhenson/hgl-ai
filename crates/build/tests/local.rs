@@ -968,6 +968,427 @@ fn a_recipe_is_not_run_in_another_repositorys_checkout() {
     assert!(reason.contains("hgl-compiler"), "{reason}");
 }
 
+/// hgl-ai#2219: a review clone's origin is another local checkout whose basename differs
+/// from the repository. Resolve through that checkout's own origin: a clone sourced from
+/// `source-cache` may run the hgl-ai recipe. The old direct-basename guard refused it.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_clone_runs_its_repositorys_recipe() {
+    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("source-cache");
+    std::fs::create_dir_all(&source).unwrap();
+    git(&source, &["init", "--quiet", "-b", "main"]);
+    git(
+        &source,
+        &["commit", "--quiet", "--allow-empty", "-m", "seed"],
+    );
+    git(
+        &source,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://forge.example.test/owner/hgl-ai.git",
+        ],
+    );
+    let review = tmp.path().join("pr2212-d211810-r22");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            source.to_str().unwrap(),
+            review.to_str().unwrap(),
+        ],
+    );
+    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default());
+    let ws = Workspace {
+        src: review.display().to_string(),
+        build: tmp.path().join("build").display().to_string(),
+        tmp: tmp.path().display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let recipe = hgl_ai_build::Recipe::parse(
+        "repo = \"hgl-ai\"\n[[step]]\nname = \"it\"\nrun = \"true\"\nmemcap_gb = 1\n",
+    )
+    .unwrap();
+    let meta = Meta {
+        repo: "hgl-ai".into(),
+        ..Meta::default()
+    };
+    let opts = Options {
+        log_dir: tmp.path().join("logs"),
+        ..Options::default()
+    };
+    let d = driver::drive(
+        &ex,
+        &ws,
+        &recipe,
+        &meta,
+        &opts,
+        &Cancel::default(),
+        &mut |_| {},
+    );
+    assert_eq!(
+        d.summary.status,
+        BuildStatus::Pass,
+        "{:?}",
+        d.summary.reason
+    );
+    assert_eq!(d.summary.steps.len(), 1, "{:?}", d.summary.steps);
+}
+
+/// hgl-ai#2219: resolving through a local origin still refuses a genuine
+/// cross-repository checkout before any recipe step, even when the local source's
+/// basename (`hgl-ai`) matches the requested recipe: the old basename guard ran it.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_clone_of_another_repository_is_not_run() {
+    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("hgl-ai");
+    std::fs::create_dir_all(&source).unwrap();
+    git(&source, &["init", "--quiet", "-b", "main"]);
+    git(
+        &source,
+        &["commit", "--quiet", "--allow-empty", "-m", "seed"],
+    );
+    git(
+        &source,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://forge.example.test/owner/hgl_core.git",
+        ],
+    );
+    let review = tmp.path().join("pr2212-d211810-r22");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            source.to_str().unwrap(),
+            review.to_str().unwrap(),
+        ],
+    );
+    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default());
+    let ws = Workspace {
+        src: review.display().to_string(),
+        build: tmp.path().join("build").display().to_string(),
+        tmp: tmp.path().display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let recipe = hgl_ai_build::Recipe::parse(
+        "repo = \"hgl-ai\"\n[[step]]\nname = \"it\"\nrun = \"true\"\nmemcap_gb = 1\n",
+    )
+    .unwrap();
+    let meta = Meta {
+        repo: "hgl-ai".into(),
+        ..Meta::default()
+    };
+    let opts = Options {
+        log_dir: tmp.path().join("logs"),
+        ..Options::default()
+    };
+    let d = driver::drive(
+        &ex,
+        &ws,
+        &recipe,
+        &meta,
+        &opts,
+        &Cancel::default(),
+        &mut |_| {},
+    );
+    let s = d.summary;
+    assert_eq!(
+        s.status,
+        BuildStatus::NotRun,
+        "{}",
+        s.reason.as_deref().unwrap_or_default()
+    );
+    assert!(s.steps.is_empty(), "{:?}", s.steps);
+    let reason = s.reason.unwrap_or_default();
+    assert!(reason.contains("hgl_core"), "{reason}");
+    assert!(reason.contains("hgl-ai"), "{reason}");
+}
+
+#[cfg(feature = "integration-tests")]
+fn checkout_with_origin(dir: &Path, origin: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "--quiet", "-b", "main"]);
+    git(dir, &["commit", "--quiet", "--allow-empty", "-m", "seed"]);
+    git(dir, &["remote", "add", "origin", origin]);
+}
+
+#[cfg(feature = "integration-tests")]
+fn local_recipe_summary(root: &Path, src: &Path, repo: &str) -> hgl_ai_proto::build::Summary {
+    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    let ex = Local::new(root.join("builder"), BTreeMap::new(), Git::default());
+    let ws = Workspace {
+        src: src.display().to_string(),
+        build: root.join("build").display().to_string(),
+        tmp: root.display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let recipe = hgl_ai_build::Recipe::parse(&format!(
+        "repo = \"{repo}\"\n[[step]]\nname = \"it\"\nrun = \"true\"\nmemcap_gb = 1\n"
+    ))
+    .unwrap();
+    let meta = Meta {
+        repo: repo.into(),
+        ..Meta::default()
+    };
+    let opts = Options {
+        log_dir: root.join("logs"),
+        ..Options::default()
+    };
+    driver::drive(
+        &ex,
+        &ws,
+        &recipe,
+        &meta,
+        &opts,
+        &Cancel::default(),
+        &mut |_| {},
+    )
+    .summary
+}
+
+/// hgl-ai#2219: a `file://localhost` origin decodes its escaped path before probing.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_file_url_decodes_escapes_and_accepts_localhost() {
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = root.join("space dir/source-cache");
+    checkout_with_origin(&source, "https://forge.example.test/owner/hgl-ai.git");
+    let encoded = source.display().to_string().replace(' ', "%20");
+    let review = root.join("review");
+    checkout_with_origin(&review, &format!("file://localhost{encoded}"));
+    let s = local_recipe_summary(root, &review, "hgl-ai");
+    assert_eq!(s.status, BuildStatus::Pass, "{:?}", s.reason);
+}
+
+/// Git keeps a literal percent and still decodes an immediately following escape.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_file_url_keeps_literal_percents() {
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    checkout_with_origin(
+        &root.join("100%/hgl-ai"),
+        "https://forge.example.test/owner/hgl_core.git",
+    );
+    for (name, path) in [("literal", "100%/hgl-ai"), ("adjacent", "100%%2Fhgl-ai")] {
+        let url = format!("file://{}/{path}", root.display());
+        git(root, &["clone", "--quiet", &url, name]);
+        let s = local_recipe_summary(root, &root.join(name), "hgl-ai");
+        assert_eq!(s.status, BuildStatus::NotRun, "{url}: {:?}", s.reason);
+        assert!(s.reason.as_deref().unwrap_or_default().contains("hgl_core"));
+        assert!(s.steps.is_empty());
+    }
+}
+
+/// Even non-bare Git metadata directories report an empty worktree prefix.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_accepts_git_roots_but_not_metadata_subdirectories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = root.join("source");
+    let linked = root.join("linked");
+    let bare = root.join("bare.git");
+    let origin = "https://forge.example.test/owner/hgl_core.git";
+    checkout_with_origin(&source, origin);
+    git(
+        &source,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    git(root, &["init", "--quiet", "--bare", "bare.git"]);
+    git(&bare, &["remote", "add", "origin", origin]);
+    let git_dir = source.join(".git");
+    let resolve = |dir: &Path| {
+        hgl_ai_build::driver::resolve_checkout_repo(dir.to_str().unwrap(), &|cwd, args| {
+            let out = Git::default().output(Path::new(cwd), args).ok()?;
+            out.ok.then_some(out.stdout)
+        })
+    };
+    for dir in [&source, &linked, &git_dir, &bare] {
+        assert_eq!(resolve(dir).as_deref(), Some("hgl_core"), "{dir:?}");
+    }
+    for dir in [git_dir.join("objects"), bare.join("objects")] {
+        assert_eq!(resolve(&dir), None, "{dir:?}");
+    }
+
+    // An invalid hop must not borrow the enclosing repository's origin.
+    let nested = git_dir.join("hgl-ai");
+    std::fs::create_dir(&nested).unwrap();
+    let review = root.join("review");
+    checkout_with_origin(&review, nested.to_str().unwrap());
+    assert_eq!(resolve(&review).as_deref(), Some("hgl-ai"));
+}
+
+/// hgl-ai#2219: Git's suffixless origin for a bare clone finds `<name>.git`.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_without_git_suffix_finds_the_bare_repository() {
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let bare = root.join("cache-mirror.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--quiet", "--bare", "-b", "main"]);
+    git(
+        &bare,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://forge.example.test/owner/hgl-ai.git",
+        ],
+    );
+    let review = root.join("review");
+    checkout_with_origin(&review, &root.join("cache-mirror").display().to_string());
+    let s = local_recipe_summary(root, &review, "hgl-ai");
+    assert_eq!(s.status, BuildStatus::Pass, "{:?}", s.reason);
+}
+
+/// hgl-ai#2219: an unprefixed relative origin resolves under the checkout root.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_unprefixed_relative_path_resolves_under_the_checkout() {
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let review = root.join("review");
+    checkout_with_origin(&review, "cache/source-cache");
+    let source = review.join("cache/source-cache");
+    checkout_with_origin(&source, "https://forge.example.test/owner/hgl-ai.git");
+    let s = local_recipe_summary(root, &review, "hgl-ai");
+    assert_eq!(s.status, BuildStatus::Pass, "{:?}", s.reason);
+}
+
+/// hgl-ai#2219: a plain directory inside another checkout is not that checkout, so it
+/// does not borrow the enclosing repository's origin (hgl-ai#1196).
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_plain_directory_inside_another_checkout_keeps_its_name() {
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let outer = root.join("hgl_core");
+    checkout_with_origin(&outer, "https://forge.example.test/owner/hgl_core.git");
+    let plain = outer.join("hgl-ai");
+    std::fs::create_dir_all(&plain).unwrap();
+    let review = root.join("review");
+    checkout_with_origin(&review, &plain.display().to_string());
+    let s = local_recipe_summary(root, &review, "hgl-ai");
+    assert_eq!(s.status, BuildStatus::Pass, "{:?}", s.reason);
+}
+
+/// hgl-ai#2219: an originless bare hop must not erase a known cross-repository identity.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_originless_bare_hop_keeps_the_known_identity() {
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let store = root.join("core store.git");
+    std::fs::create_dir_all(&store).unwrap();
+    git(&store, &["init", "--quiet", "--bare", "-b", "main"]);
+    let core = root.join("hgl_core");
+    checkout_with_origin(&core, &store.display().to_string());
+    let review = root.join("review");
+    checkout_with_origin(&review, &core.display().to_string());
+    let s = local_recipe_summary(root, &review, "hgl-ai");
+    assert_eq!(s.status, BuildStatus::NotRun, "{:?}", s.reason);
+    let reason = s.reason.unwrap_or_default();
+    assert!(reason.contains("hgl_core"), "{reason}");
+    assert!(reason.contains("hgl-ai"), "{reason}");
+    assert!(s.steps.is_empty(), "{:?}", s.steps);
+}
+
+/// hgl-ai#2219: a percent-escaped file origin falls back to the decoded checkout path
+/// when its bare origin has no origin remote.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_encoded_file_url_uses_the_decoded_bare_name() {
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let bare = root.join("hgl_core.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--quiet", "--bare", "-b", "main"]);
+    let encoded = bare.display().to_string().replace('_', "%5F");
+    let review = root.join("review");
+    checkout_with_origin(&review, &format!("file://{encoded}"));
+    let s = local_recipe_summary(root, &review, "hgl-ai");
+    assert_eq!(s.status, BuildStatus::NotRun, "{:?}", s.reason);
+    let reason = s.reason.unwrap_or_default();
+    assert!(reason.contains("hgl_core"), "{reason}");
+    assert!(reason.contains("hgl-ai"), "{reason}");
+    assert!(s.steps.is_empty(), "{:?}", s.steps);
+}
+
+/// hgl-ai#2219: an unprefixed relative origin with a slash before its colon is a local
+/// path as Git classifies it.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_relative_path_with_a_colon_resolves() {
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let review = root.join("review");
+    checkout_with_origin(&review, "cache/source:mirror");
+    let source = review.join("cache/source:mirror");
+    checkout_with_origin(&source, "https://forge.example.test/owner/hgl-ai.git");
+    let s = local_recipe_summary(root, &review, "hgl-ai");
+    assert_eq!(s.status, BuildStatus::Pass, "{:?}", s.reason);
+}
+
+/// hgl-ai#2219: a backslash is a literal Unix filename character, not a separator, so
+/// an originless bare `mirror\hgl_core.git` does not supply a false hgl_core identity.
+#[cfg(unix)]
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_backslash_in_bare_name_is_not_a_separator() {
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let bare = root.join("mirror\\hgl_core.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--quiet", "--bare", "-b", "main"]);
+    let encoded = bare.display().to_string().replace('\\', "%5C");
+    let review = root.join("review");
+    checkout_with_origin(&review, &format!("file://{encoded}"));
+    let s = local_recipe_summary(root, &review, "hgl-ai");
+    assert_eq!(s.status, BuildStatus::Pass, "{:?}", s.reason);
+}
+
 /// hgl-ai#1196: a plain directory is no repository's checkout, even inside another
 /// repository's tree (a test fixture under a target dir in a checkout, as on GitHub CI).
 /// The enclosing repository's origin names another repository, and the recipe still runs.

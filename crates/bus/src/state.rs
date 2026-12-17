@@ -77,6 +77,71 @@ impl Bus {
         leases::stream_identity(store, &self.url).await
     }
 
+    /// Bind runbook CAS to this incarnation, even across a final-check race.
+    /// A fresh marker precedes the identity read. The server must still see
+    /// that exact marker at the tip AND the expected target revision. Any
+    /// intervening traffic can refuse the write. Never replay on another tip.
+    pub async fn runbook_cas(
+        &self,
+        key: &str,
+        value: &str,
+        revision: u64,
+        identity: i128,
+    ) -> Result<()> {
+        use hgl_ai_proto::runbook;
+        use jetstream::context::PublishErrorKind;
+        if (key != runbook::KEY && runbook::key_revision(key).is_none()) || value.is_empty() {
+            return Err(BusError::Nats("invalid runbook write".into()));
+        }
+        check_state_key(key)?;
+        check_value_size(key, value.len())?;
+        if self.state_identity().await? != identity {
+            return Err(BusError::Nats("state stream changed before marker".into()));
+        }
+        let marker = self.kv_subject(KV_STATE, "controller.runbook.fence");
+        let id = lease_token();
+        let stamp = Publish::build().message_id(&id).payload("fence".into());
+        let ack = self
+            .guarded(&marker, async {
+                self.js
+                    .send_publish(marker.clone(), stamp)
+                    .await
+                    .map_err(|e| publish_error(&marker, e))?
+                    .await
+                    .map_err(|e| publish_error(&marker, e))
+            })
+            .await?;
+        if ack.duplicate || self.state_identity().await? != identity {
+            return Err(BusError::Nats("state stream changed during marker".into()));
+        }
+        let subject = self.kv_subject(KV_STATE, key);
+        let put = Publish::build()
+            .expected_last_message_id(&id)
+            .expected_last_sequence(ack.sequence)
+            .expected_last_subject_sequence(revision)
+            .payload(value.as_bytes().to_vec().into());
+        #[cfg(feature = "integration-tests")]
+        self.before_write(key).await;
+        self.guarded(&subject, async {
+            self.js
+                .send_publish(subject.clone(), put)
+                .await
+                .map_err(|e| publish_error(&subject, e))?
+                .await
+                .map_err(|e| match e.kind() {
+                    PublishErrorKind::WrongLastSequence | PublishErrorKind::WrongLastMessageId => {
+                        BusError::Conflict {
+                            key: key.into(),
+                            expected: revision,
+                        }
+                    }
+                    _ => publish_error(&subject, e),
+                })?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Whether `key` holds a value, whatever its bytes: not decoded, so a value that is not
     /// UTF-8 still counts. Only a store failure is an error.
     pub async fn state_exists(&self, key: &str) -> Result<bool> {

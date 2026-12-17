@@ -596,7 +596,8 @@ async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
                 .len(),
             3
         );
-        dispatch.confirm(&forge, &b, "alpha", &main).await.unwrap();
+        // No authenticated high-effort final was supplied.
+        assert!(dispatch.confirm(&forge, &b, "alpha", &main).await.is_err());
         tree.seat = astra.sender;
         b.tree_put(&tree).await.unwrap();
         assert!(dispatch.confirm(&forge, &b, "alpha", &main).await.is_err());
@@ -624,7 +625,8 @@ async fn both_gates_keep_later_findings_after_the_reviewers_role_or_family_chang
         r.main = git.base.clone();
         r.pull(7, &head);
         r.change_file(7, "src/lib.rs", "", &"added\n".repeat(41));
-        r.issue(980);
+        r.labels.insert(1, "complexity:standard".into());
+        r.issue(980).labels.push(1);
     });
     crate::authors::record(&b, "alpha", 7, [980], [Family::Gpt])
         .await
@@ -698,7 +700,9 @@ async fn both_gates_keep_later_findings_after_the_reviewers_role_or_family_chang
                     .is_err()
             );
         }
-        b.send_with_id(&final_review, "fresh-final").await.unwrap();
+        b.send_with_id(&receipt(sol.0, sol.3, "clean"), "fresh-first")
+            .await
+            .unwrap();
         dispatch
             .confirm(&forge, &b, "alpha", &git.base)
             .await
@@ -772,7 +776,8 @@ async fn neither_gate_accepts_a_contributor_after_handoff_and_tree_retirement() 
         r.main = git.base.clone();
         r.pull(7, &head);
         r.change_file(7, "src/lib.rs", "", "new line");
-        r.issue(980);
+        r.labels.insert(1, "complexity:standard".into());
+        r.issue(980).labels.push(1);
     });
 
     // w1's task tree, w2's Ready after handoff and w3's signed comment

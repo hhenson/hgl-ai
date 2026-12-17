@@ -110,10 +110,8 @@ pub(crate) async fn failures(
                 continue;
             }
             let (entry, _) = dispatch_for(bus, &source, &source.pair(platform)).await?;
-            let cutoff =
-                chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
             dispatch = entry
-                .filter(|(d, e)| source.matches(&d.asked) && (d.exhausted || e.created > cutoff))
+                .filter(|(d, e)| source.current_dispatch(d, e.created))
                 .map(|(d, _)| d);
             let origin = dispatch_origin(&source, dispatch.as_ref())?;
             if origin.pr != pr || origin.name != name {

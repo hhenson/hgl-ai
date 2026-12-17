@@ -180,9 +180,9 @@ fn tick_lines(notes: &[Item], cadence: Option<u64>) -> String {
     s
 }
 
-/// Read the hub's runbook for a controller turn; a missing, unreadable or invalid one
-/// falls back to the built-in runbook (revision 0) with a warning.
-pub(crate) async fn load_controller_runbook(
+/// Read the last committed runbook and cadence for a controller turn.
+/// Without a verifiable document, warn and use the built-in revision 0.
+pub async fn load_controller_runbook(
     bus: &impl PromptBus,
     seat: &Seat,
     cfg: &hgl_ai_config::Config,
@@ -212,6 +212,27 @@ pub(crate) async fn load_controller_runbook(
             match bus.state_get(&key).await {
                 Ok(Some(v)) if hgl_ai_proto::runbook::Runbook::parse(&v).is_ok_and(|a| a == r) => {
                     Some(r)
+                }
+                // Publication advances by one and cannot advance again before
+                // archiving. A missing archive leaves exactly one predecessor
+                // to check, even on a cold start. Never skip a gap or treat a
+                // conflicting archive or read error as an interrupted write.
+                Ok(None) if r.revision > 1 => {
+                    let previous = r.revision - 1;
+                    let key = hgl_ai_proto::runbook::revision_key(previous);
+                    let archived = bus
+                        .state_get(&key)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|v| hgl_ai_proto::runbook::Runbook::parse(&v).ok())
+                        .filter(|a| a.revision == previous);
+                    tracing::warn!(
+                        %seat, pending = r.revision,
+                        serving = archived.as_ref().map_or(0, |a| a.revision),
+                        "hub runbook archive missing; reconcile publication"
+                    );
+                    archived
                 }
                 _ => {
                     tracing::warn!(%seat, revision = r.revision, "hub runbook does not match its archive; using the built-in runbook");
@@ -1204,6 +1225,12 @@ note = "console phases"
     }
 
     #[test]
+    fn builtin_runbook_fits_with_maximum_fleet_policy() {
+        let bytes = BUILTIN_RUNBOOK.trim_end().len() + 2 + hgl_ai_config::fleet::MAX_POLICY;
+        assert!(bytes <= hgl_ai_proto::runbook::MAX_TEXT, "{bytes} bytes");
+    }
+
+    #[test]
     fn both_runbooks_annotate_only_matching_caps() {
         use hgl_ai_proto::capacity::{Row, Snapshot};
         let mut snapshot = Snapshot::default();
@@ -1237,7 +1264,12 @@ note = "console phases"
             "  - class simple, work docs, 22:00-06:00 Asia/Dubai: seats w2; models m-light (off-peak metered)",
             "- Worker pool: w1, w2; free below 1 active task; excluded w3.",
             "  - demo: tier1 r1; fallback r2",
-            "then clean Astra unless simple or small. Other work needs an independent family",
+            "Require a clean review at the current head",
+            "GPT-only work needs independent AGY Neon first at each head, with Sol as fallback",
+            "later clean high-effort Astra final from another seat only for complex GPT-only code with Sol as the sole valid reviewer at that head",
+            "including mixed-family work, requires a reviewer outside every contributor family",
+            "- ROLE-11 overrides conflicting preferences and notes, including on compiler PRs",
+            "Preferences rank eligible seats only",
             "owner bar, also excluding the signing architect's family: spec",
             "no receipt required: notes",
             "routed by hand: spec",
@@ -1260,7 +1292,7 @@ note = "console phases"
             "Worker pool: none",
             "Reviewer pools: none; route every review by hand",
             "specification and language rulings",
-            "force-merges of owner-authored pull requests (prepare the exact command)",
+            "registering and requesting owner-authored merges through the sole lander",
         ] {
             assert!(p.contains(needle), "missing {needle:?} in\n{p}");
         }
@@ -1289,7 +1321,12 @@ note = "console phases"
         );
         for needle in [
             "rotate the custom vault",
-            "- ROLE-11 requires clean Sol at the current head for GPT-only work",
+            "Require a clean review at the current head",
+            "GPT-only work needs independent AGY Neon first at each head, with Sol as fallback",
+            "later clean high-effort Astra final from another seat only for complex GPT-only code with Sol as the sole valid reviewer at that head",
+            "including mixed-family work, requires a reviewer outside every contributor family",
+            "- ROLE-11 overrides conflicting preferences and notes, including on compiler PRs",
+            "Preferences rank eligible seats only",
             "owner bar, also excluding the signing architect's family: spec",
             "- Open-PR caps: demo 4",
             "- Reviewer pools:",
@@ -1325,6 +1362,19 @@ note = "console phases"
         bus.set_state(hgl_ai_proto::runbook::KEY, &doc.to_json());
         // Without its archive, or with a different one, the document is not used.
         assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.revision, 0);
+        let previous = hgl_ai_proto::runbook::revision_key(6);
+        bus.set_state(&previous, &doc.to_json()); // wrong revision under r6
+        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.revision, 0);
+        let mut prior = doc.clone();
+        prior.revision = 6;
+        prior.text = "PREVIOUS POLICY".into();
+        prior.status_post_secs = None;
+        bus.set_state(&previous, &prior.to_json());
+        let rb = load_controller_runbook(&bus, &s, &cfg).await;
+        assert_eq!(rb.revision, 6);
+        assert_eq!(rb.status_post_secs, None);
+        assert!(rb.text.contains("PREVIOUS POLICY"));
+        assert!(!rb.text.contains("HUB RUNBOOK TEXT"));
         let mut other = doc.clone();
         other.text = "REWRITTEN".into();
         bus.set_state(&hgl_ai_proto::runbook::revision_key(7), &other.to_json());
@@ -1440,11 +1490,23 @@ note = "console phases"
             "one whose action is `escalate`, or from a seat whose bridge bypasses the coordinator",
             "a hand-written Ready comment",
             "Read the forge only for a fact the hub lacks, at most once per fact per turn",
-            "get Sol (r22, r23) first at each head",
-            "require a later clean Astra final",
+            "Neon needs no special grant or Sol review",
+            "Require a valid clean first review at the current head",
+            "high-effort Astra final from another reviewer only for complex GPT-only code with Sol as the sole valid reviewer at that head",
+            "get independent AGY Neon first at each head",
+            "A later first-round finding requires a fresh clean first review",
+            "ROLE-11 sets the round and overrides preferences and notes",
+            "Set the alert recovery key to `sent` on confirmed delivery or `retry` on confirmed absence",
+            "Rank eligible seats by the first matching in-hours `review:` row",
             "one Astra wide review per five Sol-only landings per repo",
-            "Other authors require an independent family",
-            "prepare the owner's exact force-merge command",
+            "Other work, including mixed-family work, requires a reviewer outside every contributor family",
+            "With zero verdicts omit `Builds:`",
+            "Check every Ready and final review request, including automatic routes",
+            "approved predecessor heads in order and resulting tree",
+            "Repeat on predecessor changes. Supplement or replace incomplete or stale requests",
+            "Only the owner registers and requests through the verified sole lander",
+            "record the blocker and stop cutover",
+            "Each replacement needs separate owner approval",
             "for the interval each tick line below names",
             "exactly one canonical Ready comment at the full current head",
             "not `train status`",

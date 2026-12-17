@@ -649,7 +649,8 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
         r.main = git.base.clone();
         r.pull(7, &head);
         r.change_file(7, "src/lib.rs", "", "new line");
-        r.issue(980);
+        // A Sol-only approval follows the bound task class across main moves.
+        r.set_labels(980, &["complexity:standard"]);
     });
     crate::authors::record(&b, "alpha", 7, [980], [hgl_ai_proto::Family::Gpt])
         .await
