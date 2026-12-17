@@ -537,7 +537,18 @@ async fn stalled_patch_input_is_bounded_by_the_git_deadline() {
     assert!(err.to_string().contains("git patch-id timed out"));
 }
 
-async fn exec_with_timeout(
+/// Every workspace Git call awaits this. The boxed process future keeps its
+/// ~4.6 KiB out of each caller, whose debug poll frame copies an awaited
+/// future at every await (the landing chain runs on a 2 MiB test stack).
+fn exec_with_timeout<'a>(
+    cmd: tokio::process::Command,
+    stdin: Option<&'a [u8]>,
+    subcmd: &'a str,
+) -> std::pin::Pin<Box<impl Future<Output = Result<Output>> + 'a>> {
+    Box::pin(exec_unboxed(cmd, stdin, subcmd))
+}
+
+async fn exec_unboxed(
     mut cmd: tokio::process::Command,
     stdin: Option<&[u8]>,
     subcmd: &str,
@@ -751,7 +762,8 @@ pub async fn run_as(
     auth: GitRead<'_>,
 ) -> Result<Output> {
     let mut cmd = isolated_command(path, remote_url, args, source, auth)?;
-    tokio::time::timeout(GIT_TIMEOUT, cmd.output())
+    // Boxed for the same reason as `exec_with_timeout`.
+    Box::pin(tokio::time::timeout(GIT_TIMEOUT, cmd.output()))
         .await
         .map_err(|_| Error::Invalid(format!("git {} timed out", args[0])))?
         .map_err(|_| Error::Invalid(format!("could not run git {}", args[0])))

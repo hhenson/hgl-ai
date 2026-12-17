@@ -1141,27 +1141,31 @@ impl Bus {
         cell: &'a OnceCell<Box<kv::Store>>,
         bucket: &str,
     ) -> Result<&'a kv::Store> {
-        cell.get_or_try_init(|| async {
-            self.guarded(
-                &self.api_subject(&format!("STREAM.INFO.KV_{bucket}")),
-                async {
-                    self.js
-                        .get_key_value(bucket)
-                        .await
-                        .map(Box::new)
-                        .map_err(|e| {
-                            if is_unreachable_kv_open(&e) {
-                                BusError::Unreachable {
-                                    url: self.url.clone(),
-                                    reason: format!("opening bucket {bucket}: {e}"),
+        // Every bucket read and write awaits this. Boxing the one-time open
+        // keeps its ~3.6 KiB out of each caller's future and debug poll frame.
+        cell.get_or_try_init(|| {
+            Box::pin(async {
+                self.guarded(
+                    &self.api_subject(&format!("STREAM.INFO.KV_{bucket}")),
+                    async {
+                        self.js
+                            .get_key_value(bucket)
+                            .await
+                            .map(Box::new)
+                            .map_err(|e| {
+                                if is_unreachable_kv_open(&e) {
+                                    BusError::Unreachable {
+                                        url: self.url.clone(),
+                                        reason: format!("opening bucket {bucket}: {e}"),
+                                    }
+                                } else {
+                                    missing(&format!("bucket {bucket}"), e)
                                 }
-                            } else {
-                                missing(&format!("bucket {bucket}"), e)
-                            }
-                        })
-                },
-            )
-            .await
+                            })
+                    },
+                )
+                .await
+            })
         })
         .await
         .map(Box::as_ref)
