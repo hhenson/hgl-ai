@@ -75,7 +75,7 @@ impl<'a> OwnerDispatch<'a> {
                 s,
                 &t.repo,
                 t.pr,
-                &t.head,
+                (&t.head, &t.main),
                 evidence.clean_at_head(&t.head),
             ))
             .await?
