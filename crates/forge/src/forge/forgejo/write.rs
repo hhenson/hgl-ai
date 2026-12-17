@@ -521,12 +521,20 @@ fn exact_reply<'a>(c: &'a Conversation, text: &str) -> Option<&'a Value> {
         .find(|m| m["body"].as_str() == Some(text))
 }
 
-/// The comment in `c` after its first that carries `marker`.
-fn carrying<'a>(c: &'a Conversation, marker: &str) -> Option<&'a Value> {
+/// A previously settled reply can still carry this marker after an edit.
+/// It cannot account for the current claim's POST.
+fn unsettled_reply<'a>(
+    c: &'a Conversation,
+    marker: &str,
+    record: &findings::FindingRecord,
+) -> Option<&'a Value> {
     c.comments.iter().skip(1).find(|m| {
         m.get("body")
             .and_then(Value::as_str)
             .is_some_and(|b| b.contains(marker))
+            && m["id"]
+                .as_u64()
+                .is_some_and(|id| !record.replies.contains(&id))
     })
 }
 
@@ -826,10 +834,13 @@ impl ForgeWrite for ForgejoForge<'_> {
                 v.version != now.version || v.publication != now.publication
             })
         };
-        // Scope a retry to the read that authorized it. A later question on
-        // the same line at the same head needs its own disposition.
+        // Bind retries to the entire authorized read, including the previous
+        // publication and whether its reply was intact. Reopening a finding
+        // must not resurrect a reply that lost to that publication.
         let digest = match &authorized {
-            Some(seen) => findings::reply_digest(&format!("resolution\n{}\n{body}", seen.version)),
+            Some(seen) => {
+                findings::reply_digest(&format!("resolution\n{}\n{body}", seen.encode()?))
+            }
             None => findings::reply_digest(body),
         };
         let marker = findings::reply_marker(&record, &expected_head, &digest);
@@ -901,7 +912,7 @@ impl ForgeWrite for ForgejoForge<'_> {
         if let Some(p) = record.pending.clone() {
             let theirs = findings::reply_marker(&record, &p.head, &p.reply);
             let age = self.now().saturating_sub(p.at);
-            let on_thread = carrying(&c, &theirs);
+            let on_thread = unsettled_reply(&c, &theirs, &record);
             if on_thread.is_none() && age <= findings::CLAIM_TTL {
                 return Err(Error::FindingChanged("pending reply claim"));
             }
@@ -975,11 +986,11 @@ impl ForgeWrite for ForgejoForge<'_> {
         let sent = self
             .post_reply(repo, number, &expected_head, &c, &text)
             .await?;
-        if (400..500).contains(&sent.status) {
-            // Refused: nothing was written, so the claim is released.
-            release(record).await;
-        }
         if !(200..300).contains(&sent.status) {
+            if (400..500).contains(&sent.status) {
+                // Refused: nothing was written, so the claim is released.
+                release(record).await;
+            }
             return Err(refused("thread reply", sent.status));
         }
         self.check_thread_head_after(repo, number, &expected_head, "reply_to_review_thread")
@@ -992,9 +1003,12 @@ impl ForgeWrite for ForgejoForge<'_> {
             .await
             .map_err(Error::after_thread_reply)?
             .ok_or_else(|| resp("thread reply", "the thread is gone").after_thread_reply())?;
-        let made = exact_reply(&c, &text).ok_or_else(|| {
+        let made = unsettled_reply(&c, &marker, &record).ok_or_else(|| {
             resp("thread reply", "the reply is not on the thread").after_thread_reply()
         })?;
+        if made["body"].as_str() != Some(&text) {
+            return Err(Error::FindingChanged("disposition check").after_thread_reply());
+        }
         posted(made).await.map_err(Error::after_thread_reply)
     }
 

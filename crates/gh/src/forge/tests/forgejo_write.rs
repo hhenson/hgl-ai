@@ -1056,6 +1056,95 @@ async fn thread_resolve_claim_cannot_supersede_a_concurrent_publication() {
 }
 
 #[tokio::test]
+async fn thread_resolve_reopening_requires_a_fresh_disposition() {
+    for published_first in [false, true] {
+        let fx = Fx::new();
+        let store = Memory::default();
+        let t = fx.fake.thread("owner-login", "fix", "src/a.rs", 3);
+        let mut request = fx.request(t, HEAD);
+        let mut winner = request.clone();
+        winner.reply = "Change declined.".into();
+        if published_first {
+            // The publication stays the same. Only its integrity changes
+            // between the two attempts to resolve at the new head.
+            assert_eq!(
+                fx.resolve_outcome(&store, &winner).await,
+                ResolveOutcome::Resolved
+            );
+            request.head = OTHER_HEAD.into();
+            fx.fake.set(|s| s.head = request.head.clone());
+        }
+        // Stop after settlement, before the closure reads its hub revision.
+        fx.fake
+            .set(|s| s.suspend_reviews_read = Some(s.reviews_reads + 5));
+        let mut interrupted = Box::pin(fx.resolve_outcome(&store, &request));
+        assert!(futures::poll!(&mut interrupted).is_pending());
+        drop(interrupted);
+        let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+        let old = *record.replies.last().unwrap();
+        if !published_first {
+            assert_eq!(
+                fx.resolve_outcome(&store, &winner).await,
+                ResolveOutcome::Resolved
+            );
+        }
+        fx.fake.set(|s| {
+            assert_eq!(s.reviews.len(), 3);
+            s.reviews.remove(if published_first { 1 } else { 2 });
+            assert_eq!(s.reviews[1].2[0]["id"], old);
+        });
+        let forge = fx.forge(None).with_existing_findings(&store);
+        assert!(!forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+        assert_eq!(
+            fx.resolve_outcome(&store, &request).await,
+            ResolveOutcome::Resolved
+        );
+        assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 3);
+        let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+        let fresh = record.publication.unwrap().disposition.unwrap();
+        fx.fake.set(|s| {
+            assert_eq!(s.reviews[2].2[0]["id"], fresh.id);
+            assert_ne!(s.reviews[1].2[0]["body"], s.reviews[2].2[0]["body"]);
+        });
+        assert!(forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+        assert_eq!(
+            fx.resolve_outcome(&store, &request).await,
+            ResolveOutcome::AlreadyResolved
+        );
+        assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 3);
+    }
+}
+
+#[tokio::test]
+async fn thread_resolve_edit_before_settlement_reports_the_acknowledged_change() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.fake.thread("owner-login", "fix", "src/a.rs", 3);
+    let request = fx.request(t, HEAD);
+    // The first read after HTTP acknowledgement still finds the marker.
+    fx.change_on_read(4, |s| {
+        let body = &mut s.reviews[1].2[0]["body"];
+        *body = json!(format!("changed {}", body.as_str().unwrap()));
+    });
+    assert_eq!(
+        fx.resolve_outcome(&store, &request).await,
+        ResolveOutcome::FindingChanged {
+            during: "disposition check".into(),
+            reply_acknowledged: true,
+        }
+    );
+    let forge = fx.forge(None).with_existing_findings(&store);
+    assert!(!forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+    assert_eq!(
+        fx.resolve_outcome(&store, &request).await,
+        ResolveOutcome::Resolved
+    );
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 2);
+    assert!(forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+}
+
+#[tokio::test]
 async fn thread_resolve_pending_claim_is_a_typed_json_conflict() {
     let fx = Fx::new();
     let store = Memory::default();
