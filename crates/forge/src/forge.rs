@@ -1900,6 +1900,14 @@ impl<'a, G> Adapter<'a, G> {
         }
     }
 
+    /// Read through the hub without opening records as a side effect of inspection.
+    pub fn with_existing_findings(self, hub: &'a Bus) -> Self {
+        match self {
+            Self::Forgejo(f) => Self::Forgejo(f.with_existing_findings(hub)),
+            other => other,
+        }
+    }
+
     /// Give the provider the second host its landings are staged on (FORGE-15). A provider
     /// whose forge keeps its own copy ignores it.
     pub fn with_landing_mirror(self, mirror: Option<&str>) -> Self {

@@ -93,6 +93,11 @@ pub enum Error {
     /// A configured forge provider or operation cannot be satisfied (FORGE-2).
     #[error("forge cannot satisfy {0}")]
     Unsupported(String),
+    #[error("only the thread's opener, the owner or the controller may resolve this thread")]
+    ThreadForbidden,
+    /// The authorized conversation or a conditional finding write is stale.
+    #[error("finding changed during {0}; read the thread again")]
+    FindingChanged(&'static str),
     /// The pull request moved after a thread write. The write was made; the check is not atomic.
     #[error("{operation} was written, but the pull request head moved to {head}")]
     ThreadWriteHeadMoved {

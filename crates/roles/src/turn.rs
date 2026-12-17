@@ -1425,6 +1425,7 @@ impl<B: PromptBus + NoteBus, H: LaunchHost> Execution<'_, B, H> {
             tokio::pin!(run);
             let (send_stop, send_stopped) = watch::channel(false);
             let handler = crate::note_send::TurnHandler {
+                config_path: self.opts.config_path.as_deref(),
                 context: &turn_send,
                 publishers: self.publishers.map(|publish| (self.cfg, publish)),
                 bus: self.bus,

@@ -287,6 +287,22 @@ require Git's clean automatic merge. Only a typed architect receipt can carry a
 sign-off, and the file changes and objects must be identical.
 The build verdicts still apply to the exact merge tree.
 
+#### Forgejo review threads
+
+In the configured controller's inbox turn, run
+`hgl-ai thread resolve REPO PR THREAD HEAD --body-file FILE`. Use the starter
+comment number, full commit ID and a disposition (`-` reads standard input).
+The bridge authenticates the turn and uses its configured forge profile and
+isolated, seat-bound `controller` hub credential. The turn supplies no identity
+or finding revision. The bridge needs the writer credential beside its configuration
+and keeps its ordinary seat and inbox release credentials separate.
+
+Exit 0 means resolved or already resolved. Exit 3 reports a refusal. With
+`--json`, `stale_head` precedes the disposition, `head_moved_after_write` names
+the write made and `finding_changed` requires a fresh review of the thread.
+The writes are non-atomic. Check the findings line of `hgl-ai land check REPO PR HEAD`
+independently of receipts and builds.
+
 #### Ordered tasks
 
 Use the controller or console hub credential to register a sequence on an open Forgejo

@@ -303,10 +303,7 @@ impl ForgejoForge<'_> {
                 return Ok(());
             }
         }
-        Err(resp(
-            "thread reply",
-            "the reply is on the thread but the record kept changing; a retry settles it",
-        ))
+        Err(Error::FindingChanged("reply settlement"))
     }
 
     /// Resolve thread `thread` at `expected_head`, covering it as far as `seen` (the version
@@ -341,16 +338,14 @@ impl ForgejoForge<'_> {
         // than the thread (a question came after what it authorized: refused, even when what
         // it read is already resolved), then whether this is a retry of a confirmed
         // resolution (nothing written, whatever the head is now).
-        let snapshot = findings::read(store, &key).await?.map(|(r, _)| r);
+        let snapshot = findings::read(store, &key).await?;
+        let read = snapshot.as_ref().map(|(record, _)| record);
         if let Some(v) = version
-            && c.newest_other(&c.own_replies(snapshot.as_ref())) > v
+            && c.newest_other(&c.own_replies(read)) > v
         {
-            return Err(resp(
-                "thread resolve",
-                "the thread holds a comment after the version read: read it again; nothing written",
-            ));
+            return Err(Error::FindingChanged("conversation check"));
         }
-        if let Some(record) = &snapshot
+        if let Some(record) = read
             && record.covers(covers_up_to(Some(record)))
         {
             return Ok(ThreadResolution::AlreadyResolved);
@@ -359,7 +354,11 @@ impl ForgejoForge<'_> {
         if !head.eq_ignore_ascii_case(expected_head) {
             return Ok(ThreadResolution::HeadMoved { head });
         }
-        let (mut record, revision) = findings::ensure_open(store, &key).await?;
+        // Keep the revision used for the conversation check through the closing CAS.
+        let (mut record, revision) = match snapshot {
+            Some(found) => found,
+            None => findings::ensure_open(store, &key).await?,
+        };
         let target = covers_up_to(Some(&record));
         if record.covers(target) {
             return Ok(ThreadResolution::AlreadyResolved);
@@ -381,13 +380,7 @@ impl ForgejoForge<'_> {
             return Ok(ThreadResolution::HeadMoved { head });
         }
         let Some(closing) = findings::replace(store, &key, &record, revision).await? else {
-            return match findings::read(store, &key).await? {
-                Some((r, _)) if r.covers(target) => Ok(ThreadResolution::AlreadyResolved),
-                _ => Err(resp(
-                    "thread resolve",
-                    "the record changed; not resolved, nothing written",
-                )),
-            };
+            return Err(Error::FindingChanged("closure"));
         };
         match self
             .check_thread_head_after(repo, number, expected_head, "resolve_review_thread")
@@ -407,10 +400,7 @@ impl ForgejoForge<'_> {
         fence.check("confirming the thread's resolution").await?;
         match findings::replace(store, &key, &record, closing).await? {
             Some(_) => Ok(ThreadResolution::Resolved),
-            None => Err(resp(
-                "thread resolve",
-                "the record changed before the resolution was confirmed; the thread reads open",
-            )),
+            None => Err(Error::FindingChanged("closure confirmation")),
         }
     }
 
@@ -461,13 +451,6 @@ fn carrying<'a>(c: &'a Conversation, marker: &str) -> Option<&'a Value> {
             .and_then(Value::as_str)
             .is_some_and(|b| b.contains(marker))
     })
-}
-
-fn moved_away(what: &str) -> Error {
-    resp(
-        what,
-        "another reply to this thread owns the record now; nothing written",
-    )
 }
 
 impl ForgeWrite for ForgejoForge<'_> {
@@ -809,7 +792,7 @@ impl ForgeWrite for ForgejoForge<'_> {
         });
         revision = findings::replace(store, &key, &record, revision)
             .await?
-            .ok_or_else(|| moved_away("thread reply"))?;
+            .ok_or(Error::FindingChanged("reply claim"))?;
         let claimed = &key;
         let release = |mut record: findings::FindingRecord| async move {
             record.pending = None;
@@ -844,7 +827,7 @@ impl ForgeWrite for ForgejoForge<'_> {
         match findings::read(store, &key).await? {
             Some((r, rev))
                 if rev == revision && r.pending.as_ref().is_some_and(|p| p.owner == owner) => {}
-            _ => return Err(moved_away("thread reply")),
+            _ => return Err(Error::FindingChanged("reply ownership")),
         }
         if self.now().saturating_sub(at) > findings::CLAIM_TTL / 2 {
             return Err(resp(

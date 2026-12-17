@@ -1132,6 +1132,88 @@ async fn a_moved_head_writes_nothing() {
     );
 }
 
+/// The reply checks its head three times. A move at the next check is
+/// already after a post, even though the closure has not yet been written.
+#[tokio::test]
+async fn thread_resolve_reports_the_write_when_the_head_moves() {
+    for (at, expected) in [
+        (3, "reply_to_review_thread"),
+        (4, "reply_to_review_thread"),
+        (6, "resolve_review_thread"),
+    ] {
+        let fx = Fx::new();
+        let store = Memory::default();
+        let t = fx.fake.thread("owner-login", "fix", "src/a.rs", 3);
+        fx.fake
+            .set(|s| s.on_pull_read = Some((at, Box::new(|s| s.head = OTHER_HEAD.into()))));
+        let forge = fx.forge(None).with_existing_findings(&store);
+        let s = settings();
+        let result = thread_resolve::resolve(
+            &forge,
+            &s,
+            "alpha",
+            &Asker::Seat(s.controller.clone()),
+            &fx.request(t, HEAD),
+            &none(),
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(Error::ThreadWriteHeadMoved { operation, head })
+            if *operation == expected && head == OTHER_HEAD),
+            "{at}: {result:?}"
+        );
+        assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+        assert!(!forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+    }
+}
+
+/// Race both conditional writes, including the gap between the version
+/// check and the first head read. Never adopt the other writer's revision.
+#[tokio::test]
+async fn thread_resolve_refuses_a_changed_finding_revision() {
+    for (at, phase) in [(4, "closure"), (6, "closure confirmation")] {
+        let fx = Fx::new();
+        let store = Arc::new(Memory::default());
+        let t = fx.fake.thread("owner-login", "fix", "src/a.rs", 3);
+        let other = store.clone();
+        fx.fake.set(|s| {
+            s.on_pull_read = Some((
+                at,
+                Box::new(move |_| {
+                    let mut entries = other.entries.lock().unwrap();
+                    let (value, rev) = entries.get_mut(&key(t).key()).unwrap();
+                    let mut record: findings::FindingRecord = serde_json::from_str(value).unwrap();
+                    record.add_reply(999);
+                    *value = serde_json::to_string(&record).unwrap();
+                    *rev += 1;
+                }),
+            ))
+        });
+        let forge = fx.forge(None).with_existing_findings(store.as_ref());
+        let s = settings();
+        let result = thread_resolve::resolve(
+            &forge,
+            &s,
+            "alpha",
+            &Asker::Seat(s.controller.clone()),
+            &fx.request(t, HEAD),
+            &none(),
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(Error::FindingChanged(during)) if *during == phase),
+            "{result:?}"
+        );
+        let (record, _) = findings::read(store.as_ref(), &key(t))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(record.replies.contains(&999));
+        assert!(record.resolved.is_none());
+        assert!(!forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+    }
+}
+
 /// A store where another writer changes the record just before this one's first update:
 /// two replies that read the same revision, the other's claim landing first.
 struct Racing {
@@ -1197,11 +1279,7 @@ async fn of_two_replies_started_together_only_one_posts() {
         .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed", &none())
         .await
         .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("owns the record now; nothing written"),
-        "{err}"
-    );
+    assert!(matches!(err, Error::FindingChanged("reply claim")));
     assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 0);
 }
 
@@ -1406,7 +1484,7 @@ async fn thread_resolve_by_another_seat_is_refused() {
         let store = Memory::default();
         let t = fx.fake.thread(opened_by, body, "src/a.rs", 3);
         let got = thread_resolve::resolve(
-            &fx.forge(Some(&store)),
+            &fx.forge(None).with_existing_findings(&store),
             &s,
             "alpha",
             &asker,
@@ -1418,7 +1496,8 @@ async fn thread_resolve_by_another_seat_is_refused() {
         if allowed {
             assert_eq!(got.unwrap(), ThreadResolution::Resolved, "{what}");
         } else {
-            assert!(got.is_err(), "{what}");
+            assert!(matches!(got, Err(Error::ThreadForbidden)), "{what}");
+            assert!(store.entries.lock().unwrap().is_empty(), "{what}");
             assert!(fx.fake.writes().is_empty(), "{what}");
         }
     }
@@ -1726,7 +1805,7 @@ async fn a_reply_taken_over_before_its_post_posts_nothing() {
         .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed", &none())
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("owns the record now"), "{err}");
+    assert!(matches!(err, Error::FindingChanged("reply ownership")));
     assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 0);
 }
 
@@ -2303,7 +2382,7 @@ async fn a_question_between_authorization_and_closure_stays_open() {
     )
     .await
     .unwrap_err();
-    assert!(err.to_string().contains("after the version read"), "{err}");
+    assert!(matches!(err, Error::FindingChanged("conversation check")));
     let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
     assert!(record.resolved.is_none() && record.closing.is_none());
     let threads = forge.review_threads("alpha", 7).await.unwrap();
@@ -2546,7 +2625,7 @@ async fn a_resolve_with_a_stale_read_is_refused() {
         .resolve_review_thread_as_read("alpha", 7, HEAD, &stale.id, stale.seen.as_deref(), &none())
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("after the version read"), "{err}");
+    assert!(matches!(err, Error::FindingChanged("conversation check")));
     assert!(fx.fake.writes().is_empty());
     assert!(!forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
     let current = forge.review_threads("alpha", 7).await.unwrap()[0].clone();
@@ -2610,7 +2689,7 @@ async fn a_retry_of_a_resolved_read_after_a_new_question_is_refused() {
     // Question B arrives; a retry of A is now stale.
     fx.fake.thread("owner-login", "And B?", "src/a.rs", 3);
     let err = resolve_a().await.unwrap_err();
-    assert!(err.to_string().contains("after the version read"), "{err}");
+    assert!(matches!(err, Error::FindingChanged("conversation check")));
     assert_eq!(
         findings::read(&store, &key(t)).await.unwrap().unwrap().1,
         rev,

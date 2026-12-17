@@ -20,6 +20,7 @@ use futures::stream::FuturesUnordered;
 use hgl_ai_bus::MAX_NOTE_BYTES;
 pub use hgl_ai_proto::build::{ImportedRecipe, PrRecipe, ReviewRecipe};
 use hgl_ai_proto::redact::single_line;
+use hgl_ai_proto::review_thread::{Outcome as ThreadOutcome, Resolve};
 use hgl_ai_proto::{Kind, Note, NotePriority, Seat, TaskClass};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -162,6 +163,13 @@ pub fn refusal(message: impl std::fmt::Display) -> String {
 
 /// The handler for a draft sent through the turn's private endpoint.
 pub trait Handler: Sync {
+    fn resolve_thread(
+        &self,
+        _request: Resolve,
+    ) -> futures::future::BoxFuture<'_, Result<ThreadOutcome, String>> {
+        Box::pin(async { Ok(ThreadOutcome::Forbidden) })
+    }
+
     fn send<'a>(
         &'a self,
         draft: Draft,
@@ -267,6 +275,10 @@ impl Endpoint {
         } else {
             match serde_json::from_slice::<Request>(&line) {
                 Ok(request) if tokens_equal(&request.token, &self.token) => match request.command {
+                    Command::Resolve { resolve_thread } => tokio::select! {
+                        _ = timeout_at(deadline, &mut drain) => return,
+                        result = handler.resolve_thread(resolve_thread) => encode_reply(result),
+                    },
                     // A caller timeout cannot revoke an in-flight assignment.
                     // Finish the broker acknowledgement before dropping its lease.
                     Command::Note { draft } if draft.kind == Kind::Assign => {
@@ -313,6 +325,7 @@ struct Request {
 #[derive(Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Command {
+    Resolve { resolve_thread: Resolve },
     Note { draft: Box<Draft> },
     Recipe { review_recipe: ReviewRecipe },
     PrReview { pr_review: PrRecipe },
@@ -357,6 +370,14 @@ pub async fn submit_review(
     review_recipe: ReviewRecipe,
 ) -> Result<ImportedRecipe, String> {
     exchange(endpoint, token, Command::Recipe { review_recipe }).await
+}
+
+pub async fn submit_resolution(
+    endpoint: &str,
+    token: &str,
+    resolve_thread: Resolve,
+) -> Result<ThreadOutcome, String> {
+    exchange(endpoint, token, Command::Resolve { resolve_thread }).await
 }
 
 pub async fn submit_pr_review(
@@ -674,6 +695,20 @@ mod tests {
         );
         assert_eq!(sent(Kind::Ready, None).comment_head(), None);
         assert_eq!(sent(Kind::Done, Some(&head)).comment_head(), None);
+    }
+
+    #[test]
+    fn resolution_identity_and_revision_cannot_come_from_the_turn() {
+        let request = serde_json::json!({
+            "token": "fixture",
+            "resolve_thread": {"repo":"demo","pr":7,"head":"a".repeat(40),"thread":42,"reply":"fixed"}
+        });
+        assert!(serde_json::from_value::<Request>(request.clone()).is_ok());
+        for key in ["seat", "asker", "from", "credential", "seen", "revision"] {
+            let mut forged = request.clone();
+            forged["resolve_thread"][key] = "forged".into();
+            assert!(serde_json::from_value::<Request>(forged).is_err(), "{key}");
+        }
     }
 
     #[test]

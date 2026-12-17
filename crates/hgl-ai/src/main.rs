@@ -198,7 +198,7 @@ enum Command {
     Land(cmd::land::Args),
     /// Ask the owner a question; prints its id.
     Ask(Box<cmd::owner::AskArgs>),
-    /// Owner threads: list, show, reply, withdraw.
+    /// Manage owner threads or resolve a Forgejo review thread.
     Thread(cmd::owner::ThreadArgs),
     /// Status reports for the owner.
     Status(cmd::owner::StatusArgs),
@@ -538,6 +538,24 @@ mod tests {
     use super::Cli;
     use clap::{CommandFactory, Parser, error::ErrorKind};
     use hgl_ai_proto::Role;
+
+    #[test]
+    fn thread_resolve_takes_a_disposition_but_no_identity() {
+        let head = "a".repeat(40);
+        let args = [
+            "hgl-ai",
+            "thread",
+            "resolve",
+            "demo",
+            "7",
+            "42",
+            &head,
+            "--body-file",
+            "-",
+        ];
+        assert!(Cli::try_parse_from(args).is_ok());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--from", "controller"])).is_err());
+    }
 
     #[test]
     fn lander_doctor_modes_exclude_general_probes_and_repairs() {

@@ -742,6 +742,7 @@ pub struct ForgejoForge<'a> {
     /// FORGE-5's finding records; without them every thread reads unresolved and none
     /// can be resolved.
     findings: Option<&'a dyn findings::FindingStore>,
+    open_on_read: bool,
     /// Unix seconds now, by this host's clock (scripted in tests): the age of a reply claim.
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// The lander's credential file, read when a landing needs it (FORGE-4).
@@ -793,6 +794,7 @@ impl<'a> ForgejoForge<'a> {
             resolved,
             token,
             findings: None,
+            open_on_read: true,
             clock: Arc::new(system_now),
             landing_token_file: credential.landing_token_file.clone(),
             landing_mirror: None,
@@ -812,6 +814,13 @@ impl<'a> ForgejoForge<'a> {
     pub fn with_findings(mut self, store: &'a dyn findings::FindingStore) -> Self {
         self.findings = Some(store);
         self
+    }
+
+    /// Inspect findings without creating records (authorization and read-only checks).
+    /// An authorized reply or closure can still open its own record.
+    pub fn with_existing_findings(mut self, store: &'a dyn findings::FindingStore) -> Self {
+        self.open_on_read = false;
+        self.with_findings(store)
     }
 
     /// Whether FORGE-5's records are kept (in the hub).
@@ -2031,7 +2040,12 @@ impl<'a> ForgejoForge<'a> {
         let Some(store) = self.findings else {
             return Ok(None);
         };
-        findings::seen(store, &self.thread_key(repo, number, c.id)).await
+        let key = self.thread_key(repo, number, c.id);
+        if self.open_on_read {
+            findings::seen(store, &key).await
+        } else {
+            Ok(findings::read(store, &key).await?.map(|(r, _)| r))
+        }
     }
 
     /// The commit `sha`, or `None` when absent; a reply naming another commit is an error.
