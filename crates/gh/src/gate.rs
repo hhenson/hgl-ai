@@ -5,8 +5,9 @@
 //!   that bringing it up to date made;
 //! - it targets `main`, is open, is not a draft, and has no conflict or blocking review thread;
 //! - for hgl-ai, the tier label meets the minimum at the head being landed;
-//! - unless exempt, it has the ROLE-11 reviews (Sol then, unless simple, Astra for
-//!   GPT work, an independent family otherwise). The PR ledger must name its task;
+//! - unless exempt, it has the ROLE-11 reviews. GPT work uses Neon or Sol,
+//!   with a high-effort Astra final for complex Sol-only work.
+//!   The PR ledger must name its task;
 //!   families come from PR and task ledgers plus live trees of those tasks, `closes`, or the
 //!   PR's current branch. It can keep its parent's receipt if updating from main only brings
 //!   in unrelated paths. For hgl-ai, Git verifies receipt carry through merges from main,
@@ -198,8 +199,26 @@ pub type VerdictResult = (String, VerdictState);
 /// A review receipt as the gate saw it: the seat that sent the note, and its body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeenReceipt {
+    /// Original HGL_NOTES sequence, preserved across routed copies.
+    pub source_seq: u64,
     pub sender: String,
     pub receipt: ReviewReceipt,
+}
+
+fn clean_at_head<'a>(
+    seen: &'a [SeenReceipt],
+    head: &'a str,
+) -> impl Iterator<Item = (u64, &'a str)> {
+    seen.iter()
+        .filter(move |r| {
+            r.receipt.verdict == Verdict::Clean
+                && r.receipt.head == head
+                && matches!(
+                    policy::Model::receipt(r.receipt.family, &r.receipt.model),
+                    Some(policy::Model::Neon | policy::Model::Astra)
+                )
+        })
+        .map(|r| (r.source_seq, r.sender.as_str()))
 }
 
 /// Everything the gate may read. `None` is not fetched yet.
@@ -241,7 +260,9 @@ pub struct Facts {
     pub author_seats: BTreeSet<String>,
     /// The model families of the task's authors, or why they could not be read.
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
+    /// The bound tasks have only simple or standard complexity labels.
     pub simple: bool,
+    pub(crate) verified: Option<policy::VerifiedReviews>,
     /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
     pub receipt_carry: Option<std::result::Result<Option<Vec<String>>, String>>,
     /// Only requested after the other carry rules have failed.
@@ -1414,6 +1435,7 @@ fn review_evidence(f: &Facts) -> policy::Reviews<'_> {
         authors,
         &f.author_seats,
         f.simple,
+        f.verified.as_ref(),
         f.signoff.as_ref(),
         receipts,
     )
@@ -1423,10 +1445,12 @@ fn judge_reviews<'a>(
     authors: &[Family],
     author_seats: &BTreeSet<String>,
     simple: bool,
+    verified: Option<&'a policy::VerifiedReviews>,
     signoff: Option<&signoff::Signoff>,
     receipts: &'a [SeenReceipt],
 ) -> policy::Reviews<'a> {
-    let mut reviews = policy::Reviews::new(policy::Rule::for_authors(authors, simple));
+    let mut reviews =
+        policy::Reviews::for_pull(policy::Rule::for_authors(authors, simple), verified);
     let mut excluded = policy::exclusions(authors);
     if let Some(signoff::Signoff::Architect(signers)) = signoff {
         excluded.extend(signers);
@@ -1434,17 +1458,23 @@ fn judge_reviews<'a>(
     for (index, r) in receipts.iter().enumerate() {
         let head = r.receipt.head.as_str();
         if r.receipt.reviewer.as_str() == r.sender && hgl_ai_proto::check_head(head).is_ok() {
-            reviews.record(
+            reviews.record_receipt(
                 head,
-                index as u64,
+                if verified.is_some() {
+                    r.source_seq
+                } else {
+                    index as u64
+                },
                 index,
                 r.receipt.verdict,
                 !authors.is_empty()
                     && !author_seats.contains(&r.sender)
                     && policy::independent(r.receipt.family, &excluded),
                 (
-                    policy::Model::parse(r.receipt.family, &r.receipt.model),
+                    r.receipt.family,
+                    &r.receipt.model,
                     &r.sender,
+                    r.receipt.review_base.as_deref(),
                 ),
             );
         }
@@ -1896,6 +1926,10 @@ pub struct BlockingThreads {
 }
 
 impl BlockingThreads {
+    pub(crate) fn at_landing(&self, head: &str, carried: &[String]) -> u64 {
+        self.other + self.bot_at(head) + carried.iter().map(|sha| self.bot_at(sha)).sum::<u64>()
+    }
+
     pub(crate) fn bot_at(&self, head: &str) -> u64 {
         self.bot
             .get(&head.to_ascii_lowercase())
@@ -2110,7 +2144,7 @@ async fn read_receipts_for_owner(
     owner: &str,
     eligible: impl Fn(&hgl_ai_bus::StreamNote, &ReviewReceipt) -> bool + Send,
 ) -> Result<Vec<SeenReceipt>> {
-    let mut out: Vec<(u64, SeenReceipt)> = Vec::new();
+    let mut out: Vec<SeenReceipt> = Vec::new();
     let mut sources = BTreeSet::new();
     let mut from = 1;
     let seats = s.review_inboxes();
@@ -2118,8 +2152,8 @@ async fn read_receipts_for_owner(
         let (got, last) = bus.read_page(&seats, from, RECEIPT_WINDOW).await?;
         // Page by delivery sequence, but judge reviews by source sequence.
         let Some(last) = last else {
-            out.sort_by_key(|(seq, _)| *seq);
-            return Ok(out.into_iter().map(|(_, seen)| seen).collect());
+            out.sort_by_key(|seen| seen.source_seq);
+            return Ok(out);
         };
         from = last + 1;
         for sn in got {
@@ -2131,6 +2165,7 @@ async fn read_receipts_for_owner(
                     sn.seq
                 };
                 let seen = SeenReceipt {
+                    source_seq: seq,
                     sender: sn.note.sender.to_string(),
                     receipt: r,
                 };
@@ -2138,12 +2173,15 @@ async fn read_receipts_for_owner(
                 // must neither supersede it nor roll back a newer reissue.
                 if seen.receipt.kind == ReceiptKind::Review {
                     if sources.insert(seq) {
-                        out.push((seq, seen));
+                        out.push(seen);
                     }
-                } else if let Some((latest, _)) = out.iter_mut().find(|(_, prior)| *prior == seen) {
-                    *latest = (*latest).max(seq);
+                } else if let Some(prior) = out
+                    .iter_mut()
+                    .find(|prior| prior.sender == seen.sender && prior.receipt == seen.receipt)
+                {
+                    prior.source_seq = prior.source_seq.max(seq);
                 } else {
-                    out.push((seq, seen));
+                    out.push(seen);
                 }
             }
         }
@@ -2290,10 +2328,21 @@ async fn fill<F: Forge>(
             f.declared = generated::declared(bus, repo).await;
             f.receipts = Some(match bus {
                 Some(b) => {
-                    Ok(
+                    let eligible =
                         stack::eligible_receipts(forge, repo, main, receipts(b, s, repo, n).await?)
-                            .await?,
-                    )
+                            .await?;
+                    if matches!(&f.authors, Some(Ok(authors)) if policy::gpt(authors)) {
+                        f.verified = Box::pin(policy::VerifiedReviews::read(
+                            b,
+                            s,
+                            repo,
+                            n,
+                            &head,
+                            clean_at_head(&eligible, &head),
+                        ))
+                        .await?;
+                    }
+                    Ok(eligible)
                 }
                 None => Err(NO_HUB.into()),
             });
@@ -2335,16 +2384,8 @@ async fn fill<F: Forge>(
                         Ok(bound) => {
                             f.author_seats = bound.seats;
                             f.simple = policy::gpt(&bound.families)
-                                && Box::pin(policy::simple(
-                                    forge,
-                                    s,
-                                    repo,
-                                    f.pr.number,
-                                    &bound.tasks,
-                                    f.main.as_deref(),
-                                    &head,
-                                ))
-                                .await?;
+                                && Box::pin(policy::non_complex(forge, s, repo, &bound.tasks))
+                                    .await?;
                             Ok(bound.families)
                         }
                         Err(Error::Invalid(error)) if error == crate::authors::TASK_UNKNOWN => {
@@ -3231,6 +3272,92 @@ pub(crate) struct DispatchReview<'a> {
 }
 
 impl DispatchReview<'_> {
+    /// Path skips depend only on this exact pair.
+    pub async fn review_requirements(
+        &self,
+        forge: &impl Forge,
+        repo: &str,
+        main: &str,
+    ) -> Result<Vec<String>> {
+        let pr = &self.facts.pr;
+        let rules = self.settings.gate_rules(repo);
+        let skip = Box::pin(skip_local_verdicts_with_forge(
+            forge,
+            repo,
+            main,
+            &pr.head,
+            &rules.verdicts_skip_paths,
+        ))
+        .await?;
+        Ok(if skip { Vec::new() } else { rules.verdicts })
+    }
+
+    pub async fn review_threads(&self, forge: &impl Forge, repo: &str) -> Result<()> {
+        let pr = &self.facts.pr;
+        let list = Box::pin(forge.review_threads(repo, pr.number)).await?;
+        let threads = unresolved_threads(&list, &self.settings.review_bot);
+        if threads.at_landing(&pr.head, selected_carried_ancestors(self.facts)) != 0 {
+            return Err(Error::LandingStopped(
+                "unresolved review at review dispatch".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reuse read-only landing verdicts, including handoffs and same-tree
+    /// proof. The caller fences the verified receipt set with the Notes window.
+    pub async fn review_passes(
+        &self,
+        forge: &impl Forge,
+        bus: &Bus,
+        repo: &str,
+        main: &str,
+        required: &[String],
+        revision: Option<u64>,
+    ) -> Result<Vec<crate::builds::DispatchPass>> {
+        let pr = &self.facts.pr;
+        let trees =
+            crate::builds::LandingTrees::for_repo(self.settings, repo, forge.git_read_token());
+        let mut passes = Vec::new();
+        for name in required {
+            let pass = Box::pin(crate::builds::dispatch_pass(
+                bus,
+                &trees,
+                repo,
+                pr.number,
+                name,
+                (&pr.head, main),
+                revision.ok_or_else(|| Error::LandingStopped("missing build recipe".into()))?,
+            ))
+            .await?;
+            if self.facts.verdicts.as_ref().is_some_and(|states| {
+                !states.iter().any(|(n, state)| {
+                    n == name && matches!(state,VerdictState::Pass(raw) if raw == &pass.raw)
+                })
+            }) {
+                return Err(Error::LandingStopped(format!(
+                    "{name} pass changed since gate"
+                )));
+            }
+            passes.push(pass);
+        }
+        Ok(passes)
+    }
+
+    pub async fn review_current(
+        &self,
+        forge: &impl Forge,
+        bus: &Bus,
+        repo: &str,
+        main: &str,
+    ) -> Result<()> {
+        match Box::pin(self.confirm(forge, bus, repo, main)).await {
+            Ok(_) => Ok(()),
+            Err(Error::Invalid(reason)) => Err(Error::LandingStopped(reason)),
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn confirm(
         &self,
         forge: &impl Forge,
@@ -3250,21 +3377,43 @@ impl DispatchReview<'_> {
         let mut approval = None;
         if policy::gpt(authors) {
             let head = &f.pr.head;
-            let simple = policy::simple(
-                forge,
+            let simple = policy::non_complex(forge, self.settings, repo, &bound.tasks).await?;
+            let seen = receipts(bus, self.settings, repo, pr).await?;
+            let eligible = stack::eligible_receipts(forge, repo, main, seen).await?;
+            let verified = Box::pin(policy::VerifiedReviews::read(
+                bus,
                 self.settings,
                 repo,
                 pr,
-                &bound.tasks,
-                Some(main),
                 head,
-            )
+                clean_at_head(&eligible, head),
+            ))
             .await?;
-            let seen = receipts(bus, self.settings, repo, pr).await?;
-            let eligible = stack::eligible_receipts(forge, repo, main, seen).await?;
-            let review =
-                judge_reviews(authors, &bound.seats, simple, f.signoff.as_ref(), &eligible)
-                    .at(head);
+            // Late ledger and host changes need not advance the Notes stream.
+            // Compare the exact head's receipts and bindings as well as judging
+            // the new round, so another eligible reviewer cannot replace it.
+            let unchanged = f.receipts.as_ref().is_none_or(|read| {
+                read.as_ref().is_ok_and(|old| {
+                    old.iter()
+                        .filter(|r| r.receipt.head == *head)
+                        .eq(eligible.iter().filter(|r| r.receipt.head == *head))
+                }) && bound.seats == f.author_seats
+                    && simple == f.simple
+            });
+            if !unchanged || f.verified != verified {
+                return Err(crate::invalid(
+                    "ROLE-11 first review changed before dispatch",
+                ));
+            }
+            let review = judge_reviews(
+                authors,
+                &bound.seats,
+                simple,
+                verified.as_ref(),
+                f.signoff.as_ref(),
+                &eligible,
+            )
+            .at(head);
             if review.verdict() != Some(Verdict::Clean) {
                 return Err(crate::invalid(
                     "ROLE-11 review requirement or receipts changed before dispatch",
@@ -3793,6 +3942,7 @@ mod tests {
             author_seats: Default::default(),
             authors: Some(Ok(vec![Family::Kimi])),
             simple: false,
+            verified: None,
             receipt_carry: None,
             same_patch: None,
             declared: Vec::new(),
@@ -3811,6 +3961,7 @@ mod tests {
 
     fn seen(sender: &str, receipt: ReviewReceipt) -> SeenReceipt {
         SeenReceipt {
+            source_seq: 1,
             sender: sender.into(),
             receipt,
         }
@@ -4277,7 +4428,13 @@ mod tests {
         let sol = seen("r1", sol);
         let astra = seen("r2", astra);
         let rules = settings().gate_rules(REPO);
-        let mut passes = |simple, receipts| {
+        let mut passes = |simple, mut receipts: Vec<SeenReceipt>| {
+            for (index, r) in receipts.iter_mut().enumerate() {
+                r.source_seq = index as u64 + 1;
+            }
+            f.verified = Some(policy::VerifiedReviews::fixture(
+                receipts.iter().map(|r| (r.source_seq, r.receipt.clone())),
+            ));
             f.simple = simple;
             f.receipts = Some(Ok(receipts));
             matches!(

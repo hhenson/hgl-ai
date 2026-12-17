@@ -3024,7 +3024,7 @@ async fn alert_stalled_author(
     Ok(())
 }
 
-/// GPT work restarts at Sol. Other work can ask the original reviewer about the merge.
+/// GPT work needs a fresh first-round selection. Other work can ask the original reviewer about the merge.
 /// Persist the envelope first so a retry uses the same message ID.
 #[allow(clippy::too_many_arguments)]
 pub async fn request_review<G: crate::exec::Gh>(
@@ -3055,7 +3055,8 @@ pub async fn request_review<G: crate::exec::Gh>(
             "train head changed before review request".into(),
         ));
     }
-    if let Some(p) = &snapshot.train.pending {
+    use crate::gate::policy::{self, Model};
+    let plan = if let Some(p) = &snapshot.train.pending {
         if p.op != Operation::Review
             || p.pr != car.pr
             || p.from != car.own
@@ -3064,6 +3065,11 @@ pub async fn request_review<G: crate::exec::Gh>(
         {
             return Err(Error::Invalid("another train operation is pending".into()));
         }
+        // Older binaries persisted both direct requests and controller
+        // handoffs under the former GPT policy. Reconcile either against
+        // retained deliveries below before refreshing an unsent envelope.
+        let authors = policy::review_authors(bus, repo, car.pr, &pr.branch).await?;
+        policy::gpt(&authors.families).then_some(authors)
     } else {
         if car.review_asked.as_deref() == Some(car.head.as_str()) {
             return Ok(());
@@ -3073,10 +3079,18 @@ pub async fn request_review<G: crate::exec::Gh>(
             write(bus, repo, lock, snapshot).await?;
             return Ok(());
         }
-        use crate::gate::policy::{self, Model};
-        let authors = policy::review_authors(bus, repo, car.pr, &pr.branch).await?;
-        let gpt = policy::gpt(&authors);
+        Some(policy::review_authors(bus, repo, car.pr, &pr.branch).await?)
+    };
+    if let Some(authors) = plan {
+        let gpt = policy::gpt(&authors.families);
+        let independent = |seat: &hgl_ai_proto::Seat| !authors.seats.contains(seat.as_str());
         let hosts = bus.hosts().await?;
+        let reviewers = policy::StageReviewers {
+            hosts: &hosts,
+            bus: Some(bus),
+            settings,
+            repo,
+        };
         let receipts = crate::gate::receipts_on_main(gh, settings, bus, repo, car.pr).await?;
         // Coordinator routing and the train share review requests. Do not
         // start another review tree for a request or authenticated receipt
@@ -3085,9 +3099,38 @@ pub async fn request_review<G: crate::exec::Gh>(
         let sol = |r: &crate::gate::SeenReceipt| {
             Model::parse(r.receipt.family, &r.receipt.model) == Some(Model::Sol)
         };
+        let verified = if gpt {
+            Box::pin(policy::VerifiedReviews::read(
+                bus,
+                settings,
+                repo,
+                car.pr,
+                &car.head,
+                receipts
+                    .iter()
+                    .filter(|r| {
+                        r.receipt.head == car.head
+                            && r.receipt.family == hgl_ai_proto::Family::Gemini
+                    })
+                    .map(|r| (r.source_seq, r.sender.as_str())),
+            ))
+            .await?
+        } else {
+            None
+        };
         let mut routed = receipts.iter().any(|r| {
             r.receipt.head == car.head
-                && (!gpt || sol(r))
+                && independent(&r.receipt.reviewer)
+                && (!gpt
+                    || sol(r)
+                    || verified.as_ref().is_some_and(|v| {
+                        v.stage(
+                            r.source_seq,
+                            &r.receipt.reviewer,
+                            Model::Neon,
+                            r.receipt.review_base.as_ref(),
+                        )
+                    }))
                 && r.sender == r.receipt.reviewer.as_str()
                 && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
         });
@@ -3099,7 +3142,8 @@ pub async fn request_review<G: crate::exec::Gh>(
                     && n.issue == car.pr
                     && n.head.as_deref() == Some(car.head.as_str())
                     && ((n.kind == Kind::Review
-                        && (!gpt || Model::Sol.serves(&hosts, &n.recipient))
+                        && independent(&n.recipient)
+                        && (!gpt || reviewers.first(&n.recipient))
                         && (n.sender == settings.controller || n.sender == settings.coord_seat))
                         || (n.kind == Kind::Note
                             && n.sender == settings.controller
@@ -3112,6 +3156,7 @@ pub async fn request_review<G: crate::exec::Gh>(
             }
         }
         if routed {
+            snapshot.train.pending = None;
             snapshot.train.cars[index].review_asked = Some(car.head);
             write(bus, repo, lock, snapshot).await?;
             return Ok(());
@@ -3120,34 +3165,18 @@ pub async fn request_review<G: crate::exec::Gh>(
             r.receipt.head == car.own
                 && r.sender == r.receipt.reviewer.as_str()
                 && r.receipt.verdict == Verdict::Clean
-                && !authors.contains(&r.receipt.family)
+                && independent(&r.receipt.reviewer)
+                && !authors.families.contains(&r.receipt.family)
                 && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
         });
         let (recipient, kind, body) = if gpt {
-            // Only reuse a live Sol seat in a flat automatic pool. Hand
-            // tiered and manual routes to the controller for a fresh choice.
-            let prior = receipts.iter().rev().find(|r| {
-                let seat = &r.receipt.reviewer;
-                r.receipt.head == car.own
-                    && sol(r)
-                    && r.receipt.verdict == Verdict::Clean
-                    && Model::Sol.serves(&hosts, seat)
-                    && !hgl_ai_proto::HostRecord::sleeping_seat(&hosts, seat)
-                    && settings.review_pools.get(repo).is_some_and(|pool| {
-                        pool.automatic(repo, &settings.spec_repos)
-                            && !pool.has_tiers()
-                            && pool.seats.contains(seat)
-                    })
-            });
-            let (to, kind, action) = match prior {
-                Some(r) => (r.receipt.reviewer.clone(), Kind::Review, "Review"),
-                None => (settings.controller.clone(), Kind::Note, "Review handoff"),
-            };
+            // Prior receipts cannot rank the current pool. Leave tier, capacity,
+            // independence and publisher checks to a fresh selection at this head.
             (
-                to,
-                kind,
+                settings.controller.clone(),
+                Kind::Note,
                 format!(
-                    "[{}] {action}: {repo}#{} at {}\n\nFull Sol review at the new head. Follow ROLE-11 for the Astra final unless simple or small.\n",
+                    "[{}] Review handoff: {repo}#{} at {}\n\nSelect an eligible first reviewer for a full review at the new head. Prefer AGY Neon, with Sol as fallback. Verify publisher trust for Neon and any required high-effort Astra final on complex Sol-only work.\n",
                     settings.controller_runtime, car.pr, car.head
                 ),
             )
@@ -3168,7 +3197,7 @@ pub async fn request_review<G: crate::exec::Gh>(
                     r.receipt.head == car.own
                         && r.sender == r.receipt.reviewer.as_str()
                         && r.receipt.verdict == Verdict::Clean
-                        && !authors.contains(&r.receipt.family)
+                        && !authors.families.contains(&r.receipt.family)
                         && crate::state::reviewer_family_matches(&hosts, &r.receipt) != Some(false)
                 })
                 .ok_or_else(|| {

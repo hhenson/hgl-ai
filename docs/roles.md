@@ -207,16 +207,16 @@ In practice:
   supports the remote exception of not needing a full test run. This should be documented as a
   balancing act to reduce wasted builds a local build is faster than remote, if the balance were
   the other way we would wait for the remote build instead.", hgl-ai#342).
-- **ROLE-11 — Review at landing (hgl-ai#2167).** When all implementation
-  families are GPT, require clean Sol at the exact head. For a task labelled
-  `complexity:simple` or a small diff (Small pull requests below), that suffices.
-  Otherwise require a later clean Astra final from another reviewer at that head.
-  A later Sol finding requires a fresh clean Sol before that final. Same-model reviews
-  count. A new head starts with Sol again. A second-family recommendation is advisory.
+- **ROLE-11 — Review at landing (hgl-ai#2167).** For GPT-only work, request an independent
+  AGY Neon review at each head. Use Sol as the GPT-only fallback. Only complex
+  work reviewed solely by Sol requires a later clean high-effort Astra final
+  from another reviewer at that head. Standard and simple work need no final.
+  The same rule applies to compiler PRs. A new first-round finding requires
+  a fresh clean first review. A second-family recommendation is advisory.
   Other work, including mixed-family work, requires a clean receipt from a family
   outside the authors' families at that head or by the carry rules below.
   The bridges record authors' families in `HGL_TREES`. Both gates exclude every
-  recorded contributor seat from Sol and Astra review, including after handoff,
+  recorded contributor seat from review, including after handoff,
   a role change or tree retirement. Set
   `[github.gate.<repo>] review_receipt = false` to exempt a repository.
   An architect can sign off on an owner-bar PR they authored.
@@ -311,7 +311,7 @@ In practice:
   makes none small; `is_small` is the one place that decides it). A small pull
   request goes to one reviewer when it is Ready: it joins no review set and waits
   for no batch review or landing batch. The trial extends single landing to every
-  clean pull request. Small GPT changes land on Sol under ROLE-11.
+  clean pull request. Diff size does not change the ROLE-11 review requirement.
   The gate on the exact merged tree and a
   sign-off where the paths need one are still required. The controller and the
   operator may put a small pull request in a batch that is going out anyway, and
@@ -381,6 +381,8 @@ In practice:
   consumed that revision before relying on its projection. Surface conflicts then
   and route focused resolution to the author. Refresh affected successors when a
   predecessor changes or lands. Each unlanded element retains its work slot.
+  Record the reviewed head, main, approved predecessor and resulting tree.
+  Refresh affected reviews on a changed projection unless ROLE-11 carry is proven.
   Gate each element at its final restacked tree; avoid independent full gates for
   colliding branches that still need restacking. Apply ROLE-11 to carry eligibility
   and exact-head review after restacking, including hand resolutions; otherwise
@@ -437,9 +439,8 @@ In practice:
   named in the receipt, and does not hold the pull request. After round 2 a P2
   outside the fix's diff is a follow-up issue by rule. A fix that goes beyond the
   findings is said so in the receipt and what it added is reviewed in full. A
-  reviewer new to the pull request is in round 1 whenever asked. On GPT work
-  Astra follows clean Sol. On in-flight Claude or Kimi compiler work the final
-  reviewer reads alongside the first from round 1. The receipt
+  reviewer new to the pull request is in round 1 whenever asked. When ROLE-11 calls for a final,
+  Astra follows clean Sol. The receipt
   binds the new exact head (ROLE-9); ROLE-10, ROLE-11 and ROLE-20 stay in force.
   Code carries it: every `review` request (the pool's or `hgl-ai note send --kind
   review`) is stamped at send with the round (1, or one more than the heads this
@@ -455,6 +456,7 @@ In practice:
   first round lists every finding; later rounds cover the fix diff only; the final
   reviewer (Astra on compiler) reads from round 1, alongside the first, not after
   it; after round 2 a P2 outside the fix diff becomes a follow-up issue".
+  ROLE-11 supersedes the blanket compiler final (owner, 2026-12-16).
 - **No sleeps or generic time-outs in tests (owner 2026-12-12, hgl-ai#1941; testing
   strategy direction 2026-12-13, hgl-ai#1942).** Tests wait on events (notifies,
   channels, watched files, hub messages) or run on virtual time (paused Tokio clock or
@@ -471,13 +473,14 @@ In practice:
   may review architecture and documents. Review rounds come before audits.
   - Code written by Gemini Neon or Hydrogen seats (including the C++ runtime, the
     compiler repository, Core and the plugin): reviewed by GPT.
-  - GPT-written code goes to Sol (r22, r23). For work requiring a final under
-    ROLE-11, a clean Sol receipt triggers Astra (r5, r6, r18). Manual pools use
-    the same order. No Gemini review is required.
-  - Code written by Claude or Kimi (in-flight tasks): Terra for first rounds, Sol
-    for interim rounds; on the compiler repository Astra is the final reviewer,
-    reading from round 1 alongside the first, not after it (Review rounds); never a
-    seat run through Antigravity.
+  - GPT-written code goes to AGY Neon first, with Sol as fallback.
+    Manual and automatic pools follow ROLE-11. Neither a second first review
+    nor a per-PR grant is required. Verify original Neon and required Astra
+    receipts against authenticated intake or trusted public signing keys by
+    seat in `[github.gate.<repo>.reviewer_keys]` on shared hubs. Check live
+    reviewer roles and models at dispatch. A required Astra final needs
+    high or xhigh effort on both the signed receipt and the live seat.
+  - Claude or Kimi code needs an independent family, including on compiler.
 - **Wide review (hgl-ai#2167).** The coordinator counts Sol-only landings in
   `review.sol-only.<repo>`. The Land ask or merge dispatch records the selected
   Sol approval in `review.approved.<repo>.<pr>`. The merged head and first
@@ -664,7 +667,7 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
   weekly quota, then stop; never on paid credits. When one account stops, its busy
   seats move to the other account, keeping their tree and context.
 - **ROLE-24 — No idle seat with work waiting.** An idle seat while suitable work waits
-  is waste: the controller assigns it.
+  gets an assignment only when ROLE-26 admission and downstream capacity permit.
 - **ROLE-25 — Out of scope (owner 2026-12-11).**
   - `hgraph_std` is an experiment: no tasks, reviews, Land asks or new issues for it.
   - `hgraph_spec` is a reference, not an authority; the HGL specification repository is

@@ -199,6 +199,25 @@ pub struct Evidence {
     pub objections: Vec<Objection>,
 }
 
+impl Evidence {
+    pub(crate) fn clean_at_head<'a>(
+        &'a self,
+        head: &'a str,
+    ) -> impl Iterator<Item = (u64, &'a str)> {
+        self.reviews
+            .iter()
+            .filter(move |r| {
+                r.clean
+                    && r.head == head
+                    && matches!(
+                        policy::Model::receipt(r.family, &r.model),
+                        Some(policy::Model::Neon | policy::Model::Astra)
+                    )
+            })
+            .map(|r| (r.seq, r.reviewer.as_str()))
+    }
+}
+
 /// The seats the live hosts serve: each seat's role and family records.
 #[derive(Debug, Clone, Default)]
 pub struct Seats {
@@ -252,8 +271,6 @@ impl Seats {
         if r.kind != ReceiptKind::Review {
             return false;
         }
-        let seat = r.reviewer.as_str();
-        let live = self.matches(seat, Role::Reviewer, r.family);
         if let Some((role, family, model)) = &note.receipt_identity {
             if *role != Role::Reviewer || family != r.family.as_str() || model != &r.model {
                 return false;
@@ -269,9 +286,14 @@ impl Seats {
             return true;
         }
         if note.receipt_identity.is_none() && policy::Model::parse(r.family, &r.model).is_none() {
-            return live != Some(false);
+            return self.matches(r.reviewer.as_str(), Role::Reviewer, r.family) != Some(false);
         }
-        live == Some(true)
+        self.live_reviewer(r)
+    }
+
+    pub(crate) fn live_reviewer(&self, r: &hgl_ai_proto::ReviewReceipt) -> bool {
+        let seat = r.reviewer.as_str();
+        self.matches(seat, Role::Reviewer, r.family) == Some(true)
             && self
                 .models
                 .get(seat)
@@ -583,7 +605,9 @@ pub struct Facts {
     pub comparison: Read<Vec<ChangedPath>>,
     pub merges: Read<Merge>,
     pub authors: Read<Vec<Family>>,
+    /// Matches the capacity snapshot field, including standard work.
     pub simple: bool,
+    pub(crate) verified: Option<policy::VerifiedReviews>,
     pub evidence: Evidence,
     /// Git proof for the immediate parent, independent of the notes it may carry.
     pub carry: Read<Option<carry::MainMerge>>,
@@ -735,8 +759,9 @@ fn review_evidence<'a>(
     excluded: &BTreeSet<Family>,
     bases: &BTreeSet<String>,
     rule: policy::Rule,
+    verified: Option<&'a policy::VerifiedReviews>,
 ) -> policy::Reviews<'a> {
-    let mut reviews = policy::Reviews::new(rule);
+    let mut reviews = policy::Reviews::for_pull(rule, verified);
     for (index, r) in evidence.reviews.iter().enumerate() {
         let eligible = policy::independent(r.family, excluded)
             && r.review_base
@@ -747,13 +772,13 @@ fn review_evidence<'a>(
         } else {
             Verdict::Findings
         };
-        reviews.record(
+        reviews.record_receipt(
             &r.head,
             r.seq,
             index,
             verdict,
             eligible,
-            (policy::Model::parse(r.family, &r.model), &r.reviewer),
+            (r.family, &r.model, &r.reviewer, r.review_base.as_deref()),
         );
     }
     reviews
@@ -766,9 +791,14 @@ pub(crate) fn clean_at<'a>(
     excluded: &BTreeSet<Family>,
     bases_on_main: &BTreeSet<String>,
     rule: policy::Rule,
+    verified: Option<&policy::VerifiedReviews>,
 ) -> Option<&'a Review> {
-    let reviews = review_evidence(evidence, excluded, bases_on_main, rule);
-    Some(&evidence.reviews[reviews.at(head).clean()?])
+    let reviews = review_evidence(evidence, excluded, bases_on_main, rule, verified);
+    let at = reviews.at(head);
+    if verified.is_some() && at.verdict() != Some(Verdict::Clean) {
+        return None;
+    }
+    Some(&evidence.reviews[at.clean()?])
 }
 
 fn snapshot<'a>(
@@ -787,6 +817,7 @@ fn snapshot<'a>(
             excluded,
             &f.bases_on_main,
             policy::Rule::for_authors(f.authors.as_deref().unwrap_or_default(), f.simple),
+            f.verified.as_ref(),
         ),
         required: &rules.verdicts,
         states: match &f.verdicts {
@@ -1846,6 +1877,7 @@ impl<F: Forge> Gather<'_, F> {
                 && evidence.reviews.iter().any(|r| r.head == *head && r.clean)
         });
         let mut simple = false;
+        let mut verified = None;
         let authors = match &pull {
             _ if exempt && !needs_cutoff => Ok(Vec::new()),
             Err(e) => Err(e.clone()),
@@ -1856,16 +1888,22 @@ impl<F: Forge> Gather<'_, F> {
                             .reviews
                             .retain(|r| !r.clean || !bound.seats.contains(&r.reviewer));
                         if policy::gpt(&bound.families)
-                            && let (Ok(main), Some(head)) = (&self.main, head.as_deref())
+                            && let (Ok(_), Some(head)) = (&self.main, head.as_deref())
                         {
-                            simple = Box::pin(policy::simple(
-                                self.forge,
+                            verified = Box::pin(policy::VerifiedReviews::read(
+                                self.bus,
                                 self.s,
                                 repo,
                                 pr,
-                                &bound.tasks,
-                                Some(main),
                                 head,
+                                evidence.clean_at_head(head),
+                            ))
+                            .await?;
+                            simple = Box::pin(policy::non_complex(
+                                self.forge,
+                                self.s,
+                                repo,
+                                &bound.tasks,
                             ))
                             .await?;
                         }
@@ -1926,6 +1964,7 @@ impl<F: Forge> Gather<'_, F> {
             &excluded,
             &bases_on_main,
             policy::Rule::for_authors(authors.as_deref().unwrap_or_default(), simple),
+            verified.as_ref(),
         );
         let candidate = match (&self.git, &self.main, head.as_deref()) {
             (Ok(dir), Ok(main), Some(head))
@@ -2031,6 +2070,7 @@ impl<F: Forge> Gather<'_, F> {
             merges,
             authors,
             simple,
+            verified,
             evidence,
             carry,
             review_chain,
@@ -2410,6 +2450,10 @@ pub(crate) mod dispatch_fixture {
         pub(crate) static BEFORE_GUARD: Arc<Barrier>;
         pub(crate) static BEFORE_HOLDS: Arc<Barrier>;
         pub(crate) static AFTER_START_PUSH: Arc<Barrier>;
+        pub(crate) static AFTER_DISPATCH_READS: Arc<Barrier>;
+        pub(crate) static REVIEW_GUARD_COMPLETE: Arc<Barrier>;
+        pub(crate) static AFTER_REVIEW_CHECKS: Arc<Barrier>;
+        pub(crate) static BEFORE_REVIEW_LEASE_REFRESH: Arc<Barrier>;
         pub(crate) static BEFORE_PRIMARY_CONFIRMATION: Arc<Barrier>;
         pub(crate) static OWNER_GUARD_COMPLETE: Arc<Barrier>;
         pub(crate) static OWNER_BEFORE_LEASE_REFRESH: Arc<Barrier>;
@@ -2439,6 +2483,7 @@ mod owner_dispatch;
 use owner_dispatch::OwnerDispatch;
 
 /// Repeat items 1 and 7 after staging, using the same label and host scope.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn before_dispatch<F: Forge>(
     forge: &F,
     s: &Settings,
@@ -2447,6 +2492,7 @@ pub(crate) async fn before_dispatch<F: Forge>(
     ask: super::service::CheckedAsk,
     main: &str,
     start_push: impl Future<Output = Result<()>> + Send,
+    review: Option<&crate::gate::DispatchReview<'_>>,
 ) -> Result<()> {
     let bus = guard
         .bus()
@@ -2467,6 +2513,18 @@ pub(crate) async fn before_dispatch<F: Forge>(
     dispatch_fixture::pause(&dispatch_fixture::BEFORE_GUARD).await;
     guard.check("dispatching the checked Land ask").await?;
 
+    let scoped_review = if let Some(review) = review.filter(|r| {
+        matches!(&r.facts.authors, Some(Ok(a)) if policy::gpt(a)) && r.facts.receipts.is_some()
+    }) {
+        Some(
+            Box::pin(review_dispatch::ReviewDispatch::capture(
+                review, &forge, bus, repo, main,
+            ))
+            .await?,
+        )
+    } else {
+        None
+    };
     // The scoped hold read is the dispatch decision. Bracket it with the
     // replay and its unchanged stream and tail so the ask was current at
     // that same read. Confirm continuous ownership across both reads.
@@ -2499,7 +2557,10 @@ pub(crate) async fn before_dispatch<F: Forge>(
     } else {
         None
     };
-    let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
+    let scoped_hosts = scoped_review
+        .as_ref()
+        .map_or(hosts.as_slice(), |r| r.hosts.as_slice());
+    let shared = Box::pin(shared_facts(bus, s, repo, &rules, scoped_hosts, Vec::new())).await?;
     let (stream, first, last) = bus.notes_window().await?;
     if stream != confirmed.0
         || last != confirmed.1
@@ -2520,6 +2581,10 @@ pub(crate) async fn before_dispatch<F: Forge>(
             return Err(Error::LandingStopped(line.text()));
         }
     }
+    let notes = (stream, first, last);
+    if let Some(dispatch) = scoped_review {
+        Box::pin(dispatch.finish(&forge, guard, &pull, &question, notes.clone())).await?;
+    }
     let step = "dispatching the checked Land ask";
     if let Some(dispatch) = protection {
         #[cfg(all(test, feature = "integration-tests"))]
@@ -2527,11 +2592,13 @@ pub(crate) async fn before_dispatch<F: Forge>(
         guard.check(step).await?;
         #[cfg(all(test, feature = "integration-tests"))]
         dispatch_fixture::pause(&dispatch_fixture::OWNER_GUARD_COMPLETE).await;
-        Box::pin(dispatch.finish(&forge, s, guard, &pull, &shared, (stream, first, last))).await
+        Box::pin(dispatch.finish(&forge, s, guard, &pull, &shared, notes)).await
     } else {
         guard.confirm_lock(step).await
     }
 }
+
+mod review_dispatch;
 
 async fn shared_facts(
     bus: &Bus,

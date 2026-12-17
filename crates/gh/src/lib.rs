@@ -223,6 +223,17 @@ pub(crate) mod testutil {
     pub(crate) mod forgejo;
     use super::*;
 
+    pub fn pin_reviewer(s: &mut Settings, repo: &str, reviewer: &str) {
+        use hgl_ai_install::users::{Registry, Role};
+        let mut users = Registry::default();
+        users.issue(reviewer, Role::Seat, false).unwrap();
+        s.gates
+            .entry(repo.into())
+            .or_default()
+            .reviewer_keys
+            .insert(reviewer.into(), users.get(reviewer).unwrap().nkey.clone());
+    }
+
     /// Settings of a host named `test`, with explicit submodule pins for the pin fixtures.
     pub fn settings() -> Settings {
         let mut cfg = Config::new("test");

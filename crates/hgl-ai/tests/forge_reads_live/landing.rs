@@ -249,13 +249,31 @@ off_host_dir = "{}"
             ),
         )
         .await;
+        let class = send(
+            &client,
+            post(
+                &format!("{API}/labels"),
+                json!({"name":"complexity:standard","color":"0000ff"}),
+            ),
+        )
+        .await;
+        let task = send(
+            &client,
+            post(
+                &format!("{API}/issues"),
+                json!({"title":"Update guide","labels":[class["id"]]}),
+            ),
+        )
+        .await["number"]
+            .as_u64()
+            .unwrap();
         let head = pull["head"]["sha"].as_str().unwrap().to_owned();
         let bus = Bus::connect_url(&fleet.hub_url, Some(fleet.hub_token.clone()))
             .await
             .unwrap();
         bus.state_put(
             &format!("authors.{REPO}.{pr}"),
-            &format!("task {pr}\nfamily gpt\n"),
+            &format!("task {task}\nfamily gpt\n"),
         )
         .await
         .unwrap();
@@ -541,15 +559,21 @@ fn refused(o: Output, why: &str) {
 }
 
 #[tokio::test]
-async fn protected_small_gpt_landing_needs_sol_even_with_passing_builds() {
+async fn protected_standard_gpt_landing_needs_a_first_review_even_with_passing_builds() {
     let Some(fleet) = Fleet::start().await else {
         return;
     };
     let d = Drill::start(fleet).await;
     d.passing_builds().await;
-    refused(d.land(), "need a clean Sol review at this head");
+    refused(
+        d.land(),
+        "need a clean Neon or fallback Sol review at this head",
+    );
     d.review("claude", "claude-opus-5-5").await;
-    refused(d.helper(), "need a clean Sol review at this head");
+    refused(
+        d.helper(),
+        "need a clean Neon or fallback Sol review at this head",
+    );
     assert_eq!(d.main().await, d.base);
     assert!(d.bus.state_get("landed.log").await.unwrap().is_none());
     d.receipt().await;

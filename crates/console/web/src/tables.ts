@@ -2,7 +2,7 @@
 // derived from the hub's buckets. A row's `id` is the KV key where one key is one row,
 // and a stable id from the value otherwise (`alpha#12` in `prs`).
 
-import type { BuildersSnapshot, RunningBuildInfo, Session } from "./api";
+import type { BuilderTelemetry, BuildersSnapshot, PowerObservation, RunningBuildInfo, Session } from "./api";
 import type { Row } from "./diff";
 import { forgeLinks, type ForgeLinks } from "./forge";
 import { capabilityRows } from "./capabilities";
@@ -401,6 +401,21 @@ export function severity(usedPct: number, level: Risk["level"]): Severity {
   return level === "unknown" ? "none" : "ok";
 }
 
+/** The last watch operation survives a quiet reconnect that evicts its payload. */
+interface PowerWrite {
+  revision?: number;
+  deleted: boolean;
+  order: number;
+}
+
+export interface PowerHistory {
+  hosts: Map<string, PowerWrite>;
+  aggregate?: PowerWrite & { coveredThrough: number };
+  members: Map<string, { signature: string; order: number; observation?: PowerObservation }>;
+  legacyRemovals: Map<string, number>;
+  http: number;
+}
+
 /** What the rows depend on besides the buckets. */
 export interface Context {
   now: number;
@@ -413,7 +428,9 @@ export interface Context {
   /** When each `HGL_HOSTS` key was last written, on this page's clock. Its expiry sends
    *  a watch nothing, so an older record is dropped here. */
   hostsAt?: Map<string, number>;
-  hostsRevisions?: Map<string, number>;
+  powerHistory?: PowerHistory;
+  /** Highest run revision seen, including deletions without a corresponding row. */
+  runRevisions?: ReadonlyMap<string, number>;
   /** Resolved public per-repository link metadata (from the console's API). */
   forgeLinks?: ForgeLinks;
   workLabels?: Session["work_labels"];
@@ -459,15 +476,92 @@ function jobRun(b: PipelineBuild, p: Scheduled, runs: Map<string, string>): Json
     run.head === p.head && run.base === p.base ? run : null;
 }
 
-function runStatus(run: Json, sleepingBuilders: Set<string>): string {
-  return ["running", "queued"].includes(run.status) && sleepingBuilders.has(run.host) ? "paused" : run.status;
+/** Reservation key order says nothing about the age of an advertisement. */
+function keepHeartbeat<T>(rows: Map<string, T>, key: string, row: T): void {
+  if (preferHeartbeat(row, rows.get(key), true)) rows.set(key, row);
 }
 
-function liveBuild(b: PipelineBuild, p: Scheduled, runs: Map<string, string>, sleepingBuilders: Set<string>): PipelineBuild {
+/** Key the aggregate by the same identities used by the direct host watch. */
+export function powerMembers(value?: string): Map<string, Json> {
+  const members = new Map<string, Json>();
+  const durable = json(value ?? "");
+  if (Array.isArray(durable)) {
+    for (const member of durable) {
+      const h = member?.bridge;
+      if (h) keepHeartbeat(members, h.bridge ? `bridge.${h.host}.${h.bridge.id}` : h.host, h);
+      if (member?.builder) keepHeartbeat(members, `builder.${member.builder.label}`, member.builder);
+    }
+  }
+  return members;
+}
+
+function comparePower(a?: PowerObservation, b?: PowerObservation): number {
+  if (!a || !b || a.source !== b.source) return 0;
+  if (a.revision !== b.revision) return a.revision - b.revision;
+  // The TTL can elapse at the same durable revision. A wake always writes
+  // a new revision, even if its heartbeat stamp is the same second.
+  return a.source === "power" && b.source === "power" ? a.effective_at - b.effective_at : 0;
+}
+
+function preferHeartbeat(live: Json, snapshot: Json, watchWinsTie: boolean): boolean {
+  if (!live || !snapshot) return !!live;
+  const bySource = comparePower(live.power_observation, snapshot.power_observation);
+  if (bySource) return bySource > 0;
+  const written = stampMs(live.updated_at) ?? 0;
+  const observed = stampMs(snapshot.updated_at) ?? 0;
+  return written > observed || (written === observed && watchWinsTie);
+}
+
+interface Heartbeat {
+  row: Json;
+  watched: boolean;
+  order: number;
+}
+
+/** Compare observations from the same bucket first. Only the winners may
+ *  compete by heartbeat stamp, since a lower revision can have a later stamp. */
+function chooseHeartbeat(a: Heartbeat | undefined, b: Heartbeat | undefined): Heartbeat | undefined {
+  if (!a || !b) return a ?? b;
+  // Match current_power on the server. Delivery order only breaks ties
+  // within one source or when a legacy row lacks source evidence.
+  const left = a.row.power_observation?.source;
+  const right = b.row.power_observation?.source;
+  const winsTie = left && right && left !== right ? left === "power"
+    : a.order === b.order ? a.watched || !b.watched : a.order > b.order;
+  return preferHeartbeat(a.row, b.row, winsTie) ? a : b;
+}
+
+/** A purge and an aggregate omission are evidence even without a live row.
+ *  Only compare revisions within the bucket that supplied the HTTP sample.
+ *  An omission covers only reservations known to predate the scan. */
+function powerStatus(history: PowerHistory | undefined, key: string, sample?: PowerObservation | null): "current" | "superseded" | "omitted" {
+  if (!history) return "current";
+  if (!sample) return (history.legacyRemovals.get(key) ?? 0) <= history.http ? "current" : "superseded";
+  if (sample.source === "power") {
+    const member = history.members.get(key);
+    // The aggregate keeps the highest revision per label. A surviving
+    // lower revision also proves the higher one was absent from the scan.
+    if (member && (!member.observation || sample.revision <= member.observation.revision)) {
+      return comparePower(sample, member.observation) >= 0 ? "current" : "superseded";
+    }
+    return sample.revision > (history.aggregate?.coveredThrough ?? 0) ? "current" : "omitted";
+  }
+  const write = history.hosts.get(key);
+  const current = write?.revision === undefined || sample.revision > write.revision ||
+    (sample.revision === write.revision && !write.deleted);
+  return current ? "current" : "superseded";
+}
+
+function runStatus(run: Json, sleepingBuilders: Set<string>, sleepingHosts: Set<string>): string {
+  const sleeping = sleepingBuilders.has(run.host) || (!run.builder_job && sleepingHosts.has(run.host));
+  return sleeping && ["running", "queued", "stale"].includes(run.status) ? "paused" : run.status;
+}
+
+function liveBuild(b: PipelineBuild, p: Scheduled, runs: Map<string, string>, sleepingBuilders: Set<string>, sleepingHosts: Set<string>): PipelineBuild {
   if (b.state !== "queued" && b.state !== "building") return b;
   const run = jobRun(b, p, runs);
   if (!run) return b.builder && sleepingBuilders.has(b.builder) ? { ...b, state: "paused" } : b;
-  const state = ({ queued: "queued", running: "building", paused: "paused", pass: "pass", fail: "fail", "not-run": "not run", stopped: "not run" } as Record<string, string>)[runStatus(run, sleepingBuilders)];
+  const state = ({ queued: "queued", running: "building", stale: "stale", paused: "paused", pass: "pass", fail: "fail", "not-run": "not run", stopped: "not run" } as Record<string, string>)[runStatus(run, sleepingBuilders, sleepingHosts)];
   return state ? { ...b, state } : b;
 }
 
@@ -506,7 +600,7 @@ function fillFromSnapshot(row: Scheduled, snap: Scheduled | undefined): { row: S
 
 function currentStep(p: Scheduled, builds: PipelineBuild[]): string {
   if (!waitingForBuild(p.state)) return p.state;
-  for (const [state, label] of [["fail", "build failed"], ["not run", "build did not run"], ["building", "building"], ["paused", "build paused"]]) {
+  for (const [state, label] of [["fail", "build failed"], ["not run", "build did not run"], ["stale", "build stale"], ["building", "building"], ["paused", "build paused"]]) {
     const platforms = builds.filter((b) => b.state === state).map((b) => b.platform);
     if (platforms.length) return `${label} on ${platforms.join(", ")}`;
   }
@@ -640,38 +734,74 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const seatRecords: { id: string; host: Record<string, unknown>; power: string; seat: Json; revision?: number; written: number }[] = [];
   out.hosts = [];
   out.builders = [];
-  const records = new Map<string, Json>();
-  const rawBuilders = new Map<string, Json>();
+  // Keep the full watched bridge record for seats and main-node policy.
+  // HTTP bridge samples carry power only.
+  const records = new Map<string, Heartbeat>();
+  const history = ctx.powerHistory;
+  const direct = new Map<string, Heartbeat>();
+  const reservations = new Map<string, Heartbeat>();
+  const winner = (key: string) => chooseHeartbeat(reservations.get(key), direct.get(key));
+  const builderLabels = new Set<string>();
+  const watch = (bucket: Map<string, Heartbeat>, key: string, row: Json, order: number) => {
+    bucket.set(key, { row, watched: true, order });
+    if (key.startsWith("builder.")) builderLabels.add(row.label);
+    else records.set(key, winner(key)!);
+  };
+  const observeHttp = (key: string, row: Json) => {
+    const bucket = row.power_observation?.source === "power" ? reservations : direct;
+    const sample = { row, watched: false, order: history?.http ?? 0 };
+    bucket.set(key, chooseHeartbeat(sample, bucket.get(key))!);
+  };
   const sleepingBuilders = new Set<string>();
+  const sleepingHosts = new Set<string>();
   for (const key of sortedKeys(raw.HGL_HOSTS)) {
     const at = ctx.hostsAt?.get(key);
     if (at !== undefined && ctx.now - at > ctx.hostsTtlMs) continue;
     const v = json(raw.HGL_HOSTS.get(key)!);
-    if (v) records.set(key, v);
+    const write = history?.hosts.get(key);
+    if (!v || typeof v !== "object") continue;
+    if (write?.revision !== undefined) v.power_observation = { source: "hosts", revision: write.revision };
+    watch(direct, key, v, write?.order ?? 0);
   }
-  const durable = json(state("power"));
-  if (Array.isArray(durable)) {
-    for (const member of durable) {
-      const h = member?.bridge;
-      if (h) {
-        const peers = h.main_node && !h.bridge ? [...records].filter(([, other]) => other.host === h.host) : [];
-        if (peers.length) {
-          for (const [key, other] of peers) records.set(key, { ...other, main_node: true, portable: other.portable || h.portable });
-        } else {
-          records.set(h.bridge ? `bridge.${h.host}.${h.bridge.id}` : h.host, h);
-        }
+  for (const [key, member] of powerMembers(state("power"))) {
+    if (member.main_node && !member.bridge) {
+      const peers = [...records.values()].filter(other => other.row.host === member.host);
+      if (peers.length) {
+        for (const other of peers) other.row = { ...other.row, main_node: true, portable: other.row.portable || member.portable };
+        continue;
       }
-      if (member?.builder) records.set(`builder.${member.builder.label}`, member.builder);
+    }
+    watch(reservations, key, member, history?.members.get(key)?.order ?? 0);
+  }
+  const bridgeKeys = new Set(records.keys());
+  for (const [key, bridge] of Object.entries(ctx.buildersSnapshot?.bridge_power ?? {})) {
+    // A purge in one bucket cannot retire the other bucket's observation.
+    for (const sample of [bridge, bridge.alternate]) {
+      if (!sample || powerStatus(history, key, sample.power_observation) !== "current") continue;
+      observeHttp(key, sample);
+      bridgeKeys.add(key);
     }
   }
-  for (const [key, v] of records) {
-    const at = ctx.hostsAt?.get(key);
-    const power = v.power?.state ?? "awake";
-    if (key.startsWith("builder.")) {
-      if (power !== "awake") sleepingBuilders.add(v.label);
-      rawBuilders.set(v.label, v);
-      continue;
+  // Older responses express bridge sleep only as a paused foreground run
+  // on an awake builder. An explicit watch wake can supersede that hint.
+  if (!ctx.buildersSnapshot?.bridge_power) {
+    for (const b of ctx.buildersSnapshot?.builders ?? []) {
+      if (b.power !== "awake") continue;
+      for (const r of b.running) {
+        if (r.builder_job || r.status !== "paused" || (r.revision ?? 0) < (ctx.runRevisions?.get(`run.${r.id}`) ?? 0)) continue;
+        const awake = [...records.values()].some(({ row: v, order }) => v.host === r.host && (v.power?.state ?? "awake") === "awake" &&
+          (!stampMs(v.updated_at) || preferHeartbeat(v, { updated_at: b.updated_at }, order >= (history?.http ?? 0))));
+        if (!awake) sleepingHosts.add(r.host);
+      }
     }
+  }
+  for (const key of bridgeKeys) {
+    const sample = winner(key)!;
+    const power = sample.watched ? sample.row.power?.state ?? "awake" : sample.row.power;
+    if (power !== "awake") sleepingHosts.add(sample.row.host);
+    const v = sample.watched ? sample.row : records.get(key)?.row;
+    if (!v) continue;
+    const at = ctx.hostsAt?.get(key);
     const seats = (v.seats ?? []) as Json[];
     const bridge = v.bridge as Json | undefined;
     const host = {
@@ -686,24 +816,49 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
         host,
         power,
         seat: s,
-        revision: ctx.hostsRevisions?.get(key),
+        revision: v.power_observation?.source === "hosts" ? v.power_observation.revision : undefined,
         written: at ?? stampMs(v.updated_at) ?? 0,
       });
     }
   }
-  if (ctx.buildersSnapshot) {
-    for (const b of ctx.buildersSnapshot.builders) {
-      if (b.power !== "awake") sleepingBuilders.add(b.label);
-    }
+
+  // Select one heartbeat per lane for the row and every view of its jobs.
+  const directSnapshots = new Map<string, BuilderTelemetry>();
+  const reservationSnapshots = new Map<string, BuilderTelemetry>();
+  for (const b of ctx.buildersSnapshot?.builders ?? []) {
+    builderLabels.add(b.label);
+    const key = `builder.${b.label}`;
+    const status = powerStatus(history, key, b.power_observation);
+    // A released reservation cannot supply the surviving member's state.
+    if (status === "omitted" && history?.members.has(key)) continue;
+    keepHeartbeat(b.power_observation?.source === "power" ? reservationSnapshots : directSnapshots, b.label, b);
+    if (status === "current") observeHttp(key, b);
   }
+  const builderRows = [...builderLabels].sort().map(label => {
+    const key = `builder.${label}`;
+    const sample = winner(key);
+    const preferLive = sample?.watched ?? false;
+    const live = preferLive ? sample?.row : undefined;
+    const heartbeat: BuilderTelemetry | undefined = preferLive ? undefined : sample?.row;
+    // Only HTTP carries the server's drain and retire decisions. When the
+    // watch wins, keep the advertisement from that same source for state.
+    const fromHosts = directSnapshots.get(label);
+    const fromPower = reservationSnapshots.get(label);
+    const directWatch = preferLive && sample === direct.get(key);
+    const snap = heartbeat ?? (directWatch ? fromHosts ?? fromPower : fromPower ?? fromHosts);
+    const power = preferLive ? live.power?.state ?? "awake" : heartbeat?.power ?? "awake";
+    if (power !== "awake") sleepingBuilders.add(label);
+    return { label, live, snap, preferLive, power };
+  });
 
   // Merge active builds from live `HGL_BUILD/run.*` watches and server `buildersSnapshot`.
   const snapRunsById = new Map<string, RunningBuildInfo>();
   if (ctx.buildersSnapshot) {
-    for (const b of ctx.buildersSnapshot.builders) {
-      for (const r of b.running) snapRunsById.set(r.id, r);
+    const { builders, queued } = ctx.buildersSnapshot;
+    for (const r of [...builders.flatMap(b => b.running), ...queued]) {
+      if ((r.revision ?? 0) < (ctx.runRevisions?.get(`run.${r.id}`) ?? 0)) continue;
+      snapRunsById.set(r.id, r);
     }
-    for (const r of ctx.buildersSnapshot.queued) snapRunsById.set(r.id, r);
   }
   const activeRunsById = new Map<string, RunningBuildInfo>();
   const finishedRunIds = new Set<string>();
@@ -711,7 +866,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     if (!key.startsWith("run.")) continue;
     const s = json(rawVal);
     if (!s || typeof s.id !== "string") continue;
-    const status = s.status === "queued" ? s.status : runStatus(s, sleepingBuilders);
+    const status = s.status === "queued" ? s.status : runStatus(s, sleepingBuilders, sleepingHosts);
     if (!["running", "paused", "queued"].includes(status)) {
       finishedRunIds.add(s.id);
       continue;
@@ -752,14 +907,14 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       status,
       started_at: s.started_at ?? snap?.started_at ?? "",
       requester: typeof s.requester === "string" ? s.requester : (snap?.requester ?? null),
-      current_step: currentStep,
-      step_index: stepIndex,
+      current_step: currentStep ?? s.current_step ?? null,
+      step_index: s.step_index ?? stepIndex,
       total_steps: typeof s.total_steps === "number" ? s.total_steps : (snap?.total_steps ?? null),
     });
   }
   for (const [id, snap] of snapRunsById) {
     if (!activeRunsById.has(id) && !finishedRunIds.has(id)) {
-      const status = sleepingBuilders.has(snap.host) && snap.status === "running" ? "paused" : snap.status;
+      const status = snap.status === "queued" ? snap.status : runStatus(snap, sleepingBuilders, sleepingHosts);
       activeRunsById.set(id, { ...snap, status });
     }
   }
@@ -807,18 +962,9 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     list.sort((a, b) => (a.started_at < b.started_at ? -1 : a.started_at > b.started_at ? 1 : a.id.localeCompare(b.id)));
   }
 
-  const builderLabels = new Set<string>(rawBuilders.keys());
-  const snapBuildersByLabel = new Map((ctx.buildersSnapshot?.builders ?? []).map((b) => [b.label, b]));
-  for (const label of snapBuildersByLabel.keys()) builderLabels.add(label);
-  for (const label of [...builderLabels].sort()) {
-    const live = rawBuilders.get(label);
-    const snap = snapBuildersByLabel.get(label);
-    const liveStamp = live?.updated_at ? stampMs(String(live.updated_at)) : null;
-    const snapStamp = snap?.updated_at ? stampMs(snap.updated_at) : null;
-    const preferLive = !!live && (!snap || (liveStamp !== null && snapStamp !== null && liveStamp >= snapStamp));
+  for (const { label, live, snap, preferLive, power } of builderRows) {
     const reachable = preferLive ? Boolean(live.reachable) : (snap ? snap.reachable : Boolean(live?.reachable));
     const reason = preferLive ? opt(live.reason) : (snap ? snap.reason : opt(live?.reason));
-    const power = preferLive ? (live.power?.state ?? "awake") : (snap ? snap.power : (live?.power?.state ?? "awake"));
     const busy = preferLive ? Number(live.busy ?? 0) : (snap ? snap.busy : Number(live?.busy ?? 0));
     const slots = preferLive ? Number(live.slots ?? 0) : (snap ? snap.slots : Number(live?.slots ?? 0));
     const restart = preferLive ? live.restart_window : snap?.restart_window;
@@ -1161,7 +1307,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const typical = [...groups.values()].flat().some((p) => p.car && p.builds.length) ? typicalDurations(raw.HGL_BUILD) : new Map<string, number>();
   for (const rows of groups.values()) {
     for (const p of rows) {
-      const builds = p.builds.map((b) => liveBuild(b, p, raw.HGL_BUILD, sleepingBuilders));
+      const builds = p.builds.map((b) => liveBuild(b, p, raw.HGL_BUILD, sleepingBuilders, sleepingHosts));
       const shown = builds.map((b) => `${b.platform}: ${b.state}${b.builder && b.state !== "pass" ? ` on ${b.builder}` : ""}`);
       const issue = prTask.get(`${p.repo}#${p.pr}`);
       const train = trains.get(p.repo) ?? { ahead: [], remaining: 0 };
@@ -1225,7 +1371,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       head: (s.head ?? "").slice(0, 8),
       host: s.host,
       platform: s.platform,
-      status: runStatus(s, sleepingBuilders),
+      status: runStatus(s, sleepingBuilders, sleepingHosts),
       placement: typeof s.reoffered_from === "string" && /^[a-z0-9_-]{1,32}$/.test(s.reoffered_from)
         ? `Re-offered from ${s.reoffered_from} for free capacity` : null,
       started: opt(s.started_at),

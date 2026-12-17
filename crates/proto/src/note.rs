@@ -65,6 +65,9 @@ pub struct Note {
     /// Receipt sender's role, family and model stamped by the bridge, outside the body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_identity: Option<(Role, String, String)>,
+    /// Resolved reviewer effort, stamped by the bridge and signed with the receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_effort: Option<String>,
     /// An implementor Ready's `task.json` authorship at send time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_authors: Option<ReadyAuthors>,
@@ -144,6 +147,7 @@ impl Note {
             by: None,
             ready_authors: None,
             receipt_identity: None,
+            receipt_effort: None,
             class: None,
             sendback_class: None,
             review: None,
@@ -201,6 +205,11 @@ impl Note {
         if self.receipt_identity.is_some() && self.kind != Kind::Receipt {
             return Err(ProtoError::Note(
                 "receipt identity requires a receipt".into(),
+            ));
+        }
+        if self.receipt_effort.is_some() && self.receipt_identity.is_none() {
+            return Err(ProtoError::Note(
+                "receipt effort requires an identity".into(),
             ));
         }
         if let Some(authors) = &self.ready_authors
@@ -383,6 +392,10 @@ impl Note {
                 serde_json::to_string(id).expect("identity encodes")
             )
         });
+        let effort = self
+            .receipt_effort
+            .as_ref()
+            .map(|e| format!("receipt-effort={e}"));
         let ready_authors = self.ready_authors.as_ref().map(|authors| {
             format!(
                 "ready-authors={}:{}",
@@ -413,6 +426,7 @@ impl Note {
         .chain(pr.as_deref().map(Some))
         .chain(self.sendback_class.map(|c| Some(c.as_str())))
         .chain(identity.as_deref().map(Some))
+        .chain(effort.as_deref().map(Some))
         .chain(ready_authors.as_deref().map(Some))
         .chain(review.as_deref().map(Some))
         {
@@ -525,6 +539,30 @@ pub fn check_branch(branch: &str) -> Result<(), ProtoError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewer_effort_is_optional_and_part_of_receipt_identity() {
+        let mut note = Note::new(
+            Seat::new("r1").unwrap(),
+            Seat::new("controller").unwrap(),
+            Kind::Receipt,
+            "review",
+        );
+        note.head = Some("a".repeat(40));
+        note.receipt_identity = Some((Role::Reviewer, "gpt".into(), "model".into()));
+        let legacy = serde_json::to_value(&note).unwrap();
+        assert!(legacy.get("receipt_effort").is_none());
+        assert_eq!(serde_json::from_value::<Note>(legacy).unwrap(), note);
+        let original = note.msg_id();
+        note.receipt_effort = Some("low".into());
+        let low = note.msg_id();
+        assert_ne!(low, original);
+        note.receipt_effort = Some("high".into());
+        assert_ne!(low, note.msg_id());
+        note.validate().unwrap();
+        note.receipt_identity = None;
+        assert!(note.validate().is_err());
+    }
 
     #[test]
     fn pr_branch_is_optional_bounded_and_in_verdict_identity() {

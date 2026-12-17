@@ -564,6 +564,7 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
             &Default::default(),
             &Default::default(),
             Default::default(),
+            None,
         )
         .unwrap()
         .seq

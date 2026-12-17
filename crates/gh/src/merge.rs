@@ -170,13 +170,7 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
             .review_threads(&self.target.repo, self.target.number)
             .await?;
         let threads = crate::gate::unresolved_threads(&list, self.review_bot);
-        let open = threads.other
-            + threads.bot_at(&self.target.head)
-            + self
-                .carried
-                .iter()
-                .map(|sha| threads.bot_at(sha))
-                .sum::<u64>();
+        let open = threads.at_landing(&self.target.head, self.carried);
         Ok((open != 0).then(|| format!("{open} unresolved review finding(s) at landing")))
     }
 
@@ -257,6 +251,7 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
                     ask,
                     self.main,
                     start_push,
+                    self.review.as_ref(),
                 ))
                 .await;
                 if result.is_err() {

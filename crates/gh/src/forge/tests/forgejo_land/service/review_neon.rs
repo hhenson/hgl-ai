@@ -1,0 +1,737 @@
+//! The sole lander's real report and dispatch, against isolated Git and JetStream.
+use super::*;
+use crate::land::check::{self, Status};
+use hgl_ai_proto::{Family, Role as SeatRole, Verdict};
+
+const MODEL: &str = "gemini-4-neon";
+
+fn trust_reviewers(r: &mut Rig) {
+    r.s.gates.get_mut("alpha").unwrap().reviewer_keys = BTreeMap::from([
+        ("r3".into(), r.seat.nkey_public().unwrap()),
+        (ASTRA.0.into(), r.b.nkey_public().unwrap()),
+    ]);
+}
+
+async fn reviewers(r: &Rig, effort: &str) {
+    review_host(
+        &r.b,
+        &[
+            ("r3", "reviewer", "gemini", MODEL),
+            (ASTRA.0, "reviewer", "gpt", ASTRA.1),
+        ],
+    )
+    .await;
+    let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+    host.seats[0].runtime = hgl_ai_proto::Runtime::Agy;
+    host.seats[1].effort = Some(effort.into());
+    r.b.host_put(&host).await.unwrap();
+}
+
+async fn neon(r: &Rig, verdict: Verdict) -> u64 {
+    review_round(r, ("r3", MODEL), Family::Gemini, verdict, "initial review").await
+}
+
+async fn approved_first(r: &mut Rig) {
+    reviewers(r, "high").await;
+    trust_reviewers(r);
+    neon(r, Verdict::Clean).await;
+}
+
+async fn review_round(
+    r: &Rig,
+    reviewer: (&str, &str),
+    family: Family,
+    verdict: Verdict,
+    evidence: &str,
+) -> u64 {
+    let mut note = review_note(r, reviewer, family, verdict, evidence);
+    let sender = if reviewer == ASTRA {
+        note.receipt_effort = r.b.hosts().await.unwrap()[0].seats[1].effort.clone();
+        &r.b
+    } else {
+        &r.seat
+    };
+    let sent = sender.send(&note).await.unwrap();
+    assert!(!sent.duplicate, "{evidence}");
+    sent.seq
+}
+
+fn review_note(
+    r: &Rig,
+    (seat, model): (&str, &str),
+    family: Family,
+    verdict: Verdict,
+    evidence: &str,
+) -> Note {
+    let mut receipt = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
+    receipt.reviewer = Seat::new(seat).unwrap();
+    receipt.family = family;
+    receipt.model = model.into();
+    // Distinguish rounds even when JetStream sees the same second on both notes.
+    receipt.evidence = evidence.into();
+    receipt.head = r.head.clone();
+    receipt.main = r.fx.repos.base.clone();
+    receipt.verdict = verdict;
+    let mut note = Note::new(
+        receipt.reviewer.clone(),
+        r.s.controller.clone(),
+        NoteKind::Receipt,
+        serde_json::to_string(&receipt).unwrap(),
+    );
+    note.repo = Some("alpha".into());
+    note.issue = 7;
+    note.head = Some(r.head.clone());
+    note.receipt_identity = Some((SeatRole::Reviewer, family.as_str().into(), model.into()));
+    note
+}
+
+async fn report(r: &Rig) -> check::Report {
+    forge::test_transport::CURRENT
+        .scope(r.fx.fake.clone(), async {
+            let gh = crate::exec::GhCli::no_github();
+            let forge = forge::for_repo(&gh, &r.s, "alpha")
+                .unwrap()
+                .with_hub(Some(&r.lander));
+            Box::pin(check::check(
+                &forge,
+                &r.s,
+                &r.lander,
+                "alpha",
+                7,
+                Some(&r.head),
+            ))
+            .await
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn neon_alone_lands_only_with_the_original_reviewers_signature() {
+    let mut r = Rig::new().await;
+    reviewers(&r, "high").await;
+    let seq = neon(&r, Verdict::Clean).await;
+    r.ask().await;
+    for key in [None, r.lander.nkey_public()] {
+        if let Some(key) = key {
+            r.s.gates
+                .get_mut("alpha")
+                .unwrap()
+                .reviewer_keys
+                .insert("r3".into(), key);
+        }
+        let read = report(&r).await;
+        assert_eq!(read.lines[1].status, Status::Missing, "{}", read.text());
+        r.round().await;
+        assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    }
+    trust_reviewers(&mut r);
+    let read = report(&r).await;
+    assert_eq!(read.lines[1].status, Status::Holds, "{}", read.text());
+    assert!(
+        read.lines[1]
+            .record
+            .contains(&format!("r3 (gemini) seq {seq}")),
+        "{}",
+        read.text()
+    );
+    r.round().await;
+    r.assert_once().await;
+}
+
+#[tokio::test]
+async fn neon_original_requires_the_matching_pull_head_identity_and_model() {
+    use crate::gate::policy::VerifiedReviews;
+    let mut r = Box::pin(Rig::new()).await;
+    reviewers(&r, "high").await;
+    trust_reviewers(&mut r);
+    let seq = neon(&r, Verdict::Clean).await;
+    for (repo, pr, head, reviewer, expected) in [
+        ("alpha", 7, &r.head, "r3", true),
+        ("alpha", 8, &r.head, "r3", false),
+        ("alpha", 7, &r.fx.repos.base, "r3", false),
+        ("alpha", 7, &r.head, "r2", false),
+        ("beta", 7, &r.head, "r3", false),
+    ] {
+        let proof = VerifiedReviews::read(
+            &r.lander,
+            &r.s,
+            repo,
+            pr,
+            head,
+            [(seq, reviewer)].into_iter(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(proof.is_some(), expected);
+    }
+    for (role, model) in [
+        (SeatRole::Implementor, MODEL),
+        (SeatRole::Reviewer, "gemini-4-carbon"),
+    ] {
+        let mut note = review_note(&r, ("r3", MODEL), Family::Gemini, Verdict::Clean, model);
+        note.receipt_identity = Some((role, "gemini".into(), model.into()));
+        let seq = r.seat.send(&note).await.unwrap().seq;
+        assert!(
+            VerifiedReviews::read(
+                &r.lander,
+                &r.s,
+                "alpha",
+                7,
+                &r.head,
+                [(seq, "r3")].into_iter()
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn neon_unsigned_original_with_matching_live_reviewer_is_refused() {
+    let mut r = Box::pin(Rig::new()).await;
+    trust_reviewers(&mut r);
+    let hub = crate::live_tests::hub().unwrap();
+    r.b = crate::live_tests::bus(&hub).await;
+    r.lander = Bus::connect_url(&hub.url, None).await.unwrap();
+    assert!(r.b.nkey_public().is_none());
+    reviewers(&r, "high").await;
+    crate::authors::record(&r.b, "alpha", 7, [7], [Family::Gpt])
+        .await
+        .unwrap();
+    let note = review_note(
+        &r,
+        ("r3", MODEL),
+        Family::Gemini,
+        Verdict::Clean,
+        "unsigned",
+    );
+    r.b.send(&note).await.unwrap();
+    let read = report(&r).await;
+    assert!(read.lines[1].record.contains("Sol"), "{}", read.text());
+}
+
+#[tokio::test]
+async fn neon_routed_copy_cannot_claim_an_unrelated_approved_sequence() {
+    let mut r = Rig::new().await;
+    reviewers(&r, "high").await;
+    let seq = review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "different review").await;
+    let copy = review_note(&r, ("r3", MODEL), Family::Gemini, Verdict::Clean, "copy");
+    r.b.send_with_id(&copy, &format!("coord-routing-{seq}"))
+        .await
+        .unwrap();
+    trust_reviewers(&mut r);
+    review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "final").await;
+    let read = report(&r).await;
+    assert_eq!(read.lines[1].status, Status::Missing, "{}", read.text());
+    assert!(read.lines[1].record.contains("Sol"), "{}", read.text());
+}
+
+#[tokio::test]
+async fn neon_dispatch_rechecks_reviewer_bindings_and_contributors() {
+    use crate::land::check::dispatch_fixture::{
+        AFTER_DISPATCH_READS, AFTER_REVIEW_CHECKS, AFTER_START_PUSH, REVIEW_GUARD_COMPLETE,
+    };
+    for (point, change) in [
+        (&AFTER_REVIEW_CHECKS, "global hold"),
+        (&AFTER_REVIEW_CHECKS, "mode"),
+        (&AFTER_REVIEW_CHECKS, "hold"),
+        (&AFTER_REVIEW_CHECKS, "findings"),
+        (&REVIEW_GUARD_COMPLETE, "thread"),
+        (&REVIEW_GUARD_COMPLETE, "label"),
+        (&REVIEW_GUARD_COMPLETE, "neon role"),
+        (&REVIEW_GUARD_COMPLETE, "effort"),
+        (&REVIEW_GUARD_COMPLETE, "sol role"),
+        (&REVIEW_GUARD_COMPLETE, ASTRA.0),
+        (&REVIEW_GUARD_COMPLETE, "runtime"),
+        (&REVIEW_GUARD_COMPLETE, "findings"),
+        (&REVIEW_GUARD_COMPLETE, "global hold"),
+        (&REVIEW_GUARD_COMPLETE, "hold"),
+        (&REVIEW_GUARD_COMPLETE, "mode"),
+        (&REVIEW_GUARD_COMPLETE, "verdict"),
+        (&REVIEW_GUARD_COMPLETE, "recipe"),
+        (&REVIEW_GUARD_COMPLETE, "r3"),
+        (&AFTER_START_PUSH, "controller host"),
+        (&AFTER_START_PUSH, "verdict"),
+        (&AFTER_START_PUSH, "thread"),
+        (&AFTER_DISPATCH_READS, "hold"),
+        (&AFTER_DISPATCH_READS, "label"),
+        (&AFTER_DISPATCH_READS, "mode"),
+        (&AFTER_DISPATCH_READS, "neon role"),
+        (&AFTER_DISPATCH_READS, "verdict"),
+        (&AFTER_DISPATCH_READS, "thread"),
+        (&AFTER_DISPATCH_READS, "r3"),
+    ] {
+        Box::pin(review_change(point, change)).await;
+    }
+}
+
+#[tokio::test]
+async fn final_dispatch_keeps_the_selected_review_and_builds_current() {
+    use crate::land::check::dispatch_fixture::AFTER_REVIEW_CHECKS;
+    for change in [
+        "unchanged",
+        "unchanged final",
+        "head",
+        "macos",
+        "handoff",
+        "run handoff",
+        "runtime",
+        "neon role",
+        "r3",
+        "sol role",
+        "effort",
+        ASTRA.0,
+        "verdict",
+        "rewrite",
+        "recipe",
+        "label",
+        "thread",
+        "unrelated",
+    ] {
+        Box::pin(review_change(&AFTER_REVIEW_CHECKS, change)).await;
+    }
+}
+
+#[tokio::test]
+async fn lease_refresh_cannot_outlive_its_review_evidence() {
+    use crate::land::check::dispatch_fixture::BEFORE_REVIEW_LEASE_REFRESH;
+    for change in [
+        "unchanged",
+        "unrelated",
+        "unchanged standard",
+        "reclassified",
+        "neon role",
+        "r3",
+        "effort",
+        "rewrite",
+        "recipe",
+        "label",
+        "thread",
+        "mode",
+        "hold",
+        "findings",
+    ] {
+        Box::pin(review_change(&BEFORE_REVIEW_LEASE_REFRESH, change)).await;
+    }
+}
+
+#[tokio::test]
+async fn final_dispatch_rejudges_hosted_checks_and_path_relaxation() {
+    use crate::land::check::dispatch_fixture::BEFORE_REVIEW_LEASE_REFRESH;
+    for change in [
+        "hosted pass",
+        "hosted failed",
+        "hosted missing",
+        "hosted optional",
+        "hosted outside",
+        "hosted prerequisite",
+        "hosted advisory",
+        "hosted skipped",
+    ] {
+        Box::pin(review_change(&BEFORE_REVIEW_LEASE_REFRESH, change)).await;
+    }
+}
+
+#[tokio::test]
+async fn final_dispatch_pins_the_shared_mac_origin_and_verdict() {
+    use crate::land::check::dispatch_fixture::BEFORE_REVIEW_LEASE_REFRESH;
+    for change in [
+        "shared pass",
+        "shared rewrite",
+        "shared handoff",
+        "shared origin",
+    ] {
+        Box::pin(review_change(&BEFORE_REVIEW_LEASE_REFRESH, change)).await;
+    }
+}
+
+async fn review_change(
+    point: &'static tokio::task::LocalKey<std::sync::Arc<tokio::sync::Barrier>>,
+    change: &str,
+) {
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+    // Keep setup, mutation and read-back futures off the service poll stack.
+    // Only the barrier and the suspended round span the change.
+    let r = Box::pin(prepare_review(change)).await;
+    let barrier = Arc::new(Barrier::new(2));
+    let mut pass = Box::pin(point.scope(barrier.clone(), r.round()));
+    tokio::select! {
+        _ = &mut pass => panic!("missed dispatch: {:?}", Box::pin(r.records()).await),
+        _ = barrier.wait() => {}
+    }
+    Box::pin(change_evidence(&r, change)).await;
+    tokio::join!(barrier.wait(), pass);
+    Box::pin(check_dispatch(&r, change)).await;
+}
+
+const BUILD: &str = "20261215-101010-abc123";
+
+fn mac_verdict(r: &Rig, change: &str) -> (u64, &'static str, String) {
+    let (origin, platform) = if change.starts_with("shared ") {
+        (8, "mac")
+    } else {
+        (7, "macos")
+    };
+    let key = verdict_key("alpha", origin, platform, &r.head, &r.fx.repos.base, r.rev);
+    (origin, platform, key)
+}
+
+async fn shared_dispatch(r: &Rig, pr: u64) {
+    use sha2::{Digest, Sha256};
+    let pair = Sha256::digest(format!(
+        "alpha {} {} r{} macos",
+        r.head, r.fx.repos.base, r.rev
+    ));
+    let intent = json!({
+        "asked": {"head": r.head, "main": r.fx.repos.base, "recipe": r.rev,
+                  "id": BUILD, "builder": "builder", "asks": 1},
+        "sent": true, "repo": "alpha", "pr": pr, "name": "mac"
+    });
+    r.b.state_put(
+        &format!("gate.build.{}", hex::encode(&pair[..16])),
+        &intent.to_string(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn prepare_review(change: &str) -> Box<Rig> {
+    let mut r = Box::pin(Rig::new()).await;
+    if matches!(change, "unchanged standard" | "reclassified") {
+        r.b.state_put(&crate::authors::key("alpha", 7), "task 42\nfamily gpt\n")
+            .await
+            .unwrap();
+        r.fx.fake
+            .set(|s| s.set_labels(42, &["complexity:standard"]));
+        r.review(&r.head, SOL).await;
+    } else if matches!(change, "effort" | "sol role" | "unchanged final") || change == ASTRA.0 {
+        r.receipt(&r.head).await;
+    } else {
+        approved_first(&mut r).await;
+    }
+    let shared = change.starts_with("shared ");
+    let (origin, _, mac) = mac_verdict(&r, change);
+    if shared {
+        Box::pin(shared_dispatch(&r, origin)).await;
+    }
+    if shared
+        || matches!(
+            change,
+            "unchanged" | "unchanged final" | "macos" | "handoff" | "run handoff"
+        )
+    {
+        r.s.gates
+            .get_mut("alpha")
+            .unwrap()
+            .verdicts
+            .push("macos".into());
+        r.b.verdict_put(
+            &mac,
+            &format!(
+                "{} {} pass {BUILD} builder r{}",
+                r.head, r.fx.repos.base, r.rev
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    if change.starts_with("hosted ") {
+        use hgl_ai_config::github::HostedChecks;
+        let gate = r.s.gates.get_mut("alpha").unwrap();
+        gate.hosted = HostedChecks::Required;
+        gate.checks = vec!["build".into()];
+        gate.relax_required = vec!["lint".into()];
+        gate.relax_optional = vec!["^slow$".into()];
+        let path = "^b[.]txt$".to_owned();
+        gate.relax_paths = vec![if change == "hosted outside" {
+            "^docs/".into()
+        } else {
+            path.clone()
+        }];
+        if matches!(change, "hosted advisory" | "hosted skipped") {
+            gate.hosted = HostedChecks::Advisory;
+            if change == "hosted skipped" {
+                gate.verdicts_skip_paths = vec![path];
+            }
+        }
+        r.fx.fake.set(|s| {
+            s.statuses.insert(
+                r.head.clone(),
+                vec![
+                    json!({"id":1,"context":"build","status":"success"}),
+                    json!({"id":2,"context":"lint","status":"success"}),
+                ],
+            );
+        });
+    }
+    r.ask().await;
+    Box::new(r)
+}
+
+async fn change_evidence(r: &Rig, change: &str) {
+    let (origin, platform, mac) = mac_verdict(r, change);
+    if change.starts_with("hosted ") {
+        r.fx.fake.set(|s| {
+            let statuses = s.statuses.get_mut(&r.head).unwrap();
+            match change {
+                "hosted pass" => {}
+                "hosted failed" | "hosted advisory" => statuses[0]["status"] = "failure".into(),
+                "hosted missing" => {
+                    statuses.remove(0);
+                }
+                "hosted skipped" => {
+                    statuses.pop();
+                }
+                _ => {
+                    if change == "hosted prerequisite" {
+                        statuses.pop();
+                    }
+                    statuses.push(json!({"id":3,"context":"slow","status":"pending"}));
+                }
+            }
+        });
+    } else if matches!(
+        change,
+        "unchanged" | "unchanged final" | "unchanged standard" | "shared pass"
+    ) {
+        // Control with the same dispatch pause.
+    } else if matches!(change, "shared rewrite" | "shared origin") {
+        let old = r.b.verdict_get(&mac).await.unwrap().unwrap().value;
+        if change == "shared origin" {
+            let other = verdict_key("alpha", 9, platform, &r.head, &r.fx.repos.base, r.rev);
+            r.b.verdict_put(&other, &old).await.unwrap();
+            Box::pin(shared_dispatch(r, 9)).await;
+        } else {
+            r.b.verdict_put(&mac, &old).await.unwrap();
+        }
+    } else if change == "reclassified" {
+        r.fx.fake.set(|s| s.set_labels(42, &["complexity:complex"]));
+    } else if change == "head" {
+        r.fx.repos.push_to_pull(7);
+    } else if change == "macos" {
+        r.b.verdict_put(&mac, &format!("{} {} fail", r.head, r.fx.repos.base))
+            .await
+            .unwrap();
+    } else if matches!(change, "handoff" | "run handoff" | "shared handoff") {
+        use hgl_ai_proto::build::{BUILD_VERSION, move_key, reply_seat, run_key};
+        let movement = json!({
+            "through": 1, "from": "builder", "to": "replacement",
+            "job": {
+                "v": BUILD_VERSION, "id": BUILD, "repo": "alpha", "issue": origin,
+                "head": r.head, "base": r.fx.repos.base, "recipe_rev": r.rev, "verdict": platform,
+                "reply_to": reply_seat(BUILD).unwrap(), "requester": "controller"
+            }
+        });
+        if change == "run handoff" {
+            r.b.build_put(
+                &run_key(BUILD),
+                &serde_json::to_vec(&json!({"handoff": movement})).unwrap(),
+            )
+            .await
+            .unwrap();
+        } else {
+            r.b.state_put(&move_key(BUILD), &movement.to_string())
+                .await
+                .unwrap();
+        }
+        assert!(r.lander.build_movement(BUILD).await.unwrap().is_some());
+    } else if change == "unrelated" {
+        r.b.state_put("unrelated", "updated").await.unwrap();
+        let host = r.b.hosts().await.unwrap().pop().unwrap();
+        r.b.host_put(&host).await.unwrap();
+    } else if change == "rewrite" {
+        r.verdict(&r.fx.repos.base, "fail").await;
+        r.verdict(&r.fx.repos.base, "pass").await;
+    } else if change == "findings" {
+        review_round(r, ASTRA, Family::Gpt, Verdict::Findings, "later finding").await;
+    } else if change == "global hold" {
+        r.b.state_put("hold", "2100-01-01T00:00:00Z").await.unwrap();
+    } else if change == "controller host" {
+        let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+        let mut controller = host.seats[0].clone();
+        controller.seat = r.s.controller.clone();
+        host.seats.push(controller);
+        r.b.host_put(&host).await.unwrap();
+    } else if change == "recipe" {
+        let (_, revision) = hgl_ai_build::store::recipe_put(
+            &r.b,
+            "repo = 'alpha'\n[[step]]\nname = 'changed'\nrun = 'true'\n",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_ne!(revision, r.rev);
+    } else if change == "verdict" {
+        r.verdict(&r.fx.repos.base, "fail").await;
+    } else if change == "thread" {
+        r.fx.fake.thread(7, "r5");
+    } else if change == "hold" {
+        r.hold_dispatch_for(&r.s.controller).await;
+    } else if change == "label" {
+        r.fx.fake.set(|s| s.set_labels(7, &["hold"]));
+    } else if change == "mode" {
+        r.b.state_put("mode", "drain").await.unwrap();
+    } else if change == "effort" || change == "runtime" {
+        let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+        if change == "effort" {
+            host.seats[1].effort = Some("low".into());
+        } else {
+            host.seats[0].runtime = hgl_ai_proto::Runtime::Codex;
+        }
+        r.b.host_put(&host).await.unwrap();
+    } else if matches!(change, "neon role" | "sol role") {
+        let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+        host.seats[0].role = SeatRole::Implementor;
+        r.b.host_put(&host).await.unwrap();
+    } else {
+        // A coordinator round can add a reviewer to the task ledger
+        // without a new note or any change to the author families.
+        let tree = serde_json::from_value(json!({
+            "host":"lab1", "seat":change, "task":{"repo":"alpha","issue":7},
+            "path":"fixture", "families":["gpt"], "created_at":"20261201T000000Z"
+        }))
+        .unwrap();
+        let coord = Bus::connect_with(r.b.url(), hgl_ai_bus::parse_credential(&r.coord).unwrap())
+            .await
+            .unwrap();
+        crate::authors::record_round(&coord, &[], &[tree])
+            .await
+            .unwrap();
+    }
+}
+
+async fn check_dispatch(r: &Rig, change: &str) {
+    if matches!(
+        change,
+        "unchanged"
+            | "unchanged final"
+            | "unchanged standard"
+            | "unrelated"
+            | "hosted pass"
+            | "hosted optional"
+            | "hosted advisory"
+            | "shared pass"
+    ) {
+        Box::pin(r.round()).await;
+        Box::pin(r.assert_once()).await;
+        return;
+    }
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base, "{change}");
+    assert_eq!(r.fx.repos.mirror_main(), r.fx.repos.base);
+    assert_eq!(r.fx.fake.merged(7), None);
+    assert!(logged(&r.b, 7).await.is_empty());
+    assert_eq!(r.records().await[0]["state"], "waiting");
+    assert!(r.fx.repos.staged(7).is_some());
+    assert_eq!(r.fx.repos.landings(), 0);
+    assert!(
+        r.b.read_page(&[Seat::broadcast()], 1, 100)
+            .await
+            .unwrap()
+            .0
+            .iter()
+            .all(|m| m.note.kind != NoteKind::Landed)
+    );
+}
+
+#[tokio::test]
+async fn neon_findings_require_a_new_clean_first_review() {
+    let mut r = Rig::new().await;
+    approved_first(&mut r).await;
+    assert_eq!(report(&r).await.lines[1].status, Status::Holds);
+    neon(&r, Verdict::Findings).await;
+    review_round(&r, ASTRA, Family::Gpt, Verdict::Clean, "final").await;
+    let read = report(&r).await;
+    assert_eq!(read.lines[1].status, Status::Missing, "{}", read.text());
+    assert_eq!(read.lines[3].status, Status::Fails);
+    assert!(read.lines[3].record.contains("r3"));
+    review_round(
+        &r,
+        ("r3", MODEL),
+        Family::Gemini,
+        Verdict::Clean,
+        "finding resolved",
+    )
+    .await;
+    let read = report(&r).await;
+    assert_eq!(read.lines[1].status, Status::Holds, "{}", read.text());
+    assert_eq!(read.lines[3].status, Status::Holds);
+    r.ask().await;
+    r.round().await;
+    r.assert_once().await;
+}
+
+#[tokio::test]
+async fn neon_approval_does_not_clear_later_astra_findings() {
+    let mut r = Rig::new().await;
+    approved_first(&mut r).await;
+    review_round(&r, ASTRA, Family::Gpt, Verdict::Findings, "regressions").await;
+    let read = report(&r).await;
+    assert_eq!(read.lines[3].status, Status::Fails, "{}", read.text());
+    assert!(read.lines[3].record.contains(ASTRA.0));
+    r.ask().await;
+    r.round().await;
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    assert!(r.fx.repos.staged(7).is_none());
+}
+
+#[tokio::test]
+async fn neon_still_requires_protection_and_no_hold_or_conflict() {
+    let mut r = Rig::new().await;
+    approved_first(&mut r).await;
+    r.verdict(&r.fx.repos.base, "fail").await;
+    r.fx.fake.set(|s| s.set_labels(7, &["hold"]));
+    let read = report(&r).await;
+    assert_eq!(read.lines[1].status, Status::Holds, "{}", read.text());
+    assert_ne!(read.lines[4].status, Status::Holds);
+    assert_ne!(read.lines[6].status, Status::Holds);
+    r.ask().await;
+    r.round().await;
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    r.fx.fake.set(|s| s.set_labels(7, &[]));
+    let repos = &r.fx.repos;
+    let conflict = repos.pull(9, "b.txt");
+    git(
+        &repos.work,
+        &[
+            "push",
+            "-q",
+            repos.forge.to_str().unwrap(),
+            "HEAD:refs/heads/main",
+        ],
+    );
+    r.verdict(&conflict, "pass").await;
+    let read = report(&r).await;
+    assert_eq!(read.lines[1].status, Status::Holds, "{}", read.text());
+    assert_eq!(read.lines[5].status, Status::Fails, "{}", read.text());
+    r.round().await;
+    assert_eq!(repos.main(), conflict);
+    assert!(repos.staged(7).is_none());
+}
+
+#[tokio::test]
+async fn complex_sol_fallback_requires_verified_effort_on_the_actual_final() {
+    let r = Box::pin(Rig::new()).await;
+    r.review(&r.head, SOL).await;
+    r.ask().await;
+    let mut final_note = review_note(&r, ASTRA, Family::Gpt, Verdict::Clean, "effort");
+    for effort in [None, Some("low")] {
+        final_note.receipt_effort = effort.map(str::to_owned);
+        r.b.send(&final_note).await.unwrap();
+        assert!(report(&r).await.lines[1].record.contains("Astra final"));
+    }
+    final_note.receipt_effort = Some("high".into());
+    r.seat.send(&final_note).await.unwrap();
+    assert!(report(&r).await.lines[1].record.contains("Astra final"));
+    r.review(&r.head, ASTRA).await;
+    let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+    host.seats[1].effort = Some("low".into());
+    r.b.host_put(&host).await.unwrap();
+    assert!(report(&r).await.lines[1].record.contains("Astra final"));
+    host.seats[1].effort = Some("high".into());
+    r.b.host_put(&host).await.unwrap();
+    r.round().await;
+    r.assert_once().await;
+}

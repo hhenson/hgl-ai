@@ -5,6 +5,9 @@
 //! fails the test.
 
 mod common;
+#[cfg(feature = "integration-tests")]
+#[path = "common/vitest.rs"]
+mod vitest;
 
 use std::sync::Arc;
 
@@ -288,10 +291,93 @@ async fn the_hub_takes_the_consoles_pages_and_the_viewer_credential_works() {
     );
 }
 
+/// Publish sleep, then wake the reservation before the next aggregate scan.
+/// Both the HTTP response and the pinned viewer use this same disposable hub.
+#[cfg(feature = "integration-tests")]
+async fn overlapping_bridge(admin: &hgl_ai_bus::Bus, host: &str) -> u64 {
+    use hgl_ai_bus::power::{Presence, ServiceRecord};
+    use hgl_ai_proto::{HostRecord, Power};
+    let bridge = |stamp: &str| -> HostRecord {
+        serde_json::from_value(serde_json::json!({
+            "host": host, "bridge": {"id":"a", "pid":1, "upgrading":false},
+            "seats": [], "memcap_gb": 8, "work_root_free_gb": 100, "updated_at": stamp
+        }))
+        .unwrap()
+    };
+    let mut presence = Presence {
+        member: ServiceRecord::Bridge(Box::new(bridge("20261207T095003Z"))),
+        claims: vec![],
+        grace_secs: 2700,
+        power: Power::Sleeping {
+            since: 100,
+            grace_until: 2800,
+        },
+        released: false,
+        jobs: vec![],
+        recovery: None,
+    };
+    let rev = admin
+        .power_save("power.mobile", &presence, 0)
+        .await
+        .unwrap();
+    let entry = admin.power_entries().await.unwrap().pop().unwrap();
+    let mut aggregate = serde_json::json!([entry.advertised(entry.written)]);
+    aggregate[0]["bridge"]["power_observation"] =
+        serde_json::json!(entry.observation(entry.written));
+    admin
+        .state_put("power", &aggregate.to_string())
+        .await
+        .unwrap();
+    admin.host_put(&bridge("20261207T095002Z")).await.unwrap();
+    presence.member = ServiceRecord::Bridge(Box::new(bridge("20261207T095001Z")));
+    presence.power = Power::Awake;
+    admin
+        .power_save("power.mobile", &presence, rev)
+        .await
+        .unwrap()
+}
+
+#[cfg(feature = "integration-tests")]
+fn replay_bridge_snapshot(hub: &Hub, snapshot: &Value) {
+    let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("web")
+        .canonicalize()
+        .unwrap();
+    let vitest = web.join("node_modules/.bin/vitest");
+    if !vitest.is_file() {
+        eprintln!("skipped pinned viewer: run npm ci in the web checkout");
+        return;
+    }
+    let hgl_ai_bus::Credential::Nkey { seed, .. } = &hub.creds["viewer"] else {
+        unreachable!()
+    };
+    let (_scratch, dir, config) = vitest::prepare_vitest_scratch(&web);
+    let out = std::process::Command::new(vitest)
+        .args(["run", "--config"])
+        .arg(config)
+        .arg(web.join("src/bridge.live.test.ts"))
+        .current_dir(dir)
+        .env(
+            "HGL_AI_LIVE_WS",
+            format!("ws://127.0.0.1:{}", hub.ws_port.unwrap()),
+        )
+        .env("HGL_AI_LIVE_SEED", seed)
+        .env("HGL_AI_LIVE_SNAPSHOT", snapshot.to_string())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+}
+
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn telemetry_builders_reads_bus_builders_and_build_records() {
     use axum::{Json, Router, extract::Path, http::HeaderMap, routing::get};
+    use hgl_ai_bus::power::{PowerEvent, Presence, ServiceRecord};
     use hgl_ai_config::forge::{Forge, ForgeProfile, ForgeProvider};
     use hgl_ai_proto::build::{
         BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, Platform, StepStatus, StepSummary,
@@ -474,7 +560,8 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
         "log_dir": "",
         "steps": [{"name": "test", "status": "running"}]
     });
-    admin
+    let wake = overlapping_bridge(&admin, &s_new.host).await;
+    let foreground_revision = admin
         .build_put(
             "run.20261207-180002-bbbbbb",
             &serde_json::to_vec(&legacy_running).unwrap(),
@@ -611,6 +698,13 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
     let builders = v["builders"].as_array().unwrap();
     assert_eq!(builders.len(), 3);
     assert_eq!(builders[0]["label"], "linux192");
+    assert_eq!(builders[0]["power_observation"]["source"], "hosts");
+    assert!(
+        builders[0]["power_observation"]["revision"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     assert_eq!(builders[0]["state"], "active");
     assert_eq!(builders[0]["busy"], 1);
     assert_eq!(builders[0]["slots"], 7);
@@ -636,7 +730,46 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
 
     assert_eq!(builders[2]["label"], "win1");
     assert_eq!(builders[2]["state"], "unreachable");
+    assert_eq!(builders[0]["running"][1]["builder_job"], false);
+    assert_eq!(builders[0]["running"][1]["status"], "running");
+    assert_eq!(builders[0]["running"][1]["revision"], foreground_revision);
+    replay_bridge_snapshot(&hub, &v);
+    let bridge = &v["bridge_power"][hgl_ai_proto::bridge_key(&s_new.host, "a")];
+    assert_eq!(bridge["power_observation"]["source"], "hosts");
+    assert_eq!(bridge["alternate"]["power_observation"]["source"], "power");
+    assert_eq!(bridge["alternate"]["power_observation"]["revision"], wake);
 
+    // An older reservation can coexist with a direct heartbeat for the same lane.
+    // Each advertisement must carry the observation that supplied its power.
+    let direct = builders[0]["power_observation"].clone();
+    let lease = admin
+        .lock_acquire("builder.linux192", "fixture")
+        .await
+        .unwrap();
+    let mut older = builder("linux192", Platform::Linux, 1, 7, true);
+    older.updated_at = "20261207T175959Z".into();
+    let presence = Presence {
+        member: ServiceRecord::Builder(Box::new(older)),
+        claims: vec![lease.claim()],
+        grace_secs: 2700,
+        power: Default::default(),
+        released: false,
+        jobs: vec![],
+        recovery: None,
+    };
+    for event in [PowerEvent::Heartbeat, PowerEvent::Sleep] {
+        admin
+            .power_event("fixture", presence.clone(), event)
+            .await
+            .unwrap();
+    }
+    let reservation = admin
+        .power_entries()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.key == "power.fixture")
+        .unwrap();
     let mut reconciled = s_new;
     reconciled.status = BuildStatus::Stopped;
     reconciled.reason = Some("owner restarted".into());
@@ -653,4 +786,35 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
     let running = v["builders"][0]["running"].as_array().unwrap();
     assert_eq!(running.len(), 1);
     assert_eq!(running[0]["id"], legacy_running["id"]);
+    let rows = v["builders"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["label"], "linux192");
+    assert_eq!(rows[0]["power"], "awake");
+    assert_eq!(rows[0]["power_observation"], direct);
+    assert_eq!(rows[1]["label"], "linux192");
+    assert_eq!(rows[1]["power"], "sleeping");
+    assert_eq!(
+        rows[1]["power_observation"],
+        serde_json::json!(reservation.observation(reservation.written))
+    );
+    assert_eq!(running[0]["status"], "running");
+    assert_eq!(rows[1]["running"], serde_json::json!([]));
+
+    // A tied heartbeat stamp favors the reservation. Only its row carries
+    // the job, with the same run revision underneath the pause.
+    let mut tied = builder("linux192", Platform::Linux, 1, 7, true);
+    tied.updated_at = "20261207T175959Z".into();
+    admin.builder_put(&tied).await.unwrap();
+    let resp = b.get("/api/telemetry/builders").await;
+    assert_eq!(resp.status(), 200);
+    let tied: Value = resp.json().await.unwrap();
+    let rows = tied["builders"].as_array().unwrap();
+    assert_eq!(rows[0]["power_observation"]["source"], "hosts");
+    assert_eq!(rows[0]["running"], serde_json::json!([]));
+    assert_eq!(
+        rows[1]["power_observation"],
+        v["builders"][1]["power_observation"]
+    );
+    assert_eq!(rows[1]["running"][0]["status"], "paused");
+    assert_eq!(rows[1]["running"][0]["revision"], running[0]["revision"]);
 }

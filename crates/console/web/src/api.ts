@@ -317,6 +317,8 @@ export function triggerSchedule(csrf: string, name: string) {
 
 export interface RunningBuildInfo {
   id: string;
+  revision?: number | null;
+  builder_job?: boolean;
   repo: string;
   issue: number | null;
   pr: number | null;
@@ -333,6 +335,10 @@ export interface RunningBuildInfo {
   total_steps: number | null;
 }
 
+export type PowerObservation =
+  | { source: "hosts"; revision: number }
+  | { source: "power"; revision: number; effective_at: number };
+
 export interface BuilderTelemetry {
   label: string;
   platform: string;
@@ -346,6 +352,7 @@ export interface BuilderTelemetry {
   remote_boot?: { at: string; previous_at?: string };
   restart_window?: { starts_at: string; ends_at: string };
   power: string;
+  power_observation?: PowerObservation | null;
   busy: number;
   slots: number;
   queue_depth: number;
@@ -355,9 +362,19 @@ export interface BuilderTelemetry {
   running: RunningBuildInfo[];
 }
 
+interface BridgePower {
+  host: string;
+  power: string;
+  updated_at: string;
+  power_observation?: PowerObservation | null;
+}
+
 export interface BuildersSnapshot {
   builders: BuilderTelemetry[];
+  bridge_power?: Record<string, BridgePower & { alternate?: BridgePower }>;
   queued: RunningBuildInfo[];
+  /** Expired run revisions with the job identity needed before watch catch-up. */
+  stale_runs?: RunningBuildInfo[];
 }
 
 export const getBuildersTelemetry = () => request<BuildersSnapshot>("/api/telemetry/builders");

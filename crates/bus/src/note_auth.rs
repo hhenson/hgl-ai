@@ -150,6 +150,13 @@ impl Intake {
         self.coord.as_ref()
     }
 
+    pub(super) fn permits_sender(&self, repo: &str, sender: &Seat) -> Option<bool> {
+        self.restricted.as_ref().map(|policy| {
+            policy.seats.contains_key(sender)
+                && policy.repos.iter().any(|r| r.eq_ignore_ascii_case(repo))
+        })
+    }
+
     pub(super) fn set_coord(&mut self, coord: Seat) {
         if self.restricted.is_none() {
             self.coord = Some(coord);
@@ -253,6 +260,7 @@ mod tests {
     #[test]
     fn reviewer_provenance_requires_a_configured_signer_even_on_forwarding() {
         let mut cfg = Config::new("test");
+        cfg.github.repos = vec!["alpha".into()];
         let reviewer = Seat::new("r1").unwrap();
         let coord = Seat::new(&cfg.github.coord_seat).unwrap();
         let key = KeyPair::new_user();
@@ -266,6 +274,13 @@ mod tests {
             ..Default::default()
         });
         let intake = Intake::new(&cfg).unwrap();
+        assert_eq!(Intake::default().permits_sender("alpha", &reviewer), None);
+        assert_eq!(intake.permits_sender("alpha", &reviewer), Some(true));
+        assert_eq!(intake.permits_sender("other", &reviewer), Some(false));
+        assert_eq!(
+            intake.permits_sender("alpha", &Seat::new("r2").unwrap()),
+            Some(false)
+        );
         let mut note = Note::new(reviewer, cfg.controller().unwrap(), Kind::Receipt, "review");
         note.head = Some("a".repeat(40));
         note.receipt_identity = Some((

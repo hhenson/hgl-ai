@@ -192,7 +192,30 @@ pub struct PowerEntry {
     pub written: i64,
 }
 
+/// The write behind a public advertisement. The two buckets have independent
+/// revisions. An awake reservation can become presumed asleep without a write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "lowercase")]
+pub enum PowerObservation {
+    Hosts { revision: u64 },
+    Power { revision: u64, effective_at: i64 },
+}
+
 impl PowerEntry {
+    pub fn observation(&self, now: i64) -> PowerObservation {
+        // Record the effective transition, not the time another member caused
+        // the coordinator to republish the aggregate.
+        let presumed = self.presence.power.awake() && !self.effective(now).awake();
+        PowerObservation::Power {
+            revision: self.revision,
+            effective_at: if presumed {
+                self.written.saturating_add(HOSTS_TTL.as_secs() as i64)
+            } else {
+                self.written
+            },
+        }
+    }
+
     pub fn effective(&self, now: i64) -> Power {
         self.presence.effective(self.written, now)
     }

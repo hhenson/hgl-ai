@@ -15,6 +15,24 @@ use hgl_ai_proto::{
 
 pub mod reoffer;
 
+// Keep the public ServiceRecord wire shape. Only the projected member carries
+// provenance, never the private presence or its claims.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Advertisement {
+    Bridge {
+        #[serde(flatten)]
+        record: Box<hgl_ai_proto::HostRecord>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        power_observation: Option<hgl_ai_bus::power::PowerObservation>,
+    },
+    Builder {
+        #[serde(flatten)]
+        record: Box<BuilderRecord>,
+        power_observation: hgl_ai_bus::power::PowerObservation,
+    },
+}
+
 pub async fn run(bus: &Bus, settings: &Settings, hub: Option<(&str, bool)>) {
     loop {
         let unit = hgl_ai_bus::upgrade::work().unit().await;
@@ -51,7 +69,10 @@ pub async fn reconcile(bus: &Bus, settings: &Settings, now: i64) -> Result<()> {
     for node in bus.main_nodes().await? {
         bus.main_check(&node.host, now).await?;
         if node.last_seen().is_some() {
-            projection.push(ServiceRecord::Bridge(Box::new(node.record())));
+            projection.push(Advertisement::Bridge {
+                record: Box::new(node.record()),
+                power_observation: None,
+            });
         }
         if let Some(alarm) = node.alerts.first()
             && let Err(e) = report_main(bus, settings, &node.host, alarm).await
@@ -76,7 +97,17 @@ pub async fn reconcile(bus: &Bus, settings: &Settings, now: i64) -> Result<()> {
             }
         }
         if !entry.presence.released {
-            projection.push(entry.advertised(now));
+            let power_observation = entry.observation(now);
+            projection.push(match entry.advertised(now) {
+                ServiceRecord::Bridge(record) => Advertisement::Bridge {
+                    record,
+                    power_observation: Some(power_observation),
+                },
+                ServiceRecord::Builder(record) => Advertisement::Builder {
+                    record,
+                    power_observation,
+                },
+            });
         }
     }
     let text = if projection.is_empty() {
