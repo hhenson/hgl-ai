@@ -3053,20 +3053,33 @@ pub(crate) async fn stale_answer(
         bus: Some(bus),
         repo,
     };
-    let turns = Box::pin(reviewers.requests(
+    let finding = if *gate == CarGate::Failed(GateFailure::Findings) {
+        let Some(seq) = Box::pin(crate::gate::receipts(bus, s, repo, car.pr))
+            .await?
+            .into_iter()
+            .filter(|r| {
+                r.receipt.head == car.head && r.receipt.verdict == hgl_ai_proto::Verdict::Findings
+            })
+            .map(|r| r.source_seq)
+            .max()
+        else {
+            return Ok(false);
+        };
+        seq
+    } else {
+        0
+    };
+    let turns = Box::pin(reviewers.requests_after(
         bus,
-        car.pr,
-        &car.head,
+        (car.pr, &car.head),
         &authors.seats,
         forge,
         &mut Some(main.into()),
+        finding,
     ))
     .await?;
-    if *gate == CarGate::Failed(GateFailure::Findings) {
-        if !turns
-            .resolved_findings(bus, s, repo, car.pr, &car.head)
-            .await?
-        {
+    if finding != 0 {
+        if turns.objection {
             return Ok(false);
         }
         // An expired clean may expose an older objection. Keep the car

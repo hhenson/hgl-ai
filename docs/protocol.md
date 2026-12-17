@@ -1607,7 +1607,9 @@ set it, a merge-only request has none, and no other kind may carry it.
 Only a verified earlier assignment and signed checkout establish
 `earlier_scope`. Without a match on main and delta predecessor the reviewer
 reads the whole assigned diff. A later verified clean resolves earlier
-findings even when a subsequent main advance requires review renewal.
+findings only when its reviewed main or omitted delta base is on actual
+main. That resolution survives a main advance requiring review renewal.
+An off-main reply cannot clear a finding or undo a prior resolution.
 If the live reviewer binding changes, schedule a replacement without
 reopening resolved findings. Landing still requires current proof.
 Independent direct originals can cover the revision. The train names

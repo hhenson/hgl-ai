@@ -8700,6 +8700,7 @@ async fn renew_assigned_turn(legacy: bool) {
     let head = "b".repeat(40);
     let main = "a".repeat(40);
     fx.api.set(|r| {
+        r.commit(&"c".repeat(40), &main);
         r.main.clone_from(&main);
         r.pull(7, &head);
     });

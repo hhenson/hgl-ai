@@ -215,13 +215,20 @@ enum Purpose<'a> {
     PriorScope,
 }
 
+struct Completion {
+    assignment: Option<u64>,
+    // Full reviews name the main they reviewed. A delta omits its base
+    // and cannot resolve a finding until that base is on actual main.
+    revision: String,
+}
+
 #[derive(Default)]
 struct Verification {
     // Scheduling can renew a completed review that lost its live binding.
     // Only current originals may supply coverage, prior scope or landing credit.
     // An independent direct original can resolve findings without proving
     // that a particular assignment was completed.
-    completed: BTreeMap<u64, Option<u64>>,
+    completed: BTreeMap<u64, Completion>,
     current: Option<VerifiedReviews>,
 }
 
@@ -455,7 +462,13 @@ impl VerifiedReviews {
                 assigned.map(|a| a.request.seq)
             };
             if let Purpose::History { finding } = purpose {
-                completed.insert(seq, assignment_seq);
+                completed.insert(
+                    seq,
+                    Completion {
+                        assignment: assignment_seq,
+                        revision: r.review_base.as_ref().unwrap_or(&r.main).clone(),
+                    },
+                );
                 if seq <= finding {
                     continue;
                 }

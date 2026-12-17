@@ -5227,12 +5227,20 @@ mod tests {
                 body.model = "gpt-6.2-sol".into();
                 body.head.clone_from(&head);
                 body.main = "a".repeat(40);
-                fx.api.set(|r| r.main = "c".repeat(40));
-                for (verdict, stamp, blocked) in [
-                    (Verdict::Findings, "gpt-6.3-astra", false),
-                    (Verdict::Findings, "gpt-6.2-sol", true),
-                    (Verdict::Clean, "gpt-6.2-sol", false),
+                fx.api.set(|r| {
+                    r.main = "c".repeat(40);
+                    r.commit(&"c".repeat(40), &body.main);
+                    r.commit(&"e".repeat(40), &body.main);
+                });
+                for (verdict, stamp, revision, delta, blocked) in [
+                    (Verdict::Findings, "gpt-6.3-astra", "a", None, false),
+                    (Verdict::Findings, "gpt-6.2-sol", "a", None, true),
+                    (Verdict::Clean, "gpt-6.2-sol", "e", None, true),
+                    (Verdict::Clean, "gpt-6.2-sol", "a", Some("e"), true),
+                    (Verdict::Clean, "gpt-6.2-sol", "a", None, false),
                 ] {
+                    body.main = revision.repeat(40);
+                    body.review_base = delta.map(|base| base.repeat(40));
                     body.verdict = verdict;
                     let mut reply = Note::new(
                         body.reviewer.clone(),

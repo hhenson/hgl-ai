@@ -36,6 +36,8 @@ async fn divergent(author_merge: bool, findings: bool, architect: bool) {
     };
     let a = commit("a");
     let b = commit("b");
+    git(path, &["switch", "-c", "side"]);
+    let side = commit("side");
     git(
         path,
         &["switch", "-c", "car", if author_merge { &a } else { &b }],
@@ -57,6 +59,7 @@ async fn divergent(author_merge: bool, findings: bool, architect: bool) {
     fx.api.set(|r| {
         super::super::forgejo::auto_land(r, 7, &head, &b);
         r.commit(&b, &a);
+        r.commit(&side, &b);
         if author_merge {
             r.commit(&own, &a);
             r.parents.insert(head.clone(), vec![own.clone(), b.clone()]);
@@ -210,6 +213,11 @@ async fn divergent(author_merge: bool, findings: bool, architect: bool) {
             r.commit(&c, &b);
             r.main.clone_from(&c);
         });
+        if findings {
+            // A later off-main clean must not hide the earlier valid
+            // resolution at B when deciding whether to renew at C.
+            send(Verdict::Clean, &car.own, "r1").await;
+        }
         assert!(matches!(
             crate::land::history::predict_position(url, &head, &c, None)
                 .await
@@ -254,8 +262,12 @@ async fn divergent(author_merge: bool, findings: bool, architect: bool) {
     if findings {
         send(Verdict::Findings, &current, "r1").await;
         assert_eq!(preview().await, ["#7: would leave after gate failure"]);
+        send(Verdict::Clean, &side, "r1").await;
+        assert_eq!(inspect(&current).await, blocked);
+        assert_eq!(preview().await, ["#7: would leave after gate failure"]);
         assert_eq!(pass(true).await, ["#7: would leave after gate failure"]);
         assert_eq!(pass(false).await, ["#7: left after gate failure"]);
+        assert_eq!(notes().await, 1);
     }
     lock.release().await;
 }

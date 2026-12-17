@@ -1329,16 +1329,15 @@ async fn same_seat_reassignment_preserves_resolution_without_reusing_credit() {
             bus: Some(&r.b),
             repo: "alpha",
         };
-        pool.requests(
-            &r.b,
-            7,
-            &r.head,
-            &Default::default(),
-            &forge::for_repo(&crate::exec::GhCli::no_github(), &r.s, "alpha").unwrap(),
-            &mut None,
-        )
-        .await
-        .unwrap()
+        forge::test_transport::CURRENT
+            .scope(r.fx.fake.clone(), async {
+                let gh = crate::exec::GhCli::no_github();
+                let forge = forge::for_repo(&gh, &r.s, "alpha").unwrap();
+                pool.requests(&r.b, 7, &r.head, &Default::default(), &forge, &mut None)
+                    .await
+            })
+            .await
+            .unwrap()
     };
     Box::pin(publish(&r, &ask, original, Verdict::Findings, "objection")).await;
     assert!(history().await.blocked());

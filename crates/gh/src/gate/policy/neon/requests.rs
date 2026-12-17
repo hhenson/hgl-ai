@@ -5,11 +5,10 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct Requests {
     pending: bool,
-    objection: bool,
+    pub objection: bool,
     awaiting_handoff: bool,
     /// Last authenticated answer, even if a changed live binding prevents credit.
     pub answered: u64,
-    last_completed: Option<u64>,
     pub excluded: Vec<Family>,
     pub clean: Option<VerifiedReviews>,
 }
@@ -22,28 +21,6 @@ impl Requests {
     /// Ready can assign the requested review while the train waits for it.
     pub(crate) fn train_waiting(&self) -> bool {
         self.blocked() || self.awaiting_handoff
-    }
-
-    /// Only the original order counts. Include gate findings even when
-    /// replay could not bind them to a specific assigned turn.
-    pub(crate) async fn resolved_findings(
-        &self,
-        bus: &Bus,
-        s: &Settings,
-        repo: &str,
-        pr: u64,
-        head: &str,
-    ) -> Result<bool> {
-        let Some(clean) = self.last_completed.filter(|_| !self.objection) else {
-            return Ok(false);
-        };
-        let latest = crate::gate::receipts(bus, s, repo, pr)
-            .await?
-            .into_iter()
-            .filter(|r| r.receipt.head == head && r.receipt.verdict == Verdict::Findings)
-            .map(|r| r.source_seq)
-            .max();
-        Ok(latest.is_some_and(|finding| finding < clean))
     }
 
     /// For scheduling only. A delta can wait for its exact predecessor.
@@ -67,6 +44,44 @@ impl Requests {
                     }
                     _ => {}
                 }
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl Verification {
+    /// A signed answer can complete a turn without ever covering a landing
+    /// revision. Look for any eligible clean after the last finding, so an
+    /// unrelated later reply cannot erase a resolution either.
+    async fn resolves(
+        &self,
+        finding: u64,
+        forge: &impl crate::forge::Forge,
+        repo: &str,
+        main: &mut Option<String>,
+    ) -> Result<bool> {
+        let revisions: BTreeSet<_> = self
+            .completed
+            .range((
+                std::ops::Bound::Excluded(finding),
+                std::ops::Bound::Unbounded,
+            ))
+            .map(|(_, answer)| answer.revision.as_str())
+            .collect();
+        if revisions.is_empty() {
+            return Ok(false);
+        }
+        let tip = match main {
+            Some(tip) => tip,
+            None => main.insert(forge.main_head(repo).await?),
+        };
+        if revisions.contains(tip.as_str()) {
+            return Ok(true);
+        }
+        for revision in revisions {
+            if crate::gate::stack::on_main(forge, repo, tip, revision).await? {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -121,6 +136,20 @@ impl StageReviewers<'_> {
         forge: &impl crate::forge::Forge,
         main: &mut Option<String>,
     ) -> Result<Requests> {
+        Box::pin(self.requests_after(bus, (pr, head), authors, forge, main, 0)).await
+    }
+
+    /// The train also supplies the last gate objection, including findings
+    /// that could not be attributed to a particular assigned turn.
+    pub(crate) async fn requests_after(
+        &self,
+        bus: &Bus,
+        (pr, head): (u64, &str),
+        authors: &BTreeSet<String>,
+        forge: &impl crate::forge::Forge,
+        main: &mut Option<String>,
+        mut finding: u64,
+    ) -> Result<Requests> {
         let s = self.settings;
         let generation = bus.notes_tail().await?.0;
         let keys = s.review_publishers.keys(&s.controller, &s.coord_seat);
@@ -130,7 +159,6 @@ impl StageReviewers<'_> {
         let mut handoff: Option<(u64, Option<String>)> = None;
         let mut legacy_answers = BTreeMap::new();
         let mut state = Requests::default();
-        let mut finding = 0;
         let mut candidates = Vec::new();
         let mut from = 1;
         while let (notes, Some(last)) = bus.read_note_history_page_with_ids(from, 1000).await? {
@@ -250,12 +278,12 @@ impl StageReviewers<'_> {
         .await?;
         let mut advances = Vec::new();
         for (reply, (request, base, reviewed)) in legacy_answers {
-            let Some(assignment) = history.completed.get(&reply) else {
+            let Some(answer) = history.completed.get(&reply) else {
                 continue;
             };
             if base.as_ref() == Some(&reviewed) {
                 answered_requests.insert(request);
-            } else if base.is_some() || *assignment == Some(request) {
+            } else if base.is_some() || answer.assignment == Some(request) {
                 // A retained handoff can predate the signed base. In that
                 // case the verified original itself must bind this turn.
                 advances.push((request, base, reviewed));
@@ -316,8 +344,8 @@ impl StageReviewers<'_> {
             }
         }
         state.awaiting_handoff = waiting.is_some();
-        state.last_completed = history.completed.last_key_value().map(|(&seq, _)| seq);
-        state.objection = finding != 0 && state.last_completed.is_none_or(|seq| seq <= finding);
+        state.objection =
+            finding != 0 && !Box::pin(history.resolves(finding, forge, self.repo, main)).await?;
         state.clean = history.current.and_then(|mut proof| {
             proof
                 .reviews
