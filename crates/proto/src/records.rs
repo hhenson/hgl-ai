@@ -378,6 +378,13 @@ pub struct TreeRecord {
 }
 
 impl TreeRecord {
+    /// Resolve legacy class evidence against the original handoff before
+    /// merging in a newer handoff, which may carry no class of its own.
+    pub fn class_position(&self, fallback: Option<i128>) -> Option<(Option<i128>, u64)> {
+        self.class_seq
+            .map(|n| (self.class_stream.or(self.notes_stream).or(fallback), n))
+    }
+
     /// The creation sequence belongs to an older stream on a reused checkout.
     pub fn handoff_position(&self) -> (Option<i128>, Option<u64>) {
         (
@@ -426,6 +433,8 @@ impl TreeRecord {
                 self.families.push(*f);
             }
         }
+        let own_class = self.class_position(held.class_stream.or(held.notes_stream));
+        let held_class = held.class_position(self.class_stream.or(self.notes_stream));
         match self.notes_stream.cmp(&held.notes_stream) {
             std::cmp::Ordering::Less => {
                 self.notes_stream = held.notes_stream;
@@ -449,14 +458,15 @@ impl TreeRecord {
         if held.sequence_start.as_deref().map(order) > self.sequence_start.as_deref().map(order) {
             self.sequence_start.clone_from(&held.sequence_start);
         }
-        match (held.class_seq, self.class_seq) {
+        match (held_class, own_class) {
             // No note sequence to order them: keep the held class, if it has one.
             (None, None) => self.class = held.class.or(self.class),
-            (Some(h), s) if Some((held.class_stream, h)) > s.map(|s| (self.class_stream, s)) => {
+            (Some((stream, h)), s) if held_class > s => {
                 self.class = held.class;
                 self.class_seq = Some(h);
-                self.class_stream = held.class_stream;
+                self.class_stream = stream;
             }
+            (_, Some((stream, _))) => self.class_stream = stream,
             _ => {}
         }
     }

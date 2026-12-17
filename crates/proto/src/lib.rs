@@ -536,7 +536,30 @@ mod tests {
             class_seq: Some(2),
             ..reused.clone()
         };
-        for (earlier, later) in [(&reused, &fresh), (&reused, &escalated)] {
+        let legacy = TreeRecord {
+            notes_stream: Some(10),
+            handoff_seq: Some(40),
+            class_stream: None,
+            ..reused.clone()
+        };
+        let delayed = TreeRecord {
+            class_stream: Some(10),
+            class_seq: Some(39),
+            class: Some(TaskClass::Complex),
+            ..legacy.clone()
+        };
+        for (mut a, b) in [(legacy.clone(), &delayed), (delayed.clone(), &legacy)] {
+            a.merge_held(b);
+            assert_eq!(
+                (a.class, a.class_stream, a.class_seq),
+                (Some(TaskClass::Simple), Some(10), Some(40))
+            );
+        }
+        for (earlier, later) in [
+            (&reused, &fresh),
+            (&reused, &escalated),
+            (&legacy, &escalated),
+        ] {
             for (mut a, b) in [(earlier.clone(), later), (later.clone(), earlier)] {
                 a.merge_held(b);
                 assert_eq!(&a, later);

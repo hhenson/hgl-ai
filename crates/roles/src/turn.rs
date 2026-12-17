@@ -178,6 +178,9 @@ pub fn task_class(
     notes: &[(u64, u64, Note)],
     made_by: Option<u64>,
 ) -> Classed {
+    // With no generation on the legacy checkout, keep sequence ordering
+    // on its first stamped delivery. Known origins still order by stream.
+    let recorded = (recorded.0, recorded.1.map(|(s, n)| (s.or(stream), n)));
     let mut by_seq: Vec<&(u64, u64, Note)> = notes.iter().collect();
     by_seq.sort_by_key(|(seq, _, _)| *seq);
     by_seq.iter().fold(recorded, |(c, at), (seq, _, n)| {
@@ -196,13 +199,11 @@ pub fn task_class(
 
 /// The task's class in these `HGL_TREES` records: of its implementor trees on any host and
 /// seat, the one a note set last, by stream sequence (as `TreeRecord::merge_held` orders it).
-pub fn newest_class(recs: &[TreeRecord], task: &TaskKey) -> Classed {
+pub fn newest_class(recs: &[TreeRecord], task: &TaskKey, stream: Option<i128>) -> Classed {
     recs.iter()
         .filter(|r| &r.task == task && !r.review && r.class.is_some())
-        .max_by_key(|r| (r.class_seq.map(|n| (r.class_stream, n)), &r.created_at))
-        .map_or((None, None), |r| {
-            (r.class, r.class_seq.map(|n| (r.class_stream, n)))
-        })
+        .max_by_key(|r| (r.class_position(stream), &r.created_at))
+        .map_or((None, None), |r| (r.class, r.class_position(stream)))
 }
 
 /// Where a kept implementor tree's class starts from when a turn brings it newer handoffs
@@ -221,7 +222,9 @@ pub fn reused_start(
     task: &TaskKey,
     handoffs: &[Position],
 ) -> (Classed, Option<u64>) {
-    let newest = newest_class(recs, task);
+    let stream = handoffs.iter().max().and_then(|p| p.0);
+    let own = (own.0, own.1.map(|(s, n)| (s.or(stream), n)));
+    let newest = newest_class(recs, task, stream);
     let from = if newest.1 > own.1 { newest } else { own };
     let Some(&last) = handoffs.iter().max() else {
         return (from, None);
@@ -702,7 +705,7 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                                 // Read before this tree's own record replaces the old one.
                                 if made && !*review && created.file.class.is_none() {
                                     let recs = self.tree_records(task).await;
-                                    start = Some((newest_class(&recs, task), Some(seq)));
+                                    start = Some((newest_class(&recs, task, stream), Some(seq)));
                                 }
                                 if !created.reused
                                     && let Err(e) = self.bus.tree_put(&created.record).await
@@ -776,7 +779,7 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                     let recs = self.tree_records(task).await;
                     let own = hgl_ai_proto::tree_key(self.trees.host(), &name, task, false);
                     start = Some(reused_start(
-                        (file.class, file.class_seq.map(|n| (file.class_stream, n))),
+                        (file.class, file.class_position()),
                         file.handoff_seq.map(|n| (file.notes_stream, n)),
                         &own,
                         &recs,
@@ -939,7 +942,7 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                 task_class(from, job.notes_stream, &job.notes, made_by)
             }
             (Some(f), None) => task_class(
-                (f.class, f.class_seq.map(|n| (f.class_stream, n))),
+                (f.class, f.class_position()),
                 job.notes_stream,
                 &job.notes,
                 None,
@@ -2491,6 +2494,16 @@ mod tests {
             (Some(Simple), Some((None, 3)))
         );
         let up = (Some(Complex), Some((None, 5)));
+        assert_eq!(
+            task_class(
+                (Some(Simple), Some((None, 40))),
+                Some(10),
+                &[sb(39, Some(Complex))],
+                None
+            ),
+            (Some(Simple), Some((Some(10), 40))),
+            "an older delivery cannot escalate an unstamped legacy class"
+        );
         assert_eq!(
             task_class(up, None, &[a(3, Simple)], None),
             up,

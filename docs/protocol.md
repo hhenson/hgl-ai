@@ -860,7 +860,10 @@ standing Ready while it is retained.
   cursor includes ordinary follow-ups. Only an `assign` or `sendback` advances
   `handoff_seq` and proves ownership. A later handoff leaves the creation
   pair (`created_stream`, `seq`) intact. Only a class-setting note advances
-  (`class_stream`, `class_seq`). Keep `assign_done_stream` and
+  (`class_stream`, `class_seq`). Bind a legacy class sequence to the
+  checkout's existing `notes_stream` before advancing the handoff. Without
+  either stamp, preserve sequence order on the first stamped delivery.
+  Keep `assign_done_stream` and
   `assign_done_seq` together through tree merges. A later Sendback cannot
   change the origin of a completed assignment. Preserve the origin on
   republication and remap host keys in `notes_streams` even when relabel

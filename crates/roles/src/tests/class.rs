@@ -15,6 +15,15 @@ async fn class_evidence_follows_its_own_generation_through_reuse() {
             10,
             40,
         ),
+        (
+            10,
+            39,
+            Kind::Sendback,
+            Some(TaskClass::Complex),
+            TaskClass::Simple,
+            10,
+            40,
+        ),
         (20, 1, Kind::Sendback, None, TaskClass::Simple, 10, 40),
         (
             20,
@@ -61,6 +70,17 @@ async fn class_evidence_follows_its_own_generation_through_reuse() {
             (t.class, t.class_stream, t.class_seq),
             (f.class, f.class_stream, f.class_seq)
         );
+        if seq == 40 || seq == 39 {
+            // Simulate an upgrade before both the delayed same-stream
+            // Sendback and the first unclassed replacement-stream handoff.
+            use hgl_ai_tree::Registry as _;
+            let mut legacy = f;
+            legacy.class_stream = None;
+            hgl_ai_tree::write_task(&h.work().join("w1/demo-23"), &legacy).unwrap();
+            let mut record = t.clone();
+            record.class_stream = None;
+            h.bus.tree_put(&record).await.unwrap();
+        }
     }
     stop_after_fetch(tx, j).await;
 }

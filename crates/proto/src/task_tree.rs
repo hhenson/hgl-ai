@@ -97,6 +97,12 @@ pub struct TaskFile {
 }
 
 impl TaskFile {
+    /// A legacy class sequence shares the checkout's handoff generation.
+    pub fn class_position(&self) -> Option<(Option<i128>, u64)> {
+        self.class_seq
+            .map(|n| (self.class_stream.or(self.notes_stream), n))
+    }
+
     /// The local branch checked out in an implementor tree.
     pub fn local(&self) -> Option<&str> {
         self.local_branch.as_deref().or(self.branch.as_deref())
