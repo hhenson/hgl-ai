@@ -356,13 +356,19 @@ async fn serve(
     let mut log = BufReader::new(bridge.0.stderr.take().unwrap())
         .lines()
         .map(Result::unwrap);
-    // Adoption and settlement each persist one index revision.
-    // Notice publication and payload cleanup each persist another.
-    for _ in 0..if notice.is_some() { 4 } else { 2 } {
+    // Binding the legacy index to its notes stream can persist a revision
+    // between adoption and settlement. Follow writes through notice cleanup.
+    let (settled, revision) = loop {
         assert_eq!(changes.next().await.unwrap().unwrap(), key);
-    }
-    let (settled, revision) = authority.inbox_release_get(&seat).await.unwrap();
-    assert!(settled.is_empty());
+        let (record, revision) = authority.inbox_release_get(&seat).await.unwrap();
+        if record.is_empty() {
+            break (record, revision);
+        }
+    };
+    assert_eq!(
+        settled.notes_stream,
+        Some(admin.notes_created().await.unwrap())
+    );
     let fence = settled.fence.unwrap();
     assert_eq!(fence.generation, generation + 1);
     if let Some(id) = notice {
