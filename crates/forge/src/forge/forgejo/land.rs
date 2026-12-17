@@ -471,6 +471,14 @@ impl ForgejoForge<'_> {
                 .await?
             }
         };
+        if let Some(expected) = checks.expected_tree()
+            && r.ws.tree_of(&merge).await? != expected
+        {
+            return Ok(Merge::Refused {
+                why: "owner-authorized tree changed".into(),
+                stop: None,
+            });
+        }
         // 1. Staged off the host before `main` moves (FORGE-15).
         self.admitted(repo, guard, "staging the landing").await?;
         if staged.as_deref() != Some(merge.as_str()) {

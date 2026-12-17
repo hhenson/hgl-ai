@@ -70,6 +70,21 @@ enum StateCondition {
 }
 
 impl Bus {
+    /// Latest stored revision matching a subject filter for `fenced_write`.
+    /// Callers establish a matching, durable record before taking this snapshot.
+    pub async fn state_filter_revision(&self, filter: &str) -> Result<u64> {
+        let stream = self
+            .js
+            .get_stream(format!("KV_{KV_STATE}"))
+            .await
+            .map_err(|e| missing(KV_STATE, e))?;
+        stream
+            .get_last_raw_message_by_subject(filter)
+            .await
+            .map(|m| m.sequence)
+            .map_err(|e| nats("reading state fence", e))
+    }
+
     /// Creation time of the current HGL_STATE stream in Unix nanoseconds,
     /// read fresh. A replacement bucket can reuse the same KV revisions.
     pub async fn state_identity(&self) -> Result<i128> {

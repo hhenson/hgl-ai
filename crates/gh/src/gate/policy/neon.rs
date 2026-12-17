@@ -40,7 +40,7 @@ impl StageReviewers<'_> {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct VerifiedReviews {
     // Never authorize a routed copy with a different delta base.
     reviews: BTreeMap<u64, hgl_ai_proto::ReviewReceipt>,

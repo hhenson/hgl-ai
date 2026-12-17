@@ -262,6 +262,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 "$KV.{KV_STATE}.{}",
                 hgl_ai_proto::GATE_SPEED_CONSOLE
             ));
+            deny.push(format!("$KV.{KV_STATE}.{}", hgl_ai_proto::OWNER_LAND_KEYS));
             // FORGE-5's finding records: only the controller, the lander and the coordinator
             // write them; a seat or a builder reads them (hgl-ai#833).
             if !matches!(role, Role::Controller | Role::Lander | Role::Coord) {
@@ -349,6 +350,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 "$KV.{KV_STATE}.{}",
                 hgl_ai_proto::GATE_SPEED_CONSOLE
             ));
+            allow.push(format!("$KV.{KV_STATE}.{}", hgl_ai_proto::OWNER_LAND_KEYS));
             allow.push(format!("$KV.{KV_BUILD}.run.>"));
             // `tick` notes to the controller, the owner's notes and thread events.
             allow.push(format!("{SUBJECT_PREFIX}.*"));

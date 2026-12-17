@@ -648,6 +648,11 @@ pub trait LandingChecks: Sync {
         async { Ok(()) }
     }
 
+    /// If authorized by tree, check even a reused stage before any write.
+    fn expected_tree(&self) -> Option<&str> {
+        None
+    }
+
     /// Persist the start of a potentially successful submission. Call after
     /// preflight, immediately before the merge request or push to main.
     /// Supply the staged commit when pushing an already constructed merge.
