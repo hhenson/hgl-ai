@@ -1330,9 +1330,10 @@ landing fails; a repository with no `main` (HTTP 404) is left out with a warning
 The stream creation time and sequence identify the delivery that ended the task.
 A later end replaces an earlier one. A record outlives the notes stream by a day.
 
-`HGL_ENDED/<seat>.<repo>-<issue>.assign` records the latest clean assignment
-sequence with the same format, retention and compare-and-set rule. It leaves the
-task open. A successor uses it to finish a pending tree registration after
+`HGL_ENDED/<seat>.<repo>-<issue>.assign` records the latest clean Assign or
+Sendback handoff with the same format, retention and compare-and-set rule.
+The bridge waits for this write before acknowledging successful work. It
+leaves the task open. A successor uses it to finish a pending tree registration after
 handover. Upgrade all bridges that can serve a seat before relying on this
 recovery during a registry outage. When recovering a queued assignment across
 stream replacement, match both stream and sequence. Before acknowledging an

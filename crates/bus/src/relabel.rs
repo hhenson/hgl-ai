@@ -65,7 +65,24 @@ impl Bus {
             value["host"] = new.into();
             let target = format!("{new}{}", &key[old.len()..]);
             let old_copy = value.clone();
-            remap_origin(&mut value, from, old, new)?;
+            // A legacy source may have only its KV creation time to prove it
+            // predates the current stream. Capture that before copying it.
+            if !remap_origin(&mut value, from.clone(), old, new)? {
+                let origin = hosts::tree_origin(&entry, &from, self.notes_created().await?);
+                let mut to = from;
+                to.host = new.into();
+                let origins = value
+                    .as_object_mut()
+                    .expect("decoded tree")
+                    .entry("notes_streams")
+                    .or_insert_with(|| serde_json::json!({}))
+                    .as_object_mut()
+                    .ok_or_else(|| nats("moving tree", "invalid origins"))?;
+                origins.insert(
+                    hgl_ai_proto::capacity::tree_id(&to),
+                    serde_json::to_value(origin).map_err(|e| nats("encoding tree origin", e))?,
+                );
+            }
             let destination = match live_entry(store, &target).await? {
                 None => Destination::Create,
                 Some(e) if resuming && same_value(&e, &value) => Destination::Copied,
@@ -203,6 +220,14 @@ fn same_value(entry: &kv::Entry, value: &serde_json::Value) -> bool {
 }
 
 impl TreeRelabel<'_> {
+    /// Destination rewrites, including copies whose source has already gone.
+    pub fn repairs(&self) -> impl Iterator<Item = &str> {
+        self.moves
+            .iter()
+            .filter(|m| matches!(m.destination, Destination::Repair(_)))
+            .map(|m| m.target.as_str())
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = (&str, &str)> {
         self.moves
             .iter()

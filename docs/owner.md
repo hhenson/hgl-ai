@@ -323,7 +323,8 @@ repository per day.
   and checks each delivery against its own completion and end markers.
   Inbox settlement or a missing tree cannot end admitted work. Recreating
   the notes stream resets the cursor and preserves unfinished admissions.
-  A resend must still match its reservation after the hub gates.
+  Assign requires an individual recipient. A resend must still match its
+  reservation after the hub gates.
   The bridge owns cleanup.
   The publishing CLI, bridge or sequence responder holds `lock.dispatch.assign`
   through broker acknowledgement. A timeout can leave a publish in flight.
@@ -332,7 +333,9 @@ repository per day.
   the writer's reserved sequence and message ID in the target bucket. Dispatch
   reserves its note position and advances the internal `_dispatch.commit`
   markers in `HGL_STATE` and `HGL_ENDED` before checking the lease, capacity
-  revision and matching end. This fences delayed writes even after lease loss.
+  revision and matching end. If an earlier publisher commits before the
+  reserved position, dispatch includes that work in its final capacity check.
+  Later writes invalidate the reserved position even after lease loss.
   Only an explicit rejection of the reserved position permits automatic retry.
   Upgrade the coordinator, bridges and publishers together before relying on
   this check.

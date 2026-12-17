@@ -1203,6 +1203,11 @@ impl Dispatch<'_> {
         if note.kind != Kind::Assign {
             return Err(crate::invalid("dispatch requires an assignment"));
         }
+        if note.recipient.is_broadcast() {
+            return Ok(Admission::Refused(refused(
+                "assignment requires an individual recipient".into(),
+            )));
+        }
         let reasons = override_reasons(over_cap, second_task)?;
         let lock = crate::lock::LandLock::acquire_named(
             self.bus,
@@ -1340,6 +1345,18 @@ impl Dispatch<'_> {
             let position = self.bus.reserve_assignment_position().await?;
             if position.stream_created != stream {
                 return Err(crate::invalid("notes stream changed during admission"));
+            }
+            // A previous lease holder's in-flight request can win immediately
+            // before our fence. Include that predecessor in the decision. Any
+            // later publish invalidates our position at the broker.
+            if let Preflight::Pending(check) = &mut preflight
+                && check.state.snapshot.through < position.after.saturating_sub(1)
+                && let Err(why) = check
+                    .state
+                    .recheck_and_admit(&forge_for, self.bus, self.settings, &hosts, note, overrides)
+                    .await?
+            {
+                return Ok(Admission::Refused(refused(why)));
             }
             if self.bus.state_last(KEY).await?.1 != revision {
                 return Ok(Admission::Refused(refused(

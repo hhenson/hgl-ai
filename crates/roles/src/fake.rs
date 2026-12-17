@@ -56,8 +56,8 @@ pub enum Ev {
     Progress,
 }
 
-/// (seq, delivery count, subject, msg_id, note)
-type Queued = (u64, u64, String, Option<String>, Note);
+/// (seq, delivery count, subject, msg_id, note, stream creation time)
+type Queued = (u64, u64, String, Option<String>, Note, i128);
 
 /// One server timeline per fake bus, driven by the test's paused Tokio clock.
 /// A cancelled pull drops its receiver. A NAK outlives the pull and the inbox.
@@ -720,7 +720,7 @@ impl FakeBus {
                 id.clone(),
             ));
         }
-        self.enqueue(Seat::new(to).unwrap(), (seq, 1, subject, msg_id, note));
+        self.enqueue(Seat::new(to).unwrap(), (seq, 1, subject, msg_id, note, 0));
         seq
     }
 
@@ -755,10 +755,14 @@ impl FakeBus {
     }
 
     pub fn deliver_again(&self, to: &str, seq: u64, delivered: u64, note: Note) {
+        self.deliver_in_stream(to, 0, seq, delivered, note);
+    }
+
+    pub fn deliver_in_stream(&self, to: &str, stream: i128, seq: u64, delivered: u64, note: Note) {
         let subject = note.subject();
         self.enqueue(
             Seat::new(to).unwrap(),
-            (seq, delivered, subject, None, note),
+            (seq, delivered, subject, None, note, stream),
         );
     }
 
@@ -1093,6 +1097,7 @@ impl Registry for FakeBus {
             return Err(no_responders());
         }
         g(&self.0.trees).insert(rec.key(), rec.clone());
+        self.0.changed.notify_waiters();
         Ok(())
     }
     async fn tree_merge(&self, rec: &TreeRecord) -> Result<TreeRecord> {
@@ -1977,15 +1982,18 @@ impl InboxApi for FakeInbox {
                     let n = q.len().min(max);
                     return Ok(q
                         .drain(..n)
-                        .map(|(seq, delivered, subject, msg_id, note)| FakeDelivery {
-                            bus: self.bus.clone(),
-                            seat: self.seat.clone(),
-                            seq,
-                            delivered,
-                            subject,
-                            msg_id,
-                            note,
-                        })
+                        .map(
+                            |(seq, delivered, subject, msg_id, note, stream)| FakeDelivery {
+                                stream,
+                                bus: self.bus.clone(),
+                                seat: self.seat.clone(),
+                                seq,
+                                delivered,
+                                subject,
+                                msg_id,
+                                note,
+                            },
+                        )
                         .collect());
                 }
             }
@@ -2002,6 +2010,7 @@ impl InboxApi for FakeInbox {
 }
 
 pub struct FakeDelivery {
+    stream: i128,
     bus: FakeBus,
     seat: Seat,
     seq: u64,
@@ -2022,10 +2031,9 @@ impl FakeDelivery {
 
 impl DeliveryApi for FakeDelivery {
     fn stamp(&self) -> hgl_ai_bus::DeliveryStamp {
-        // The fake has a single stream and no broker clock.
         hgl_ai_bus::DeliveryStamp {
             seq: self.seq,
-            stream_created: 0,
+            stream_created: self.stream,
         }
     }
     fn note(&self) -> &Note {
@@ -2072,6 +2080,7 @@ impl DeliveryApi for FakeDelivery {
                         self.subject.clone(),
                         self.msg_id.clone(),
                         self.note.clone(),
+                        self.stream,
                     )),
                 ),
             );

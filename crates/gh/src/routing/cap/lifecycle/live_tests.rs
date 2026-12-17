@@ -454,6 +454,77 @@ async fn a_queued_sendback_cannot_rename_the_admitted_branch() {
 }
 
 #[tokio::test]
+async fn last_slot_includes_a_delayed_publisher_after_lease_transfer() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut fx = Fixture::new(&["demo"]);
+    fx.s.open_pr_caps.insert("demo".into(), 1);
+    fx.api.set(|r| {
+        r.issue(1);
+        r.issue(2);
+    });
+    let mut snapshot = publish(&b, &mut History::default()).await;
+    snapshot.feature_intake = true;
+    snapshot.repos.get_mut("demo").unwrap().cap = Some(1);
+    b.state_put(KEY, &serde_json::to_string(&snapshot).unwrap())
+        .await
+        .unwrap();
+    let dispatch = Dispatch::new(&fx.s, &b, GhLaunch::Unattended);
+    let first = assignment_note(1);
+    let mut second = assignment_note(2);
+    second.recipient = Seat::new("other").unwrap();
+    fx.run(async {
+        let delayed = b.pause_write_fixture(&first.subject(), 0);
+        let mut a = Box::pin(dispatch.send(&first, None, None, async |pos| {
+            b.send_with_id_after(&first, "first", &pos).await
+        }));
+        tokio::select! {
+            _ = delayed.wait() => {}
+            _ = &mut a => panic!("missing first publish"),
+        }
+        let lease = b
+            .lock_snapshot("lock.dispatch.assign")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(lease.release_unchanged().await.unwrap());
+        let fence = b.pause_write_fixture("assignment-fence/", 0);
+        let mut next = Box::pin(dispatch.send(&second, None, None, async |pos| {
+            b.send_with_id_after(&second, "second", &pos).await
+        }));
+        tokio::select! {
+            _ = fence.wait() => {}
+            _ = &mut next => panic!("missing successor fence"),
+        }
+        let (_, first) = tokio::join!(delayed.wait(), a);
+        assert!(matches!(first.unwrap(), Admission::Sent(_)));
+        let (_, result) = tokio::join!(fence.wait(), next);
+        let Admission::Refused(why) = result.unwrap() else {
+            panic!("last slot used twice")
+        };
+        assert!(why.contains("cap reached: demo 1 of 1"), "{why}");
+        assert_eq!(b.notes_tail().await.unwrap().1, 3);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn broadcast_assign_is_rejected_at_the_shared_guard() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = crate::testutil::settings();
+    let dispatch = Dispatch::new(&s, &b, GhLaunch::Unattended);
+    let mut note = assignment_note(1);
+    note.recipient = Seat::broadcast();
+    let result = dispatch
+        .send(&note, None, None, async |_| panic!("broadcast published"))
+        .await
+        .unwrap();
+    assert!(matches!(result, Admission::Refused(why) if why.contains("individual recipient")));
+    assert_eq!(b.notes_tail().await.unwrap().1, 0);
+}
+
+#[tokio::test]
 async fn coordinator_filling_the_last_slot_during_gates_blocks_publication() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
@@ -542,6 +613,46 @@ async fn a_settled_reroute_cannot_release_the_admission_but_a_takeover_can() {
     assert_eq!(moved.pending.len(), 1);
     assert_eq!(moved.pending[0].seat, successor.seat);
     b.ended_put(&successor.seat, &successor.task, seq + 1)
+        .await
+        .unwrap();
+    assert!(
+        publish(&b, &mut History::default())
+            .await
+            .pending
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn completed_sendback_survives_settlement_and_tree_removal_until_its_end() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut note = assignment_note(1);
+    let old = tree(&note, b.send(&note).await.unwrap().seq);
+    b.tree_put(&old).await.unwrap();
+    publish(&b, &mut History::default()).await;
+    b.tree_del_of(&old).await.unwrap();
+    note.kind = Kind::Sendback;
+    note.head = Some("a".repeat(40));
+    note.recipient = Seat::new("next").unwrap();
+    let mut inbox = b.inbox(&note.recipient).await.unwrap();
+    let seq = b.send(&note).await.unwrap().seq;
+    let both = publish(&b, &mut History::default()).await;
+    assert_eq!(both.pending.len(), 2);
+    let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let successor = tree(&note, seq);
+    b.tree_put(&successor).await.unwrap();
+    b.assign_done_delivery(&successor.seat, &successor.task, d.stamp())
+        .await
+        .unwrap();
+    d.ack().await.unwrap();
+    b.tree_del_of(&successor).await.unwrap();
+    recreate(&h.url).await;
+    let moved = publish(&b, &mut History::default()).await;
+    assert_eq!(moved.pending.len(), 1);
+    assert_eq!(moved.pending[0].seat, successor.seat);
+    assert!(!moved.pending[0].in_flight);
+    b.ended_put(&successor.seat, &successor.task, 1)
         .await
         .unwrap();
     assert!(
@@ -1097,6 +1208,43 @@ async fn a_displaced_turn_cannot_block_a_lower_sequence_successor_in_a_new_strea
 }
 
 #[tokio::test]
+async fn raw_legacy_tree_keeps_its_predecessor_on_rewrite_repair_and_relabel() {
+    for action in ["resize", "repair", "relabel", "replace"] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let mut t = tree(&assignment_note(1), 4);
+        let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+        let store = js.get_key_value(hgl_ai_proto::KV_TREES).await.unwrap();
+        let mut raw = serde_json::to_value(&t).unwrap();
+        raw.as_object_mut().unwrap().remove("notes_stream");
+        store.put(t.key(), raw.to_string().into()).await.unwrap();
+        recreate(&h.url).await;
+        match action {
+            "relabel" => {
+                b.plan_tree_relabel("test", "next", false)
+                    .await
+                    .unwrap()
+                    .apply()
+                    .await
+                    .unwrap();
+                t.host = "next".into();
+            }
+            "repair" => b.repair_tree_assignment(&t, 4).await.unwrap(),
+            _ => {
+                t.size_bytes += 1;
+                if action == "replace" {
+                    t.handoff_seq = Some(5);
+                }
+                b.tree_put(&t).await.unwrap();
+            }
+        }
+        b.ended_put(&t.seat, &t.task, 1).await.unwrap();
+        let snapshot = publish(&b, &mut History::default()).await;
+        assert_eq!(snapshot.pending.is_empty(), action != "replace", "{action}");
+    }
+}
+
+#[tokio::test]
 async fn relabel_recovers_a_copied_tree_and_preserves_the_original_stream() {
     for retired in [false, true] {
         recover_copied_tree(retired).await;
@@ -1121,12 +1269,10 @@ async fn recover_copied_tree(retired: bool) {
         b.tree_del(&source).await.unwrap();
     }
     recreate(&h.url).await;
-    b.plan_tree_relabel("test", "next", true)
-        .await
-        .unwrap()
-        .apply()
-        .await
-        .unwrap();
+    let plan = b.plan_tree_relabel("test", "next", true).await.unwrap();
+    assert_eq!(plan.keys().count(), usize::from(!retired));
+    assert_eq!(plan.repairs().collect::<Vec<_>>(), [t.key()]);
+    plan.apply().await.unwrap();
     b.tree_put(&t).await.unwrap();
     assert_eq!(
         b.tree_stream(&t.key(), &capacity::tree_id(&t), 0)

@@ -441,7 +441,7 @@ struct SeatState<D> {
     /// held, not settled, until the event is published (hgl-ai#1023, r14 P1).
     failed_reports: Vec<FailedReport<D>>,
     /// Published terminal failures whose ordinary-seat ACK did not confirm.
-    failed_acks: HashMap<u64, Instant>,
+    failed_acks: HashMap<hgl_ai_bus::DeliveryStamp, Instant>,
     running: Option<Running<D>>,
     /// Targets not started before the time: a turn lock held elsewhere, a tree that could
     /// not be prepared.
@@ -451,7 +451,7 @@ struct SeatState<D> {
     /// Notes whose end the hub could not answer or record, looked at again then.
     deferred: Vec<(Arc<D>, Instant)>,
     /// Clean assignments in `deferred` retry only their completion writes.
-    finishing_assigns: HashMap<TaskKey, hgl_ai_bus::DeliveryStamp>,
+    finishing_assigns: HashSet<(TaskKey, hgl_ai_bus::DeliveryStamp)>,
     /// Failed preparations in a row, per target: the retry backs off.
     prep_failures: HashMap<Target, u32>,
     /// The dispatch hold as last read (hgl-ai#1154).
@@ -480,7 +480,7 @@ impl<D> SeatState<D> {
             busy: HashMap::new(),
             set_gather: HashMap::new(),
             deferred: Vec::new(),
-            finishing_assigns: HashMap::new(),
+            finishing_assigns: HashSet::new(),
             prep_failures: HashMap::new(),
             hold: Default::default(),
             hold_deferred: Default::default(),
@@ -1208,7 +1208,7 @@ pub fn dead_letter_of(body: &str) -> Option<(Seat, u64)> {
 fn newest<D: DeliveryApi>(ds: Vec<Arc<D>>) -> Vec<Arc<D>> {
     let mut out: Vec<Arc<D>> = Vec::with_capacity(ds.len());
     for d in ds {
-        match out.iter_mut().find(|o| o.seq() == d.seq()) {
+        match out.iter_mut().find(|o| o.same_delivery(&d)) {
             Some(o) => *o = d,
             None => out.push(d),
         }

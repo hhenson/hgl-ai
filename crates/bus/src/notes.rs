@@ -138,6 +138,8 @@ impl Bus {
     /// must invalidate this predecessor before it can commit. The broker checks
     /// the predecessor even if a sequence publisher stalls after those reads.
     pub async fn reserve_assignment_position(&self) -> Result<NotePosition> {
+        #[cfg(feature = "integration-tests")]
+        self.before_write(ASSIGNMENT_FENCE).await;
         let position = self.reserve_position(ASSIGNMENT_FENCE).await?;
         // Even if the writer lost its lease or its reply, its KV request
         // cannot arrive after these markers and still satisfy the broker.

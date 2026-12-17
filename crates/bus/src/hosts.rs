@@ -38,8 +38,8 @@ impl Origins {
         }
     }
 
-    fn lookup(entry: kv::Entry, id: &str, start: i128) -> i128 {
-        Self::read(&entry)
+    fn lookup(entry: &kv::Entry, id: &str, start: i128) -> i128 {
+        Self::read(entry)
             .notes_streams
             .get(id)
             .copied()
@@ -51,6 +51,11 @@ impl Origins {
                 }
             })
     }
+}
+
+pub(super) fn tree_origin(entry: &kv::Entry, tree: &TreeRecord, start: i128) -> i128 {
+    tree.notes_stream
+        .unwrap_or_else(|| Origins::lookup(entry, &tree_id(tree), start))
 }
 
 const BRIDGE_SEEN_PREFIX: &str = "bridge-seen.";
@@ -253,7 +258,7 @@ impl Bus {
         live_entry(store, key).await
     }
 
-    async fn notes_created(&self) -> Result<i128> {
+    pub(super) async fn notes_created(&self) -> Result<i128> {
         self.notes_tail()
             .await?
             .0
@@ -265,7 +270,7 @@ impl Bus {
         Ok(self
             .tree_value(key)
             .await?
-            .map(|e| Origins::lookup(e, id, start)))
+            .map(|e| Origins::lookup(&e, id, start)))
     }
 
     pub async fn turn_stream(&self, key: &str, id: &str, start: i128) -> Result<Option<i128>> {
@@ -273,7 +278,7 @@ impl Bus {
         let store = self.store(&self.hosts, KV_HOSTS).await?;
         Ok(live_entry(store, key)
             .await?
-            .map(|e| Origins::lookup(e, id, start)))
+            .map(|e| Origins::lookup(&e, id, start)))
     }
 
     /// A turn can replace malformed local data from its task file. A failed
@@ -298,10 +303,15 @@ impl Bus {
         };
         let record = serde_json::from_slice(&entry.value)
             .map_err(|error| BusError::Nats(format!("{key} is unreadable: {error}")))?;
+        let mut origins = Origins::read(&entry);
+        let id = tree_id(&record);
+        if let std::collections::btree_map::Entry::Vacant(slot) = origins.notes_streams.entry(id) {
+            slot.insert(tree_origin(&entry, &record, self.notes_created().await?));
+        }
         Ok(Some(TreeEntry {
             record,
             revision: entry.revision,
-            origins: Origins::read(&entry),
+            origins,
         }))
     }
 
@@ -334,11 +344,16 @@ impl Bus {
                     return Ok(merged);
                 }
             }
-            let origins = entry
+            let id = tree_id(&merged);
+            // Only the same identity may inherit the previous KV timestamp.
+            // A fresh handoff under the same host key starts a new lifetime.
+            let previous = entry
                 .as_ref()
-                .map(Origins::read)
-                .unwrap_or_default()
-                .register(vec![(tree_id(&merged), merged.notes_stream)], start);
+                .zip(held.as_ref())
+                .filter(|(_, h)| tree_id(h) == id)
+                .map(|(entry, h)| tree_origin(entry, h, start));
+            let origins =
+                Origins::default().register(vec![(id, merged.notes_stream.or(previous))], start);
             let value: bytes::Bytes = serde_json::to_vec(&Registered {
                 record: &merged,
                 origins,

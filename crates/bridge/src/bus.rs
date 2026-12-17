@@ -400,6 +400,12 @@ pub trait DeliveryApi: Send + Sync + 'static {
         chrono::Utc::now()
     }
     fn stamp(&self) -> hgl_ai_bus::DeliveryStamp;
+    fn same_delivery(&self, other: &Self) -> bool {
+        self.stamp() == other.stamp()
+            && self.note().kind == other.note().kind
+            && self.note().recipient == other.note().recipient
+            && self.note().task() == other.note().task()
+    }
     fn ack(&self) -> impl Future<Output = Result<()>> + Send;
     fn nak(&self, delay: Duration) -> impl Future<Output = Result<()>> + Send;
     /// Stop redelivery without acknowledging: a note that can never be handled.

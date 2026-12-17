@@ -1548,7 +1548,7 @@ struct Handle {
 
 /// JetStream's immutable position for a delivery. Retries keep its broker time
 /// even when a replacement stream reuses the same sequence.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DeliveryStamp {
     pub seq: u64,
     pub stream_created: i128,

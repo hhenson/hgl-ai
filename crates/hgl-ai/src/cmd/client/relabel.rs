@@ -184,6 +184,14 @@ impl Relabel<'_> {
                 for (from, to) in trees.keys() {
                     println!("would move HGL_TREES/{from} to HGL_TREES/{to}");
                 }
+                for key in trees.repairs() {
+                    println!("would repair HGL_TREES/{key}");
+                }
+                println!(
+                    "HGL_TREES moves {} repairs {}",
+                    trees.keys().count(),
+                    trees.repairs().count()
+                );
             }
             for key in heartbeats.keys() {
                 println!("would retire HGL_HOSTS/{key}");
@@ -203,8 +211,10 @@ impl Relabel<'_> {
         }
         if let Some(trees) = trees {
             let count = trees.keys().count();
+            let repairs = trees.repairs().count();
             trees.apply().await?;
             println!("moved {count} HGL_TREES records from {old} to {new}");
+            println!("repaired {repairs} HGL_TREES records");
         }
         let count = heartbeats.keys().count();
         heartbeats.apply().await?;

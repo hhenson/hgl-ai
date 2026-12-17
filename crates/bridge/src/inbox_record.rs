@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::{
-    BusError, InboxHeld, InboxRelease, PendingNotice, RELEASE_ADMIT_LIMIT, ReleaseDecision,
-    ReleaseEntry, ReleaseFence, SlotAllocator, encoded_inbox_release_size,
+    BusError, DeliveryStamp, InboxHeld, InboxRelease, PendingNotice, RELEASE_ADMIT_LIMIT,
+    ReleaseDecision, ReleaseEntry, ReleaseFence, SlotAllocator, encoded_inbox_release_size,
 };
 use hgl_ai_proto::{Kind, Seat, seat_lock_key};
 use tokio::time::Instant;
@@ -250,7 +250,7 @@ pub(crate) struct WatchRecord {
     /// Sequences whose ack or term the hub confirmed, with the deliveries received by
     /// then and whether it was a term, oldest first: kept until no handle buffered before
     /// settlement can still arrive.
-    settled: std::collections::VecDeque<(u64, u64, bool)>,
+    settled: std::collections::VecDeque<(DeliveryStamp, u64, bool)>,
     /// Deliveries taken from the inbox so far.
     received: u64,
 
@@ -260,14 +260,14 @@ pub(crate) struct WatchRecord {
 
 impl WatchRecord {
     /// The hub confirmed the ack of `seq`.
-    pub(crate) fn confirmed(&mut self, seq: u64) {
-        self.confirmed_settlement(seq, false);
+    pub(crate) fn confirmed(&mut self, stamp: DeliveryStamp) {
+        self.confirmed_settlement(stamp, false);
     }
 
     /// The hub confirmed the ack (`is_term == false`) or term (`is_term == true`) of `seq`.
-    pub(crate) fn confirmed_settlement(&mut self, seq: u64, is_term: bool) {
-        self.settling.remove(&seq);
-        self.settled.push_back((seq, self.received, is_term));
+    pub(crate) fn confirmed_settlement(&mut self, stamp: DeliveryStamp, is_term: bool) {
+        self.settling.remove(&stamp.seq);
+        self.settled.push_back((stamp, self.received, is_term));
     }
 
     /// Move every settling date not of this bridge's tick batch to the latest of them.
@@ -303,16 +303,19 @@ impl WatchRecord {
     }
 
     /// Whether `seq` was settled here: `Some(true)` if terminated, `Some(false)` if acked.
-    pub(crate) fn was_settled(&self, seq: u64) -> Option<bool> {
+    pub(crate) fn was_settled(&self, stamp: DeliveryStamp) -> Option<bool> {
         self.settled
             .iter()
-            .find(|(s, _, _)| *s == seq)
+            .find(|(s, _, _)| *s == stamp)
             .map(|(_, _, is_term)| *is_term)
     }
 
     #[cfg(test)]
     pub(crate) fn was_acked(&self, seq: u64) -> bool {
-        self.was_settled(seq) == Some(false)
+        self.was_settled(DeliveryStamp {
+            seq,
+            stream_created: 0,
+        }) == Some(false)
     }
 }
 
@@ -661,8 +664,14 @@ impl<B: BusApi> Bridge<B> {
         }
         let mut changed = false;
         for (seq, is_term) in settled {
-            st.watch.confirmed_settlement(seq, is_term);
-            st.releasing.retain(|r| r.delivery.seq() != seq);
+            // The legacy controller index only names a sequence. Never infer
+            // that it settled a buffered delivery from an identified stream.
+            let stamp = DeliveryStamp {
+                seq,
+                stream_created: 0,
+            };
+            st.watch.confirmed_settlement(stamp, is_term);
+            st.releasing.retain(|r| r.delivery.stamp() != stamp);
             changed |= st.release.mark_settled(seq);
         }
         changed
@@ -1467,7 +1476,7 @@ impl<B: BusApi> Bridge<B> {
         d: &B::Delivery,
     ) {
         if d.ack().await.is_ok() && seat.cfg.headless {
-            st.watch.confirmed(d.seq());
+            st.watch.confirmed(d.stamp());
             if st.release.has_pending_settlements() {
                 self.reconcile_and_flush_releases(seat, st).await;
             }
@@ -1486,7 +1495,11 @@ impl<B: BusApi> Bridge<B> {
         for item in ds {
             let seq = item.delivery.seq();
             st.resolved_receipts.remove(&seq);
-            if let Some(existing) = st.releasing.iter_mut().find(|r| r.delivery.seq() == seq) {
+            if let Some(existing) = st
+                .releasing
+                .iter_mut()
+                .find(|r| r.delivery.same_delivery(&item.delivery))
+            {
                 existing.delivery = item.delivery;
                 existing.persisted |= item.persisted;
             } else {
@@ -1570,7 +1583,8 @@ impl<B: BusApi> Bridge<B> {
                     );
                     continue;
                 }
-                st.watch.confirmed_settlement(seq, is_term);
+                st.watch
+                    .confirmed_settlement(item.delivery.stamp(), is_term);
                 release_changed |= st.release.mark_settled(seq);
             }
             if !seat.cfg.headless {
@@ -1849,8 +1863,8 @@ impl<B: BusApi> Bridge<B> {
         let mut acked_any = false;
         for seq in tick_seqs {
             if st.tick_batch[seq].ack().await.is_ok() {
+                st.watch.confirmed(st.tick_batch[seq].stamp());
                 st.tick_batch.remove(seq);
-                st.watch.confirmed(*seq);
                 acked_any = true;
             } else {
                 complete = false;
@@ -1885,9 +1899,20 @@ mod tests {
     fn an_ack_is_remembered_until_buffered_handles_drain() {
         let drain = 73;
         let mut w = WatchRecord::default();
-        w.confirmed(2);
+        let stamp = |seq| hgl_ai_bus::DeliveryStamp {
+            seq,
+            stream_created: 0,
+        };
+        w.confirmed(stamp(2));
+        assert_eq!(
+            w.was_settled(hgl_ai_bus::DeliveryStamp {
+                seq: 2,
+                stream_created: 1
+            }),
+            None
+        );
         for seq in 3..5_000 {
-            w.confirmed(seq);
+            w.confirmed(stamp(seq));
         }
         assert!(w.was_acked(2), "a large tick does not evict it");
         for _ in 0..drain {

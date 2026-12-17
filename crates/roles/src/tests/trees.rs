@@ -508,6 +508,7 @@ async fn assign_then_sendback_resumes_then_landed_cleans_up() {
         note(Kind::Sendback, "w1", 980, "[claude] Sendback: fix the test"),
     );
     eventually("sendback acked", || h.bus.events(s) == [Ev::Ack]).await;
+    assert_eq!(h.bus.completed_assignment(&seat("w1"), &tf.task()), Some(s));
     let calls = h.calls("codex");
     assert_eq!(calls.len(), 2);
     assert_eq!(&calls[1].args[..2], ["exec", "resume"]);

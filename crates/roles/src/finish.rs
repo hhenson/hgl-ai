@@ -47,7 +47,10 @@ impl Service {
         if f.seat != *seat || f.task() != *task || f.review {
             return Err(BridgeError::Invalid("assignment tree changed".into()));
         }
-        if f.seq.is_some_and(|s| s > seq) {
+        if f.notes_stream
+            .is_some_and(|stream| stream != delivery.stream_created)
+            || f.seq.is_some_and(|s| s > seq)
+        {
             return shared.map_err(Into::into);
         }
         // Either marker can survive a restart. Try the registry even on a disk
@@ -64,9 +67,9 @@ impl Service {
             .unwrap_or(0);
         let rec = self.trees.record(&dir, &f, size);
         host.bus().tree_put(&rec).await?;
-        if let Err(e) = shared {
-            tracing::warn!(%seat, %task, seq, "assignment registered in HGL_TREES only: {e}");
-        }
+        // A tree can disappear before the coordinator observes it. Only
+        // shared evidence survives that removal and an inbox settlement.
+        shared?;
         local.map_err(tree_error)
     }
 
