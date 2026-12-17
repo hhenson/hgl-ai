@@ -224,6 +224,8 @@ struct Inner {
     /// `HGL_ENDED`: key -> seq
     ended: Mutex<HashMap<String, u64>>,
     completions: Mutex<HashMap<String, BTreeSet<hgl_ai_bus::DeliveryStamp>>>,
+    completion_cursors: Mutex<HashMap<String, hgl_ai_bus::DeliveryStamp>>,
+    completion_cursor_down: AtomicBool,
     /// Make the `HGL_ENDED` reads, or writes, fail.
     ended_reads_down: AtomicBool,
     ended_writes_down: AtomicBool,
@@ -921,9 +923,14 @@ impl FakeBus {
     }
 
     pub fn completed_assignment(&self, seat: &Seat, task: &TaskKey) -> Option<u64> {
-        g(&self.0.completions)
+        g(&self.0.completion_cursors)
             .get(&ended_key(seat, task))
-            .and_then(|stamps| stamps.last().map(|stamp| stamp.seq))
+            .map(|stamp| stamp.seq)
+    }
+
+    #[cfg(feature = "integration-tests")]
+    pub fn set_completion_cursor_down(&self, down: bool) {
+        self.0.completion_cursor_down.store(down, Ordering::SeqCst);
     }
 
     #[cfg(feature = "integration-tests")]
@@ -1777,6 +1784,11 @@ impl TaskBus for FakeBus {
             .entry(ended_key(seat, task))
             .or_default()
             .insert(delivery);
+        self.ended_up(&self.0.completion_cursor_down)?;
+        g(&self.0.completion_cursors)
+            .entry(ended_key(seat, task))
+            .and_modify(|cursor| *cursor = (*cursor).max(delivery))
+            .or_insert(delivery);
         self.0.watch.bump();
         Ok(())
     }

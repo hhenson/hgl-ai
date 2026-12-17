@@ -100,6 +100,65 @@ async fn try_last_slot(b: &Bus, mut checkpoint: serde_json::Value) -> Admission 
 }
 
 #[tokio::test]
+async fn replay_after_exact_write_keeps_the_last_slot_without_a_tree() {
+    use hgl_ai_bridge::bus::TaskBus;
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let note = assignment_note(1);
+    let seat = &note.recipient;
+    let mut inbox = b.inbox(seat).await.unwrap();
+    let seq = b.send(&note).await.unwrap().seq;
+    let first = publish(&b, &mut History::default()).await;
+    assert!(first.pending[0].in_flight);
+    let delivery = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let t = tree(&note, seq);
+    b.tree_put(&t).await.unwrap();
+
+    // Stop after the exact delivery commit, before the shared .assign CAS.
+    let stream = delivery.stamp().stream_created;
+    let key = hgl_ai_proto::ended_key(seat, &t.task);
+    let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+    js.get_key_value(hgl_ai_proto::KV_ENDED)
+        .await
+        .unwrap()
+        .put(
+            format!("{key}.assign.{stream}.{seq}.done"),
+            json!({"seq":seq,"stream":stream,"ended_at":"interrupted"})
+                .to_string()
+                .into(),
+        )
+        .await
+        .unwrap();
+    b.tree_del_of(&t).await.unwrap();
+    delivery.nak(Duration::ZERO).await.unwrap();
+    let successor = Bus::connect_url(&h.url, None).await.unwrap();
+    assert_eq!(
+        successor.assign_done_get(seat, &t.task).await.unwrap(),
+        None
+    );
+    let mut inbox = successor.inbox(seat).await.unwrap();
+    let replay = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    assert_eq!(replay.stamp(), delivery.stamp());
+    assert!(
+        successor
+            .recover_assign_completion(seat, &t.task, replay.stamp())
+            .await
+            .unwrap()
+    );
+    replay.ack().await.unwrap();
+    assert_eq!(b.inbox_settled_through(seat).await.unwrap(), Some(seq));
+    let recovered = publish(&b, &mut History::default()).await;
+    assert_eq!(recovered.repos["demo"].tasks, [1]);
+    assert!(!recovered.pending[0].in_flight);
+    let result = try_last_slot(&b, json!(recovered)).await;
+    assert!(matches!(result, Admission::Refused(why) if why.contains("cap reached: demo 1 of 1")));
+    assert_eq!(
+        b.assign_done_marker(seat, &t.task).await.unwrap(),
+        Some((seq, stream))
+    );
+}
+
+#[tokio::test]
 async fn buffered_assignment_holds_last_slot_across_expiry_and_replacement() {
     for replace in [false, true] {
         let Some(h) = hub() else { return };

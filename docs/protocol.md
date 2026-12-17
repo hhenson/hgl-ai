@@ -1375,7 +1375,9 @@ The bridge first records the exact completion at the same key with suffix
 `.<stream>.<seq>.done`. A later Sendback can advance the latest handoff
 while the Assign still needs tree repair. The exact record survives until
 the bucket's retention limit. The bridge waits for both writes before
-acknowledging successful work. The task stays open. A successor uses
+acknowledging successful work. On replay it finishes the shared cursor
+write even when the exact receipt or checkout already proves completion.
+A later cursor stands. The task stays open. A successor uses
 the shared record to finish a pending tree registration after
 handover. Upgrade all bridges that can serve a seat before relying on this
 recovery during a registry outage. When recovering a queued assignment across

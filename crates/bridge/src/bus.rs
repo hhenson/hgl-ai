@@ -248,6 +248,24 @@ pub trait CompletionBus: StateRead + Registry {
 }
 
 pub trait TaskBus: Send + Sync {
+    /// The exact receipt may have committed just before the bridge lost the
+    /// shared cursor write. Capacity relies on that cursor after settlement.
+    fn recover_assign_completion(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> impl Future<Output = Result<bool>> + Send {
+        async move {
+            if !self.completed_in_stream(seat, task, delivery).await? {
+                return Ok(false);
+            }
+            // Replay the idempotent writes. The CAS keeps any later handoff.
+            self.assign_done_put(seat, task, delivery).await?;
+            Ok(true)
+        }
+    }
+
     /// Durable repairs need exact proof even when an older reader can
     /// suppress a duplicate by sequence alone.
     fn completed_in_stream(

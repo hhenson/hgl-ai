@@ -1,6 +1,78 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
+async fn replay_repairs_shared_cursor_after_checkout_loss() {
+    replay_after_cursor_failure(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_repairs_shared_cursor_with_both_tree_markers() {
+    replay_after_cursor_failure(false).await;
+}
+
+async fn replay_after_cursor_failure(remove: bool) {
+    use hgl_ai_bridge::bus::TaskBus;
+    use hgl_ai_tree::Registry;
+
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let assign = note(Kind::Assign, "w1", 987, "original");
+    let task = assign.task().unwrap();
+    let worker = &assign.recipient;
+    let key = "build-1.w1.demo-987";
+    h.bus.set_completion_cursor_down(true);
+    h.bus.deliver_in_stream("w1", 10, 1, 1, assign.clone());
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .until("registered completion", || {
+            h.bus
+                .trees()
+                .get(key)
+                .is_some_and(|t| t.assign_done_seq == Some(1))
+        })
+        .await;
+    stop_after_fetch(tx, j).await;
+    assert!(!h.bus.events(1).contains(&Ev::Ack));
+    let stamp = hgl_ai_bus::DeliveryStamp {
+        stream_created: 10,
+        seq: 1,
+    };
+    assert!(
+        h.bus
+            .completed_in_stream(worker, &task, stamp)
+            .await
+            .unwrap()
+    );
+    assert_eq!(h.bus.completed_assignment(worker, &task), None);
+    let dir = h.work().join("w1/demo-987");
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir).unwrap().assign_done_seq,
+        Some(1)
+    );
+    if remove {
+        let trees = Trees::new(&h.cfg, h.git.clone()).unwrap();
+        trees.remove(worker, &task, false).unwrap().unwrap();
+        h.bus.tree_del(key).await.unwrap();
+        assert!(!dir.exists());
+    }
+
+    h.bus.deliver_in_stream("w1", 10, 1, 2, assign.clone());
+    h.bus
+        .deliver_in_stream("w1", 10, 2, 1, note(Kind::Closed, "w1", 988, "unrelated"));
+    let (tx, j) = h.start(&["w1"]);
+    assert_eq!(h.bus.wait_settled(2).await, [Ev::Ack]);
+    assert!(!h.bus.events(1).contains(&Ev::Ack));
+    h.bus.set_completion_cursor_down(false);
+    h.bus
+        .until("replay settled", || h.bus.events(1).contains(&Ev::Ack))
+        .await;
+    assert_eq!(h.bus.completed_assignment(worker, &task), Some(1));
+    assert_eq!(h.calls("codex").len(), 1);
+    assert_eq!(h.bus.trees().contains_key(key), !remove);
+    stop_after_fetch(tx, j).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn grouped_sendback_keeps_exact_assign_completion_during_registry_repair() {
     let h = harness();
     let (started, gate) = h.gate_first_turn();
