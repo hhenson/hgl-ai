@@ -297,8 +297,10 @@ isolated, seat-bound `controller` hub credential. The turn supplies no identity
 or finding revision. The bridge needs the writer credential beside its configuration
 and keeps its ordinary seat and inbox release credentials separate. The disposition
 may contain up to 32,663 bytes, leaving room in the 32 KiB reply for attribution
-and the retry marker. A follow-up question requires a fresh disposition even at
-the same head.
+and the retry marker. The proposal stays open until the resolver verifies the
+head, conversation and hub revision. Land and retries count a new disposition
+only at its verified head. A push or follow-up question requires a fresh
+disposition. Existing records from before this change retain their coverage.
 
 Exit 0 means resolved or already resolved. Exit 3 reports a refusal or an
 indeterminate result. With

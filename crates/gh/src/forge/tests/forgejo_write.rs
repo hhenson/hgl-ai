@@ -83,6 +83,8 @@ struct State {
     reviews_reads: usize,
     /// Run when the reviews list has been read this many times.
     on_reviews_read: Option<(usize, Hook)>,
+    /// Drop the resolver while it is waiting for this conversation read.
+    suspend_reviews_read: Option<usize>,
     pull_reads: usize,
     /// Applied when pull request #7 has been read this many times (a push between reads).
     on_pull_read: Option<(usize, StateHook)>,
@@ -124,6 +126,7 @@ impl Fake {
                 writes: Vec::new(),
                 reviews_reads: 0,
                 on_reviews_read: None,
+                suspend_reviews_read: None,
                 pull_reads: 0,
                 on_pull_read: None,
                 pull_fails: false,
@@ -429,7 +432,20 @@ impl Transport for Fake {
     fn send<'a>(&'a self, request: HttpRequest<'a>) -> Boxed<'a, Result<Reply>> {
         Box::pin(async move {
             match request.method {
-                Method::Get => Ok(self.read(&rel(request.url))),
+                Method::Get => {
+                    let path = rel(request.url);
+                    let reply = self.read(&path);
+                    if path == format!("{R}/pulls/7/reviews") {
+                        let suspend = {
+                            let s = self.state.lock().unwrap();
+                            s.suspend_reviews_read == Some(s.reviews_reads)
+                        };
+                        if suspend {
+                            return std::future::pending().await;
+                        }
+                    }
+                    Ok(reply)
+                }
                 method => self.write(method, &rel(request.url), request.body),
             }
         })
@@ -1264,6 +1280,7 @@ async fn thread_resolve_reports_the_write_when_the_head_moves() {
         (6, "resolve_review_thread"),
         // The head read after the CAS that made the resolution authoritative.
         (7, "resolve_review_thread"),
+        (8, "resolve_review_thread"),
     ] {
         let fx = Fx::new();
         let store = Memory::default();
@@ -1291,14 +1308,15 @@ async fn thread_resolve_reports_the_write_when_the_head_moves() {
     }
 }
 
-/// Race both conditional writes and the final verification. Never adopt
-/// or roll back the other writer's revision.
+/// Race the proposal, verification and publication. Never adopt the
+/// other writer's revision.
 #[tokio::test]
 async fn thread_resolve_refuses_a_changed_finding_revision() {
     for (at, phase) in [
         (4, "closure"),
         (6, "closure confirmation"),
         (7, "closure verification"),
+        (8, "closure verification"),
     ] {
         let fx = Fx::new();
         let store = Arc::new(Memory::default());
@@ -1313,6 +1331,7 @@ async fn thread_resolve_refuses_a_changed_finding_revision() {
                     let mut record: findings::FindingRecord = serde_json::from_str(value).unwrap();
                     record.add_reply(999);
                     record.resolved = None;
+                    record.publication = None;
                     *value = serde_json::to_string(&record).unwrap();
                     *rev += 1;
                 }),
@@ -1343,6 +1362,145 @@ async fn thread_resolve_refuses_a_changed_finding_revision() {
         assert!(record.replies.contains(&999));
         assert!(record.resolved.is_none());
         assert!(!forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+    }
+}
+
+#[tokio::test]
+async fn thread_resolve_interrupted_verification_cannot_satisfy_land_or_a_retry() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.fake.thread("owner-login", "fix", "src/a.rs", 3);
+    let s = settings();
+    let request = fx.request(t, HEAD);
+    let forge = fx.forge(None).with_existing_findings(&store);
+    let resolve = async || {
+        thread_resolve::resolve(&forge, &s, "alpha", &Asker::Owner, &request, &none()).await
+    };
+    // Authorization, two reply reads, marker lookup, closure snapshot, then
+    // the conversation check after writing the proposal.
+    fx.fake.set(|s| s.suspend_reviews_read = Some(6));
+    let mut first = Box::pin(resolve());
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(!forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+    fx.fake.set(|s| s.pull_fails = true);
+    assert!(resolve().await.is_err(), "a retry cannot skip verification");
+    drop(first);
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert!(record.closing.is_some() && record.resolved.is_none());
+    fx.fake.set(|s| s.pull_fails = false);
+    assert_eq!(resolve().await.unwrap(), ThreadResolution::Resolved);
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+}
+
+/// Drop the first publication acknowledgement, optionally after committing
+/// and changing the PR. Later requests go through normally.
+struct LostPublication {
+    inner: Memory,
+    fault: Mutex<Option<(bool, Hook)>>,
+}
+
+impl findings::FindingStore for LostPublication {
+    fn get<'a>(&'a self, key: &'a str) -> Boxed<'a, Result<Option<(String, u64)>>> {
+        self.inner.get(key)
+    }
+
+    fn create<'a>(&'a self, key: &'a str, value: &'a str) -> Boxed<'a, Result<bool>> {
+        self.inner.create(key, value)
+    }
+
+    fn update<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a str,
+        revision: u64,
+    ) -> Boxed<'a, Result<Option<u64>>> {
+        Box::pin(async move {
+            let record: findings::FindingRecord = serde_json::from_str(value).unwrap();
+            let fault = record
+                .publication
+                .and_then(|_| self.fault.lock().unwrap().take());
+            let Some((commit, after)) = fault else {
+                return self.inner.update(key, value, revision).await;
+            };
+            if commit {
+                assert!(self.inner.update(key, value, revision).await?.is_some());
+            }
+            after();
+            Err(Error::Response {
+                what: "hub".into(),
+                msg: "lost publication answer".into(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn thread_resolve_reconciles_lost_publication_even_when_the_head_moves() {
+    for (commit, moved) in [(false, false), (true, false), (true, true)] {
+        let fx = Fx::new();
+        let fake = fx.fake.clone();
+        let store = LostPublication {
+            inner: Memory::default(),
+            fault: Mutex::new(Some((
+                commit,
+                Box::new(move || {
+                    if moved {
+                        fake.set(|s| s.head = OTHER_HEAD.into());
+                    }
+                }),
+            ))),
+        };
+        let t = fx.fake.thread("owner-login", "fix", "src/a.rs", 3);
+        let s = settings();
+        let forge = fx.forge(None).with_existing_findings(&store);
+        let resolve = async |head: &str| {
+            thread_resolve::outcome(
+                thread_resolve::resolve(
+                    &forge,
+                    &s,
+                    "alpha",
+                    &Asker::Owner,
+                    &fx.request(t, head),
+                    &none(),
+                )
+                .await,
+            )
+            .unwrap()
+        };
+        let first = resolve(HEAD).await;
+        assert!(store.fault.lock().unwrap().is_none());
+        assert_eq!(
+            first,
+            if moved {
+                ResolveOutcome::HeadMovedAfterWrite {
+                    operation: "resolve_review_thread".into(),
+                    head: OTHER_HEAD.into(),
+                }
+            } else if commit {
+                ResolveOutcome::Resolved
+            } else {
+                ResolveOutcome::Indeterminate {
+                    reply_acknowledged: true,
+                }
+            }
+        );
+        let closed = commit && !moved;
+        assert_eq!(
+            forge.review_threads("alpha", 7).await.unwrap()[0].resolved,
+            closed
+        );
+        assert_eq!(
+            resolve(if moved { OTHER_HEAD } else { HEAD }).await,
+            if closed {
+                ResolveOutcome::AlreadyResolved
+            } else {
+                ResolveOutcome::Resolved
+            }
+        );
+        assert_eq!(
+            fx.fake.posts_to("pulls/7/reviews"),
+            if moved { 2 } else { 1 }
+        );
     }
 }
 
@@ -2286,6 +2444,10 @@ async fn a_later_question_at_a_resolved_line_has_its_own_opener() {
             ThreadResolution::Resolved,
             "mixed: {mixed}"
         );
+        fx.fake.set(|s| s.head = OTHER_HEAD.into());
+        let threads = forge.review_threads("alpha", 7).await.unwrap();
+        assert!(!threads[0].resolved);
+        assert_eq!(threads[0].first_comment.as_ref().unwrap().author, want);
     }
 }
 

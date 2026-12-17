@@ -38,6 +38,11 @@ pub struct FindingRecord {
     pub pending: Option<Pending>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved: Option<Resolved>,
+    /// Unique to one verified publication. It identifies our CAS after a
+    /// lost answer and pins its effect to `resolved.head`. Older closures
+    /// without this field retain their historical coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<Publication>,
     /// The comments this provider posted on the thread (its replies, newest last): they
     /// neither open a resolved thread again nor count as a later question.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -61,6 +66,13 @@ pub struct Pending {
     /// [`CLAIM_TTL`] whose reply is not on the thread was abandoned before its post.
     #[serde(default)]
     pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Publication {
+    pub attempt: String,
+    /// Preserve the question's opener if a push invalidates this disposition.
+    pub opened_after: Option<u64>,
 }
 
 /// How long a reply claim is held. The owner posts only while its claim is younger than half
@@ -91,9 +103,29 @@ impl FindingRecord {
         }
     }
 
-    /// Whether the thread is resolved, given the newest comment it holds now.
+    /// Conversation coverage alone. A new publication must also match the head.
     pub fn covers(&self, newest: u64) -> bool {
         self.resolved.as_ref().is_some_and(|r| newest <= r.covered)
+    }
+
+    pub(super) fn covers_at(&self, newest: u64, head: &str) -> bool {
+        self.covers(newest)
+            && (self.publication.is_none()
+                || self
+                    .resolved
+                    .as_ref()
+                    .is_some_and(|r| r.head.eq_ignore_ascii_case(head)))
+    }
+
+    /// A new question starts after the last closure. A head change alone
+    /// keeps the same question and must not give it back to an earlier opener.
+    pub(super) fn opened_after(&self, newest: u64) -> Option<u64> {
+        let last = self.resolved.as_ref()?.covered;
+        if newest > last {
+            Some(last)
+        } else {
+            self.publication.as_ref()?.opened_after
+        }
     }
 }
 
@@ -156,6 +188,7 @@ impl ThreadKey {
             marker: nonce(),
             pending: None,
             resolved: None,
+            publication: None,
             closing: None,
             replies: Vec::new(),
         }
@@ -291,6 +324,13 @@ pub async fn read(
         if hgl_ai_proto::check_head(&r.head).is_err() {
             return Err(bad("unreadable resolution"));
         }
+    }
+    if record
+        .publication
+        .as_ref()
+        .is_some_and(|p| !is_hex32(&p.attempt) || record.resolved.is_none())
+    {
+        return Err(bad("unreadable resolution publication"));
     }
     if let Some(p) = &record.pending
         && (hgl_ai_proto::check_head(&p.head).is_err()

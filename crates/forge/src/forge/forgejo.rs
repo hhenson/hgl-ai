@@ -2407,21 +2407,33 @@ impl Forge for ForgejoForge<'_> {
             self.full(repo)
         );
         let mut out = Vec::with_capacity(conversations.len());
+        let mut current_head = None;
         for c in &conversations {
             // FORGE-5: the provider's record, never the forge's `resolver`.
             let record = self.thread_record(repo, number, c).await?;
             let own = c.own_replies(record.as_ref());
             let own = own.as_slice();
             let newest = c.newest_other(own);
-            let resolved = record.as_ref().is_some_and(|r| r.covers(newest));
+            let covered = record.as_ref().is_some_and(|r| r.covers(newest));
+            // A push during publication (including a lost acknowledgement)
+            // must not authorize Land or a retry at a different head.
+            let resolved = match &record {
+                Some(r) if covered && r.publication.is_some() => {
+                    let head = match &current_head {
+                        Some(head) => head,
+                        None => current_head.insert(self.head_now(repo, number).await?),
+                    };
+                    r.covers_at(newest, head)
+                }
+                _ => covered,
+            };
             // A thread a closure covered and a later comment opened again is opened by the
             // comments after the closure: their author, when they share one, else nobody (so
             // only the owner or the controller may close it).
             let reopened = record
                 .as_ref()
-                .and_then(|r| r.resolved.as_ref())
                 .filter(|_| !resolved)
-                .map(|r| r.covered);
+                .and_then(|r| r.opened_after(newest));
             let (first, author) = match reopened {
                 None => (&c.first, str_at(&c.first, "/user/login")),
                 Some(covered) => c.opened_after(covered, own),

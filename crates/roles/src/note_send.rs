@@ -731,7 +731,9 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    // This checks authentication over loopback. A paused runtime can advance
+    // the exchange deadline while the socket is waiting for the OS.
+    #[tokio::test]
     async fn thread_resolver_authenticates_the_controller_inbox_before_calling_the_writer() {
         use hgl_ai_bridge::note_send::submit_resolution;
         let mut cfg = hgl_ai_config::Config::new("test");

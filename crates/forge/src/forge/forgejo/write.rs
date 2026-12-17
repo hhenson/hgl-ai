@@ -327,14 +327,14 @@ impl ForgejoForge<'_> {
         // One snapshot of the record decides both: first whether the caller's read is older
         // than the thread (a question came after what it authorized: refused, even when what
         // it read is already resolved), then whether this is a retry of a confirmed
-        // resolution (nothing written, whatever the head is now).
+        // resolution at the requested head (nothing written).
         let snapshot = findings::read(store, &key).await?;
         let read = snapshot.as_ref().map(|(record, _)| record);
         let target = c.newest_other(&c.own_replies(read));
         if seen.is_some_and(|v| v != target) {
             return Err(Error::FindingChanged("conversation check"));
         }
-        if read.is_some_and(|record| record.covers(target)) {
+        if read.is_some_and(|record| record.covers_at(target, expected_head)) {
             return Ok(ThreadResolution::AlreadyResolved);
         }
         let head = self.head_now(repo, number).await?;
@@ -346,19 +346,14 @@ impl ForgejoForge<'_> {
             Some(found) => found,
             None => findings::ensure_open(store, &key).await?,
         };
-        if record.covers(target) {
+        if record.covers_at(target, expected_head) {
             return Ok(ThreadResolution::AlreadyResolved);
         }
-        // Two steps: a closure written as `closing` reads open, and becomes `resolved` only
-        // once the head is read again after it. A stop or a failed read in between leaves the
-        // finding open; the next resolve writes its own.
-        let covered = record
-            .resolved
-            .as_ref()
-            .map_or(target, |r| r.covered.max(target));
+        // Keep the proposal invisible throughout verification. An interruption
+        // can leave only a proposal: another resolver must do its own checks.
         record.closing = Some(Resolved {
             head: expected_head.to_ascii_lowercase(),
-            covered,
+            covered: target,
         });
         fence.check("resolving the review thread").await?;
         let head = self.head_now(repo, number).await?;
@@ -368,49 +363,61 @@ impl ForgejoForge<'_> {
         let Some(closing) = findings::replace(store, &key, &record, revision).await? else {
             return Err(Error::FindingChanged("closure"));
         };
-        match self
+        if let Err(e) = self
             .check_thread_head_after(repo, number, expected_head, "resolve_review_thread")
             .await
         {
-            Ok(()) => {}
-            Err(e @ Error::ThreadWriteHeadMoved { .. }) => {
-                // Not confirmed: the closure is dropped and reads open, but it was written;
-                // the caller must not mistake that for nothing written.
+            if matches!(e, Error::ThreadWriteHeadMoved { .. }) {
                 record.closing = None;
                 let _ = findings::replace(store, &key, &record, closing).await;
-                return Err(e);
             }
-            Err(e) => return Err(e),
+            return Err(e);
         }
-        let previous = std::mem::replace(&mut record.resolved, record.closing.take());
-        fence.check("confirming the thread's resolution").await?;
-        let Some(confirmed) = findings::replace(store, &key, &record, closing).await? else {
+        if !matches!(findings::read(store, &key).await?, Some((_, rev)) if rev == closing) {
             return Err(Error::FindingChanged("closure confirmation"));
-        };
-        // A hub revision cannot fence a new Forgejo comment or push. Inspect both
-        // after the authoritative write. Even if the conversation read fails,
-        // a known head move must retain the write effect.
-        let current = self.conversation(repo, number, thread).await;
-        let verified = async {
+        }
+
+        // The hub revision cannot fence a new comment or a push. Verify the
+        // proposal before publishing, then sample both again for the result.
+        let verify = async |record: &findings::FindingRecord| {
+            let current = self.conversation(repo, number, thread).await;
             self.check_thread_head_after(repo, number, expected_head, "resolve_review_thread")
                 .await?;
             if !current?
-                .is_some_and(|(now, _)| now.newest_other(&now.own_replies(Some(&record))) == target)
+                .is_some_and(|(now, _)| now.newest_other(&now.own_replies(Some(record))) == target)
             {
                 return Err(Error::FindingChanged("conversation verification"));
             }
-            if !matches!(findings::read(store, &key).await?, Some((_, rev)) if rev == confirmed) {
-                return Err(Error::FindingChanged("closure verification"));
-            }
-            Ok(ThreadResolution::Resolved)
+            Ok(())
+        };
+        verify(&record).await?;
+        record.publication = Some(findings::Publication {
+            attempt: findings::nonce(),
+            opened_after: record.opened_after(target),
+        });
+        record.resolved = record.closing.take();
+        fence.check("confirming the thread's resolution").await?;
+        // Publication is irreversible. Readers apply the verified head and
+        // coverage themselves, even if this process stops during the CAS.
+        let write = findings::replace(store, &key, &record, closing).await;
+        if matches!(write, Ok(None)) {
+            return Err(Error::FindingChanged("closure verification"));
         }
-        .await;
-        if verified.is_err() {
-            // Undo only our own confirmation. A newer writer owns its revision.
-            record.resolved = previous;
-            let _ = findings::replace(store, &key, &record, confirmed).await;
+        let checked = verify(&record).await;
+        let observed = findings::read(store, &key).await;
+        checked?;
+        // Never identify another resolver's identical disposition as our
+        // write. The publication nonce survives a dropped acknowledgement.
+        let published = match (write, observed?) {
+            (Ok(Some(rev)), Some((_, current))) => rev == current,
+            (Err(_), Some((stored, rev))) if rev != closing && stored == record => true,
+            (Err(e), Some((_, rev))) if rev == closing => return Err(e),
+            _ => false,
+        };
+        if !published {
+            return Err(Error::FindingChanged("closure verification"));
         }
-        verified
+        Ok(ThreadResolution::Resolved)
     }
 
     /// Post `text` on the thread at `head`. No wait between the caller's last check and the
@@ -439,15 +446,25 @@ impl ForgejoForge<'_> {
             .token
             .as_deref()
             .ok_or_else(|| Error::Auth("no forge write credential for this repository".into()))?;
-        let sent = self
-            .send_as(
-                token,
-                Method::Post,
-                &format!("{api}/pulls/{number}/reviews"),
-                Some(&review),
-            )
-            .await
-            .map_err(|_| Error::ThreadReplyIndeterminate)?;
+        let path = format!("{api}/pulls/{number}/reviews");
+        let sent = if self.findings.is_some() {
+            // The marker supplies the comment and timestamp. Once Forgejo
+            // acknowledges the POST, a broken body cannot undo that effect.
+            self.transport
+                .send_status(Request::write(
+                    Method::Post,
+                    &self.url(&path),
+                    Some(&review),
+                    Some(&format!("token {token}")),
+                    MAX_JSON,
+                ))
+                .await
+                .map(|status| Reply::new(status, ""))
+        } else {
+            self.send_as(token, Method::Post, &path, Some(&review))
+                .await
+        }
+        .map_err(|_| Error::ThreadReplyIndeterminate)?;
         match sent.status {
             200..=299 | 400..=499 => Ok(sent),
             _ => Err(Error::ThreadReplyIndeterminate),
