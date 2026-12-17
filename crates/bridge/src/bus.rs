@@ -97,6 +97,11 @@ pub trait InboxBus: Send + Sync {
         slot: u64,
         expected_revision: u64,
     ) -> impl Future<Output = Result<u64>> + Send;
+    /// Consumer floor bound to its notes stream, including a zero floor.
+    fn inbox_progress(
+        &self,
+        seat: &Seat,
+    ) -> impl Future<Output = Result<hgl_ai_bus::DeliveryStamp>> + Send;
     /// Highest stream sequence guaranteed already settled on `seat`'s inbox consumer.
     fn inbox_settled_through(
         &self,
@@ -378,7 +383,7 @@ pub trait LeaseApi: Send + Sync + 'static {
 
 pub trait InboxApi: Send + 'static {
     type Delivery: DeliveryApi;
-    fn allow_unknown_kinds(&mut self) {}
+    fn configure_headless(&mut self) {}
     /// Pre-existing unacknowledged deliveries still awaiting redelivery.
     fn startup_pending(&self) -> usize {
         0
@@ -495,6 +500,9 @@ impl InboxBus for hgl_ai_bus::Bus {
     }
     async fn inbox_settled_through(&self, seat: &Seat) -> Result<Option<u64>> {
         hgl_ai_bus::Bus::inbox_settled_through(self, seat).await
+    }
+    async fn inbox_progress(&self, seat: &Seat) -> Result<hgl_ai_bus::DeliveryStamp> {
+        hgl_ai_bus::Bus::inbox_progress(self, seat).await
     }
     async fn retained_note(
         &self,
@@ -817,8 +825,9 @@ impl LeaseApi for hgl_ai_bus::Lease {
 }
 
 impl InboxApi for hgl_ai_bus::Inbox {
-    fn allow_unknown_kinds(&mut self) {
+    fn configure_headless(&mut self) {
         self.allow_unknown_kinds();
+        self.bind_release_decisions();
     }
     type Delivery = hgl_ai_bus::Delivery;
     fn startup_pending(&self) -> usize {

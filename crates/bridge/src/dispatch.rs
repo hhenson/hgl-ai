@@ -32,7 +32,7 @@ impl<B: BusApi> Bridge<B> {
             }
         };
         if seat.cfg.headless {
-            inbox.allow_unknown_kinds();
+            inbox.configure_headless();
         }
         fetch_inbox(
             name.clone(),
@@ -148,17 +148,12 @@ impl<B: BusApi> Bridge<B> {
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                 return;
             }
+            if !st.observe_release_stream(d.stamp().stream_created) {
+                // A handle buffered from a retired consumer cannot authorize
+                // a turn or a settlement on its successor.
+                return;
+            }
             if let Some(decision) = st.release.state.decision_for(seq) {
-                if st
-                    .release
-                    .attempted
-                    .get(&seq)
-                    .is_some_and(|stamp| *stamp != d.stamp())
-                {
-                    // The saved decision belongs to a different delivery.
-                    st.deferred.push((d, Instant::now() + self.opts.hub_retry));
-                    return;
-                }
                 if self.adopt_watch_record(seat.name(), st).await.is_err() {
                     st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                     return;
@@ -559,11 +554,11 @@ impl<B: BusApi> Bridge<B> {
                     task: task.clone(),
                     review: false,
                 })
-            && live(r.start.max(r.assign))
+            && live(r.start.map(|s| s.seq).max(r.assign))
         {
             // The same assignment in a running turn (or interrupted in this tree
             // while a follow-up runs ahead of its replay) must wait, not drop.
-            if r.start == Some(seq) || r.assign == Some(seq) {
+            if r.start == Some(delivery) || r.assign == Some(seq) {
                 return Err(BridgeError::Invalid("assignment tree in use".into()));
             }
             return Ok(Some(format!(
@@ -860,15 +855,24 @@ impl<B: BusApi> Bridge<B> {
             self.ack_ending(seat, st, d, &task).await;
             return;
         }
-        let mut protected = [false, true].into_iter().any(|review| {
-            !matching[review as usize]
-                && self
-                    .roles
-                    .task_dir(seat.name(), &task, review)
-                    .is_some_and(|dir| dir.exists())
-        });
         let end = d.seq();
-        let ends = |start: Option<u64>| start.is_none_or(|s| s < end);
+        let stamp = d.stamp();
+        // A checkout in a successor stream is outside this end's scope.
+        // Do not cache a task-wide end over the successor's lower cursor.
+        let mut protected = [false, true].into_iter().any(|review| {
+            self.roles
+                .task_dir(seat.name(), &task, review)
+                .is_some_and(|dir| {
+                    if !matching[review as usize] {
+                        dir.exists()
+                    } else {
+                        self.roles
+                            .read_removal(&dir)
+                            .is_some_and(|f| f.notes_stream > Some(stamp.stream_created))
+                    }
+                })
+        });
+        let ends = |start: Option<hgl_ai_bus::DeliveryStamp>| start.is_none_or(|s| s < stamp);
         let mut stopped = false;
         let mut kept = None;
         if let Some(r) = st.running.as_mut()
@@ -882,9 +886,12 @@ impl<B: BusApi> Bridge<B> {
                 let _ = r.stop.send(Stop::Now);
                 let out = (&mut r.handle).await;
                 let r = st.running.take().expect("checked");
-                self.finish(seat, r, out, st, Some(end), control).await;
+                self.finish(seat, r, out, st, Some(stamp), control).await;
                 stopped = true;
             } else {
+                protected |= r
+                    .start
+                    .is_some_and(|start| start.stream_created > stamp.stream_created);
                 kept = Some(r.target.clone());
             }
         }
@@ -941,7 +948,7 @@ impl<B: BusApi> Bridge<B> {
         // (a later seq) are newer intent and stay.
         let (moot, rest): (Vec<_>, Vec<_>) =
             std::mem::take(&mut st.pending).into_iter().partition(|p| {
-                !protected && p.seq() < d.seq() && p.note().task().as_ref() == Some(&task)
+                !protected && p.stamp() < stamp && p.note().task().as_ref() == Some(&task)
             });
         st.pending = rest;
         for p in &moot {
@@ -979,7 +986,8 @@ impl<B: BusApi> Bridge<B> {
                 let start = self
                     .roles
                     .read_removal(&dir)
-                    .and_then(|f| f.effective_seq());
+                    .as_ref()
+                    .and_then(hgl_ai_bus::DeliveryStamp::checkout);
                 if !ends(start) {
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, ?start, %target, "a tree made after this end; left alone");
                     continue;
@@ -1012,7 +1020,7 @@ impl<B: BusApi> Bridge<B> {
             match failed {
                 // Owed apart from the end, which stands: tried again until it works.
                 Some(e) => {
-                    lock(&seat.cleanup).owe_scoped(&task, review, end, &e, expected.as_deref());
+                    lock(&seat.cleanup).owe_scoped(&task, review, stamp, &e, expected.as_deref());
                     errors.push(format!(
                         "{e} (the removal is tried again every {:?} until it works)",
                         self.opts.cleanup_retry
@@ -1021,7 +1029,7 @@ impl<B: BusApi> Bridge<B> {
                 None => {
                     lock(&seat.cleanup).settle(&task, review);
                     if !review {
-                        self.retire_assignment(seat, st, &task, end).await;
+                        self.retire_assignment(seat, st, &task, stamp).await;
                     }
                 }
             }
@@ -1089,12 +1097,12 @@ impl<B: BusApi> Bridge<B> {
         seat: &Arc<SeatRt>,
         st: &mut SeatState<B::Delivery>,
         task: &TaskKey,
-        end: u64,
+        end: hgl_ai_bus::DeliveryStamp,
     ) {
         let repairs: Vec<_> = st
             .finishing_assigns
             .iter()
-            .filter(|(t, d)| t == task && d.seq < end)
+            .filter(|(t, d)| t == task && *d < end)
             .map(|(_, d)| *d)
             .collect();
         for delivery in repairs {
@@ -1301,7 +1309,7 @@ impl<B: BusApi> Bridge<B> {
                 .chain(st.tick_batch.values())
                 .any(|d| {
                     d.note().task().as_ref() == Some(&task)
-                        && d.seq() > o.end
+                        && d.stamp() > o.stamp()
                         && match self.plan(seat, d.note()) {
                             turn::Plan {
                                 target: Target::Tree { review, .. },
@@ -1336,7 +1344,8 @@ impl<B: BusApi> Bridge<B> {
                     || file.as_ref().is_some_and(|f| {
                         // A tree a newer assignment reused keeps its own `seq`; its newer
                         // handoff or completed assign proves it (hgl-ai#872).
-                        f.effective_seq().is_some_and(|seq| seq > o.end)
+                        hgl_ai_bus::DeliveryStamp::checkout(f)
+                            .is_some_and(|start| start >= o.stamp())
                     })
                 {
                     lock(&seat.cleanup).settle(&task, o.review);
@@ -1361,7 +1370,7 @@ impl<B: BusApi> Bridge<B> {
                 Ok(rm) => {
                     lock(&seat.cleanup).settle(&task, o.review);
                     if !o.review {
-                        self.retire_assignment(seat, st, &task, o.end).await;
+                        self.retire_assignment(seat, st, &task, o.stamp()).await;
                     }
                     let what = match &rm {
                         Some(rm) => {
@@ -1400,7 +1409,7 @@ impl<B: BusApi> Bridge<B> {
                 }
                 Err(e) => {
                     tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), %task, "the owed removal failed again: {e}");
-                    lock(&seat.cleanup).owe(&task, o.review, o.end, &e);
+                    lock(&seat.cleanup).owe(&task, o.review, o.stamp(), &e);
                 }
             }
         }

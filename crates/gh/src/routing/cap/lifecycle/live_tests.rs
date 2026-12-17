@@ -367,6 +367,38 @@ async fn a_replacement_stream_end_retires_surviving_trees_and_turns_during_resen
 }
 
 #[tokio::test]
+async fn taskless_controller_stamp_and_ack_floor_follow_stream_replacement() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let seat = Seat::new("controller").unwrap();
+    let note = Note::new(
+        Seat::new("worker").unwrap(),
+        seat.clone(),
+        Kind::Note,
+        "work",
+    );
+    let mut prior = None;
+    for _ in 0..2 {
+        if prior.is_some() {
+            recreate(&h.url).await;
+        }
+        let mut inbox = b.inbox(&seat).await.unwrap();
+        inbox.bind_release_decisions();
+        b.send(&note).await.unwrap();
+        let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+        let floor = b.inbox_progress(&seat).await.unwrap();
+        assert_eq!(floor.seq, 0);
+        assert_eq!(floor.stream_created, d.stamp().stream_created);
+        assert!(floor.stream_created > 0);
+        assert_eq!(d.seq, 1);
+        assert!(Some(d.stamp()) > prior);
+        d.ack().await.unwrap();
+        assert_eq!(b.inbox_progress(&seat).await.unwrap(), d.stamp());
+        prior = Some(d.stamp());
+    }
+}
+
+#[tokio::test]
 async fn old_marker_retries_neither_end_nor_admit_a_reused_sequence() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;

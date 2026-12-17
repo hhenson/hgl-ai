@@ -25,6 +25,9 @@ pub struct Owed {
     pub review: bool,
     /// Stream sequence of the ending note: a tree made for a later note is not this one's.
     pub end: u64,
+    /// Original delivery generation, including across restart and retry.
+    #[serde(default)]
+    pub end_stream: i128,
     /// Expected branch or review head for a branch-scoped landing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected: Option<String>,
@@ -39,6 +42,13 @@ pub struct Owed {
 }
 
 impl Owed {
+    pub fn stamp(&self) -> hgl_ai_bus::DeliveryStamp {
+        hgl_ai_bus::DeliveryStamp {
+            stream_created: self.end_stream,
+            seq: self.end,
+        }
+    }
+
     pub fn task(&self) -> TaskKey {
         TaskKey {
             repo: self.repo.clone(),
@@ -120,6 +130,7 @@ impl Cleanup {
             issue: tree.task.issue,
             review: true,
             end,
+            end_stream: 0,
             expected: None,
             audit: Some(tree.clone()),
             error: String::new(),
@@ -134,7 +145,13 @@ impl Cleanup {
     }
 
     /// Record (or update) a failed removal of `task`'s tree.
-    pub fn owe(&mut self, task: &TaskKey, review: bool, end: u64, error: &str) {
+    pub fn owe(
+        &mut self,
+        task: &TaskKey,
+        review: bool,
+        end: hgl_ai_bus::DeliveryStamp,
+        error: &str,
+    ) {
         self.owe_scoped(task, review, end, error, None);
     }
 
@@ -142,7 +159,7 @@ impl Cleanup {
         &mut self,
         task: &TaskKey,
         review: bool,
-        end: u64,
+        end: hgl_ai_bus::DeliveryStamp,
         error: &str,
         expected: Option<&str>,
     ) {
@@ -159,10 +176,11 @@ impl Cleanup {
             .find(|o| o.audit.is_none() && o.task() == *task && o.review == review)
         {
             Some(o) => {
-                if end > o.end || (end == o.end && expected.is_some()) {
+                if end > o.stamp() || (end == o.stamp() && expected.is_some()) {
                     o.expected = expected.map(str::to_owned);
+                    o.end_stream = end.stream_created;
+                    o.end = end.seq;
                 }
-                o.end = o.end.max(end);
                 o.error = error;
                 o.tries += 1;
             }
@@ -170,7 +188,8 @@ impl Cleanup {
                 repo: task.repo.clone(),
                 issue: task.issue,
                 review,
-                end,
+                end: end.seq,
+                end_stream: end.stream_created,
                 expected: expected.map(str::to_owned),
                 audit: None,
                 error,
@@ -248,7 +267,15 @@ mod tests {
         let mut cleanup = Cleanup::load(path.clone());
         cleanup.begin_audit(&tree, 12).unwrap();
         assert!(cleanup.invalid_reports().is_empty());
-        cleanup.owe(&task, true, 12, "invalid repo");
+        cleanup.owe(
+            &task,
+            true,
+            hgl_ai_bus::DeliveryStamp {
+                stream_created: 0,
+                seq: 12,
+            },
+            "invalid repo",
+        );
         assert_eq!(cleanup.invalid_reports(), [(task.clone(), 12)].into());
         cleanup.settle_invalid_report(&task, 12);
 
@@ -266,17 +293,30 @@ mod tests {
             issue: 7,
         };
         let mut c = Cleanup::load(p.clone());
+        let stamp = hgl_ai_bus::DeliveryStamp {
+            stream_created: 20,
+            seq: 12,
+        };
         c.owe_scoped(
             &t,
             false,
-            12,
+            stamp,
             "salvage: No space left on device\nmore",
             Some("codex/q7-first"),
         );
-        c.owe(&t, false, 12, "again");
+        c.owe(
+            &t,
+            false,
+            hgl_ai_bus::DeliveryStamp {
+                stream_created: 10,
+                seq: 35,
+            },
+            "again",
+        );
         let again = Cleanup::load(p.clone());
         let owed = again.list();
         assert_eq!(owed.len(), 1);
+        assert_eq!(owed[0].stamp(), stamp);
         assert_eq!((owed[0].tries, owed[0].error.as_str()), (2, "again"));
         assert_eq!(owed[0].expected.as_deref(), Some("codex/q7-first"));
         let mut c = again;

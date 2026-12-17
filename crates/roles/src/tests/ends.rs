@@ -1185,6 +1185,69 @@ async fn a_cleanup_retry_replayed_across_a_restart_keeps_the_reassigned_tree() {
     stop_paused(tx, j).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn cleanup_orders_end_and_reused_checkout_by_stream_across_restart() {
+    for journal in [false, true] {
+        let mut h = harness();
+        h.opts.cleanup_retry = Duration::from_millis(150);
+        h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .deliver_in_stream("w1", 10, 40, 1, note(Kind::Assign, "w1", 90, "original"));
+        h.bus
+            .until("original assignment", || h.bus.events(40) == [Ev::Ack])
+            .await;
+        h.bus
+            .deliver_in_stream("w1", 20, 1, 1, note(Kind::Sendback, "w1", 90, "new stream"));
+        h.bus
+            .until("checkout reused", || h.bus.events(1) == [Ev::Ack])
+            .await;
+        stop_after_fetch(tx, j).await;
+        let dir = h.work().join("w1/demo-90");
+        let sentinel = dir.join("src/local.txt");
+        std::fs::write(&sentinel, "keep").unwrap();
+        let end = note(Kind::Closed, "w1", 90, "closed");
+        if journal {
+            let p = h.root.join("data/bridge/cleanup/w1.json");
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, r#"[{"repo":"demo","issue":90,"review":false,"end":35,"end_stream":10,"error":"retry","tries":1}]"#).unwrap();
+        } else {
+            h.bus.deliver_in_stream("w1", 10, 35, 2, end.clone());
+        }
+        let (tx, j) = h.start(&["w1"]);
+        if journal {
+            paused_until("old removal retired", || owed(&h, 90).is_none()).await;
+        } else {
+            h.bus
+                .until("delayed end settled", || h.bus.events(35) == [Ev::Ack])
+                .await;
+        }
+        assert!(sentinel.exists(), "journal={journal}");
+        assert!(h.bus.trees().contains_key("build-1.w1.demo-90"));
+        let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
+        if journal {
+            std::fs::create_dir_all(obstruction.join("x")).unwrap();
+        }
+        h.bus.deliver_in_stream("w1", 20, 2, 1, end);
+        h.bus
+            .until("current end settled", || h.bus.events(2) == [Ev::Ack])
+            .await;
+        stop_after_fetch(tx, j).await;
+        if journal {
+            let entry = owed(&h, 90).unwrap();
+            assert_eq!(entry["end_stream"], 20);
+            assert_eq!(entry["end"], 2);
+            std::fs::remove_dir_all(obstruction).unwrap();
+            let (tx, j) = h.start(&["w1"]);
+            h.bus
+                .until("current removal retried", || owed(&h, 90).is_none())
+                .await;
+            stop_after_fetch(tx, j).await;
+        }
+        assert!(!dir.exists());
+    }
+}
+
 /// hgl-ai#872: an owed removal whose settle failed to save survives a restart even though
 /// the reassignment's turn ran: the tree's own records name the newer assignment, so the
 /// replayed retry retires without removing the tree, and later task notes still route to it.

@@ -164,6 +164,10 @@ pub struct ReleaseEntry {
 /// Durable release decisions and pending-notice index for one headless controller seat.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxRelease {
+    /// Notes stream creation time for every decision and notice wait set.
+    /// Independent of the seat lease fence, which changes on takeover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_stream: Option<i128>,
     /// Seat lease generation owning the current record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fence: Option<ReleaseFence>,
@@ -775,6 +779,21 @@ impl Bus {
         let (_, info) = self.inbox_consumer(seat).await?;
         Ok(info.map(|i| i.ack_floor.stream_sequence))
     }
+
+    /// A floor is meaningful only in the stream that owned the consumer.
+    pub async fn inbox_progress(&self, seat: &Seat) -> Result<crate::DeliveryStamp> {
+        let stream_created = self.notes_created().await?;
+        let seq = self.inbox_settled_through(seat).await?.unwrap_or_default();
+        if self.notes_created().await? != stream_created {
+            return Err(BusError::Nats(
+                "notes stream changed during ACK floor read".into(),
+            ));
+        }
+        Ok(crate::DeliveryStamp {
+            stream_created,
+            seq,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -815,6 +834,7 @@ mod tests {
         let now = DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::seconds(1_700_000_000);
         let (dead, cannot) = sample_notices(seat);
         InboxRelease {
+            notes_stream: None,
             fence: Some(ReleaseFence {
                 generation: 3,
                 lease_token: "0123456789abcdef0123456789abcdef".into(),

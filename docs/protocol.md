@@ -559,8 +559,10 @@ standing Ready while it is retained.
   cannot be read, an ending note while its end cannot be recorded (PROTO-8). An ending
   note whose end `HGL_ENDED` already holds (a redelivery) is acknowledged
   without action. An ending note acts only on a tree made for a note with a
-  lower sequence than its own (`task.json` records it) and on that tree's turn;
-  a tree made for a later note is a restart of the task and is left alone. Of
+  lower position than its own (`task.json` records it) and on that tree's turn.
+  Immediate removal and the cleanup journal compare the notes stream creation
+  time first, then the sequence of the latest handoff or tree creation.
+  A tree made for a later note is a restart of the task and is left alone. Of
   the notes of a turn it stops, the later ones are naked, not acknowledged. A
   removal that fails (a salvage patch that cannot be written, a local branch git
   refuses to delete: the task directory then stays, its record set aside before the

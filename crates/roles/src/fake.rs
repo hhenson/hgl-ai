@@ -157,6 +157,7 @@ struct Inner {
     release_updates_held: AtomicU64,
     /// Simulated consumer ack_floor per seat, when explicitly set by a test.
     settled_through: Mutex<HashMap<Seat, u64>>,
+    inbox_stream: Mutex<i128>,
     /// Fail the next `n` `inbox_settled_through` calls.
     settled_through_failures: Mutex<usize>,
     /// Held-record writes that would settle the given sequence, failed so many times.
@@ -760,6 +761,9 @@ impl FakeBus {
     }
 
     pub fn deliver_in_stream(&self, to: &str, stream: i128, seq: u64, delivered: u64, note: Note) {
+        let mut current = g(&self.0.inbox_stream);
+        *current = (*current).max(stream);
+        drop(current);
         let subject = note.subject();
         self.enqueue(
             Seat::new(to).unwrap(),
@@ -1387,6 +1391,13 @@ impl InboxBus for FakeBus {
         let new_rev = self.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
         map.insert((seat.clone(), slot), (None, new_rev));
         Ok(new_rev)
+    }
+    async fn inbox_progress(&self, seat: &Seat) -> Result<hgl_ai_bus::DeliveryStamp> {
+        let seq = self.inbox_settled_through(seat).await?.unwrap_or_default();
+        Ok(hgl_ai_bus::DeliveryStamp {
+            seq,
+            stream_created: *g(&self.0.inbox_stream),
+        })
     }
     async fn inbox_settled_through(&self, seat: &Seat) -> Result<Option<u64>> {
         let mut failures = g(&self.0.settled_through_failures);

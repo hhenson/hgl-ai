@@ -317,6 +317,17 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         let create = self.roles.choose_create(creates);
+        let creator = create.as_ref().map(|(seq, _)| hgl_ai_bus::DeliveryStamp {
+            stream_created: stream,
+            seq: *seq,
+        });
+        // A Sendback can reuse a checkout without a creation plan. Protect
+        // that handoff even while the turn is still writing the task file.
+        let handoff = group
+            .iter()
+            .filter(|d| matches!(d.note().kind, Kind::Assign | Kind::Sendback))
+            .map(|d| d.stamp())
+            .max();
         let group_assign = group
             .iter()
             .filter(|d| d.note().kind == Kind::Assign)
@@ -333,8 +344,9 @@ impl<B: BusApi> Bridge<B> {
                         let file = self.roles.read_task(&dir);
                         let start = file
                             .as_ref()
-                            .and_then(|f| f.effective_seq())
-                            .max(create.as_ref().map(|(seq, _)| *seq));
+                            .and_then(hgl_ai_bus::DeliveryStamp::checkout)
+                            .max(creator)
+                            .max(handoff);
                         let file_assign = (!*review)
                             .then(|| {
                                 file.as_ref().and_then(|f| {
@@ -355,7 +367,7 @@ impl<B: BusApi> Bridge<B> {
                         (start, file_assign.max(group_assign))
                     }
                     _ => (
-                        create.as_ref().map(|(seq, _)| *seq),
+                        creator.max(handoff),
                         (!*review).then_some(group_assign).flatten(),
                     ),
                 }
@@ -449,7 +461,7 @@ impl<B: BusApi> Bridge<B> {
         })
     }
 
-    /// Settle the notes of an ended turn by its outcome; `end` is the stream sequence of
+    /// Settle the notes of an ended turn by its outcome. `end` is the delivery stamp of
     /// the ending note that stopped it, if one did. A real failure is counted and naked (or
     /// dead-lettered); an administrative hold keeps the notes in `pending`, alive, and spends
     /// no delivery (PROTO-8).
@@ -459,7 +471,7 @@ impl<B: BusApi> Bridge<B> {
         r: Running<B::Delivery>,
         out: std::result::Result<TurnOut, JoinError>,
         st: &mut SeatState<B::Delivery>,
-        end: Option<u64>,
+        end: Option<hgl_ai_bus::DeliveryStamp>,
         control: &SeatControl,
     ) {
         let ds: Vec<Arc<B::Delivery>> = lock(&r.deliveries).clone();
@@ -519,7 +531,7 @@ impl<B: BusApi> Bridge<B> {
             let mut keep = Vec::new();
             let mut moot = Vec::new();
             for d in ds {
-                if d.seq() < e {
+                if d.stamp() < e {
                     moot.push(PendingRelease::ack(d));
                 } else {
                     keep.push(d);
@@ -621,7 +633,7 @@ impl<B: BusApi> Bridge<B> {
                 // later ones are newer intent and run again.
                 let mut moot = Vec::new();
                 for d in ds {
-                    if end.is_none_or(|e| d.seq() < e) {
+                    if end.is_none_or(|e| d.stamp() < e) {
                         st.resolved_receipts.remove(&d.seq());
                         moot.push(PendingRelease::ack(d));
                     } else {

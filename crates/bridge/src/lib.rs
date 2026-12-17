@@ -518,7 +518,7 @@ struct Running<D> {
     target: Target,
     /// The highest stream sequence of this tree's work (`task.json` `effective_seq`, or
     /// this turn's creating note); `None` when unknown. Used for end-note protection.
-    start: Option<u64>,
+    start: Option<hgl_ai_bus::DeliveryStamp>,
     /// Unfinished `assign` stream sequence of this implementor turn (from `task.json`
     /// `assign_seq`/`seq` ahead of `assign_done_seq`, or the turn's own `assign` note);
     /// `None` when no assignment replay may defer on it.

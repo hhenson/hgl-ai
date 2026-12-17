@@ -2353,6 +2353,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             .seq;
         let now = chrono::Utc::now();
         let forged = InboxRelease {
+            notes_stream: None,
             fence: None,
             decisions: [(
                 must_run,
@@ -2412,6 +2413,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             .seq;
         let (_, rev) = authority.inbox_release_get(&controller).await.unwrap();
         let legit = InboxRelease {
+            notes_stream: None,
             fence: None,
             decisions: [(
                 handled,
@@ -2595,6 +2597,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
         .seq;
     let (_, rev) = signed_bus.inbox_release_get(&controller).await.unwrap();
     let legit = InboxRelease {
+        notes_stream: None,
         fence: None,
         decisions: [(
             signed_seq,

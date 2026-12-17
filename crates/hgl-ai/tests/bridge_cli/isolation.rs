@@ -279,6 +279,7 @@ async fn stage(
         .unwrap()
         .seq;
     let mut pending = InboxRelease {
+        notes_stream: None,
         fence: Some(ReleaseFence {
             generation,
             lease_token: lease.record().token.clone(),

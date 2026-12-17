@@ -579,6 +579,7 @@ impl Bus {
         let opened_pending = u64::try_from(info.num_ack_pending).unwrap_or(0);
         Ok(Inbox {
             allow_unknown: false,
+            bind_releases: false,
             intake: self.intake.clone(),
             seat: seat.clone(),
             consumer,
@@ -1037,7 +1038,7 @@ impl Inbox {
 }
 
 impl Delivery {
-    /// Marker position for a bridge assignment or end. Other deliveries have no stream binding.
+    /// Original stream position for task, end and headless controller deliveries.
     pub fn stamp(&self) -> DeliveryStamp {
         DeliveryStamp {
             seq: self.seq,

@@ -299,6 +299,54 @@ async fn duplicates_of_acked_notes_are_not_held_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn lost_ack_before_replacement_does_not_block_or_settle_reused_sequence() {
+    for (restart, stream) in [(true, 20), (false, 20), (true, 10)] {
+        let mut h = harness();
+        headless_controller(&mut h);
+        let n = note(Kind::Note, "claude", 11, "[coord] Alert: controller work");
+        h.bus.set_settled_through("claude", 0);
+        h.bus.lose_ack_reply(4);
+        let mut bridge = Some(h.start(&["claude"]));
+        h.bus.deliver_in_stream("claude", 10, 4, 1, n.clone());
+        h.bus
+            .until("unconfirmed ACK persisted", || {
+                h.bus.events(4) == [Ev::Ack]
+                    && h.bus
+                        .release_record("claude")
+                        .is_some_and(|r| r.decisions.contains_key(&4))
+            })
+            .await;
+        assert_eq!(
+            h.bus.release_record("claude").unwrap().notes_stream,
+            Some(10)
+        );
+        if restart {
+            let (tx, j) = bridge.take().unwrap();
+            stop_after_fetch(tx, j).await;
+        }
+        // No intervening floor confirmation. The replacement consumer's
+        // floor cannot advance through 4 until this delivery runs.
+        h.bus.deliver_in_stream("claude", stream, 4, 2, n);
+        if restart {
+            bridge = Some(h.start(&["claude"]));
+        }
+        h.bus
+            .until("reused sequence settled", || {
+                h.bus.events(4) == [Ev::Ack, Ev::Ack]
+                    && h.bus.release_record("claude").is_some_and(|r| r.is_empty())
+            })
+            .await;
+        assert_eq!(h.calls("codex").len(), if stream == 10 { 1 } else { 2 });
+        assert_eq!(
+            h.bus.release_record("claude").unwrap().notes_stream,
+            Some(stream)
+        );
+        let (tx, j) = bridge.unwrap();
+        stop_after_fetch(tx, j).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn lost_ack_floor_settles_only_the_buffered_delivery_generation() {
     let mut h = harness();
     headless_controller(&mut h);
@@ -546,6 +594,7 @@ async fn delayed_saved_term_survives_an_unrelated_tick_settlement() {
     h.bus.set_release_record(
         "claude",
         InboxRelease {
+            notes_stream: None,
             fence: None,
             decisions: [(
                 delayed,
@@ -804,6 +853,7 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
     h.bus.set_release_record(
         "claude",
         hgl_ai_bus::InboxRelease {
+            notes_stream: None,
             fence: None,
             decisions: [(
                 settled,
@@ -1365,6 +1415,7 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
         .await
         .unwrap();
     let seeded = InboxRelease {
+        notes_stream: None,
         fence: None,
         decisions: [(
             handled,
@@ -1661,6 +1712,7 @@ async fn stale_release_writer_is_fenced_and_stopped_on_takeover() {
         .steal_lease(&hgl_ai_proto::seat_lock_key(&seat("claude")), "replacement");
     let now = chrono::Utc::now();
     let replacement = InboxRelease {
+        notes_stream: None,
         fence: Some(ReleaseFence {
             generation: 2,
             lease_token: "replacement-lease-token".into(),
@@ -1734,6 +1786,7 @@ async fn out_of_order_terminated_delivery_reconciles_when_earlier_seq_acks_and_a
     h.bus.set_release_record(
         "claude",
         InboxRelease {
+            notes_stream: None,
             fence: None,
             decisions: [(
                 seq2,
@@ -1868,6 +1921,7 @@ async fn pending_notice_reconciles_prior_publication_after_duplicate_window_expi
     h.bus.set_release_record(
         "claude",
         hgl_ai_bus::InboxRelease {
+            notes_stream: None,
             fence: None,
             decisions: Default::default(),
             notices: [(id.clone(), notice.meta(0, slot_rev))].into(),
@@ -2141,6 +2195,7 @@ async fn live_out_of_order_reconciliation_and_expired_dup_window_on_jetstream() 
         .await
         .unwrap();
     let seeded = InboxRelease {
+        notes_stream: None,
         fence: None,
         decisions: [(
             seq2,
@@ -2246,6 +2301,7 @@ async fn stale_adoption_is_fenced_on_either_side_of_lease_confirmation() {
 
     let now = chrono::Utc::now();
     let replacement = InboxRelease {
+        notes_stream: None,
         fence: Some(ReleaseFence {
             generation: 2,
             lease_token: "replacement-token".into(),
@@ -2331,6 +2387,7 @@ async fn saved_settlement_drains_when_release_index_is_full() {
     // token that adoption will install, but NOT enough room for a new dead-letter + meta).
     let base_seq = 1_000_000u64;
     let build = |count: u64| InboxRelease {
+        notes_stream: None,
         fence: Some(ReleaseFence {
             generation: 1,
             lease_token: "fake-000000000000000000000001".into(),
@@ -2451,6 +2508,7 @@ async fn cannot_start_group_recovers_across_restart_between_chunks() {
     h.bus.set_release_record(
         "claude",
         InboxRelease {
+            notes_stream: None,
             fence: None,
             decisions: Default::default(),
             notices: [(id.clone(), notice.meta(0, slot_rev))].into(),
@@ -2571,6 +2629,7 @@ async fn notice_payload_purge_recovers_after_interrupted_cleanup_and_orphan_put(
     h.bus.set_release_record(
         "claude",
         InboxRelease {
+            notes_stream: None,
             fence: None,
             decisions: Default::default(),
             notices: Default::default(),
@@ -2614,6 +2673,7 @@ async fn notice_payload_purge_recovers_after_interrupted_cleanup_and_orphan_put(
     h.bus.set_release_record(
         "claude",
         InboxRelease {
+            notes_stream: None,
             fence: None,
             decisions: Default::default(),
             notices: Default::default(),
@@ -2698,6 +2758,7 @@ async fn displaced_bridge_cannot_overwrite_or_purge_reused_notice_slot() {
         .set_release_notice_at("claude", 0, purged_rev, b_notice.clone())
         .unwrap();
     let b_index = InboxRelease {
+        notes_stream: None,
         fence: Some(ReleaseFence {
             generation: 2,
             lease_token: "replacement-token-a".into(),
@@ -2794,6 +2855,7 @@ async fn displaced_bridge_cannot_overwrite_or_purge_reused_notice_slot() {
         .set_release_notice_at("claude", 0, purged_rev, b2_notice.clone())
         .unwrap();
     let b2_index = InboxRelease {
+        notes_stream: None,
         fence: Some(ReleaseFence {
             generation: 2,
             lease_token: "replacement-token-b".into(),
@@ -2854,6 +2916,7 @@ async fn live_release_cas_boundary_and_chunking_on_jetstream() {
     let now = chrono::Utc::now();
     let base_seq = 1_000_000u64;
     let build = |count: u64, generation: u64, token: &str| InboxRelease {
+        notes_stream: None,
         fence: Some(ReleaseFence {
             generation,
             lease_token: token.into(),
@@ -2987,6 +3050,7 @@ async fn purge_conflict_retry_is_fenced_against_takeover_before_and_after_owners
     h.bus.set_release_record(
         "claude",
         InboxRelease {
+            notes_stream: None,
             fence: None,
             decisions: Default::default(),
             notices: Default::default(),
@@ -3011,6 +3075,7 @@ async fn purge_conflict_retry_is_fenced_against_takeover_before_and_after_owners
         .set_release_notice_at("claude", 0, purged_rev, b_notice.clone())
         .unwrap();
     let b_index = InboxRelease {
+        notes_stream: None,
         fence: Some(ReleaseFence {
             generation: 2,
             lease_token: "replacement-purge-retry-a".into(),
@@ -3050,6 +3115,7 @@ async fn purge_conflict_retry_is_fenced_against_takeover_before_and_after_owners
     h.bus.set_release_record(
         "claude",
         InboxRelease {
+            notes_stream: None,
             fence: None,
             decisions: Default::default(),
             notices: Default::default(),
@@ -3081,6 +3147,7 @@ async fn purge_conflict_retry_is_fenced_against_takeover_before_and_after_owners
         .set_release_notice_at("claude", 0, purged_rev, b2_notice.clone())
         .unwrap();
     let b2_index = InboxRelease {
+        notes_stream: None,
         fence: Some(ReleaseFence {
             generation: 2,
             lease_token: "replacement-purge-retry-b".into(),
@@ -3562,6 +3629,7 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
     h.bus.set_release_record(
         "claude",
         hgl_ai_bus::InboxRelease {
+            notes_stream: None,
             fence: None,
             decisions: Default::default(),
             notices: [(dead_id, dead.meta(0, slot_rev))].into(),
@@ -3605,6 +3673,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
             .insert(Runtime::Codex, h.bin.join("missing-codex"));
 
         let gen1_rec = InboxRelease {
+            notes_stream: None,
             fence: Some(gen1_fence.clone()),
             ..Default::default()
         };
@@ -3659,6 +3728,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
             .insert(Runtime::Codex, h.bin.join("missing-codex"));
 
         let gen1_rec = InboxRelease {
+            notes_stream: None,
             fence: Some(gen1_fence.clone()),
             ..Default::default()
         };
@@ -3738,6 +3808,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
         };
         let _orphan_rev = h.bus.set_release_notice("claude", 0, orphan);
         let gen1_rec = InboxRelease {
+            notes_stream: None,
             fence: Some(gen1_fence),
             decisions: Default::default(),
             notices: Default::default(),
