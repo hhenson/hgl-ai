@@ -34,21 +34,25 @@ impl StageReviewers<'_> {
     }
 
     pub fn eligible(&self, model: Model, seat: &Seat) -> bool {
-        let s = self.settings;
         self.assigned(seat)
             && model.serves(self.hosts, seat)
-            && self.bus.is_none_or(|bus| {
-                bus.permits_own_note_sender(self.repo, &s.coord_seat)
-                    .unwrap_or_else(|| {
-                        s.review_publishers
-                            .keys(&s.controller, &s.coord_seat)
-                            .get(&s.coord_seat)
-                            .is_some_and(|keys| {
-                                bus.nkey_public()
-                                    .is_some_and(|signer| keys.contains(&signer))
-                            })
-                    })
-            })
+            && self.can_publish_as(&self.settings.coord_seat)
+    }
+
+    pub(crate) fn can_publish_as(&self, sender: &Seat) -> bool {
+        let s = self.settings;
+        self.bus.is_none_or(|bus| {
+            bus.permits_own_note_sender(self.repo, sender)
+                .unwrap_or_else(|| {
+                    s.review_publishers
+                        .keys(&s.controller, &s.coord_seat)
+                        .get(sender)
+                        .is_some_and(|keys| {
+                            bus.nkey_public()
+                                .is_some_and(|signer| keys.contains(&signer))
+                        })
+                })
+        })
     }
 
     // A manual assignment can use a reviewer outside the automatic preferences.
@@ -215,7 +219,9 @@ enum Purpose<'a> {
 struct Verification {
     // Scheduling can renew a completed review that lost its live binding.
     // Only current originals may supply coverage, prior scope or landing credit.
-    completed: BTreeSet<u64>,
+    // An independent direct original can resolve findings without proving
+    // that a particular assignment was completed.
+    completed: BTreeMap<u64, Option<u64>>,
     current: Option<VerifiedReviews>,
 }
 
@@ -290,7 +296,7 @@ impl VerifiedReviews {
         let keys = reviewer_keys(s, repo);
         let publishers = s.review_publishers.keys(&s.controller, &s.coord_seat);
         let mut proof = Self::default();
-        let mut completed = BTreeSet::new();
+        let mut completed = BTreeMap::new();
         for (seq, reviewer) in candidates {
             if seq == 0 || proof.reviews.contains_key(&seq) {
                 continue;
@@ -417,7 +423,7 @@ impl VerifiedReviews {
                 None
             };
             if let Purpose::History { finding } = purpose {
-                completed.insert(seq);
+                completed.insert(seq, assignment_seq);
                 if seq <= finding {
                     continue;
                 }

@@ -55,6 +55,36 @@ struct Turn {
     at_head: usize,
 }
 
+// Older coordinator passes wrote the controller into the sender field.
+// Recognize only the old train notice as a coordinator scheduling event.
+// This never authenticates a controller assignment or confirmation.
+async fn legacy_coord_handoff(
+    bus: &Bus,
+    s: &Settings,
+    keys: &BTreeMap<Seat, Vec<String>>,
+    item: &StreamNote,
+) -> Result<bool> {
+    let n = &item.note;
+    let (Some(repo), Some(head), Some(coord)) = (&n.repo, &n.head, s.review_coordinator()) else {
+        return Ok(false);
+    };
+    let Some(key) = keys.get(coord) else {
+        return Ok(false);
+    };
+    if n.sender != s.controller
+        || n.base.is_some()
+        || bus.permits_note_sender(repo, coord).is_some()
+        || item.msg_id.as_ref() != Some(&n.msg_id())
+        || !n.body.starts_with(&format!(
+            "[{}] Review handoff: {repo}#{} at {head}\n\nSelect an eligible first reviewer for a full review at the new head.",
+            s.controller_runtime, n.issue
+        ))
+    {
+        return Ok(false);
+    }
+    Ok(bus.signed_note(item.seq, key).await?.as_ref() == Some(n))
+}
+
 impl StageReviewers<'_> {
     pub(crate) async fn requests(
         &self,
@@ -137,7 +167,7 @@ impl StageReviewers<'_> {
                             .as_ref()
                             .filter(|(seq, _)| request.seq > *seq && n.receipt_checkout.is_none())
                         {
-                            Some((_, Some(base))) if r.verdict == Verdict::Clean => {
+                            Some((_, base)) if r.verdict == Verdict::Clean => {
                                 legacy_answers
                                     .insert(item.seq, (request.seq, base.clone(), r.main));
                             }
@@ -167,11 +197,12 @@ impl StageReviewers<'_> {
                     turn.request =
                         (n.head.as_deref() == Some(head) && n.review.is_some()).then_some(item);
                 } else if n.kind == Kind::Note
-                    && n.sender == s.controller
+                    && (n.sender == s.controller || n.sender == s.coord_seat)
                     && n.recipient == s.controller
                     && n.head.as_deref() == Some(head)
                     && n.body.contains("Review handoff:")
-                    && authenticated(bus, &keys, &item).await?
+                    && (authenticated(bus, &keys, &item).await?
+                        || legacy_coord_handoff(bus, s, &keys, &item).await?)
                 {
                     handoff = Some((item.seq, n.base.clone()));
                 }
@@ -195,12 +226,14 @@ impl StageReviewers<'_> {
         .await?;
         let mut advances = Vec::new();
         for (reply, (request, base, reviewed)) in legacy_answers {
-            if !history.completed.contains(&reply) {
+            let Some(assignment) = history.completed.get(&reply) else {
                 continue;
-            }
-            if base == reviewed {
+            };
+            if base.as_ref() == Some(&reviewed) {
                 answered_requests.insert(request);
-            } else {
+            } else if base.is_some() || *assignment == Some(request) {
+                // A retained handoff can predate the signed base. In that
+                // case the verified original itself must bind this turn.
                 advances.push((request, base, reviewed));
             }
         }
@@ -215,12 +248,12 @@ impl StageReviewers<'_> {
             .map(|(seq, _)| seq)
             .filter(|seq| answered_requests.last().is_none_or(|r| r <= seq));
         // The full assignment checks out moving main. Only an authenticated
-        // answer between the signed handoff and actual main can close that
-        // turn on replay. This never extends the receipt's landing coverage.
+        // answer on actual main, descending from the signed base when
+        // present, can close that turn. Landing coverage stays exact.
         for (request, base, reviewed) in advances.into_iter().rev() {
             let follows_handoff = waiting.is_some_and(|seq| request > seq);
             if !(pending.contains(&request) || follows_handoff)
-                || check_head(&base).is_err()
+                || base.as_ref().is_some_and(|b| check_head(b).is_err())
                 || check_head(&reviewed).is_err()
             {
                 continue;
@@ -229,19 +262,27 @@ impl StageReviewers<'_> {
                 Some(tip) => tip,
                 None => main.insert(forge.main_head(self.repo).await?),
             };
-            if tip != &base
-                && crate::gate::stack::on_main(forge, self.repo, tip, &reviewed).await?
-                && forge.is_ancestor(self.repo, &base, &reviewed).await?
+            if base.as_ref() == Some(tip)
+                || !crate::gate::stack::on_main(forge, self.repo, tip, &reviewed).await?
             {
-                pending.remove(&request);
-                if follows_handoff {
-                    waiting = None;
-                }
+                continue;
+            }
+            if let Some(base) = base
+                && !forge.is_ancestor(self.repo, &base, &reviewed).await?
+            {
+                continue;
+            }
+            pending.remove(&request);
+            if follows_handoff {
+                waiting = None;
             }
         }
         state.awaiting_handoff = waiting.is_some();
-        state.objection =
-            finding != 0 && history.completed.last().is_none_or(|seq| *seq <= finding);
+        state.objection = finding != 0
+            && history
+                .completed
+                .last_key_value()
+                .is_none_or(|(seq, _)| *seq <= finding);
         state.clean = history.current;
         state.pending = !pending.is_empty() || bus.notes_tail().await?.0 != generation;
         Ok(state)

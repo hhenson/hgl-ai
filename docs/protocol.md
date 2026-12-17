@@ -1610,13 +1610,19 @@ reads the whole assigned diff. A later verified clean resolves earlier
 findings even when a subsequent main advance requires review renewal.
 If the live reviewer binding changes, schedule a replacement without
 reopening resolved findings. Landing still requires current proof.
-Independent direct originals can cover the revision. Only an answer to
+Independent direct originals can cover the revision. The train names
+the signing coordinator or controller as the handoff sender. On shared
+intake the coordinator's signature on the old controller-labelled notice
+without a base establishes only a scheduling handoff. Only an answer to
 a subsequent assignment completes a pending train handoff. A checkout
 stamp binds that answer to its request. Without one, an unambiguous full
 answer can complete the turn at the signed handoff's `base` commit.
 If the assignment follows moving `main`, a verified clean also completes
 the turn when its reviewed revision descends from that commit and is on
-actual main. A later advance requires fresh full coverage for landing.
+actual main. For retained handoffs without a base, the clean must bind
+the unique full assignment and name a revision on actual main. A direct
+statement without that binding cannot close the turn. A later advance
+requires fresh full coverage for landing.
 Reassignment ends live credit from the prior turn. Scheduling checks
 resolution against the assignment in force when the original arrived.
 A sleeping reviewer keeps completed coverage but cannot take new work.

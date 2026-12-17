@@ -8909,7 +8909,31 @@ async fn renew_assigned_turn(legacy: bool) {
 
 #[tokio::test]
 async fn moved_gpt_car_replays_a_legacy_answer_after_main_advances_before_assignment() {
+    Box::pin(replay_legacy_handoff(InitialHandoff::New)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_recovers_a_retained_handoff_without_a_base() {
+    Box::pin(replay_legacy_handoff(InitialHandoff::Controller)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_recovers_an_old_coordinator_handoff_in_the_controller_inbox() {
+    Box::pin(replay_legacy_handoff(InitialHandoff::OldCoordinator)).await;
+}
+
+enum InitialHandoff {
+    New,
+    Controller,
+    OldCoordinator,
+}
+
+async fn replay_legacy_handoff(source: InitialHandoff) {
     use crate::gate::policy::VerifiedReviews;
+    use hgl_ai_install::{
+        nats::Auth,
+        users::{Registry, Role},
+    };
     use hgl_ai_proto::{Family, Verdict};
 
     struct Waiting;
@@ -8919,7 +8943,7 @@ async fn moved_gpt_car_replays_a_legacy_answer_after_main_advances_before_assign
         }
     }
 
-    // The car already contains all three tips, so the pass can renew
+    // The car already contains all tips, so the pass can renew
     // review without needing another merge first.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
@@ -8932,29 +8956,52 @@ async fn moved_gpt_car_replays_a_legacy_answer_after_main_advances_before_assign
     let a = commit("A");
     let b = commit("B");
     let c = commit("C");
+    let d = commit("D");
     let side = "f".repeat(40);
     git(path, &["switch", "-c", "car"]);
     let head = commit("car");
-    let (hub, bus) = review_hub().await;
     let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
     let mut s = fx.s.clone();
-    authorize_review_hub(&hub, &bus, &mut s);
-    s.gates
-        .entry("alpha".into())
-        .or_default()
-        .reviewer_keys
-        .insert("r1".into(), bus.nkey_public().unwrap());
-    register_author(&bus, "alpha", Family::Gpt).await;
-    crate::authors::record(&bus, "alpha", 7, [980], [Family::Gpt])
+    let mut users = Registry::default();
+    let admin = users.issue("admin", Role::Admin, false).unwrap();
+    let coord = users.issue("coord", Role::Coord, false).unwrap();
+    let controller = users
+        .issue_for_seat("dispatch", Role::Controller, false, Some(&s.controller))
+        .unwrap();
+    let worker = users.issue("review", Role::Seat, false).unwrap();
+    let hub = hub_with_auth(&Auth::Users(&users)).unwrap();
+    let connect = async |c: &str| {
+        Bus::connect_with(&hub.url, hgl_ai_bus::parse_credential(c).unwrap())
+            .await
+            .unwrap()
+    };
+    let admin = connect(&admin).await;
+    admin.provision().await.unwrap();
+    let bus = connect(&coord).await;
+    let controller = connect(&controller).await;
+    let reviewer = connect(&worker).await;
+    review_registry(&hub, &users, &mut s, &["r1"]);
+    let revisionless = !matches!(source, InitialHandoff::New);
+    let pinned = matches!(source, InitialHandoff::Controller);
+    if pinned {
+        s.gates
+            .entry("alpha".into())
+            .or_default()
+            .reviewer_keys
+            .insert("r1".into(), reviewer.nkey_public().unwrap());
+    }
+    register_author(&admin, "alpha", Family::Gpt).await;
+    crate::authors::record(&admin, "alpha", 7, [980], [Family::Gpt])
         .await
         .unwrap();
     let model = "gpt-6.2-sol";
-    review_host(&bus, &[("r1", "reviewer", "gpt", model)]).await;
+    review_host(&admin, &[("r1", "reviewer", "gpt", model)]).await;
     fx.api.set(|r| {
         r.main.clone_from(&a);
         r.commit(&a, &old);
         r.commit(&b, &a);
         r.commit(&c, &b);
+        r.commit(&d, &c);
         r.commit(&side, &a);
         r.pull(7, &head).branch = Some("car".into());
     });
@@ -8966,6 +9013,19 @@ async fn moved_gpt_car_replays_a_legacy_answer_after_main_advances_before_assign
     car.own.clone_from(&old);
     car.merge = Some(train::MergeKind::Author);
     car.ahead = Some(a.clone());
+    let mut handoff = Note::new(
+        s.controller.clone(),
+        s.controller.clone(),
+        Kind::Note,
+        format!(
+            "[{}] Review handoff: alpha#7 at {head}\n\nSelect an eligible first reviewer for a full review at the new head.",
+            s.controller_runtime
+        ),
+    );
+    handoff.repo = Some("alpha".into());
+    handoff.issue = 7;
+    handoff.head = Some(head.clone());
+    car.review_asked = revisionless.then(|| head.clone());
     snapshot.train.cars.push(car);
     train::write(&bus, "alpha", &lock, &mut snapshot)
         .await
@@ -8994,8 +9054,10 @@ async fn moved_gpt_car_replays_a_legacy_answer_after_main_advances_before_assign
             .unwrap()
             .0
             .into_iter()
-            .filter(|n| n.note.body.contains("Review handoff:"))
-            .map(|n| n.note.base.unwrap())
+            .filter(|n| {
+                n.note.body.contains("Review handoff:") && !n.note.body.ends_with("Wrong signer.")
+            })
+            .map(|n| (n.note.sender, n.note.base))
             .collect::<Vec<_>>()
     };
     let mut r = state::parse_receipt(&fixture("receipt.json")).unwrap();
@@ -9003,7 +9065,7 @@ async fn moved_gpt_car_replays_a_legacy_answer_after_main_advances_before_assign
     r.model = model.into();
     r.head.clone_from(&head);
     r.verdict = Verdict::Clean;
-    let reply = async |revision: &str| {
+    let reply = async |revision: &str, direct: bool| {
         let mut r = r.clone();
         r.main = revision.into();
         let mut n = Note::new(
@@ -9013,7 +9075,12 @@ async fn moved_gpt_car_replays_a_legacy_answer_after_main_advances_before_assign
             serde_json::to_string(&r).unwrap(),
         );
         n.head = Some(head.clone());
-        bus.send(&n).await.unwrap().seq
+        n.repo = Some("alpha".into());
+        n.issue = 7;
+        if direct {
+            n.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
+        }
+        reviewer.send(&n).await.unwrap().seq
     };
     let proof = async |seq, revision: &str| {
         VerifiedReviews::read(
@@ -9047,10 +9114,26 @@ async fn moved_gpt_car_replays_a_legacy_answer_after_main_advances_before_assign
     let preview = ["#7: would request merge-only review"];
     let execute = ["#7: requested merge-only review"];
     let wait = ["#7: gate waiting"];
-    assert_eq!(pass(true).await, preview);
-    assert!(handoffs().await.is_empty());
-    assert_eq!(pass(false).await, execute);
-    assert_eq!(handoffs().await, [a.as_str()]);
+    // A reviewer signing either publisher's envelope cannot stall the train.
+    for sender in [&s.controller, &s.coord_seat] {
+        let mut wrong = handoff.clone();
+        wrong.sender = sender.clone();
+        wrong.body.push_str(" Wrong signer.");
+        reviewer.send(&wrong).await.unwrap();
+        assert!(!replay().await.train_waiting());
+    }
+    let initial = if revisionless {
+        let publisher = if pinned { &controller } else { &bus };
+        publisher.send(&handoff).await.unwrap();
+        (s.controller.clone(), None)
+    } else {
+        assert_eq!(pass(true).await, preview);
+        assert!(handoffs().await.is_empty());
+        assert_eq!(pass(false).await, execute);
+        (s.coord_seat.clone(), Some(a.clone()))
+    };
+    assert!(replay().await.train_waiting());
+    assert_eq!(handoffs().await, std::slice::from_ref(&initial));
     fx.api.set(|r| r.main.clone_from(&b));
     let mut ask = Note::new(
         s.controller.clone(),
@@ -9064,16 +9147,18 @@ async fn moved_gpt_car_replays_a_legacy_answer_after_main_advances_before_assign
     crate::routing::stamp_review(&bus, &s, &mut ask)
         .await
         .unwrap();
-    bus.send(&ask).await.unwrap();
-    let stale = reply(&old).await;
-    assert!(!proof(stale, &b).await);
-    assert!(replay().await.blocked());
-    let off_main = reply(&side).await;
+    controller.send(&ask).await.unwrap();
+    if !revisionless || pinned {
+        let stale = reply(&old, pinned).await;
+        assert!(!proof(stale, &b).await);
+        assert!(replay().await.blocked());
+    }
+    let off_main = reply(&side, false).await;
     assert!(!proof(off_main, &b).await);
     assert!(replay().await.blocked());
     assert_eq!(pass(true).await, wait);
     assert_eq!(pass(false).await, wait);
-    let answer = reply(&b).await;
+    let answer = reply(&b, false).await;
     assert!(proof(answer, &b).await);
     assert!(!replay().await.train_waiting());
     assert_eq!(pass(true).await, wait);
@@ -9082,13 +9167,45 @@ async fn moved_gpt_car_replays_a_legacy_answer_after_main_advances_before_assign
     assert!(!proof(answer, &c).await);
     assert!(!replay().await.train_waiting());
     assert_eq!(pass(true).await, preview);
-    assert_eq!(handoffs().await, [a.as_str()]);
+    assert_eq!(handoffs().await, std::slice::from_ref(&initial));
     assert_eq!(pass(false).await, execute);
     let replacement = replay().await;
     assert!(replacement.train_waiting() && !replacement.blocked());
+    fx.api.set(|r| r.main.clone_from(&d));
     assert_eq!(pass(true).await, wait);
     assert_eq!(pass(false).await, wait);
-    assert_eq!(handoffs().await, [a, c]);
+    ask.body.push_str(" Renew.");
+    crate::routing::stamp_review(&bus, &s, &mut ask)
+        .await
+        .unwrap();
+    let renewed = controller.send(&ask).await.unwrap().seq;
+    reply(&a, true).await;
+    assert!(replay().await.blocked());
+    assert_eq!(pass(true).await, wait);
+    assert_eq!(pass(false).await, wait);
+    assert_eq!(handoffs().await, [initial, (s.coord_seat.clone(), Some(c))]);
+    let mut exact = r.clone();
+    exact.main.clone_from(&d);
+    let mut receipt = Note::new(
+        r.reviewer.clone(),
+        s.controller.clone(),
+        Kind::Receipt,
+        serde_json::to_string(&exact).unwrap(),
+    );
+    receipt.repo = Some("alpha".into());
+    receipt.issue = 7;
+    receipt.head = Some(head.clone());
+    receipt.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
+    receipt.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+        stream: Some(bus.notes_tail().await.unwrap().0),
+        request: renewed,
+        base: "origin/main".into(),
+        main: d.clone(),
+    }));
+    let current = reviewer.send(&receipt).await.unwrap().seq;
+    assert!(proof(current, &d).await);
+    assert!(!replay().await.train_waiting());
+    assert_eq!(pass(false).await, wait);
     lock.release().await;
 }
 
@@ -9496,9 +9613,8 @@ async fn moved_gpt_review(case: &str) {
 
 #[tokio::test]
 async fn moved_gpt_car_requests_neon_with_sol_fallback_even_with_a_legacy_clean() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
+    let (h, b) = review_hub().await;
+    let mut fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
     let head = "b".repeat(40);
     fx.api.set(|r| {
         r.pull(7, &head);
@@ -9512,6 +9628,25 @@ async fn moved_gpt_car_requests_neon_with_sol_fallback_even_with_a_legacy_clean(
     car.own = HEAD.to_string();
     car.merge = Some(train::MergeKind::Author);
     snapshot.train.cars.push(car);
+    let refused = fx
+        .run(train::request_review(
+            &fx.gh,
+            &fx.s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snapshot,
+            0,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("unverified train review publisher")
+    );
+    assert!(snapshot.train.pending.is_none() && snapshot.train.cars[0].review_asked.is_none());
+    authorize_review_hub(&h, &b, &mut fx.s);
     fx.run(train::request_review(
         &fx.gh,
         &fx.s,

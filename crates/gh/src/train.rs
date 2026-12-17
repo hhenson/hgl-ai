@@ -3234,6 +3234,15 @@ pub async fn request_review<G: crate::exec::Gh>(
                 && !authors.families.contains(&r.receipt.family)
                 && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
         });
+        // The coordinator and the manual controller sign with different
+        // connections. Resolve the publishing seat before saving the intent.
+        let (sender, tag) = if gpt && reviewers.can_publish_as(&settings.coord_seat) {
+            (&settings.coord_seat, settings.coord_seat.as_str())
+        } else if gpt && (snapshot.coordinator || !reviewers.can_publish_as(&settings.controller)) {
+            return Err(Error::Invalid("unverified train review publisher".into()));
+        } else {
+            (&settings.controller, settings.controller_runtime.as_str())
+        };
         let (recipient, kind, body) = if gpt {
             // Prior receipts cannot rank the current pool. Leave tier, capacity,
             // independence and availability checks to a fresh selection at this head.
@@ -3241,8 +3250,8 @@ pub async fn request_review<G: crate::exec::Gh>(
                 settings.controller.clone(),
                 Kind::Note,
                 format!(
-                    "[{}] Review handoff: {repo}#{} at {}\n\nSelect an eligible first reviewer for a full review at the new head. Prefer AGY Neon, with Sol as fallback.\n",
-                    settings.controller_runtime, car.pr, car.head
+                    "[{tag}] Review handoff: {repo}#{} at {}\n\nSelect an eligible first reviewer for a full review at the new head. Prefer AGY Neon, with Sol as fallback.\n",
+                    car.pr, car.head
                 ),
             )
         } else if let Some(receipt) = routable {
@@ -3284,7 +3293,7 @@ pub async fn request_review<G: crate::exec::Gh>(
                 ),
             )
         };
-        let mut note = Note::new(settings.controller.clone(), recipient, kind, body);
+        let mut note = Note::new(sender.clone(), recipient, kind, body);
         if gpt {
             // Preserve the requested revision across replay and main movement.
             // Legacy receipts have no checkout stamp of their own.
