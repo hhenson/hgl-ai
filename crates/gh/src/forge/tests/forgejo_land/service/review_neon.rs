@@ -1580,3 +1580,83 @@ async fn authenticated_controller_inbox_keeps_the_body_only_task_binding() {
     let read = report(&r).await;
     assert_eq!(read.lines[1].status, Status::Holds, "{}", read.text());
 }
+
+// Operator acceptance 111407. Replay the two legacy answers at the original
+// compiler revision. Only the substituted pair belongs to this rig's bridge.
+#[tokio::test]
+async fn shared_bridge_compiler_final_after_sol() {
+    use crate::gate::policy::{Rule, VerifiedReviews};
+
+    let repo = "hgl-compiler";
+    let head = "7cf5d282490a7d7395a6872a2d19b91ba9ebc301";
+    let main = "068fc650448a56d5ccc666c346ea43be4436c636";
+    for (sol, astra, registered) in [("r23", "r6", false), ("r22", "r1", true)] {
+        let r = Box::pin(Rig::new()).await;
+        review_host(
+            &r.b,
+            &[
+                (sol, "reviewer", "gpt", SOL.1),
+                (astra, "reviewer", "gpt", ASTRA.1),
+            ],
+        )
+        .await;
+        let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+        host.seats[0].effort = Some("medium".into());
+        host.seats[1].effort = Some("high".into());
+        r.b.host_put(&host).await.unwrap();
+        let seats = check::Seats::from_hosts(&[host]);
+        let mut candidates = Vec::new();
+        for (seat, model, evidence, verdict) in [
+            (sol, SOL.1, "110688 / Forge 10569", Verdict::Clean),
+            (
+                astra,
+                ASTRA.1,
+                "110691 / 110704 / Forge 10570",
+                Verdict::Clean,
+            ),
+            (astra, ASTRA.1, "later finding", Verdict::Findings),
+        ] {
+            let mut n = review_note(&r, (seat, model), Family::Gpt, verdict, evidence);
+            n.receipt_identity = None;
+            n.repo = Some(repo.into());
+            n.issue = 1849;
+            n.head = Some(head.into());
+            let mut receipt = crate::state::parse_receipt(&n.body).unwrap();
+            receipt.repo = repo.into();
+            receipt.pr = n.issue;
+            receipt.head = head.into();
+            receipt.main = main.into();
+            n.body = serde_json::to_string(&receipt).unwrap();
+            crate::live_tests::assign_review(&r.controller, &r.s, &mut n).await;
+            let seq = r.seat.send(&n).await.unwrap().seq;
+            if verdict == Verdict::Clean {
+                candidates.push((seq, seat));
+            }
+            let proof = VerifiedReviews::read(
+                &r.lander,
+                &r.s,
+                repo,
+                n.issue,
+                (head, main),
+                candidates.iter().copied(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(proof.is_some(), registered, "{seat} {evidence}");
+            let all = check::read_evidence(&r.lander, &r.s, &seats).await.unwrap();
+            let selected = check::clean_at(
+                &all[&(repo.into(), n.issue)],
+                head,
+                &Default::default(),
+                &Default::default(),
+                Rule::Verified,
+                proof.as_ref(),
+            );
+            assert_eq!(
+                selected.map(|review| review.seq),
+                (registered && verdict == Verdict::Clean).then_some(seq),
+                "{seat} {evidence}"
+            );
+        }
+    }
+}
