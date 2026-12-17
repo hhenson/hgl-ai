@@ -495,12 +495,39 @@ fn parse_review(v: &Value) -> Result<PullReview> {
     };
     Ok(PullReview {
         id,
-        submitted_at: str_at(v, "/submitted_at"),
+        // Forgejo 15 retains the pending draft's creation time in submitted_at.
+        // Only the review event on this PR's timeline establishes publication.
+        published_at: None,
         author: str_at(v, "/user/login").unwrap_or_default(),
         state,
         commit: str_at(v, "/commit_id"),
         body: str_at(v, "/body").unwrap_or_default(),
     })
+}
+
+fn bind_publications(reviews: &mut [PullReview], events: &[Value]) {
+    let mut publications = BTreeMap::new();
+    for event in events {
+        if event["type"] == "review"
+            && let Some(id) = event["review_id"].as_u64()
+        {
+            // A second event for the same review makes the binding ambiguous.
+            publications
+                .entry(id)
+                .and_modify(|e| *e = None)
+                .or_insert(Some(event));
+        }
+    }
+    for review in reviews {
+        if let Some(Some(event)) = publications.get(&review.id)
+            && event
+                .pointer("/user/login")
+                .and_then(Value::as_str)
+                .is_some_and(|login| login.eq_ignore_ascii_case(&review.author))
+        {
+            review.published_at = str_at(event, "/created_at");
+        }
+    }
 }
 
 /// Every issue a text could reference in any form Forgejo parses (`#N`, `!N`,
@@ -2759,7 +2786,11 @@ impl Forge for ForgejoForge<'_> {
         self.update_at_head(repo, number, expected_head).await
     }
 
-    async fn owner_reviews(&self, target: &LandingTarget) -> Result<Vec<PullReview>> {
+    async fn owner_reviews(
+        &self,
+        target: &LandingTarget,
+        with_publication_times: bool,
+    ) -> Result<Vec<PullReview>> {
         let api = self.repo_api(&target.repo)?;
         let list = self
             .list(
@@ -2773,19 +2804,30 @@ impl Forge for ForgejoForge<'_> {
             })?;
         let mut reviews = list.iter().map(parse_review).collect::<Result<Vec<_>>>()?;
         reviews.sort_by_key(|r| r.id);
-        Ok(reviews
-            .into_iter()
-            .rev()
-            .filter(|r| {
-                r.author.eq_ignore_ascii_case(&target.owner)
-                    && matches!(
-                        r.state,
-                        ReviewState::Approved
-                            | ReviewState::Dismissed
-                            | ReviewState::ChangesRequested
-                    )
+        reviews.reverse();
+        reviews.retain(|r| {
+            r.author.eq_ignore_ascii_case(&target.owner)
+                && matches!(
+                    r.state,
+                    ReviewState::Approved | ReviewState::Dismissed | ReviewState::ChangesRequested
+                )
+        });
+        // An unavailable timeline leaves historical approval unproven. It
+        // must not hide the current decision or prevent turn completion.
+        if with_publication_times
+            && reviews.iter().any(|r| {
+                r.state == ReviewState::Approved && r.commit.as_deref() == Some(&target.head)
             })
-            .collect())
+            && let Ok(events) = self
+                .list(
+                    "review timeline",
+                    &format!("{api}/issues/{}/timeline", target.number),
+                )
+                .await
+        {
+            bind_publications(&mut reviews, &events);
+        }
+        Ok(reviews)
     }
 
     async fn landing_pull(&self, target: &LandingTarget) -> Result<LandingPullSnapshot> {

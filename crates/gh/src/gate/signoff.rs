@@ -63,22 +63,29 @@ fn approved_before(
     let Some(cutoff) = published_at else {
         return false;
     };
+    // Review IDs can be allocated when a draft opens. Order historical
+    // decisions by publication, independently of the current gate's order.
+    let mut approved = None;
+    let mut blocked = None;
     for review in reviews {
-        let submitted = review
-            .submitted_at
+        let published = review
+            .published_at
             .as_deref()
             .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
             .map(|at| at.timestamp());
-        match submitted {
-            Some(at) if at > cutoff => continue,
-            Some(at) if at < cutoff => return merge::approved(review, target),
-            // A repeat of the same approval cannot invalidate an earlier
-            // one. Any other decisive review of uncertain order can.
-            _ if merge::approved(review, target) => continue,
-            _ => return false,
+        if merge::approved(review, target) {
+            // A repeat with uncertain timing cannot invalidate a proven approval.
+            approved = approved.max(published.filter(|at| *at < cutoff));
+        } else {
+            let Some(at) = published else {
+                return false;
+            };
+            if at <= cutoff {
+                blocked = blocked.max(Some(at));
+            }
         }
     }
-    false
+    approved > blocked
 }
 
 /// GPT routing uses the same path requirement and exact or carried signers
@@ -150,7 +157,7 @@ pub(super) async fn review_exclusions<'a>(
             let target = LandingTarget::new(s, repo, number, head)?;
             let reviews = match &mut owners {
                 Some(reviews) => reviews,
-                None => owners.insert(forge.owner_reviews(&target).await?),
+                None => owners.insert(forge.owner_reviews(&target, true).await?),
             };
             let approved = match &answer {
                 None => reviews.first().is_some_and(|r| merge::approved(r, &target)),
@@ -445,7 +452,7 @@ mod tests {
         use crate::forge::ReviewState;
         let approval = PullReview {
             id: 1,
-            submitted_at: Some("1970-01-01T01:00:01+01:00".into()),
+            published_at: Some("1970-01-01T01:00:01+01:00".into()),
             author: "o".into(),
             state: ReviewState::Approved,
             commit: Some("a".repeat(40)),
@@ -461,19 +468,26 @@ mod tests {
             PullReview {
                 id: 2,
                 state: ReviewState::ChangesRequested,
-                submitted_at: Some("1970-01-01T00:00:03Z".into()),
+                published_at: Some("1970-01-01T00:00:03Z".into()),
                 ..approval
             },
         );
         assert!(approved_before(&reviews, &target, Some(2)));
         assert!(!approved_before(&reviews, &target, Some(3)));
         assert!(!approved_before(&reviews, &target, Some(4)));
+        // The review with the lower ID was drafted first. Its later
+        // publication decides, and conflicting same-second events do not.
+        reviews[1].published_at = Some("1970-01-01T00:00:03Z".into());
+        assert!(!approved_before(&reviews, &target, Some(5)));
+        reviews[1].published_at = Some("1970-01-01T00:00:04Z".into());
+        assert!(approved_before(&reviews, &target, Some(5)));
+        reviews[1].published_at = Some("1970-01-01T00:00:01Z".into());
         reviews[0].state = ReviewState::Approved;
         assert!(approved_before(&reviews, &target, Some(3)));
         reviews[0].commit = Some("b".repeat(40));
         assert!(!approved_before(&reviews, &target, Some(3)));
         for unknown in [None, Some("bad".into())] {
-            reviews[0].submitted_at = unknown;
+            reviews[0].published_at = unknown;
             assert!(!approved_before(&reviews, &target, Some(4)));
         }
     }

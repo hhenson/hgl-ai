@@ -603,6 +603,78 @@ fn refused(o: Output, why: &str) {
 }
 
 #[tokio::test]
+async fn owner_approval_publication_is_readable_from_the_service_profile() {
+    use hgl_ai_gh::forge::{Forge, LandingTarget, ReviewState};
+
+    let Some(fleet) = Fleet::start().await else {
+        return;
+    };
+    let d = Drill::start(fleet).await;
+    let cfg = hgl_ai_config::Config::load(&d.fleet.config).unwrap();
+    let service = std::fs::read_to_string(&cfg.github.profile_tokens["local"]).unwrap();
+    let admin = &d.fleet.forge_token;
+    let post = |path: &str, token: &str, body: Value| {
+        Req::with("POST", format!("{API}/{path}"), token, &body.to_string())
+    };
+    send(
+        &d.client,
+        post(
+            "contents",
+            admin,
+            json!({
+                "branch":"main","new_branch":"codex/history","message":"add history",
+                "files":[{"operation":"create","path":"docs/history.md","content":"TmV4dAo="}]
+            }),
+        ),
+    )
+    .await;
+    // The owner may approve a PR opened by another account.
+    let pull = send(
+        &d.client,
+        post(
+            "pulls",
+            &service,
+            json!({
+                "base":"main","head":"codex/history","title":"History"
+            }),
+        ),
+    )
+    .await;
+    let pr = pull["number"].as_u64().unwrap();
+    let head = pull["head"]["sha"].as_str().unwrap();
+    let approval = send(
+        &d.client,
+        post(
+            &format!("pulls/{pr}/reviews"),
+            admin,
+            json!({
+                "event":"APPROVED","commit_id":head
+            }),
+        ),
+    )
+    .await;
+    let settings = hgl_ai_gh::Settings::from_config(&cfg).unwrap();
+    let gh = hgl_ai_gh::exec::GhCli::no_github();
+    let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, REPO).unwrap();
+    let target = LandingTarget::new(&settings, REPO, pr, head).unwrap();
+    let reviews = forge.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].state, ReviewState::Approved);
+    assert_eq!(reviews[0].id, approval["id"]);
+    let timeline = d.get(&format!("issues/{pr}/timeline")).await;
+    let event = timeline
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "review" && e["review_id"] == approval["id"])
+        .unwrap();
+    assert_eq!(
+        reviews[0].published_at.as_deref().unwrap(),
+        event["created_at"]
+    );
+}
+
+#[tokio::test]
 async fn protected_standard_gpt_landing_needs_a_first_review_even_with_passing_builds() {
     let Some(fleet) = Fleet::start().await else {
         return;

@@ -48,7 +48,19 @@ async fn moved_gpt_car_renews_when_owner_approved_before_clean_and_again_later()
     Box::pin(divergent(true, true, Signer::EarlyOwner)).await;
 }
 
+#[tokio::test]
+async fn moved_gpt_car_keeps_findings_when_owner_publishes_an_old_draft_after_clean() {
+    Box::pin(divergent(true, true, Signer::LateDraft)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_keeps_findings_without_owner_publication_evidence() {
+    Box::pin(divergent(true, true, Signer::MissingEvent)).await;
+}
+
 enum Signer {
+    LateDraft,
+    MissingEvent,
     LateOwner,
     EarlyOwner,
     None,
@@ -59,7 +71,12 @@ enum Signer {
 
 async fn divergent(author_merge: bool, findings: bool, order: Signer) {
     let architect = !matches!(order, Signer::None);
-    let carried = matches!(order, Signer::LateOwner | Signer::EarlyOwner);
+    let prior_approval = matches!(order, Signer::EarlyOwner);
+    let carried = prior_approval
+        || matches!(
+            order,
+            Signer::LateOwner | Signer::LateDraft | Signer::MissingEvent
+        );
     let signer_first = carried || matches!(order, Signer::BeforeLegacy | Signer::BeforeStamped);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
@@ -233,32 +250,48 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
             CarGate::Failed(crate::gate::GateFailure::Findings)
         );
     }
-    let approve = |id: u64, submitted_at: &str| {
+    const BEFORE: &str = "2001-01-01T00:00:00Z";
+    const AFTER: &str = "2099-01-01T00:00:00Z";
+    let review = |id: u64, opened: &str, published: Option<&str>| {
         fx.api.set(|r| {
+            r.reviews.retain(|(_, v, _)| v["id"] != id);
             r.reviews.push((
                 7,
                 serde_json::json!({
-                    "id": id, "user": {"login": s.owner}, "state": "APPROVED",
-                    "commit_id": head, "submitted_at": submitted_at, "comments_count": 0
+                    "id": id, "user": {"login": s.owner},
+                    "state": if published.is_some() { "APPROVED" } else { "PENDING" },
+                    "commit_id": head, "submitted_at": opened, "comments_count": 0
                 }),
                 serde_json::Value::Null,
             ));
+            if let Some(at) = published
+                && !matches!(order, Signer::MissingEvent)
+            {
+                r.issue(7).timeline.push(serde_json::json!({
+                    "id": id + 100, "type": "review", "review_id": id,
+                    "user": {"login": s.owner}, "created_at": at
+                }));
+            }
         });
     };
-    if matches!(order, Signer::EarlyOwner) {
-        approve(1, "2001-01-01T00:00:00Z");
+    if prior_approval {
+        review(1, BEFORE, Some(BEFORE));
+    }
+    let draft = matches!(order, Signer::LateDraft | Signer::MissingEvent);
+    if draft {
+        review(2, BEFORE, None);
     }
     let clean = send(Verdict::Clean, &b, "r1").await;
     if carried {
-        if matches!(order, Signer::LateOwner) {
+        if !prior_approval {
             assert_eq!(
                 inspect(&b).await,
                 CarGate::Failed(crate::gate::GateFailure::Findings)
             );
         }
-        // Current owner approval overrides a carried sign-off at the gate.
-        // It does not change who could resolve a finding before it arrived.
-        approve(2, "2099-01-01T00:00:00Z");
+        // A pending Forgejo review retains its original submitted_at.
+        // Current approval still overrides a carried sign-off at the gate.
+        review(2, if draft { BEFORE } else { AFTER }, Some(AFTER));
         assert_eq!(inspect(&b).await, CarGate::Ready);
         fx.run(async {
             let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
@@ -281,7 +314,7 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
             .unwrap();
             assert_eq!(turns.answered, clean);
             assert!(turns.excluded.is_empty());
-            assert_eq!(turns.objection, matches!(order, Signer::LateOwner));
+            assert_eq!(turns.objection, !prior_approval);
             assert!(turns.covered(&forge, "alpha", &b, |_| false).await.unwrap());
         })
         .await;
@@ -377,7 +410,7 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
         .unwrap()
         .lines
     };
-    if signer_first && !matches!(order, Signer::EarlyOwner) {
+    if signer_first && !prior_approval {
         assert_eq!(preview().await, ["#7: would leave after gate failure"]);
         assert_eq!(pass(true).await, ["#7: would leave after gate failure"]);
         assert_eq!(pass(false).await, ["#7: left after gate failure"]);

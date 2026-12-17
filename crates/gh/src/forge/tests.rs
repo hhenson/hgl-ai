@@ -816,7 +816,11 @@ impl Forge for StubForge {
         Ok(())
     }
 
-    async fn owner_reviews(&self, _target: &LandingTarget) -> Result<Vec<PullReview>> {
+    async fn owner_reviews(
+        &self,
+        _target: &LandingTarget,
+        _with_publication_times: bool,
+    ) -> Result<Vec<PullReview>> {
         Ok(Vec::new())
     }
 

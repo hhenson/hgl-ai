@@ -1616,6 +1616,75 @@ async fn review_threads_are_complete_conversations() {
 }
 
 #[tokio::test]
+async fn owner_history_binds_only_a_unique_publication_by_the_same_reviewer_on_the_pr() {
+    let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
+    let reviews = (1..=6)
+        .map(|id| {
+            json!({
+                "id": id, "user": {"login": "org-alpha"}, "state": "APPROVED",
+                "commit_id": HEAD, "submitted_at": "2001-01-01T00:00:00Z"
+            })
+        })
+        .collect::<Vec<_>>();
+    let at = "2020-01-01T00:00:00Z";
+    let events = json!([
+        {"id": 11, "type": "review", "review_id": 1, "user": {"login": "ORG-ALPHA"}, "created_at": at},
+        {"id": 12, "type": "review", "review_id": 2, "user": {"login": "other"}, "created_at": at},
+        {"id": 13, "type": "comment", "review_id": 3, "user": {"login": "org-alpha"}, "created_at": at},
+        {"id": 14, "type": "review", "review_id": 4, "user": {"login": "org-alpha"}, "created_at": at},
+        {"id": 15, "type": "review", "review_id": 4, "user": {"login": "org-alpha"}, "created_at": at},
+        {"id": 16, "type": "review", "review_id": 5, "user": {"login": "org-alpha"}},
+        {"id": 17, "type": "review", "review_id": 99, "user": {"login": "org-alpha"}, "created_at": at}
+    ]);
+    let fx = forgejo(
+        script()
+            .page(
+                &format!("{R}/pulls/7/reviews?limit=50"),
+                &json!(reviews).to_string(),
+                6,
+                None,
+            )
+            .page(
+                &format!("{R}/issues/7/timeline?limit=50"),
+                &events.to_string(),
+                7,
+                None,
+            ),
+    );
+    let history = fx.f.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(history.len(), 6);
+    for review in history {
+        assert_eq!(
+            review.published_at.as_deref(),
+            (review.id == 1).then_some(at)
+        );
+    }
+}
+
+#[tokio::test]
+async fn owner_history_keeps_current_approval_without_a_readable_timeline() {
+    let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
+    let reviews = json!([{
+        "id": 1, "user": {"login": "org-alpha"}, "state": "APPROVED",
+        "commit_id": HEAD, "submitted_at": "2001-01-01T00:00:00Z"
+    }]);
+    let fx = forgejo(
+        script()
+            .page(
+                &format!("{R}/pulls/7/reviews?limit=50"),
+                &reviews.to_string(),
+                1,
+                None,
+            )
+            .status(&format!("{R}/issues/7/timeline?limit=50"), 403),
+    );
+    let history = fx.f.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert!(crate::merge::approved(&history[0], &target));
+    assert_eq!(history[0].published_at, None);
+}
+
+#[tokio::test]
 async fn landing_reads_reviews_and_snapshots() {
     let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
     let reviews = json!([

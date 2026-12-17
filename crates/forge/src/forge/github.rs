@@ -1424,7 +1424,7 @@ fn parse_review_state(state: Option<&str>) -> ReviewState {
 
 fn parse_pull_review(v: &Value) -> PullReview {
     PullReview {
-        submitted_at: v
+        published_at: v
             .get("submitted_at")
             .and_then(Value::as_str)
             .map(str::to_owned),
@@ -2338,7 +2338,11 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         Ok(())
     }
 
-    async fn owner_reviews(&self, target: &LandingTarget) -> Result<Vec<PullReview>> {
+    async fn owner_reviews(
+        &self,
+        target: &LandingTarget,
+        _with_publication_times: bool,
+    ) -> Result<Vec<PullReview>> {
         let reviews = self.read_owner_reviews(target).await?;
         // Filter out GitHub's own landing-gate approval reviews so callers only observe
         // genuine owner sign-offs and `ChangesRequested` blocks.
