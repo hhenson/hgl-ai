@@ -262,8 +262,24 @@ pub async fn thread(ctx: &Ctx, a: ThreadArgs) -> anyhow::Result<i32> {
                     Outcome::HeadMovedAfterWrite { operation, head } => {
                         eprintln!("{operation} was written, then the head moved to {head}")
                     }
-                    Outcome::FindingChanged { during } => {
+                    Outcome::FindingChanged {
+                        during,
+                        reply_acknowledged,
+                    } => {
+                        if *reply_acknowledged {
+                            eprintln!("Forgejo acknowledged the disposition");
+                        }
                         eprintln!("finding changed during {during}, read the thread again")
+                    }
+                    Outcome::Indeterminate { reply_acknowledged } => {
+                        let effect = if *reply_acknowledged {
+                            "Forgejo acknowledged the disposition"
+                        } else {
+                            "the disposition may have been posted"
+                        };
+                        eprintln!(
+                            "Resolution indeterminate, {effect}. Check the thread and head before retrying."
+                        );
                     }
                 }
             }

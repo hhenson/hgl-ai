@@ -295,12 +295,19 @@ comment number, full commit ID and a disposition (`-` reads standard input).
 The bridge authenticates the turn and uses its configured forge profile and
 isolated, seat-bound `controller` hub credential. The turn supplies no identity
 or finding revision. The bridge needs the writer credential beside its configuration
-and keeps its ordinary seat and inbox release credentials separate.
+and keeps its ordinary seat and inbox release credentials separate. The disposition
+may contain up to 32,663 bytes, leaving room in the 32 KiB reply for attribution
+and the retry marker. A follow-up question requires a fresh disposition even at
+the same head.
 
-Exit 0 means resolved or already resolved. Exit 3 reports a refusal. With
+Exit 0 means resolved or already resolved. Exit 3 reports a refusal or an
+indeterminate result. With
 `--json`, `stale_head` precedes the disposition, `head_moved_after_write` names
 the write made and `finding_changed` requires a fresh review of the thread.
-The writes are non-atomic. Check the findings line of `hgl-ai land check REPO PR HEAD`
+For `finding_changed` and `indeterminate`, `reply_acknowledged` records whether
+the resolver can confirm the disposition. A lost answer can leave a posted
+reply. Check the thread and head before retrying. The writes are non-atomic.
+Check the findings line of `hgl-ai land check REPO PR HEAD`
 independently of receipts and builds.
 
 #### Ordered tasks

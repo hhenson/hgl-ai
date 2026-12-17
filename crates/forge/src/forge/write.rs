@@ -182,6 +182,13 @@ pub enum ThreadReply {
     NotFound,
 }
 
+/// A disposition is idempotent only for the conversation the caller authorized.
+#[derive(Clone, Copy)]
+pub struct ReviewReply<'a> {
+    pub body: &'a str,
+    pub seen: Option<&'a str>,
+}
+
 /// The verdict of a pull request review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewVerdict {
@@ -377,6 +384,26 @@ pub trait ForgeWrite: Forge {
         thread: &str,
         body: &str,
         fence: &Fence<'_>,
+    ) -> impl Future<Output = Result<ThreadReply>> + Send {
+        self.reply_to_review_thread_as_read(
+            repo,
+            number,
+            expected_head,
+            thread,
+            ReviewReply { body, seen: None },
+            fence,
+        )
+    }
+
+    /// Use the same opaque version as the subsequent resolution.
+    fn reply_to_review_thread_as_read(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        thread: &str,
+        reply: ReviewReply<'_>,
+        fence: &Fence<'_>,
     ) -> impl Future<Output = Result<ThreadReply>> + Send;
 
     /// Record a review of the pull request at `expected_head`, or say it moved. A review the
@@ -559,22 +586,22 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
         }
     }
 
-    async fn reply_to_review_thread(
+    async fn reply_to_review_thread_as_read(
         &self,
         repo: &str,
         number: u64,
         expected_head: &str,
         thread: &str,
-        body: &str,
+        reply: ReviewReply<'_>,
         fence: &Fence<'_>,
     ) -> Result<ThreadReply> {
         match self {
             Self::Github(f) => {
-                f.reply_to_review_thread(repo, number, expected_head, thread, body, fence)
+                f.reply_to_review_thread_as_read(repo, number, expected_head, thread, reply, fence)
                     .await
             }
             Self::Forgejo(f) => {
-                f.reply_to_review_thread(repo, number, expected_head, thread, body, fence)
+                f.reply_to_review_thread_as_read(repo, number, expected_head, thread, reply, fence)
                     .await
             }
         }
@@ -769,24 +796,24 @@ impl<F: ForgeWrite> ForgeWrite for Guarded<'_, F> {
             .await
     }
 
-    async fn reply_to_review_thread(
+    async fn reply_to_review_thread_as_read(
         &self,
         repo: &str,
         number: u64,
         expected_head: &str,
         thread: &str,
-        body: &str,
+        reply: ReviewReply<'_>,
         fence: &Fence<'_>,
     ) -> Result<ThreadReply> {
         fence.check("replying on review thread").await?;
         self.guard().check("replying on review thread").await?;
         self.forge()
-            .reply_to_review_thread(
+            .reply_to_review_thread_as_read(
                 repo,
                 number,
                 expected_head,
                 thread,
-                body,
+                reply,
                 &fence.with(*self.guard()),
             )
             .await

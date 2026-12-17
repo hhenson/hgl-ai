@@ -753,6 +753,7 @@ mod tests {
                 Box::pin(async {
                     Ok(ThreadOutcome::FindingChanged {
                         during: "closure".into(),
+                        reply_acknowledged: true,
                     })
                 })
             },
@@ -811,7 +812,8 @@ mod tests {
         assert_eq!(
             send(&ctx, true, draft).await.unwrap(),
             ThreadOutcome::FindingChanged {
-                during: "closure".into()
+                during: "closure".into(),
+                reply_acknowledged: true,
             }
         );
     }

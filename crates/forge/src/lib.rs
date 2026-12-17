@@ -98,6 +98,10 @@ pub enum Error {
     /// The authorized conversation or a conditional finding write is stale.
     #[error("finding changed during {0}; read the thread again")]
     FindingChanged(&'static str),
+    #[error("thread reply outcome indeterminate, the disposition may have been posted")]
+    ThreadReplyIndeterminate,
+    #[error("thread reply acknowledged, subsequent verification failed: {0}")]
+    ThreadReplyAcknowledged(#[source] Box<Error>),
     /// The pull request moved after a thread write. The write was made; the check is not atomic.
     #[error("{operation} was written, but the pull request head moved to {head}")]
     ThreadWriteHeadMoved {
@@ -129,6 +133,16 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    /// Preserve a known write even if a later read or conditional update fails.
+    pub fn after_thread_reply(self) -> Self {
+        match self {
+            Self::ThreadWriteHeadMoved { .. } | Self::ThreadReplyAcknowledged(_) => self,
+            other => Self::ThreadReplyAcknowledged(Box::new(other)),
+        }
+    }
+}
 
 pub fn invalid(msg: impl Into<String>) -> Error {
     Error::Invalid(msg.into())

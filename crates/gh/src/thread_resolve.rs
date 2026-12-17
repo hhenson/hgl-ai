@@ -22,6 +22,7 @@ use hgl_ai_proto::Seat;
 use hgl_ai_proto::review_thread::{Outcome, Resolve};
 use regex::Regex;
 
+use crate::forge::write::ReviewReply;
 use crate::forge::{ForgeWrite, ReviewThreadComment, ThreadReply, ThreadResolution};
 use crate::{Error, Result, Settings};
 
@@ -119,7 +120,17 @@ pub async fn resolve<F: ForgeWrite>(
     let body = format!("Resolved by {who}.\n\n{}", request.reply.trim());
     let (n, head, thread) = (request.number, &request.head, &request.thread);
     match forge
-        .reply_to_review_thread(repo, n, head, thread, &body, fence)
+        .reply_to_review_thread_as_read(
+            repo,
+            n,
+            head,
+            thread,
+            ReviewReply {
+                body: &body,
+                seen: seen.as_deref(),
+            },
+            fence,
+        )
         .await?
     {
         ThreadReply::Posted(_) => {}
@@ -129,13 +140,17 @@ pub async fn resolve<F: ForgeWrite>(
     // Closed as far as what was read and authorized here, never further.
     match forge
         .resolve_review_thread_as_read(repo, n, head, thread, seen.as_deref(), fence)
-        .await?
+        .await
+        .map_err(Error::after_thread_reply)?
     {
         // A push between the two operations is already after the disposition.
         ThreadResolution::HeadMoved { head } => Err(Error::ThreadWriteHeadMoved {
             operation: "reply_to_review_thread",
             head,
         }),
+        ThreadResolution::NotFound => {
+            Err(Error::FindingChanged("closure lookup").after_thread_reply())
+        }
         outcome => Ok(outcome),
     }
 }
@@ -186,7 +201,7 @@ pub async fn dispatch(
     )
 }
 
-fn outcome(result: Result<ThreadResolution>) -> Result<Outcome> {
+pub(crate) fn outcome(result: Result<ThreadResolution>) -> Result<Outcome> {
     Ok(match result {
         Ok(ThreadResolution::Resolved) => Outcome::Resolved,
         Ok(ThreadResolution::AlreadyResolved) => Outcome::AlreadyResolved,
@@ -199,6 +214,19 @@ fn outcome(result: Result<ThreadResolution>) -> Result<Outcome> {
         },
         Err(Error::FindingChanged(during)) => Outcome::FindingChanged {
             during: during.into(),
+            reply_acknowledged: false,
+        },
+        Err(Error::ThreadReplyIndeterminate) => Outcome::Indeterminate {
+            reply_acknowledged: false,
+        },
+        Err(Error::ThreadReplyAcknowledged(source)) => match *source {
+            Error::FindingChanged(during) => Outcome::FindingChanged {
+                during: during.into(),
+                reply_acknowledged: true,
+            },
+            _ => Outcome::Indeterminate {
+                reply_acknowledged: true,
+            },
         },
         Err(e) => return Err(e),
     })

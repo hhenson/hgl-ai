@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use hgl_ai_proto::Seat;
+use hgl_ai_proto::review_thread::Outcome as ResolveOutcome;
 
 use super::*;
 use crate::Settings;
@@ -137,9 +138,12 @@ impl Fake {
 
     /// Open a thread at `path`, new-side line `line`, by `login`: its first comment's ID.
     fn thread(&self, login: &str, body: &str, path: &str, line: u64) -> u64 {
-        let mut s = self.state.lock().unwrap();
-        let review = Self::id(&mut s);
-        let id = Self::id(&mut s);
+        Self::comment(&mut self.state.lock().unwrap(), login, body, path, line)
+    }
+
+    fn comment(s: &mut State, login: &str, body: &str, path: &str, line: u64) -> u64 {
+        let review = Self::id(s);
+        let id = Self::id(s);
         let c = json!({
             "id": id, "path": path, "position": line, "original_position": 0,
             "body": body, "user": {"login": login}, "created_at": "2026-12-03T09:00:00Z",
@@ -976,6 +980,124 @@ async fn thread_resolve_is_once_across_a_restart() {
     assert_eq!(fx.fake.writes().len(), 1);
 }
 
+#[tokio::test]
+async fn thread_resolve_replies_once_per_authorized_version_at_the_same_head() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let forge = fx.forge(None).with_existing_findings(&store);
+    let t = fx.fake.thread("owner-login", "fix", "src/a.rs", 3);
+    let s = settings();
+    let request = fx.request(t, HEAD);
+    let who = Asker::Seat(s.controller.clone());
+    let resolve = async || {
+        thread_resolve::resolve(&forge, &s, "alpha", &who, &request, &none())
+            .await
+            .unwrap()
+    };
+    assert_eq!(resolve().await, ThreadResolution::Resolved);
+    fx.fake.thread("owner-login", "follow up", "src/a.rs", 3);
+    assert_eq!(resolve().await, ThreadResolution::Resolved);
+    assert_eq!(resolve().await, ThreadResolution::AlreadyResolved);
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 2);
+    assert!(forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+}
+
+#[tokio::test]
+async fn thread_resolve_limit_includes_attribution_and_provider_marker() {
+    use hgl_ai_proto::review_thread::{MAX_DISPOSITION, MAX_REPLY, Resolve};
+    let fx = Fx::new();
+    let store = Memory::default();
+    let mut s = settings();
+    s.controller = seat(&"c".repeat(32));
+    let t = fx.fake.thread("owner-login", "fix", "src/a.rs", 3);
+    let mut draft = Resolve {
+        repo: "alpha".into(),
+        pr: 7,
+        thread: t,
+        head: HEAD.into(),
+        reply: "a".repeat(MAX_DISPOSITION),
+    };
+    draft.validate().unwrap();
+    let mut request = fx.request(t, HEAD);
+    request.reply = draft.reply.clone();
+    draft.reply.push('x');
+    assert!(draft.validate().is_err());
+    assert_eq!(
+        thread_resolve::resolve(
+            &fx.forge(Some(&store)),
+            &s,
+            "alpha",
+            &Asker::Seat(s.controller.clone()),
+            &request,
+            &none(),
+        )
+        .await
+        .unwrap(),
+        ThreadResolution::Resolved
+    );
+    let (_, Some(review)) = fx.writes_last() else {
+        panic!()
+    };
+    assert_eq!(
+        review["comments"][0]["body"].as_str().unwrap().len(),
+        MAX_REPLY
+    );
+}
+
+#[tokio::test]
+async fn thread_resolve_distinguishes_post_loss_from_failure_after_acknowledgement() {
+    // First head after POST, missing reply at read-back, failed subsequent
+    // closure read and a failed final head verification.
+    for case in ["lost", "server", "head", "lookup", "closure", "final"] {
+        let fx = Fx::new();
+        let store = Memory::default();
+        let t = fx.fake.thread("owner-login", "fix", "src/a.rs", 3);
+        fx.fake.set(|s| match case {
+            "lost" => s.review_answer = Answer::Lost,
+            "server" => s.review_answer = Answer::Status(503),
+            "lookup" => {
+                s.on_pull_read = Some((
+                    3,
+                    Box::new(|s| {
+                        s.reviews.pop();
+                    }),
+                ))
+            }
+            _ => {
+                let at = match case {
+                    "head" => 3,
+                    "closure" => 4,
+                    "final" => 7,
+                    _ => unreachable!(),
+                };
+                s.on_pull_read = Some((at, Box::new(|s| s.pull_fails = true)));
+            }
+        });
+        let forge = fx.forge(None).with_existing_findings(&store);
+        let result = thread_resolve::resolve(
+            &forge,
+            &settings(),
+            "alpha",
+            &Asker::Owner,
+            &fx.request(t, HEAD),
+            &none(),
+        )
+        .await;
+        assert_eq!(
+            thread_resolve::outcome(result).unwrap(),
+            ResolveOutcome::Indeterminate {
+                reply_acknowledged: !matches!(case, "lost" | "server"),
+            },
+            "{case}"
+        );
+        assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+        assert!(
+            !forge.review_threads("alpha", 7).await.unwrap()[0].resolved,
+            "{case}"
+        );
+    }
+}
+
 /// PC-10 at the worst moment: the reply was made but its answer was lost. The thread is
 /// still unresolved (the gate still blocks); the retry finds the reply by its marker,
 /// posts none, and resolves.
@@ -1140,6 +1262,8 @@ async fn thread_resolve_reports_the_write_when_the_head_moves() {
         (3, "reply_to_review_thread"),
         (4, "reply_to_review_thread"),
         (6, "resolve_review_thread"),
+        // The head read after the CAS that made the resolution authoritative.
+        (7, "resolve_review_thread"),
     ] {
         let fx = Fx::new();
         let store = Memory::default();
@@ -1167,11 +1291,15 @@ async fn thread_resolve_reports_the_write_when_the_head_moves() {
     }
 }
 
-/// Race both conditional writes, including the gap between the version
-/// check and the first head read. Never adopt the other writer's revision.
+/// Race both conditional writes and the final verification. Never adopt
+/// or roll back the other writer's revision.
 #[tokio::test]
 async fn thread_resolve_refuses_a_changed_finding_revision() {
-    for (at, phase) in [(4, "closure"), (6, "closure confirmation")] {
+    for (at, phase) in [
+        (4, "closure"),
+        (6, "closure confirmation"),
+        (7, "closure verification"),
+    ] {
         let fx = Fx::new();
         let store = Arc::new(Memory::default());
         let t = fx.fake.thread("owner-login", "fix", "src/a.rs", 3);
@@ -1184,6 +1312,7 @@ async fn thread_resolve_refuses_a_changed_finding_revision() {
                     let (value, rev) = entries.get_mut(&key(t).key()).unwrap();
                     let mut record: findings::FindingRecord = serde_json::from_str(value).unwrap();
                     record.add_reply(999);
+                    record.resolved = None;
                     *value = serde_json::to_string(&record).unwrap();
                     *rev += 1;
                 }),
@@ -1200,9 +1329,12 @@ async fn thread_resolve_refuses_a_changed_finding_revision() {
             &none(),
         )
         .await;
-        assert!(
-            matches!(&result, Err(Error::FindingChanged(during)) if *during == phase),
-            "{result:?}"
+        assert_eq!(
+            thread_resolve::outcome(result).unwrap(),
+            ResolveOutcome::FindingChanged {
+                during: phase.into(),
+                reply_acknowledged: true,
+            }
         );
         let (record, _) = findings::read(store.as_ref(), &key(t))
             .await
@@ -2336,6 +2468,41 @@ impl findings::FindingStore for Interleave {
     ) -> Boxed<'a, Result<Option<u64>>> {
         self.inner.update(key, value, revision)
     }
+}
+
+#[tokio::test]
+async fn thread_resolve_rechecks_the_conversation_after_the_closure_write() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.fake.thread("owner-login", "fix", "src/a.rs", 3);
+    // First PR read after the closure's conversation snapshot. The question
+    // changes neither the head nor the hub revision.
+    fx.fake.set(|s| {
+        s.on_pull_read = Some((
+            4,
+            Box::new(|s| {
+                Fake::comment(s, "owner-login", "another question", "src/a.rs", 3);
+            }),
+        ))
+    });
+    let forge = fx.forge(None).with_existing_findings(&store);
+    let result = thread_resolve::resolve(
+        &forge,
+        &settings(),
+        "alpha",
+        &Asker::Owner,
+        &fx.request(t, HEAD),
+        &none(),
+    )
+    .await;
+    assert_eq!(
+        thread_resolve::outcome(result).unwrap(),
+        ResolveOutcome::FindingChanged {
+            during: "conversation verification".into(),
+            reply_acknowledged: true,
+        }
+    );
+    assert!(!forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
 }
 
 /// 6078.1 and the architect's disposition 1: a resolve takes back what its read saw

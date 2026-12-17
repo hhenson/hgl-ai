@@ -2,6 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
+pub const MAX_REPLY: usize = 32 * 1024;
+pub const REPLY_MARKER_BYTES: usize = "\n\n<!-- hgl-ai reply  -->".len() + 32;
+// Leave room for the longest authenticated seat and the provider's marker.
+pub const MAX_DISPOSITION: usize =
+    MAX_REPLY - "Resolved by ``.\n\n".len() - 32 - REPLY_MARKER_BYTES;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Resolve {
@@ -19,8 +25,10 @@ impl Resolve {
         if self.pr == 0 || self.thread == 0 {
             return Err("PR and THREAD must be positive numbers");
         }
-        if self.reply.trim().is_empty() || self.reply.len() > 32 * 1024 {
-            return Err("expected a nonempty disposition of at most 32 KiB");
+        if self.reply.trim().is_empty() || self.reply.len() > MAX_DISPOSITION {
+            return Err(
+                "expected a nonempty disposition fitting a 32 KiB reply including attribution and marker",
+            );
         }
         Ok(())
     }
@@ -33,7 +41,19 @@ pub enum Outcome {
     AlreadyResolved,
     Forbidden,
     NotFound,
-    StaleHead { head: String },
-    HeadMovedAfterWrite { operation: String, head: String },
-    FindingChanged { during: String },
+    StaleHead {
+        head: String,
+    },
+    HeadMovedAfterWrite {
+        operation: String,
+        head: String,
+    },
+    FindingChanged {
+        during: String,
+        reply_acknowledged: bool,
+    },
+    /// No definitive result. A lost bridge exchange cannot attest to a POST.
+    Indeterminate {
+        reply_acknowledged: bool,
+    },
 }
