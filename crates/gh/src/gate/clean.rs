@@ -59,17 +59,21 @@ impl<'a> Reviews<'a> {
             )));
         }
         let simple = super::policy::gpt(&authors.families)
-            && super::policy::simple(
-                forge,
+            && super::policy::non_complex(forge, self.settings, self.repo, &authors.tasks).await?;
+        let rule = super::policy::Rule::for_authors(&authors.families, simple);
+        let verified = if super::policy::gpt(&authors.families) {
+            super::policy::VerifiedReviews::read(
+                self.bus,
                 self.settings,
                 self.repo,
                 pr.number,
-                &authors.tasks,
-                Some(main),
                 &pr.head,
+                ev.clean_at_head(&pr.head),
             )
-            .await?;
-        let rule = super::policy::Rule::for_authors(&authors.families, simple);
+            .await?
+        } else {
+            None
+        };
         let mut excluded = super::policy::exclusions(&authors.families);
         if self.rules.owner_bar {
             let changes = signoff::changes_in(git, main, &pr.head).await?;
@@ -96,6 +100,16 @@ impl<'a> Reviews<'a> {
             }
         }
         let bases = check::bases_on_main(git, main, ev).await;
-        Ok(check::clean_at(ev, &pr.head, &excluded, &bases, rule).is_some())
+        let mut evidence;
+        let ev = if !authors.seats.is_empty() {
+            evidence = ev.clone();
+            evidence
+                .reviews
+                .retain(|r| !r.clean || !authors.seats.contains(&r.reviewer));
+            &evidence
+        } else {
+            ev
+        };
+        Ok(check::clean_at(ev, &pr.head, &excluded, &bases, rule, verified.as_ref()).is_some())
     }
 }
