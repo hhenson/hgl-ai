@@ -274,6 +274,7 @@ impl ForgejoForge<'_> {
         key: &findings::ThreadKey,
         head: &str,
         digest: &str,
+        conversation: &Conversation,
         reply: u64,
     ) -> Result<u64> {
         for _ in 0..3 {
@@ -284,12 +285,24 @@ impl ForgejoForge<'_> {
                 .pending
                 .as_ref()
                 .is_some_and(|p| p.head == head && p.reply == digest);
-            let known = record.replies.contains(&reply);
-            if !ours && known {
-                return Ok(revision);
-            }
             if !ours {
-                return Err(Error::FindingChanged("reply ownership"));
+                if !record.replies.contains(&reply) {
+                    return Err(Error::FindingChanged("reply ownership"));
+                }
+                // A settled ID proves an earlier POST. It cannot lend a
+                // competing writer's live claim revision to this closure.
+                let Some(p) = &record.pending else {
+                    return Ok(revision);
+                };
+                if self.now().saturating_sub(p.at) <= findings::CLAIM_TTL {
+                    return Err(Error::FindingChanged("pending reply claim"));
+                }
+                // Retire an abandoned claim by CAS. Preserve its reply if
+                // it was posted but its acknowledgement was lost.
+                let marker = findings::reply_marker(&record, &p.head, &p.reply);
+                if let Some(made) = unsettled_reply(conversation, &marker, &record) {
+                    record.add_reply(made["id"].as_u64().expect("validated comment id"));
+                }
             }
             record.pending = None;
             record.add_reply(reply);
@@ -412,15 +425,19 @@ impl ForgejoForge<'_> {
             let check = self.conversation(repo, number, thread).await;
             self.check_thread_head_after(repo, number, expected_head, "resolve_review_thread")
                 .await?;
-            if !check?.is_some_and(|(now, _)| {
-                now.version(&now.own_replies(Some(record)), u64::MAX) == current.version
-                    && now.has_disposition(disposition)
-            }) {
+            let (now, _) = check?.ok_or(Error::FindingChanged("conversation verification"))?;
+            let read = now.read(Some(record), &now.own_replies(Some(record)));
+            if read.version != current.version || !now.has_disposition(disposition) {
                 return Err(Error::FindingChanged("conversation verification"));
             }
-            Ok(())
+            Ok(read.publication)
         };
-        verify(&record).await?;
+        // The previous disposition determined which questions this caller
+        // could close. An edit or deletion can reopen an earlier question
+        // without changing the non-provider comments or the hub revision.
+        if verify(&record).await? != current.publication {
+            return Err(Error::FindingChanged("prior disposition"));
+        }
         record.publication = Some(findings::Publication {
             attempt: findings::nonce(),
             opened_after,
@@ -846,10 +863,10 @@ impl ForgeWrite for ForgejoForge<'_> {
         let marker = findings::reply_marker(&record, &expected_head, &digest);
         let text = format!("{}\n\n{marker}", body.trim_end());
         let id_of = |made: &Value| made.get("id").and_then(Value::as_u64);
-        let posted = async |made: &Value| -> Result<ThreadReply> {
+        let posted = async |c: &Conversation, made: &Value| -> Result<ThreadReply> {
             let id = id_of(made).ok_or(Error::FindingChanged("disposition id"))?;
             let rev = self
-                .settle(store, &key, &expected_head, &digest, id)
+                .settle(store, &key, &expected_head, &digest, c, id)
                 .await?;
             if let Some(mut read) = authorized.clone() {
                 let disposition = Disposition {
@@ -903,7 +920,7 @@ impl ForgeWrite for ForgejoForge<'_> {
         if let Some(made) = exact_reply(&c, &text)
             && id_of(made).is_some_and(|id| own.contains(&id))
         {
-            return posted(made).await.map_err(Error::after_thread_reply);
+            return posted(&c, made).await.map_err(Error::after_thread_reply);
         }
         // A claim already on the record, this reply's or another's: settled when its reply is
         // on the thread; dropped when it is older than the claim's time to live (abandoned
@@ -965,7 +982,7 @@ impl ForgeWrite for ForgejoForge<'_> {
             return Err(Error::FindingChanged("conversation check"));
         }
         if let Some(made) = exact_reply(&c, &text) {
-            return posted(made).await.map_err(Error::after_thread_reply);
+            return posted(&c, made).await.map_err(Error::after_thread_reply);
         }
         if let Err(e) = fence.check("replying on the review thread").await {
             // Nothing was posted: the claim is released.
@@ -1009,7 +1026,7 @@ impl ForgeWrite for ForgejoForge<'_> {
         if made["body"].as_str() != Some(&text) {
             return Err(Error::FindingChanged("disposition check").after_thread_reply());
         }
-        posted(made).await.map_err(Error::after_thread_reply)
+        posted(&c, made).await.map_err(Error::after_thread_reply)
     }
 
     async fn submit_review(
