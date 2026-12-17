@@ -44,8 +44,13 @@ async fn moved_gpt_car_keeps_findings_when_owner_approves_after_excluded_clean()
 }
 
 #[tokio::test]
-async fn moved_gpt_car_renews_when_owner_approved_before_clean_and_again_later() {
+async fn moved_gpt_car_renews_when_a_repeat_silently_dismisses_the_prior_approval() {
     Box::pin(divergent(true, true, Signer::EarlyOwner)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_keeps_findings_after_bulk_dismissal_and_silent_restore() {
+    Box::pin(divergent(true, true, Signer::BulkRestore)).await;
 }
 
 #[tokio::test]
@@ -79,6 +84,7 @@ async fn moved_gpt_car_keeps_findings_after_early_dismissal() {
 }
 
 enum Signer {
+    BulkRestore,
     DismissAfter,
     DismissAndRepeat,
     DismissBefore,
@@ -99,7 +105,10 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
         order,
         Signer::EarlyOwner | Signer::DismissAfter | Signer::DismissAndRepeat
     );
-    let early_dismissal = matches!(order, Signer::DismissBefore | Signer::RestoreAfter);
+    let early_dismissal = matches!(
+        order,
+        Signer::DismissBefore | Signer::RestoreAfter | Signer::BulkRestore
+    );
     let still_dismissed = matches!(order, Signer::DismissBefore | Signer::DismissAfter);
     let carried = prior_approval
         || early_dismissal
@@ -285,6 +294,14 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
     let review = |id: u64, opened: &str, published: Option<&str>| {
         fx.api.set(|r| {
             r.reviews.retain(|(_, v, _)| v["id"] != id);
+            // A fresh decisive review silently dismisses this owner's earlier decisions.
+            if published.is_some() && !matches!(order, Signer::LateDraft | Signer::MissingEvent) {
+                for (pr, v, _) in &mut r.reviews {
+                    if *pr == 7 && v["user"]["login"] == s.owner && v["state"] == "APPROVED" {
+                        v["dismissed"] = true.into();
+                    }
+                }
+            }
             r.reviews.push((
                 7,
                 serde_json::json!({
@@ -304,15 +321,26 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
             }
         });
     };
-    let set_dismissed = |flag: bool, at: &str| {
+    let set_dismissed = |id: u64, flag: bool, at: &str| {
         fx.api.set(|r| {
-            let (_, v, _) = r.reviews.iter_mut().find(|(_, v, _)| v["id"] == 1).unwrap();
+            let (_, v, _) = r
+                .reviews
+                .iter_mut()
+                .find(|(_, v, _)| v["id"] == id)
+                .unwrap();
             v["dismissed"] = flag.into();
             v["updated_at"] = at.into();
             // Restoration changes the flag without publishing an event.
             if flag {
+                if matches!(order, Signer::BulkRestore) {
+                    // priors:true also dismisses the newer decision. Only the
+                    // targeted older review ID appears on the timeline.
+                    let (_, other, _) =
+                        r.reviews.iter_mut().find(|(_, v, _)| v["id"] == 2).unwrap();
+                    other["dismissed"] = true.into();
+                }
                 r.issue(7).timeline.push(serde_json::json!({
-                    "id": 111, "type": "dismiss_review", "review_id": 1,
+                    "id": 111, "type": "dismiss_review", "review_id": id,
                     "user": {"login": "admin"}, "created_at": at
                 }));
             }
@@ -321,8 +349,11 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
     if prior_approval || early_dismissal {
         review(1, BEFORE, Some(BEFORE));
     }
+    if matches!(order, Signer::BulkRestore) {
+        review(2, "2001-06-01T00:00:00Z", Some("2001-06-01T00:00:00Z"));
+    }
     if early_dismissal {
-        set_dismissed(true, "2002-01-01T00:00:00Z");
+        set_dismissed(1, true, "2002-01-01T00:00:00Z");
     }
     let draft = matches!(order, Signer::LateDraft | Signer::MissingEvent);
     if draft {
@@ -338,14 +369,16 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
         }
         if matches!(order, Signer::DismissAfter | Signer::DismissAndRepeat) {
             assert_eq!(inspect(&b).await, CarGate::Ready);
-            set_dismissed(true, "2098-01-01T00:00:00Z");
+            set_dismissed(1, true, "2098-01-01T00:00:00Z");
             assert_eq!(
                 inspect(&b).await,
                 CarGate::Failed(crate::gate::GateFailure::Findings)
             );
         }
-        if matches!(order, Signer::RestoreAfter) {
-            set_dismissed(false, AFTER);
+        if matches!(order, Signer::BulkRestore) {
+            set_dismissed(2, false, AFTER);
+        } else if matches!(order, Signer::RestoreAfter) {
+            set_dismissed(1, false, AFTER);
         } else if !still_dismissed {
             // A pending Forgejo review retains its original submitted_at.
             review(2, if draft { BEFORE } else { AFTER }, Some(AFTER));

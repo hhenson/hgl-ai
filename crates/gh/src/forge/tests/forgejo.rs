@@ -1705,6 +1705,95 @@ async fn owner_history_uses_only_the_first_proven_dismissal_of_each_review() {
 }
 
 #[tokio::test]
+async fn owner_history_replays_owner_decisions_and_possible_bulk_dismissals_in_time_order() {
+    let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
+    let reviews = [8, 5, 7, 9].map(|id| {
+        json!({
+            "id": id, "user":{"login": if id == 9 { "other" } else { "org-alpha" }},
+            "commit_id":HEAD, "state":"APPROVED", "dismissed":id == 8
+        })
+    });
+    let publication = |id, second| {
+        json!({
+            "id":id, "type":"review", "review_id":id, "user":{"login":"org-alpha"},
+            "created_at":format!("1970-01-01T00:00:{second:02}Z")
+        })
+    };
+    let dismissal = |id, review, second| {
+        json!({
+            "id":id, "type":"dismiss_review", "review_id":review, "user":{"login":"admin"},
+            "created_at":format!("1970-01-01T00:00:{second:02}Z")
+        })
+    };
+    // IDs reflect draft creation. A dismissal on another user's review is
+    // unrelated, while either dismissal of #8 might have included priors.
+    let events = [
+        dismissal(14, 8, 12),
+        publication(7, 9),
+        dismissal(13, 8, 6),
+        publication(5, 4),
+        dismissal(12, 9, 2),
+        publication(8, 1),
+    ];
+    let fx = forgejo(
+        script()
+            .page(
+                &format!("{R}/pulls/7/reviews?limit=50"),
+                &json!(reviews).to_string(),
+                4,
+                None,
+            )
+            .page(
+                &format!("{R}/issues/7/timeline?limit=50"),
+                &json!(events).to_string(),
+                6,
+                None,
+            ),
+    );
+    let history = fx.f.owner_reviews(&target, true).await.unwrap();
+    for (id, until) in [(8, 4), (5, 6), (7, 12)] {
+        let review = history.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(review.decision_at(until - 1), ReviewState::Approved);
+        assert_eq!(review.decision_at(until), ReviewState::Dismissed);
+        assert_eq!(crate::merge::approved(review, &target), id != 8);
+    }
+}
+
+#[tokio::test]
+async fn owner_history_cannot_date_a_silent_dismissal_from_an_unbound_repeat() {
+    let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
+    let reviews = [1, 2, 3].map(|id| {
+        json!({
+            "id":id, "user":{"login":"org-alpha"}, "commit_id":HEAD,
+            "state":"APPROVED", "dismissed":id == 1
+        })
+    });
+    let events = json!([
+        {"id":10,"type":"review","review_id":1,"user":{"login":"org-alpha"},"created_at":"1970-01-01T00:00:01Z"},
+        {"id":11,"type":"review","review_id":2,"user":{"login":"other"},"created_at":"1970-01-01T00:00:05Z"},
+        {"id":12,"type":"review","review_id":3,"user":{"login":"org-alpha"},"created_at":"1970-01-01T00:00:01Z"}
+    ]);
+    let fx = forgejo(
+        script()
+            .page(
+                &format!("{R}/pulls/7/reviews?limit=50"),
+                &json!(reviews).to_string(),
+                3,
+                None,
+            )
+            .page(
+                &format!("{R}/issues/7/timeline?limit=50"),
+                &events.to_string(),
+                3,
+                None,
+            ),
+    );
+    let history = fx.f.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(history[2].dismissal.unwrap().first_at, None);
+    assert_eq!(history[2].decision_at(3), ReviewState::Dismissed);
+}
+
+#[tokio::test]
 async fn owner_history_keeps_current_approval_without_a_readable_timeline() {
     let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
     let reviews = json!([{

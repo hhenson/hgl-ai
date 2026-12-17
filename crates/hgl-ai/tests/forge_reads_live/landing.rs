@@ -688,7 +688,20 @@ async fn owner_approval_publication_is_readable_from_the_service_profile() {
     assert_eq!(reviews[0].id, id);
     assert_eq!(reviews[1].id, approval["id"]);
     assert_eq!(reviews[1].state, ReviewState::Dismissed);
-    assert_eq!(reviews[1].dismissal.unwrap().first_at, None);
+    let timeline = d.get(&format!("issues/{pr}/timeline")).await;
+    assert!(
+        !timeline
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "dismiss_review")
+    );
+    let first = reviews[1].publication_second().unwrap();
+    let second = reviews[0].publication_second().unwrap();
+    assert_eq!(
+        reviews[1].dismissal.unwrap().first_at,
+        (second > first).then_some(second)
+    );
 
     send(
         &d.client,
@@ -704,7 +717,6 @@ async fn owner_approval_publication_is_readable_from_the_service_profile() {
     let transition = dismissed[0].dismissal.unwrap();
     assert_eq!(transition.decision, ReviewState::Approved);
     let at = transition.first_at.unwrap();
-    assert_eq!(dismissed[1].dismissal.unwrap().first_at, None);
 
     send(
         &d.client,
@@ -715,6 +727,54 @@ async fn owner_approval_publication_is_readable_from_the_service_profile() {
     assert_eq!(restored[0].state, ReviewState::Approved);
     assert_eq!(restored[0].dismissal, Some(transition));
     assert_eq!(restored[0].decision_at(at), ReviewState::Dismissed);
+
+    // Target the already superseded review. Forgejo's priors option also
+    // dismisses newer active reviews, without naming them on the timeline.
+    let latest = send(
+        &d.client,
+        post(
+            &endpoint,
+            admin,
+            json!({"event":"APPROVED","commit_id":head}),
+        ),
+    )
+    .await;
+    let latest_id = latest["id"].as_u64().unwrap();
+    let older = approval["id"].as_u64().unwrap();
+    send(
+        &d.client,
+        post(
+            &format!("{endpoint}/{older}/dismissals"),
+            admin,
+            json!({"message":"dismiss together","priors":true}),
+        ),
+    )
+    .await;
+    let bulk = forge.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(bulk[0].id, latest_id);
+    assert_eq!(bulk[0].state, ReviewState::Dismissed);
+    send(
+        &d.client,
+        post(
+            &format!("{endpoint}/{latest_id}/undismissals"),
+            admin,
+            json!({}),
+        ),
+    )
+    .await;
+    let restored = forge.owner_reviews(&target, true).await.unwrap();
+    assert_eq!(restored[0].state, ReviewState::Approved);
+    let timeline = d.get(&format!("issues/{pr}/timeline")).await;
+    let targets: Vec<_> = timeline
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "dismiss_review")
+        .map(|e| e["review_id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(targets, [id, older]);
+    let cutoff = bulk[0].dismissal.unwrap().first_at.unwrap();
+    assert_eq!(restored[0].decision_at(cutoff), ReviewState::Dismissed);
 }
 
 #[tokio::test]

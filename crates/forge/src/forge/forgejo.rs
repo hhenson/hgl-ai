@@ -512,19 +512,25 @@ fn parse_review(v: &Value) -> Result<PullReview> {
 }
 
 fn bind_publications(reviews: &mut [PullReview], events: &[Value]) {
+    // The caller has selected this PR's owner decisions. The administrator
+    // who posted a dismissal need not be the author of the affected reviews.
+    let owner_ids: BTreeSet<_> = reviews.iter().map(|r| r.id).collect();
     let mut publications = BTreeMap::new();
     let mut dismissals = BTreeMap::new();
+    let mut owner_dismissals = BTreeSet::new();
     for event in events {
         if event["type"] == "dismiss_review" {
-            // The actor may be an administrator. Only review_id identifies
-            // the affected review. Never assign this time to its predecessors.
             let Some(id) = event["review_id"].as_u64().filter(|id| *id != 0) else {
                 return;
             };
+            if !owner_ids.contains(&id) {
+                continue;
+            }
             let at = event["created_at"]
                 .as_str()
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|t| t.timestamp());
+            owner_dismissals.insert(at);
             // Option::min retains uncertainty if any timestamp is missing.
             dismissals
                 .entry(id)
@@ -541,19 +547,8 @@ fn bind_publications(reviews: &mut [PullReview], events: &[Value]) {
                 .or_insert(Some(event));
         }
     }
-    for review in reviews {
-        if let Some(&first_at) = dismissals.get(&review.id) {
-            // A dismissal survives on the timeline even after the live
-            // dismissed flag is cleared. Neither updated_at nor a later
-            // review establishes the restoration time.
-            review
-                .dismissal
-                .get_or_insert(ReviewDismissal {
-                    decision: review.state,
-                    first_at: None,
-                })
-                .first_at = first_at;
-        }
+    let mut decisions = BTreeSet::new();
+    for review in reviews.iter_mut() {
         if let Some(Some(event)) = publications.get(&review.id)
             && event
                 .pointer("/user/login")
@@ -561,6 +556,43 @@ fn bind_publications(reviews: &mut [PullReview], events: &[Value]) {
                 .is_some_and(|login| login.eq_ignore_ascii_case(&review.author))
         {
             review.published_at = str_at(event, "/created_at");
+            if matches!(
+                review.original_decision(),
+                ReviewState::Approved | ReviewState::ChangesRequested
+            ) && let Some(at) = review.publication_second()
+            {
+                decisions.insert(at);
+            }
+        }
+    }
+    for review in reviews {
+        let start = review.publication_second();
+        let direct = dismissals.get(&review.id).copied();
+        // A new approval or rejection can silently dismiss earlier
+        // decisions. Only a strictly later publication dates that change.
+        let superseded = start
+            .filter(|_| review.state == ReviewState::Dismissed)
+            .and_then(|at| decisions.range(at + 1..).next().copied());
+        // priors:true can dismiss all this owner's active decisions, even
+        // newer ones. Neither the flag nor a later restoration is recorded.
+        // Keep every event, including repeats on an older ID.
+        let bulk = start.and_then(|at| {
+            if owner_dismissals.contains(&None) {
+                Some(None)
+            } else {
+                owner_dismissals.range(Some(at)..).next().copied()
+            }
+        });
+        // An undated event wins over every dated candidate.
+        if let Some(first_at) = [direct, bulk, superseded.map(Some)]
+            .into_iter()
+            .flatten()
+            .min()
+        {
+            review.dismissal = Some(ReviewDismissal {
+                decision: review.original_decision(),
+                first_at,
+            });
         }
     }
 }
@@ -2851,9 +2883,7 @@ impl Forge for ForgejoForge<'_> {
         // must not hide the current decision or prevent turn completion.
         if with_publication_times
             && reviews.iter().any(|r| {
-                (r.state == ReviewState::Approved
-                    || r.dismissal
-                        .is_some_and(|d| d.decision == ReviewState::Approved))
+                r.original_decision() == ReviewState::Approved
                     && r.commit.as_deref() == Some(&target.head)
             })
             && let Ok(events) = self

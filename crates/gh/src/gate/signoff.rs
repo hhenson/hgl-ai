@@ -68,11 +68,7 @@ fn approved_before(
     let mut approved = None;
     let mut blocked = None;
     for review in reviews {
-        let published = review
-            .published_at
-            .as_deref()
-            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-            .map(|at| at.timestamp());
+        let published = review.publication_second();
         if merge::approved_at(review, target, cutoff) {
             // A repeat with uncertain timing cannot invalidate a proven approval.
             approved = approved.max(published.filter(|at| *at < cutoff));

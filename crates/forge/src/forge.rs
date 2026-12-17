@@ -567,7 +567,7 @@ pub enum ReviewState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReviewDismissal {
     pub decision: ReviewState,
-    /// First dismissal second, if the timeline establishes it.
+    /// First possible interruption of the decision, if it can be dated.
     pub first_at: Option<i64>,
 }
 
@@ -586,8 +586,18 @@ pub struct PullReview {
 }
 
 impl PullReview {
+    pub fn publication_second(&self) -> Option<i64> {
+        DateTime::parse_from_rfc3339(self.published_at.as_deref()?)
+            .ok()
+            .map(|at| at.timestamp())
+    }
+
+    fn original_decision(&self) -> ReviewState {
+        self.dismissal.map_or(self.state, |d| d.decision)
+    }
+
     /// A later restoration cannot date the end of a historical dismissal.
-    /// Only a cutoff strictly before the first dismissal proves continuity.
+    /// Only a cutoff strictly before the first possible interruption proves continuity.
     pub fn decision_at(&self, cutoff: i64) -> ReviewState {
         match self.dismissal {
             None => self.state,
