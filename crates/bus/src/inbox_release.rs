@@ -225,11 +225,15 @@ impl InboxRelease {
             && self.purge_slots.is_empty()
     }
 
-    /// Look up the durable release decision for `seq`, checking explicit per-sequence
+    /// Look up a decision only within its signed stream generation. Check explicit
     /// `decisions` first and then any pending notice whose `wait_for` still lists `seq`
     /// (preserving multi-chunk `CannotStart` / `DeadLetter` group membership across
     /// restarts between chunks).
-    pub fn decision_for(&self, seq: u64) -> Option<ReleaseDecision> {
+    pub fn decision_for(&self, stamp: crate::DeliveryStamp) -> Option<ReleaseDecision> {
+        if self.notes_stream != Some(stamp.stream_created) {
+            return None;
+        }
+        let seq = stamp.seq;
         if let Some(entry) = self.decisions.get(&seq) {
             return Some(entry.decision.clone());
         }
@@ -887,9 +891,25 @@ mod tests {
         assert_eq!(key_name, "inbox.release.controller");
         check_state_key(&key_name).unwrap();
 
-        let rec = sample_record(&seat);
+        let legacy = sample_record(&seat);
+        let signed = encode_index_envelope(&seat, &legacy, &key).unwrap();
+        let mut rec = decode_index_envelope(&seat, &signed, &key).unwrap();
+        assert_eq!(rec, legacy);
+        let delivery = |stream_created, seq| crate::DeliveryStamp {
+            stream_created,
+            seq,
+        };
+        for seq in [9, 10, 12] {
+            assert_eq!(rec.decision_for(delivery(0, seq)), None);
+            assert_eq!(rec.decision_for(delivery(20, seq)), None);
+        }
+        rec.notes_stream = Some(10);
+        for seq in [9, 10, 12] {
+            assert_eq!(rec.decision_for(delivery(20, seq)), None);
+            assert!(rec.decision_for(delivery(10, seq)).is_some());
+        }
         assert_eq!(
-            rec.decision_for(12),
+            rec.decision_for(delivery(10, 12)),
             Some(ReleaseDecision::CannotStart {
                 notice_id: hgl_ai_proto::cannot_start_notice_id(&seat, &[11, 12]),
             }),

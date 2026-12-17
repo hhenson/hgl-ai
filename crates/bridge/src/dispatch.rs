@@ -153,7 +153,7 @@ impl<B: BusApi> Bridge<B> {
                 // a turn or a settlement on its successor.
                 return;
             }
-            if let Some(decision) = st.release.state.decision_for(seq) {
+            if let Some(decision) = st.release.state.decision_for(d.stamp()) {
                 if self.adopt_watch_record(seat.name(), st).await.is_err() {
                     st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                     return;

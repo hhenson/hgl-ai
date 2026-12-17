@@ -268,6 +268,7 @@ async fn stage(
     let seat = cfg.controller().unwrap();
     let lock = hgl_ai_proto::seat_lock_key(&seat);
     let lease = admin.lock_acquire(&lock, "previous").await.unwrap();
+    let stream = admin.notes_created().await.unwrap();
     let seq = admin
         .send(&Note::new(
             Seat::new("coord").unwrap(),
@@ -279,7 +280,7 @@ async fn stage(
         .unwrap()
         .seq;
     let mut pending = InboxRelease {
-        notes_stream: None,
+        notes_stream: Some(stream),
         fence: Some(ReleaseFence {
             generation,
             lease_token: lease.record().token.clone(),
@@ -356,8 +357,7 @@ async fn serve(
     let mut log = BufReader::new(bridge.0.stderr.take().unwrap())
         .lines()
         .map(Result::unwrap);
-    // Binding the legacy index to its notes stream can persist a revision
-    // between adoption and settlement. Follow writes through notice cleanup.
+    // Follow the adoption, settlement and notice cleanup writes.
     let (settled, revision) = loop {
         assert_eq!(changes.next().await.unwrap().unwrap(), key);
         let (record, revision) = authority.inbox_release_get(&seat).await.unwrap();

@@ -417,7 +417,7 @@ impl<B: BusApi> Bridge<B> {
                 seat.cfg.headless
                     && d.note().kind == Kind::Tick
                     && d.note().sender == Seat::console()
-                    && d.stamp().stream_created == st.release.state.notes_stream.unwrap_or_default()
+                    && st.release.state.notes_stream == Some(d.stamp().stream_created)
             })
             .map(|d| d.stamp())
             .max();
@@ -663,8 +663,7 @@ impl<B: BusApi> Bridge<B> {
                 let mut done = Vec::new();
                 for d in &ds {
                     if seat.cfg.headless
-                        && d.stamp().stream_created
-                            != st.release.state.notes_stream.unwrap_or_default()
+                        && st.release.state.notes_stream != Some(d.stamp().stream_created)
                     {
                         st.resolved_receipts.remove(&d.stamp());
                         continue;

@@ -363,7 +363,7 @@ impl ReleaseRecord {
     /// Mark `seq` settled on the hub: retire its decision and remove it from any notice's
     /// `wait_for` set. Returns whether anything changed.
     pub(crate) fn mark_settled(&mut self, stamp: DeliveryStamp) -> bool {
-        if stamp.stream_created != self.state.notes_stream.unwrap_or_default() {
+        if self.state.notes_stream != Some(stamp.stream_created) {
             return false;
         }
         let seq = stamp.seq;
@@ -413,21 +413,17 @@ impl<D: DeliveryApi> SeatState<D> {
     /// TERM to a replacement, or publish notices for unconfirmed terms.
     pub(crate) fn observe_release_stream(&mut self, stream: i128) -> bool {
         let state = &mut self.release.state;
-        let previous = state.notes_stream;
-        if stream <= previous.unwrap_or_default() {
-            return stream == previous.unwrap_or_default();
+        if let Some(previous) = state.notes_stream
+            && stream <= previous
+        {
+            return stream == previous;
         }
-        // A legacy, unstamped index can only describe current work if
-        // the decision was made after this stream came into existence.
-        let current = |at: DateTime<Utc>| {
-            previous.is_none()
-                && at
-                    .timestamp_nanos_opt()
-                    .is_some_and(|n| i128::from(n) >= stream)
-        };
-        state.decisions.retain(|_, e| current(e.decided_at));
+        // A legacy writer can finish after Notes has been recreated.
+        // Decision and notice dates prove no delivery origin. Retire
+        // unproved waits as a group, never as confirmed terminations.
+        state.decisions.clear();
         state.notices.retain(|id, notice| {
-            if notice.wait_for.is_empty() || current(notice.created_at) {
+            if notice.wait_for.is_empty() {
                 return true;
             }
             state.purge_slots.insert(notice.slot, notice.slot_rev);
@@ -836,11 +832,7 @@ impl<B: BusApi> Bridge<B> {
             }
             st.release.revision = remote_rev;
             for item in &mut st.releasing {
-                if !item.persisted
-                    && item.delivery.stamp().stream_created
-                        == remote.notes_stream.unwrap_or_default()
-                    && remote.decision_for(item.delivery.seq()).is_some()
-                {
+                if !item.persisted && remote.decision_for(item.delivery.stamp()).is_some() {
                     item.persisted = true;
                     newly_persisted += 1;
                 }
@@ -1296,8 +1288,7 @@ impl<B: BusApi> Bridge<B> {
             {
                 st.observe_release_stream(stream);
                 st.releasing.retain(|r| {
-                    r.delivery.stamp().stream_created
-                        == st.release.state.notes_stream.unwrap_or_default()
+                    st.release.state.notes_stream == Some(r.delivery.stamp().stream_created)
                 });
             }
             let mut base = st.release.state.clone();
@@ -1628,8 +1619,7 @@ impl<B: BusApi> Bridge<B> {
                     return;
                 }
                 if seat.cfg.headless
-                    && item.delivery.stamp().stream_created
-                        != st.release.state.notes_stream.unwrap_or_default()
+                    && st.release.state.notes_stream != Some(item.delivery.stamp().stream_created)
                 {
                     continue;
                 }
@@ -1916,7 +1906,7 @@ impl<B: BusApi> Bridge<B> {
             return true;
         };
         let stream = first.stream_created;
-        if stream != st.release.state.notes_stream.unwrap_or_default()
+        if st.release.state.notes_stream != Some(stream)
             || batch
                 .iter()
                 .any(|s| st.tick_batch.get(&s.seq).is_none_or(|d| d.stamp() != *s))

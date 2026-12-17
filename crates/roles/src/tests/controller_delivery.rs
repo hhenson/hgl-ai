@@ -395,6 +395,112 @@ async fn a_running_tick_rechecks_the_broker_before_acknowledging_held_work() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn late_release_after_replacement_needs_the_original_delivery_stream() {
+    use hgl_ai_bus::{InboxRelease, NoticeReason, PendingNotice, ReleaseDecision, ReleaseEntry};
+
+    // An outgoing bridge finishes after stream 20 has already replaced 10.
+    // Its last write may be entirely unstamped. Both times are late enough
+    // to pass the old migration predicate, even for a reused sequence.
+    for origin in [None, Some(10), Some(20)] {
+        for floor in [false, true] {
+            let mut h = harness();
+            headless_controller(&mut h);
+            let controller = seat("claude");
+            if floor {
+                // No delivery handle on this restart. Only the new floor
+                // could release the waiting notice.
+                h.bus
+                    .deliver_in_stream("w1", 20, 7, 1, note(Kind::Note, "w1", 11, "new stream"));
+                h.bus.set_ack_floor("claude", 6);
+            } else {
+                // Exercise dispatch even when startup reconciliation fails.
+                h.bus.fail_settled_through(1);
+                for seq in 4..=6 {
+                    let body = format!("[coord] Alert: replacement work {seq}");
+                    h.bus.deliver_in_stream(
+                        "claude",
+                        20,
+                        seq,
+                        1,
+                        message(Kind::Note, "coord", &body),
+                    );
+                }
+            }
+            let now = chrono::Utc::now();
+            let id = hgl_ai_proto::cannot_start_notice_id(&controller, &[5, 6]);
+            let notice = PendingNotice {
+                id: id.clone(),
+                reason: NoticeReason::CannotStart,
+                wait_for: [5, 6].into(),
+                after_seq: 6,
+                from: controller,
+                task: None,
+                body: "[bridge] cannot start: pending before replacement".into(),
+                created_at: now,
+            };
+            let revision = h.bus.set_release_notice("claude", 0, notice.clone());
+            let entry = |decision| ReleaseEntry {
+                decision,
+                decided_at: now,
+            };
+            h.bus.set_release_record(
+                "claude",
+                InboxRelease {
+                    notes_stream: origin,
+                    // 6 has only a notice wait, as after an interrupted chunk.
+                    decisions: [
+                        (4, entry(ReleaseDecision::Ack)),
+                        (
+                            5,
+                            entry(ReleaseDecision::CannotStart {
+                                notice_id: id.clone(),
+                            }),
+                        ),
+                    ]
+                    .into(),
+                    notices: [(id, notice.meta(0, revision))].into(),
+                    ..Default::default()
+                },
+            );
+            let (tx, j) = h.start(&["claude"]);
+            h.bus
+                .until("release migration and slot cleanup", || {
+                    h.bus
+                        .release_record("claude")
+                        .is_some_and(|r| r.notes_stream == Some(20) && r.is_empty())
+                        && (floor || (4..=6).all(|seq| !h.bus.events(seq).is_empty()))
+                })
+                .await;
+            stop_after_fetch(tx, j).await;
+            let proved = origin == Some(20);
+            assert!(!h.bus.release_notice_live("claude", 0));
+            assert_eq!(
+                h.bus.sent_containing(&notice.body).len(),
+                usize::from(proved)
+            );
+            if !floor {
+                for seq in 4..=6 {
+                    let expected = if proved && seq != 4 {
+                        Ev::Term
+                    } else {
+                        Ev::Ack
+                    };
+                    assert_eq!(h.bus.events(seq), [expected]);
+                    let body = format!("replacement work {seq}");
+                    assert_eq!(
+                        h.calls("codex")
+                            .iter()
+                            .filter(|c| c.stdin.contains(&body))
+                            .count(),
+                        usize::from(!proved)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn lost_ack_before_replacement_does_not_block_or_settle_reused_sequence() {
     for (restart, stream) in [(true, 20), (false, 20), (true, 10)] {
         let mut h = harness();
@@ -690,7 +796,7 @@ async fn delayed_saved_term_survives_an_unrelated_tick_settlement() {
     h.bus.set_release_record(
         "claude",
         InboxRelease {
-            notes_stream: None,
+            notes_stream: Some(0),
             fence: None,
             decisions: [(
                 delayed,
@@ -949,7 +1055,7 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
     h.bus.set_release_record(
         "claude",
         hgl_ai_bus::InboxRelease {
-            notes_stream: None,
+            notes_stream: Some(0),
             fence: None,
             decisions: [(
                 settled,
@@ -1441,6 +1547,15 @@ async fn live_an_old_release_marker_does_not_suppress_the_note() {
 /// or forged records.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
+    Box::pin(check_release_restart(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_late_legacy_release_cannot_settle_replacement_on_jetstream() {
+    Box::pin(check_release_restart(true)).await;
+}
+
+async fn check_release_restart(late_legacy: bool) {
     use hgl_ai_bus::{InboxRelease, NoticeReason, PendingNotice, ReleaseDecision, ReleaseEntry};
 
     let Some(hub) = super::priority::LiveHub::start() else {
@@ -1459,6 +1574,31 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
 
     // 1. Seed a saved Ack decision and two pending notices (one already committed to
     //    HGL_NOTES just before crash, one unsent).
+    let stream = bus.notes_created().await.unwrap();
+    if late_legacy {
+        // The old controller received two notes on A. It finishes and
+        // writes its signed legacy index only after B has reused both IDs.
+        for seq in 1..=2 {
+            let old = message(
+                Kind::Note,
+                "coord",
+                &format!("[coord] Alert: retired {seq}"),
+            );
+            assert_eq!(bus.send(&old).await.unwrap().seq, seq);
+        }
+        let client = async_nats::ConnectOptions::new()
+            .token(hub.token.clone())
+            .connect(&hub.url)
+            .await
+            .unwrap();
+        let js = async_nats::jetstream::new(client);
+        let old = js.get_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
+        js.delete_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
+        js.create_stream(old.cached_info().config.clone())
+            .await
+            .unwrap();
+        assert_ne!(stream, bus.notes_created().await.unwrap());
+    }
     let handled = bus
         .send(&message(
             Kind::Note,
@@ -1468,6 +1608,16 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
         .await
         .unwrap()
         .seq;
+    let replacement = "[coord] Alert: replacement for retired TERM";
+    let last = if late_legacy {
+        assert_eq!(handled, 1);
+        let note = message(Kind::Note, "coord", replacement);
+        let seq = bus.send(&note).await.unwrap().seq;
+        assert_eq!(seq, 2);
+        seq
+    } else {
+        handled
+    };
     let notice_id = hgl_ai_proto::dead_letter_notice_id(&controller, 999);
     let body = "[bridge] Dead letter: recovered on live JetStream".to_string();
     let mut pre = Note::new(
@@ -1510,8 +1660,8 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
         .inbox_release_notice_put(&controller, 1, 0, &unsent_notice)
         .await
         .unwrap();
-    let seeded = InboxRelease {
-        notes_stream: None,
+    let mut seeded = InboxRelease {
+        notes_stream: (!late_legacy).then_some(stream),
         fence: None,
         decisions: [(
             handled,
@@ -1529,6 +1679,31 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
         reserved_slots: Default::default(),
         purge_slots: Default::default(),
     };
+    let stale_body = "[bridge] Dead letter: retired TERM";
+    if late_legacy {
+        let id = hgl_ai_proto::dead_letter_notice_id(&controller, last);
+        let notice = PendingNotice {
+            id: id.clone(),
+            wait_for: [last].into(),
+            after_seq: last,
+            body: stale_body.into(),
+            ..pre_notice
+        };
+        let rev = bus
+            .inbox_release_notice_put(&controller, 2, 0, &notice)
+            .await
+            .unwrap();
+        seeded.notices.insert(id.clone(), notice.meta(2, rev));
+        seeded.decisions.insert(
+            last,
+            ReleaseEntry {
+                decision: ReleaseDecision::DeadLetter {
+                    notice_id: Some(id),
+                },
+                decided_at: now,
+            },
+        );
+    }
     bus.inbox_release_update(&controller, &seeded, 0)
         .await
         .unwrap();
@@ -1560,7 +1735,7 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
         .oldest_inbox_note(&controller)
         .await
         .unwrap()
-        .is_some_and(|n| n.seq <= handled)
+        .is_some_and(|n| n.seq <= last)
     {
         assert!(
             std::time::Instant::now() < end,
@@ -1568,12 +1743,16 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(
-        !h.calls("codex")
-            .iter()
-            .any(|c| c.stdin.contains("[coord] Alert: already handled")),
-        "saved Ack decision must not run a turn"
-    );
+    for body in ["[coord] Alert: already handled", replacement] {
+        assert_eq!(
+            h.calls("codex")
+                .iter()
+                .filter(|c| c.stdin.contains(body))
+                .count(),
+            usize::from(late_legacy),
+            "{body}"
+        );
+    }
     let stream_notes = bus
         .read_notes(
             std::slice::from_ref(&controller),
@@ -1598,6 +1777,17 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
             .count(),
         1,
         "unsent cannot-start notice published once after restart"
+    );
+    assert!(
+        !stream_notes
+            .iter()
+            .any(|n| n.note.body.contains(stale_body))
+    );
+    assert!(
+        !bus.inbox_release_notice_state(&controller, 2)
+            .await
+            .unwrap()
+            .0
     );
     stop(tx, run).await;
 }
@@ -1882,7 +2072,7 @@ async fn out_of_order_terminated_delivery_reconciles_when_earlier_seq_acks_and_a
     h.bus.set_release_record(
         "claude",
         InboxRelease {
-            notes_stream: None,
+            notes_stream: Some(0),
             fence: None,
             decisions: [(
                 seq2,
@@ -2231,6 +2421,7 @@ async fn live_out_of_order_reconciliation_and_expired_dup_window_on_jetstream() 
         .unwrap()
         .seq;
     let mut inbox = bus.inbox(&controller).await.unwrap();
+    inbox.bind_release_decisions();
     let fetched = inbox.fetch(2, Duration::from_secs(5)).await.unwrap();
     assert_eq!(fetched.len(), 2);
     // Terminate seq2, nak seq1 so seq1 will redeliver to the restarted bridge.
@@ -2291,7 +2482,7 @@ async fn live_out_of_order_reconciliation_and_expired_dup_window_on_jetstream() 
         .await
         .unwrap();
     let seeded = InboxRelease {
-        notes_stream: None,
+        notes_stream: Some(fetched[1].stamp().stream_created),
         fence: None,
         decisions: [(
             seq2,
@@ -2483,7 +2674,7 @@ async fn saved_settlement_drains_when_release_index_is_full() {
     // token that adoption will install, but NOT enough room for a new dead-letter + meta).
     let base_seq = 1_000_000u64;
     let build = |count: u64| InboxRelease {
-        notes_stream: None,
+        notes_stream: Some(0),
         fence: Some(ReleaseFence {
             generation: 1,
             lease_token: "fake-000000000000000000000001".into(),
@@ -2604,7 +2795,7 @@ async fn cannot_start_group_recovers_across_restart_between_chunks() {
     h.bus.set_release_record(
         "claude",
         InboxRelease {
-            notes_stream: None,
+            notes_stream: Some(0),
             fence: None,
             decisions: Default::default(),
             notices: [(id.clone(), notice.meta(0, slot_rev))].into(),

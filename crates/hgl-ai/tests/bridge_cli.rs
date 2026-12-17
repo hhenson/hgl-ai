@@ -2341,6 +2341,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
         cfg.save(&cfg_path).unwrap();
 
         let controller = Seat::new("claude").unwrap();
+        let stream = admin.notes_created().await.unwrap();
         let must_run = admin
             .send(&hgl_ai_proto::Note::new(
                 Seat::new("coord").unwrap(),
@@ -2353,7 +2354,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             .seq;
         let now = chrono::Utc::now();
         let forged = InboxRelease {
-            notes_stream: None,
+            notes_stream: Some(stream),
             fence: None,
             decisions: [(
                 must_run,
@@ -2413,7 +2414,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             .seq;
         let (_, rev) = authority.inbox_release_get(&controller).await.unwrap();
         let legit = InboxRelease {
-            notes_stream: None,
+            notes_stream: Some(stream),
             fence: None,
             decisions: [(
                 handled,
@@ -2522,6 +2523,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
     cfg.save(&cfg_path).unwrap();
 
     let controller = Seat::new("claude").unwrap();
+    let stream = shared_bus.notes_created().await.unwrap();
     let unsigned_seq = shared_bus
         .send(&hgl_ai_proto::Note::new(
             Seat::new("coord").unwrap(),
@@ -2537,7 +2539,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
         .state_put(
             &inbox_release_key(&controller),
             &format!(
-                r#"{{"seat":"claude","payload":"{{\"decisions\":{{\"{unsigned_seq}\":{{\"decision\":{{\"action\":\"ack\"}},\"decided_at\":\"2026-12-03T00:00:00Z\"}}}},\"notices\":{{}}}}"}}"#
+                r#"{{"seat":"claude","payload":"{{\"notes_stream\":{stream},\"decisions\":{{\"{unsigned_seq}\":{{\"decision\":{{\"action\":\"ack\"}},\"decided_at\":\"2026-12-03T00:00:00Z\"}}}},\"notices\":{{}}}}"}}"#
             ),
         )
         .await
@@ -2597,7 +2599,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
         .seq;
     let (_, rev) = signed_bus.inbox_release_get(&controller).await.unwrap();
     let legit = InboxRelease {
-        notes_stream: None,
+        notes_stream: Some(stream),
         fence: None,
         decisions: [(
             signed_seq,
