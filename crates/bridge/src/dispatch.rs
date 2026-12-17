@@ -679,8 +679,15 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         // A newer Sendback can complete on its own while the assignment
-        // from an interrupted group is still waiting for redelivery.
-        if proven || self.bus.assign_done_get(seat.name(), task).await? == Some(seq) {
+        // from an interrupted group is still waiting for redelivery. Only a
+        // completion on this delivery's stream counts: a replaced stream
+        // reuses sequences, so a bare sequence can name another note.
+        if proven
+            || self
+                .bus
+                .legacy_completion(seat.name(), task, delivery)
+                .await?
+        {
             return Ok(Some(format!(
                 "seat {} already completed assign seq {seq}",
                 seat.name()

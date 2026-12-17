@@ -492,6 +492,78 @@ async fn bridge_host_names_the_serving_host(layout: Layout) {
     assert_eq!(bus.bridge_host(&seat("claude")).await.unwrap(), None);
 }
 
+/// An older bridge's unstamped completion proves only its own sequence on
+/// the stream it was written in, while that stream is live (PROTO §8).
+async fn a_legacy_completion_counts_only_on_its_live_stream(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let other = hub.bus().await;
+    let (worker, t) = (
+        seat("w1"),
+        TaskKey {
+            repo: "hgl-compiler".into(),
+            issue: 993,
+        },
+    );
+    let js = hub.raw().await;
+    let created = |info: &jetstream::stream::Info| info.created.unix_timestamp_nanos();
+    let mut notes = js.get_stream("HGL_NOTES").await.unwrap();
+    let first = created(notes.info().await.unwrap());
+    let at = |stream_created, seq| hgl_ai_bus::DeliveryStamp {
+        stream_created,
+        seq,
+    };
+    // An older bridge wrote the marker without its stream.
+    js.get_key_value("HGL_ENDED")
+        .await
+        .unwrap()
+        .put(
+            "w1.hgl-compiler-993.assign",
+            r#"{"seq":9,"ended_at":"20261217T000000Z"}"#.into(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        other
+            .legacy_completion(&worker, &t, at(first, 9))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !other
+            .legacy_completion(&worker, &t, at(first, 8))
+            .await
+            .unwrap()
+    );
+    let stamped = seat("w2");
+    bus.assign_done_delivery(&stamped, &t, at(first, 9))
+        .await
+        .unwrap();
+    assert!(
+        !other
+            .legacy_completion(&stamped, &t, at(first, 9))
+            .await
+            .unwrap()
+    );
+
+    // The replacement reuses sequences. The old marker proves neither.
+    let config = notes.cached_info().config.clone();
+    js.delete_stream("HGL_NOTES").await.unwrap();
+    notes = js.create_stream(config).await.unwrap();
+    let second = created(notes.cached_info());
+    assert!(second > first);
+    for stream in [first, second] {
+        assert!(
+            !other
+                .legacy_completion(&worker, &t, at(stream, 9))
+                .await
+                .unwrap()
+        );
+    }
+}
+
 async fn ended_tasks_are_shared_and_a_later_end_stands(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
         return;
@@ -1039,6 +1111,7 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     concurrent_appends_keep_every_line,
     idempotent_append_retries_a_committed_line,
     bridge_host_names_the_serving_host,
+    a_legacy_completion_counts_only_on_its_live_stream,
     ended_tasks_are_shared_and_a_later_end_stands,
     admission_lease_release_before_and_after_subscription,
     kv_snapshots,

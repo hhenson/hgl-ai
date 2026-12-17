@@ -225,6 +225,8 @@ struct Inner {
     ended: Mutex<HashMap<String, u64>>,
     completions: Mutex<HashMap<String, BTreeSet<hgl_ai_bus::DeliveryStamp>>>,
     completion_cursors: Mutex<HashMap<String, hgl_ai_bus::DeliveryStamp>>,
+    /// An older bridge's unstamped `.assign` marker: key -> (seq, KV write time).
+    legacy_completions: Mutex<HashMap<String, (u64, i128)>>,
     completion_cursor_down: AtomicBool,
     /// Make the `HGL_ENDED` reads, or writes, fail.
     ended_reads_down: AtomicBool,
@@ -926,6 +928,12 @@ impl FakeBus {
         g(&self.0.completion_cursors)
             .get(&ended_key(seat, task))
             .map(|stamp| stamp.seq)
+    }
+
+    /// Leave an older bridge's completion without a stream, written at `written`
+    /// on the scale of the inbox stream's creation time.
+    pub fn put_legacy_completion(&self, seat: &Seat, task: &TaskKey, seq: u64, written: i128) {
+        g(&self.0.legacy_completions).insert(ended_key(seat, task), (seq, written));
     }
 
     #[cfg(feature = "integration-tests")]
@@ -1769,9 +1777,20 @@ impl TaskBus for FakeBus {
         self.0.watch.bump();
         Ok(())
     }
-    async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
+    async fn legacy_completion(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> Result<bool> {
         self.ended_up(&self.0.ended_reads_down)?;
-        Ok(self.completed_assignment(seat, task))
+        let live = *g(&self.0.inbox_stream) == delivery.stream_created;
+        Ok(live
+            && g(&self.0.legacy_completions)
+                .get(&ended_key(seat, task))
+                .is_some_and(|&(seq, written)| {
+                    seq == delivery.seq && written >= delivery.stream_created
+                }))
     }
     async fn assign_done_put(
         &self,

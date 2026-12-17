@@ -123,6 +123,81 @@ async fn grouped_sendback_keeps_exact_assign_completion_during_registry_repair()
     assert_eq!(h.bus.completed_assignment(&seat("w1"), &task), Some(2));
 }
 
+/// A Sendback completes on stream 10 at seq 40 and its tree goes. The
+/// stream is replaced and a fresh Assign for the task arrives at seq 40.
+/// Only a completion on its own stream may drop it.
+#[tokio::test(start_paused = true)]
+async fn a_completion_on_a_replaced_stream_does_not_drop_a_fresh_assign() {
+    use hgl_ai_tree::Registry;
+
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let assign = note(Kind::Assign, "w1", 990, "first");
+    let task = assign.task().unwrap();
+    let worker = &assign.recipient;
+    let key = "build-1.w1.demo-990";
+    h.bus.deliver_in_stream("w1", 10, 39, 1, assign.clone());
+    let (tx, j) = h.start(&["w1"]);
+    assert_eq!(h.bus.wait_settled(39).await, [Ev::Ack]);
+    h.bus
+        .deliver_in_stream("w1", 10, 40, 1, note(Kind::Sendback, "w1", 990, "second"));
+    assert_eq!(h.bus.wait_settled(40).await, [Ev::Ack]);
+    stop_after_fetch(tx, j).await;
+    assert_eq!(h.calls("codex").len(), 2);
+    assert_eq!(h.bus.completed_assignment(worker, &task), Some(40));
+    let trees = Trees::new(&h.cfg, h.git.clone()).unwrap();
+    trees.remove(worker, &task, false).unwrap().unwrap();
+    h.bus.tree_del(key).await.unwrap();
+
+    // Control: the completed Assign redelivered on its own stream drops.
+    h.bus.deliver_in_stream("w1", 10, 39, 2, assign);
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .until("redelivery dropped", || h.bus.events(39).len() == 2)
+        .await;
+    stop_after_fetch(tx, j).await;
+    assert_eq!(h.bus.events(39), [Ev::Ack, Ev::Ack]);
+    assert_eq!(h.calls("codex").len(), 2);
+
+    h.bus
+        .deliver_in_stream("w1", 20, 40, 1, note(Kind::Assign, "w1", 990, "fresh"));
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .until("fresh assign settled", || h.bus.events(40).len() == 2)
+        .await;
+    stop_after_fetch(tx, j).await;
+    assert_eq!(h.bus.events(40), [Ev::Ack, Ev::Ack]);
+    let calls = h.calls("codex");
+    assert_eq!(calls.len(), 3);
+    assert!(calls[2].stdin.contains("fresh"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_legacy_completion_written_on_the_live_stream_drops_its_assign() {
+    legacy_completion_on_stream_20(25, 0).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_legacy_completion_written_before_the_stream_does_not_drop_its_assign() {
+    legacy_completion_on_stream_20(15, 1).await;
+}
+
+/// An older bridge's marker without a stream counts only when written
+/// after the delivery's stream was created, and that stream is live.
+async fn legacy_completion_on_stream_20(written: i128, turns: usize) {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let assign = note(Kind::Assign, "w1", 991, "legacy");
+    let task = assign.task().unwrap();
+    h.bus
+        .put_legacy_completion(&assign.recipient, &task, 40, written);
+    h.bus.deliver_in_stream("w1", 20, 40, 1, assign);
+    let (tx, j) = h.start(&["w1"]);
+    assert_eq!(h.bus.wait_settled(40).await, [Ev::Ack]);
+    stop_after_fetch(tx, j).await;
+    assert_eq!(h.calls("codex").len(), turns);
+}
+
 /// A CLI that wins the shared lock can deregister the tree before
 /// completion. The seat keeps serving and checks again under that lock.
 #[tokio::test(start_paused = true)]

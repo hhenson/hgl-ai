@@ -50,25 +50,9 @@ pub(super) async fn bind_completion(
         .get_key_value(KV_ENDED)
         .await
         .map_err(|e| missing(KV_ENDED, e))?;
-    let Some(entry) = live_entry(&store, &key).await? else {
+    let Some((entry, mut marker)) = unbound_completion(js, &store, &key, delivery).await? else {
         return Ok(());
     };
-    let Ok(mut marker) = serde_json::from_slice::<StoredEnd>(&entry.value) else {
-        return Ok(());
-    };
-    if marker.stream.is_some()
-        || marker.record.seq != delivery.seq
-        || entry.created.unix_timestamp_nanos() < delivery.stream_created
-    {
-        return Ok(());
-    }
-    let stream = js
-        .get_stream(STREAM_NOTES)
-        .await
-        .map_err(|e| missing(STREAM_NOTES, e))?;
-    if stream.cached_info().created.unix_timestamp_nanos() != delivery.stream_created {
-        return Ok(());
-    }
     marker.stream = Some(delivery.stream_created);
     let bytes = serde_json::to_vec(&marker).map_err(|e| nats("encoding completion", e))?;
     match store.update(&key, bytes.into(), entry.revision).await {
@@ -76,6 +60,37 @@ pub(super) async fn bind_completion(
         Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => Ok(()),
         Err(e) => Err(nats("binding assignment completion", e)),
     }
+}
+
+/// An older bridge's marker without a stream, for `delivery`'s sequence,
+/// written after `delivery`'s stream was created while that stream is still
+/// the live one (PROTO §8). A timestamp alone cannot prove the generation.
+async fn unbound_completion(
+    js: &jetstream::Context,
+    store: &kv::Store,
+    key: &str,
+    delivery: DeliveryStamp,
+) -> Result<Option<(kv::Entry, StoredEnd)>> {
+    let Some(entry) = live_entry(store, key).await? else {
+        return Ok(None);
+    };
+    let Ok(marker) = serde_json::from_slice::<StoredEnd>(&entry.value) else {
+        return Ok(None);
+    };
+    if marker.stream.is_some()
+        || marker.record.seq != delivery.seq
+        || entry.created.unix_timestamp_nanos() < delivery.stream_created
+    {
+        return Ok(None);
+    }
+    let stream = js
+        .get_stream(STREAM_NOTES)
+        .await
+        .map_err(|e| missing(STREAM_NOTES, e))?;
+    if stream.cached_info().created.unix_timestamp_nanos() != delivery.stream_created {
+        return Ok(None);
+    }
+    Ok(Some((entry, marker)))
 }
 
 /// Seat and builder lease timing, from `HGL_LOCKS`' `max_age` (PROTO-6): written every `every`
@@ -399,6 +414,23 @@ impl Bus {
             .end_record(ended_key(seat, task))
             .await?
             .map(|(r, at)| (r.record.seq, at)))
+    }
+
+    /// Whether an older bridge's unstamped completion proves `delivery`: the
+    /// same sequence, written after its stream was created, which is still
+    /// live. A stamped completion counts only through `completed_in_stream`.
+    pub async fn legacy_completion(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: DeliveryStamp,
+    ) -> Result<bool> {
+        let key = format!("{}.assign", ended_key(seat, task));
+        check_kv_key(&key)?;
+        let store = self.store(&self.ended, KV_ENDED).await?;
+        Ok(unbound_completion(&self.js, store, &key, delivery)
+            .await?
+            .is_some())
     }
 
     /// Latest clean assignment, independent of the host and its tree. Task

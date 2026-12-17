@@ -266,8 +266,7 @@ pub trait TaskBus: Send + Sync {
         }
     }
 
-    /// Durable repairs need exact proof even when an older reader can
-    /// suppress a duplicate by sequence alone.
+    /// Exact proof: the same stream and sequence.
     fn completed_in_stream(
         &self,
         seat: &Seat,
@@ -279,11 +278,14 @@ pub trait TaskBus: Send + Sync {
         rec: &TreeRecord,
         seq: u64,
     ) -> impl Future<Output = Result<()>> + Send;
-    fn assign_done_get(
+    /// An older bridge's unstamped completion of this sequence, written
+    /// on the delivery's stream while it is still live (PROTO §8).
+    fn legacy_completion(
         &self,
         seat: &Seat,
         task: &TaskKey,
-    ) -> impl Future<Output = Result<Option<u64>>> + Send;
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> impl Future<Output = Result<bool>> + Send;
     fn assign_done_put(
         &self,
         seat: &Seat,
@@ -674,8 +676,13 @@ impl TaskBus for hgl_ai_bus::Bus {
     async fn repair_tree_assignment(&self, rec: &TreeRecord, seq: u64) -> Result<()> {
         hgl_ai_bus::Bus::repair_tree_assignment(self, rec, seq).await
     }
-    async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
-        hgl_ai_bus::Bus::assign_done_get(self, seat, task).await
+    async fn legacy_completion(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> Result<bool> {
+        hgl_ai_bus::Bus::legacy_completion(self, seat, task, delivery).await
     }
     async fn ended_delivery(
         &self,
