@@ -34,6 +34,9 @@ pub fn check_stamp(s: &str) -> Result<(), ProtoError> {
 /// Resolved by the bridge for this member, never supplied in a receipt draft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewCheckout {
+    /// Creation time of the Notes stream that delivered this member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
     pub request: u64,
     pub base: String,
     pub main: String,
@@ -589,6 +592,7 @@ mod tests {
         assert_ne!(low, note.msg_id());
         let before = note.msg_id();
         note.receipt_checkout = Some(Box::new(ReviewCheckout {
+            stream: None,
             request: 1,
             base: "origin/main".into(),
             main: "c".repeat(40),

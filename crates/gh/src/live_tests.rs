@@ -88,7 +88,7 @@ pub(super) async fn bus(h: &Hub) -> Bus {
     b
 }
 
-async fn review_hub() -> (Hub, Bus) {
+pub(crate) async fn review_hub() -> (Hub, Bus) {
     use hgl_ai_install::{
         nats::Auth,
         users::{Registry, Role},
@@ -108,7 +108,7 @@ pub(crate) fn authorize_review_hub(h: &Hub, b: &Bus, s: &mut crate::Settings) {
     let mut users = hgl_ai_install::users::Registry::default();
     users
         .register(
-            "worker",
+            "review",
             hgl_ai_install::users::Role::Seat,
             &b.nkey_public().unwrap(),
             false,
@@ -143,9 +143,10 @@ pub(crate) fn review_registry(
 ) {
     let mut cfg = hgl_ai_config::Config::new("hub");
     cfg.server = Some(Default::default());
+    cfg.fleet.review_coordinator_user = Some("coord".into());
     cfg.paths.data_dir = h.inner.dir().display().to_string();
     cfg.fleet.bridge_hosts.insert(
-        "worker".into(),
+        "review".into(),
         seats.iter().map(|name| Seat::new(*name).unwrap()).collect(),
     );
     std::fs::write(
@@ -174,6 +175,7 @@ pub(crate) async fn assign_review(b: &Bus, s: &crate::Settings, receipt: &mut No
     let seq = b.send(&request).await.unwrap().seq;
     if receipt.receipt_identity.is_some() {
         receipt.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+            stream: Some(b.notes_tail().await.unwrap().0),
             request: seq,
             base: "origin/main".into(),
             main: crate::state::parse_receipt(&receipt.body).unwrap().main,

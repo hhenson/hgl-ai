@@ -635,8 +635,8 @@ async fn a_duplicate_land_ask_keeps_its_sol_approval() {
 #[tokio::test]
 async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
     use crate::gate::policy::SolApproval;
+    use crate::land::check::dispatch_fixture::BEFORE_APPROVAL_WRITE;
     use crate::testutil::forgejo::git::Repos;
-    use tokio::sync::oneshot;
     let (hub, b) = review_hub().await;
     review_host(&b, &[("r1", "reviewer", "gpt", "gpt-6.2-sol")]).await;
     let git = Repos::new();
@@ -649,7 +649,6 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
         r.main = git.base.clone();
         r.pull(7, &head);
         r.change_file(7, "src/lib.rs", "", "new line");
-        // A Sol-only approval follows the bound task class across main moves.
         r.set_labels(980, &["complexity:standard"]);
     });
     crate::authors::record(&b, "alpha", 7, [980], [hgl_ai_proto::Family::Gpt])
@@ -743,10 +742,7 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
         b.tree_del(&tree.key()).await.unwrap();
         // Pause the first replacement after it read main over Git. Let the
         // next base win and publish its ask before the first one resumes.
-        let (arrived, held) = oneshot::channel();
-        let (resume, wait) = oneshot::channel();
-        fx.api
-            .on(Method::Get, "issues/980", 3, Hook::Hold(arrived, wait));
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
         let replace = async |ask: &land::queue::LandAsk, base: &str| {
             Box::pin(land::check::record_ask_review(
                 &forge,
@@ -757,10 +753,11 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
             ))
             .await
         };
-        let mut delayed = Box::pin(replace(&ask, &git.base));
+        let mut delayed =
+            Box::pin(BEFORE_APPROVAL_WRITE.scope(barrier.clone(), replace(&ask, &git.base)));
         tokio::select! {
-            result = &mut delayed => panic!("missed the issue read: {result:?}"),
-            arrived = held => arrived.unwrap(),
+            result = &mut delayed => panic!("missed the approval write: {result:?}"),
+            _ = barrier.wait() => {},
         }
         let main = git.advance_main();
         fx.api.set(|r| {
@@ -792,9 +789,9 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
         );
         replace(&newest, &main).await.unwrap();
         b.send(&control("alpha", &newest.body)).await.unwrap();
-        resume.send(()).unwrap();
+        let (_, result) = tokio::join!(barrier.wait(), delayed);
         assert!(matches!(
-            delayed.await,
+            result,
             Err(crate::Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
         ));
         let retry = replace(&ask, &git.base).await.unwrap_err();

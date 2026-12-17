@@ -409,33 +409,45 @@ fn review_rounds(t: &TaskFile) -> String {
              could have made now and make in a later round is a review fault.\n",
         ),
         Some(earlier) => {
-            let _ = writeln!(
-                s,
-                "This is round {}. You reviewed `{earlier}`. Check each finding listed below \
+            let focused = earlier != head
+                && stamp.earlier_scope.as_ref().is_some_and(|(main, base)| {
+                    t.main.as_ref() == Some(main) && base == &stamp.review_base
+                });
+            if !focused {
+                let _ = writeln!(
+                    s,
+                    "This is round {}. Review the whole assigned diff and check each finding below. The prior review does not establish the same scope.",
+                    stamp.round
+                );
+            } else {
+                let _ = writeln!(
+                    s,
+                    "This is round {}. You reviewed `{earlier}`. Check each finding listed below \
                  against `git diff {earlier} {head}`, and that diff for regressions. Do not \
                  review the rest again. A new finding outside that diff: P1, report it; P2 or \
                  P3, file it as a follow-up issue and name the issue in the receipt; it does \
                  not hold the pull request.",
-                stamp.round
-            );
-            if stamp.round >= 3 {
-                s.push_str(
-                    "After round 2 a P2 outside the fix's diff is a follow-up issue, by the \
-                     owner's rule.\n",
-                );
-            }
-            s.push_str(
-                "If the fix went beyond the findings, say so in the receipt and review what \
-                 was added in full (hgl-ai#118).\n",
-            );
-            if !t.earlier_fetched {
-                let _ = writeln!(
-                    s,
-                    "The commit `{earlier}` is not in this checkout (the remote no longer has it): \
-                     `git diff` against it fails. The round is still {}; check the findings against \
-                     the current diff.",
                     stamp.round
                 );
+                if stamp.round >= 3 {
+                    s.push_str(
+                        "After round 2 a P2 outside the fix's diff is a follow-up issue, by the \
+                     owner's rule.\n",
+                    );
+                }
+                s.push_str(
+                    "If the fix went beyond the findings, say so in the receipt and review what \
+                 was added in full (hgl-ai#118).\n",
+                );
+                if !t.earlier_fetched {
+                    let _ = writeln!(
+                        s,
+                        "The commit `{earlier}` is not in this checkout (the remote no longer has it): \
+                     `git diff` against it fails. The round is still {}; check the findings against \
+                     the current diff.",
+                        stamp.round
+                    );
+                }
             }
             for f in &stamp.findings {
                 let _ = writeln!(
@@ -1620,6 +1632,8 @@ note = "console phases"
         use hgl_ai_proto::{ReviewStamp, StampedFinding};
         if n == 1 {
             return ReviewStamp {
+                stream: None,
+                earlier_scope: None,
                 review_base: None,
                 round: 1,
                 earlier: None,
@@ -1628,6 +1642,8 @@ note = "console phases"
             };
         }
         ReviewStamp {
+            stream: None,
+            earlier_scope: Some(("b".repeat(40), None)),
             review_base: None,
             round: n,
             earlier: Some("d".repeat(40)),
@@ -1638,6 +1654,20 @@ note = "console phases"
                 "src/x.rs:4 P2 leaks\n\u{1b}[31mred",
             )],
             set: None,
+        }
+    }
+
+    #[test]
+    fn renewed_or_widened_review_covers_the_whole_new_scope() {
+        for mut stamp in [round(2), round(3), round(4)] {
+            match stamp.round {
+                2 => stamp.earlier = Some("a".repeat(40)),
+                3 => stamp.review_base = Some("e".repeat(40)),
+                _ => stamp.earlier_scope = Some(("f".repeat(40), None)),
+            }
+            let prompt = review_prompt(Some(stamp), true);
+            assert!(prompt.contains("whole assigned diff"));
+            assert!(!prompt.contains("Do not review the rest"));
         }
     }
 

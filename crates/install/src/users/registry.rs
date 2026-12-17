@@ -140,6 +140,9 @@ pub struct User {
     /// The public NKey (`U...`).
     pub nkey: String,
     pub created_at: String,
+    /// Present only for a controller credential issued for a specific seat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<hgl_ai_proto::Seat>,
 }
 
 /// A removal the hub has not confirmed: the key it may still accept, and whose it was.
@@ -227,8 +230,40 @@ impl Registry {
             .map_err(|e| other(format!("serialising the hub users: {e}")))?;
         let text =
             format!("# hgl-ai hub users, written by `hgl-ai server`; public keys only.\n{body}");
+        // A trusted directory can expose the public bindings to service
+        // accounts without granting access to the private registry. Invalidate
+        // before changing it so a failed write cannot leave obsolete authority.
+        let readers = data_dir.join("review-authority");
+        let view = registry_path(&readers);
+        let enabled = sys.exists(&readers);
+        if enabled {
+            sys.write(&view, b"user = []\n", 0o644)
+                .map_err(io_at(&view))?;
+        }
         sys.write(&p, text.as_bytes(), token::MODE)
-            .map_err(io_at(&p))
+            .map_err(io_at(&p))?;
+        if enabled && self.installing.is_none() {
+            let public = Registry {
+                users: self
+                    .users
+                    .iter()
+                    .filter(|u| {
+                        (matches!(u.role, Role::Seat | Role::Coord)
+                            || (u.role == Role::Controller && u.seat.is_some()))
+                            && !self
+                                .revoking
+                                .iter()
+                                .any(|r| r.name == u.name || r.nkey == u.nkey)
+                    })
+                    .cloned()
+                    .collect(),
+                ..Default::default()
+            };
+            let body = toml::to_string(&public).map_err(|e| other(e.to_string()))?;
+            sys.write(&view, body.as_bytes(), 0o644)
+                .map_err(io_at(&view))?;
+        }
+        Ok(())
     }
 
     pub fn get(&self, name: &str) -> Option<&User> {
@@ -258,6 +293,13 @@ impl Registry {
             .seed()
             .map_err(|e| other(format!("making an NKey: {e}")))?;
         self.register(name, role, &kp.public_key(), rotate)?;
+        if let Some(seat) = seat {
+            self.users
+                .iter_mut()
+                .find(|u| u.name == name)
+                .expect("registered user")
+                .seat = Some(seat.clone());
+        }
         Ok(Credential::render_for_seat(
             name,
             role.as_str(),
@@ -308,6 +350,7 @@ impl Registry {
             role,
             nkey: nkey.to_string(),
             created_at: hgl_ai_proto::utc_now_stamp(),
+            seat: None,
         };
         self.users.retain(|u| u.name != name);
         self.users.push(user);

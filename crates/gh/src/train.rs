@@ -3111,30 +3111,24 @@ pub async fn request_review<G: crate::exec::Gh>(
         let independent = |seat: &hgl_ai_proto::Seat| !authors.seats.contains(seat.as_str());
         let hosts = bus.hosts().await?;
         let reviewers = policy::StageReviewers {
+            settings,
             hosts: &hosts,
             bus: Some(bus),
             repo,
         };
         let receipts = crate::gate::receipts_on_main(gh, settings, bus, repo, car.pr).await?;
         let mut from = 1;
-        let mut stale = std::collections::BTreeMap::new();
+        let turns = if gpt {
+            Some(Box::pin(reviewers.requests(bus, car.pr, &car.head, &authors.seats)).await?)
+        } else {
+            None
+        };
         let verified = if gpt
             && crate::gate::clean_at_head(&receipts, &car.head)
                 .next()
                 .is_some()
         {
             let main = crate::gate::main_head(gh, settings, repo).await?;
-            for seen in &receipts {
-                let r = &seen.receipt;
-                if r.head == car.head
-                    && r.verdict == Verdict::Clean
-                    && r.review_base.is_none()
-                    && r.main != main
-                {
-                    let last = stale.entry(&r.reviewer).or_insert(0);
-                    *last = (*last).max(seen.source_seq);
-                }
-            }
             Box::pin(policy::VerifiedReviews::read(
                 bus,
                 settings,
@@ -3157,8 +3151,11 @@ pub async fn request_review<G: crate::exec::Gh>(
                 && r.sender == r.receipt.reviewer.as_str()
                 && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
         });
-        let answered = stale.values().max().copied().unwrap_or_default();
-        while !routed {
+        let answered = turns.as_ref().map_or(0, |t| t.answered);
+        if let Some(turns) = turns {
+            routed |= turns.pending || turns.handoff > turns.answered;
+        }
+        while !gpt && !routed {
             let (notes, last) = bus.read_note_history_page_with_ids(from, 1000).await?;
             routed = notes.iter().any(|(item, _)| {
                 let n = &item.note;
@@ -3167,13 +3164,10 @@ pub async fn request_review<G: crate::exec::Gh>(
                     && n.head.as_deref() == Some(car.head.as_str())
                     && ((n.kind == Kind::Review
                         && independent(&n.recipient)
-                        && (!gpt || reviewers.assigned(&n.recipient))
-                        && stale.get(&n.recipient).is_none_or(|seq| item.seq > *seq)
                         && (n.sender == settings.controller || n.sender == settings.coord_seat))
                         || (n.kind == Kind::Note
                             && n.sender == settings.controller
                             && n.recipient == settings.controller
-                            && item.seq > answered
                             && n.body.contains("Review handoff:")))
             });
             match last {

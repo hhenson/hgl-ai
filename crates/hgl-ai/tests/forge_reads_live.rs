@@ -314,12 +314,19 @@ impl Fleet {
         let mut users = Registry::default();
         let hub_token = users.issue("admin", Role::Admin, false).unwrap();
         let review_token = users.issue("review", Role::Seat, false).unwrap();
-        std::fs::create_dir_all(root.join("data")).unwrap();
-        std::fs::write(
-            hgl_ai_install::users::registry_path(&root.join("data")),
-            toml::to_string(&users).unwrap(),
+        let lander = users.issue("lander", Role::Lander, false).unwrap();
+        let coord = users.issue("routing", Role::Coord, false).unwrap();
+        users.issue("operator", Role::Controller, false).unwrap();
+        let server = root.join("server");
+        std::fs::create_dir_all(server.join("review-authority")).unwrap();
+        let env = hgl_ai_install::Env::with_profile(
+            server.join("server.toml"),
+            hgl_ai_config::install::InstallProfile::legacy().clone(),
         )
         .unwrap();
+        users
+            .save(&hgl_ai_install::RealSystem::new(env), &server)
+            .unwrap();
         std::fs::create_dir_all(root.join("hub/store")).unwrap();
         let conf = render_conf(
             "127.0.0.1",
@@ -344,6 +351,8 @@ impl Fleet {
             p.display().to_string()
         };
         let mut cfg = hgl_ai_config::Config::new("test-host");
+        secret("landing.cred", &lander);
+        secret("routing.cred", &coord);
         cfg.hub.url = hub.url().to_string();
         cfg.hub.token_file = secret("hub.token", &hub_token);
         cfg.paths.data_dir = root.join("data").display().to_string();

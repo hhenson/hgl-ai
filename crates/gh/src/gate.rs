@@ -252,8 +252,6 @@ pub struct Facts {
     pub author_seats: BTreeSet<String>,
     /// The model families of the task's authors, or why they could not be read.
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
-    /// The bound tasks have only simple or standard complexity labels.
-    pub simple: bool,
     pub(crate) verified: Option<policy::VerifiedReviews>,
     /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
     pub receipt_carry: Option<std::result::Result<Option<Vec<String>>, String>>,
@@ -1426,7 +1424,6 @@ fn review_evidence(f: &Facts) -> policy::Reviews<'_> {
     judge_reviews(
         authors,
         &f.author_seats,
-        f.simple,
         f.verified.as_ref(),
         f.signoff.as_ref(),
         receipts,
@@ -1436,13 +1433,11 @@ fn review_evidence(f: &Facts) -> policy::Reviews<'_> {
 fn judge_reviews<'a>(
     authors: &[Family],
     author_seats: &BTreeSet<String>,
-    simple: bool,
     verified: Option<&'a policy::VerifiedReviews>,
     signoff: Option<&signoff::Signoff>,
     receipts: &'a [SeenReceipt],
 ) -> policy::Reviews<'a> {
-    let mut reviews =
-        policy::Reviews::for_pull(policy::Rule::for_authors(authors, simple), verified);
+    let mut reviews = policy::Reviews::for_pull(policy::Rule::for_authors(authors), verified);
     let mut excluded = policy::exclusions(authors);
     if let Some(signoff::Signoff::Architect(signers)) = signoff {
         excluded.extend(signers);
@@ -2375,9 +2370,6 @@ async fn fill<F: Forge>(
                     match crate::authors::bound(b, repo, f.pr.number, &f.pr.branch, closes).await {
                         Ok(bound) => {
                             f.author_seats = bound.seats;
-                            f.simple = policy::gpt(&bound.families)
-                                && Box::pin(policy::non_complex(forge, s, repo, &bound.tasks))
-                                    .await?;
                             Ok(bound.families)
                         }
                         Err(Error::Invalid(error)) if error == crate::authors::TASK_UNKNOWN => {
@@ -3369,7 +3361,6 @@ impl DispatchReview<'_> {
         let mut approval = None;
         if policy::gpt(authors) {
             let head = &f.pr.head;
-            let simple = policy::non_complex(forge, self.settings, repo, &bound.tasks).await?;
             let seen = receipts(bus, self.settings, repo, pr).await?;
             let eligible = stack::eligible_receipts(forge, repo, main, seen).await?;
             let verified = Box::pin(policy::VerifiedReviews::read(
@@ -3390,7 +3381,6 @@ impl DispatchReview<'_> {
                         .filter(|r| r.receipt.head == *head)
                         .eq(eligible.iter().filter(|r| r.receipt.head == *head))
                 }) && bound.seats == f.author_seats
-                    && simple == f.simple
             });
             if !unchanged || f.verified != verified {
                 return Err(crate::invalid(
@@ -3400,7 +3390,6 @@ impl DispatchReview<'_> {
             let review = judge_reviews(
                 authors,
                 &bound.seats,
-                simple,
                 verified.as_ref(),
                 f.signoff.as_ref(),
                 &eligible,
@@ -3933,7 +3922,6 @@ mod tests {
             owner_question: None,
             author_seats: Default::default(),
             authors: Some(Ok(vec![Family::Kimi])),
-            simple: false,
             verified: None,
             receipt_carry: None,
             same_patch: None,
@@ -4387,7 +4375,7 @@ mod tests {
     }
 
     #[test]
-    fn simple_exception_requires_the_same_repository_and_task_number() {
+    fn owner_check_requires_the_same_repository_and_task_number() {
         let issue = forge::IssueRef::new("owner/demo", 7);
         let mut task = forge::TierIssue {
             full_repo: "Owner/Demo".into(),
@@ -4420,30 +4408,29 @@ mod tests {
         let sol = seen("r1", sol);
         let astra = seen("r2", astra);
         let rules = settings().gate_rules(REPO);
-        let mut passes = |simple, mut receipts: Vec<SeenReceipt>| {
+        let mut passes = |mut receipts: Vec<SeenReceipt>| {
             for (index, r) in receipts.iter_mut().enumerate() {
                 r.source_seq = index as u64 + 1;
             }
             f.verified = Some(policy::VerifiedReviews::fixture(
                 receipts.iter().map(|r| (r.source_seq, r.receipt.clone())),
             ));
-            f.simple = simple;
             f.receipts = Some(Ok(receipts));
             matches!(
                 decide(&f, REPO, HEAD, &rules, &Opts::default()),
                 Step::Merge(_)
             )
         };
-        assert!(passes(true, vec![sol.clone()]));
-        assert!(passes(true, vec![seen("r1", receipt())]));
-        assert!(passes(false, vec![sol.clone()]));
-        assert!(passes(false, vec![astra.clone()]));
-        assert!(!passes(false, vec![seen("r2", stale)]));
-        assert!(passes(
-            false,
-            vec![sol.clone(), seen("r2", findings.clone()), astra.clone()]
-        ));
-        assert!(!passes(false, vec![sol, astra, seen("r2", findings)]));
+        assert!(passes(vec![seen("r1", receipt())]));
+        assert!(passes(vec![sol.clone()]));
+        assert!(passes(vec![astra.clone()]));
+        assert!(!passes(vec![seen("r2", stale)]));
+        assert!(passes(vec![
+            sol.clone(),
+            seen("r2", findings.clone()),
+            astra.clone()
+        ]));
+        assert!(!passes(vec![sol, astra, seen("r2", findings)]));
     }
 
     /// ROLE-11: a clean receipt for the head asked, from a family none of the authors used.

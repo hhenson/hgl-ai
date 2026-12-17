@@ -87,6 +87,34 @@ impl<B: BusApi> Bridge<B> {
                 *h = true;
             }
         }
+        // Stamp each checkout before grouping, including secondary members.
+        // Broker errors or an old delivery must not stall unrelated work.
+        if st.pending.iter().any(|d| d.note().review.is_some())
+            && let Some(bus) = self.bus.jetstream_hub()
+        {
+            let generation = match bus.notes_tail().await {
+                Ok((stream, _)) => stream.parse::<i64>().ok(),
+                Err(e) => {
+                    tracing::warn!(%e, "cannot bind review deliveries to Notes");
+                    None
+                }
+            };
+            for ((plan, d), hold) in plans.iter_mut().zip(&st.pending).zip(&mut held) {
+                if let Some(Create::Review {
+                    stamp: Some(stamp), ..
+                }) = &mut plan.create
+                {
+                    stamp.stream = generation
+                        .filter(|created| {
+                            d.published_at()
+                                .timestamp_nanos_opt()
+                                .is_some_and(|t| t >= *created)
+                        })
+                        .map(|created| created.to_string());
+                    *hold |= stamp.stream.is_none();
+                }
+            }
+        }
         // A review set's notes start one turn (hgl-ai#1769): while some have not come, the
         // ones here wait, up to `set_gather` from when the set was first seen.
         let sets = review_sets(&st.pending, &held);

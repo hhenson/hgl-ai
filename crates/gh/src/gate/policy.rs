@@ -219,21 +219,6 @@ pub(crate) fn exclusions(authors: &[Family]) -> std::collections::BTreeSet<Famil
     }
 }
 
-/// A missing or ambiguous task class cannot establish the exception.
-fn non_complex_label(labels: &[String]) -> bool {
-    let mut classes = labels
-        .iter()
-        .filter_map(|label| {
-            let (key, value) = label.split_once(':')?;
-            key.eq_ignore_ascii_case("complexity").then_some(value)
-        })
-        .peekable();
-    classes.peek().is_some()
-        && classes.all(|value| {
-            value.eq_ignore_ascii_case("simple") || value.eq_ignore_ascii_case("standard")
-        })
-}
-
 /// These failures apply beyond one pull request. Never treat one as missing evidence.
 pub(crate) fn stop_round(error: &crate::Error) -> bool {
     matches!(
@@ -251,25 +236,6 @@ pub(crate) fn bound_task(issue: &crate::forge::IssueRef, task: &crate::forge::Ti
         && task.full_repo.eq_ignore_ascii_case(&issue.full_repo)
 }
 
-/// Only the bound task can establish standard or simple work. A small
-/// change to a complex task still requires the complex review path.
-pub(crate) async fn non_complex(
-    forge: &impl crate::forge::Forge,
-    s: &crate::Settings,
-    repo: &str,
-    tasks: &std::collections::BTreeSet<u64>,
-) -> crate::Result<bool> {
-    for &number in tasks {
-        let issue = crate::forge::IssueRef::new(s.full(repo), number);
-        match forge.tier_issue(&issue).await {
-            Ok(Some(task)) if bound_task(&issue, &task) && non_complex_label(&task.labels) => {}
-            Err(e) if stop_round(&e) => return Err(e),
-            _ => return Ok(false),
-        }
-    }
-    Ok(!tasks.is_empty())
-}
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Rule {
     #[default]
@@ -278,7 +244,7 @@ pub(crate) enum Rule {
 }
 
 impl Rule {
-    pub fn for_authors(authors: &[Family], _non_complex: bool) -> Self {
+    pub fn for_authors(authors: &[Family]) -> Self {
         if !gpt(authors) {
             Self::Independent
         } else {

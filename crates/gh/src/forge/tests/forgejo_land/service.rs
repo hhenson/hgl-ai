@@ -56,8 +56,15 @@ impl Rig {
     async fn without_verdict(repo: &'static str, accounts: bool) -> Self {
         let mut users = Registry::default();
         let admin = users.issue("admin", Role::Admin, false).unwrap();
-        let worker = users.issue("worker", Role::Seat, false).unwrap();
-        let controller = users.issue("dispatch", Role::Controller, false).unwrap();
+        let worker = users.issue("review", Role::Seat, false).unwrap();
+        let controller = users
+            .issue_for_seat(
+                "dispatch",
+                Role::Controller,
+                false,
+                Some(&settings().controller),
+            )
+            .unwrap();
         let landing = users.issue("lander", Role::Lander, false).unwrap();
         let coord = users.issue("coord", Role::Coord, false).unwrap();
         let console = users.issue("console", Role::Console, false).unwrap();

@@ -50,13 +50,13 @@ fn confirms(body: &str, request: u64, seq: u64, r: &ReviewReceipt, projected: &s
 pub(super) async fn read(
     bus: &Bus,
     s: &Settings,
-    publishers: &BTreeMap<Seat, String>,
+    publishers: &BTreeMap<Seat, Vec<String>>,
     request: &StreamNote,
     seq: u64,
     r: &ReviewReceipt,
     main: &str,
 ) -> Result<Option<u64>> {
-    if request.note.sender != s.controller
+    if (request.note.sender != s.controller && request.note.sender != s.coord_seat)
         || request.msg_id.as_ref() != Some(&request.note.msg_id())
         || r.main != main
         || r.review_base.is_some()

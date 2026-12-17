@@ -1721,6 +1721,8 @@ fn set_reviews(members: &[(u64, &str)]) -> Vec<Note> {
             let mut r = note(Kind::Review, "r1", *pr, "[coord] Review");
             r.head = Some((*head).to_owned());
             r.review = Some(hgl_ai_proto::ReviewStamp {
+                stream: None,
+                earlier_scope: None,
                 review_base: None,
                 round: 1,
                 earlier: None,

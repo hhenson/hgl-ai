@@ -2028,7 +2028,6 @@ fn compiler_accepts_each_verified_review_without_a_model_specific_final() {
     assert_eq!(alone(&f).outcome, Outcome::Ready);
     f.evidence.reviews.retain(|r| r.model.ends_with("-sol"));
     assert_eq!(alone(&f).outcome, Outcome::Ready);
-    f.simple = true;
     let report = alone(&f);
     assert_eq!(report.outcome, Outcome::Ready);
     assert_eq!(report.sol.unwrap().head, f.head().unwrap());
@@ -2042,8 +2041,6 @@ fn compiler_accepts_each_verified_review_without_a_model_specific_final() {
     f.evidence.reviews = reviews;
     assert!(alone(&f).sol.is_none(), "Astra already reviewed this head");
     f.evidence.reviews.retain(|r| r.model.ends_with("-astra"));
-    assert_eq!(alone(&f).outcome, Outcome::Ready);
-    f.simple = false;
     assert_eq!(alone(&f).outcome, Outcome::Ready);
 }
 

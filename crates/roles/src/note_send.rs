@@ -180,6 +180,7 @@ impl TurnContext {
                         && let (Some(request), Some(main)) = (task.seq, &task.main)
                     {
                         note.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+                            stream: task.stamp.as_ref().and_then(|stamp| stamp.stream.clone()),
                             request,
                             base: task.base.clone(),
                             main: main.clone(),
@@ -1277,6 +1278,8 @@ mod tests {
         // hgl-ai#1798: the stamp `hgl-ai note send` made goes with a review request, and
         // with no other kind; an invalid one is refused.
         let stamp = hgl_ai_proto::ReviewStamp {
+            stream: None,
+            earlier_scope: None,
             review_base: None,
             round: 2,
             earlier: Some("d".repeat(40)),
@@ -1367,6 +1370,9 @@ mod tests {
         let mut member = task_file(true, "review/pr", Some("e".repeat(40)), &own);
         member.issue = 2;
         member.seq = Some(42);
+        member.stamp = Some(
+            serde_json::from_value(serde_json::json!({"round": 1, "stream": "17001"})).unwrap(),
+        );
         member.base = "origin/topic".into();
         member.main = Some("b".repeat(40));
         let ctx = TurnContext {
@@ -1421,6 +1427,7 @@ mod tests {
         assert_eq!(
             sent.note.receipt_checkout,
             Some(Box::new(hgl_ai_proto::ReviewCheckout {
+                stream: Some("17001".into()),
                 request: 42,
                 base: "origin/topic".into(),
                 main: "b".repeat(40)

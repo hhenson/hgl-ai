@@ -28,6 +28,7 @@ struct Seen {
     seq: u64,
     reviewer: Seat,
     head: String,
+    scope: (String, Option<String>),
     verdict: Verdict,
     evidence: String,
 }
@@ -96,6 +97,7 @@ impl StampHistory {
                         seq,
                         reviewer: receipt.reviewer.clone(),
                         head: receipt.head.clone(),
+                        scope: (receipt.main.clone(), receipt.review_base.clone()),
                         verdict: receipt.verdict,
                         evidence: receipt.evidence.clone(),
                     });
@@ -126,6 +128,8 @@ impl StampHistory {
         let latest = mine.max_by_key(|seen| (seen.seq, &seen.head));
         let Some(latest) = latest else {
             return ReviewStamp {
+                stream: None,
+                earlier_scope: None,
                 review_base: None,
                 round: 1,
                 earlier: None,
@@ -140,6 +144,8 @@ impl StampHistory {
             .collect();
         findings.sort_by_key(|seen| (seen.seq, &seen.reviewer));
         ReviewStamp {
+            stream: None,
+            earlier_scope: Some(latest.scope.clone()),
             review_base: None,
             round: u32::try_from(heads.len() + 1).unwrap_or(u32::MAX),
             earlier: Some(latest.head.clone()),
@@ -325,6 +331,8 @@ mod tests {
         assert_eq!(
             stamp,
             ReviewStamp {
+                stream: None,
+                earlier_scope: None,
                 review_base: None,
                 round: 1,
                 earlier: None,
@@ -448,6 +456,8 @@ mod tests {
         let mut hand = request("controller", "Review alpha#7 please");
         // A claim in the sender's own hands is replaced.
         hand.review = Some(ReviewStamp {
+            stream: None,
+            earlier_scope: None,
             review_base: None,
             round: 9,
             earlier: Some(h('f')),

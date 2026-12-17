@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 #[derive(Clone, Debug, Default)]
 pub struct ReviewPublishers {
     registry: Option<PathBuf>,
+    coordinator_user: Option<String>,
     bridges: BTreeMap<String, BTreeSet<Seat>>,
 }
 
@@ -28,6 +29,7 @@ struct Revoked {
 struct User {
     name: String,
     role: PublisherRole,
+    seat: Option<Seat>,
     nkey: String,
 }
 
@@ -50,36 +52,52 @@ impl ReviewPublishers {
             .or_default()
             .extend(cfg.seats.iter().map(|s| s.name.clone()));
         Self {
-            registry: cfg
-                .server
-                .as_ref()
-                .filter(|server| server.auth == hgl_ai_config::HubAuth::Users)
-                .and_then(|_| cfg.data_dir().ok())
-                .map(|dir| dir.join("hub-users.toml")),
+            coordinator_user: cfg.fleet.review_coordinator_user.clone(),
+            registry: cfg.fleet.review_registry.clone().or_else(|| {
+                cfg.server
+                    .as_ref()
+                    .filter(|server| server.auth == hgl_ai_config::HubAuth::Users)
+                    .and_then(|_| cfg.data_dir().ok())
+                    .map(|dir| dir.join("hub-users.toml"))
+            }),
             bridges,
         }
     }
 
+    pub fn host(&self, seat: &Seat) -> Option<&str> {
+        let mut hosts = self
+            .bridges
+            .iter()
+            .filter(|(_, seats)| seats.contains(seat));
+        let (host, _) = hosts.next()?;
+        hosts.next().is_none().then_some(host)
+    }
+
     /// Refresh at evidence collection and dispatch, including after revocation.
-    pub fn keys(&self, controller: &Seat, coord: &Seat) -> BTreeMap<Seat, String> {
+    pub fn keys(&self, controller: &Seat, coord: &Seat) -> BTreeMap<Seat, Vec<String>> {
         self.registry
             .as_ref()
+            .filter(|path| path.is_absolute())
             .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| toml::from_str::<Registry>(&text).ok())
             .map(|reg| self.resolve(&reg, controller, coord))
             .unwrap_or_default()
     }
 
-    fn resolve(&self, reg: &Registry, controller: &Seat, coord: &Seat) -> BTreeMap<Seat, String> {
-        let mut keys = BTreeMap::new();
+    fn resolve(
+        &self,
+        reg: &Registry,
+        controller: &Seat,
+        coord: &Seat,
+    ) -> BTreeMap<Seat, Vec<String>> {
+        let mut keys = BTreeMap::<Seat, Vec<String>>::new();
         if reg.installing.is_some() {
             return keys;
         }
-        let unique = |role: PublisherRole, name: Option<&str>| {
-            let mut users = reg
-                .user
-                .iter()
-                .filter(|u| u.role == role && name.is_none_or(|n| u.name == n));
+        let unique = |role, name: Option<&str>, seat: Option<&Seat>| {
+            let mut users = reg.user.iter().filter(|u| {
+                u.role == role && u.seat.as_ref() == seat && name.is_none_or(|n| u.name == n)
+            });
             let u = users.next()?;
             (users.next().is_none()
                 && !reg
@@ -94,34 +112,24 @@ impl ReviewPublishers {
                     == 1)
                 .then_some(u.nkey.clone())
         };
-        for (host, seats) in &self.bridges {
-            if let Some(key) = unique(PublisherRole::Seat, Some(host)) {
-                for seat in seats {
-                    if self
-                        .bridges
-                        .values()
-                        .filter(|members| members.contains(seat))
-                        .count()
-                        == 1
-                    {
-                        keys.insert(seat.clone(), key.clone());
-                    }
-                }
+        for seat in self.bridges.values().flatten() {
+            if (seat != coord || coord == controller)
+                && let Some(host) = self.host(seat)
+                && let Some(key) = unique(PublisherRole::Seat, Some(host), None)
+            {
+                keys.insert(seat.clone(), vec![key]);
             }
         }
-        // A dedicated controller credential takes precedence over the host's
-        // shared seat key. The release-only controller-bridge role cannot sign.
-        if reg.user.iter().any(|u| u.role == PublisherRole::Controller) {
-            keys.remove(controller);
-            if let Some(key) = unique(PublisherRole::Controller, None) {
-                keys.insert(controller.clone(), key);
-            }
+        // A dedicated bound controller can coexist with its ordinary bridge.
+        // Unbound operator credentials never establish a seat.
+        if let Some(key) = unique(PublisherRole::Controller, None, Some(controller)) {
+            keys.entry(controller.clone()).or_default().push(key);
         }
-        if coord != controller {
-            keys.remove(coord);
-            if let Some(key) = unique(PublisherRole::Coord, None) {
-                keys.insert(coord.clone(), key);
-            }
+        if coord != controller
+            && let Some(user) = self.coordinator_user.as_deref()
+            && let Some(key) = unique(PublisherRole::Coord, Some(user), None)
+        {
+            keys.insert(coord.clone(), vec![key]);
         }
         keys
     }
@@ -153,23 +161,26 @@ mod tests {
             role = "coord"
             nkey = "coordinator"
             [[user]]
-            name = "release"
-            role = "controller-bridge"
-            nkey = "release-only"
+            name = "operator"
+            role = "controller"
+            nkey = "unbound"
         "#,
         )
         .unwrap();
         let keys = authority.resolve(&reg, &controller, &coord);
-        assert_eq!(keys[&controller], "shared");
-        assert_eq!(keys[&reviewer], "shared");
-        assert_eq!(keys[&coord], "coordinator");
-
-        reg.user
-            .push(toml::from_str("name = 'dedicated'\nrole = 'controller'\nnkey = 'own'").unwrap());
-        assert_eq!(
-            authority.resolve(&reg, &controller, &coord)[&controller],
-            "own"
+        assert_eq!(keys[&controller], ["shared"]);
+        assert_eq!(keys[&reviewer], ["shared"]);
+        assert!(!keys.contains_key(&coord));
+        authority.coordinator_user = Some("dispatch".into());
+        reg.user.push(
+            toml::from_str(
+                "name = 'dedicated'\nrole = 'controller'\nseat = 'controller'\nnkey = 'own'",
+            )
+            .unwrap(),
         );
+        let keys = authority.resolve(&reg, &controller, &coord);
+        assert_eq!(keys[&controller], ["shared", "own"]);
+        assert_eq!(keys[&coord], ["coordinator"]);
         reg.revoking.push(Revoked {
             name: "dedicated".into(),
             nkey: "own".into(),
@@ -179,7 +190,7 @@ mod tests {
             .insert("other".into(), [reviewer.clone()].into());
         let keys = authority.resolve(&reg, &controller, &coord);
         assert!(!keys.contains_key(&reviewer));
-        assert!(!keys.contains_key(&controller));
+        assert_eq!(keys[&controller], ["shared"]);
         reg.installing = Some("partial".into());
         assert!(authority.resolve(&reg, &controller, &coord).is_empty());
     }

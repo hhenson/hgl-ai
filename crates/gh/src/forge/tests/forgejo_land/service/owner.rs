@@ -1112,7 +1112,7 @@ async fn change_before_authorization(
         matches!(change, "Astra finding" | "Neon finding")
     );
     tokio::join!(barrier.wait(), pass);
-    if change == "unrelated seat" {
+    if matches!(change, "unrelated seat" | "task class") {
         r.assert_once_for(&[42, 7]).await;
         return;
     }
@@ -1125,7 +1125,7 @@ async fn change_before_authorization(
     assert!(r.fx.repos.staged(7).is_some());
     assert_eq!(r.records().await[0]["state"], "waiting");
     Box::pin(r.round()).await;
-    if matches!(change, "controller host" | "task class" | "rewrite") {
+    if matches!(change, "controller host" | "rewrite") {
         // Only a fresh decision may use the changed but eligible evidence.
         r.assert_once_for(&[42, 7]).await;
         return;

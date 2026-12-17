@@ -199,8 +199,6 @@ struct PullHistory {
     /// The latest review request still without a receipt at the previously reviewed
     /// head, which the pull request has left: a `ready` at the new head retargets it.
     outstanding: Option<(Seat, String)>,
-    /// Checkout revision of each full verdict, by original sequence.
-    full_mains: BTreeMap<u64, String>,
     /// The excluded base of a stack delta, by original receipt sequence.
     delta_bases: BTreeMap<u64, String>,
     prior_clean: Option<(Seat, String, Option<String>)>,
@@ -381,8 +379,6 @@ impl History {
                     *latest = (seq, receipt.verdict);
                     if let Some(base) = receipt.review_base {
                         past.delta_bases.insert(seq, base);
-                    } else {
-                        past.full_mains.insert(seq, receipt.main);
                     }
                 }
             }
@@ -526,7 +522,7 @@ enum Action {
         /// The round, earlier head and findings the request carries (hgl-ai#1798); none in
         /// an outbox entry written before it.
         #[serde(default)]
-        stamp: Option<hgl_ai_proto::ReviewStamp>,
+        stamp: Option<Box<hgl_ai_proto::ReviewStamp>>,
         url: String,
         /// The review still out at an older head that this one replaces.
         #[serde(default)]
@@ -832,6 +828,7 @@ impl Facts<'_> {
         let empty = PullHistory::default();
         let past = self.history.pulls.get(&key).unwrap_or(&empty);
         let reviewers = policy::StageReviewers {
+            settings: self.settings,
             hosts: &self.hosts,
             bus: self.bus,
             repo: &key.repo,
@@ -1001,39 +998,48 @@ impl Facts<'_> {
                     return Ok(self.handoff(handoff));
                 }
                 let gpt = policy::gpt(&authors);
-                let mut full = Vec::new();
-                for (review @ (sha, seat), request) in &past.reviews {
-                    if sha != head
-                        || (gpt
-                            && (author_seats.contains(seat.as_str()) || !reviewers.assigned(seat)))
-                    {
-                        continue;
-                    }
-                    // A renewed Ready can follow a main advance at unchanged
-                    // head. Keep pending turns, findings and stack deltas.
-                    if !gpt || !past.answered(review, *request) {
-                        return Ok(Action::AlreadyRouted);
-                    }
-                    let (seq, verdict) = past.receipts[review];
-                    let Some(main) = past
-                        .full_mains
-                        .get(&seq)
-                        .filter(|_| verdict == Verdict::Clean)
-                    else {
-                        return Ok(Action::AlreadyRouted);
-                    };
-                    full.push(main.as_str());
-                }
-                if !full.is_empty() {
-                    let forge = forge::for_repo(gh, self.settings, &key.repo)?;
-                    match forge.main_head(&key.repo).await {
-                        Ok(main) if full.contains(&main.as_str()) => {
-                            return Ok(Action::AlreadyRouted);
+                if gpt && let Some(bus) = self.bus {
+                    let check = async {
+                        let turns = reviewers.requests(bus, pr, head, &author_seats).await?;
+                        if turns.pending || turns.clean.is_empty() {
+                            return Ok(turns.pending);
                         }
-                        Ok(_) => {}
+                        let forge = forge::for_repo(gh, self.settings, &key.repo)?;
+                        let main = forge.main_head(&key.repo).await?;
+                        let verified = Box::pin(policy::VerifiedReviews::read(
+                            bus,
+                            self.settings,
+                            &key.repo,
+                            pr,
+                            (head, &main),
+                            turns.clean.iter().map(|(seq, seat)| (*seq, seat.as_str())),
+                        ))
+                        .await?;
+                        if let Some(proof) = verified {
+                            for receipt in proof.originals() {
+                                if let Some(base) = &receipt.review_base
+                                    && !crate::gate::stack::on_main(&forge, &key.repo, &main, base)
+                                        .await?
+                                {
+                                    continue;
+                                }
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    };
+                    match Box::pin(check).await {
+                        Ok(true) => return Ok(Action::AlreadyRouted),
+                        Ok(false) => {}
                         Err(e) if stop_round(&e) => return Err(e),
                         Err(_) => return Ok(self.forward()),
                     }
+                } else if past.reviews.keys().any(|(sha, seat)| {
+                    sha == head
+                        && (!gpt
+                            || (!author_seats.contains(seat.as_str()) && reviewers.assigned(seat)))
+                }) {
+                    return Ok(Action::AlreadyRouted);
                 }
                 if gpt {
                     let neon = pick_for_tier(requirement, Some(Model::Neon)).await?;
@@ -1079,7 +1085,6 @@ impl Facts<'_> {
                         if author_seats.contains(n.sender.as_str())
                             || seq <= past.reviews[&requested]
                             || past.finding.is_some_and(|f| f >= seq)
-                            || past.receipts.get(&requested) != Some(&(seq, Verdict::Clean))
                         {
                             return Ok(self.forward());
                         }
@@ -1095,7 +1100,7 @@ impl Facts<'_> {
                             }
                             Err(_) => return Ok(self.forward()),
                         };
-                        let verified = Box::pin(policy::VerifiedReviews::read(
+                        let verified = match Box::pin(policy::VerifiedReviews::read(
                             bus,
                             self.settings,
                             &key.repo,
@@ -1103,7 +1108,12 @@ impl Facts<'_> {
                             (head, &main),
                             [(seq, n.sender.as_str())].into_iter(),
                         ))
-                        .await?;
+                        .await
+                        {
+                            Ok(proof) => proof,
+                            Err(e) if stop_round(&e) => return Err(e),
+                            Err(_) => return Ok(self.forward()),
+                        };
                         if !verified.is_some_and(|v| v.matches(seq, &receipt)) {
                             return Ok(self.forward());
                         }
@@ -1364,7 +1374,7 @@ impl Facts<'_> {
         Action::Review {
             pr: pull.number(),
             to: to.clone(),
-            stamp: Some(self.history.stamps.stamp(
+            stamp: Some(Box::new(self.history.stamps.stamp(
                 &TaskKey {
                     repo: pull.pr.row.repo.clone(),
                     issue: pull.number(),
@@ -1372,7 +1382,7 @@ impl Facts<'_> {
                 to,
                 &pull.pr.row.head,
                 &pull.pr.url,
-            )),
+            ))),
             url: pull.pr.url.clone(),
             retargets,
             first,
@@ -1409,7 +1419,7 @@ impl Facts<'_> {
                 Action::Review {
                     pr,
                     to: to.clone(),
-                    stamp: Some(stamp),
+                    stamp: Some(Box::new(stamp)),
                     url,
                     retargets: None,
                     first: None,
@@ -2775,7 +2785,7 @@ fn review_note(coord: &Seat, action: &Action, n: &Note, url: &str) -> Note {
     let mut note = routed_note(coord, to, n, Kind::Review, *pr, body);
     // A receipt may use an owner-qualified repository. Review trees use the bare name.
     note.repo = Some(repo.rsplit('/').next().unwrap_or(repo).to_owned());
-    note.review.clone_from(stamp);
+    note.review = stamp.as_deref().cloned();
     note
 }
 
@@ -5071,10 +5081,7 @@ mod tests {
         }
 
         async fn pending_reviewers(parked: bool) {
-            let Some(hub) = crate::live_tests::hub() else {
-                return;
-            };
-            let bus = crate::live_tests::bus(&hub).await;
+            let (hub, bus) = crate::live_tests::review_hub().await;
             let fx = Fixture::new(&["alpha"]);
             let head = "b".repeat(40);
             fx.api.set(|r| {
@@ -5083,6 +5090,7 @@ mod tests {
                 r.issue(980).labels.push(1);
             });
             let (mut s, mut infos) = (fx.s.clone(), Vec::new());
+            crate::live_tests::authorize_review_hub(&hub, &bus, &mut s);
             s.review_pools.insert(
                 "alpha".into(),
                 hgl_ai_config::ReviewPool {
@@ -5095,11 +5103,14 @@ mod tests {
             let branch = "codex/q980-fix";
             let mut f = facts(&mut s, &mut infos, &[(7, &head, branch)], &[(980, branch)]);
             f.trees[0].families = vec![Family::Gpt];
+            f.hosts[0].host = "review".into();
             bus.tree_put(&f.trees[0]).await.unwrap();
             let seats = &mut f.hosts[0].seats;
             seats[0].family = Family::Gpt;
             seats[0].model = "gpt-6.2-sol".into();
             seats[1].runtime = hgl_ai_proto::Runtime::Agy;
+            seats[1].family = Family::Gemini;
+            seats[1].effort = None;
             seats[1].model = "gemini-4-neon".into();
             for name in ["r3", "r4"] {
                 let mut astra = seats[0].clone();
@@ -5121,12 +5132,16 @@ mod tests {
             bus.host_put(&f.hosts[0]).await.unwrap();
             let request = |seat: &str| {
                 let mut note = ready(7, &head);
-                note.sender = s.coord_seat.clone();
+                note.sender = s.controller.clone();
                 note.kind = Kind::Review;
                 note.recipient = Seat::new(seat).unwrap();
                 note
             };
-            bus.send(&request("r2")).await.unwrap();
+            let mut ask = request("r2");
+            crate::routing::stamp_review(&bus, &s, &mut ask)
+                .await
+                .unwrap();
+            bus.send(&ask).await.unwrap();
             let current = Facts::load(&bus, &s, &infos).await.unwrap();
             let first = fx
                 .run(current.plan(&fx.gh, &ready(980, &head)))
@@ -5139,6 +5154,52 @@ mod tests {
                 );
             } else {
                 assert!(matches!(first, Action::AlreadyRouted), "{first:?}");
+                // A live Neon with no trusted publisher cannot displace a usable Sol.
+                let mut fallback = s.clone();
+                fallback.review_publishers = Default::default();
+                fallback
+                    .gates
+                    .entry("alpha".into())
+                    .or_default()
+                    .reviewer_keys
+                    .insert("r1".into(), bus.nkey_public().unwrap());
+                let pool = Facts::load(&bus, &fallback, &infos).await.unwrap();
+                let plan = fx.run(pool.plan(&fx.gh, &ready(980, &head))).await.unwrap();
+                assert!(
+                    matches!(&plan, Action::Review {to, ..} if to.as_str()=="r1"),
+                    "{plan:?}"
+                );
+
+                let mut body =
+                    state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+                body.family = Family::Gemini;
+                body.model = "gemini-4-neon".into();
+                body.evidence = "Reviewed this revision".into();
+                body.head.clone_from(&head);
+                body.main = "a".repeat(40);
+                body.reviewer = ask.recipient.clone();
+                let mut reply = Note::new(
+                    body.reviewer.clone(),
+                    s.controller.clone(),
+                    Kind::Receipt,
+                    serde_json::to_string(&body).unwrap(),
+                );
+                reply.repo = ask.repo.clone();
+                reply.issue = 7;
+                reply.head = Some(head.clone());
+                reply.receipt_identity =
+                    Some((Role::Reviewer, "gemini".into(), body.model.clone()));
+                bus.send(&reply).await.unwrap();
+                for (main, renew) in [("a", false), ("c", true)] {
+                    fx.api.set(|r| r.main = main.repeat(40));
+                    let facts = Facts::load(&bus, &s, &infos).await.unwrap();
+                    let plan = fx
+                        .run(facts.plan(&fx.gh, &ready(980, &head)))
+                        .await
+                        .unwrap();
+                    assert_eq!(matches!(plan, Action::Review { .. }), renew, "{plan:?}");
+                    assert_eq!(matches!(plan, Action::AlreadyRouted), !renew, "{plan:?}");
+                }
             }
         }
 
@@ -5185,6 +5246,7 @@ mod tests {
                 &[(980, "codex/q980-fix")],
             );
             f.trees[0].families = vec![Family::Gpt];
+            f.hosts[0].host = "review".into();
             bus.tree_put(&f.trees[0]).await.unwrap();
             for (seat, model) in f.hosts[0]
                 .seats
@@ -5226,6 +5288,7 @@ mod tests {
             let assignment = bus.send(&request).await.unwrap().seq;
             let mut sol = receipt("r2", "gpt-6.2-sol", Some("d".repeat(40)));
             sol.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+                stream: Some(bus.notes_tail().await.unwrap().0),
                 request: assignment,
                 main: "a".repeat(40),
                 base: "origin/main".into(),
@@ -5401,21 +5464,6 @@ mod tests {
         f.settings = &unpinned;
         let fallback = fx.run(f.plan(&fx.gh, &n)).await.unwrap();
         assert!(matches!(fallback, Action::AlreadyRouted));
-
-        let past = f.history.pulls.values_mut().next().unwrap();
-        let review = (head.clone(), Seat::new("r2").unwrap());
-        past.receipts.insert(review, (2, Verdict::Clean));
-        past.full_mains.insert(2, "a".repeat(40));
-        fx.api.set(|r| r.main = "a".repeat(40));
-        assert!(matches!(
-            fx.run(f.plan(&fx.gh, &n)).await.unwrap(),
-            Action::AlreadyRouted
-        ));
-        fx.api.set(|r| r.main = "c".repeat(40));
-        assert!(matches!(
-            fx.run(f.plan(&fx.gh, &n)).await.unwrap(),
-            Action::Review { .. }
-        ));
     }
 
     #[tokio::test]
@@ -6268,8 +6316,8 @@ mod tests {
                 repo: "alpha".into(),
                 issue: 7,
             };
-            let plan = |stamp: Option<hgl_ai_proto::ReviewStamp>| match stamp {
-                Some(stamp) => stamp,
+            let plan = |stamp: Option<Box<hgl_ai_proto::ReviewStamp>>| match stamp {
+                Some(stamp) => *stamp,
                 None => panic!("the request has no stamp"),
             };
             // Nobody has reviewed: round 1, nothing earlier.

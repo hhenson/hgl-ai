@@ -154,13 +154,18 @@ impl Drill {
                 REPO.into(),
                 example["github"]["gate"][REPO].clone().try_into().unwrap(),
             );
-            cfg.server = Some(Default::default());
+            cfg.hub.token_file = root.join("routing.cred").display().to_string();
+            cfg.fleet.review_registry = Some(root.join("server/review-authority/hub-users.toml"));
+            cfg.fleet.review_coordinator_user = Some("routing".into());
             cfg.fleet.bridge_hosts.insert(
                 "review".into(),
                 [Seat::new("r1").unwrap(), Seat::new("controller").unwrap()].into(),
             );
         });
         let mut cfg = hgl_ai_config::Config::load(&fleet.config).unwrap();
+        assert!(cfg.server.is_none());
+        cfg.hub.token_file = root.join("landing.cred").display().to_string();
+        cfg.paths.data_dir = root.join("landing-data").display().to_string();
         cfg.forge_install = Some(
             toml::from_str(&format!(
                 r#"
@@ -523,6 +528,8 @@ off_host_dir = "{}"
         request.issue = self.pr;
         request.head = Some(self.head.clone());
         request.review = Some(hgl_ai_proto::ReviewStamp {
+            stream: None,
+            earlier_scope: None,
             review_base: None,
             round: 1,
             earlier: None,
@@ -554,8 +561,10 @@ off_host_dir = "{}"
         note.issue = self.pr;
         note.head = Some(self.head.clone());
         note.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, family.into(), model.into()));
+        let generation = self.bus.notes_tail().await.unwrap().0;
         note.receipt_checkout = request.map(|request| {
             Box::new(hgl_ai_proto::ReviewCheckout {
+                stream: Some(generation),
                 request,
                 base: "origin/main".into(),
                 main: self.base.clone(),
@@ -663,6 +672,7 @@ async fn separate_caller_cannot_read_the_lander_token() {
     // Allow traversal from the inherited working directory. A denied open
     // must be due to the private file, not an unsearchable parent.
     std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o711)).unwrap();
+    std::fs::set_permissions(d.fleet.dir.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
     let mut initiator = caller()
         .current_dir(home)
         .args([
@@ -673,6 +683,10 @@ async fn separate_caller_cannot_read_the_lander_token() {
             test "$(stat -c %u:%a lander.token)" = 0:600
             test -s lander.token && test ! -r lander.token || exit 1
             if ( : < lander.token ) 2>/dev/null; then exit 1; fi
+            test ! -r ../server/hub-users.toml
+            test ! -r ../landing.cred
+            grep -q '^name = "review"$' ../server/review-authority/hub-users.toml
+            test ! -w ../server/review-authority/hub-users.toml
             printf '%s' "$1"
         "#,
             "caller",

@@ -8646,8 +8646,7 @@ async fn moved_gpt_car_renews_an_answered_request_after_main_moves() {
 
 async fn moved_gpt_review(case: &str) {
     use hgl_ai_proto::Family;
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
+    let (h, b) = review_hub().await;
     let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
     let head = "b".repeat(40);
     fx.api.set(|r| {
@@ -8658,6 +8657,7 @@ async fn moved_gpt_review(case: &str) {
         .await
         .unwrap();
     let mut s = fx.s.clone();
+    authorize_review_hub(&h, &b, &mut s);
     let sol = Seat::new("r1").unwrap();
     let neon = Seat::new("r2").unwrap();
     let mut prior = state::parse_receipt(&fixture("receipt.json")).unwrap();
@@ -8716,6 +8716,9 @@ async fn moved_gpt_review(case: &str) {
     direct.repo = Some("alpha".into());
     direct.issue = 7;
     direct.head = Some(head.clone());
+    crate::routing::stamp_review(&b, &s, &mut direct)
+        .await
+        .unwrap();
     if case.starts_with("contributor") {
         b.state_put(
             &crate::authors::key("alpha", 7),
@@ -8753,12 +8756,13 @@ async fn moved_gpt_review(case: &str) {
         let mut handoff = direct.clone();
         handoff.recipient = s.controller.clone();
         handoff.kind = Kind::Note;
+        handoff.review = None;
         handoff.body = format!(
             "Review handoff: alpha#7 at {head}\n\nFull Sol review at the new head. Follow ROLE-11 for the Astra final unless simple or small."
         );
         snapshot.train.pending = Some(pending_review(HEAD.into(), &head, handoff.clone()));
         if case == "handoff concurrent" {
-            direct.sender = s.coord_seat.clone();
+            direct.sender = s.controller.clone();
             direct.recipient = neon.clone();
         } else {
             direct = handoff;

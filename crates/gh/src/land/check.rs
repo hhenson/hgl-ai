@@ -598,7 +598,7 @@ pub struct Facts {
     pub comparison: Read<Vec<ChangedPath>>,
     pub merges: Read<Merge>,
     pub authors: Read<Vec<Family>>,
-    /// Matches the capacity snapshot field, including standard work.
+    /// Legacy capacity snapshot bit. Review eligibility no longer reads task class.
     pub simple: bool,
     pub(crate) verified: Option<policy::VerifiedReviews>,
     pub evidence: Evidence,
@@ -809,7 +809,7 @@ fn snapshot<'a>(
             &f.evidence,
             excluded,
             &f.bases_on_main,
-            policy::Rule::for_authors(f.authors.as_deref().unwrap_or_default(), f.simple),
+            policy::Rule::for_authors(f.authors.as_deref().unwrap_or_default()),
             f.verified.as_ref(),
         ),
         required: &rules.verdicts,
@@ -1567,7 +1567,6 @@ fn report_with_owner(
                     owner_review = Some(review_digest(
                         pull,
                         authors,
-                        f.simple,
                         &f.evidence,
                         f.verified.as_ref(),
                     ));
@@ -1891,7 +1890,7 @@ impl<F: Forge> Gather<'_, F> {
             evidence.objections.iter().any(|o| o.head == *head)
                 && evidence.reviews.iter().any(|r| r.head == *head && r.clean)
         });
-        let mut simple = false;
+        let simple = false;
         let mut verified = None;
         let authors = match &pull {
             _ if exempt && !needs_cutoff => Ok(Vec::new()),
@@ -1912,13 +1911,6 @@ impl<F: Forge> Gather<'_, F> {
                                 pr,
                                 (head, main),
                                 evidence.clean_at_head(head),
-                            ))
-                            .await?;
-                            simple = Box::pin(policy::non_complex(
-                                self.forge,
-                                self.s,
-                                repo,
-                                &bound.tasks,
                             ))
                             .await?;
                         }
@@ -1978,7 +1970,7 @@ impl<F: Forge> Gather<'_, F> {
             &evidence,
             &excluded,
             &bases_on_main,
-            policy::Rule::for_authors(authors.as_deref().unwrap_or_default(), simple),
+            policy::Rule::for_authors(authors.as_deref().unwrap_or_default()),
             verified.as_ref(),
         );
         let candidate = match (&self.git, &self.main, head.as_deref()) {
@@ -2463,6 +2455,7 @@ pub(crate) mod dispatch_fixture {
 
     tokio::task_local! {
         pub(crate) static BEFORE_GUARD: Arc<Barrier>;
+        pub(crate) static BEFORE_APPROVAL_WRITE: Arc<Barrier>;
         pub(crate) static BEFORE_HOLDS: Arc<Barrier>;
         pub(crate) static AFTER_START_PUSH: Arc<Barrier>;
         pub(crate) static AFTER_DISPATCH_READS: Arc<Barrier>;
@@ -2492,12 +2485,11 @@ pub(crate) mod dispatch_fixture {
 fn review_digest(
     p: &LandPull,
     authors: &[Family],
-    simple: bool,
     evidence: &Evidence,
     verified: Option<&policy::VerifiedReviews>,
 ) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    let data = serde_json::to_vec(&(&p.branch, &p.labels, authors, simple, evidence, verified))
+    let data = serde_json::to_vec(&(&p.branch, &p.labels, authors, evidence, verified))
         .expect("review evidence encodes");
     Sha256::digest(data).into()
 }
@@ -2767,6 +2759,8 @@ pub(crate) async fn record_ask_review_at(
         // A retry without retained Sol evidence must not clear a newer approval either.
         return Err(crate::invalid("main changed after Land verification"));
     }
+    #[cfg(all(test, feature = "integration-tests"))]
+    dispatch_fixture::pause(&dispatch_fixture::BEFORE_APPROVAL_WRITE).await;
     policy::SolApproval::record(bus, repo, *pr, revision, approval).await
 }
 

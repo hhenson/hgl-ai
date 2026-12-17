@@ -939,17 +939,20 @@ standing Ready while it is retained.
   Authenticated intake and configured reviewer keys still verify direct
   originals. In the controller inbox these can supply repo and PR in the
   body alone. Shared intake also accepts a bridge original with a matching
-  live Reviewer, role, family, model and effort. Verify the publisher against
+  live Reviewer on exactly one authorized host, role, family, model and effort.
+  Verify the publisher against
   the hub's public user registry and configured bridge membership. Verify the
   controller or coordinator's typed assignment independently. A signer hint
   or live advertisement alone grants no authority. Missing or ambiguous
   bindings fail closed.
 
-  The bridge signs `receipt_checkout` with the selected member's request
-  sequence, checkout ref and resolved commit. Match these to the assignment,
+  The bridge signs `receipt_checkout` with the selected member's Notes stream
+  creation time in nanoseconds (`stream`), request sequence, checkout ref and
+  resolved commit. Match these to the current stream, assignment,
   reviewer, repo, PR, head and receipt `main`. Reassignment invalidates an
-  old turn. Under #2335 a signed pre-stamp statement can establish completion
-  for a unique full assignment. A signed controller handoff to the operator
+  old turn. Under #2335 a signed statement predating checkout stamps can
+  establish completion for a unique full assignment. Check any identity and
+  effort stamps it carries. A signed controller handoff to the operator
   can confirm that original verdict at the same revision and projected Git
   tree. Neither a Land request nor a forwarded copy supplies approval.
   The authors' families are those the bridges record in the task's

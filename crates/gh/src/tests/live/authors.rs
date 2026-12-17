@@ -582,7 +582,6 @@ async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
             receipts: Some(Ok(crate::gate::receipts(&b, &fx.s, "alpha", 7)
                 .await
                 .unwrap())),
-            simple: true,
             authors: Some(Ok(vec![Family::Gpt])),
             ..Default::default()
         };
@@ -856,7 +855,6 @@ async fn neither_gate_accepts_a_contributor_after_handoff_and_tree_retirement() 
             pr: crate::gate::fetch_pr(&fx.gh, &fx.s, "alpha", 7)
                 .await
                 .unwrap(),
-            simple: true,
             authors: Some(Ok(vec![Family::Gpt])),
             ..Default::default()
         };

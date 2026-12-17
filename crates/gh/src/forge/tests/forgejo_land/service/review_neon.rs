@@ -623,6 +623,7 @@ async fn check_dispatch(r: &Rig, change: &str) {
         "unchanged"
             | "unchanged final"
             | "unchanged standard"
+            | "reclassified"
             | "unrelated"
             | "hosted pass"
             | "hosted optional"
@@ -765,9 +766,13 @@ async fn request(r: &Rig) -> Note {
 }
 
 async fn publish(r: &Rig, request: &Note, seq: u64, verdict: Verdict, evidence: &str) -> u64 {
+    let mut stamp = request.review.clone();
+    if let Some(stamp) = &mut stamp {
+        stamp.stream = Some(r.b.notes_tail().await.unwrap().0);
+    }
     let task = serde_json::from_value(json!({
         "seat": request.recipient, "repo": request.repo, "issue": request.issue,
-        "head": request.head, "review": true, "stamp": request.review,
+        "head": request.head, "review": true, "stamp": stamp,
         "seq":seq,"base":"origin/main","main": r.fx.repos.base, "start": r.head,
         "created_at": request.created_at
     }))
@@ -1068,11 +1073,21 @@ async fn confirmed_handoff(r: &Rig, later_finding: bool) {
     r.b.host_put(&controller).await.unwrap();
     let mut ask = request(r).await;
     ask.recipient = Seat::new(SOL.0).unwrap();
-    let request = r.controller.send(&ask).await.unwrap().seq;
+    let request = if later_finding {
+        r.controller.send(&ask).await.unwrap().seq
+    } else {
+        ask.sender = r.s.coord_seat.clone();
+        let coord = Bus::connect_with(r.b.url(), hgl_ai_bus::parse_credential(&r.coord).unwrap())
+            .await
+            .unwrap();
+        coord.send(&ask).await.unwrap().seq
+    };
     // Signed verdict predating technical stamps, without a statement
     // of completion. Only the authenticated operator handoff can supply it.
     let mut original = review_note(r, SOL, Family::Gpt, Verdict::Clean, "");
-    original.receipt_identity = None;
+    if later_finding {
+        original.receipt_identity = None;
+    }
     let seq = r.seat.send(&original).await.unwrap().seq;
     let main = &r.fx.repos.base;
     let head = &r.head;
@@ -1155,7 +1170,8 @@ async fn confirmed_handoff(r: &Rig, later_finding: bool) {
 
 #[tokio::test]
 async fn operator_handoff_authenticates_both_controller_records_and_the_original_verdict() {
-    let r = Box::pin(Rig::new()).await;
+    let mut r = Box::pin(Rig::new()).await;
+    r.s.gates.get_mut("alpha").unwrap().reviewer_keys.clear();
     Box::pin(confirmed_handoff(&r, false)).await;
 }
 
@@ -1181,15 +1197,34 @@ async fn shared_review_authenticates_both_publishers_and_the_exact_turn() {
     let current = r.controller.send(&ask).await.unwrap().seq;
     Box::pin(publish(&r, &ask, old, Verdict::Clean, "late answer")).await;
     assert_eq!(report(&r).await.lines[1].status, Status::Missing);
+    let hosts = r.b.hosts().await.unwrap();
+    let pool = crate::gate::policy::StageReviewers {
+        settings: &r.s,
+        hosts: &hosts,
+        bus: Some(&r.b),
+        repo: "alpha",
+    };
+    let authors = Default::default();
+    let pending = pool.requests(&r.b, 7, &r.head, &authors).await.unwrap();
+    assert!(pending.pending && pending.clean.is_empty());
 
-    for wrong in ["publisher", "checkout", "absent", "delta", "envelope"] {
+    for wrong in [
+        "generation",
+        "publisher",
+        "checkout",
+        "absent",
+        "delta",
+        "envelope",
+    ] {
         let mut n = review_note(&r, ("r3", MODEL), Family::Gemini, Verdict::Clean, wrong);
         n.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+            stream: Some(r.b.notes_tail().await.unwrap().0),
             request: current,
             main: r.fx.repos.base.clone(),
             base: "origin/main".into(),
         }));
         match wrong {
+            "generation" => n.receipt_checkout.as_mut().unwrap().stream = Some("1".into()),
             "checkout" => n.receipt_checkout.as_mut().unwrap().main = r.head.clone(),
             "absent" => n.receipt_checkout = None,
             "delta" => {
@@ -1214,6 +1249,15 @@ async fn shared_review_authenticates_both_publishers_and_the_exact_turn() {
         );
     }
     Box::pin(publish(&r, &ask, current, Verdict::Clean, "named base")).await;
+    assert_eq!(report(&r).await.lines[1].status, Status::Holds);
+    let done = pool.requests(&r.b, 7, &r.head, &authors).await.unwrap();
+    assert!(!done.pending && !done.clean.is_empty());
+    let mut other = hosts[0].clone();
+    other.host = "elsewhere".into();
+    r.b.host_put(&other).await.unwrap();
+    assert_eq!(report(&r).await.lines[1].status, Status::Missing);
+    other.seats.clear();
+    r.b.host_put(&other).await.unwrap();
     assert_eq!(report(&r).await.lines[1].status, Status::Holds);
     r.s.review_publishers = Default::default();
     assert_eq!(report(&r).await.lines[1].status, Status::Missing);
