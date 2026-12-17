@@ -816,8 +816,8 @@ impl Forge for StubForge {
         Ok(())
     }
 
-    async fn latest_owner_review(&self, _target: &LandingTarget) -> Result<Option<PullReview>> {
-        Ok(None)
+    async fn owner_reviews(&self, _target: &LandingTarget) -> Result<Vec<PullReview>> {
+        Ok(Vec::new())
     }
 
     async fn landing_pull(&self, _target: &LandingTarget) -> Result<LandingPullSnapshot> {

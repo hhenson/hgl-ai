@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::{Family, ReceiptKind, Verdict};
 
 use super::{Facts, SeenReceipt, carry, moved_in, read_receipts, unresolved_threads};
-use crate::forge::{Forge, LandingTarget};
+use crate::forge::{Forge, LandingTarget, PullReview};
 use crate::{GateRules, Result, Settings, merge, state};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,66 +46,135 @@ pub(super) struct ReviewExclusions {
     pub ineligible: BTreeSet<u64>,
 }
 
+pub(super) struct Answer<'a> {
+    pub seq: u64,
+    pub family: Family,
+    pub main: &'a str,
+    pub published_at: Option<i64>,
+}
+
+// Forge timestamps may have only second precision. An ambiguous timestamp
+// cannot establish that approval displaced a carried sign-off in time.
+fn approved_before(
+    reviews: &[PullReview],
+    target: &LandingTarget,
+    published_at: Option<i64>,
+) -> bool {
+    let Some(cutoff) = published_at else {
+        return false;
+    };
+    for review in reviews {
+        let submitted = review
+            .submitted_at
+            .as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.timestamp());
+        match submitted {
+            Some(at) if at > cutoff => continue,
+            Some(at) if at < cutoff => return merge::approved(review, target),
+            // A repeat of the same approval cannot invalidate an earlier
+            // one. Any other decisive review of uncertain order can.
+            _ if merge::approved(review, target) => continue,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// GPT routing uses the same path requirement and exact or carried signers
 /// as the landing gate. Missing approval remains a separate landing check.
-pub(super) async fn review_exclusions(
+pub(super) async fn review_exclusions<'a>(
     forge: &impl Forge,
     s: &Settings,
     bus: &Bus,
     repo: &str,
     (number, head): (u64, &str),
-    main: &str,
-    answers: impl Iterator<Item = (u64, Family)> + Send,
+    main: &'a str,
+    answers: impl Iterator<Item = Answer<'a>> + Send,
 ) -> Result<ReviewExclusions> {
     let rules = s.gate_rules(repo);
-    if !rules.signoff_paths.is_empty() {
-        let changes = Box::pin(files(forge, s, repo, main, head)).await;
-        if !needed(
-            true,
-            &rules.signoff_paths,
-            changes.as_deref().map_err(|_| "unreadable"),
-        )
-        .required()
-        {
-            return Ok(ReviewExclusions::default());
-        }
-    }
     let pr = forge.fetch_pr(repo, number).await?;
     if pr.head != head {
         return Err(crate::Error::Invalid(
             "head moved while reading review exclusions".into(),
         ));
     }
-    let facts = Facts {
-        pr,
-        main: Some(main.into()),
-        ..Facts::default()
-    };
     let signoffs = read_signoffs(bus, s, repo, number).await?;
     let mut result = ReviewExclusions::default();
     if signoffs.is_empty() {
         return Ok(result);
     }
-    // Resolve once per distinct prefix. A later exact sign-off may replace
-    // an earlier carried one, so today's signer set cannot decide history.
-    let mut prefix = signoffs.len();
-    let mut decision = Box::pin(decide(forge, s, repo, &facts, &rules, &signoffs)).await?;
-    if let Signoff::Architect(families) = &decision {
-        result.current.extend(families);
-    }
-    for (seq, family) in answers {
-        let end = signoffs.partition_point(|r| r.source_seq < seq);
-        if end == 0 {
+    let mut facts = Facts {
+        pr,
+        ..Facts::default()
+    };
+    let mut owners = None;
+    let mut required = BTreeMap::new();
+    let mut carried = BTreeMap::new();
+    // Current coverage and each historical resolution have different cutoffs
+    // on two independent records. Reuse Git proofs only at the same main
+    // and prefix of architect sign-offs.
+    for answer in std::iter::once(None).chain(answers.map(Some)) {
+        let (tip, end) = match &answer {
+            None => (main, signoffs.len()),
+            Some(a) => (a.main, signoffs.partition_point(|r| r.source_seq < a.seq)),
+        };
+        let prefix = &signoffs[..end];
+        if end == 0
+            || answer
+                .as_ref()
+                .is_some_and(|a| !prefix.iter().any(|r| r.receipt.family == a.family))
+        {
             continue;
         }
-        if end != prefix {
-            decision = Box::pin(decide(forge, s, repo, &facts, &rules, &signoffs[..end])).await?;
-            prefix = end;
+        if !rules.signoff_paths.is_empty() {
+            if let Entry::Vacant(entry) = required.entry(tip) {
+                let changes = Box::pin(files(forge, s, repo, tip, head)).await;
+                entry.insert(
+                    needed(
+                        true,
+                        &rules.signoff_paths,
+                        changes.as_deref().map_err(|_| "unreadable"),
+                    )
+                    .required(),
+                );
+            }
+            if !required[tip] {
+                continue;
+            }
         }
-        if matches!(&decision, Signoff::Architect(signers) if signers.contains(&family))
-            || matches!(decision, Signoff::Unverified(_))
-        {
-            result.ineligible.insert(seq);
+        let exact = signers_at(prefix, head);
+        let decision = if !exact.is_empty() {
+            Signoff::Architect(exact)
+        } else {
+            let target = LandingTarget::new(s, repo, number, head)?;
+            let reviews = match &mut owners {
+                Some(reviews) => reviews,
+                None => owners.insert(forge.owner_reviews(&target).await?),
+            };
+            let approved = match &answer {
+                None => reviews.first().is_some_and(|r| merge::approved(r, &target)),
+                Some(a) => approved_before(reviews, &target, a.published_at),
+            };
+            if approved {
+                continue;
+            }
+            if let Entry::Vacant(entry) = carried.entry((tip, end)) {
+                facts.main = Some(tip.to_owned());
+                entry
+                    .insert(Box::pin(carry_signoff(forge, s, repo, &facts, &rules, prefix)).await?);
+            }
+            carried[&(tip, end)].clone()
+        };
+        match (answer, decision) {
+            (None, Signoff::Architect(signers)) => result.current.extend(signers),
+            (Some(a), Signoff::Architect(signers)) if signers.contains(&a.family) => {
+                result.ineligible.insert(a.seq);
+            }
+            (Some(a), Signoff::Unverified(_)) => {
+                result.ineligible.insert(a.seq);
+            }
+            _ => {}
         }
     }
     Ok(result)
@@ -139,19 +208,8 @@ pub(super) async fn check<F: Forge>(
         Some(bus) => Box::pin(read_signoffs(bus, s, repo, f.pr.number)).await?,
         None => Vec::new(),
     };
-    Box::pin(decide(forge, s, repo, f, rules, &signoffs)).await
-}
-
-async fn decide(
-    forge: &impl Forge,
-    s: &Settings,
-    repo: &str,
-    f: &Facts,
-    rules: &GateRules,
-    signoffs: &[SeenReceipt],
-) -> Result<Signoff> {
     let pr = &f.pr;
-    let families = signers_at(signoffs, &pr.head);
+    let families = signers_at(&signoffs, &pr.head);
     if !families.is_empty() {
         return Ok(Signoff::Architect(families));
     }
@@ -163,6 +221,18 @@ async fn decide(
     if signoffs.is_empty() {
         return Ok(Signoff::Missing);
     }
+    Box::pin(carry_signoff(forge, s, repo, f, rules, &signoffs)).await
+}
+
+async fn carry_signoff(
+    forge: &impl Forge,
+    s: &Settings,
+    repo: &str,
+    f: &Facts,
+    rules: &GateRules,
+    signoffs: &[SeenReceipt],
+) -> Result<Signoff> {
+    let pr = &f.pr;
     let parent_count = match &f.parents {
         Some(parents) => parents.len(),
         None => forge.commit_parents(repo, &pr.head).await?.len(),
@@ -369,6 +439,44 @@ pub(crate) fn parse_name_status(out: &[u8]) -> Option<Vec<crate::forge::ChangedP
 mod tests {
     use super::*;
     use crate::forge::ChangedPath;
+
+    #[test]
+    fn owner_history_needs_a_decisive_review_strictly_before_publication() {
+        use crate::forge::ReviewState;
+        let approval = PullReview {
+            id: 1,
+            submitted_at: Some("1970-01-01T01:00:01+01:00".into()),
+            author: "o".into(),
+            state: ReviewState::Approved,
+            commit: Some("a".repeat(40)),
+            body: String::new(),
+        };
+        let target = LandingTarget::from_full("o/r", 7, &"a".repeat(40)).unwrap();
+        let mut reviews = vec![approval.clone()];
+        assert!(approved_before(&reviews, &target, Some(2)));
+        assert!(!approved_before(&reviews, &target, Some(1)));
+        assert!(!approved_before(&reviews, &target, None));
+        reviews.insert(
+            0,
+            PullReview {
+                id: 2,
+                state: ReviewState::ChangesRequested,
+                submitted_at: Some("1970-01-01T00:00:03Z".into()),
+                ..approval
+            },
+        );
+        assert!(approved_before(&reviews, &target, Some(2)));
+        assert!(!approved_before(&reviews, &target, Some(3)));
+        assert!(!approved_before(&reviews, &target, Some(4)));
+        reviews[0].state = ReviewState::Approved;
+        assert!(approved_before(&reviews, &target, Some(3)));
+        reviews[0].commit = Some("b".repeat(40));
+        assert!(!approved_before(&reviews, &target, Some(3)));
+        for unknown in [None, Some("bad".into())] {
+            reviews[0].submitted_at = unknown;
+            assert!(!approved_before(&reviews, &target, Some(4)));
+        }
+    }
 
     fn change(path: &str, previous: Option<&str>) -> ChangedPath {
         ChangedPath {

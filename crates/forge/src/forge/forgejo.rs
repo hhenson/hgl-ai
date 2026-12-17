@@ -495,6 +495,7 @@ fn parse_review(v: &Value) -> Result<PullReview> {
     };
     Ok(PullReview {
         id,
+        submitted_at: str_at(v, "/submitted_at"),
         author: str_at(v, "/user/login").unwrap_or_default(),
         state,
         commit: str_at(v, "/commit_id"),
@@ -2758,7 +2759,7 @@ impl Forge for ForgejoForge<'_> {
         self.update_at_head(repo, number, expected_head).await
     }
 
-    async fn latest_owner_review(&self, target: &LandingTarget) -> Result<Option<PullReview>> {
+    async fn owner_reviews(&self, target: &LandingTarget) -> Result<Vec<PullReview>> {
         let api = self.repo_api(&target.repo)?;
         let list = self
             .list(
@@ -2772,13 +2773,19 @@ impl Forge for ForgejoForge<'_> {
             })?;
         let mut reviews = list.iter().map(parse_review).collect::<Result<Vec<_>>>()?;
         reviews.sort_by_key(|r| r.id);
-        Ok(reviews.into_iter().rev().find(|r| {
-            r.author.eq_ignore_ascii_case(&target.owner)
-                && matches!(
-                    r.state,
-                    ReviewState::Approved | ReviewState::Dismissed | ReviewState::ChangesRequested
-                )
-        }))
+        Ok(reviews
+            .into_iter()
+            .rev()
+            .filter(|r| {
+                r.author.eq_ignore_ascii_case(&target.owner)
+                    && matches!(
+                        r.state,
+                        ReviewState::Approved
+                            | ReviewState::Dismissed
+                            | ReviewState::ChangesRequested
+                    )
+            })
+            .collect())
     }
 
     async fn landing_pull(&self, target: &LandingTarget) -> Result<LandingPullSnapshot> {

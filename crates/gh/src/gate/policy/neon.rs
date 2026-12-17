@@ -217,10 +217,12 @@ enum Purpose<'a> {
 
 struct Completion {
     family: Family,
+    published_at: Option<i64>,
+    main: String,
     assignment: Option<u64>,
     // Full reviews name the main they reviewed. A delta omits its base
     // and cannot resolve a finding until that base is on actual main.
-    revision: String,
+    review_base: Option<String>,
 }
 
 #[derive(Default)]
@@ -468,7 +470,9 @@ impl VerifiedReviews {
                     Completion {
                         family: r.family,
                         assignment: assignment_seq,
-                        revision: r.review_base.as_ref().unwrap_or(&r.main).clone(),
+                        published_at: item.published_at,
+                        main: r.main.clone(),
+                        review_base: r.review_base.clone(),
                     },
                 );
                 if seq <= finding {

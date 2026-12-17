@@ -69,7 +69,7 @@ impl Verification {
                 std::ops::Bound::Unbounded,
             ))
             .filter(|(seq, _)| !ineligible.contains(*seq))
-            .map(|(_, answer)| answer.revision.as_str())
+            .map(|(_, answer)| answer.review_base.as_deref().unwrap_or(&answer.main))
             .collect();
         if revisions.is_empty() {
             return Ok(false);
@@ -308,7 +308,12 @@ impl StageReviewers<'_> {
                     .iter()
                     .rev()
                     .take_while(|(seq, _)| finding != 0 && **seq > finding)
-                    .map(|(&seq, answer)| (seq, answer.family)),
+                    .map(|(&seq, answer)| crate::gate::signoff::Answer {
+                        seq,
+                        family: answer.family,
+                        main: &answer.main,
+                        published_at: answer.published_at,
+                    }),
             ))
             .await?
         } else {

@@ -38,7 +38,19 @@ async fn moved_gpt_car_preserves_resolution_before_signoff() {
     Box::pin(divergent(false, true, Signer::After)).await;
 }
 
+#[tokio::test]
+async fn moved_gpt_car_keeps_findings_when_owner_approves_after_excluded_clean() {
+    Box::pin(divergent(true, true, Signer::LateOwner)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_renews_when_owner_approved_before_clean_and_again_later() {
+    Box::pin(divergent(true, true, Signer::EarlyOwner)).await;
+}
+
 enum Signer {
+    LateOwner,
+    EarlyOwner,
     None,
     BeforeLegacy,
     BeforeStamped,
@@ -47,7 +59,8 @@ enum Signer {
 
 async fn divergent(author_merge: bool, findings: bool, order: Signer) {
     let architect = !matches!(order, Signer::None);
-    let signer_first = matches!(order, Signer::BeforeLegacy | Signer::BeforeStamped);
+    let carried = matches!(order, Signer::LateOwner | Signer::EarlyOwner);
+    let signer_first = carried || matches!(order, Signer::BeforeLegacy | Signer::BeforeStamped);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     let url = path.to_str().unwrap();
@@ -86,6 +99,12 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
         r.commit(&side, &b);
         if author_merge {
             r.commit(&own, &a);
+            if carried {
+                r.file(&own, "change", "change");
+                r.file(&b, "b", "b");
+                r.file(&head, "change", "change");
+                r.file(&head, "b", "b");
+            }
             r.parents.insert(head.clone(), vec![own.clone(), b.clone()]);
         }
     });
@@ -178,6 +197,9 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
         }
         if signer == "arch" {
             r.kind = ReceiptKind::Signoff;
+            if carried {
+                r.head.clone_from(&car.own);
+            }
         }
         let mut n = Note::new(
             r.reviewer.clone(),
@@ -185,7 +207,7 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
             Kind::Receipt,
             serde_json::to_string(&r).unwrap(),
         );
-        n.head = Some(head.clone());
+        n.head = Some(r.head.clone());
         n.repo = Some("alpha".into());
         n.issue = 7;
         if signer == "r1" && matches!(order, Signer::BeforeStamped) {
@@ -197,7 +219,7 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
                 main: revision.into(),
             }));
         }
-        bus.send(&n).await.unwrap();
+        bus.send(&n).await.unwrap().seq
     };
     if signer_first {
         send(Verdict::Clean, &b, "arch").await;
@@ -211,8 +233,60 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
             CarGate::Failed(crate::gate::GateFailure::Findings)
         );
     }
-    send(Verdict::Clean, &b, "r1").await;
-    let current = if architect {
+    let approve = |id: u64, submitted_at: &str| {
+        fx.api.set(|r| {
+            r.reviews.push((
+                7,
+                serde_json::json!({
+                    "id": id, "user": {"login": s.owner}, "state": "APPROVED",
+                    "commit_id": head, "submitted_at": submitted_at, "comments_count": 0
+                }),
+                serde_json::Value::Null,
+            ));
+        });
+    };
+    if matches!(order, Signer::EarlyOwner) {
+        approve(1, "2001-01-01T00:00:00Z");
+    }
+    let clean = send(Verdict::Clean, &b, "r1").await;
+    if carried {
+        if matches!(order, Signer::LateOwner) {
+            assert_eq!(
+                inspect(&b).await,
+                CarGate::Failed(crate::gate::GateFailure::Findings)
+            );
+        }
+        // Current owner approval overrides a carried sign-off at the gate.
+        // It does not change who could resolve a finding before it arrived.
+        approve(2, "2099-01-01T00:00:00Z");
+        assert_eq!(inspect(&b).await, CarGate::Ready);
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
+            let hosts = bus.hosts().await.unwrap();
+            let reviewers = crate::gate::policy::StageReviewers {
+                settings: &s,
+                hosts: &hosts,
+                bus: Some(&bus),
+                repo: "alpha",
+            };
+            let turns = Box::pin(reviewers.requests(
+                &bus,
+                7,
+                &head,
+                &Default::default(),
+                &forge,
+                &mut None,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(turns.answered, clean);
+            assert!(turns.excluded.is_empty());
+            assert_eq!(turns.objection, matches!(order, Signer::LateOwner));
+            assert!(turns.covered(&forge, "alpha", &b, |_| false).await.unwrap());
+        })
+        .await;
+    }
+    let current = if architect && !carried {
         if !signer_first {
             send(Verdict::Clean, &b, "arch").await;
         }
@@ -264,7 +338,7 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
             r.commit(&c, &b);
             r.main.clone_from(&c);
         });
-        if findings {
+        if findings && !carried {
             // A later off-main clean must not hide the earlier valid
             // resolution at B when deciding whether to renew at C.
             send(Verdict::Clean, &car.own, "r1").await;
@@ -303,7 +377,7 @@ async fn divergent(author_merge: bool, findings: bool, order: Signer) {
         .unwrap()
         .lines
     };
-    if signer_first {
+    if signer_first && !matches!(order, Signer::EarlyOwner) {
         assert_eq!(preview().await, ["#7: would leave after gate failure"]);
         assert_eq!(pass(true).await, ["#7: would leave after gate failure"]);
         assert_eq!(pass(false).await, ["#7: left after gate failure"]);

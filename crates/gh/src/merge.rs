@@ -55,7 +55,7 @@ pub(crate) fn is_displayable_failure(text: &str) -> bool {
         && hgl_ai_proto::redact::is_plain(text)
 }
 
-fn approved(review: &PullReview, target: &LandingTarget) -> bool {
+pub(crate) fn approved(review: &PullReview, target: &LandingTarget) -> bool {
     review.state == ReviewState::Approved
         && review.commit.as_deref() == Some(target.head.as_str())
         && review.author.eq_ignore_ascii_case(&target.owner)

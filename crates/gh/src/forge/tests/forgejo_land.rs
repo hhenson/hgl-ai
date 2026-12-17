@@ -1099,8 +1099,8 @@ impl Forge for Split<'_> {
     async fn update_branch(&self, repo: &str, number: u64, expected_head: &str) -> Result<()> {
         self.real.update_branch(repo, number, expected_head).await
     }
-    async fn latest_owner_review(&self, target: &LandingTarget) -> Result<Option<PullReview>> {
-        self.real.latest_owner_review(target).await
+    async fn owner_reviews(&self, target: &LandingTarget) -> Result<Vec<PullReview>> {
+        self.real.owner_reviews(target).await
     }
     async fn landing_pull(&self, target: &LandingTarget) -> Result<LandingPullSnapshot> {
         self.real.landing_pull(target).await

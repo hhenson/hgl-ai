@@ -566,6 +566,8 @@ pub enum ReviewState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullReview {
     pub id: u64,
+    /// Forge submission time, when available, in RFC 3339 format.
+    pub submitted_at: Option<String>,
     pub author: String,
     pub state: ReviewState,
     pub commit: Option<String>,
@@ -1506,14 +1508,21 @@ pub trait Forge: Sync {
         expected_head: &str,
     ) -> impl Future<Output = Result<()>> + Send;
 
-    /// The repository owner's latest genuine decisive review on `target`, if any.
+    /// The repository owner's genuine decisive reviews on `target`, newest first.
     ///
     /// Providers filter out any provider-internal landing-gate approval reviews so callers
     /// observe only genuine owner sign-offs and `ChangesRequested` blocks.
+    fn owner_reviews(
+        &self,
+        target: &LandingTarget,
+    ) -> impl Future<Output = Result<Vec<PullReview>>> + Send;
+
     fn latest_owner_review(
         &self,
         target: &LandingTarget,
-    ) -> impl Future<Output = Result<Option<PullReview>>> + Send;
+    ) -> impl Future<Output = Result<Option<PullReview>>> + Send {
+        async { Ok(self.owner_reviews(target).await?.into_iter().next()) }
+    }
 
     /// Bounded snapshot of `target`'s pull request right before a landing write.
     fn landing_pull(
@@ -2492,10 +2501,10 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         }
     }
 
-    async fn latest_owner_review(&self, target: &LandingTarget) -> Result<Option<PullReview>> {
+    async fn owner_reviews(&self, target: &LandingTarget) -> Result<Vec<PullReview>> {
         match self {
-            Self::Github(f) => f.latest_owner_review(target).await,
-            Self::Forgejo(f) => f.latest_owner_review(target).await,
+            Self::Github(f) => f.owner_reviews(target).await,
+            Self::Forgejo(f) => f.owner_reviews(target).await,
         }
     }
 
@@ -2921,9 +2930,9 @@ impl<F: Forge> Forge for Guarded<'_, F> {
         self.forge.update_branch(repo, number, expected_head).await
     }
 
-    async fn latest_owner_review(&self, target: &LandingTarget) -> Result<Option<PullReview>> {
+    async fn owner_reviews(&self, target: &LandingTarget) -> Result<Vec<PullReview>> {
         self.guard.check("reading the landing target").await?;
-        self.forge.latest_owner_review(target).await
+        self.forge.owner_reviews(target).await
     }
 
     async fn landing_pull(&self, target: &LandingTarget) -> Result<LandingPullSnapshot> {
