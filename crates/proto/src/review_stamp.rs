@@ -17,6 +17,15 @@ pub const MAX_FINDING_LINK: usize = 512;
 /// The round of a review request and what it asks to be checked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewStamp {
+    /// Filled locally by the bridge from the broker for each delivered member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
+    /// Earlier receipt main and optional delta predecessor for focused review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_scope: Option<(String, Option<String>)>,
+    /// Authorized delta predecessor, independent of the checkout's merge base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_base: Option<String>,
     /// 1 when the reviewer has no receipt on the pull request, else one more than the heads
     /// it has reviewed there (a merge-only review is not a round).
     pub round: u32,
@@ -107,6 +116,9 @@ impl StampedFinding {
 
 impl ReviewStamp {
     pub fn validate(&self) -> Result<(), ProtoError> {
+        if let Some(base) = &self.review_base {
+            check_head(base)?;
+        }
         let bad = |why: &str| Err(ProtoError::Note(format!("review stamp: {why}")));
         if self.round == 0 {
             return bad("round starts at 1");
@@ -174,6 +186,9 @@ mod tests {
     #[test]
     fn a_stamp_is_round_one_without_an_earlier_head_and_later_with_one() {
         let first = ReviewStamp {
+            stream: None,
+            earlier_scope: None,
+            review_base: None,
             round: 1,
             earlier: None,
             findings: vec![],
@@ -181,6 +196,9 @@ mod tests {
         };
         first.validate().unwrap();
         let later = ReviewStamp {
+            stream: None,
+            earlier_scope: None,
+            review_base: None,
             round: 2,
             earlier: Some("a".repeat(40)),
             findings: vec![StampedFinding::new(
@@ -224,6 +242,9 @@ mod tests {
             members: vec![member(7, 'a'), member(8, 'b')],
         };
         let stamp = ReviewStamp {
+            stream: None,
+            earlier_scope: None,
+            review_base: None,
             round: 1,
             earlier: None,
             findings: vec![],
@@ -266,6 +287,9 @@ mod tests {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
         let later = ReviewStamp {
+            stream: None,
+            earlier_scope: None,
+            review_base: None,
             round: 2,
             earlier: Some("a".repeat(40)),
             findings: vec![],

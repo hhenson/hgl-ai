@@ -282,6 +282,7 @@ struct Fleet {
     _forge: Running,
     hub_url: String,
     hub_token: String,
+    review_token: String,
     dir: tempfile::TempDir,
     config: PathBuf,
     forge_token: String,
@@ -289,6 +290,15 @@ struct Fleet {
 }
 
 impl Fleet {
+    async fn bus(&self) -> Bus {
+        Bus::connect_with(
+            &self.hub_url,
+            hgl_ai_bus::parse_credential(&self.hub_token).unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
     async fn start() -> Option<Fleet> {
         hgl_ai_test_hub::nats_server(true)?;
         let Some(bin) = forgejo_bin() else {
@@ -297,10 +307,35 @@ impl Fleet {
         };
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let root = dir.path();
-        let hub_token = format!("forge{}", std::process::id());
-        let hub = hgl_ai_test_hub::HubOptions::flags()
+        use hgl_ai_install::{
+            nats::{Auth, render_conf},
+            users::{Registry, Role},
+        };
+        let mut users = Registry::default();
+        let hub_token = users.issue("admin", Role::Admin, false).unwrap();
+        let review_token = users.issue("review", Role::Seat, false).unwrap();
+        let lander = users.issue("lander", Role::Lander, false).unwrap();
+        let coord = users.issue("routing", Role::Coord, false).unwrap();
+        users.issue("operator", Role::Controller, false).unwrap();
+        let server = root.join("server");
+        std::fs::create_dir_all(server.join("review-authority")).unwrap();
+        let env = hgl_ai_install::Env::with_profile(
+            server.join("server.toml"),
+            hgl_ai_config::install::InstallProfile::legacy().clone(),
+        )
+        .unwrap();
+        users
+            .save(&hgl_ai_install::RealSystem::new(env), &server)
+            .unwrap();
+        std::fs::create_dir_all(root.join("hub/store")).unwrap();
+        let conf = render_conf(
+            "127.0.0.1",
+            0,
+            &root.join("hub/store"),
+            &Auth::Users(&users),
+        );
+        let hub = hgl_ai_test_hub::HubOptions::conf(conf)
             .dir(root.join("hub"))
-            .auth_token(&hub_token)
             .log_file(root.join("nats.log"))
             .start();
         let forge_dir = root.join("forge");
@@ -316,6 +351,8 @@ impl Fleet {
             p.display().to_string()
         };
         let mut cfg = hgl_ai_config::Config::new("test-host");
+        secret("landing.cred", &lander);
+        secret("routing.cred", &coord);
         cfg.hub.url = hub.url().to_string();
         cfg.hub.token_file = secret("hub.token", &hub_token);
         cfg.paths.data_dir = root.join("data").display().to_string();
@@ -366,6 +403,7 @@ profile = "local"
             _hub: hub,
             _forge: forge,
             hub_token,
+            review_token,
             dir,
             config,
             forge_token,
@@ -483,9 +521,7 @@ async fn each_forge_profile_reads_with_its_own_token_and_github_is_asked_only_fo
         "the GitHub repository was read through gh"
     );
     fleet.check_launches(&launches);
-    let bus = Bus::connect_url(&fleet.hub_url, Some(fleet.hub_token.clone()))
-        .await
-        .unwrap();
+    let bus = fleet.bus().await;
     let prs = bus.state_get("prs").await.unwrap().unwrap().value;
     let row = |repo: &str, number: &str| {
         prs.lines().any(|l| {

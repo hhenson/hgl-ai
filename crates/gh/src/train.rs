@@ -3024,6 +3024,74 @@ async fn alert_stalled_author(
     Ok(())
 }
 
+/// Renew an answered request when the original no longer covers this position.
+/// Losing the live reviewer binding removes credit without erasing the answer.
+pub(crate) async fn stale_answer(
+    forge: &impl crate::forge::Forge,
+    bus: &Bus,
+    s: &crate::Settings,
+    repo: &str,
+    car: &Car,
+    (main, ahead): (&str, &str),
+    gate: &mut CarGate,
+) -> Result<bool> {
+    use crate::gate::policy;
+    if !matches!(gate, CarGate::Wait | CarGate::Failed(GateFailure::Findings))
+        || !s.gate_rules(repo).receipt
+    {
+        return Ok(false);
+    }
+    let pr = forge.fetch_pr(repo, car.pr).await?;
+    let authors = policy::review_authors(bus, repo, car.pr, &pr.branch).await?;
+    if pr.head != car.head || !policy::gpt(&authors.families) {
+        return Ok(false);
+    }
+    let hosts = bus.hosts().await?;
+    let reviewers = policy::StageReviewers {
+        settings: s,
+        hosts: &hosts,
+        bus: Some(bus),
+        repo,
+    };
+    let finding = if *gate == CarGate::Failed(GateFailure::Findings) {
+        let Some(seq) = Box::pin(crate::gate::receipts(bus, s, repo, car.pr))
+            .await?
+            .into_iter()
+            .filter(|r| {
+                r.receipt.head == car.head && r.receipt.verdict == hgl_ai_proto::Verdict::Findings
+            })
+            .map(|r| r.source_seq)
+            .max()
+        else {
+            return Ok(false);
+        };
+        seq
+    } else {
+        0
+    };
+    let turns = Box::pin(reviewers.requests_after(
+        bus,
+        (car.pr, &car.head),
+        &authors.seats,
+        forge,
+        &mut Some(main.into()),
+        finding,
+    ))
+    .await?;
+    if finding != 0 {
+        if turns.objection {
+            return Ok(false);
+        }
+        // An expired clean may expose an older objection. Keep the car
+        // waiting even on later passes while its replacement is pending.
+        *gate = CarGate::Wait;
+    }
+    if car.asked.is_some() || turns.train_waiting() || turns.answered == 0 {
+        return Ok(false);
+    }
+    Ok(!Box::pin(turns.covered(forge, repo, main, |base| base == ahead)).await?)
+}
+
 /// GPT work needs a fresh first-round selection. Other work can ask the original reviewer about the merge.
 /// Persist the envelope first so a retry uses the same message ID.
 #[allow(clippy::too_many_arguments)]
@@ -3055,7 +3123,7 @@ pub async fn request_review<G: crate::exec::Gh>(
             "train head changed before review request".into(),
         ));
     }
-    use crate::gate::policy::{self, Model};
+    use crate::gate::policy;
     let plan = if let Some(p) = &snapshot.train.pending {
         if p.op != Operation::Review
             || p.pr != car.pr
@@ -3071,10 +3139,10 @@ pub async fn request_review<G: crate::exec::Gh>(
         let authors = policy::review_authors(bus, repo, car.pr, &pr.branch).await?;
         policy::gpt(&authors.families).then_some(authors)
     } else {
-        if car.review_asked.as_deref() == Some(car.head.as_str()) {
-            return Ok(());
-        }
         if !settings.gate_rules(repo).receipt {
+            if car.review_asked.as_deref() == Some(car.head.as_str()) {
+                return Ok(());
+            }
             snapshot.train.cars[index].review_asked = Some(car.head);
             write(bus, repo, lock, snapshot).await?;
             return Ok(());
@@ -3083,58 +3151,83 @@ pub async fn request_review<G: crate::exec::Gh>(
     };
     if let Some(authors) = plan {
         let gpt = policy::gpt(&authors.families);
+        if !gpt && car.review_asked.as_ref() == Some(&car.head) && snapshot.train.pending.is_none()
+        {
+            return Ok(());
+        }
         let independent = |seat: &hgl_ai_proto::Seat| !authors.seats.contains(seat.as_str());
         let hosts = bus.hosts().await?;
         let reviewers = policy::StageReviewers {
+            settings,
             hosts: &hosts,
             bus: Some(bus),
-            settings,
             repo,
         };
-        let receipts = crate::gate::receipts_on_main(gh, settings, bus, repo, car.pr).await?;
-        // Coordinator routing and the train share review requests. Do not
-        // start another review tree for a request or authenticated receipt
-        // already recorded at this head.
-        let mut from = 1;
-        let sol = |r: &crate::gate::SeenReceipt| {
-            Model::parse(r.receipt.family, &r.receipt.model) == Some(Model::Sol)
+        // Only the non-GPT merge-only path needs the original-head history.
+        // Filtering by landed bases here would discard a waiting stack delta.
+        let receipts = if gpt {
+            Vec::new()
+        } else {
+            crate::gate::receipts_on_main(gh, settings, bus, repo, car.pr).await?
         };
-        let verified = if gpt {
-            Box::pin(policy::VerifiedReviews::read(
-                bus,
-                settings,
-                repo,
-                car.pr,
-                &car.head,
-                receipts
-                    .iter()
-                    .filter(|r| {
-                        r.receipt.head == car.head
-                            && r.receipt.family == hgl_ai_proto::Family::Gemini
-                    })
-                    .map(|r| (r.source_seq, r.sender.as_str())),
-            ))
-            .await?
+        let mut from = 1;
+        let mut handoff_main = None;
+        let turns = if gpt {
+            let forge = crate::forge::for_repo(gh, settings, repo)?;
+            Some(
+                Box::pin(reviewers.requests(
+                    bus,
+                    car.pr,
+                    &car.head,
+                    &authors.seats,
+                    &forge,
+                    &mut handoff_main,
+                ))
+                .await?,
+            )
         } else {
             None
         };
-        let mut routed = receipts.iter().any(|r| {
-            r.receipt.head == car.head
-                && independent(&r.receipt.reviewer)
-                && (!gpt
-                    || sol(r)
-                    || verified.as_ref().is_some_and(|v| {
-                        v.stage(
-                            r.source_seq,
-                            &r.receipt.reviewer,
-                            Model::Neon,
-                            r.receipt.review_base.as_ref(),
-                        )
-                    }))
-                && r.sender == r.receipt.reviewer.as_str()
-                && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
-        });
-        while !routed {
+        let answered = turns.as_ref().map_or(0, |t| t.answered);
+        let mut routed = if let Some(turns) = turns {
+            if turns.train_waiting() {
+                true
+            } else if turns.clean.is_none() {
+                false
+            } else {
+                let forge = crate::forge::for_repo(gh, settings, repo)?;
+                let main = match handoff_main.take() {
+                    Some(main) => main,
+                    None => crate::gate::main_head(gh, settings, repo).await?,
+                };
+                let ahead = if let Some(prior) = index
+                    .checked_sub(1)
+                    .and_then(|i| snapshot.train.cars.get(i))
+                    && turns.clean.as_ref().is_some_and(|proof| {
+                        proof
+                            .originals()
+                            .any(|r| r.review_base.as_ref() == Some(&prior.head))
+                    }) {
+                    predecessor_head_with_forge(&forge, repo, prior).await?
+                } else {
+                    None
+                };
+                let covered = Box::pin(
+                    turns.covered(&forge, repo, &main, |base| ahead.as_deref() == Some(base)),
+                )
+                .await?;
+                handoff_main = Some(main);
+                covered
+            }
+        } else {
+            receipts.iter().any(|r| {
+                r.receipt.head == car.head
+                    && independent(&r.receipt.reviewer)
+                    && r.sender == r.receipt.reviewer.as_str()
+                    && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
+            })
+        };
+        while !gpt && !routed {
             let (notes, last) = bus.read_note_history_page_with_ids(from, 1000).await?;
             routed = notes.iter().any(|(item, _)| {
                 let n = &item.note;
@@ -3143,7 +3236,6 @@ pub async fn request_review<G: crate::exec::Gh>(
                     && n.head.as_deref() == Some(car.head.as_str())
                     && ((n.kind == Kind::Review
                         && independent(&n.recipient)
-                        && (!gpt || reviewers.first(&n.recipient))
                         && (n.sender == settings.controller || n.sender == settings.coord_seat))
                         || (n.kind == Kind::Note
                             && n.sender == settings.controller
@@ -3169,15 +3261,24 @@ pub async fn request_review<G: crate::exec::Gh>(
                 && !authors.families.contains(&r.receipt.family)
                 && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
         });
+        // The coordinator and the manual controller sign with different
+        // connections. Resolve the publishing seat before saving the intent.
+        let (sender, tag) = if gpt && reviewers.can_publish_as(&settings.coord_seat) {
+            (&settings.coord_seat, settings.coord_seat.as_str())
+        } else if gpt && (snapshot.coordinator || !reviewers.can_publish_as(&settings.controller)) {
+            return Err(Error::Invalid("unverified train review publisher".into()));
+        } else {
+            (&settings.controller, settings.controller_runtime.as_str())
+        };
         let (recipient, kind, body) = if gpt {
             // Prior receipts cannot rank the current pool. Leave tier, capacity,
-            // independence and publisher checks to a fresh selection at this head.
+            // independence and availability checks to a fresh selection at this head.
             (
                 settings.controller.clone(),
                 Kind::Note,
                 format!(
-                    "[{}] Review handoff: {repo}#{} at {}\n\nSelect an eligible first reviewer for a full review at the new head. Prefer AGY Neon, with Sol as fallback. Verify publisher trust for Neon and any required high-effort Astra final on complex Sol-only work.\n",
-                    settings.controller_runtime, car.pr, car.head
+                    "[{tag}] Review handoff: {repo}#{} at {}\n\nSelect an eligible first reviewer for a full review at the new head. Prefer AGY Neon, with Sol as fallback.\n",
+                    car.pr, car.head
                 ),
             )
         } else if let Some(receipt) = routable {
@@ -3219,7 +3320,20 @@ pub async fn request_review<G: crate::exec::Gh>(
                 ),
             )
         };
-        let mut note = Note::new(settings.controller.clone(), recipient, kind, body);
+        let mut note = Note::new(sender.clone(), recipient, kind, body);
+        if gpt {
+            // Preserve the requested revision across replay and main movement.
+            // Legacy receipts have no checkout stamp of their own.
+            note.base = Some(match handoff_main {
+                Some(main) => main,
+                None => crate::gate::main_head(gh, settings, repo).await?,
+            });
+        }
+        if answered != 0 {
+            note.body.push_str(&format!(
+                "Receipt {answered} no longer covers this position. Review against current main.\n"
+            ));
+        }
         note.repo = Some(repo.to_string());
         note.issue = car.pr;
         note.head = Some(car.head.clone());
@@ -4879,7 +4993,32 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             lines.push(format!("#{}: waiting for car ahead", car.pr));
             break;
         };
-        let gate = inspector.inspect(&car, &ahead).await?;
+        let mut gate = inspector.inspect(&car, &ahead).await?;
+        if Box::pin(stale_answer(
+            &crate::forge::for_repo(gh, settings, repo)?,
+            bus,
+            settings,
+            repo,
+            &car,
+            (&main, &ahead),
+            &mut gate,
+        ))
+        .await?
+        {
+            if !dry_run {
+                Box::pin(request_review(
+                    gh, settings, bus, repo, lock, snapshot, index,
+                ))
+                .await?;
+            }
+            let action = if dry_run {
+                "would request"
+            } else {
+                "requested"
+            };
+            lines.push(format!("#{}: {action} review renewal", car.pr));
+            break;
+        }
         // A non-retryable gate failure removes a car before any branch build, after
         // fulfilling any deferred merge-only review on BuildFailed or BuildNotRun.
         if let CarGate::Failed(failure) = gate {
@@ -5682,7 +5821,22 @@ async fn step_pass<G: crate::exec::Gh>(
             if index == 0 && outcome.waiting_for_verdict {
                 lines.push(outcome.line.clone());
             }
-            let verdict = car_gate(outcome);
+            let mut verdict = car_gate(outcome);
+            if Box::pin(stale_answer(
+                &crate::forge::for_repo(gh, settings, repo)?,
+                bus,
+                settings,
+                repo,
+                &car,
+                (&main, base),
+                &mut verdict,
+            ))
+            .await?
+            {
+                lines.push(format!("#{}: would request review renewal", car.pr));
+                stopped_at = Some(index);
+                break;
+            }
             if index == 0 && verdict == CarGate::Ready {
                 ready_front = Some(car.pr);
             }

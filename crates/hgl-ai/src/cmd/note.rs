@@ -79,9 +79,12 @@ struct SendArgs {
     /// PR head branch for a verdict or landed note.
     #[arg(long, value_name = "BRANCH")]
     branch: Option<String>,
-    /// Base for `assign`; merge commit for `landed`.
+    /// Checkout base for `assign` or `review`; merge commit for `landed`.
     #[arg(long, value_name = "B")]
     base: Option<String>,
+    /// Full diff predecessor for a stack delta review request.
+    #[arg(long, value_name = "SHA")]
+    review_base: Option<String>,
     /// Task class for `assign` (simple, standard, complex; docs/roles.md §3), or the class
     /// a `sendback` moves the task up to (ROLE-15).
     #[arg(long, value_name = "CLASS")]
@@ -495,6 +498,17 @@ impl TurnSend {
     }
 }
 
+fn bind_delta(note: &mut Note, base: Option<String>) -> anyhow::Result<()> {
+    if let Some(base) = base {
+        hgl_ai_proto::check_head(&base)?;
+        note.review
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("--review-base requires a typed review request"))?
+            .review_base = Some(base);
+    }
+    Ok(())
+}
+
 /// The pre-send checks the sender makes: not to a sleeping seat, not for a task another
 /// live tree holds, and high priority only from the controller or triage.
 /// A `review` request carries its round, earlier head and findings, stamped here from the
@@ -722,6 +736,7 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
         check_target(&cfg, &bus, &note).await?;
         stamp_review(&cfg, &bus, &mut note).await?;
     }
+    bind_delta(&mut note, a.review_base.clone())?;
     // The bridge answers the header itself; these task headers and the sender are dropped
     // with one warning per send, however many of them the caller passed.
     let ignored = ignored_headers(&a, turn.in_task_turn());
@@ -839,6 +854,7 @@ async fn send_outside_turn(ctx: &Ctx, a: SendArgs, body: String) -> anyhow::Resu
     note.check_send()?;
     let bus = Bus::connect(&cfg).await?;
     stamp_review(&cfg, &bus, &mut note).await?;
+    bind_delta(&mut note, a.review_base)?;
     note.validate()?;
     check_target(&cfg, &bus, &note).await?;
     Box::pin(super::land::check_note(&cfg, &note, Some(&bus))).await?;
@@ -1488,6 +1504,7 @@ mod tests {
             head: None,
             branch: None,
             base: None,
+            review_base: None,
             class: None,
             over_cap: None,
             second_task: None,

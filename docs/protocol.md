@@ -929,9 +929,11 @@ standing Ready while it is retained.
   GPT reviewer's waiver reason at that head for manual review. It does
   not count toward landing. An absent or malformed line leaves the receipt valid.
 
-  For a stack delta review, include `review_base` with the full predecessor SHA
-  used for the diff. The gate counts a clean delta receipt once that SHA is
-  reachable from the current `main`. Full reviews omit `review_base`.
+  For a stack delta, the assigner uses `note send --kind review --review-base SHA`.
+  The receipt's `review_base` must match that full diff predecessor in the
+  typed request. It must be reachable from current `main` before landing.
+  Full reviews omit `review_base`. The separate `--base` selects a checkout
+  branch or commit and defaults to `main`.
 
   `findings` and `disputes` are optional. In each finding, `rule` is an
   existing pre-check ID that should have caught it. Omit `rule` for an
@@ -953,16 +955,43 @@ standing Ready while it is retained.
   For a reviewer the bridge also stamps the resolved turn's effort, when
   configured, in `receipt_effort`. The note signature and deduplication ID
   cover this field. Its absence supplies no historical effort evidence.
-  Only a signature verified against the configured sender key, directly or
-  through a verified coordinator attestation, lets a clean stamp override the
-  live seat records. Otherwise a stamped clean or legacy Sol or Astra clean
-  needs a live reviewer with the same family and model. A bound finding with
-  a matching stamp or a legacy finding without one remains an objection
-  after reassignment even on ordinary intake.
-  For GPT-only work, an AGY Neon first review and a required high-effort
-  Astra final each need the original authenticated receipt and matching live
-  reviewer. Shared hubs verify these using the configured reviewer public keys.
-  A later eligible clean at the head must answer it.
+  For GPT-written work, verify an independent review at the full current
+  head and main or an eligible delta. Model and effort record who reviewed
+  the change. Selection preferences never require a second round. A later
+  finding blocks until an eligible clean answers it. Order verdicts by the
+  retained original sequence, including after forwarding and confirmation.
+  A bound finding survives reassignment.
+
+  Authenticated intake and configured reviewer keys still verify direct
+  originals. In the controller inbox these can supply repo and PR in the
+  body alone. Shared intake also accepts a bridge original with a matching
+  live Reviewer on exactly one authorized host, role, family, model and effort.
+  Verify the publisher against
+  the hub's public user registry and configured bridge membership. Verify the
+  controller or coordinator's typed assignment independently. A signer hint
+  or live advertisement alone grants no authority. Missing or ambiguous
+  bindings fail closed. A reviewer pin covers only the reviewer. Automatic
+  selection checks the routing connection's signing key against the
+  configured coordinator binding. At final dispatch recheck the publisher
+  bindings and retained Notes count.
+
+  The bridge signs `receipt_checkout` with the selected member's Notes stream
+  creation time in nanoseconds (`stream`), request sequence, checkout ref and
+  resolved commit. For a clean in a Forgejo repository with the owner bar,
+  the bridge also records the ID of the live exact-head owner approval it
+  observes at issuance, when available, in `receipt_checkout.owner_approval`.
+  The draft cannot supply this field. After JetStream acknowledges the original
+  receipt, the bridge reads the decision again. If the same approval is live
+  and its last update predates the stored receipt second, the bridge includes
+  the original Notes sequence, sender and kind in the existing receipt event
+  and signs it with the receipt key. A duplicate send cannot confirm it.
+  Match the checkout to the current stream, assignment,
+  reviewer, repo, PR, head and receipt `main`. Reassignment invalidates an
+  old turn. Under #2335 a signed statement predating checkout stamps can
+  establish completion for a unique full assignment. Check any identity and
+  effort stamps it carries. A signed controller handoff to the operator
+  can confirm that original verdict at the same revision and projected Git
+  tree. Neither a Land request nor a forwarded copy supplies approval.
   The authors' families are those the bridges record in the task's
   implementor trees (`families` in `task.json` and `HGL_TREES`).
 
@@ -1609,6 +1638,67 @@ A `review` request carries `review`, stamped at send from the pull request's
 receipts (hgl-ai#1798): `round`, `earlier` (the reviewer's latest receipt head, round 2
 on) and `findings` (receipt sequence, reviewer, link, bounded text). The sender cannot
 set it, a merge-only request has none, and no other kind may carry it.
+Only a verified earlier assignment and signed checkout establish
+`earlier_scope`. Without a match on main and delta predecessor the reviewer
+reads the whole assigned diff. A later verified clean resolves earlier
+findings only when its reviewed main or omitted delta base is on actual
+main. That resolution survives a main advance requiring review renewal.
+An off-main reply cannot clear a finding or undo a prior resolution.
+If the live reviewer binding changes, schedule a replacement without
+reopening resolved findings. Landing still requires current proof.
+Independent direct originals can cover the revision. The train names
+the signing coordinator or controller as the handoff sender. On shared
+intake the coordinator's signature on the old controller-labelled notice
+without a base establishes only a scheduling handoff. A supported runtime
+tag survives a controller profile change. Only an answer to
+a subsequent assignment completes a pending train handoff. A checkout
+stamp binds that answer to its request. Without one, an unambiguous full
+answer can complete the turn at the signed handoff's `base` commit.
+If the assignment follows moving `main`, a verified clean also completes
+the turn when its reviewed revision descends from that commit and is on
+actual main. With no handoff or no recorded base, an unstamped clean
+must bind the unique full assignment and name a revision on actual main.
+Pinning a registered bridge key preserves that binding for canonical
+assigned originals. A direct statement without that binding cannot close
+the turn. A later advance requires fresh full coverage for landing.
+Reassignment ends live credit from the prior turn. Scheduling checks
+resolution against the assignment in force when the original arrived.
+A sleeping reviewer keeps completed coverage but cannot take new work.
+Losing a host or changing roles leaves authenticated completion history
+intact. Ready and train exclude required architect signers' families
+from coverage. Apply the sign-offs in force at each clean's original
+sequence when replaying objections. An excluded clean can complete the
+turn without resolving the finding. A later sign-off does not reopen
+a valid resolution. Check carry at the clean's recorded main. An exact
+owner approval displaces a carried sign-off in replay only if the forge
+records its publication before the original JetStream publication
+second. On Forgejo, match a unique PR timeline review event to the
+review ID and owner. Use its creation time because `submitted_at` can
+date a pending draft. Missing or ambiguous publication evidence cannot
+establish prior approval. Forgejo can silently dismiss earlier decisions
+when the same owner approves or requests changes again. Deletion removes
+the intervening review and its timeline entry. A surviving repeat cannot
+date the first dismissal. Credit a now-dismissed approval only when the
+authenticated assigned checkout records that exact approval ID and the
+retained receipt event confirms it. Verify the event envelope, original
+sequence, message ID and signature with the original note key. A pre-send
+read alone cannot exclude a rejection before JetStream stored the clean.
+Missing corroboration leaves turn completion intact. In that case the
+approval must still be active and its last update must predate the clean.
+An update timestamp cannot establish when a dismissal first took effect.
+A dismissal can also include every
+active review by that owner, even newer ones. The timeline omits the scope
+and any restoration time. End historical credit at the first possible
+recorded interruption, including that second. An undated dismissal event
+leaves the order unproven. A fresh approval starts a new interval.
+The observation affects only historical resolution. Turn completion
+remains independent and the live gate still uses the latest decisive owner review.
+The train checks renewal before merge prediction for
+every admitted head. Expired coverage after a resolved objection keeps
+the car waiting for review. A later unresolved finding still removes it.
+Ready waits on a pending delta only while its base is a live ancestor
+and, for an admitted car, its exact predecessor. A dropped or unrelated
+open tip cannot hold renewal. Landing requires the base on actual main.
 
 A pre-check sendback carries `sendback_class: "precheck"`. It goes to the current
 author and carries no task difficulty. Review sendbacks omit this field and

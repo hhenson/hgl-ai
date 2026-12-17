@@ -1,0 +1,178 @@
+//! Interim controller-to-operator handoff (#2335). It can attest completion
+//! only for an already authenticated, assigned clean receipt. Neither the
+//! review sequence nor the author of the verdict comes from prose.
+use super::*;
+use hgl_ai_proto::Runtime;
+use std::sync::LazyLock;
+
+fn confirms(body: &str, request: u64, seq: u64, r: &ReviewReceipt, projected: &str) -> bool {
+    static HEADER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^\[([a-z]+)\] (?:Retained landing handoff for owner interim rule [0-9]+ and request [0-9]+\. )?",
+            r"I confirm these completed assigned independent reviews at the exact live revisions\.$"
+        )).expect("handoff header")
+    });
+    let mut lines = body.lines();
+    if !lines
+        .next()
+        .and_then(|line| HEADER.captures(line))
+        .is_some_and(|header| header[1].parse::<Runtime>().is_ok())
+    {
+        return false;
+    }
+    // The handoff covers several repos. Never join a revision on one
+    // line with an attribution or verdict on another.
+    let member = format!("- {} #{} ", r.repo, r.pr);
+    let mut entries = lines.filter_map(|line| line.strip_prefix(&member));
+    let revision = format!("head {}, main {}, tree ", r.head, r.main);
+    let Some((tree, review)) = entries
+        .next()
+        .and_then(|line| line.strip_prefix(&revision))
+        .and_then(|line| line.split_once(". "))
+    else {
+        return false;
+    };
+    if entries.next().is_some() || tree != projected || check_head(tree).is_err() {
+        return false;
+    }
+    let assigned = format!("Assigned {} clean {seq}, Forge ", r.reviewer);
+    let typed = format!(
+        "{} typed {request} completed clean {seq}, Forge ",
+        r.reviewer
+    );
+    review
+        .strip_prefix(&assigned)
+        .or_else(|| review.strip_prefix(&typed))
+        .and_then(|rest| rest.split_once([',', '.']))
+        .is_some_and(|(id, _)| id.parse::<u64>().is_ok_and(|id| id > 0))
+}
+
+pub(super) async fn read(
+    bus: &Bus,
+    s: &Settings,
+    publishers: &BTreeMap<Seat, Vec<String>>,
+    request: &StreamNote,
+    seq: u64,
+    r: &ReviewReceipt,
+    main: &str,
+) -> Result<Option<u64>> {
+    let routed = request.note.sender == s.coord_seat
+        && crate::state::forwarded_from(request.msg_id.as_deref()).is_some_and(|source| {
+            source > 0
+                && source < request.seq
+                && request.msg_id.as_ref() == Some(&crate::state::routed_id(source))
+        });
+    if (request.note.sender != s.controller && request.note.sender != s.coord_seat)
+        || (!routed && request.msg_id.as_ref() != Some(&request.note.msg_id()))
+        || r.main != main
+        || r.review_base.is_some()
+    {
+        return Ok(None);
+    }
+    let operator = Seat::new("operator").expect("valid operator seat");
+    let mut from = seq + 1;
+    let mut projection = None;
+    while let (notes, Some(last)) = bus
+        .read_page(std::slice::from_ref(&operator), from, 512)
+        .await?
+    {
+        for item in notes {
+            let n = &item.note;
+            if n.kind == Kind::Note
+                && n.sender == s.controller
+                && n.recipient == operator
+                && item.msg_id.as_ref() == Some(&n.msg_id())
+                && n.body.contains(&format!("clean {seq}, Forge "))
+                && authenticated(bus, publishers, &item).await?
+            {
+                if projection.is_none() {
+                    let auth = crate::forge::fetch_auth(None, s, &r.repo)?;
+                    projection = crate::land::history::merged_tree_as(
+                        &s.clone_url_for(&r.repo),
+                        &r.head,
+                        main,
+                        auth.git_read(),
+                    )
+                    .await?;
+                }
+                let Some(tree) = projection.as_deref() else {
+                    return Ok(None);
+                };
+                if confirms(&n.body, request.seq, seq, r, tree) {
+                    return Ok(Some(item.seq));
+                }
+            }
+        }
+        from = last + 1;
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_handoff_109596_binds_each_entry_to_its_own_original() {
+        let body = "[codex] Retained landing handoff for owner interim rule 109576 and request 109581. I confirm these completed assigned independent reviews at the exact live revisions.
+
+- hgl-ai #2325 head de4fe8f075b2328b8851b9fa5af6304f133cefdb, main 2b121dbc69b407596471773918da8f7428f0c624, tree f31d99024fb09dc2876c65122421f179a90399bd. r22 typed 109566 completed clean 109580, Forge 10506, with r2 Forge 10501 also exact.
+- hgraph #2200 head ffa4f4de528d790d6c5fe61f06463f2cabb73cb9, main fae704f9a422cc2365caa315de129305724d4c7a, tree 37a5d342d3360c27210fa48f7339e539b232a11c. Assigned r22 clean 109233, Forge 10500.
+- hgraph #2192 has later exact-head r23 findings 109590, including a P2 missed aggregate publication.";
+        let mut r = crate::state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+        r.reviewer = Seat::new("r22").unwrap();
+        r.repo = "hgl-ai".into();
+        r.pr = 2325;
+        r.head = "de4fe8f075b2328b8851b9fa5af6304f133cefdb".into();
+        r.main = "2b121dbc69b407596471773918da8f7428f0c624".into();
+        let tree = "f31d99024fb09dc2876c65122421f179a90399bd";
+        assert!(!confirms(body, 109566, 109580, &r, &r.head));
+        assert!(confirms(body, 109566, 109580, &r, tree));
+        for runtime in Runtime::ALL {
+            assert!(confirms(
+                &body.replace("[codex]", &format!("[{runtime}]")),
+                109566,
+                109580,
+                &r,
+                tree
+            ));
+        }
+        assert!(!confirms(
+            &body.replace("[codex]", "[unknown]"),
+            109566,
+            109580,
+            &r,
+            tree
+        ));
+        assert!(!confirms(body, 109228, 109580, &r, tree));
+        assert!(!confirms(body, 109566, 109233, &r, tree));
+        for (field, wrong) in [
+            ("hgl-ai", "hgraph"),
+            ("2325", "2326"),
+            (&r.head, &r.main),
+            (&r.main, &r.head),
+            ("clean", "findings"),
+            ("r22", "r23"),
+            ("109580", "1095800"),
+            ("I confirm", "Do not confirm"),
+        ] {
+            assert!(!confirms(
+                &body.replace(field, wrong),
+                109566,
+                109580,
+                &r,
+                tree
+            ));
+        }
+        r.repo = "hgraph".into();
+        let tree = "37a5d342d3360c27210fa48f7339e539b232a11c";
+        r.pr = 2200;
+        r.head = "ffa4f4de528d790d6c5fe61f06463f2cabb73cb9".into();
+        r.main = "fae704f9a422cc2365caa315de129305724d4c7a".into();
+        assert!(confirms(body, 109228, 109233, &r, tree));
+        r.reviewer = Seat::new("r23").unwrap();
+        assert!(!confirms(body, 109228, 109233, &r, tree));
+        r.pr = 2192;
+        assert!(!confirms(body, 109228, 109590, &r, tree));
+    }
+}

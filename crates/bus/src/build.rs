@@ -777,6 +777,7 @@ impl Bus {
                             .map(|h| h.as_str().to_owned());
                         return Ok(Some((
                             super::StreamNote {
+                                published_at: Some(m.time.unix_timestamp()),
                                 seq: m.sequence,
                                 subject,
                                 msg_id: id.clone(),
@@ -846,6 +847,7 @@ impl Bus {
                         .map(|h| h.as_str().to_owned());
                     return Ok(Some((
                         super::StreamNote {
+                            published_at: Some(m.time.unix_timestamp()),
                             seq: m.sequence,
                             subject: stored_subject,
                             msg_id: id.clone(),

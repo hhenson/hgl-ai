@@ -1424,6 +1424,16 @@ fn parse_review_state(state: Option<&str>) -> ReviewState {
 
 fn parse_pull_review(v: &Value) -> PullReview {
     PullReview {
+        dismissal: None,
+        updated_at: v
+            .get("submitted_at")
+            .and_then(Value::as_str)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|at| at.timestamp()),
+        published_at: v
+            .get("submitted_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         id: v.get("id").and_then(Value::as_u64).unwrap_or(0),
         author: v
             .pointer("/user/login")
@@ -2334,11 +2344,18 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         Ok(())
     }
 
-    async fn latest_owner_review(&self, target: &LandingTarget) -> Result<Option<PullReview>> {
+    async fn owner_reviews(
+        &self,
+        target: &LandingTarget,
+        _with_publication_times: bool,
+    ) -> Result<Vec<PullReview>> {
         let reviews = self.read_owner_reviews(target).await?;
         // Filter out GitHub's own landing-gate approval reviews so callers only observe
         // genuine owner sign-offs and `ChangesRequested` blocks.
-        Ok(reviews.into_iter().find(|r| r.body != APPROVAL_BODY))
+        Ok(reviews
+            .into_iter()
+            .filter(|r| r.body != APPROVAL_BODY)
+            .collect())
     }
 
     async fn landing_pull(&self, target: &LandingTarget) -> Result<LandingPullSnapshot> {

@@ -406,7 +406,7 @@ async fn reopened_service_ask_needs_fresh_reviews_and_lands_once() {
     r.round().await;
     assert_eq!(intent(&r).await, old);
     assert_publication(&r, &main, false).await;
-    r.receipt(&r.head).await;
+    r.review_at(7, &r.head, &main, SOL).await;
     r.round().await;
     r.round().await;
     let records = r.records().await;
@@ -426,7 +426,7 @@ async fn reopened_direct_land_needs_fresh_reviews_and_lands_once() {
     assert!(!direct_land(&r).await.outcome.is_landed());
     assert_eq!(intent(&r).await, old);
     assert_publication(&r, &main, false).await;
-    r.receipt(&r.head).await;
+    r.review_at(7, &r.head, &main, SOL).await;
     let landed = direct_land(&r).await;
     assert!(landed.outcome.is_landed(), "{landed:?}");
     r.round().await;
@@ -442,7 +442,7 @@ async fn reopened_head_waits_for_the_old_ask_and_recovers_a_failed_intent_write(
     let (mut r, main) = Box::pin(lost_closure_checkpoint()).await;
     reopen(&mut r, &main).await;
     let old = intent(&r).await;
-    r.receipt(&r.head).await;
+    r.review_at(7, &r.head, &main, SOL).await;
     let attempt = direct_land(&r).await;
     assert_eq!(attempt.outcome.kind(), crate::gate::Kind::Blocked);
     assert!(

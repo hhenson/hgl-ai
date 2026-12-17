@@ -411,6 +411,35 @@ built-in gate map. In the lander's `landing.toml`, the coordinator config and
 the controller config, include an explicit table for every repository in use.
 Set `train = true` for each train repository.
 
+#### Review publisher visibility
+
+For shared Notes intake the coordinator and lander need the same authoritative
+public bindings. Use the server's existing user registry on the server account.
+For separate accounts, registry saves also refresh a public view when a
+server-owned `review-authority` directory exists under the server data directory.
+Give readers search access through the parent directories and read access to
+that view only. Keep the directories and file protected from reader writes.
+The private registry and credentials keep their existing modes.
+After enabling the directory on an existing server, run
+`hgl-ai server user apply` on that server. A successful apply also repairs an
+interrupted publication when no user changes are pending.
+
+In each trusted client profile, `fleet.review_registry` names the absolute
+path to the live `review-authority/hub-users.toml` file. Use the directory
+across the account boundary so atomic replacements remain visible. A copied
+file or a mount of a single inode can retain revoked keys. Registry writes
+invalidate the view before updating the private file. A pending install
+leaves it empty and revocations exclude affected users.
+
+Set `fleet.bridge_hosts` from the authoritative seat roster. Each host name
+must match its registered seat user. This includes the ordinary controller
+bridge. A dedicated controller user also qualifies when issued for that
+controller seat. Older entries without a recorded seat and unbound operator
+credentials supply no dedicated authority. For a distinct coordinator set
+`fleet.review_coordinator_user` to its registered coordinator user name.
+Missing or ambiguous bindings block shared verification. Restricted intake
+and existing reviewer keys retain their own checks.
+
 For hgl-ai on Forgejo use the [landing gate](../examples/forge-landing.toml)
 in all three configurations. Keep the train and coordinator landing off.
 Follow the [lander service handover](#lander-service) for Land asks.

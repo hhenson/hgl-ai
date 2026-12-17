@@ -184,9 +184,8 @@ struct PullHistory {
     reviews: BTreeMap<(String, Seat), u64>,
     /// The latest receipt by head and reviewer, with the original note's sequence.
     receipts: BTreeMap<(String, Seat), (u64, Verdict)>,
-    /// Current-head stage receipts by original sequence. A second clean
-    /// from the same seat must not hide the clean that opened the round.
-    stages: BTreeMap<u64, (Model, Seat, Verdict)>,
+    /// Latest objection at the current head, even after a seat changes role.
+    finding: Option<u64>,
     /// The first sequence of each receipt note, by [`original`].
     originals: BTreeMap<u64, u64>,
     sendbacks: BTreeSet<String>,
@@ -210,13 +209,6 @@ struct PullHistory {
     sent_back: bool,
 }
 
-enum FinalStage {
-    MissingSol,
-    Needed(BTreeSet<Seat>),
-    Pending,
-    Complete,
-}
-
 impl PullHistory {
     /// A request is answered only by its reviewer's receipt at its head sent after it:
     /// a renewed request at a head the seat reviewed before is still out.
@@ -224,101 +216,6 @@ impl PullHistory {
         self.receipts
             .get(review)
             .is_some_and(|(receipt, _)| *receipt > request)
-    }
-
-    async fn final_stage(
-        &self,
-        forge: &impl Forge,
-        repo: &str,
-        head: &str,
-        reviewers: &policy::StageReviewers<'_>,
-        authors: &BTreeSet<String>,
-        verified: &policy::VerifiedReviews,
-    ) -> Result<FinalStage> {
-        // A full pair or pending final needs no historical ancestry reads.
-        let mut landed = BTreeSet::new();
-        let stage = self.stage_with(head, reviewers, authors, &landed, verified);
-        if matches!(stage, FinalStage::Complete | FinalStage::Pending) {
-            return Ok(stage);
-        }
-        let bases: BTreeSet<_> = self
-            .stages
-            .iter()
-            .filter(|(_, (_, _, verdict))| *verdict == Verdict::Clean)
-            .filter_map(|(seq, _)| self.delta_bases.get(seq))
-            .collect();
-        if bases.is_empty() {
-            return Ok(stage);
-        }
-        let main = forge.main_head(repo).await?;
-        let mut failure = None;
-        for base in bases {
-            match crate::gate::stack::on_main(forge, repo, &main, base).await {
-                Ok(true) => {
-                    landed.insert(base.as_str());
-                }
-                Ok(false) => {}
-                Err(e) if stop_round(&e) => return Err(e),
-                Err(e) => failure = Some(e),
-            }
-        }
-        let stage = self.stage_with(head, reviewers, authors, &landed, verified);
-        if matches!(stage, FinalStage::Complete | FinalStage::Pending) {
-            return Ok(stage);
-        }
-        failure.map_or(Ok(stage), Err)
-    }
-
-    fn stage_with(
-        &self,
-        head: &str,
-        reviewers: &policy::StageReviewers<'_>,
-        authors: &BTreeSet<String>,
-        landed: &BTreeSet<&str>,
-        verified: &policy::VerifiedReviews,
-    ) -> FinalStage {
-        let mut rounds = policy::Reviews::new(policy::Rule::Final);
-        for (index, (&seq, (model, seat, verdict))) in self.stages.iter().enumerate() {
-            rounds.record(
-                head,
-                seq,
-                index,
-                *verdict,
-                !authors.contains(seat.as_str())
-                    && (*model == Model::Sol
-                        || verified.stage(seq, seat, *model, self.delta_bases.get(&seq)))
-                    && self
-                        .delta_bases
-                        .get(&seq)
-                        .is_none_or(|b| landed.contains(b.as_str())),
-                (Some(*model), seat.as_str()),
-            );
-        }
-        let review = rounds.at(head);
-        if review.verdict() == Some(Verdict::Clean) {
-            return FinalStage::Complete;
-        }
-        if !review.has_sol() {
-            return FinalStage::MissingSol;
-        }
-        if self.reviews.iter().any(|(review @ (sha, seat), &request)| {
-            sha == head
-                && !authors.contains(seat.as_str())
-                && !self.answered(review, request)
-                && reviewers.eligible(Model::Astra, seat)
-                && rounds.follows_first(head, request, seat.as_str())
-        }) {
-            return FinalStage::Pending;
-        }
-        FinalStage::Needed(
-            reviewers
-                .hosts
-                .iter()
-                .flat_map(|host| &host.seats)
-                .filter(|r| rounds.follows_first(head, u64::MAX, r.seat.as_str()))
-                .map(|r| r.seat.clone())
-                .collect(),
-        )
     }
 
     fn handoff(&self, pr: u64, head: &str, reason: ReadyReason) -> ReadyHandoff {
@@ -450,15 +347,11 @@ impl History {
                 let seq = review_sequence(item.seq, id);
                 if pull.pr.row.head == head
                     && settings.is_review_inbox(&n.recipient)
-                    && let Some(model) = Model::receipt(receipt.family, &receipt.model)
+                    && receipt.verdict == Verdict::Findings
                     && crate::gate::land_check::Seats::from_hosts(hosts)
                         .accepts_review(&item, &receipt)
                 {
-                    past.stages
-                        .insert(seq, (model, n.sender.clone(), receipt.verdict));
-                    if let Some(base) = &receipt.review_base {
-                        past.delta_bases.insert(seq, base.clone());
-                    }
+                    past.finding = past.finding.max(Some(seq));
                 }
                 let seq = *past.originals.entry(original(n)).or_insert(seq);
                 if state::reviewer_family_matches(hosts, &receipt) != Some(true) {
@@ -587,10 +480,7 @@ impl History {
     }
 }
 
-/// The `Nats-Msg-Id` of what the coordinator sends for the input at `seq`.
-pub(crate) fn routed_id(seq: u64) -> String {
-    format!("coord-routing-{seq}")
-}
+pub(crate) use crate::state::routed_id;
 
 /// A validated receipt's identity apart from its recipient and redundant task fields.
 pub(crate) fn original(n: &Note) -> u64 {
@@ -629,7 +519,7 @@ enum Action {
         /// The round, earlier head and findings the request carries (hgl-ai#1798); none in
         /// an outbox entry written before it.
         #[serde(default)]
-        stamp: Option<hgl_ai_proto::ReviewStamp>,
+        stamp: Option<Box<hgl_ai_proto::ReviewStamp>>,
         url: String,
         /// The review still out at an older head that this one replaces.
         #[serde(default)]
@@ -913,7 +803,6 @@ impl Facts<'_> {
             .filter(|tree| pull.matches_tree(tree))
             .map(|tree| tree.seat.to_string())
             .collect();
-        let mut tasks = BTreeSet::from([pull.issue]);
         if let Some(bus) = self.bus
             && policy::gpt(&authors)
         {
@@ -927,7 +816,6 @@ impl Facts<'_> {
                 };
             author_seats.extend(bound.seats);
             authors = bound.families;
-            tasks = bound.tasks;
         }
         if authors.is_empty() {
             return Ok(self.forward());
@@ -937,15 +825,15 @@ impl Facts<'_> {
         let empty = PullHistory::default();
         let past = self.history.pulls.get(&key).unwrap_or(&empty);
         let reviewers = policy::StageReviewers {
+            settings: self.settings,
             hosts: &self.hosts,
             bus: self.bus,
-            settings: self.settings,
             repo: &key.repo,
         };
 
         let pick_for_tier = async |requirement: Option<class::Requirement>,
                                    stage: Option<Model>,
-                                   final_seats: Option<BTreeSet<Seat>>|
+                                   excluded: &[Family]|
                -> Result<Action> {
             let seats = if pool.has_tiers() {
                 match crate::tier::for_routing(gh, self.settings, pull.pr, pull.issue).await {
@@ -964,29 +852,41 @@ impl Facts<'_> {
             } else {
                 &pool.seats
             };
-            let Some(model) = stage else {
-                return Ok(self.pick_reviewer(pull, seats, &authors, past, requirement));
-            };
-            let seats: Vec<_> = seats
-                .iter()
-                .filter(|seat| {
-                    !author_seats.contains(seat.as_str())
-                        && final_seats
-                            .as_ref()
-                            .is_none_or(|allowed| allowed.contains(*seat))
-                        && reviewers.eligible(model, seat)
-                })
-                .cloned()
-                .collect();
-            // Same-family eligibility is confined to the requested stage. The
-            // usual role, implementor, capability, sleep and load checks still apply.
-            let mut action = self.pick_reviewer(pull, &seats, &[], past, requirement);
-            if let Action::Review { first, .. } = &mut action {
-                if model == Model::Astra {
-                    *first = None;
-                } else if let Some(first) = first {
+            let mut action = if let Some(model) = stage {
+                let seats: Vec<_> = seats
+                    .iter()
+                    .filter(|seat| {
+                        !author_seats.contains(seat.as_str()) && reviewers.eligible(model, seat)
+                    })
+                    .cloned()
+                    .collect();
+                // Same-family eligibility is confined to the requested stage.
+                let mut action = self.pick_reviewer(pull, &seats, excluded, past, requirement);
+                if let Action::Review {
+                    first: Some(first), ..
+                } = &mut action
+                {
                     first.authors = vec![Family::Gpt];
                 }
+                action
+            } else {
+                self.pick_reviewer(pull, seats, &authors, past, requirement)
+            };
+            if let Some(bus) = self.bus
+                && let Action::Review {
+                    to,
+                    stamp: Some(stamp),
+                    ..
+                } = &mut action
+            {
+                Box::pin(self.history.stamps.authenticate_scope(
+                    bus,
+                    self.settings,
+                    &key,
+                    to,
+                    stamp,
+                ))
+                .await?;
             }
             Ok(action)
         };
@@ -1113,15 +1013,69 @@ impl Facts<'_> {
                     return Ok(self.handoff(handoff));
                 }
                 let gpt = policy::gpt(&authors);
-                if past.reviews.keys().any(|(sha, seat)| {
+                let mut excluded = Vec::new();
+                if gpt && let Some(bus) = self.bus {
+                    let check = async {
+                        let forge = forge::for_repo(gh, self.settings, &key.repo)?;
+                        let mut main = None;
+                        let turns = reviewers
+                            .requests(bus, pr, head, &author_seats, &forge, &mut main)
+                            .await?;
+                        excluded.clone_from(&turns.excluded);
+                        let Some(proof) = turns.clean.as_ref().filter(|_| !turns.blocked()) else {
+                            return Ok(turns.blocked());
+                        };
+                        let main = match main {
+                            Some(main) => main,
+                            None => forge.main_head(&key.repo).await?,
+                        };
+                        if Box::pin(turns.covered(&forge, &key.repo, &main, |_| false)).await? {
+                            return Ok(true);
+                        }
+                        // Off-main deltas wait only on this PR's live dependency.
+                        // A dropped or unrelated pull can still be open at the old SHA.
+                        let bases = proof
+                            .originals()
+                            .filter_map(|r| r.review_base.as_deref())
+                            .collect::<BTreeSet<_>>();
+                        if bases.is_empty() {
+                            return Ok(false);
+                        }
+                        let order = crate::gate::order::Preference::for_gate(
+                            bus,
+                            &key.repo,
+                            self.settings.train_allowed(&key.repo),
+                        )
+                        .await?;
+                        for base in bases {
+                            if base != head
+                                && self.pulls.iter().any(|p| {
+                                    p.number() != pr
+                                        && p.current_head(&key.repo, base)
+                                        && order.permits_predecessor(pr, head, p.number(), base)
+                                })
+                                && forge.is_ancestor(&key.repo, base, head).await?
+                            {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    };
+                    match Box::pin(check).await {
+                        Ok(true) => return Ok(Action::AlreadyRouted),
+                        Ok(false) => {}
+                        Err(e) if stop_round(&e) => return Err(e),
+                        Err(_) => return Ok(self.forward()),
+                    }
+                } else if past.reviews.keys().any(|(sha, seat)| {
                     sha == head
                         && (!gpt
-                            || (!author_seats.contains(seat.as_str()) && reviewers.first(seat)))
+                            || (!author_seats.contains(seat.as_str()) && reviewers.assigned(seat)))
                 }) {
                     return Ok(Action::AlreadyRouted);
                 }
                 if gpt {
-                    let neon = pick_for_tier(requirement, Some(Model::Neon), None).await?;
+                    let neon = pick_for_tier(requirement, Some(Model::Neon), &excluded).await?;
                     // A full prior reviewer requires a controller decision even
                     // when another model has room for a new first review.
                     if matches!(
@@ -1138,7 +1092,8 @@ impl Facts<'_> {
                         return Ok(attach_blocking_threads(neon, blocking_threads));
                     }
                 }
-                let action = pick_for_tier(requirement, gpt.then_some(Model::Sol), None).await?;
+                let action =
+                    pick_for_tier(requirement, gpt.then_some(Model::Sol), &excluded).await?;
                 attach_blocking_threads(action, blocking_threads)
             }
             Kind::Receipt => {
@@ -1159,103 +1114,53 @@ impl Facts<'_> {
                 }
                 match receipt.verdict {
                     Verdict::Clean if policy::gpt(&authors) => {
-                        let Some(model) =
-                            Model::receipt(receipt.family, &receipt.model).filter(|_| {
-                                crate::gate::land_check::Seats::from_hosts(&self.hosts)
-                                    .accepts_review(item, &receipt)
-                            })
-                        else {
-                            return Ok(self.forward());
-                        };
-                        // A delayed clean must not start another stage after findings.
                         let requested = (head.to_owned(), n.sender.clone());
-                        if !past.answered(&requested, past.reviews[&requested])
-                            || past.receipts[&requested].1 != Verdict::Clean
+                        let seq = state::review_sequence(item.seq, item.msg_id.as_deref());
+                        if author_seats.contains(n.sender.as_str())
+                            || seq <= past.reviews[&requested]
+                            || past.finding.is_some_and(|f| f >= seq)
                         {
                             return Ok(self.forward());
                         }
-                        let forge = forge::for_repo(gh, self.settings, &key.repo)?;
-                        let verified = if let Some(bus) = self.bus {
-                            Box::pin(policy::VerifiedReviews::read(
-                                bus,
-                                self.settings,
-                                &key.repo,
-                                pr,
-                                head,
-                                past.stages
-                                    .iter()
-                                    .filter(|(_, (m, _, v))| {
-                                        *m != Model::Sol && *v == Verdict::Clean
-                                    })
-                                    .map(|(&seq, (_, seat, _))| (seq, seat.as_str())),
-                            ))
-                            .await?
-                            .unwrap_or_default()
-                        } else {
-                            Default::default()
+                        let Some(bus) = self.bus else {
+                            return Ok(self.forward());
                         };
-                        let stage = match Box::pin(past.final_stage(
-                            &forge,
+                        let forge = forge::for_repo(gh, self.settings, &key.repo)?;
+                        let main = match forge.main_head(&key.repo).await {
+                            Ok(main) => main,
+                            Err(e) if stop_round(&e) => return Err(e),
+                            Err(_) if receipt.review_base.is_some() => {
+                                return Ok(Action::RetryDelta);
+                            }
+                            Err(_) => return Ok(self.forward()),
+                        };
+                        let verified = match Box::pin(policy::VerifiedReviews::read(
+                            bus,
+                            self.settings,
                             &key.repo,
-                            head,
-                            &reviewers,
-                            &author_seats,
-                            &verified,
+                            pr,
+                            (head, &main),
+                            [(seq, n.sender.as_str())].into_iter(),
                         ))
                         .await
                         {
-                            Ok(FinalStage::MissingSol) => return Ok(self.forward()),
-                            Ok(stage) => stage,
-                            Err(e) if stop_round(&e) => return Err(e),
-                            Err(_) => {
-                                tracing::warn!(
-                                    repo = key.repo,
-                                    pr,
-                                    head,
-                                    "cannot verify review delta ancestry"
-                                );
-                                return Ok(Action::RetryDelta);
-                            }
-                        };
-                        if model != Model::Sol {
-                            return Ok(if matches!(stage, FinalStage::Complete) {
-                                Action::Candidate { pr }
-                            } else {
-                                self.forward()
-                            });
-                        }
-                        if matches!(stage, FinalStage::Complete) {
-                            return Ok(Action::AlreadyRouted);
-                        }
-                        match policy::non_complex(&forge, self.settings, &key.repo, &tasks).await {
-                            Ok(true) => return Ok(Action::Candidate { pr }),
-                            Ok(false) => {}
+                            Ok(proof) => proof,
                             Err(e) if stop_round(&e) => return Err(e),
                             Err(_) => return Ok(self.forward()),
-                        }
-                        let FinalStage::Needed(allowed) = stage else {
-                            return Ok(Action::AlreadyRouted);
                         };
-                        let requirement = if self.capabilities.is_empty() {
-                            None
-                        } else {
-                            let task =
-                                forge::IssueRef::new(self.settings.full(&key.repo), pull.issue);
-                            match forge.tier_issue(&task).await {
-                                Ok(Some(issue)) if policy::bound_task(&task, &issue) => {
-                                    class::Requirement::parse(&issue.labels)
-                                }
-                                Err(e) if stop_round(&e) => return Err(e),
-                                _ => return Ok(self.forward()),
-                            }
-                        };
-                        if Self::escalation(pull, past).is_some() {
+                        if !verified.is_some_and(|v| v.matches(seq, &receipt)) {
                             return Ok(self.forward());
                         }
-                        match pick_for_tier(requirement, Some(Model::Astra), Some(allowed)).await? {
-                            review @ Action::Review { .. } => review,
-                            _ => self.forward(),
+                        if let Some(base) = &receipt.review_base {
+                            match crate::gate::stack::on_main(&forge, &key.repo, &main, base).await
+                            {
+                                Ok(true) => {}
+                                Ok(false) => return Ok(self.forward()),
+                                Err(e) if stop_round(&e) => return Err(e),
+                                Err(_) => return Ok(Action::RetryDelta),
+                            }
                         }
+                        Action::Candidate { pr }
                     }
                     Verdict::Clean => Action::Candidate { pr },
                     Verdict::Findings if !past.sent_back && !receipt.evidence.trim().is_empty() => {
@@ -1503,7 +1408,7 @@ impl Facts<'_> {
         Action::Review {
             pr: pull.number(),
             to: to.clone(),
-            stamp: Some(self.history.stamps.stamp(
+            stamp: Some(Box::new(self.history.stamps.stamp(
                 &TaskKey {
                     repo: pull.pr.row.repo.clone(),
                     issue: pull.number(),
@@ -1511,7 +1416,7 @@ impl Facts<'_> {
                 to,
                 &pull.pr.row.head,
                 &pull.pr.url,
-            )),
+            ))),
             url: pull.pr.url.clone(),
             retargets,
             first,
@@ -1548,7 +1453,7 @@ impl Facts<'_> {
                 Action::Review {
                     pr,
                     to: to.clone(),
-                    stamp: Some(stamp),
+                    stamp: Some(Box::new(stamp)),
                     url,
                     retargets: None,
                     first: None,
@@ -1744,7 +1649,7 @@ struct Checkpoint {
     /// Source sequence to PR number. Bodies stay in HGL_NOTES.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     waiting: BTreeMap<u64, u64>,
-    /// Sol receipts awaiting one more comparison after the next fresh page.
+    /// Delta receipts awaiting one more comparison after the next fresh page.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     delta_retry: BTreeSet<u64>,
     /// Source sequence to repository and PR number of a `ready` parked while its PR is
@@ -2906,20 +2811,15 @@ fn review_note(coord: &Seat, action: &Action, n: &Note, url: &str) -> Note {
             short(old)
         )
     });
-    let stage = if n.kind == Kind::Receipt {
-        "High-effort Astra final after a clean Sol review"
-    } else {
-        "Ready"
-    };
     let body = format!(
-        "[coord] Review: {repo}#{pr} at {}\n\n{stage} from {}.\n{url}\n{moved}{prior}",
+        "[coord] Review: {repo}#{pr} at {}\n\nReady from {}.\n{url}\n{moved}{prior}",
         short(head),
         n.sender,
     );
     let mut note = routed_note(coord, to, n, Kind::Review, *pr, body);
     // A receipt may use an owner-qualified repository. Review trees use the bare name.
     note.repo = Some(repo.rsplit('/').next().unwrap_or(repo).to_owned());
-    note.review.clone_from(stamp);
+    note.review = stamp.as_deref().cloned();
     note
 }
 
@@ -5205,20 +5105,34 @@ mod tests {
     mod live_tests {
         use super::*;
         #[tokio::test]
-        async fn shared_hub_skips_untrusted_first_and_pending_final_publishers() {
-            pending_reviewers(false).await;
+        async fn shared_hub_keeps_an_unpinned_pending_request() {
+            Box::pin(pending_reviewers(false)).await;
         }
 
         #[tokio::test]
-        async fn parked_neon_and_astra_requests_do_not_block_awake_replacements() {
-            pending_reviewers(true).await;
+        async fn parked_neon_requests_do_not_block_awake_replacements() {
+            Box::pin(pending_reviewers(true)).await;
         }
 
         async fn pending_reviewers(parked: bool) {
-            let Some(hub) = crate::live_tests::hub() else {
-                return;
+            use hgl_ai_install::{
+                nats::Auth,
+                users::{Registry, Role as HubRole},
             };
-            let bus = crate::live_tests::bus(&hub).await;
+            let mut users = Registry::default();
+            let admin = users.issue("admin", HubRole::Admin, false).unwrap();
+            let coord = users.issue("coord", HubRole::Coord, false).unwrap();
+            let worker = users.issue("review", HubRole::Seat, false).unwrap();
+            let hub = crate::live_tests::hub_with_auth(&Auth::Users(&users)).unwrap();
+            let connect = async |c: &str| {
+                Bus::connect_with(&hub.url, hgl_ai_bus::parse_credential(c).unwrap())
+                    .await
+                    .unwrap()
+            };
+            let bus = connect(&admin).await;
+            bus.provision().await.unwrap();
+            let router = connect(&coord).await;
+            let bridge = connect(&worker).await;
             let fx = Fixture::new(&["alpha"]);
             let head = "b".repeat(40);
             fx.api.set(|r| {
@@ -5227,12 +5141,13 @@ mod tests {
                 r.issue(980).labels.push(1);
             });
             let (mut s, mut infos) = (fx.s.clone(), Vec::new());
-            crate::testutil::pin_reviewer(&mut s, "alpha", "r4");
-            if parked {
-                for name in ["r2", "r3"] {
-                    crate::testutil::pin_reviewer(&mut s, "alpha", name);
-                }
-            }
+            let controller = s.controller.clone();
+            crate::live_tests::review_registry(
+                &hub,
+                &users,
+                &mut s,
+                &["r1", "r2", "r4", controller.as_str()],
+            );
             s.review_pools.insert(
                 "alpha".into(),
                 hgl_ai_config::ReviewPool {
@@ -5243,13 +5158,21 @@ mod tests {
                 },
             );
             let branch = "codex/q980-fix";
-            let mut f = facts(&mut s, &mut infos, &[(7, &head, branch)], &[(980, branch)]);
+            let base = "d".repeat(40);
+            let mut pulls = vec![(7, head.as_str(), branch)];
+            if parked {
+                pulls.push((8, base.as_str(), "codex/q981-prior"));
+            }
+            let mut f = facts(&mut s, &mut infos, &pulls, &[(980, branch)]);
             f.trees[0].families = vec![Family::Gpt];
+            f.hosts[0].host = "review".into();
             bus.tree_put(&f.trees[0]).await.unwrap();
             let seats = &mut f.hosts[0].seats;
             seats[0].family = Family::Gpt;
             seats[0].model = "gpt-6.2-sol".into();
             seats[1].runtime = hgl_ai_proto::Runtime::Agy;
+            seats[1].family = Family::Gemini;
+            seats[1].effort = None;
             seats[1].model = "gemini-4-neon".into();
             for name in ["r3", "r4"] {
                 let mut astra = seats[0].clone();
@@ -5271,42 +5194,310 @@ mod tests {
             bus.host_put(&f.hosts[0]).await.unwrap();
             let request = |seat: &str| {
                 let mut note = ready(7, &head);
-                note.sender = s.coord_seat.clone();
+                note.sender = s.controller.clone();
                 note.kind = Kind::Review;
                 note.recipient = Seat::new(seat).unwrap();
                 note
             };
-            bus.send(&request("r2")).await.unwrap();
-            let current = Facts::load(&bus, &s, &infos).await.unwrap();
+            let mut ask = request("r2");
+            crate::routing::stamp_review(&bus, &s, &mut ask)
+                .await
+                .unwrap();
+            bridge.send(&ask).await.unwrap();
+            let current = Facts::load(&router, &s, &infos).await.unwrap();
             let first = fx
                 .run(current.plan(&fx.gh, &ready(980, &head)))
                 .await
                 .unwrap();
-            assert!(
-                matches!(&first, Action::Review {to,..} if to.as_str()=="r1"),
-                "{first:?}"
-            );
-            bus.send(&request("r1")).await.unwrap();
-            let mut sol = ready(7, &head);
-            sol.kind = Kind::Receipt;
-            sol.sender = Seat::new("r1").unwrap();
-            sol.body = serde_json::json!({
-                "repo":"alpha","pr":7,"head":head,"main":"c".repeat(40),"family":"gpt",
-                "model":"gpt-6.2-sol","verdict":"clean","reviewer":"r1","evidence":"ok"
-            })
-            .to_string();
-            bus.send(&sol).await.unwrap();
-            bus.send(&request("r3")).await.unwrap();
-            let current = Facts::load(&bus, &s, &infos).await.unwrap();
-            let action = fx.run(current.plan(&fx.gh, &sol)).await.unwrap();
-            assert!(
-                matches!(&action, Action::Review {to,..} if to.as_str()=="r4"),
-                "{action:?}"
-            );
+            if parked {
+                assert!(
+                    matches!(&first, Action::Review {to,..} if to.as_str()=="r1"),
+                    "{first:?}"
+                );
+                // A direct original from r1 has no typed turn. Only a matching
+                // finding can prevent replacement, until a later clean answers it.
+                s.gates
+                    .entry("alpha".into())
+                    .or_default()
+                    .reviewer_keys
+                    .insert("r1".into(), bridge.nkey_public().unwrap());
+                let mut body =
+                    state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+                body.family = Family::Gpt;
+                body.model = "gpt-6.2-sol".into();
+                body.head.clone_from(&head);
+                body.main = "a".repeat(40);
+                fx.api.set(|r| {
+                    r.main = "c".repeat(40);
+                    r.commit(&"c".repeat(40), &body.main);
+                    r.commit(&"e".repeat(40), &body.main);
+                });
+                for (verdict, stamp, revision, delta, blocked) in [
+                    (Verdict::Findings, "gpt-6.3-astra", "a", None, false),
+                    (Verdict::Findings, "gpt-6.2-sol", "a", None, true),
+                    (Verdict::Clean, "gpt-6.2-sol", "e", None, true),
+                    (Verdict::Clean, "gpt-6.2-sol", "a", Some("e"), true),
+                    (Verdict::Clean, "gpt-6.2-sol", "a", None, false),
+                ] {
+                    body.main = revision.repeat(40);
+                    body.review_base = delta.map(|base| base.repeat(40));
+                    body.verdict = verdict;
+                    let mut reply = Note::new(
+                        body.reviewer.clone(),
+                        s.controller.clone(),
+                        Kind::Receipt,
+                        serde_json::to_string(&body).unwrap(),
+                    );
+                    reply.head = Some(head.clone());
+                    reply.receipt_identity = Some((Role::Reviewer, "gpt".into(), stamp.into()));
+                    bridge.send(&reply).await.unwrap();
+                    let facts = Facts::load(&router, &s, &infos).await.unwrap();
+                    let plan = fx
+                        .run(facts.plan(&fx.gh, &ready(980, &head)))
+                        .await
+                        .unwrap();
+                    if blocked {
+                        assert!(matches!(plan, Action::AlreadyRouted), "{plan:?}");
+                    } else {
+                        assert!(
+                            matches!(&plan, Action::Review {to,..} if to.as_str()=="r1"),
+                            "{plan:?}"
+                        );
+                    }
+                }
+                // The clean resolved the finding. Losing its live model should
+                // request renewal even at the same reviewed main.
+                let mut host = bus
+                    .hosts()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|h| h.host == "review")
+                    .unwrap();
+                host.seats[0].model = "gpt-6.3-sol".into();
+                bus.host_put(&host).await.unwrap();
+                s.gates.get_mut("alpha").unwrap().train = true;
+                let check = async |wait: bool| {
+                    let facts = Facts::load(&router, &s, &infos).await.unwrap();
+                    let plan = fx
+                        .run(facts.plan(&fx.gh, &ready(980, &head)))
+                        .await
+                        .unwrap();
+                    assert_eq!(matches!(plan, Action::AlreadyRouted), wait, "{plan:?}");
+                    assert_eq!(matches!(plan, Action::Review { .. }), !wait, "{plan:?}");
+                };
+                fx.api.set(|r| r.main.clone_from(&body.main));
+                check(false).await;
+
+                // The saved delta base remains open throughout these transitions.
+                // Only the live dependency or a landed base covers this pull.
+                body.model.clone_from(&host.seats[0].model);
+                body.review_base = Some(base.clone());
+                let mut delta = Note::new(
+                    body.reviewer.clone(),
+                    s.controller.clone(),
+                    Kind::Receipt,
+                    serde_json::to_string(&body).unwrap(),
+                );
+                delta.head = Some(head.clone());
+                delta.receipt_identity = Some((Role::Reviewer, "gpt".into(), body.model.clone()));
+                bridge.send(&delta).await.unwrap();
+                fx.api.set(|r| {
+                    r.pull(8, &base);
+                    r.commit(&head, &base);
+                });
+                check(true).await;
+                for (prior, wait) in [(8, true), (9, false)] {
+                    let admitted = serde_json::json!({"cars":[
+                        {"pr":prior, "head":base}, {"pr":7, "head":head}
+                    ], "left":[]});
+                    bus.state_put("train.alpha", &admitted.to_string())
+                        .await
+                        .unwrap();
+                    check(wait).await;
+                }
+                let dropped = serde_json::json!({"cars":[], "left":[{
+                    "pr":8, "why":"dropped", "dropped_head":base
+                }]});
+                bus.state_put("train.alpha", &dropped.to_string())
+                    .await
+                    .unwrap();
+                check(false).await;
+                fx.api.set(|r| r.commit(&head, &body.main));
+                check(false).await;
+                bus.state_put("train.alpha", r#"{"cars":[],"left":[]}"#)
+                    .await
+                    .unwrap();
+                check(false).await;
+                fx.api.set(|r| {
+                    r.main = "c".repeat(40);
+                    r.commit(&"c".repeat(40), &base);
+                });
+                check(true).await;
+            } else {
+                assert!(matches!(first, Action::AlreadyRouted), "{first:?}");
+                // A reviewer pin cannot authenticate the coordinator assignment.
+                let mut fallback = s.clone();
+                fallback.review_publishers = Default::default();
+                fallback
+                    .gates
+                    .entry("alpha".into())
+                    .or_default()
+                    .reviewer_keys
+                    .insert("r1".into(), bridge.nkey_public().unwrap());
+                let pool = Facts::load(&router, &fallback, &infos).await.unwrap();
+                let plan = fx.run(pool.plan(&fx.gh, &ready(980, &head))).await.unwrap();
+                assert!(!matches!(&plan, Action::Review { .. }), "{plan:?}");
+
+                let mut body =
+                    state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+                body.family = Family::Gemini;
+                body.model = "gemini-4-neon".into();
+                body.evidence = "Reviewed this revision".into();
+                body.head.clone_from(&head);
+                body.main = "a".repeat(40);
+                body.reviewer = ask.recipient.clone();
+                let mut reply = Note::new(
+                    body.reviewer.clone(),
+                    s.controller.clone(),
+                    Kind::Receipt,
+                    serde_json::to_string(&body).unwrap(),
+                );
+                reply.repo = ask.repo.clone();
+                reply.issue = 7;
+                reply.head = Some(head.clone());
+                reply.receipt_identity =
+                    Some((Role::Reviewer, "gemini".into(), body.model.clone()));
+                let mut finding = body.clone();
+                finding.verdict = Verdict::Findings;
+                let mut objection = reply.clone();
+                objection.body = serde_json::to_string(&finding).unwrap();
+                bridge.send(&objection).await.unwrap();
+                let facts = Facts::load(&router, &s, &infos).await.unwrap();
+                let action = fx
+                    .run(facts.plan(&fx.gh, &ready(980, &head)))
+                    .await
+                    .unwrap();
+                assert!(!matches!(action, Action::Review { .. }));
+                bridge.send(&reply).await.unwrap();
+                // An architect sign-off excludes the signer's family from
+                // both current coverage and the replacement pool.
+                let mut protected = s.clone();
+                protected.gates.entry("alpha".into()).or_default().owner_bar = true;
+                let mut host = bus.hosts().await.unwrap().pop().unwrap();
+                let mut architect = host.seats[1].clone();
+                architect.seat = Seat::new("arch").unwrap();
+                architect.role = Role::Architect;
+                let mut signoff = body.clone();
+                signoff.reviewer = architect.seat.clone();
+                signoff.kind = hgl_ai_proto::ReceiptKind::Signoff;
+                host.seats.push(architect);
+                bus.host_put(&host).await.unwrap();
+                let mut notice = reply.clone();
+                notice.sender = signoff.reviewer.clone();
+                notice.receipt_identity = None;
+                notice.body = serde_json::to_string(&signoff).unwrap();
+                bridge.send(&notice).await.unwrap();
+                fx.api.set(|r| {
+                    r.main.clone_from(&body.main);
+                    r.commit(&"c".repeat(40), &body.main);
+                });
+                let pool = Facts::load(&router, &protected, &infos).await.unwrap();
+                let plan = fx.run(pool.plan(&fx.gh, &ready(980, &head))).await.unwrap();
+                assert!(
+                    matches!(&plan, Action::Review {to,..} if to.as_str()=="r1"),
+                    "{plan:?}"
+                );
+                // With the signer already in force the same answer completes
+                // the turn but cannot clear the new finding. A repeated
+                // sign-off must not move the original exclusion forward.
+                finding.evidence.push_str(" after sign-off");
+                objection.body = serde_json::to_string(&finding).unwrap();
+                bridge.send(&objection).await.unwrap();
+                body.evidence.push_str(" after sign-off");
+                reply.body = serde_json::to_string(&body).unwrap();
+                bridge.send(&reply).await.unwrap();
+                bridge
+                    .send_with_id(&notice, "repeat-signoff")
+                    .await
+                    .unwrap();
+                let pool = Facts::load(&router, &protected, &infos).await.unwrap();
+                let plan = fx.run(pool.plan(&fx.gh, &ready(980, &head))).await.unwrap();
+                assert!(matches!(plan, Action::AlreadyRouted), "{plan:?}");
+                for (main, renew) in [("a", false), ("c", true)] {
+                    fx.api.set(|r| r.main = main.repeat(40));
+                    let facts = Facts::load(&router, &s, &infos).await.unwrap();
+                    let plan = fx
+                        .run(facts.plan(&fx.gh, &ready(980, &head)))
+                        .await
+                        .unwrap();
+                    assert_eq!(matches!(plan, Action::Review { .. }), renew, "{plan:?}");
+                    assert_eq!(matches!(plan, Action::AlreadyRouted), !renew, "{plan:?}");
+                }
+                // Keep the original reviewer on its registered, sleeping host.
+                // Only the independently pinned replacement can take new work.
+                let mut sleeping = bus.hosts().await.unwrap().pop().unwrap();
+                let mut awake = sleeping.clone();
+                awake.host = "replacement".into();
+                awake.seats = vec![sleeping.seats.remove(0)];
+                sleeping.power = hgl_ai_proto::Power::Sleeping {
+                    since: 1,
+                    grace_until: 3,
+                };
+                bus.host_put(&sleeping).await.unwrap();
+                bus.host_put(&awake).await.unwrap();
+                fallback.review_publishers = s.review_publishers.clone();
+                let source = ready(980, &head);
+                for (main, renew) in [("a", false), ("c", true)] {
+                    fx.api.set(|r| r.main = main.repeat(40));
+                    let facts = Facts::load(&router, &fallback, &infos).await.unwrap();
+                    let plan = fx.run(facts.plan(&fx.gh, &source)).await.unwrap();
+                    if !renew {
+                        assert!(matches!(plan, Action::AlreadyRouted), "{plan:?}");
+                        // Reassign the same seat. The old proof expires but its
+                        // resolution survives, so Ready can choose an awake seat.
+                        ask.body.push_str(" Renew the same head.");
+                        bridge.send(&ask).await.unwrap();
+                        let reassigned = Facts::load(&router, &fallback, &infos).await.unwrap();
+                        let action = fx.run(reassigned.plan(&fx.gh, &source)).await.unwrap();
+                        assert!(
+                            matches!(&action, Action::Review {to,..} if to.as_str()=="r1"),
+                            "{action:?}"
+                        );
+                        continue;
+                    }
+                    assert!(
+                        matches!(&plan, Action::Review {to,..} if to.as_str()=="r1"),
+                        "{plan:?}"
+                    );
+                    let note = review_note(&fallback.coord_seat, &plan, &source, "");
+                    let seq = bridge.send(&source).await.unwrap().seq;
+                    let sent = router
+                        .send_routed_by(
+                            &fallback.coord_seat,
+                            &StreamNote::new(seq, source.clone()),
+                            &note,
+                            &routed_id(seq),
+                        )
+                        .await
+                        .unwrap();
+                    let key = router.nkey_public().unwrap();
+                    assert_eq!(bus.signed_note(sent.seq, &[key]).await.unwrap(), Some(note));
+                }
+            }
         }
 
         #[tokio::test]
         async fn failed_delta_comparisons_leave_the_inbox_and_retry_once() {
+            Box::pin(receipt_read_failure("commits")).await;
+        }
+
+        #[tokio::test]
+        async fn unreadable_main_does_not_block_later_notes() {
+            Box::pin(receipt_read_failure("branches/main")).await;
+        }
+
+        async fn receipt_read_failure(endpoint: &str) {
             use crate::forge::http::{Method, Reply};
             use crate::testutil::forgejo::Hook;
             use hgl_ai_install::{
@@ -5325,6 +5516,7 @@ mod tests {
             let fx = Fixture::new(&["alpha"]);
             let head = "b".repeat(40);
             let mut s = fx.s.clone();
+            crate::live_tests::authorize_review_hub(&h, &bus, &mut s);
             s.gates
                 .entry("alpha".into())
                 .or_default()
@@ -5338,6 +5530,7 @@ mod tests {
                 &[(980, "codex/q980-fix")],
             );
             f.trees[0].families = vec![Family::Gpt];
+            f.hosts[0].host = "review".into();
             bus.tree_put(&f.trees[0]).await.unwrap();
             for (seat, model) in f.hosts[0]
                 .seats
@@ -5353,7 +5546,6 @@ mod tests {
             request.kind = Kind::Review;
             request.sender = s.controller.clone();
             request.recipient = Seat::new("r2").unwrap();
-            bus.send(&request).await.unwrap();
             let receipt = |reviewer: &str, model: &str, base: Option<String>| {
                 let mut note = ready(7, &head);
                 note.kind = Kind::Receipt;
@@ -5373,16 +5565,28 @@ mod tests {
                 .to_string();
                 note
             };
-            let sol = receipt("r2", "gpt-6.2-sol", None);
+            crate::routing::stamp_review(&bus, &s, &mut request)
+                .await
+                .unwrap();
+            request.review.as_mut().unwrap().review_base = Some("d".repeat(40));
+            let assignment = bus.send(&request).await.unwrap().seq;
+            let mut sol = receipt("r2", "gpt-6.2-sol", Some("d".repeat(40)));
+            sol.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+                owner_approval: None,
+                stream: Some(bus.notes_tail().await.unwrap().0),
+                request: assignment,
+                main: "a".repeat(40),
+                base: "origin/main".into(),
+            }));
             let seq = bus.send(&sol).await.unwrap().seq;
             bus.send(&receipt("r1", "gpt-6.3-astra", Some("d".repeat(40))))
                 .await
                 .unwrap();
             let later = bus.send(&ready(981, &head)).await.unwrap().seq;
             for n in [1, 2] {
-                // The ancestry endpoint omits its required total count.
+                // Invalid branch response or ancestry without a total count.
                 fx.api
-                    .on(Method::Get, "commits", n, Hook::Fail(Reply::new(200, "[]")));
+                    .on(Method::Get, endpoint, n, Hook::Fail(Reply::new(200, "[]")));
             }
             let run = || fx.run(round(&fx.gh, &s, &bus, &infos));
             run().await.unwrap();
@@ -5411,12 +5615,38 @@ mod tests {
                     .is_some()
             );
 
-            // A later full pair covers the head without touching the broken comparison.
-            let again = bus.send_with_id(&sol, "fresh-sol").await.unwrap().seq;
+            // A full clean on complex work needs no extra request.
+            let main = "a".repeat(40);
+            fx.api.set(|r| r.main = main);
+            let mut full = receipt("r2", "gpt-6.2-sol", None);
+            crate::live_tests::assign_review(&bus, &s, &mut full).await;
+            let again = bus.send(&full).await.unwrap().seq;
             assert!(again > later);
-            bus.send(&receipt("r1", "gpt-6.3-astra", None))
+            let source = bus
+                .read_page(&s.review_inboxes(), again, 1)
                 .await
-                .unwrap();
+                .unwrap()
+                .0
+                .remove(0);
+            let mut changed = s.clone();
+            changed
+                .review_pools
+                .get_mut("alpha")
+                .unwrap()
+                .seats
+                .reverse();
+            if endpoint == "branches/main" {
+                fx.api
+                    .on(Method::Get, endpoint, 3, Hook::Fail(Reply::new(200, "[]")));
+                let current = Facts::load(&bus, &s, &infos).await.unwrap();
+                let plan = fx.run(current.plan_item(&fx.gh, &source)).await.unwrap();
+                assert!(matches!(plan, Action::Forward { .. }), "{plan:?}");
+            }
+            for settings in [&s, &changed] {
+                let current = Facts::load(&bus, settings, &infos).await.unwrap();
+                let plan = fx.run(current.plan_item(&fx.gh, &source)).await.unwrap();
+                assert!(matches!(plan, Action::Candidate { pr: 7 }), "{plan:?}");
+            }
             run().await.unwrap();
             assert_eq!(
                 fx.api
@@ -5424,7 +5654,7 @@ mod tests {
                     .iter()
                     .filter(|c| c.path.ends_with("/commits"))
                     .count(),
-                2
+                if endpoint == "commits" { 2 } else { 0 }
             );
             assert!(
                 bus.retained_note(None, again + 1, &routed_id(again))
@@ -5459,120 +5689,6 @@ mod tests {
             );
             source.kind = Kind::Receipt;
             assert_eq!(screen_review(&bus, &source, &action).await.unwrap(), None);
-        }
-    }
-
-    #[tokio::test]
-    async fn a_final_needs_a_landed_sol_round_and_a_distinct_seat() {
-        use crate::forge::http::{Method, Reply};
-        use crate::testutil::forgejo::Hook;
-        let head = "b".repeat(40);
-        let off_main = "a".repeat(40);
-        let fx = Fixture::new(&["alpha"]);
-        fx.api.set(|r| {
-            r.main = "c".repeat(40);
-            r.pull(7, &head);
-            r.change_file(7, "code", "", &"added\n".repeat(41));
-            r.commit(&off_main, &r.main.clone());
-            r.issue(980);
-        });
-        let (mut s, mut infos) = (fx.s.clone(), Vec::new());
-        crate::testutil::pin_reviewer(&mut s, "alpha", "r2");
-        let mut f = facts(
-            &mut s,
-            &mut infos,
-            &[(7, &head, "codex/q980-fix")],
-            &[(980, "codex/q980-fix")],
-        );
-        f.trees[0].families = vec![Family::Gpt];
-        for seat in &mut f.hosts[0].seats {
-            seat.family = Family::Gpt;
-            seat.effort = Some("high".into());
-            seat.model = if seat.seat.as_str() == "r1" {
-                "gpt-6.2-sol"
-            } else {
-                "gpt-6.3-astra"
-            }
-            .into();
-        }
-        let mut sol = ready(7, &head);
-        sol.kind = Kind::Receipt;
-        sol.sender = Seat::new("r1").unwrap();
-        sol.recipient = f.settings.coord_seat.clone();
-        sol.receipt_identity = Some((Role::Reviewer, "gpt".into(), "gpt-6.2-sol".into()));
-        sol.body = serde_json::json!({
-            "repo":"alpha","pr":7,"head":head,"main":"c".repeat(40),"family":"gpt",
-            "model":"gpt-6.2-sol","verdict":"clean","reviewer":"r1",
-            "evidence":"ok","limitations":"none"
-        })
-        .to_string();
-        let key = sol.task().unwrap();
-        let past = f.history.pulls.entry(key.clone()).or_default();
-        past.reviews.insert((head.clone(), sol.sender.clone()), 1);
-        past.receipts
-            .insert((head.clone(), sol.sender.clone()), (2, Verdict::Clean));
-        past.stages
-            .insert(2, (Model::Sol, sol.sender.clone(), Verdict::Clean));
-        past.delta_bases.insert(2, off_main);
-        assert!(matches!(
-            fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
-            Action::Forward { .. }
-        ));
-        let past = f.history.pulls.get_mut(&key).unwrap();
-        past.delta_bases.clear();
-        past.stages
-            .insert(3, (Model::Sol, Seat::new("r3").unwrap(), Verdict::Findings));
-        assert!(matches!(
-            fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
-            Action::Forward { .. }
-        ));
-        f.history.pulls.get_mut(&key).unwrap().stages.remove(&3);
-        let action = fx.run(f.plan(&fx.gh, &sol)).await.unwrap();
-        assert!(
-            matches!(&action, Action::Review {to,..} if to.as_str()=="r2"),
-            "{action:?}"
-        );
-        let other = f.hosts[0].seats.pop().unwrap();
-        assert!(matches!(
-            fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
-            Action::Forward { .. }
-        ));
-        f.hosts[0].seats.push(other);
-        f.capabilities.push(Capability {
-            v: hgl_ai_proto::CAP_VERSION,
-            seat: sol.sender.clone(),
-            role: Role::Reviewer,
-            complexity: None,
-            risk: None,
-            family: None,
-        });
-        // With both seats available, a capability read failure
-        // hands this PR to the controller, leaving the next input routable.
-        {
-            let (path, offset) = ("issues/980", 2);
-            let reads = fx
-                .api
-                .calls()
-                .iter()
-                .filter(|c| c.path.ends_with(path))
-                .count();
-            fx.api.on(
-                Method::Get,
-                path,
-                reads + offset,
-                Hook::Fail(Reply::new(200, "{}")),
-            );
-            assert!(
-                matches!(
-                    fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
-                    Action::Forward { .. }
-                ),
-                "{path}"
-            );
-            assert!(matches!(
-                fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
-                Action::Review { .. }
-            ));
         }
     }
 
@@ -5615,7 +5731,7 @@ mod tests {
         let pinned = f.settings;
         f.settings = &unpinned;
         let fallback = fx.run(f.plan(&fx.gh, &n)).await.unwrap();
-        assert!(matches!(fallback, Action::Review {to,..} if to.as_str()=="r1"));
+        assert!(matches!(fallback, Action::Review {to,..} if to.as_str()=="r2"));
         f.settings = pinned;
         let action = fx.run(f.plan(&fx.gh, &n)).await.unwrap();
         let request = review_note(&f.settings.coord_seat, &action, &n, "");
@@ -5632,226 +5748,7 @@ mod tests {
         ));
         f.settings = &unpinned;
         let fallback = fx.run(f.plan(&fx.gh, &n)).await.unwrap();
-        assert!(matches!(fallback, Action::Review {to,..} if to.as_str()=="r1"));
-    }
-
-    #[tokio::test]
-    async fn gpt_ready_and_sol_receipt_route_the_two_stages_once() {
-        let head = "b".repeat(40);
-        for (label, lines, simple) in [
-            ("standard", 41, true),
-            ("complex", 1, false),
-            ("simple", 41, true),
-        ] {
-            let fx = Fixture::new(&["alpha"]);
-            fx.api.set(|r| {
-                r.main = "c".repeat(40);
-                r.pull(7, &head);
-                r.change_file(7, "code", "", "added\n".repeat(lines).as_str());
-                r.issue(980);
-                {
-                    r.labels.insert(1, format!("complexity:{label}"));
-                    r.issue(980).labels.push(1);
-                }
-            });
-            let (mut s, mut infos) = (fx.s.clone(), Vec::new());
-            crate::testutil::pin_reviewer(&mut s, "alpha", "r1");
-            let mut f = facts(
-                &mut s,
-                &mut infos,
-                &[(7, &head, "codex/q980-fix")],
-                &[(980, "codex/q980-fix")],
-            );
-            f.trees[0].families = vec![Family::Gpt];
-            for (seat, model) in f.hosts[0]
-                .seats
-                .iter_mut()
-                .zip(["gpt-6.3-astra", "gpt-6.2-sol"])
-            {
-                seat.family = Family::Gpt;
-                seat.effort = Some("high".into());
-                seat.model = model.into();
-            }
-            let n = ready(980, &head);
-            let action = fx.run(f.plan(&fx.gh, &n)).await.unwrap();
-            let ask = review_note(&f.settings.coord_seat, &action, &n, "");
-            assert_eq!(ask.recipient.as_str(), "r2");
-            f.history.record(
-                StreamNote::new(1, ask),
-                None,
-                &f.pulls,
-                f.settings,
-                &f.hosts,
-            );
-            let body = serde_json::json!({
-                "repo": "alpha", "pr": 7, "head": head, "main": "c".repeat(40), "family": "gpt",
-                "model": "gpt-6.2-sol", "verdict": "clean", "reviewer": "r2",
-                "evidence": "ok", "limitations": "none"
-            });
-            let mut sol = Note::new(
-                Seat::new("r2").unwrap(),
-                f.settings.coord_seat.clone(),
-                Kind::Receipt,
-                body.to_string(),
-            );
-            sol.issue = 7;
-            sol.repo = n.repo.clone();
-            sol.head = n.head.clone();
-            f.history.record(
-                StreamNote::new(2, sol.clone()),
-                None,
-                &f.pulls,
-                f.settings,
-                &f.hosts,
-            );
-            let mut mismatch = sol.clone();
-            mismatch.body = mismatch.body.replace("gpt-6.2-sol", "gpt-6.3-astra");
-            assert!(matches!(
-                fx.run(f.plan(&fx.gh, &mismatch)).await.unwrap(),
-                Action::Forward { .. }
-            ));
-            let pinned = f.settings;
-            let mut unpinned = pinned.clone();
-            unpinned
-                .gates
-                .get_mut("alpha")
-                .unwrap()
-                .reviewer_keys
-                .clear();
-            if !simple {
-                f.settings = &unpinned;
-                assert!(matches!(
-                    fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
-                    Action::Forward { .. }
-                ));
-                f.settings = pinned;
-            }
-            let action = fx.run(f.plan(&fx.gh, &sol)).await.unwrap();
-            if simple {
-                assert!(matches!(action, Action::Candidate { pr: 7 }), "{action:?}");
-            } else {
-                assert!(
-                    matches!(&action, Action::Review { to, .. } if to.as_str() == "r1"),
-                    "{action:?}"
-                );
-                let ask = review_note(&f.settings.coord_seat, &action, &sol, "");
-                assert!(ask.body.contains("Astra final"));
-                f.history.record(
-                    StreamNote::new(3, ask),
-                    None,
-                    &f.pulls,
-                    f.settings,
-                    &f.hosts,
-                );
-                assert!(matches!(
-                    fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
-                    Action::AlreadyRouted
-                ));
-                // A pending request loses authority when its publisher is removed.
-                f.settings = &unpinned;
-                assert!(matches!(
-                    fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
-                    Action::Forward { .. }
-                ));
-                f.settings = pinned;
-                let mut final_clean = sol.clone();
-                final_clean.sender = Seat::new("r1").unwrap();
-                final_clean.body = sol
-                    .body
-                    .replace("r2", "r1")
-                    .replace("gpt-6.2-sol", "gpt-6.3-astra");
-                let mut finding = sol.clone();
-                finding.body = sol.body.replace("clean", "findings");
-                let mut fresh = sol.clone();
-                fresh.body = sol.body.replace("ok", "fixed");
-                // Pending work is preserved. An unsigned reply cannot satisfy the final.
-                for (seq, evidence) in [(4, "additional"), (6, "confirmed")] {
-                    if seq == 6 {
-                        f.history.record(
-                            StreamNote::new(5, final_clean.clone()),
-                            None,
-                            &f.pulls,
-                            f.settings,
-                            &f.hosts,
-                        );
-                    }
-                    let mut repeated = sol.clone();
-                    repeated.body = sol.body.replace("ok", evidence);
-                    f.history.record(
-                        StreamNote::new(seq, repeated.clone()),
-                        None,
-                        &f.pulls,
-                        f.settings,
-                        &f.hosts,
-                    );
-                    let action = fx.run(f.plan(&fx.gh, &repeated)).await.unwrap();
-                    if seq == 4 {
-                        assert!(matches!(action, Action::AlreadyRouted));
-                    } else {
-                        assert!(matches!(action, Action::Review { .. }));
-                    }
-                }
-                for (seq, note) in [(7, finding), (8, fresh.clone())] {
-                    f.history.record(
-                        StreamNote::new(seq, note),
-                        None,
-                        &f.pulls,
-                        f.settings,
-                        &f.hosts,
-                    );
-                }
-                // Neither an unlanded delta nor a receipt outside both gate
-                // inboxes completes this new round, even before we route Sol.
-                let mut delta = final_clean.clone();
-                let mut payload: serde_json::Value = serde_json::from_str(&delta.body).unwrap();
-                let predecessor = "a".repeat(40);
-                fx.api.set(|r| r.commit(&predecessor, &r.main.clone()));
-                payload["review_base"] = predecessor.into();
-                delta.body = payload.to_string();
-                let mut elsewhere = final_clean.clone();
-                elsewhere.body = elsewhere.body.replace("ok", "outside");
-                elsewhere.recipient = Seat::new("w3").unwrap();
-                for (seq, note) in [(9, delta), (10, elsewhere)] {
-                    f.history.record(
-                        StreamNote::new(seq, note),
-                        None,
-                        &f.pulls,
-                        f.settings,
-                        &f.hosts,
-                    );
-                }
-                let action = fx.run(f.plan(&fx.gh, &fresh)).await.unwrap();
-                assert!(
-                    matches!(&action, Action::Review { to, .. } if to.as_str() == "r1"),
-                    "{action:?}"
-                );
-                let ask = review_note(&f.settings.coord_seat, &action, &fresh, "");
-                f.history.record(
-                    StreamNote::new(11, ask),
-                    None,
-                    &f.pulls,
-                    f.settings,
-                    &f.hosts,
-                );
-                assert!(matches!(
-                    fx.run(f.plan(&fx.gh, &fresh)).await.unwrap(),
-                    Action::AlreadyRouted
-                ));
-                payload["review_base"] = "c".repeat(40).into();
-                final_clean.body = payload.to_string();
-                f.history.record(
-                    StreamNote::new(12, final_clean),
-                    None,
-                    &f.pulls,
-                    f.settings,
-                    &f.hosts,
-                );
-                assert!(matches!(
-                    fx.run(f.plan(&fx.gh, &fresh)).await.unwrap(),
-                    Action::Review { .. }
-                ));
-            }
-        }
+        assert!(matches!(fallback, Action::AlreadyRouted));
     }
 
     #[tokio::test]
@@ -6704,8 +6601,8 @@ mod tests {
                 repo: "alpha".into(),
                 issue: 7,
             };
-            let plan = |stamp: Option<hgl_ai_proto::ReviewStamp>| match stamp {
-                Some(stamp) => stamp,
+            let plan = |stamp: Option<Box<hgl_ai_proto::ReviewStamp>>| match stamp {
+                Some(stamp) => *stamp,
                 None => panic!("the request has no stamp"),
             };
             // Nobody has reviewed: round 1, nothing earlier.

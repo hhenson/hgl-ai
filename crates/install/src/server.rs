@@ -1288,6 +1288,11 @@ pub async fn user_apply(sys: &dyn System, hub: &impl Hub, handoff: Option<&str>)
             );
         }
     }
+    if applied != UsersApplied::NotApplied {
+        // A no-change apply also bootstraps a newly enabled view and
+        // repairs an interrupted publication under the same registry lock.
+        reg.refresh_review_view(sys, &data_dir)?;
+    }
     if n > 0 && applied != UsersApplied::NotApplied {
         sys.say(&format!("finished {n} pending hub-user removal(s)"));
     }
@@ -2628,6 +2633,30 @@ mod tests {
             Some(new.clone())
         );
         assert!(served(&f, &new) && !served(&f, &old));
+    }
+
+    #[tokio::test]
+    async fn no_change_apply_bootstraps_and_repairs_the_public_review_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = fake(dir.path(), Os::Linux);
+        let hub = FakeHub::up();
+        install(&f, &hub, &ServerOpts::default()).await.unwrap();
+        user_add(&f, &hub, "a", Role::Seat, None, false)
+            .await
+            .unwrap();
+        let key = key_of(&f, "a");
+        let readers = f.env.home.join(".local/share/hgl-ai/review-authority");
+        f.mkdir(&readers).unwrap();
+        for _ in 0..2 {
+            assert!(Registry::load(&f, &readers).unwrap().users.is_empty());
+            user_apply(&f, &hub, None).await.unwrap();
+            assert_eq!(
+                Registry::load(&f, &readers).unwrap().get("a").unwrap().nkey,
+                key
+            );
+            f.write(&users::registry_path(&readers), b"user = []\n", 0o644)
+                .unwrap();
+        }
     }
 
     /// hgl-ai#1624: every registry writer holds one lock from the load through the hub

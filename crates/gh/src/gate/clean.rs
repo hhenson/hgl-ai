@@ -41,7 +41,7 @@ impl<'a> Reviews<'a> {
 
     pub(crate) async fn clean(
         &self,
-        forge: &impl crate::forge::Forge,
+        _forge: &impl crate::forge::Forge,
         git: &Path,
         main: &str,
         pr: &Pr,
@@ -58,16 +58,14 @@ impl<'a> Reviews<'a> {
                 pr.number
             )));
         }
-        let simple = super::policy::gpt(&authors.families)
-            && super::policy::non_complex(forge, self.settings, self.repo, &authors.tasks).await?;
-        let rule = super::policy::Rule::for_authors(&authors.families, simple);
+        let rule = super::policy::Rule::for_authors(&authors.families);
         let verified = if super::policy::gpt(&authors.families) {
             super::policy::VerifiedReviews::read(
                 self.bus,
                 self.settings,
                 self.repo,
                 pr.number,
-                &pr.head,
+                (&pr.head, main),
                 ev.clean_at_head(&pr.head),
             )
             .await?

@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::{Family, ReceiptKind, Verdict};
 
 use super::{Facts, SeenReceipt, carry, moved_in, read_receipts, unresolved_threads};
-use crate::forge::{Forge, LandingTarget};
+use crate::forge::{Forge, LandingTarget, PullReview};
 use crate::{GateRules, Result, Settings, merge, state};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +29,200 @@ impl Signoff {
     }
 }
 
+pub(super) async fn files(
+    forge: &impl Forge,
+    s: &Settings,
+    repo: &str,
+    main: &str,
+    head: &str,
+) -> Result<Vec<crate::forge::ChangedPath>> {
+    let auth = crate::forge::fetch_auth(forge.git_read_token(), s, repo)?;
+    read_changes(&s.clone_url_for(repo), main, head, auth.git_read()).await
+}
+
+/// Observe the live decision on each side of receipt publication. A later Forgejo read
+/// cannot distinguish silent supersession from a deleted rejection.
+pub async fn receipt_owner_approval(
+    forge: &impl Forge,
+    s: &Settings,
+    note: &hgl_ai_proto::Note,
+) -> Option<(u64, i64)> {
+    let repo = note.repo.as_deref()?;
+    let receipt = state::bound_receipt(s.owner_for(repo), note, false)?;
+    if receipt.kind != ReceiptKind::Review
+        || receipt.verdict != Verdict::Clean
+        || note.receipt_checkout.as_ref()?.main != receipt.main
+        || !s.gate_rules(repo).owner_bar
+        || s.github_serves(repo)
+    {
+        return None;
+    }
+    let target = LandingTarget::new(s, repo, receipt.pr, &receipt.head).ok()?;
+    let review = forge.latest_owner_review(&target).await.ok()??;
+    merge::approved(&review, &target).then_some((review.id, review.updated_at?))
+}
+
+#[derive(Default)]
+pub(super) struct ReviewExclusions {
+    pub current: Vec<Family>,
+    pub ineligible: BTreeSet<u64>,
+}
+
+pub(super) struct Answer<'a> {
+    pub seq: u64,
+    pub owner_approval: Option<u64>,
+    pub family: Family,
+    pub main: &'a str,
+    pub published_at: Option<i64>,
+}
+
+// Forge timestamps may have only second precision. An ambiguous timestamp
+// cannot establish that approval displaced a carried sign-off in time.
+fn approved_before(
+    reviews: &[PullReview],
+    target: &LandingTarget,
+    published_at: Option<i64>,
+    observed: Option<u64>,
+) -> bool {
+    let Some(cutoff) = published_at else {
+        return false;
+    };
+    // Review IDs can be allocated when a draft opens. Order historical
+    // decisions by publication, independently of the current gate's order.
+    let mut approved = None;
+    let mut blocked = None;
+    for review in reviews {
+        let published = review.publication_second();
+        if merge::approved_at(review, target, cutoff, observed) {
+            // A repeat with uncertain timing cannot invalidate a proven approval.
+            approved = approved.max(published.filter(|at| *at < cutoff));
+        } else {
+            let Some(at) = published else {
+                return false;
+            };
+            if at <= cutoff {
+                blocked = blocked.max(Some(at));
+            }
+        }
+    }
+    approved > blocked
+}
+
+/// GPT routing uses the same path requirement and exact or carried signers
+/// as the landing gate. Missing approval remains a separate landing check.
+pub(super) async fn review_exclusions<'a>(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    (number, head): (u64, &str),
+    main: &'a str,
+    answers: impl Iterator<Item = Answer<'a>> + Send,
+) -> Result<ReviewExclusions> {
+    let rules = s.gate_rules(repo);
+    let pr = forge.fetch_pr(repo, number).await?;
+    if pr.head != head {
+        return Err(crate::Error::Invalid(
+            "head moved while reading review exclusions".into(),
+        ));
+    }
+    let signoffs = read_signoffs(bus, s, repo, number).await?;
+    let mut result = ReviewExclusions::default();
+    if signoffs.is_empty() {
+        return Ok(result);
+    }
+    let mut facts = Facts {
+        pr,
+        ..Facts::default()
+    };
+    let mut owners = None;
+    let mut required = BTreeMap::new();
+    let mut carried = BTreeMap::new();
+    // Current coverage and each historical resolution have different cutoffs
+    // on two independent records. Reuse Git proofs only at the same main
+    // and prefix of architect sign-offs.
+    for answer in std::iter::once(None).chain(answers.map(Some)) {
+        let (tip, end) = match &answer {
+            None => (main, signoffs.len()),
+            Some(a) => (a.main, signoffs.partition_point(|r| r.source_seq < a.seq)),
+        };
+        let prefix = &signoffs[..end];
+        if end == 0
+            || answer
+                .as_ref()
+                .is_some_and(|a| !prefix.iter().any(|r| r.receipt.family == a.family))
+        {
+            continue;
+        }
+        if !rules.signoff_paths.is_empty() {
+            if let Entry::Vacant(entry) = required.entry(tip) {
+                let changes = Box::pin(files(forge, s, repo, tip, head)).await;
+                entry.insert(
+                    needed(
+                        true,
+                        &rules.signoff_paths,
+                        changes.as_deref().map_err(|_| "unreadable"),
+                    )
+                    .required(),
+                );
+            }
+            if !required[tip] {
+                continue;
+            }
+        }
+        let exact = signers_at(prefix, head);
+        let decision = if !exact.is_empty() {
+            Signoff::Architect(exact)
+        } else {
+            let target = LandingTarget::new(s, repo, number, head)?;
+            let reviews = match &mut owners {
+                Some(reviews) => reviews,
+                None => owners.insert(forge.owner_reviews(&target, true).await?),
+            };
+            let approved = match &answer {
+                None => reviews.first().is_some_and(|r| merge::approved(r, &target)),
+                Some(a) => approved_before(reviews, &target, a.published_at, a.owner_approval),
+            };
+            if approved {
+                continue;
+            }
+            if let Entry::Vacant(entry) = carried.entry((tip, end)) {
+                facts.main = Some(tip.to_owned());
+                entry
+                    .insert(Box::pin(carry_signoff(forge, s, repo, &facts, &rules, prefix)).await?);
+            }
+            carried[&(tip, end)].clone()
+        };
+        match (answer, decision) {
+            (None, Signoff::Architect(signers)) => result.current.extend(signers),
+            (Some(a), Signoff::Architect(signers)) if signers.contains(&a.family) => {
+                result.ineligible.insert(a.seq);
+            }
+            (Some(a), Signoff::Unverified(_)) => {
+                result.ineligible.insert(a.seq);
+            }
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
+async fn read_signoffs(
+    bus: &Bus,
+    s: &Settings,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<SeenReceipt>> {
+    let hosts = bus.hosts().await?;
+    read_receipts(bus, s, |_, r| {
+        r.kind == ReceiptKind::Signoff
+            && r.repo == repo
+            && r.pr == number
+            && state::architect_family_matches(&hosts, r)
+    })
+    .await
+}
+
 pub(super) async fn check<F: Forge>(
     forge: &F,
     s: &Settings,
@@ -37,19 +231,11 @@ pub(super) async fn check<F: Forge>(
     f: &Facts,
     rules: &GateRules,
 ) -> Result<Signoff> {
-    let pr = &f.pr;
-    let signoffs = if let Some(bus) = bus {
-        let hosts = bus.hosts().await?;
-        read_receipts(bus, s, |_, r| {
-            r.kind == ReceiptKind::Signoff
-                && r.repo == repo
-                && r.pr == pr.number
-                && state::architect_family_matches(&hosts, r)
-        })
-        .await?
-    } else {
-        Vec::new()
+    let signoffs = match bus {
+        Some(bus) => Box::pin(read_signoffs(bus, s, repo, f.pr.number)).await?,
+        None => Vec::new(),
     };
+    let pr = &f.pr;
     let families = signers_at(&signoffs, &pr.head);
     if !families.is_empty() {
         return Ok(Signoff::Architect(families));
@@ -62,6 +248,18 @@ pub(super) async fn check<F: Forge>(
     if signoffs.is_empty() {
         return Ok(Signoff::Missing);
     }
+    Box::pin(carry_signoff(forge, s, repo, f, rules, &signoffs)).await
+}
+
+async fn carry_signoff(
+    forge: &impl Forge,
+    s: &Settings,
+    repo: &str,
+    f: &Facts,
+    rules: &GateRules,
+    signoffs: &[SeenReceipt],
+) -> Result<Signoff> {
+    let pr = &f.pr;
     let parent_count = match &f.parents {
         Some(parents) => parents.len(),
         None => forge.commit_parents(repo, &pr.head).await?.len(),
@@ -110,7 +308,7 @@ pub(super) async fn check<F: Forge>(
             return Ok(Signoff::Missing);
         }
     }
-    Ok(Signoff::Architect(signers_at(&signoffs, signed)))
+    Ok(Signoff::Architect(signers_at(signoffs, signed)))
 }
 
 fn signers_at(signoffs: &[SeenReceipt], head: &str) -> BTreeSet<Family> {
@@ -268,6 +466,84 @@ pub(crate) fn parse_name_status(out: &[u8]) -> Option<Vec<crate::forge::ChangedP
 mod tests {
     use super::*;
     use crate::forge::ChangedPath;
+
+    #[test]
+    fn owner_history_needs_a_decisive_review_strictly_before_publication() {
+        use crate::forge::ReviewState;
+        let approval = PullReview {
+            id: 1,
+            updated_at: Some(1),
+            dismissal: None,
+            published_at: Some("1970-01-01T01:00:01+01:00".into()),
+            author: "o".into(),
+            state: ReviewState::Approved,
+            commit: Some("a".repeat(40)),
+            body: String::new(),
+        };
+        let target = LandingTarget::from_full("o/r", 7, &"a".repeat(40)).unwrap();
+        let mut reviews = vec![approval.clone()];
+        assert!(approved_before(&reviews, &target, Some(2), None));
+        assert!(!approved_before(&reviews, &target, Some(1), None));
+        assert!(!approved_before(&reviews, &target, None, None));
+        reviews.insert(
+            0,
+            PullReview {
+                id: 2,
+                state: ReviewState::ChangesRequested,
+                published_at: Some("1970-01-01T00:00:03Z".into()),
+                ..approval
+            },
+        );
+        assert!(approved_before(&reviews, &target, Some(2), None));
+        assert!(!approved_before(&reviews, &target, Some(3), None));
+        assert!(!approved_before(&reviews, &target, Some(4), None));
+        // The review with the lower ID was drafted first. Its later
+        // publication decides, and conflicting same-second events do not.
+        reviews[1].published_at = Some("1970-01-01T00:00:03Z".into());
+        assert!(!approved_before(&reviews, &target, Some(5), None));
+        reviews[1].published_at = Some("1970-01-01T00:00:04Z".into());
+        assert!(approved_before(&reviews, &target, Some(5), None));
+        reviews[1].published_at = Some("1970-01-01T00:00:01Z".into());
+        reviews[0].state = ReviewState::Approved;
+        assert!(approved_before(&reviews, &target, Some(3), None));
+        reviews[0].commit = Some("b".repeat(40));
+        assert!(!approved_before(&reviews, &target, Some(3), None));
+        for unknown in [None, Some("bad".into())] {
+            reviews[0].published_at = unknown;
+            assert!(!approved_before(&reviews, &target, Some(4), None));
+        }
+    }
+
+    #[test]
+    fn owner_history_ends_at_first_dismissal_even_after_restoration() {
+        use crate::forge::{ReviewDismissal, ReviewState};
+        let target = LandingTarget::from_full("o/r", 7, &"a".repeat(40)).unwrap();
+        for state in [ReviewState::Approved, ReviewState::Dismissed] {
+            let mut history = [PullReview {
+                id: 1,
+                updated_at: Some(4),
+                published_at: Some("1970-01-01T00:00:01Z".into()),
+                author: target.owner.clone(),
+                state,
+                dismissal: Some(ReviewDismissal {
+                    decision: ReviewState::Approved,
+                    first_at: Some(3),
+                }),
+                commit: Some(target.head.clone()),
+                body: String::new(),
+            }];
+            assert_eq!(
+                merge::approved(&history[0], &target),
+                state == ReviewState::Approved
+            );
+            assert!(approved_before(&history, &target, Some(2), Some(1)));
+            assert!(!approved_before(&history, &target, Some(3), Some(1)));
+            assert!(!approved_before(&history, &target, Some(4), Some(1)));
+            history[0].dismissal.as_mut().unwrap().first_at = None;
+            assert!(!approved_before(&history, &target, Some(2), None));
+            assert!(!approved_before(&history, &target, Some(2), Some(2)));
+        }
+    }
 
     fn change(path: &str, previous: Option<&str>) -> ChangedPath {
         ChangedPath {

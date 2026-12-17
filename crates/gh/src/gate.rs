@@ -5,8 +5,7 @@
 //!   that bringing it up to date made;
 //! - it targets `main`, is open, is not a draft, and has no conflict or blocking review thread;
 //! - for hgl-ai, the tier label meets the minimum at the head being landed;
-//! - unless exempt, it has the ROLE-11 reviews. GPT work uses Neon or Sol,
-//!   with a high-effort Astra final for complex Sol-only work.
+//! - unless exempt, it has the required independent review.
 //!   The PR ledger must name its task;
 //!   families come from PR and task ledgers plus live trees of those tasks, `closes`, or the
 //!   PR's current branch. It can keep its parent's receipt if updating from main only brings
@@ -39,6 +38,8 @@ pub(crate) mod policy;
 pub(crate) mod signoff;
 pub(crate) mod stack;
 pub(crate) mod waiver;
+
+pub use signoff::receipt_owner_approval;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -205,19 +206,12 @@ pub struct SeenReceipt {
     pub receipt: ReviewReceipt,
 }
 
-fn clean_at_head<'a>(
+pub(crate) fn clean_at_head<'a>(
     seen: &'a [SeenReceipt],
     head: &'a str,
 ) -> impl Iterator<Item = (u64, &'a str)> {
     seen.iter()
-        .filter(move |r| {
-            r.receipt.verdict == Verdict::Clean
-                && r.receipt.head == head
-                && matches!(
-                    policy::Model::receipt(r.receipt.family, &r.receipt.model),
-                    Some(policy::Model::Neon | policy::Model::Astra)
-                )
-        })
+        .filter(move |r| r.receipt.verdict == Verdict::Clean && r.receipt.head == head)
         .map(|r| (r.source_seq, r.sender.as_str()))
 }
 
@@ -260,8 +254,6 @@ pub struct Facts {
     pub author_seats: BTreeSet<String>,
     /// The model families of the task's authors, or why they could not be read.
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
-    /// The bound tasks have only simple or standard complexity labels.
-    pub simple: bool,
     pub(crate) verified: Option<policy::VerifiedReviews>,
     /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
     pub receipt_carry: Option<std::result::Result<Option<Vec<String>>, String>>,
@@ -1434,7 +1426,6 @@ fn review_evidence(f: &Facts) -> policy::Reviews<'_> {
     judge_reviews(
         authors,
         &f.author_seats,
-        f.simple,
         f.verified.as_ref(),
         f.signoff.as_ref(),
         receipts,
@@ -1444,13 +1435,11 @@ fn review_evidence(f: &Facts) -> policy::Reviews<'_> {
 fn judge_reviews<'a>(
     authors: &[Family],
     author_seats: &BTreeSet<String>,
-    simple: bool,
     verified: Option<&'a policy::VerifiedReviews>,
     signoff: Option<&signoff::Signoff>,
     receipts: &'a [SeenReceipt],
 ) -> policy::Reviews<'a> {
-    let mut reviews =
-        policy::Reviews::for_pull(policy::Rule::for_authors(authors, simple), verified);
+    let mut reviews = policy::Reviews::for_pull(policy::Rule::for_authors(authors), verified);
     let mut excluded = policy::exclusions(authors);
     if let Some(signoff::Signoff::Architect(signers)) = signoff {
         excluded.extend(signers);
@@ -1460,7 +1449,7 @@ fn judge_reviews<'a>(
         if r.receipt.reviewer.as_str() == r.sender && hgl_ai_proto::check_head(head).is_ok() {
             reviews.record_receipt(
                 head,
-                if verified.is_some() {
+                if policy::gpt(authors) {
                     r.source_seq
                 } else {
                     index as u64
@@ -2179,7 +2168,9 @@ async fn read_receipts_for_owner(
                     .iter_mut()
                     .find(|prior| prior.sender == seen.sender && prior.receipt == seen.receipt)
                 {
-                    prior.source_seq = prior.source_seq.max(seq);
+                    // Repeating an identical architect sign-off must not
+                    // move the start of its reviewer-family exclusion.
+                    prior.source_seq = prior.source_seq.min(seq);
                 } else {
                     out.push(seen);
                 }
@@ -2337,7 +2328,7 @@ async fn fill<F: Forge>(
                             s,
                             repo,
                             n,
-                            &head,
+                            (&head, main),
                             clean_at_head(&eligible, &head),
                         ))
                         .await?;
@@ -2352,16 +2343,16 @@ async fn fill<F: Forge>(
         }
         Need::SignoffFiles => {
             // An unread list is kept as its reason: the sign-off is then needed.
-            let read = async {
-                let auth = forge::fetch_auth(forge.git_read_token(), s, repo)?;
-                signoff::read_changes(&s.clone_url_for(repo), main, &head, auth.git_read()).await
-            };
-            f.signoff_files = Some(Box::pin(read).await.map_err(|e| {
-                crate::precheck::redact(&e.to_string())
-                    .chars()
-                    .take(200)
-                    .collect()
-            }));
+            f.signoff_files = Some(
+                Box::pin(signoff::files(forge, s, repo, main, &head))
+                    .await
+                    .map_err(|e| {
+                        crate::precheck::redact(&e.to_string())
+                            .chars()
+                            .take(200)
+                            .collect()
+                    }),
+            );
         }
         Need::OwnerQuestion => {
             f.owner_question = Some(
@@ -2383,9 +2374,6 @@ async fn fill<F: Forge>(
                     match crate::authors::bound(b, repo, f.pr.number, &f.pr.branch, closes).await {
                         Ok(bound) => {
                             f.author_seats = bound.seats;
-                            f.simple = policy::gpt(&bound.families)
-                                && Box::pin(policy::non_complex(forge, s, repo, &bound.tasks))
-                                    .await?;
                             Ok(bound.families)
                         }
                         Err(Error::Invalid(error)) if error == crate::authors::TASK_UNKNOWN => {
@@ -3377,7 +3365,6 @@ impl DispatchReview<'_> {
         let mut approval = None;
         if policy::gpt(authors) {
             let head = &f.pr.head;
-            let simple = policy::non_complex(forge, self.settings, repo, &bound.tasks).await?;
             let seen = receipts(bus, self.settings, repo, pr).await?;
             let eligible = stack::eligible_receipts(forge, repo, main, seen).await?;
             let verified = Box::pin(policy::VerifiedReviews::read(
@@ -3385,7 +3372,7 @@ impl DispatchReview<'_> {
                 self.settings,
                 repo,
                 pr,
-                head,
+                (head, main),
                 clean_at_head(&eligible, head),
             ))
             .await?;
@@ -3398,7 +3385,6 @@ impl DispatchReview<'_> {
                         .filter(|r| r.receipt.head == *head)
                         .eq(eligible.iter().filter(|r| r.receipt.head == *head))
                 }) && bound.seats == f.author_seats
-                    && simple == f.simple
             });
             if !unchanged || f.verified != verified {
                 return Err(crate::invalid(
@@ -3408,7 +3394,6 @@ impl DispatchReview<'_> {
             let review = judge_reviews(
                 authors,
                 &bound.seats,
-                simple,
                 verified.as_ref(),
                 f.signoff.as_ref(),
                 &eligible,
@@ -3941,7 +3926,6 @@ mod tests {
             owner_question: None,
             author_seats: Default::default(),
             authors: Some(Ok(vec![Family::Kimi])),
-            simple: false,
             verified: None,
             receipt_carry: None,
             same_patch: None,
@@ -4395,7 +4379,7 @@ mod tests {
     }
 
     #[test]
-    fn simple_exception_requires_the_same_repository_and_task_number() {
+    fn owner_check_requires_the_same_repository_and_task_number() {
         let issue = forge::IssueRef::new("owner/demo", 7);
         let mut task = forge::TierIssue {
             full_repo: "Owner/Demo".into(),
@@ -4412,7 +4396,7 @@ mod tests {
     }
 
     #[test]
-    fn gpt_gate_requires_ordered_clean_rounds_at_the_exact_head() {
+    fn gpt_gate_accepts_any_verified_model_and_orders_findings_at_the_exact_head() {
         let mut f = allowed();
         f.authors = Some(Ok(vec![Family::Gpt]));
         let mut sol = receipt();
@@ -4428,57 +4412,29 @@ mod tests {
         let sol = seen("r1", sol);
         let astra = seen("r2", astra);
         let rules = settings().gate_rules(REPO);
-        let mut passes = |simple, mut receipts: Vec<SeenReceipt>| {
+        let mut passes = |mut receipts: Vec<SeenReceipt>| {
             for (index, r) in receipts.iter_mut().enumerate() {
                 r.source_seq = index as u64 + 1;
             }
             f.verified = Some(policy::VerifiedReviews::fixture(
                 receipts.iter().map(|r| (r.source_seq, r.receipt.clone())),
             ));
-            f.simple = simple;
             f.receipts = Some(Ok(receipts));
             matches!(
                 decide(&f, REPO, HEAD, &rules, &Opts::default()),
                 Step::Merge(_)
             )
         };
-        assert!(passes(true, vec![sol.clone()]));
-        assert!(!passes(true, vec![seen("r1", receipt())]));
-        assert!(!passes(false, vec![sol.clone()]));
-        assert!(!passes(false, vec![astra.clone(), sol.clone()]));
-        assert!(!passes(false, vec![sol.clone(), seen("r2", stale)]));
-        let mut sol_finding = sol.clone();
-        sol_finding.receipt.verdict = Verdict::Findings;
-        assert!(!passes(
-            false,
-            vec![sol.clone(), sol_finding.clone(), astra.clone()]
-        ));
-        assert!(passes(
-            false,
-            vec![sol.clone(), sol_finding, sol.clone(), astra.clone()]
-        ));
-        let mut switched = sol.clone();
-        switched.receipt.model = astra.receipt.model.clone();
-        assert!(!passes(false, vec![sol.clone(), switched.clone()]));
-        // A later Astra from the Sol seat cannot erase the other seat's final.
-        assert!(passes(
-            false,
-            vec![sol.clone(), astra.clone(), switched.clone()]
-        ));
-        let mut sol_b = astra.clone();
-        sol_b.receipt.model = sol.receipt.model.clone();
-        assert!(passes(false, vec![sol.clone(), sol_b, astra.clone()]));
-        assert!(!passes(
-            false,
-            vec![
-                sol.clone(),
-                astra.clone(),
-                seen("r2", findings.clone()),
-                switched
-            ]
-        ));
-        assert!(passes(false, vec![sol.clone(), astra.clone()]));
-        assert!(!passes(false, vec![sol, astra, seen("r2", findings)]));
+        assert!(passes(vec![seen("r1", receipt())]));
+        assert!(passes(vec![sol.clone()]));
+        assert!(passes(vec![astra.clone()]));
+        assert!(!passes(vec![seen("r2", stale)]));
+        assert!(passes(vec![
+            sol.clone(),
+            seen("r2", findings.clone()),
+            astra.clone()
+        ]));
+        assert!(!passes(vec![sol, astra, seen("r2", findings)]));
     }
 
     /// ROLE-11: a clean receipt for the head asked, from a family none of the authors used.
