@@ -1849,6 +1849,7 @@ struct Gather<'a, F> {
     /// The scratch repository holding `main` and the heads, or why there is none.
     git: Read<&'a std::path::Path>,
     trees: LandingTrees,
+    stack_ranges: stack::CommitRanges,
     evidence: &'a BTreeMap<(String, u64), Evidence>,
 }
 
@@ -1875,9 +1876,16 @@ impl<F: Forge> Gather<'_, F> {
                 let changes = signoff::changes_in(dir, main, head)
                     .await
                     .map_err(|e| reason(&e));
-                let merges = match history::merge_tree(dir, head, main).await {
-                    Ok(Prediction::Conflict(paths)) => Ok(Merge::Conflict(paths)),
-                    Ok(_) => Ok(Merge::Clean),
+                let merges = match history::merge_tree(dir, main, head).await {
+                    Ok(Prediction::Clean(tree)) => {
+                        self.trees.remember(head, main, Some(tree));
+                        Ok(Merge::Clean)
+                    }
+                    Ok(Prediction::Conflict(paths)) => {
+                        self.trees.remember(head, main, None);
+                        Ok(Merge::Conflict(paths))
+                    }
+                    Ok(Prediction::Contained) => Ok(Merge::Clean),
                     Err(e) => Err(reason(&e)),
                 };
                 (changes, merges, bases_on_main(dir, main, &evidence).await)
@@ -2204,11 +2212,20 @@ impl<F: Forge> Gather<'_, F> {
         };
         let predecessor = match &at {
             Err(e) => Err(e.clone()),
-            Ok((main, head)) => {
-                stack::predecessor(self.forge, self.repo, pr, head, main, None, self.preference)
-                    .await
-                    .map_err(|e| reason(&e))
-            }
+            Ok((main, head)) => stack::predecessor_with_ranges(
+                self.forge,
+                self.repo,
+                pr,
+                head,
+                main,
+                stack::PredecessorContext {
+                    position: None,
+                    order: self.preference,
+                },
+                Some(&self.stack_ranges),
+            )
+            .await
+            .map_err(|e| reason(&e)),
         };
         let tier = match (pull, &at) {
             (Ok(p), _) if !policy::tiered(self.repo, &p.branch) => None,
@@ -2355,6 +2372,7 @@ pub(crate) async fn current_facts(
         git: Err("Git facts verified by coordinator".into()),
         evidence: &BTreeMap::new(),
         trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
+        stack_ranges: stack::CommitRanges::default(),
     };
     let current = gather.pull(pull.number).await;
     let mut facts = Box::pin(gather.facts(
@@ -2416,6 +2434,7 @@ pub(crate) async fn round_facts(
         git,
         evidence,
         trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
+        stack_ranges: stack::CommitRanges::default(),
     };
     let mut facts = Vec::new();
     for p in pulls
@@ -2950,6 +2969,7 @@ async fn scan(
         main,
         git: git.as_ref().map(|d| d.path()).map_err(Clone::clone),
         trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
+        stack_ranges: stack::CommitRanges::default(),
         evidence: &evidence,
         rules,
     };
