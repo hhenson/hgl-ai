@@ -298,6 +298,50 @@ async fn duplicates_of_acked_notes_are_not_held_again() {
     stop_paused(tx, j).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn lost_ack_floor_settles_only_the_buffered_delivery_generation() {
+    let mut h = harness();
+    headless_controller(&mut h);
+    let n = note(Kind::Note, "claude", 11, "[coord] Alert: controller work");
+    let (tx, j) = h.start(&["claude"]);
+    h.bus
+        .until("release fence", || h.bus.release_record("claude").is_some())
+        .await;
+    h.bus.hold_release_updates();
+    h.bus.lose_ack_reply(4);
+    h.bus.deliver_in_stream("claude", 10, 4, 1, n.clone());
+    h.bus
+        .until("decision awaiting persistence", || {
+            h.bus.release_updates_held() == 1
+        })
+        .await;
+    // Buffer a redelivery before the broker accepts the first ACK. The
+    // consumer floor is the only confirmation the seat will get for it.
+    h.bus.deliver_in_stream("claude", 10, 4, 2, n.clone());
+    h.bus
+        .until("redelivery fetched", || h.bus.queued("claude") == 0)
+        .await;
+    assert!(h.bus.events(4).is_empty());
+    h.bus.set_settled_through("claude", 4);
+    h.bus.release_release_updates();
+    h.bus
+        .until("buffered handle acknowledged", || {
+            h.bus.events(4) == [Ev::Ack, Ev::Ack]
+                && h.bus.release_record("claude").is_some_and(|r| r.is_empty())
+        })
+        .await;
+    assert_eq!(h.calls("codex").len(), 1);
+    h.bus.set_settled_through("claude", 0);
+    h.bus.deliver_in_stream("claude", 20, 4, 1, n);
+    h.bus
+        .until("replacement acknowledged", || {
+            h.bus.events(4) == [Ev::Ack, Ev::Ack, Ev::Ack]
+        })
+        .await;
+    assert_eq!(h.calls("codex").len(), 2);
+    stop_after_fetch(tx, j).await;
+}
+
 /// hgl-ai#764: a release decision must be persisted before the watchdog record drops the
 /// delivery or settles it. If release writes are refused before a stop, the note stays
 /// owed and replays cleanly after restart; if a release write's reply is lost after

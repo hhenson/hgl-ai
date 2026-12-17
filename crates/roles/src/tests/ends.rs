@@ -549,7 +549,17 @@ async fn a_retried_landing_records_its_end_before_ack_with_a_different_restart()
     .await;
     assert!(h.bus.events(l).is_empty());
     let again = h.bus.push("w1", assign);
-    eventually("restart assigned", || h.bus.events(again) == [Ev::Ack]).await;
+    // The same outage also blocks the shared assignment receipt. The
+    // checkout can finish locally, but neither delivery can ACK yet.
+    h.bus
+        .until("restart registered", || {
+            h.bus
+                .trees()
+                .get("build-1.w1.demo-632")
+                .is_some_and(|r| r.assign_done_seq == Some(again))
+        })
+        .await;
+    assert!(h.bus.events(again).is_empty());
     let src = dir.join("src");
     h.git
         .run(&src, ["checkout", "-b", "claude/other-pr"])
@@ -571,6 +581,11 @@ async fn a_retried_landing_records_its_end_before_ack_with_a_different_restart()
     assert!(dir.exists());
     h.bus.ended_down(false, false);
     eventually("end recorded and acked", || h.bus.events(l) == [Ev::Ack]).await;
+    h.bus
+        .until("restart receipt recovered", || {
+            h.bus.events(again) == [Ev::Ack]
+        })
+        .await;
     assert_eq!(h.bus.ended("w1", "demo", 632), Some(l));
     assert_eq!(
         hgl_ai_tree::read_task(&dir).unwrap().branch.as_deref(),

@@ -149,6 +149,16 @@ impl<B: BusApi> Bridge<B> {
                 return;
             }
             if let Some(decision) = st.release.state.decision_for(seq) {
+                if st
+                    .release
+                    .attempted
+                    .get(&seq)
+                    .is_some_and(|stamp| *stamp != d.stamp())
+                {
+                    // The saved decision belongs to a different delivery.
+                    st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                    return;
+                }
                 if self.adopt_watch_record(seat.name(), st).await.is_err() {
                     st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                     return;
@@ -573,51 +583,54 @@ impl<B: BusApi> Bridge<B> {
             )));
         }
         let recs = self.bus.trees().await?;
+        let stream = (delivery.stream_created > 0).then_some(delivery.stream_created);
+        let done = |r: &hgl_ai_proto::TreeRecord| {
+            r.assign_done_stream == stream && r.assign_done_seq == Some(seq)
+        };
         let records = recs.iter().filter(|r| {
             r.seat == *seat.name()
                 && r.task == *task
                 && !r.review
-                && live(r.handoff_seq.max(r.assign_seq).max(r.seq))
+                && live(r.handoff_seq.or(r.assign_seq).or(r.seq))
         });
         let shared = self.bus.assign_done_get(seat.name(), task).await?;
+        let proven = shared == Some(seq)
+            && self
+                .bus
+                .completed_in_stream(seat.name(), task, delivery)
+                .await?;
         // A task file that exists but cannot be read may need its own
         // marker repaired. Don't turn a failed read into a foreign replay.
         let file = self.roles.task_file(seat.name(), task, false)?;
-        if shared == Some(seq) {
+        if proven {
             // The former host completed the turn but may have handed the
             // seat over before registering it. Repair only a matching tree.
             for rec in records.clone().filter(|r| {
                 r.host != self.cfg.host
-                    && r.assign_done_seq < Some(seq)
-                    && (r.seq == Some(seq)
-                        || r.assign_seq == Some(seq)
-                        || r.handoff_seq == Some(seq))
+                    && r.notes_stream == stream
+                    && !done(r)
+                    && (r.assign_seq.or(r.handoff_seq).or(r.seq) == Some(seq))
             }) {
                 self.bus.repair_tree_assignment(rec, seq).await?;
             }
         }
-        if let Some(file) = file.filter(|f| live(f.handoff_seq.max(f.assign_seq).max(f.seq))) {
-            let local = file.assign_done_seq.is_some_and(|done| done >= seq);
+        if let Some(file) = file.filter(|f| live(f.effective_seq())) {
+            let local = file.assign_done_stream == stream && file.assign_done_seq == Some(seq);
             let registered = records.clone().any(|r| {
                 r.host == self.cfg.host
                     && r.seq == file.seq
                     && r.created_at == file.created_at
-                    && r.assign_done_seq >= Some(seq)
+                    && done(r)
             });
             // A restart can find either half of the completion. An unfinished
             // local tree alone cannot authorize a rerun on this host (#1613).
-            let completed =
-                shared == Some(seq) || records.clone().any(|r| r.assign_done_seq >= Some(seq));
+            let completed = proven || records.clone().any(done);
             if local
                 || (completed
-                    && (file.seq == Some(seq)
-                        || file.assign_seq == Some(seq)
-                        || file.handoff_seq == Some(seq)))
+                    && file.notes_stream == stream
+                    && file.assign_seq.or(file.handoff_seq).or(file.seq) == Some(seq))
             {
-                let repair_shared = shared < Some(seq)
-                    && file.assign_done_seq == Some(seq)
-                    && file.notes_stream.unwrap_or_default() == delivery.stream_created;
-                if !local || !registered || repair_shared {
+                if !local || !registered || !proven {
                     self.roles
                         .mark_assign_done(
                             self,
@@ -651,24 +664,22 @@ impl<B: BusApi> Bridge<B> {
                 )));
             }
         }
-        if shared >= Some(seq) {
+        // A newer Sendback can complete on its own while the assignment
+        // from an interrupted group is still waiting for redelivery.
+        if shared == Some(seq) {
             return Ok(Some(format!(
                 "seat {} already completed assign seq {seq}",
                 seat.name()
             )));
         }
         for rec in records {
-            if rec.assign_done_seq.is_some_and(|done| done >= seq) {
+            if done(rec) {
                 // A handover during a marker outage can leave just the
                 // other host's registry proof. Bind only that exact delivery
                 // before settling it on the successor.
-                if rec.assign_done_seq == Some(seq)
-                    && rec.notes_stream == Some(delivery.stream_created)
-                {
-                    self.bus
-                        .assign_done_put(seat.name(), task, delivery)
-                        .await?;
-                }
+                self.bus
+                    .assign_done_put(seat.name(), task, delivery)
+                    .await?;
                 return Ok(Some(format!(
                     "seat {} already completed assign seq {} on {}",
                     seat.name(),

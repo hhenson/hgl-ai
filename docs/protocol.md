@@ -855,8 +855,12 @@ standing Ready while it is retained.
   the creation time of the delivery's notes stream in Unix nanoseconds.
   Compare the stream first, then the handoff sequence. The turn's `through`
   cursor includes ordinary follow-ups. Only an `assign` or `sendback` advances
-  `handoff_seq` and proves ownership. Preserve the origin on republication and
-  remap host keys in `notes_streams` even when relabel resumes after source removal.
+  `handoff_seq` and proves ownership. Keep `assign_done_stream` and
+  `assign_done_seq` together through tree merges. A later Sendback cannot
+  change the origin of a completed assignment. Preserve the origin on
+  republication and remap host keys in `notes_streams` even when relabel
+  resumes after source removal. If a copy survives stream replacement before
+  source removal, verify the whole copy before retaining its inferred origin.
 - **PROTO-17 — Failover.** A seat may list fallback bindings. A quota refusal
   is known from the CLI's structured output (an error event or result and its
   status), never from text on stderr. On one, the bridge holds the notes and

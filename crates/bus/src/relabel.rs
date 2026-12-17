@@ -65,12 +65,29 @@ impl Bus {
             value["host"] = new.into();
             let target = format!("{new}{}", &key[old.len()..]);
             let old_copy = value.clone();
+            let existing = live_entry(store, &target).await?;
             // A legacy source may have only its KV creation time to prove it
             // predates the current stream. Capture that before copying it.
             if !remap_origin(&mut value, from.clone(), old, new)? {
-                let origin = hosts::tree_origin(&entry, &from, self.notes_created().await?);
+                let mut origin = hosts::tree_origin(&entry, &from, self.notes_created().await?);
+                let legacy = from.notes_stream.is_none();
                 let mut to = from;
                 to.host = new.into();
+                let id = hgl_ai_proto::capacity::tree_id(&to);
+                // The copy can outlive the notes stream used to infer its
+                // origin. Only a later copy with an origin predating the
+                // source can supply it. Still compare the entire value below.
+                if resuming
+                    && legacy
+                    && origin == 0
+                    && let Some(e) = existing.as_ref().filter(|e| e.revision > entry.revision)
+                    && let Ok(copy) = serde_json::from_slice::<serde_json::Value>(&e.value)
+                    && let Some(saved) = copy["notes_streams"][&id].as_i64().map(i128::from)
+                    && saved > 0
+                    && saved <= entry.created.unix_timestamp_nanos()
+                {
+                    origin = saved;
+                }
                 let origins = value
                     .as_object_mut()
                     .expect("decoded tree")
@@ -79,11 +96,11 @@ impl Bus {
                     .as_object_mut()
                     .ok_or_else(|| nats("moving tree", "invalid origins"))?;
                 origins.insert(
-                    hgl_ai_proto::capacity::tree_id(&to),
+                    id,
                     serde_json::to_value(origin).map_err(|e| nats("encoding tree origin", e))?,
                 );
             }
-            let destination = match live_entry(store, &target).await? {
+            let destination = match existing {
                 None => Destination::Create,
                 Some(e) if resuming && same_value(&e, &value) => Destination::Copied,
                 // A previous version copied the host but left the old map key.

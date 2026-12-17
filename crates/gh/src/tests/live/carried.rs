@@ -192,6 +192,7 @@ async fn scenarios() {
         notes_stream: None,
         handoff_seq: Some(1),
         assign_seq: None,
+        assign_done_stream: None,
         assign_done_seq: None,
         sequence_start: None,
     };

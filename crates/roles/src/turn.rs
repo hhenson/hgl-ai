@@ -726,7 +726,8 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                 // reached the registry (#1613).
                 let check_done = !made
                     && !*review
-                    && file.assign_done_seq < file.handoff_seq.max(file.assign_seq).max(file.seq);
+                    && (file.assign_done_stream, file.assign_done_seq)
+                        < (file.notes_stream, file.effective_seq());
                 if check_done {
                     let key = hgl_ai_proto::tree_key(self.trees.host(), &name, task, false);
                     let registered = match self.bus.tree_record(&key).await {
@@ -741,8 +742,11 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                         && rec.key() == key
                         && rec.seq == file.seq
                         && rec.created_at == file.created_at
-                        && rec.assign_done_seq > file.assign_done_seq
+                        && rec.assign_done_seq.is_some()
+                        && (rec.assign_done_stream, rec.assign_done_seq)
+                            > (file.assign_done_stream, file.assign_done_seq)
                     {
+                        file.assign_done_stream = rec.assign_done_stream;
                         file.assign_done_seq = rec.assign_done_seq;
                         if let Err(e) = hgl_ai_tree::write_task(&dir, &file) {
                             return Err(Outcome::PrepFailed(format!(
@@ -970,6 +974,9 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                 .flatten()
                 .filter(|n| (job.notes_stream, Some(*n)) > (f.notes_stream, f.handoff_seq));
             if let Some(n) = handoff {
+                if f.notes_stream != job.notes_stream {
+                    f.assign_seq = None;
+                }
                 f.notes_stream = job.notes_stream;
                 f.handoff_seq = Some(n);
             }
@@ -982,7 +989,9 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                         .max()
                 })
                 .flatten()
-                .filter(|n| f.assign_seq.is_none_or(|a| *n > a));
+                .filter(|n| {
+                    job.notes_stream == f.notes_stream && f.assign_seq.is_none_or(|a| *n > a)
+                });
             if let Some(n) = assign {
                 f.assign_seq = Some(n);
             }
@@ -2239,6 +2248,7 @@ mod tests {
             notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
+            assign_done_stream: None,
             assign_done_seq: None,
             sequence_start: None,
             local_branch: None,
@@ -2318,6 +2328,7 @@ mod tests {
             notes_stream: None,
             handoff_seq,
             assign_seq: None,
+            assign_done_stream: None,
             assign_done_seq: None,
             sequence_start: None,
         };

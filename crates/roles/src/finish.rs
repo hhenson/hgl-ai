@@ -47,15 +47,15 @@ impl Service {
         if f.seat != *seat || f.task() != *task || f.review {
             return Err(BridgeError::Invalid("assignment tree changed".into()));
         }
-        if f.notes_stream
-            .is_some_and(|stream| stream != delivery.stream_created)
-            || f.seq.is_some_and(|s| s > seq)
+        let stream = (delivery.stream_created > 0).then_some(delivery.stream_created);
+        if f.notes_stream != stream || (f.seq.is_some_and(|s| s > seq) && f.assign_seq != Some(seq))
         {
             return shared.map_err(Into::into);
         }
         // Either marker can survive a restart. Try the registry even on a disk
         // failure, and publish again when only the local write succeeded (#1613).
-        let local = if f.assign_done_seq.is_none_or(|done| done < seq) {
+        let local = if (f.assign_done_stream, f.assign_done_seq) < (stream, Some(seq)) {
+            f.assign_done_stream = stream;
             f.assign_done_seq = Some(seq);
             hgl_ai_tree::write_task(&dir, &f)
         } else {

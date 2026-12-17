@@ -322,6 +322,9 @@ impl WatchRecord {
 /// The bridge's side of the durable release record, beside [`WatchRecord`].
 #[derive(Default)]
 pub(crate) struct ReleaseRecord {
+    /// Unconfirmed attempts by this bridge. A consumer floor names only
+    /// sequences, but handles already buffered here carry the full stamp.
+    pub(crate) attempted: BTreeMap<u64, DeliveryStamp>,
     /// Pending release decisions, pending notice metadata, slot reservations, and slots
     /// awaiting purge.
     pub state: InboxRelease,
@@ -363,6 +366,7 @@ impl ReleaseRecord {
     /// Mark `seq` settled on the hub: retire its decision and remove it from any notice's
     /// `wait_for` set. Returns whether anything changed.
     pub(crate) fn mark_settled(&mut self, seq: u64) -> bool {
+        self.attempted.remove(&seq);
         let mut changed = self.state.decisions.remove(&seq).is_some();
         for notice in self.state.notices.values_mut() {
             if notice.wait_for.remove(&seq) {
@@ -384,6 +388,8 @@ impl ReleaseRecord {
         self.state
             .decisions
             .retain(|_, entry| entry.decided_at > decision_cutoff);
+        self.attempted
+            .retain(|seq, _| self.state.decision_for(*seq).is_some());
         let expired_notices: Vec<(String, u64, u64)> = self
             .state
             .notices
@@ -664,12 +670,16 @@ impl<B: BusApi> Bridge<B> {
         }
         let mut changed = false;
         for (seq, is_term) in settled {
-            // The legacy controller index only names a sequence. Never infer
-            // that it settled a buffered delivery from an identified stream.
-            let stamp = DeliveryStamp {
-                seq,
-                stream_created: 0,
-            };
+            // Adopted legacy decisions have no attempted handle here.
+            let stamp = st
+                .release
+                .attempted
+                .get(&seq)
+                .copied()
+                .unwrap_or(DeliveryStamp {
+                    seq,
+                    stream_created: 0,
+                });
             st.watch.confirmed_settlement(stamp, is_term);
             st.releasing.retain(|r| r.delivery.stamp() != stamp);
             changed |= st.release.mark_settled(seq);
@@ -1574,6 +1584,7 @@ impl<B: BusApi> Bridge<B> {
                     continue;
                 }
                 if let Err(e) = done {
+                    st.release.attempted.insert(seq, item.delivery.stamp());
                     tracing::warn!(
                         target: "hgl_ai_bridge",
                         seat = %seat.name(),

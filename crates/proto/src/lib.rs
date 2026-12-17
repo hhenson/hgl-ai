@@ -508,6 +508,7 @@ mod tests {
             notes_stream: None,
             handoff_seq: Some(3),
             assign_seq: Some(3),
+            assign_done_stream: None,
             assign_done_seq: None,
             sequence_start: None,
         };
@@ -532,6 +533,37 @@ mod tests {
         assert_eq!(m.assign_done_seq, Some(3));
         assert_eq!(m.sequence_start, held.sequence_start);
         assert_eq!(m.size_bytes, 7, "the listing measures the size");
+
+        // A higher sequence on a retired stream never inherits the new
+        // Sendback's origin, in either merge direction.
+        let mut prior = held.clone();
+        prior.notes_stream = Some(10);
+        prior.assign_done_stream = Some(10);
+        let mut next = held.clone();
+        next.notes_stream = Some(20);
+        next.handoff_seq = Some(1);
+        next.assign_seq = None;
+        next.assign_done_seq = None;
+        for (mut a, b) in [(prior.clone(), &next), (next.clone(), &prior)] {
+            a.merge_held(b);
+            assert_eq!(
+                (a.notes_stream, a.handoff_seq, a.assign_seq),
+                (Some(20), Some(1), None)
+            );
+            assert_eq!(
+                (a.assign_done_stream, a.assign_done_seq),
+                (Some(10), Some(3))
+            );
+        }
+        next.assign_done_stream = Some(20);
+        next.assign_done_seq = Some(2);
+        for (mut a, b) in [(prior.clone(), &next), (next.clone(), &prior)] {
+            a.merge_held(b);
+            assert_eq!(
+                (a.assign_done_stream, a.assign_done_seq),
+                (Some(20), Some(2))
+            );
+        }
 
         // A reused tree admits C on a replacement stream. B's delayed
         // report and a subsequent refresh must both preserve C.

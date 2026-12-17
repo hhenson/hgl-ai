@@ -428,10 +428,12 @@ impl Bus {
         if rec.key() != key
             || rec.seq != observed.seq
             || rec.created_at != observed.created_at
-            || rec.assign_done_seq >= Some(seq)
+            || rec.notes_stream != observed.notes_stream
+            || (rec.assign_done_stream, rec.assign_done_seq) >= (observed.notes_stream, Some(seq))
         {
             return Ok(());
         }
+        rec.assign_done_stream = observed.notes_stream;
         rec.assign_done_seq = Some(seq);
         let value = serde_json::to_vec(&Registered {
             record: rec,

@@ -507,6 +507,7 @@ impl Trees {
             notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
+            assign_done_stream: None,
             assign_done_seq: None,
             sequence_start: None,
         })
@@ -738,6 +739,7 @@ impl Trees {
             notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
+            assign_done_stream: None,
             assign_done_seq: None,
             sequence_start: None,
             local_branch: None,
@@ -1423,6 +1425,7 @@ impl Trees {
                     notes_stream: None,
                     handoff_seq: None,
                     assign_seq: None,
+                    assign_done_stream: None,
                     assign_done_seq: None,
                     sequence_start: None,
                     seq: None,
@@ -1452,6 +1455,7 @@ impl Trees {
             notes_stream: f.notes_stream,
             handoff_seq: f.handoff_seq,
             assign_seq: f.assign_seq,
+            assign_done_stream: f.assign_done_stream,
             assign_done_seq: f.assign_done_seq,
             sequence_start: f.sequence_start.clone(),
         }

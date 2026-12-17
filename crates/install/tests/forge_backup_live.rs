@@ -1671,6 +1671,7 @@ max_dump_age_secs = 7200
         notes_stream: None,
         handoff_seq: Some(100),
         assign_seq: None,
+        assign_done_stream: None,
         assign_done_seq: None,
         sequence_start: None,
     })

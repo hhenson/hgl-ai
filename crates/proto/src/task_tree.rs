@@ -75,6 +75,9 @@ pub struct TaskFile {
     /// `sendback` in the same or a subsequent turn advances `handoff_seq`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assign_seq: Option<u64>,
+    /// Stream of the completed assignment, independent of later handoffs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign_done_stream: Option<i128>,
     /// The stream sequence of the newest `assign` whose turn completed cleanly in this tree
     /// (hgl-ai#467): a redelivery of that assignment after a lost ack starts no second turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,6 +115,10 @@ impl TaskFile {
 
     /// Highest stream sequence of an assignment or handoff recorded on this tree.
     pub fn effective_seq(&self) -> Option<u64> {
+        if self.notes_stream.is_some() {
+            // Creation and completion may belong to a retired stream.
+            return self.handoff_seq.or(self.assign_seq).or(self.seq);
+        }
         [
             self.seq,
             self.assign_seq,

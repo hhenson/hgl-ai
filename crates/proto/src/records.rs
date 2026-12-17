@@ -358,6 +358,10 @@ pub struct TreeRecord {
     /// The stream sequence of the newest `assign` admitted to this tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assign_seq: Option<u64>,
+    /// Origin of `assign_done_seq`. A later Sendback can advance
+    /// `notes_stream` without completing another assignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign_done_stream: Option<i128>,
     /// The stream sequence of the newest `assign` whose turn completed cleanly in this tree
     /// (hgl-ai#467): a redelivery of that assignment after a lost ack starts no second turn.
     /// On a cumulative review tree, the completed Review sequence awaiting HGL_ENDED.
@@ -401,12 +405,21 @@ impl TreeRecord {
             std::cmp::Ordering::Less => {
                 self.notes_stream = held.notes_stream;
                 self.handoff_seq = held.handoff_seq;
+                self.assign_seq = held.assign_seq;
             }
-            std::cmp::Ordering::Equal => self.handoff_seq = self.handoff_seq.max(held.handoff_seq),
+            std::cmp::Ordering::Equal => {
+                self.handoff_seq = self.handoff_seq.max(held.handoff_seq);
+                self.assign_seq = self.assign_seq.max(held.assign_seq);
+            }
             std::cmp::Ordering::Greater => {}
         }
-        self.assign_seq = self.assign_seq.max(held.assign_seq);
-        self.assign_done_seq = self.assign_done_seq.max(held.assign_done_seq);
+        if held.assign_done_seq.is_some()
+            && (held.assign_done_stream, held.assign_done_seq)
+                > (self.assign_done_stream, self.assign_done_seq)
+        {
+            self.assign_done_stream = held.assign_done_stream;
+            self.assign_done_seq = held.assign_done_seq;
+        }
         let order = |s: &SequenceAdmission| (s.ordinal, s.seq);
         if held.sequence_start.as_deref().map(order) > self.sequence_start.as_deref().map(order) {
             self.sequence_start.clone_from(&held.sequence_start);

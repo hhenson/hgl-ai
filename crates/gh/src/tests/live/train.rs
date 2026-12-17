@@ -7511,6 +7511,7 @@ async fn stacked_car_failing_reset_records_classified_error_alerts_and_recovers_
         notes_stream: None,
         handoff_seq: None,
         assign_seq: None,
+        assign_done_stream: None,
         assign_done_seq: None,
         sequence_start: None,
     })

@@ -222,6 +222,7 @@ struct Inner {
     revision: AtomicU64,
     /// `HGL_ENDED`: key -> seq
     ended: Mutex<HashMap<String, u64>>,
+    completions: Mutex<HashMap<String, (i128, u64)>>,
     /// Make the `HGL_ENDED` reads, or writes, fail.
     ended_reads_down: AtomicBool,
     ended_writes_down: AtomicBool,
@@ -916,9 +917,9 @@ impl FakeBus {
     }
 
     pub fn completed_assignment(&self, seat: &Seat, task: &TaskKey) -> Option<u64> {
-        g(&self.0.ended)
-            .get(&format!("{}.assign", ended_key(seat, task)))
-            .copied()
+        g(&self.0.completions)
+            .get(&ended_key(seat, task))
+            .map(|&(_, seq)| seq)
     }
 
     #[cfg(feature = "integration-tests")]
@@ -1219,6 +1220,7 @@ impl InboxBus for FakeBus {
         let gate = g(&self.0.release_update_gate).clone();
         if let Some(s) = gate {
             self.0.release_updates_held.fetch_add(1, Ordering::SeqCst);
+            self.0.changed.notify_waiters();
             let _ = s.acquire().await;
             self.0.release_updates_held.fetch_sub(1, Ordering::SeqCst);
         }
@@ -1244,6 +1246,7 @@ impl InboxBus for FakeBus {
         let new_rev = self.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
         map.insert(seat.clone(), (rec.clone(), new_rev));
         drop(map);
+        self.0.changed.notify_waiters();
         g(&self.0.release_history)
             .entry(seat.clone())
             .or_default()
@@ -1721,6 +1724,16 @@ impl CompletionBus for FakeBus {
 }
 
 impl TaskBus for FakeBus {
+    async fn completed_in_stream(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> Result<bool> {
+        self.ended_up(&self.0.ended_reads_down)?;
+        Ok(g(&self.0.completions).get(&ended_key(seat, task)).copied()
+            == Some((delivery.stream_created, delivery.seq)))
+    }
     async fn repair_tree_assignment(&self, observed: &TreeRecord, seq: u64) -> Result<()> {
         if self.0.tree_put_down.load(Ordering::SeqCst) {
             return Err(no_responders());
@@ -1728,8 +1741,11 @@ impl TaskBus for FakeBus {
         if let Some(rec) = g(&self.0.trees).get_mut(&observed.key())
             && rec.seq == observed.seq
             && rec.created_at == observed.created_at
+            && rec.notes_stream == observed.notes_stream
+            && (rec.assign_done_stream, rec.assign_done_seq) < (observed.notes_stream, Some(seq))
         {
-            rec.assign_done_seq = rec.assign_done_seq.max(Some(seq));
+            rec.assign_done_stream = observed.notes_stream;
+            rec.assign_done_seq = Some(seq);
         }
         self.0.watch.bump();
         Ok(())
@@ -1744,13 +1760,11 @@ impl TaskBus for FakeBus {
         task: &TaskKey,
         delivery: hgl_ai_bus::DeliveryStamp,
     ) -> Result<()> {
-        let seq = delivery.seq;
+        let stamp = (delivery.stream_created, delivery.seq);
         self.ended_up(&self.0.ended_writes_down)?;
-        let mut e = g(&self.0.ended);
-        let v = e
-            .entry(format!("{}.assign", ended_key(seat, task)))
-            .or_insert(seq);
-        *v = (*v).max(seq);
+        let mut e = g(&self.0.completions);
+        let v = e.entry(ended_key(seat, task)).or_insert(stamp);
+        *v = (*v).max(stamp);
         drop(e);
         self.0.watch.bump();
         Ok(())
@@ -1980,6 +1994,7 @@ impl InboxApi for FakeInbox {
                 let q = q.entry(self.seat.clone()).or_default();
                 if !q.is_empty() {
                     let n = q.len().min(max);
+                    self.bus.0.changed.notify_waiters();
                     return Ok(q
                         .drain(..n)
                         .map(

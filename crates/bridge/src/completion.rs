@@ -338,9 +338,17 @@ impl<B: BusApi> Bridge<B> {
                         let file_assign = (!*review)
                             .then(|| {
                                 file.as_ref().and_then(|f| {
+                                    if f.notes_stream.unwrap_or_default() != stream {
+                                        return None;
+                                    }
                                     f.assign_seq
-                                        .or(f.seq)
-                                        .filter(|a| f.assign_done_seq < Some(*a))
+                                        .or_else(|| {
+                                            f.handoff_seq.is_none().then_some(f.seq).flatten()
+                                        })
+                                        .filter(|a| {
+                                            f.assign_done_stream != f.notes_stream
+                                                || f.assign_done_seq < Some(*a)
+                                        })
                                 })
                             })
                             .flatten();

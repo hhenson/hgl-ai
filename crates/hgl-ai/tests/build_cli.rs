@@ -2019,6 +2019,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
             notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
+            assign_done_stream: None,
             assign_done_seq: None,
             sequence_start: None,
             families: Vec::new(),

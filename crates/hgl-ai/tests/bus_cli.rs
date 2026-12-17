@@ -545,6 +545,7 @@ async fn tree_remove_deregisters_missing_and_forget_is_admin_scoped() {
             notes_stream: None,
             handoff_seq: Some(3),
             assign_seq: None,
+            assign_done_stream: None,
             assign_done_seq: Some(3),
             sequence_start: None,
         };
@@ -4299,6 +4300,7 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
         notes_stream: None,
         handoff_seq: Some(10),
         assign_seq: None,
+        assign_done_stream: None,
         assign_done_seq: Some(10),
         sequence_start: None,
     })

@@ -238,6 +238,14 @@ pub trait CompletionBus: StateRead + Registry {
 }
 
 pub trait TaskBus: Send + Sync {
+    /// Durable repairs need exact proof even when an older reader can
+    /// suppress a duplicate by sequence alone.
+    fn completed_in_stream(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> impl Future<Output = Result<bool>> + Send;
     fn repair_tree_assignment(
         &self,
         rec: &TreeRecord,
@@ -620,6 +628,15 @@ impl CompletionBus for hgl_ai_bus::Bus {
 }
 
 impl TaskBus for hgl_ai_bus::Bus {
+    async fn completed_in_stream(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> Result<bool> {
+        self.completed_in_stream(seat, task, delivery.seq, delivery.stream_created)
+            .await
+    }
     async fn repair_tree_assignment(&self, rec: &TreeRecord, seq: u64) -> Result<()> {
         hgl_ai_bus::Bus::repair_tree_assignment(self, rec, seq).await
     }

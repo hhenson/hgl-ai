@@ -785,14 +785,27 @@ async fn a_replayed_end_leaves_a_completed_reassignment_in_a_retained_tree_alone
 
     std::fs::remove_dir_all(&obstruction).unwrap();
     let a3 = h.bus.push("w1", assign);
-    h.bus.wait_until(|| h.bus.events(a3) == [Ev::Ack]).await;
+    h.bus
+        .until("reassignment registered", || {
+            h.bus
+                .trees()
+                .get("build-1.w1.demo-896")
+                .is_some_and(|r| r.assign_done_seq == Some(a3))
+        })
+        .await;
+    assert!(
+        h.bus.events(a3).is_empty(),
+        "completion write is still down"
+    );
     assert_eq!(
         hgl_ai_tree::read_task(&dir).unwrap().assign_done_seq,
         Some(a3)
     );
 
     h.bus.ended_down(false, false);
-    h.bus.wait_until(|| h.bus.events(l2) == [Ev::Ack]).await;
+    h.bus
+        .wait_until(|| h.bus.events(l2) == [Ev::Ack] && h.bus.events(a3) == [Ev::Ack])
+        .await;
     assert!(
         dir.exists(),
         "completed reassignment tree must not be removed by older end"

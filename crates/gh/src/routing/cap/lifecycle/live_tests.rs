@@ -1245,6 +1245,56 @@ async fn raw_legacy_tree_keeps_its_predecessor_on_rewrite_repair_and_relabel() {
 }
 
 #[tokio::test]
+async fn interrupted_legacy_relabel_keeps_the_copied_origin_after_stream_replacement() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let old = created(&b.notes_tail().await.unwrap().0).unwrap();
+    let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+    let store = js.get_key_value(hgl_ai_proto::KV_TREES).await.unwrap();
+    let mut t = tree(&assignment_note(1), 40);
+    let source = t.key();
+    let mut copy = serde_json::to_value(&t).unwrap();
+    store
+        .put(source.clone(), copy.to_string().into())
+        .await
+        .unwrap();
+    t.host = "next".into();
+    copy["host"] = t.host.clone().into();
+    let id = capacity::tree_id(&t);
+    copy["notes_streams"][&id] = json!(old);
+    // Destination saved, source purge never reached the broker.
+    store.put(t.key(), copy.to_string().into()).await.unwrap();
+    recreate(&h.url).await;
+    let mut changed = copy.clone();
+    changed["size_bytes"] = json!(42);
+    store
+        .put(t.key(), changed.to_string().into())
+        .await
+        .unwrap();
+    assert!(b.plan_tree_relabel("test", "next", true).await.is_err());
+    changed = copy.clone();
+    changed["notes_streams"][&id] = json!(created(&b.notes_tail().await.unwrap().0).unwrap());
+    store
+        .put(t.key(), changed.to_string().into())
+        .await
+        .unwrap();
+    assert!(b.plan_tree_relabel("test", "next", true).await.is_err());
+    store.put(t.key(), copy.to_string().into()).await.unwrap();
+    let plan = b.plan_tree_relabel("test", "next", true).await.unwrap();
+    assert_eq!(plan.keys().count(), 1);
+    assert_eq!(plan.repairs().count(), 0);
+    plan.apply().await.unwrap();
+    assert!(store.get(source).await.unwrap().is_none());
+    assert_eq!(b.tree_stream(&t.key(), &id, 0).await.unwrap(), Some(old));
+    b.plan_tree_relabel("test", "next", true)
+        .await
+        .unwrap()
+        .apply()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn relabel_recovers_a_copied_tree_and_preserves_the_original_stream() {
     for retired in [false, true] {
         recover_copied_tree(retired).await;
