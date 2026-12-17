@@ -1344,7 +1344,14 @@ async fn r4_a_hold_during_the_pin_plan_stops_its_writes() {
     }
     let mut gh = Interfere::new(gh, bus(&h).await, "git/ref/heads/main");
     gh.hold = true;
-    let out = crate::pins::sync(&gh, &s, Some(&b), &Default::default(), false).await;
+    let out = Box::pin(crate::pins::sync(
+        &gh,
+        &s,
+        Some(&b),
+        &Default::default(),
+        false,
+    ))
+    .await;
     assert!(gh.fired());
     assert!(
         matches!(&out, Ok(crate::pins::Synced::NotLanded(o)) if o.kind() == G::Hold),
