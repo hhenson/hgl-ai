@@ -783,7 +783,7 @@ async fn publish(r: &Rig, request: &Note, verdict: Verdict, evidence: &str) -> u
     let reviewer = &r.b.hosts().await.unwrap()[0].seats[0];
     let sent = hgl_ai_roles::publish_review_fixture(
         &r.seat,
-        task,
+        Some(task),
         reviewer,
         r.s.controller.clone(),
         draft,
@@ -887,7 +887,7 @@ async fn shared_bridge_requires_the_prior_member_assignment_and_current_binding(
     r.b.send(&ask).await.unwrap();
     assert_eq!(report(&r).await.lines[1].status, Status::Missing);
     for wrong in [
-        "unstamped",
+        "empty statement",
         "role",
         "model",
         "effort",
@@ -898,7 +898,10 @@ async fn shared_bridge_requires_the_prior_member_assignment_and_current_binding(
         let mut n = review_note(&r, ("r3", MODEL), Family::Gemini, Verdict::Clean, wrong);
         let mut receipt = crate::state::parse_receipt(&n.body).unwrap();
         match wrong {
-            "unstamped" => n.receipt_identity = None,
+            "empty statement" => {
+                n.receipt_identity = None;
+                receipt.evidence.clear();
+            }
             "role" => n.receipt_identity.as_mut().unwrap().0 = SeatRole::Implementor,
             "model" => n.receipt_identity.as_mut().unwrap().2 = "other".into(),
             "effort" => n.receipt_effort = Some("high".into()),
@@ -927,4 +930,208 @@ async fn shared_bridge_requires_the_prior_member_assignment_and_current_binding(
     change_evidence(&r, "r3").await;
     let read = report(&r).await;
     assert_eq!(read.lines[1].status, Status::Missing, "{}", read.text());
+}
+
+#[tokio::test]
+async fn signed_assigned_statements_before_role_stamps_count_at_the_reviewed_revision() {
+    use crate::gate::policy::{Rule, VerifiedReviews};
+    let r = Box::pin(Rig::new()).await;
+    let model = "gpt-6.2-sol";
+    review_host(&r.b, &[("r22", "reviewer", "gpt", model)]).await;
+    let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+    host.seats[0].effort = Some("medium".into());
+    r.b.host_put(&host).await.unwrap();
+    for (repo, pr, head, main, evidence) in [
+        (
+            "hgl-ai",
+            2325,
+            "de4fe8f075b2328b8851b9fa5af6304f133cefdb",
+            "2b121dbc69b407596471773918da8f7428f0c624",
+            "109580 / Forge 10506",
+        ),
+        (
+            "hgraph",
+            2200,
+            "ffa4f4de528d790d6c5fe61f06463f2cabb73cb9",
+            "fae704f9a422cc2365caa315de129305724d4c7a",
+            "109233 / Forge 10500",
+        ),
+    ] {
+        let mut n = review_note(&r, ("r22", model), Family::Gpt, Verdict::Clean, evidence);
+        n.receipt_identity = None;
+        n.repo = Some(repo.into());
+        n.issue = pr;
+        n.head = Some(head.into());
+        let mut receipt = crate::state::parse_receipt(&n.body).unwrap();
+        receipt.repo = repo.into();
+        receipt.pr = pr;
+        receipt.head = head.into();
+        receipt.main = main.into();
+        n.body = serde_json::to_string(&receipt).unwrap();
+        let verify = async |revision: &str, seq| {
+            VerifiedReviews::read(
+                &r.lander,
+                &r.s,
+                repo,
+                pr,
+                (head, revision),
+                [(seq, "r22")].into_iter(),
+            )
+            .await
+            .unwrap()
+        };
+        let before = r.seat.send(&n).await.unwrap().seq;
+        crate::live_tests::assign_review(&r.b, &r.s, &n).await;
+        assert!(verify(main, before).await.is_none());
+        n.body.push(' ');
+        let seq = r.seat.send(&n).await.unwrap().seq;
+        assert!(verify(head, seq).await.is_none());
+        let proof = verify(main, seq).await.unwrap();
+        let seats = check::Seats::from_hosts(&r.b.hosts().await.unwrap());
+        let all = check::read_evidence(&r.lander, &r.s, &seats).await.unwrap();
+        let ev = &all[&(repo.into(), pr)];
+        let selected = check::clean_at(
+            ev,
+            head,
+            &Default::default(),
+            &Default::default(),
+            Rule::Verified,
+            Some(&proof),
+        )
+        .unwrap();
+        assert_eq!(selected.seq, seq);
+        if pr == 2325 {
+            // 109605 followed the clean statement on the very same head.
+            receipt.reviewer = Seat::new("r6").unwrap();
+            receipt.model = ASTRA.1.into();
+            receipt.verdict = Verdict::Findings;
+            receipt.evidence = "109605 / Forge 10508".into();
+            n.sender = receipt.reviewer.clone();
+            n.recipient = r.s.coord_seat.clone();
+            n.receipt_identity = Some((SeatRole::Reviewer, "gpt".into(), ASTRA.1.into()));
+            n.receipt_effort = Some("high".into());
+            n.body = serde_json::to_string(&receipt).unwrap();
+            r.seat.send(&n).await.unwrap();
+            let all = check::read_evidence(&r.lander, &r.s, &seats).await.unwrap();
+            assert!(
+                check::clean_at(
+                    &all[&(repo.into(), pr)],
+                    head,
+                    &Default::default(),
+                    &Default::default(),
+                    Rule::Verified,
+                    Some(&proof)
+                )
+                .is_none()
+            );
+        }
+    }
+}
+
+fn confirmation(r: &Rig, evidence: &str) -> Note {
+    let mut n = review_note(r, SOL, Family::Gpt, Verdict::Clean, evidence);
+    n.sender = r.s.controller.clone();
+    n.receipt_identity = Some((SeatRole::Controller, "gpt".into(), ASTRA.1.into()));
+    n
+}
+
+#[tokio::test]
+async fn controller_confirmation_alone_needs_its_assigned_reviewer_and_current_revision() {
+    let r = Box::pin(Rig::new()).await;
+    let mut ask = request(&r).await;
+    ask.recipient = Seat::new(SOL.0).unwrap();
+    let before = confirmation(&r, "without assignment");
+    r.b.send(&before).await.unwrap();
+    r.b.send(&ask).await.unwrap();
+    assert_eq!(report(&r).await.lines[1].status, Status::Missing);
+    for wrong in [
+        "publisher",
+        "role",
+        "seat",
+        "member",
+        "main",
+        "head",
+        "verdict",
+        "signoff",
+    ] {
+        let mut n = confirmation(&r, wrong);
+        let mut body = crate::state::parse_receipt(&n.body).unwrap();
+        match wrong {
+            "role" => n.receipt_identity.as_mut().unwrap().0 = SeatRole::Implementor,
+            "seat" => {
+                body.reviewer = Seat::new(ASTRA.0).unwrap();
+                body.model = ASTRA.1.into();
+            }
+            "member" => body.pr = 8,
+            "main" => body.main.clone_from(&r.head),
+            "head" => body.head.clone_from(&r.fx.repos.base),
+            "verdict" => body.verdict = Verdict::Findings,
+            "signoff" => body.kind = hgl_ai_proto::ReceiptKind::Signoff,
+            _ => {}
+        }
+        n.body = serde_json::to_string(&body).unwrap();
+        let bus = if wrong == "publisher" { &r.seat } else { &r.b };
+        bus.send(&n).await.unwrap();
+        let read = report(&r).await;
+        assert_eq!(
+            read.lines[1].status,
+            Status::Missing,
+            "{wrong}: {}",
+            read.text()
+        );
+    }
+    let mut n = confirmation(&r, "Assigned reviewer completed the review clean");
+    n.receipt_identity = None;
+    let cfg = hgl_ai_config::Github {
+        controller: r.s.controller.to_string(),
+        ..Default::default()
+    };
+    crate::routing::redirect(&cfg, &mut n, &[]).unwrap();
+    let mut controller = r.b.hosts().await.unwrap()[0].seats[1].clone();
+    controller.seat = r.s.controller.clone();
+    controller.role = SeatRole::Controller;
+    let draft = serde_json::from_value(json!({
+        "kind":"receipt", "to":n.recipient, "body":n.body,
+        "repo":n.repo, "issue":n.issue, "head":n.head
+    }))
+    .unwrap();
+    let sent = Box::pin(hgl_ai_roles::publish_review_fixture(
+        &r.b,
+        None,
+        &controller,
+        r.s.controller.clone(),
+        draft,
+    ))
+    .await
+    .unwrap();
+    let seq = sent.seq;
+    crate::routing::redirect(&cfg, &mut sent.note.clone(), &[]).unwrap();
+    let read = report(&r).await;
+    assert_eq!(read.lines[1].status, Status::Holds, "{}", read.text());
+    assert!(read.lines[1].record.contains("controller confirmation"));
+    assert!(
+        read.lines[1]
+            .record
+            .contains(&format!("r1 (gpt) seq {seq}"))
+    );
+    r.ask().await;
+    r.round().await;
+    r.assert_once().await;
+}
+
+#[tokio::test]
+async fn delayed_controller_confirmation_cannot_clear_findings_after_the_assignment() {
+    let r = Box::pin(Rig::new()).await;
+    let mut ask = request(&r).await;
+    ask.recipient = Seat::new(SOL.0).unwrap();
+    r.b.send(&ask).await.unwrap();
+    review_round(&r, ASTRA, Family::Gpt, Verdict::Findings, "open finding").await;
+    r.b.send(&confirmation(&r, "confirm earlier clean review"))
+        .await
+        .unwrap();
+    let read = report(&r).await;
+    assert_eq!(read.lines[3].status, Status::Fails, "{}", read.text());
+    r.ask().await;
+    r.round().await;
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
 }

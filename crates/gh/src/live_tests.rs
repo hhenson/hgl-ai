@@ -103,7 +103,7 @@ async fn review_hub() -> (Hub, Bus) {
     (h, b)
 }
 
-async fn assign_review(b: &Bus, s: &crate::Settings, receipt: &Note) {
+pub(crate) async fn assign_review(b: &Bus, s: &crate::Settings, receipt: &Note) {
     let mut request = Note::new(
         s.controller.clone(),
         receipt.sender.clone(),

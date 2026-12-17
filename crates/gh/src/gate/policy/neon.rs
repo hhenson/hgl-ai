@@ -48,8 +48,6 @@ fn reviewer<'a>(hosts: &'a [HostRecord], seat: &Seat) -> Option<&'a hgl_ai_proto
     let first = records.next()?;
     (first.role == hgl_ai_proto::Role::Reviewer
         && !first.model.trim().is_empty()
-        && (Model::receipt(first.family, &first.model) != Some(Model::Neon)
-            || first.runtime == hgl_ai_proto::Runtime::Agy)
         && records.all(|s| {
             s.role == first.role
                 && s.family == first.family
@@ -68,13 +66,20 @@ pub(crate) struct VerifiedReviews {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 struct Original {
     receipt: ReviewReceipt,
-    effort: Option<String>,
+    binding: Option<(hgl_ai_proto::Runtime, Option<String>)>,
     assignment: Option<u64>,
+    confirmation: bool,
 }
 
 /// A set sends one typed request per member. Another member's request,
 /// a superseded assignment or a request after the original cannot bind it.
-async fn assignment(bus: &Bus, s: &Settings, r: &ReviewReceipt, seq: u64) -> Result<Option<u64>> {
+async fn assignment(
+    bus: &Bus,
+    s: &Settings,
+    r: &ReviewReceipt,
+    seq: u64,
+    controller_key: Option<&str>,
+) -> Result<Option<u64>> {
     let mut from = 1;
     let mut found = None;
     while let (notes, Some(last)) = bus
@@ -98,17 +103,28 @@ async fn assignment(bus: &Bus, s: &Settings, r: &ReviewReceipt, seq: u64) -> Res
                 && n.base
                     .as_ref()
                     .is_none_or(|b| b == r.review_base.as_ref().unwrap_or(&r.main)))
-            .then_some(item.seq);
+            .then_some((item.seq, n.sender == s.controller));
         }
         from = last + 1;
     }
-    Ok(found)
+    let Some((request, controller)) = found else {
+        return Ok(None);
+    };
+    if let Some(key) = controller_key
+        && (!controller || bus.signed_note(request, &[key.to_owned()]).await?.is_none())
+    {
+        return Ok(None);
+    }
+    Ok(Some(request))
 }
 
-fn serves(hosts: &[HostRecord], r: &ReviewReceipt, effort: Option<&str>) -> bool {
-    reviewer(hosts, &r.reviewer).is_some_and(|s| {
-        s.family == r.family && s.model == r.model && s.effort.as_deref() == effort
-    })
+fn binding(
+    hosts: &[HostRecord],
+    r: &ReviewReceipt,
+) -> Option<(hgl_ai_proto::Runtime, Option<String>)> {
+    reviewer(hosts, &r.reviewer)
+        .filter(|s| s.family == r.family && s.model == r.model)
+        .map(|s| (s.runtime, s.effort.clone()))
 }
 
 impl VerifiedReviews {
@@ -122,8 +138,9 @@ impl VerifiedReviews {
                         seq,
                         Original {
                             receipt,
-                            effort: None,
+                            binding: None,
                             assignment: None,
+                            confirmation: false,
                         },
                     )
                 })
@@ -156,7 +173,15 @@ impl VerifiedReviews {
                 continue;
             };
             let note = &item.note;
-            let Some(r) = crate::state::bound_receipt(s.owner_for(repo), note, false) else {
+            let confirmation =
+                crate::state::confirmed_review(s.owner_for(repo), &s.controller, note);
+            let confirmed = confirmation.is_some();
+            let Some(r) = confirmation
+                .or_else(|| crate::state::bound_receipt(s.owner_for(repo), note, false))
+            else {
+                continue;
+            };
+            let Some(live) = binding(&hosts, &r) else {
                 continue;
             };
             // The caller checks delta ancestry against actual main. A full
@@ -168,14 +193,34 @@ impl VerifiedReviews {
                 || r.reviewer.as_str() != reviewer
                 || r.verdict != Verdict::Clean
                 || crate::state::forwarded_from(item.msg_id.as_deref()).is_some()
-                || note.receipt_identity.is_none()
-                || !seats.accepts_review(item, &r)
-                || !serves(&hosts, &r, note.receipt_effort.as_deref())
+                || (!confirmed && !seats.accepts_review(item, &r))
+                || (!confirmed && note.receipt_identity.is_some() && note.receipt_effort != live.1)
             {
                 continue;
             }
-            let mut assignment_seq = None;
-            if !item.signed_sender() {
+            // Interim owner rule: a signed statement from the assigned
+            // reviewer can predate role stamps. Never ignore a conflicting stamp.
+            let interim = confirmed || note.receipt_identity.is_none();
+            let mut needs_request = interim;
+            if interim
+                && (r.evidence.trim().is_empty() || item.msg_id.as_ref() != Some(&note.msg_id()))
+            {
+                continue;
+            }
+            let mut controller_key = None;
+            if confirmed {
+                // The controller is the attester, not the reviewer. On a
+                // shared hub verify both its signature and the signature on
+                // its earlier assignment under that same publisher.
+                if !item.signed_sender() {
+                    controller_key = bus.original_signer(item).await?;
+                    if controller_key.is_none()
+                        || bus.permits_note_sender(repo, &s.controller).is_some()
+                    {
+                        continue;
+                    }
+                }
+            } else if !item.signed_sender() {
                 if let Some(key) = keys.and_then(|keys| keys.get(reviewer)) {
                     if bus
                         .signed_note(seq, std::slice::from_ref(key))
@@ -186,26 +231,33 @@ impl VerifiedReviews {
                         continue;
                     }
                 } else {
-                    // Shared intake trusts the bridge's technical role stamp
-                    // only for the retained, assigned original.
+                    // Shared intake only accepts a retained, assigned original.
                     if bus.permits_note_sender(repo, &r.reviewer).is_some()
                         || item.msg_id.as_deref() != Some(&note.msg_id())
                         || bus.original_signer(item).await?.is_none()
                     {
                         continue;
                     }
-                    let Some(request) = Box::pin(assignment(bus, s, &r, seq)).await? else {
-                        continue;
-                    };
-                    assignment_seq = Some(request);
+                    needs_request = true;
                 }
             }
+            let assignment_seq = if needs_request {
+                let Some(request) =
+                    Box::pin(assignment(bus, s, &r, seq, controller_key.as_deref())).await?
+                else {
+                    continue;
+                };
+                Some(request)
+            } else {
+                None
+            };
             proof.reviews.insert(
                 seq,
                 Original {
                     receipt: r,
-                    effort: note.receipt_effort.clone(),
+                    binding: Some(live),
                     assignment: assignment_seq,
+                    confirmation: confirmed,
                 },
             );
         }
@@ -215,13 +267,23 @@ impl VerifiedReviews {
     pub(crate) fn served_by(&self, hosts: &[HostRecord]) -> bool {
         self.reviews
             .values()
-            .all(|original| serves(hosts, &original.receipt, original.effort.as_deref()))
+            .all(|original| binding(hosts, &original.receipt) == original.binding)
     }
 
     pub fn matches(&self, seq: u64, r: &ReviewReceipt) -> bool {
         self.reviews
             .get(&seq)
             .is_some_and(|original| &original.receipt == r)
+    }
+
+    /// Confirmation time is not review time. Without the reviewer's own
+    /// sequence, never use a confirmation to clear a finding after the ask.
+    pub fn cutoff(&self, seq: u64) -> u64 {
+        self.reviews
+            .get(&seq)
+            .filter(|r| r.confirmation)
+            .and_then(|r| r.assignment)
+            .unwrap_or(seq)
     }
 
     pub fn eligible(
@@ -283,11 +345,11 @@ mod tests {
                 assert!(rounds.at(&r.head).sol_only().is_none());
                 rounds.record_receipt(
                     &r.head,
-                    seq + 1,
+                    109590,
                     1,
                     Verdict::Findings,
                     true,
-                    (Family::Gpt, "gpt-6.3-astra", "r6", None),
+                    (Family::Gpt, "gpt-6.2-sol", "r23", None),
                 );
                 assert_eq!(rounds.at(&r.head).verdict(), Some(Verdict::Findings));
             }

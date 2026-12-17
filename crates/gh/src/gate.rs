@@ -2083,9 +2083,24 @@ const RECEIPT_WINDOW: usize = 1000;
 /// The review receipts for `repo` #`pr` among the controller's notes on the hub (HGL_NOTES
 /// keeps 14 days): `receipt` notes whose body holds PROTO-19 JSON for this pull request.
 pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Vec<SeenReceipt>> {
+    review_candidates(bus, s, repo, pr, false).await
+}
+
+/// Include controller evidence only when the caller will verify it at the
+/// current head and main, never for carry or a legacy independent review.
+async fn review_candidates(
+    bus: &Bus,
+    s: &Settings,
+    repo: &str,
+    pr: u64,
+    confirmations: bool,
+) -> Result<Vec<SeenReceipt>> {
     let seats = land_check::Seats::from_hosts(&bus.hosts().await?);
     let owner = s.owner_for(repo);
-    let mut out = read_receipts_for_owner(bus, s, owner, |n, r| seats.accepts_review(n, r)).await?;
+    let mut out = read_receipts_for_owner(bus, s, owner, confirmations, |n, r| {
+        seats.accepts_review(n, r)
+    })
+    .await?;
     out.retain(|r| r.receipt.repo == repo && r.receipt.pr == pr);
     Ok(out)
 }
@@ -2127,13 +2142,14 @@ async fn read_receipts(
     s: &Settings,
     eligible: impl Fn(&hgl_ai_bus::StreamNote, &ReviewReceipt) -> bool + Send,
 ) -> Result<Vec<SeenReceipt>> {
-    read_receipts_for_owner(bus, s, &s.owner, eligible).await
+    read_receipts_for_owner(bus, s, &s.owner, false, eligible).await
 }
 
 async fn read_receipts_for_owner(
     bus: &Bus,
     s: &Settings,
     owner: &str,
+    confirmations: bool,
     eligible: impl Fn(&hgl_ai_bus::StreamNote, &ReviewReceipt) -> bool + Send,
 ) -> Result<Vec<SeenReceipt>> {
     let mut out: Vec<SeenReceipt> = Vec::new();
@@ -2149,6 +2165,16 @@ async fn read_receipts_for_owner(
         };
         from = last + 1;
         for sn in got {
+            if confirmations
+                && let Some(r) = state::confirmed_review(owner, &s.controller, &sn.note)
+            {
+                out.push(SeenReceipt {
+                    source_seq: sn.seq,
+                    sender: r.reviewer.to_string(),
+                    receipt: r,
+                });
+                continue;
+            }
             let receipt = state::bound_receipt(owner, &sn.note, sn.note.recipient == s.controller);
             if let Some(r) = receipt.filter(|r| eligible(&sn, r)) {
                 let seq = if r.kind == ReceiptKind::Review {
@@ -2320,10 +2346,15 @@ async fn fill<F: Forge>(
             f.declared = generated::declared(bus, repo).await;
             f.receipts = Some(match bus {
                 Some(b) => {
-                    let eligible =
-                        stack::eligible_receipts(forge, repo, main, receipts(b, s, repo, n).await?)
-                            .await?;
-                    if matches!(&f.authors, Some(Ok(authors)) if policy::gpt(authors)) {
+                    let gpt = matches!(&f.authors, Some(Ok(authors)) if policy::gpt(authors));
+                    let eligible = stack::eligible_receipts(
+                        forge,
+                        repo,
+                        main,
+                        review_candidates(b, s, repo, n, gpt).await?,
+                    )
+                    .await?;
+                    if gpt {
                         f.verified = Box::pin(policy::VerifiedReviews::read(
                             b,
                             s,
@@ -3370,7 +3401,7 @@ impl DispatchReview<'_> {
         if policy::gpt(authors) {
             let head = &f.pr.head;
             let simple = policy::non_complex(forge, self.settings, repo, &bound.tasks).await?;
-            let seen = receipts(bus, self.settings, repo, pr).await?;
+            let seen = review_candidates(bus, self.settings, repo, pr, true).await?;
             let eligible = stack::eligible_receipts(forge, repo, main, seen).await?;
             let verified = Box::pin(policy::VerifiedReviews::read(
                 bus,

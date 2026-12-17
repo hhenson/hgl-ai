@@ -35,8 +35,12 @@ impl<'a> Reviews<'a> {
     }
 
     pub(crate) fn has_candidate(&self, number: u64, head: &str) -> bool {
-        self.evidence(number)
-            .is_some_and(|ev| ev.reviews.iter().any(|r| r.clean && r.head == head))
+        self.evidence(number).is_some_and(|ev| {
+            ev.reviews
+                .iter()
+                .chain(&ev.confirmations)
+                .any(|r| r.clean && r.head == head)
+        })
     }
 
     pub(crate) async fn clean(
@@ -61,6 +65,14 @@ impl<'a> Reviews<'a> {
         let simple = super::policy::gpt(&authors.families)
             && super::policy::non_complex(forge, self.settings, self.repo, &authors.tasks).await?;
         let rule = super::policy::Rule::for_authors(&authors.families, simple);
+        let mut confirmed;
+        let ev = if super::policy::gpt(&authors.families) && !ev.confirmations.is_empty() {
+            confirmed = ev.clone();
+            confirmed.reviews.append(&mut confirmed.confirmations);
+            &confirmed
+        } else {
+            ev
+        };
         let verified = if super::policy::gpt(&authors.families) {
             super::policy::VerifiedReviews::read(
                 self.bus,
