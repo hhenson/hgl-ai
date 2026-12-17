@@ -2400,6 +2400,8 @@ impl Forge for ForgejoForge<'_> {
     }
 
     async fn review_threads(&self, repo: &str, number: u64) -> Result<Vec<ReviewThread>> {
+        use findings::Coverage;
+
         let conversations = self.conversations(repo, number).await?;
         let pr_url = format!(
             "{}/{}/pulls/{number}/files",
@@ -2414,36 +2416,24 @@ impl Forge for ForgejoForge<'_> {
             let own = c.own_replies(record.as_ref());
             let own = own.as_slice();
             let newest = c.newest_other(own);
-            let covered = record.as_ref().is_some_and(|r| r.covers(newest));
-            // A push during publication (including a lost acknowledgement)
-            // must not authorize Land or a retry at a different head.
-            let resolved = match &record {
-                Some(r) if covered && r.publication.is_some() => {
-                    let head = match &current_head {
-                        Some(head) => head,
-                        None => current_head.insert(self.head_now(repo, number).await?),
-                    };
-                    r.covers_at(newest, head)
-                }
-                _ => covered,
-            };
-            // A thread a closure covered and a later comment opened again is opened by the
-            // comments after the closure: their author, when they share one, else nobody (so
-            // only the owner or the controller may close it).
-            let reopened = record
-                .as_ref()
-                .filter(|_| !resolved)
-                .and_then(|r| r.opened_after(newest));
-            let (first, author) = match reopened {
-                None => (&c.first, str_at(&c.first, "/user/login")),
-                Some(covered) => c.opened_after(covered, own),
+            // A publication can affect the opener even when it cannot cover
+            // the newest comment. Read the live head once for this PR.
+            if current_head.is_none() && record.as_ref().is_some_and(|r| r.publication.is_some()) {
+                current_head = Some(self.head_now(repo, number).await?);
+            }
+            let coverage = record.as_ref().map_or(Coverage::Open { after: None }, |r| {
+                r.coverage_at(newest, current_head.as_deref())
+            });
+            let (first, author) = match coverage {
+                Coverage::Open { after: Some(id) } => c.opened_after(id, own),
+                _ => (&c.first, str_at(&c.first, "/user/login")),
             };
             out.push(ReviewThread {
                 // The starter comment names the thread, stably across reads; the newest other
                 // comment is what this read saw, which a resolve takes back and covers no further.
                 id: c.id.to_string(),
                 seen: Some(newest.to_string()),
-                resolved,
+                resolved: matches!(coverage, Coverage::Resolved),
                 first_comment: Some(ReviewThreadComment {
                     author,
                     author_is_bot: false,

@@ -17,7 +17,7 @@
 use hgl_ai_proto::review_thread::{MAX_REPLY, REPLY_MARKER_BYTES};
 use serde_json::{Value, json};
 
-use super::findings::{self, Resolved};
+use super::findings::{self, Coverage, Resolved};
 use super::{
     Conversation, DRAFT_PREFIX, ForgejoForge, MAX_JSON, check_sha, parse_review, resp, sha_at,
     str_at,
@@ -334,21 +334,29 @@ impl ForgejoForge<'_> {
         if seen.is_some_and(|v| v != target) {
             return Err(Error::FindingChanged("conversation check"));
         }
-        if read.is_some_and(|record| record.covers_at(target, expected_head)) {
-            return Ok(ThreadResolution::AlreadyResolved);
-        }
-        let head = self.head_now(repo, number).await?;
+        let mut head = self.head_now(repo, number).await?;
         if !head.eq_ignore_ascii_case(expected_head) {
             return Ok(ThreadResolution::HeadMoved { head });
         }
         // Keep the revision used for the conversation check through the closing CAS.
         let (mut record, revision) = match snapshot {
             Some(found) => found,
-            None => findings::ensure_open(store, &key).await?,
+            None => {
+                let found = findings::ensure_open(store, &key).await?;
+                // Another resolver may have published while we opened the record.
+                if found.0.resolved.is_some() {
+                    head = self.head_now(repo, number).await?;
+                    if !head.eq_ignore_ascii_case(expected_head) {
+                        return Ok(ThreadResolution::HeadMoved { head });
+                    }
+                }
+                found
+            }
         };
-        if record.covers_at(target, expected_head) {
-            return Ok(ThreadResolution::AlreadyResolved);
-        }
+        let opened_after = match record.coverage_at(target, Some(&head)) {
+            Coverage::Resolved => return Ok(ThreadResolution::AlreadyResolved),
+            Coverage::Open { after } => after,
+        };
         // Keep the proposal invisible throughout verification. An interruption
         // can leave only a proposal: another resolver must do its own checks.
         record.closing = Some(Resolved {
@@ -393,7 +401,7 @@ impl ForgejoForge<'_> {
         verify(&record).await?;
         record.publication = Some(findings::Publication {
             attempt: findings::nonce(),
-            opened_after: record.opened_after(target),
+            opened_after,
         });
         record.resolved = record.closing.take();
         fence.check("confirming the thread's resolution").await?;

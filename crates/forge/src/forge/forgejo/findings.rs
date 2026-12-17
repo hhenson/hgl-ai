@@ -92,6 +92,13 @@ pub struct Resolved {
 /// How many of its own replies a record remembers.
 const MAX_REPLIES: usize = 64;
 
+/// The same boundary decides both who can resolve the outstanding comments
+/// and what a fresh publication must remember about them.
+pub(super) enum Coverage {
+    Resolved,
+    Open { after: Option<u64> },
+}
+
 impl FindingRecord {
     /// Remember that comment `id` is this provider's own reply.
     pub fn add_reply(&mut self, id: u64) {
@@ -108,23 +115,26 @@ impl FindingRecord {
         self.resolved.as_ref().is_some_and(|r| newest <= r.covered)
     }
 
-    pub(super) fn covers_at(&self, newest: u64, head: &str) -> bool {
-        self.covers(newest)
-            && (self.publication.is_none()
-                || self
-                    .resolved
-                    .as_ref()
-                    .is_some_and(|r| r.head.eq_ignore_ascii_case(head)))
-    }
-
-    /// A new question starts after the last closure. A head change alone
-    /// keeps the same question and must not give it back to an earlier opener.
-    pub(super) fn opened_after(&self, newest: u64) -> Option<u64> {
-        let last = self.resolved.as_ref()?.covered;
-        if newest > last {
-            Some(last)
+    /// Legacy closures apply across heads. A push invalidates a head-bound
+    /// closure even when a newer comment has also arrived.
+    pub(super) fn coverage_at(&self, newest: u64, head: Option<&str>) -> Coverage {
+        let Some(last) = &self.resolved else {
+            return Coverage::Open { after: None };
+        };
+        if let Some(p) = &self.publication
+            && !head.is_some_and(|h| last.head.eq_ignore_ascii_case(h))
+        {
+            // Without a prior boundary, include every comment from the starter.
+            return Coverage::Open {
+                after: Some(p.opened_after.unwrap_or(0)),
+            };
+        }
+        if self.covers(newest) {
+            Coverage::Resolved
         } else {
-            self.publication.as_ref()?.opened_after
+            Coverage::Open {
+                after: Some(last.covered),
+            }
         }
     }
 }

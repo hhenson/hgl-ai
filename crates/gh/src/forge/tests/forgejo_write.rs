@@ -83,7 +83,7 @@ struct State {
     reviews_reads: usize,
     /// Run when the reviews list has been read this many times.
     on_reviews_read: Option<(usize, Hook)>,
-    /// Drop the resolver while it is waiting for this conversation read.
+    /// Pause the resolver during this conversation read.
     suspend_reviews_read: Option<usize>,
     pull_reads: usize,
     /// Applied when pull request #7 has been read this many times (a push between reads).
@@ -95,11 +95,13 @@ struct State {
 /// A stateful Forgejo for pull request #7 of `org-alpha/alpha`.
 struct Fake {
     state: Mutex<State>,
+    resume_reviews_read: tokio::sync::Notify,
 }
 
 impl Fake {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            resume_reviews_read: tokio::sync::Notify::new(),
             state: Mutex::new(State {
                 head: HEAD.into(),
                 reviews: Vec::new(),
@@ -441,7 +443,7 @@ impl Transport for Fake {
                             s.suspend_reviews_read == Some(s.reviews_reads)
                         };
                         if suspend {
-                            return std::future::pending().await;
+                            self.resume_reviews_read.notified().await;
                         }
                     }
                     Ok(reply)
@@ -1211,10 +1213,9 @@ async fn a_refused_reply_leaves_the_thread_open() {
     );
 }
 
-/// A thread resolved earlier stays resolved whatever the head is now; the retry writes
-/// nothing.
+/// A head-bound publication cannot satisfy a retry after a push.
 #[tokio::test]
-async fn a_retry_after_the_head_moved_is_already_resolved() {
+async fn a_retry_after_the_head_moved_refuses_the_stale_head() {
     let fx = Fx::new();
     let store = Memory::default();
     let t = fx
@@ -1224,15 +1225,69 @@ async fn a_retry_after_the_head_moved_is_already_resolved() {
         .resolve_review_thread("alpha", 7, HEAD, &tid(t), &none())
         .await
         .unwrap();
+    let before = findings::read(&store, &key(t)).await.unwrap();
     fx.fake.set(|s| s.head = OTHER_HEAD.into());
     assert_eq!(
         fx.forge(Some(&store))
             .resolve_review_thread("alpha", 7, HEAD, &tid(t), &none())
             .await
             .unwrap(),
-        ThreadResolution::AlreadyResolved
+        ThreadResolution::HeadMoved {
+            head: OTHER_HEAD.into()
+        }
     );
+    assert_eq!(findings::read(&store, &key(t)).await.unwrap(), before);
     assert!(fx.fake.writes().is_empty());
+}
+
+#[tokio::test]
+async fn thread_resolve_rechecks_the_head_after_a_concurrent_publication() {
+    for moved in [false, true] {
+        let fx = Fx::new();
+        let store = Memory::default();
+        let t = fx.fake.thread("owner-login", "fix", "src/a.rs", 3);
+        let forge = fx.forge(None).with_existing_findings(&store);
+        let s = settings();
+        let request = fx.request(t, HEAD);
+        let resolve = async || {
+            thread_resolve::outcome(
+                thread_resolve::resolve(&forge, &s, "alpha", &Asker::Owner, &request, &none())
+                    .await,
+            )
+            .unwrap()
+        };
+        // The reply has been acknowledged and settled. Pause the first
+        // resolver at the closure's conversation read, before the hub read.
+        fx.fake.set(|s| s.suspend_reviews_read = Some(5));
+        let mut first = Box::pin(resolve());
+        assert!(futures::poll!(&mut first).is_pending());
+        let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+        assert_eq!(record.replies.len(), 1);
+        assert!(record.pending.is_none() && record.resolved.is_none());
+        assert_eq!(resolve().await, ResolveOutcome::Resolved);
+        let published = findings::read(&store, &key(t)).await.unwrap();
+        if moved {
+            fx.fake.set(|s| s.head = OTHER_HEAD.into());
+        }
+        fx.fake.resume_reviews_read.notify_one();
+        assert_eq!(
+            first.await,
+            if moved {
+                ResolveOutcome::HeadMovedAfterWrite {
+                    operation: "reply_to_review_thread".into(),
+                    head: OTHER_HEAD.into(),
+                }
+            } else {
+                ResolveOutcome::AlreadyResolved
+            }
+        );
+        assert_eq!(findings::read(&store, &key(t)).await.unwrap(), published);
+        assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+        assert_eq!(
+            forge.review_threads("alpha", 7).await.unwrap()[0].resolved,
+            !moved
+        );
+    }
 }
 
 /// PC-1: a head that moved is refused before the reply, with the head the forge has.
@@ -2448,6 +2503,73 @@ async fn a_later_question_at_a_resolved_line_has_its_own_opener() {
         let threads = forge.review_threads("alpha", 7).await.unwrap();
         assert!(!threads[0].resolved);
         assert_eq!(threads[0].first_comment.as_ref().unwrap().author, want);
+    }
+}
+
+#[tokio::test]
+async fn thread_resolve_keeps_the_reopened_question_when_another_author_comments() {
+    let s = settings();
+    // Exercise a question at the starter and one after a prior closure.
+    for follow_up in [false, true] {
+        let fx = Fx::new();
+        let store = Memory::default();
+        let forge = fx.forge(None).with_existing_findings(&store);
+        let t = if follow_up {
+            fx.fake
+                .thread("bridge-host", "[gpt] (r5, gpt) first", "src/a.rs", 1)
+        } else {
+            fx.fake
+                .thread("owner-login", "Why this default?", "src/a.rs", 1)
+        };
+        let resolve = async |asker: Asker, head: &str| {
+            thread_resolve::outcome(
+                thread_resolve::resolve(&forge, &s, "alpha", &asker, &fx.request(t, head), &none())
+                    .await,
+            )
+            .unwrap()
+        };
+        if follow_up {
+            assert_eq!(
+                resolve(Asker::Seat(seat("r5")), HEAD).await,
+                ResolveOutcome::Resolved
+            );
+            fx.fake
+                .thread("owner-login", "Why this default?", "src/a.rs", 1);
+        }
+        assert_eq!(resolve(Asker::Owner, HEAD).await, ResolveOutcome::Resolved);
+        let posts = fx.fake.posts_to("pulls/7/reviews");
+        fx.fake.set(|s| s.head = OTHER_HEAD.into());
+        fx.fake.thread(
+            "bridge-host",
+            "[gpt] (r6, gpt) another issue",
+            "src/a.rs",
+            1,
+        );
+
+        let assert_open = async || {
+            let threads = forge.review_threads("alpha", 7).await.unwrap();
+            assert!(!threads[0].resolved);
+            let first = threads[0].first_comment.as_ref().unwrap();
+            assert_eq!(first.body, "Why this default?");
+            assert_eq!(first.author, None, "two outstanding authors");
+        };
+        assert_open().await;
+        let before = findings::read(&store, &key(t)).await.unwrap();
+        assert_eq!(
+            resolve(Asker::Seat(seat("r6")), OTHER_HEAD).await,
+            ResolveOutcome::Forbidden
+        );
+        assert_eq!(fx.fake.posts_to("pulls/7/reviews"), posts);
+        assert_eq!(findings::read(&store, &key(t)).await.unwrap(), before);
+        assert_open().await;
+
+        // A subsequent publication must persist that same boundary for a later push.
+        assert_eq!(
+            resolve(Asker::Owner, OTHER_HEAD).await,
+            ResolveOutcome::Resolved
+        );
+        fx.fake.set(|s| s.head = HEAD.into());
+        assert_open().await;
     }
 }
 
