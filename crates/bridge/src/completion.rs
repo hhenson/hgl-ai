@@ -30,7 +30,7 @@ impl<B: BusApi> Bridge<B> {
     /// A retired handoff may only start from an existing reservation.
     async fn retain_reserved_handoffs(
         &self,
-        seat: &SeatRt,
+        seat: &Arc<SeatRt>,
         st: &mut SeatState<B::Delivery>,
     ) -> bool {
         if self.roles.reserves_work_slot(seat.config())
@@ -43,8 +43,17 @@ impl<B: BusApi> Bridge<B> {
                 .iter()
                 .filter(|d| matches!(d.note().kind, Kind::Assign | Kind::Sendback))
                 .filter_map(|d| Some((d.note().task()?, d.stamp())))
-                .collect();
-            match Box::pin(bus.retired_handoffs(seat.name(), handoffs)).await {
+                .collect::<Vec<_>>();
+            if handoffs.is_empty() {
+                return !st.pending.is_empty();
+            }
+            let checked = Box::pin(async {
+                let retired = bus.retired_handoffs(seat.name(), handoffs).await?;
+                self.confirm_seat_lease(seat).await?;
+                Ok::<_, BusError>(retired)
+            })
+            .await;
+            match checked {
                 Ok(retired) => {
                     for (task, stamp) in retired {
                         tracing::warn!(seat = %seat.name(), %task, seq = stamp.seq, "retired handoff has no capacity reservation");

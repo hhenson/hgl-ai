@@ -295,10 +295,7 @@ pub(super) async fn reservations(
     pending: &[Assignment],
     stream: &str,
 ) -> Result<Vec<Assignment>> {
-    let (current, first, _) = bus.notes_window().await?;
-    if current != stream {
-        return Err(crate::invalid("notes stream changed during admission"));
-    }
+    check_stream(bus, stream).await?;
     let start = created(stream)?;
     let mut settled = BTreeMap::new();
     let mut by_task = BTreeMap::<_, Vec<_>>::new();
@@ -333,24 +330,24 @@ pub(super) async fn reservations(
             if !a.in_flight || done == Some(position) {
                 queued.push(Assignment {
                     in_flight: false,
-                    buffered: false,
                     ..a.clone()
                 });
                 // An admitted generation covers its predecessors, never its successors.
                 break;
             }
-            if position.0 != start || a.seq < first {
-                let stamp = hgl_ai_bus::DeliveryStamp {
-                    stream_created: position.0,
-                    seq: a.seq,
+            // A note can disappear inside the retained range. Outside the
+            // inbox only the live buffering lease can still start this work.
+            let runnable =
+                if position.0 == start && bus.handoff_at(seat, task, a.seq, start).await? {
+                    a.seq > settled[seat]
+                } else {
+                    let stamp = hgl_ai_bus::DeliveryStamp {
+                        stream_created: position.0,
+                        seq: a.seq,
+                    };
+                    bus.buffered_handoff(seat, task, stamp).await?
                 };
-                if a.buffered || bus.buffered_handoff(seat, task, stamp).await? {
-                    queued.push(Assignment {
-                        buffered: true,
-                        ..a.clone()
-                    });
-                }
-            } else if a.seq > settled[seat] {
+            if runnable {
                 queued.push(a.clone());
             }
         }

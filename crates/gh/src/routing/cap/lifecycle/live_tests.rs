@@ -79,6 +79,26 @@ async fn settled_after_checkpoint_recovers_only_matching_completion() {
     );
 }
 
+async fn try_last_slot(b: &Bus, mut checkpoint: serde_json::Value) -> Admission {
+    let mut fx = Fixture::new(&["demo"]);
+    fx.s.open_pr_caps.insert("demo".into(), 1);
+    fx.api.set(|r| {
+        r.issue(1);
+        r.issue(2);
+    });
+    checkpoint["feature_intake"] = json!(true);
+    checkpoint["repos"]["demo"]["cap"] = json!(1);
+    b.state_put(KEY, &checkpoint.to_string()).await.unwrap();
+    let dispatch = Dispatch::new(&fx.s, b, GhLaunch::Unattended);
+    let mut other = assignment_note(2);
+    other.recipient = Seat::new("other").unwrap();
+    fx.run(dispatch.send(&other, None, None, async |pos| {
+        b.send_with_id_after(&other, "second", &pos).await
+    }))
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn buffered_assignment_holds_last_slot_across_expiry_and_replacement() {
     for replace in [false, true] {
@@ -93,11 +113,16 @@ async fn buffered_assignment_holds_last_slot_across_expiry_and_replacement() {
         let mut history = History::default();
         let before = publish(&b, &mut history).await;
         assert!(before.pending[0].in_flight);
+        let mut lease = b
+            .lock_acquire(&hgl_ai_proto::seat_lock_key(&note.recipient), "bridge")
+            .await
+            .unwrap();
         assert!(
-            b.buffer_handoff(&note.recipient, &task, d.stamp())
+            b.buffer_handoff(&note.recipient, &task, d.stamp(), &lease.record().token)
                 .await
                 .unwrap()
         );
+        lease.refresh().await.unwrap();
         if replace {
             recreate(&h.url).await;
         } else {
@@ -109,41 +134,23 @@ async fn buffered_assignment_holds_last_slot_across_expiry_and_replacement() {
                 .await
                 .unwrap();
         }
-        let mut snapshot = publish(&b, &mut History::default()).await;
+        let snapshot = publish(&b, &mut History::default()).await;
         assert_eq!(snapshot.repos["demo"].tasks, [1]);
-        assert!(snapshot.pending[0].in_flight && snapshot.pending[0].buffered);
+        assert!(snapshot.pending[0].in_flight);
         assert!(
             b.retired_handoffs(&note.recipient, vec![(task.clone(), d.stamp())])
                 .await
                 .unwrap()
                 .is_empty()
         );
-        let mut fx = Fixture::new(&["demo"]);
-        fx.s.open_pr_caps.insert("demo".into(), 1);
-        fx.api.set(|r| {
-            r.issue(1);
-            r.issue(2);
-        });
-        snapshot.feature_intake = true;
-        snapshot.repos.get_mut("demo").unwrap().cap = Some(1);
-        b.state_put(KEY, &serde_json::to_string(&snapshot).unwrap())
-            .await
-            .unwrap();
-        let dispatch = Dispatch::new(&fx.s, &b, GhLaunch::Unattended);
-        let mut other = assignment_note(2);
-        other.recipient = Seat::new("other").unwrap();
-        let result = fx
-            .run(dispatch.send(&other, None, None, async |pos| {
-                b.send_with_id_after(&other, "second", &pos).await
-            }))
-            .await
-            .unwrap();
+        let result = try_last_slot(&b, json!(snapshot)).await;
         assert!(
             matches!(result, Admission::Refused(why) if why.contains("cap reached: demo 1 of 1"))
         );
         b.assign_done_delivery(&note.recipient, &task, d.stamp())
             .await
             .unwrap();
+        assert!(lease.release().await.unwrap());
         let admitted = publish(&b, &mut History::default()).await;
         assert_eq!(admitted.repos["demo"].tasks, [1]);
         assert!(!admitted.pending[0].in_flight);
@@ -173,7 +180,15 @@ async fn unobserved_buffer_cannot_start_after_replacement_reuses_its_sequence() 
     let mut inbox = b.inbox(seat).await.unwrap();
     b.send(&note).await.unwrap();
     let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
-    assert!(b.buffer_handoff(seat, &task, d.stamp()).await.unwrap());
+    let lease = b
+        .lock_acquire(&hgl_ai_proto::seat_lock_key(seat), "bridge")
+        .await
+        .unwrap();
+    assert!(
+        b.buffer_handoff(seat, &task, d.stamp(), &lease.record().token)
+            .await
+            .unwrap()
+    );
     assert!(
         b.retired_handoffs(seat, vec![(task.clone(), d.stamp())])
             .await
@@ -190,6 +205,126 @@ async fn unobserved_buffer_cannot_start_after_replacement_reuses_its_sequence() 
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn selective_deletion_requires_a_checkpoint_to_keep_the_last_slot() {
+    for checkpoint in [false, true] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let note = assignment_note(1);
+        let seat = &note.recipient;
+        let task = note.task().unwrap();
+        let lease = b
+            .lock_acquire(&hgl_ai_proto::seat_lock_key(seat), "bridge")
+            .await
+            .unwrap();
+        let side = Note::new(seat.clone(), note.sender.clone(), Kind::Note, "retained");
+        let first = b.send(&side).await.unwrap().seq;
+        let mut inbox = b.inbox(seat).await.unwrap();
+        let seq = b.send(&note).await.unwrap().seq;
+        let last = b.send_with_id(&side, "after").await.unwrap().seq;
+        assert!(first < seq && seq < last);
+        let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+        assert_eq!(d.seq, seq);
+        let handoff = || vec![(task.clone(), d.stamp())];
+        assert!(
+            b.buffer_handoff(seat, &task, d.stamp(), &lease.record().token)
+                .await
+                .unwrap()
+        );
+        assert!(
+            b.retired_handoffs(seat, handoff())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        if checkpoint {
+            assert_eq!(
+                publish(&b, &mut History::default()).await.repos["demo"].tasks,
+                [1]
+            );
+        }
+        let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+        js.get_stream(STREAM_NOTES)
+            .await
+            .unwrap()
+            .delete_message(seq)
+            .await
+            .unwrap();
+        assert_eq!(
+            b.notes_window().await.unwrap(),
+            (d.stamp().stream_created.to_string(), first, last)
+        );
+        assert!(
+            !b.handoff_at(seat, &task, seq, d.stamp().stream_created)
+                .await
+                .unwrap()
+        );
+        let snapshot = publish(&b, &mut History::default()).await;
+        assert_eq!(snapshot.repos["demo"].tasks.len(), usize::from(checkpoint));
+        let result = try_last_slot(&b, json!(snapshot)).await;
+        if checkpoint {
+            assert!(
+                matches!(result, Admission::Refused(why) if why.contains("cap reached: demo 1 of 1"))
+            );
+        } else {
+            assert!(matches!(result, Admission::Sent(_)));
+        }
+        assert_eq!(
+            b.retired_handoffs(seat, handoff())
+                .await
+                .unwrap()
+                .is_empty(),
+            checkpoint
+        );
+        assert!(lease.release().await.unwrap());
+        let after = publish(&b, &mut History::default()).await;
+        assert!(!after.repos["demo"].tasks.contains(&1));
+    }
+}
+
+#[tokio::test]
+async fn a_dead_bridge_cannot_pin_a_buffer_in_the_checkpoint() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let note = assignment_note(1);
+    let seat = &note.recipient;
+    let task = note.task().unwrap();
+    let key = hgl_ai_proto::seat_lock_key(seat);
+    let lease = b.lock_acquire(&key, "bridge").await.unwrap();
+    let mut inbox = b.inbox(seat).await.unwrap();
+    b.send(&note).await.unwrap();
+    let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    assert!(
+        b.buffer_handoff(seat, &task, d.stamp(), &lease.record().token)
+            .await
+            .unwrap()
+    );
+    assert_eq!(publish(&b, &mut History::default()).await.pending.len(), 1);
+    recreate(&h.url).await;
+    let snapshot = publish(&b, &mut History::default()).await;
+    assert_eq!(snapshot.repos["demo"].tasks, [1]);
+    // Simulate a persisted flag from an older coordinator and a restart
+    // that takes over the same seat before the next capacity refresh.
+    let mut old = serde_json::to_value(snapshot).unwrap();
+    old["pending"][0]["buffered"] = json!(true);
+    b.state_put(KEY, &old.to_string()).await.unwrap();
+    let _successor = b.lock_take_over(&key, "successor", "bridge").await.unwrap();
+    assert!(!b.buffered_handoff(seat, &task, d.stamp()).await.unwrap());
+    assert_eq!(
+        b.retired_handoffs(seat, vec![(task, d.stamp())])
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let result = try_last_slot(&b, old).await;
+    assert!(matches!(result, Admission::Sent(_)));
+    for _ in 0..2 {
+        let restored = publish(&b, &mut History::default()).await;
+        assert_eq!(restored.repos["demo"].tasks, [2]);
+    }
 }
 
 #[tokio::test]

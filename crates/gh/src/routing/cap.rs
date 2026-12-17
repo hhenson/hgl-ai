@@ -174,7 +174,6 @@ fn fold(pending: &mut Vec<Assignment>, seq: u64, note: &Note) {
                 class: note.class,
                 branch: note.branch.clone(),
                 in_flight: true,
-                buffered: false,
             });
         }
         // Landed only ends a matching checkout. Wait for the bridge’s HGL_ENDED record.
@@ -245,7 +244,6 @@ impl Work {
                         class: None,
                         branch: None,
                         in_flight: false,
-                        buffered: false,
                     });
                 }
             }
@@ -290,7 +288,6 @@ impl Work {
             branch: t.branch.clone(),
             seq: t.handoff_position().1.unwrap_or(0),
             in_flight: false,
-            buffered: false,
         }));
         all
     }

@@ -119,10 +119,6 @@ pub struct Assignment {
     /// the next coordinator round or a matching end.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_flight: bool,
-    /// A runnable delivery outlived its inbox. Retain the evidence past
-    /// marker expiry, without promoting it to an ownership transfer.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub buffered: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]

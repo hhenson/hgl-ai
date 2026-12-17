@@ -1347,13 +1347,16 @@ landing fails; a repository with no `main` (HTTP 404) is left out with a warning
 The stream creation time and sequence identify the delivery that ended the task.
 A later end replaces an earlier one. A record outlives the notes stream by a day.
 
-`HGL_ENDED/<seat>.<repo>-<issue>.buffer.<stream>.<seq>` records a bridge
-buffering an Assign or Sendback. The bridge writes the marker before making
-the delivery runnable and checks retention after the write. If the inbox
-disappears, capacity retains the matching checkpointed reservation until
-handoff, end or closure. Buffering alone cannot transfer ownership. Before
-planning a turn, the bridge discards expired deliveries without a matching
-reservation. A new assignment must pass admission again.
+`HGL_ENDED/<seat>.<repo>-<issue>.buffer.<stream>.<seq>.<lease>` records
+a bridge buffering an Assign or Sendback. The suffix is the SHA-256 hex
+digest of the seat lease token. The bridge writes the marker before making
+the delivery runnable. After writing and again before planning, check the
+exact retained message, including its stream, seat, task and kind. A missing
+message can run only with a matching checkpoint and live buffer marker.
+Capacity rechecks the marker against the current lease on every recovery.
+Renewal preserves it. Expiry or takeover ends temporary retention, even if
+an older checkpoint recorded buffering. Buffering alone cannot transfer
+ownership. Admitted work keeps its slot until landing or closure.
 
 `HGL_ENDED/<seat>.<repo>-<issue>.assign` records the latest clean Assign or
 Sendback handoff with the same format, retention and compare-and-set rule.

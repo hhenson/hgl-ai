@@ -483,7 +483,9 @@ impl Bus {
         let matches =
             parse_note(m.subject.as_str(), &m.payload, self.coord_seat()).is_ok_and(|note| {
                 note.recipient == *seat
-                    && note.task().as_ref() == Some(task)
+                    && note.task().is_some_and(|t| {
+                        t.issue == task.issue && t.repo.eq_ignore_ascii_case(&task.repo)
+                    })
                     && matches!(
                         note.kind,
                         hgl_ai_proto::Kind::Assign | hgl_ai_proto::Kind::Sendback

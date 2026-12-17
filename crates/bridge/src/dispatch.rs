@@ -282,7 +282,6 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         // Every note passes here before it can start a turn.
-        let mut known_end = None;
         if let Some(task) = d.note().task() {
             // Some legacy repository names (such as owner-qualified names) still
             // have a usable end key. They must go through normal end suppression.
@@ -293,7 +292,7 @@ impl<B: BusApi> Bridge<B> {
                 self.ack_ending(seat, st, d, &task).await;
                 return;
             }
-            match self.known_end(seat, &task, seq).await {
+            let known_end = match self.known_end(seat, &task, seq).await {
                 Ok(Some(end)) if seq < end => {
                     // Sent before its task ended, delivered after (hgl-ai#2): moot.
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, %task, "a note of an ended task sent before its end; acked");
@@ -315,9 +314,7 @@ impl<B: BusApi> Bridge<B> {
                     self.ack_ending(seat, st, d, &task).await;
                     return;
                 }
-                Ok(end) => {
-                    known_end = end;
-                }
+                Ok(end) => end,
                 Err(e) => {
                     // Without the hub's answer the note may be moot: no turn; held, kept
                     // alive, and looked at again (no delivery spent, PROTO-8).
@@ -325,12 +322,37 @@ impl<B: BusApi> Bridge<B> {
                     st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                     return;
                 }
+            };
+            // Reject duplicates before leaving evidence of a runnable buffer.
+            if d.note().kind == Kind::Assign {
+                let effective_end = known_end.max(lock(&seat.ended).get(&task));
+                match self
+                    .held_assign_reason(seat, &task, d.stamp(), effective_end, st)
+                    .await
+                {
+                    Ok(Some(why)) => {
+                        self.drop_assign(seat, d, &task, &why, st).await;
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), seq, %task, "checking assignment: {e}; held, looked at again in {:?}", self.opts.hub_retry);
+                        st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                        return;
+                    }
+                }
             }
             if matches!(d.note().kind, Kind::Assign | Kind::Sendback)
                 && self.roles.reserves_work_slot(seat.config())
                 && let Some(bus) = self.bus.jetstream_hub()
             {
-                match Box::pin(bus.buffer_handoff(seat.name(), &task, d.stamp())).await {
+                let buffered = Box::pin(async {
+                    let token = self.confirm_seat_lease(seat).await?;
+                    bus.buffer_handoff(seat.name(), &task, d.stamp(), &token)
+                        .await
+                })
+                .await;
+                match buffered {
                     Ok(true) => {}
                     Ok(false) => {
                         tracing::warn!(seat = %seat.name(), %task, seq, "handoff expired before buffering");
@@ -379,30 +401,9 @@ impl<B: BusApi> Bridge<B> {
             }
             self.end_task(seat, d, st, control).await;
         } else if d.note().kind == Kind::Assign
-            && let Some(task) = d.note().task()
+            && (*control.borrow() != RunState::Serving || *seat.lost.borrow())
         {
-            let effective_end = known_end.max(lock(&seat.ended).get(&task));
-            match self
-                .held_assign_reason(seat, &task, d.stamp(), effective_end, st)
-                .await
-            {
-                Ok(Some(why)) => {
-                    self.drop_assign(seat, d, &task, &why, st).await;
-                }
-                Ok(None) => {
-                    if *control.borrow() != RunState::Serving || *seat.lost.borrow() {
-                        st.pending.push(d);
-                    } else if seat.cfg.headless && self.defer_delivery(st, &d).await {
-                        st.tick_batch.insert(seq, d);
-                    } else {
-                        st.pending.push(d);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), seq, %task, "checking assignment: {e}; held, looked at again in {:?}", self.opts.hub_retry);
-                    st.deferred.push((d, Instant::now() + self.opts.hub_retry));
-                }
-            }
+            st.pending.push(d);
         } else if seat.cfg.headless && self.defer_delivery(st, &d).await {
             if let Some(resolved) = resolved_receipt {
                 st.resolved_receipts.insert(d.stamp(), resolved);
