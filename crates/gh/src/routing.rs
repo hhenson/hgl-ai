@@ -832,7 +832,8 @@ impl Facts<'_> {
         };
 
         let pick_for_tier = async |requirement: Option<class::Requirement>,
-                                   stage: Option<Model>|
+                                   stage: Option<Model>,
+                                   excluded: &[Family]|
                -> Result<Action> {
             let seats = if pool.has_tiers() {
                 match crate::tier::for_routing(gh, self.settings, pull.pr, pull.issue).await {
@@ -860,7 +861,7 @@ impl Facts<'_> {
                     .cloned()
                     .collect();
                 // Same-family eligibility is confined to the requested stage.
-                let mut action = self.pick_reviewer(pull, &seats, &[], past, requirement);
+                let mut action = self.pick_reviewer(pull, &seats, excluded, past, requirement);
                 if let Action::Review {
                     first: Some(first), ..
                 } = &mut action
@@ -1012,6 +1013,7 @@ impl Facts<'_> {
                     return Ok(self.handoff(handoff));
                 }
                 let gpt = policy::gpt(&authors);
+                let mut excluded = Vec::new();
                 if gpt && let Some(bus) = self.bus {
                     let check = async {
                         let forge = forge::for_repo(gh, self.settings, &key.repo)?;
@@ -1019,6 +1021,7 @@ impl Facts<'_> {
                         let turns = reviewers
                             .requests(bus, pr, head, &author_seats, &forge, &mut main)
                             .await?;
+                        excluded.clone_from(&turns.excluded);
                         let Some(proof) = turns.clean.as_ref().filter(|_| !turns.blocked()) else {
                             return Ok(turns.blocked());
                         };
@@ -1072,7 +1075,7 @@ impl Facts<'_> {
                     return Ok(Action::AlreadyRouted);
                 }
                 if gpt {
-                    let neon = pick_for_tier(requirement, Some(Model::Neon)).await?;
+                    let neon = pick_for_tier(requirement, Some(Model::Neon), &excluded).await?;
                     // A full prior reviewer requires a controller decision even
                     // when another model has room for a new first review.
                     if matches!(
@@ -1089,7 +1092,8 @@ impl Facts<'_> {
                         return Ok(attach_blocking_threads(neon, blocking_threads));
                     }
                 }
-                let action = pick_for_tier(requirement, gpt.then_some(Model::Sol)).await?;
+                let action =
+                    pick_for_tier(requirement, gpt.then_some(Model::Sol), &excluded).await?;
                 attach_blocking_threads(action, blocking_threads)
             }
             Kind::Receipt => {
@@ -5368,6 +5372,34 @@ mod tests {
                     .unwrap();
                 assert!(!matches!(action, Action::Review { .. }));
                 bridge.send(&reply).await.unwrap();
+                // An architect sign-off excludes the signer's family from
+                // both current coverage and the replacement pool.
+                let mut protected = s.clone();
+                protected.gates.entry("alpha".into()).or_default().owner_bar = true;
+                let mut host = bus.hosts().await.unwrap().pop().unwrap();
+                let mut architect = host.seats[1].clone();
+                architect.seat = Seat::new("arch").unwrap();
+                architect.role = Role::Architect;
+                let mut signoff = body.clone();
+                signoff.reviewer = architect.seat.clone();
+                signoff.kind = hgl_ai_proto::ReceiptKind::Signoff;
+                host.seats.push(architect);
+                bus.host_put(&host).await.unwrap();
+                let mut notice = reply.clone();
+                notice.sender = signoff.reviewer.clone();
+                notice.receipt_identity = None;
+                notice.body = serde_json::to_string(&signoff).unwrap();
+                bridge.send(&notice).await.unwrap();
+                fx.api.set(|r| {
+                    r.main.clone_from(&body.main);
+                    r.commit(&"c".repeat(40), &body.main);
+                });
+                let pool = Facts::load(&router, &protected, &infos).await.unwrap();
+                let plan = fx.run(pool.plan(&fx.gh, &ready(980, &head))).await.unwrap();
+                assert!(
+                    matches!(&plan, Action::Review {to,..} if to.as_str()=="r1"),
+                    "{plan:?}"
+                );
                 for (main, renew) in [("a", false), ("c", true)] {
                     fx.api.set(|r| r.main = main.repeat(40));
                     let facts = Facts::load(&router, &s, &infos).await.unwrap();

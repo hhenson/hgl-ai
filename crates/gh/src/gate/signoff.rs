@@ -29,6 +29,58 @@ impl Signoff {
     }
 }
 
+pub(super) async fn files(
+    forge: &impl Forge,
+    s: &Settings,
+    repo: &str,
+    main: &str,
+    head: &str,
+) -> Result<Vec<crate::forge::ChangedPath>> {
+    let auth = crate::forge::fetch_auth(forge.git_read_token(), s, repo)?;
+    read_changes(&s.clone_url_for(repo), main, head, auth.git_read()).await
+}
+
+/// GPT routing uses the same path requirement and exact or carried signers
+/// as the landing gate. Missing approval remains a separate landing check.
+pub(super) async fn review_exclusions(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+    main: &str,
+) -> Result<Vec<Family>> {
+    let rules = s.gate_rules(repo);
+    if !rules.signoff_paths.is_empty() {
+        let changes = Box::pin(files(forge, s, repo, main, head)).await;
+        if !needed(
+            true,
+            &rules.signoff_paths,
+            changes.as_deref().map_err(|_| "unreadable"),
+        )
+        .required()
+        {
+            return Ok(Vec::new());
+        }
+    }
+    let pr = forge.fetch_pr(repo, number).await?;
+    if pr.head != head {
+        return Err(crate::Error::Invalid(
+            "head moved while reading review exclusions".into(),
+        ));
+    }
+    let facts = Facts {
+        pr,
+        main: Some(main.into()),
+        ..Facts::default()
+    };
+    match Box::pin(check(forge, s, Some(bus), repo, &facts, &rules)).await? {
+        Signoff::Architect(families) => Ok(families.into_iter().collect()),
+        _ => Ok(Vec::new()),
+    }
+}
+
 pub(super) async fn check<F: Forge>(
     forge: &F,
     s: &Settings,

@@ -265,11 +265,17 @@ impl VerifiedReviews {
         (head, main): (&str, &str),
         candidates: impl Iterator<Item = (u64, &'a str)> + Send,
     ) -> Result<Option<Self>> {
-        Ok(
-            Self::verify(bus, s, repo, pr, head, candidates, Purpose::Gate(main))
-                .await?
-                .current,
-        )
+        Ok(Box::pin(Self::verify(
+            bus,
+            s,
+            repo,
+            pr,
+            head,
+            candidates,
+            Purpose::Gate(main),
+        ))
+        .await?
+        .current)
     }
 
     // Historical verification checks the original checkout at its own main.
@@ -365,18 +371,39 @@ impl VerifiedReviews {
                     // Shared intake only accepts a retained, assigned original.
                     if bus.permits_note_sender(repo, &r.reviewer).is_some()
                         || item.msg_id.as_deref() != Some(&note.msg_id())
-                        || self::reviewer(&hosts, &r.reviewer).is_none_or(|(host, _)| {
-                            s.review_publishers.host(&r.reviewer) != Some(host)
-                        })
                         || !authenticated(bus, &publishers, item).await?
                     {
                         continue;
                     }
+                    // Registry and signature establish historical origin.
+                    // Today's advertisement is required only for live credit.
+                    if self::reviewer(&hosts, &r.reviewer)
+                        .is_none_or(|(host, _)| s.review_publishers.host(&r.reviewer) != Some(host))
+                    {
+                        if !matches!(purpose, Purpose::History { .. }) {
+                            continue;
+                        }
+                        live = None;
+                    }
                 }
             }
-            let mut confirmation = None;
-            let assignment_seq = if needs_request {
-                let Some(Assignment { request, current }) = Box::pin(assignment(
+            // A verified pin can also be the registered bridge. Recover
+            // that assigned path for canonical originals during replay.
+            // Direct proof still stands on its own.
+            let pinned_bridge = matches!(purpose, Purpose::History { .. })
+                && !item.signed_sender()
+                && pin.is_some_and(|key| {
+                    publishers
+                        .get(&r.reviewer)
+                        .is_some_and(|keys| keys.contains(key))
+                })
+                && bus.permits_note_sender(repo, &r.reviewer).is_none()
+                && item.msg_id.as_ref() == Some(&note.msg_id())
+                && note.repo.is_some()
+                && note.issue == pr
+                && !r.evidence.trim().is_empty();
+            let assigned = if needs_request || pinned_bridge {
+                Box::pin(assignment(
                     bus,
                     s,
                     &r,
@@ -385,7 +412,12 @@ impl VerifiedReviews {
                     &publishers,
                 ))
                 .await?
-                else {
+            } else {
+                None
+            };
+            let mut confirmation = None;
+            let assignment_seq = if needs_request {
+                let Some(Assignment { request, current }) = assigned else {
                     continue;
                 };
                 if !current {
@@ -420,7 +452,7 @@ impl VerifiedReviews {
                 }
                 Some(request.seq)
             } else {
-                None
+                assigned.map(|a| a.request.seq)
             };
             if let Purpose::History { finding } = purpose {
                 completed.insert(seq, assignment_seq);

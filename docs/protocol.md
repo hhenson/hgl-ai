@@ -1613,19 +1613,26 @@ reopening resolved findings. Landing still requires current proof.
 Independent direct originals can cover the revision. The train names
 the signing coordinator or controller as the handoff sender. On shared
 intake the coordinator's signature on the old controller-labelled notice
-without a base establishes only a scheduling handoff. Only an answer to
+without a base establishes only a scheduling handoff. A supported runtime
+tag survives a controller profile change. Only an answer to
 a subsequent assignment completes a pending train handoff. A checkout
 stamp binds that answer to its request. Without one, an unambiguous full
 answer can complete the turn at the signed handoff's `base` commit.
 If the assignment follows moving `main`, a verified clean also completes
 the turn when its reviewed revision descends from that commit and is on
-actual main. For retained handoffs without a base, the clean must bind
-the unique full assignment and name a revision on actual main. A direct
-statement without that binding cannot close the turn. A later advance
-requires fresh full coverage for landing.
+actual main. With no handoff or no recorded base, an unstamped clean
+must bind the unique full assignment and name a revision on actual main.
+Pinning a registered bridge key preserves that binding for canonical
+assigned originals. A direct statement without that binding cannot close
+the turn. A later advance requires fresh full coverage for landing.
 Reassignment ends live credit from the prior turn. Scheduling checks
 resolution against the assignment in force when the original arrived.
 A sleeping reviewer keeps completed coverage but cannot take new work.
+Losing a host or changing roles leaves authenticated completion history
+intact. Ready and train exclude required architect signers' families
+from coverage. The train checks renewal before merge prediction for
+every admitted head. Expired coverage after a resolved objection keeps
+the car waiting for review. A later unresolved finding still removes it.
 Ready waits on a pending delta only while its base is a live ancestor
 and, for an admitted car, its exact predecessor. A dropped or unrelated
 open tip cannot hold renewal. Landing requires the base on actual main.

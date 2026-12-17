@@ -1,3 +1,6 @@
+#[path = "train_review.rs"]
+mod renewal;
+
 use super::*;
 use crate::train;
 use hgl_ai_proto::build::{BuilderRecord, Platform, builder_inbox};
@@ -8740,9 +8743,17 @@ async fn renew_assigned_turn(legacy: bool) {
     let renew = async |revision: &str| {
         fx.run(async {
             let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
-            train::stale_answer(&forge, &bus, &s, "alpha", &car, (revision, revision))
-                .await
-                .unwrap()
+            train::stale_answer(
+                &forge,
+                &bus,
+                &s,
+                "alpha",
+                &car,
+                (revision, revision),
+                &mut train::CarGate::Wait,
+            )
+            .await
+            .unwrap()
         })
         .await
     };
@@ -8922,10 +8933,28 @@ async fn moved_gpt_car_recovers_an_old_coordinator_handoff_in_the_controller_inb
     Box::pin(replay_legacy_handoff(InitialHandoff::OldCoordinator)).await;
 }
 
+#[tokio::test]
+async fn moved_gpt_car_keeps_the_assigned_path_when_the_bridge_key_is_also_pinned() {
+    Box::pin(replay_legacy_handoff(InitialHandoff::PinnedBridge)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_preserves_history_when_the_reviewer_leaves_the_host() {
+    Box::pin(replay_legacy_handoff(InitialHandoff::Offline)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_keeps_a_ready_assignment_pending_after_an_off_main_clean() {
+    Box::pin(replay_legacy_handoff(InitialHandoff::Ready)).await;
+}
+
 enum InitialHandoff {
     New,
     Controller,
     OldCoordinator,
+    PinnedBridge,
+    Offline,
+    Ready,
 }
 
 async fn replay_legacy_handoff(source: InitialHandoff) {
@@ -8980,9 +9009,23 @@ async fn replay_legacy_handoff(source: InitialHandoff) {
     let bus = connect(&coord).await;
     let controller = connect(&controller).await;
     let reviewer = connect(&worker).await;
-    review_registry(&hub, &users, &mut s, &["r1"]);
+    // The controller control has only a direct pin. PinnedBridge
+    // independently registers the same key for the assigned path too.
+    review_registry(
+        &hub,
+        &users,
+        &mut s,
+        if matches!(source, InitialHandoff::Controller) {
+            &[]
+        } else {
+            &["r1"]
+        },
+    );
     let revisionless = !matches!(source, InitialHandoff::New);
-    let pinned = matches!(source, InitialHandoff::Controller);
+    let pinned = matches!(
+        source,
+        InitialHandoff::Controller | InitialHandoff::PinnedBridge
+    );
     if pinned {
         s.gates
             .entry("alpha".into())
@@ -9022,6 +9065,12 @@ async fn replay_legacy_handoff(source: InitialHandoff) {
             s.controller_runtime
         ),
     );
+    if matches!(source, InitialHandoff::OldCoordinator) {
+        s.controller_runtime = "claude".into();
+        handoff.body = format!(
+            "[codex] Review handoff: alpha#7 at {head}\n\nSelect an eligible first reviewer for a full review at the new head."
+        );
+    }
     handoff.repo = Some("alpha".into());
     handoff.issue = 7;
     handoff.head = Some(head.clone());
@@ -9055,7 +9104,9 @@ async fn replay_legacy_handoff(source: InitialHandoff) {
             .0
             .into_iter()
             .filter(|n| {
-                n.note.body.contains("Review handoff:") && !n.note.body.ends_with("Wrong signer.")
+                n.note.body.contains("Review handoff:")
+                    && !n.note.body.ends_with("Wrong signer.")
+                    && !n.note.body.starts_with("[unknown]")
             })
             .map(|n| (n.note.sender, n.note.base))
             .collect::<Vec<_>>()
@@ -9077,6 +9128,10 @@ async fn replay_legacy_handoff(source: InitialHandoff) {
         n.head = Some(head.clone());
         n.repo = Some("alpha".into());
         n.issue = 7;
+        if direct && revision == old && matches!(source, InitialHandoff::PinnedBridge) {
+            n.repo = None;
+            n.issue = 0;
+        }
         if direct {
             n.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
         }
@@ -9122,8 +9177,20 @@ async fn replay_legacy_handoff(source: InitialHandoff) {
         reviewer.send(&wrong).await.unwrap();
         assert!(!replay().await.train_waiting());
     }
-    let initial = if revisionless {
-        let publisher = if pinned { &controller } else { &bus };
+    if matches!(source, InitialHandoff::OldCoordinator) {
+        let mut bad_tag = handoff.clone();
+        bad_tag.body = bad_tag.body.replace("[codex]", "[unknown]");
+        bus.send(&bad_tag).await.unwrap();
+        assert!(!replay().await.train_waiting());
+    }
+    let initial = if matches!(source, InitialHandoff::Ready) {
+        (s.controller.clone(), None)
+    } else if revisionless {
+        let publisher = if matches!(source, InitialHandoff::Controller) {
+            &controller
+        } else {
+            &bus
+        };
         publisher.send(&handoff).await.unwrap();
         (s.controller.clone(), None)
     } else {
@@ -9132,8 +9199,10 @@ async fn replay_legacy_handoff(source: InitialHandoff) {
         assert_eq!(pass(false).await, execute);
         (s.coord_seat.clone(), Some(a.clone()))
     };
-    assert!(replay().await.train_waiting());
-    assert_eq!(handoffs().await, std::slice::from_ref(&initial));
+    if !matches!(source, InitialHandoff::Ready) {
+        assert!(replay().await.train_waiting());
+        assert_eq!(handoffs().await, std::slice::from_ref(&initial));
+    }
     fx.api.set(|r| r.main.clone_from(&b));
     let mut ask = Note::new(
         s.controller.clone(),
@@ -9158,20 +9227,39 @@ async fn replay_legacy_handoff(source: InitialHandoff) {
     assert!(replay().await.blocked());
     assert_eq!(pass(true).await, wait);
     assert_eq!(pass(false).await, wait);
-    let answer = reply(&b, false).await;
+    let answer = reply(&b, matches!(source, InitialHandoff::PinnedBridge)).await;
     assert!(proof(answer, &b).await);
     assert!(!replay().await.train_waiting());
     assert_eq!(pass(true).await, wait);
     assert_eq!(pass(false).await, wait);
     fx.api.set(|r| r.main.clone_from(&c));
     assert!(!proof(answer, &c).await);
+    if matches!(source, InitialHandoff::Offline) {
+        review_host(&admin, &[("r1", "implementor", "gpt", model)]).await;
+        assert!(!proof(answer, &b).await);
+        assert!(!replay().await.train_waiting());
+        admin.host_del("review").await.unwrap();
+        assert!(!proof(answer, &b).await);
+    }
     assert!(!replay().await.train_waiting());
+    let preview = ["#7: would request review renewal"];
+    let execute = ["#7: requested review renewal"];
     assert_eq!(pass(true).await, preview);
+    if matches!(source, InitialHandoff::Ready) {
+        assert!(handoffs().await.is_empty());
+        assert_eq!(pass(false).await, execute);
+        assert_eq!(handoffs().await, [(s.coord_seat.clone(), Some(c))]);
+        lock.release().await;
+        return;
+    }
     assert_eq!(handoffs().await, std::slice::from_ref(&initial));
     assert_eq!(pass(false).await, execute);
     let replacement = replay().await;
     assert!(replacement.train_waiting() && !replacement.blocked());
     fx.api.set(|r| r.main.clone_from(&d));
+    if matches!(source, InitialHandoff::Offline) {
+        review_host(&admin, &[("r1", "reviewer", "gpt", model)]).await;
+    }
     assert_eq!(pass(true).await, wait);
     assert_eq!(pass(false).await, wait);
     ask.body.push_str(" Renew.");
@@ -9417,9 +9505,17 @@ async fn moved_gpt_review(case: &str) {
                 (&base, &base, false),
             ] {
                 assert_eq!(
-                    train::stale_answer(&forge, &b, &s, "alpha", car, (actual, ahead))
-                        .await
-                        .unwrap(),
+                    train::stale_answer(
+                        &forge,
+                        &b,
+                        &s,
+                        "alpha",
+                        car,
+                        (actual, ahead),
+                        &mut train::CarGate::Wait
+                    )
+                    .await
+                    .unwrap(),
                     renew
                 );
             }
@@ -9476,6 +9572,7 @@ async fn moved_gpt_review(case: &str) {
                             "alpha",
                             &snapshot.train.cars[0],
                             (&prior.main, &prior.main),
+                            &mut train::CarGate::Wait,
                         )
                         .await
                         .unwrap()
@@ -9509,6 +9606,7 @@ async fn moved_gpt_review(case: &str) {
                     "alpha",
                     &snapshot.train.cars[0],
                     (&prior.main, &prior.main),
+                    &mut train::CarGate::Wait,
                 )
                 .await
             })

@@ -9,6 +9,8 @@ pub(crate) struct Requests {
     awaiting_handoff: bool,
     /// Last authenticated answer, even if a changed live binding prevents credit.
     pub answered: u64,
+    last_completed: Option<u64>,
+    pub excluded: Vec<Family>,
     pub clean: Option<VerifiedReviews>,
 }
 
@@ -20,6 +22,28 @@ impl Requests {
     /// Ready can assign the requested review while the train waits for it.
     pub(crate) fn train_waiting(&self) -> bool {
         self.blocked() || self.awaiting_handoff
+    }
+
+    /// Only the original order counts. Include gate findings even when
+    /// replay could not bind them to a specific assigned turn.
+    pub(crate) async fn resolved_findings(
+        &self,
+        bus: &Bus,
+        s: &Settings,
+        repo: &str,
+        pr: u64,
+        head: &str,
+    ) -> Result<bool> {
+        let Some(clean) = self.last_completed.filter(|_| !self.objection) else {
+            return Ok(false);
+        };
+        let latest = crate::gate::receipts(bus, s, repo, pr)
+            .await?
+            .into_iter()
+            .filter(|r| r.receipt.head == head && r.receipt.verdict == Verdict::Findings)
+            .map(|r| r.source_seq)
+            .max();
+        Ok(latest.is_some_and(|finding| finding < clean))
     }
 
     /// For scheduling only. A delta can wait for its exact predecessor.
@@ -75,10 +99,12 @@ async fn legacy_coord_handoff(
         || n.base.is_some()
         || bus.permits_note_sender(repo, coord).is_some()
         || item.msg_id.as_ref() != Some(&n.msg_id())
-        || !n.body.starts_with(&format!(
-            "[{}] Review handoff: {repo}#{} at {head}\n\nSelect an eligible first reviewer for a full review at the new head.",
-            s.controller_runtime, n.issue
-        ))
+        || !n.body.strip_prefix('[').and_then(|b| b.split_once("] ")).is_some_and(|(tag, body)| {
+            tag.parse::<hgl_ai_proto::Runtime>().is_ok() && body.starts_with(&format!(
+                "Review handoff: {repo}#{} at {head}\n\nSelect an eligible first reviewer for a full review at the new head.",
+                n.issue
+            ))
+        })
     {
         return Ok(false);
     }
@@ -163,18 +189,16 @@ impl StageReviewers<'_> {
                         // Checkout stamps identify the exact turn. A legacy
                         // reply must establish the revision of the handoff
                         // and pass the original evidence checks below.
-                        match handoff
-                            .as_ref()
-                            .filter(|(seq, _)| request.seq > *seq && n.receipt_checkout.is_none())
+                        let prior = handoff.as_ref().filter(|(seq, _)| request.seq > *seq);
+                        if n.receipt_checkout.is_none() && r.verdict == Verdict::Clean {
+                            // Ready can assign a full review without a train notice.
+                            // Its unstamped answer must also be on actual main.
+                            let base = prior.and_then(|(_, base)| base.clone());
+                            legacy_answers.insert(item.seq, (request.seq, base, r.main));
+                        } else if n.receipt_checkout.is_some()
+                            || prior.is_none_or(|(_, base)| base.as_ref() == Some(&r.main))
                         {
-                            Some((_, base)) if r.verdict == Verdict::Clean => {
-                                legacy_answers
-                                    .insert(item.seq, (request.seq, base.clone(), r.main));
-                            }
-                            Some((_, base)) if base.as_ref() != Some(&r.main) => {}
-                            _ => {
-                                answered_requests.insert(request.seq);
-                            }
+                            answered_requests.insert(request.seq);
                         }
                     }
                     state.answered = state.answered.max(item.seq);
@@ -237,11 +261,25 @@ impl StageReviewers<'_> {
                 advances.push((request, base, reviewed));
             }
         }
+        if s.gate_rules(self.repo).owner_bar {
+            let tip = match main {
+                Some(tip) => tip,
+                None => main.insert(forge.main_head(self.repo).await?),
+            };
+            state.excluded = Box::pin(crate::gate::signoff::review_exclusions(
+                forge, s, bus, self.repo, pr, head, tip,
+            ))
+            .await?;
+        }
         let mut pending: BTreeSet<_> = turns
             .iter()
             .filter_map(|(seat, t)| {
                 let seq = t.request.as_ref()?.seq;
-                (!answered_requests.contains(&seq) && self.assigned(seat)).then_some(seq)
+                (!answered_requests.contains(&seq)
+                    && self.assigned(seat)
+                    && reviewer(self.hosts, seat)
+                        .is_some_and(|(_, r)| !state.excluded.contains(&r.family)))
+                .then_some(seq)
             })
             .collect();
         let mut waiting = handoff
@@ -278,12 +316,14 @@ impl StageReviewers<'_> {
             }
         }
         state.awaiting_handoff = waiting.is_some();
-        state.objection = finding != 0
-            && history
-                .completed
-                .last_key_value()
-                .is_none_or(|(seq, _)| *seq <= finding);
-        state.clean = history.current;
+        state.last_completed = history.completed.last_key_value().map(|(&seq, _)| seq);
+        state.objection = finding != 0 && state.last_completed.is_none_or(|seq| seq <= finding);
+        state.clean = history.current.and_then(|mut proof| {
+            proof
+                .reviews
+                .retain(|_, original| !state.excluded.contains(&original.receipt.family));
+            (!proof.reviews.is_empty()).then_some(proof)
+        });
         state.pending = !pending.is_empty() || bus.notes_tail().await?.0 != generation;
         Ok(state)
     }

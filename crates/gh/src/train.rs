@@ -3033,9 +3033,12 @@ pub(crate) async fn stale_answer(
     repo: &str,
     car: &Car,
     (main, ahead): (&str, &str),
+    gate: &mut CarGate,
 ) -> Result<bool> {
     use crate::gate::policy;
-    if !s.gate_rules(repo).receipt {
+    if !matches!(gate, CarGate::Wait | CarGate::Failed(GateFailure::Findings))
+        || !s.gate_rules(repo).receipt
+    {
         return Ok(false);
     }
     let pr = forge.fetch_pr(repo, car.pr).await?;
@@ -3059,7 +3062,18 @@ pub(crate) async fn stale_answer(
         &mut Some(main.into()),
     ))
     .await?;
-    if turns.train_waiting() || turns.answered == 0 {
+    if *gate == CarGate::Failed(GateFailure::Findings) {
+        if !turns
+            .resolved_findings(bus, s, repo, car.pr, &car.head)
+            .await?
+        {
+            return Ok(false);
+        }
+        // An expired clean may expose an older objection. Keep the car
+        // waiting even on later passes while its replacement is pending.
+        *gate = CarGate::Wait;
+    }
+    if car.asked.is_some() || turns.train_waiting() || turns.answered == 0 {
         return Ok(false);
     }
     Ok(!Box::pin(turns.covered(forge, repo, main, |base| base == ahead)).await?)
@@ -4966,7 +4980,32 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             lines.push(format!("#{}: waiting for car ahead", car.pr));
             break;
         };
-        let gate = inspector.inspect(&car, &ahead).await?;
+        let mut gate = inspector.inspect(&car, &ahead).await?;
+        if Box::pin(stale_answer(
+            &crate::forge::for_repo(gh, settings, repo)?,
+            bus,
+            settings,
+            repo,
+            &car,
+            (&main, &ahead),
+            &mut gate,
+        ))
+        .await?
+        {
+            if !dry_run {
+                Box::pin(request_review(
+                    gh, settings, bus, repo, lock, snapshot, index,
+                ))
+                .await?;
+            }
+            let action = if dry_run {
+                "would request"
+            } else {
+                "requested"
+            };
+            lines.push(format!("#{}: {action} review renewal", car.pr));
+            break;
+        }
         // A non-retryable gate failure removes a car before any branch build, after
         // fulfilling any deferred merge-only review on BuildFailed or BuildNotRun.
         if let CarGate::Failed(failure) = gate {
@@ -5069,17 +5108,7 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             }
             history::Prediction::Contained => {
                 if car.merge == Some(MergeKind::Author)
-                    && (car.review_asked.as_deref() != Some(car.head.as_str())
-                        || (gate == CarGate::Wait
-                            && Box::pin(stale_answer(
-                                &crate::forge::for_repo(gh, settings, repo)?,
-                                bus,
-                                settings,
-                                repo,
-                                &car,
-                                (&main, &ahead),
-                            ))
-                            .await?))
+                    && car.review_asked.as_deref() != Some(car.head.as_str())
                     && !inspector.receipt_carries(&car, &ahead).await?
                 {
                     if !dry_run {
@@ -5779,7 +5808,22 @@ async fn step_pass<G: crate::exec::Gh>(
             if index == 0 && outcome.waiting_for_verdict {
                 lines.push(outcome.line.clone());
             }
-            let verdict = car_gate(outcome);
+            let mut verdict = car_gate(outcome);
+            if Box::pin(stale_answer(
+                &crate::forge::for_repo(gh, settings, repo)?,
+                bus,
+                settings,
+                repo,
+                &car,
+                (&main, base),
+                &mut verdict,
+            ))
+            .await?
+            {
+                lines.push(format!("#{}: would request review renewal", car.pr));
+                stopped_at = Some(index);
+                break;
+            }
             if index == 0 && verdict == CarGate::Ready {
                 ready_front = Some(car.pr);
             }
@@ -5807,17 +5851,7 @@ async fn step_pass<G: crate::exec::Gh>(
                 break;
             }
             if car.merge == Some(MergeKind::Author)
-                && (car.review_asked.as_deref() != Some(car.head.as_str())
-                    || (verdict == CarGate::Wait
-                        && Box::pin(stale_answer(
-                            &crate::forge::for_repo(gh, settings, repo)?,
-                            bus,
-                            settings,
-                            repo,
-                            &car,
-                            (&main, base),
-                        ))
-                        .await?))
+                && car.review_asked.as_deref() != Some(car.head.as_str())
                 && matches!(
                     history::predict_position(
                         url,

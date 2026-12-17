@@ -1,0 +1,261 @@
+//! Exercise the real train gate before and after a divergent main advance.
+use super::*;
+use crate::train::{CarGate, GateAdapter, Inspect};
+use hgl_ai_proto::{Family, ReceiptKind, Verdict};
+
+#[tokio::test]
+async fn moved_gpt_car_renews_before_a_clean_divergent_merge() {
+    Box::pin(divergent(true, false, false)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_renews_an_ordinary_admitted_head() {
+    Box::pin(divergent(false, false, false)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_renews_resolved_findings_but_leaves_on_later_findings() {
+    Box::pin(divergent(true, true, false)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_renews_a_clean_excluded_by_required_architect_signoff() {
+    Box::pin(divergent(false, false, true)).await;
+}
+
+async fn divergent(author_merge: bool, findings: bool, architect: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let url = path.to_str().unwrap();
+    git(path, &["init", "--quiet", "--template=", "-b", "main"]);
+    let commit = |file: &str| {
+        std::fs::write(path.join(file), file).unwrap();
+        git(path, &["add", file]);
+        git(path, &["commit", "-qm", file]);
+        git(path, &["rev-parse", "HEAD"])
+    };
+    let a = commit("a");
+    let b = commit("b");
+    git(
+        path,
+        &["switch", "-c", "car", if author_merge { &a } else { &b }],
+    );
+    let own = commit("change");
+    if author_merge {
+        git(path, &["merge", "--no-ff", "--no-edit", "main"]);
+    }
+    let head = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["switch", "main"]);
+    let (hub, bus) = review_hub().await;
+    let fx = crate::testutil::forgejo::Fixture::with_clone_url("alpha", url);
+    let mut s = fx.s.clone();
+    authorize_review_hub(&hub, &bus, &mut s);
+    let rules = s.gates.entry("alpha".into()).or_default();
+    rules.train = true;
+    rules.owner_bar = architect;
+    rules.hosted = hgl_ai_config::github::HostedChecks::Advisory;
+    fx.api.set(|r| {
+        super::super::forgejo::auto_land(r, 7, &head, &b);
+        r.commit(&b, &a);
+        if author_merge {
+            r.commit(&own, &a);
+            r.parents.insert(head.clone(), vec![own.clone(), b.clone()]);
+        }
+    });
+    register_author(&bus, "alpha", Family::Gpt).await;
+    crate::authors::record(&bus, "alpha", 7, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    let model = "gpt-6.2-sol";
+    review_host(
+        &bus,
+        &[
+            ("r1", "reviewer", "gpt", model),
+            ("arch", "architect", "gpt", model),
+        ],
+    )
+    .await;
+    let mut car = test_car(7, &head);
+    if author_merge {
+        car.own = own;
+        car.merge = Some(train::MergeKind::Author);
+        car.ahead = Some(b.clone());
+        car.review_asked = Some(head.clone());
+    }
+    let lock = LandLock::acquire(&bus, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&bus, "alpha").await.unwrap();
+    snapshot.train.cars.push(car.clone());
+    train::write(&bus, "alpha", &lock, &mut snapshot)
+        .await
+        .unwrap();
+    let gate = GateAdapter {
+        gh: &fx.gh,
+        settings: &s,
+        bus: &bus,
+        repo: "alpha",
+        url,
+        builds: None,
+    };
+    let inspect = async |main: &str| fx.run(Box::pin(gate.inspect(&car, main))).await.unwrap();
+    let pass = async |dry| {
+        let mut saved = train::read(&bus, "alpha").await.unwrap();
+        fx.run(Box::pin(train::step_existing(
+            &fx.gh,
+            &s,
+            &bus,
+            "alpha",
+            &lock,
+            &mut saved,
+            &gate,
+            &[],
+            url,
+            dry,
+        )))
+        .await
+        .unwrap()
+        .lines
+    };
+    let send = async |verdict, revision: &str, signer: &str| {
+        let mut r = state::parse_receipt(&fixture("receipt.json")).unwrap();
+        r.head.clone_from(&head);
+        r.main = revision.into();
+        r.family = Family::Gpt;
+        r.model = model.into();
+        r.reviewer = Seat::new(signer).unwrap();
+        r.verdict = verdict;
+        if signer == "arch" {
+            r.kind = ReceiptKind::Signoff;
+        }
+        let mut n = Note::new(
+            r.reviewer.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&r).unwrap(),
+        );
+        n.head = Some(head.clone());
+        n.repo = Some("alpha".into());
+        n.issue = 7;
+        bus.send(&n).await.unwrap();
+    };
+    let mut ask = Note::new(
+        s.controller.clone(),
+        Seat::new("r1").unwrap(),
+        Kind::Review,
+        "full",
+    );
+    ask.head = Some(head.clone());
+    ask.repo = Some("alpha".into());
+    ask.issue = 7;
+    crate::routing::stamp_review(&bus, &s, &mut ask)
+        .await
+        .unwrap();
+    bus.send(&ask).await.unwrap();
+    if findings {
+        send(Verdict::Findings, &b, "r1").await;
+        assert_eq!(
+            inspect(&b).await,
+            CarGate::Failed(crate::gate::GateFailure::Findings)
+        );
+    }
+    send(Verdict::Clean, &b, "r1").await;
+    let current = if architect {
+        send(Verdict::Clean, &b, "arch").await;
+        // Outside the configured paths the signer adds no exclusion.
+        let http = super::super::git_http::GitHttp::start(path.join(".git")).await;
+        let mut unprotected = s.clone();
+        unprotected
+            .resolved_repos
+            .get_mut("alpha")
+            .unwrap()
+            .clone_url
+            .clone_from(&http.url);
+        unprotected.gates.get_mut("alpha").unwrap().signoff_paths = vec!["elsewhere/".into()];
+        let outside = GateAdapter {
+            settings: &unprotected,
+            ..gate
+        };
+        assert_eq!(
+            fx.run(Box::pin(outside.inspect(&car, &b))).await.unwrap(),
+            CarGate::Ready
+        );
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &unprotected, "alpha").unwrap();
+            let hosts = bus.hosts().await.unwrap();
+            let reviewers = crate::gate::policy::StageReviewers {
+                settings: &unprotected,
+                hosts: &hosts,
+                bus: Some(&bus),
+                repo: "alpha",
+            };
+            let turns = Box::pin(reviewers.requests(
+                &bus,
+                7,
+                &head,
+                &Default::default(),
+                &forge,
+                &mut None,
+            ))
+            .await
+            .unwrap();
+            assert!(turns.covered(&forge, "alpha", &b, |_| false).await.unwrap());
+        })
+        .await;
+        b.clone()
+    } else {
+        assert_eq!(inspect(&b).await, CarGate::Ready);
+        let c = commit("independent");
+        fx.api.set(|r| {
+            r.commit(&c, &b);
+            r.main.clone_from(&c);
+        });
+        assert!(matches!(
+            crate::land::history::predict_position(url, &head, &c, None)
+                .await
+                .unwrap(),
+            crate::land::history::Prediction::Clean(_)
+        ));
+        c
+    };
+    let blocked = inspect(&current).await;
+    assert_eq!(
+        blocked,
+        if findings {
+            CarGate::Failed(crate::gate::GateFailure::Findings)
+        } else {
+            CarGate::Wait
+        }
+    );
+    let notes = async || {
+        bus.read_page(std::slice::from_ref(&s.controller), 1, 100)
+            .await
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|n| n.note.body.contains("Review handoff:"))
+            .count()
+    };
+    let preview = async || {
+        fx.run(Box::pin(train::step(
+            &fx.gh, &s, &bus, "alpha", url, true, None,
+        )))
+        .await
+        .unwrap()
+        .lines
+    };
+    assert_eq!(preview().await, ["#7: would request review renewal"]);
+    assert_eq!(pass(true).await, ["#7: would request review renewal"]);
+    assert_eq!(notes().await, 0);
+    assert_eq!(pass(false).await, ["#7: requested review renewal"]);
+    assert_eq!(pass(false).await, ["#7: gate waiting"]);
+    assert_eq!(inspect(&current).await, blocked);
+    assert_eq!(notes().await, 1);
+    if findings {
+        send(Verdict::Findings, &current, "r1").await;
+        assert_eq!(preview().await, ["#7: would leave after gate failure"]);
+        assert_eq!(pass(true).await, ["#7: would leave after gate failure"]);
+        assert_eq!(pass(false).await, ["#7: left after gate failure"]);
+    }
+    lock.release().await;
+}

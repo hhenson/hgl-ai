@@ -2339,16 +2339,16 @@ async fn fill<F: Forge>(
         }
         Need::SignoffFiles => {
             // An unread list is kept as its reason: the sign-off is then needed.
-            let read = async {
-                let auth = forge::fetch_auth(forge.git_read_token(), s, repo)?;
-                signoff::read_changes(&s.clone_url_for(repo), main, &head, auth.git_read()).await
-            };
-            f.signoff_files = Some(Box::pin(read).await.map_err(|e| {
-                crate::precheck::redact(&e.to_string())
-                    .chars()
-                    .take(200)
-                    .collect()
-            }));
+            f.signoff_files = Some(
+                Box::pin(signoff::files(forge, s, repo, main, &head))
+                    .await
+                    .map_err(|e| {
+                        crate::precheck::redact(&e.to_string())
+                            .chars()
+                            .take(200)
+                            .collect()
+                    }),
+            );
         }
         Need::OwnerQuestion => {
             f.owner_question = Some(
