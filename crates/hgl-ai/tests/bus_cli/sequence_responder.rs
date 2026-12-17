@@ -43,9 +43,10 @@ impl Responder {
             entered,
             resume: paused,
         });
+        // The pass and the racing hub write both live across the pause.
+        let change = Box::pin(change);
+        let mut pass = Box::pin(self.pass(false));
         tokio::time::timeout(Duration::from_secs(60), async {
-            let pass = self.pass(false);
-            tokio::pin!(pass);
             tokio::select! {
                 result = &mut pass => panic!("expected read of {path}, got {result:?}"),
                 result = wait => result.unwrap(),
@@ -384,7 +385,10 @@ async fn exercise_responder(scenario: Scenario) {
     assert!(told[1].contains("item B") && told[1].contains("dispatch.hold #1"));
     bus.state_put("dispatch.hold", "{}").await.unwrap();
 
-    if matches!(scenario, Scenario::Findings) {
+    // Keep the mutually exclusive scenarios in separate poll frames. In
+    // debug builds the temporaries of every await otherwise share the
+    // responder's test thread stack, even for branches it never takes.
+    let mut findings = async || {
         *fixture.main.lock().unwrap() = Some(MERGE.into());
         let post_findings = |pr: u64, head: &str| {
             let mut note = Note::new(
@@ -591,10 +595,12 @@ async fn exercise_responder(scenario: Scenario) {
         closed_all.issue = 99;
         bus.send(&closed_all).await.unwrap();
         assert!(matches!(responder.pass(false).await, Outcome::Queued { item, .. } if item == "B"));
-        return;
+    };
+    if matches!(scenario, Scenario::Findings) {
+        return Box::pin(findings()).await;
     }
 
-    if race_assign {
+    let race = async || {
         let mut snapshot = json!({"observed":chrono::Utc::now().timestamp(),"cadence_secs":300,
             "through":end,"pending":[],"repos":{"alpha":{"main":MERGE,"count":0,"cap":1,"pulls":[],"tasks":[]}}});
         // A legacy coordinator has not explicitly authorized feature intake.
@@ -819,7 +825,7 @@ async fn exercise_responder(scenario: Scenario) {
                 matches!(automatic, Outcome::Blocked { ref codes, .. } if codes == &["dispatch_capacity"])
             );
             let mut close = Note::new(
-                controller_seat,
+                controller_seat.clone(),
                 Seat::new("w2").unwrap(),
                 Kind::Closed,
                 "withdrawn",
@@ -832,7 +838,9 @@ async fn exercise_responder(scenario: Scenario) {
                 Outcome::Queued { .. }
             ));
         }
-        return;
+    };
+    if race_assign {
+        return Box::pin(race()).await;
     }
 
     // Two consumers race: the coordinator and the controller's manual takeover.
