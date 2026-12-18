@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "req.tester.run: test what was built (tester card). From v2's `BuildJob` (tests are steps of the same job in v2). Left out: what names the source (`head`, `base`, `issue`, `worktree`, `source`, `cold`, `train_base`, `measurement`: the build names them, and the tester compiles nothing), `recipe_rev`, `verdict`, `full` and `at_ready` (release tests follow the build), `v` and `reply_to` (the envelope's). Added: `kind`, `purpose`, `build`, `times`, `set`. A rehearsal is run for each request. Named `steps` are a custom run's only. The tester also refuses what the schema cannot say: a role's request without the bridge's `seat` and `role` and the task's `about.issue` in the envelope, from which it takes the asker; and a `set` with no unit, a unit with no build or two builds for one platform, or a `deploy` that is not one of the builds of the unit `deploy` in `units`.",
+  "description": "req.tester.run: test what was built (tester card). From v2's `BuildJob` (tests are steps of the same job in v2). Left out: what names the source (`head`, `base`, `issue`, `worktree`, `source`, `cold`, `train_base`, `measurement`: the build names them, and the tester compiles nothing), `recipe_rev`, `verdict`, `full` and `at_ready` (release tests follow the build), `v` and `reply_to` (the envelope's). Added: `kind`, `purpose`, `build`, `times`, `set`. A rehearsal is run for each request. Named `steps` are a custom run's only. The tester also refuses what the schema cannot say: a role's request without the bridge's `seat` and `role` and the task's `about.issue` in the envelope, from which it takes the asker; and a `set` that its verdict could not state: no unit; a unit with no build, two builds for one platform, or not a build for every platform that any unit of the set has (every unit covers the same platforms); or a `deploy` that is not one of the builds of the unit `deploy` in `units`.",
   "type": "object",
   "properties": {
     "id": {
@@ -93,8 +93,13 @@
   "oneOf": [
     {"properties": {"kind": {"const": "custom"}}, "required": ["build", "steps"]},
     {
-      "description": "A rehearsal: deploy's recipe on the whole set. No named subset.",
-      "properties": {"kind": {"const": "rehearsal"}, "steps": {"type": "null"}},
+      "description": "A rehearsal: deploy's recipe, whole, on the whole set, the one before a roll and the one of the night alike. No named subset, no selector and no build purpose.",
+      "properties": {
+        "kind": {"const": "rehearsal"},
+        "steps": {"type": "null"},
+        "worktree_trigger": {"type": "null"},
+        "purpose": {"type": "null"}
+      },
       "required": ["set"]
     },
     {

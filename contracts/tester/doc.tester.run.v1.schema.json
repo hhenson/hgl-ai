@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "asked": {
-      "description": "Added (cards, `again` and `fresh`): what started it, written with the record's first write and never changed, so that `again` and `fresh` run the same work for the same asker after a restart. v2 keeps the job only in `handoff` and in its completion (`BuildCompletion.job`). `request`: the `req.tester.run` as taken, its envelope (the asker: `sender`, `seat`, `role`, `about`) and its body. `event`: the event that started it with no request (`evt.builder.built` for release tests, the scheduler's tick for the night's run), by kind and envelope id; the rest of the inputs are this record's.",
+      "description": "Added (cards, `again` and `fresh`): what started it, written with the record's first write and never changed, so that `again` and `fresh` run the same work for the same asker after a restart. v2 keeps the job only in `handoff` and in its completion (`BuildCompletion.job`). `request`: the `req.tester.run` as taken, its envelope (the asker: `sender`, `seat`, `role`, `about`) and its body. `event`: the event that started it with no request (`evt.builder.built` for release tests, the scheduler's tick for the night's run), by kind and envelope id, with the inputs it resolved to.",
       "type": "object",
       "properties": {
         "request": {
@@ -17,12 +17,18 @@
           "required": ["env", "body"]
         },
         "event": {
+          "description": "The event by kind and envelope id, with the inputs it resolved to, frozen at the first write, so `again` and `fresh` need nothing else: the build tested, the run's purpose and scope, the unit, and the seat that the `test` note goes to (`notify`, from the build's result; absent where no seat asked).",
           "type": "object",
           "properties": {
             "kind": {"type": "string", "pattern": "^evt(\\.[a-z][a-z0-9_-]*){2,}$"},
-            "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"}
+            "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"},
+            "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+            "purpose": {"enum": ["ready", "gate", "release", "artifact", "nightly"]},
+            "worktree_trigger": {"enum": ["full", "nightly"]},
+            "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+            "notify": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"}
           },
-          "required": ["kind", "id"]
+          "required": ["kind", "id", "build", "purpose", "worktree_trigger", "unit"]
         }
       },
       "oneOf": [{"required": ["request"]}, {"required": ["event"]}]

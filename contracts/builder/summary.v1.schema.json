@@ -71,8 +71,8 @@
     },
     "reason": {"type": "string"},
     "not_run_cause": {
-      "description": "v2 `NotRunCause`: why it did not run, for a reader that acts on the cause. `invalid-request` (v2): the request is at fault. Added (cards): `no-builder`, no builder or tester of the platform asked (`platform` and `arch`) could take it, the lander's one ground for a new platform record (page 5); `ended`, `end` or a restart ended it. Absent: another cause, in `reason`.",
-      "enum": ["invalid-request", "no-builder", "ended"]
+      "description": "v2 `NotRunCause`: why it did not run, for a reader that acts on the cause. `invalid-request` (v2): the request is at fault. Added (cards): `no-builder`, the builder's finding that no builder can build the platform asked (`platform` and `arch`), the lander's one ground for a new platform record (page 5); `no-tester`, no tester of the platform asked has what the test recipe needs, which is no such ground; `ended`, `end` or a restart ended it. Absent: another cause, in `reason`.",
+      "enum": ["invalid-request", "no-builder", "no-tester", "ended"]
     },
     "recipe_rev": {"type": "integer", "minimum": 0},
     "started_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},

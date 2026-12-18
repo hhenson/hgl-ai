@@ -42,7 +42,7 @@
       "pattern": "^[0-9a-f]{40}$"
     },
     "packed": {
-      "description": "Added (card): the release unit's packages, each unit's artifact by the build that made it.",
+      "description": "Added (card): the release unit's packages, each unit's artifact by the build that made it. Its readers (the release unit before it publishes, deploy) also check what no schema word can: the list is complete, one entry for each unit that the candidate tree packs, at the version that tree holds and on this result's `platform` and `arch`; each `build` is another build than this one, made for that unit, version and platform, and no build is named twice. Each named build's record is read for `replaced`.",
       "type": "array",
       "items": {
         "type": "object",
@@ -53,7 +53,7 @@
           "arch": {"enum": ["x86_64", "aarch64"]},
           "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
         },
-        "required": ["unit", "build"]
+        "required": ["unit", "version", "platform", "arch", "build"]
       }
     },
     "without": {

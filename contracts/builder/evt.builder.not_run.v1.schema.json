@@ -80,7 +80,7 @@
   "required": ["reason", "purpose", "unit"],
   "oneOf": [
     {
-      "description": "No builder or tester of the platform asked could take it: `platform` and `arch` are the platform asked, not a host's.",
+      "description": "No builder can build the platform asked: `platform` and `arch` are the platform asked, not a host's.",
       "properties": {"not_run_cause": {"const": "no-builder"}},
       "required": ["not_run_cause", "arch"]
     },

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.tester.verdict: release tests of one build, or the rehearsal of one release set, passed or failed (tester card). The body is v2's `Summary` (`summary.v1`), filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`; beside it the verdict, from v2's `VerdictValue` and `VerdictWord` (the verdict line at `verdict_key`). Left out of `VerdictValue`: `main` (`base_sha`), `recipe` (the build's), `delivery` and `until` (a stored verdict's; the record has `completion`). A verdict counts only with the build it tested, and while neither record says `replaced`. A rehearsal's `set` is also checked by its reader, as no schema word can: at least one unit, each with one build for each platform of the set and no platform twice, and `deploy` one of the builds of the unit `deploy` in `units`.",
+  "description": "evt.tester.verdict: release tests of one build, or the rehearsal of one release set, passed or failed (tester card). The body is v2's `Summary` (`summary.v1`), filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`; beside it the verdict, from v2's `VerdictValue` and `VerdictWord` (the verdict line at `verdict_key`). Left out of `VerdictValue`: `main` (`base_sha`), `recipe` (the build's), `delivery` and `until` (a stored verdict's; the record has `completion`). A verdict counts only with the build it tested, and while neither record says `replaced`. A rehearsal's `set` is also checked by its reader, as no schema word can: at least one unit; every unit with one build for each platform that any unit of the set has, the same platforms for all, and no platform twice; and `deploy` one of the builds of the unit `deploy` in `units`.",
   "$ref": "../builder/summary.v1.schema.json",
   "type": "object",
   "properties": {
@@ -131,8 +131,12 @@
       ]
     },
     {
-      "description": "A rehearsal of `set`.",
-      "properties": {"kind": {"const": "rehearsal"}},
+      "description": "A rehearsal of `set`: deploy's recipe, whole. No night-only selector and no build purpose.",
+      "properties": {
+        "kind": {"const": "rehearsal"},
+        "worktree_trigger": {"enum": ["full", null]},
+        "purpose": {"type": "null"}
+      },
       "required": ["set"],
       "oneOf": [
         {"properties": {"status": {"const": "pass"}, "word": {"const": "pass"}}},

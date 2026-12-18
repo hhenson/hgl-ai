@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "asked": {
-      "description": "Added (cards, `again` and `fresh`): what started it, written with the record's first write and never changed, so that `again` and `fresh` run the same work for the same asker after a restart. v2 keeps the job only in `handoff` and in its completion (`BuildCompletion.job`). `request`: the `req.builder.run` as taken, its envelope (the asker: `sender`, `seat`, `role`, `about`) and its body. `event`: the event that started it with no request (`evt.lander.landed` for an artifact), by kind and envelope id; the rest of the inputs are this record's.",
+      "description": "Added (cards, `again` and `fresh`): what started it, written with the record's first write and never changed, so that `again` and `fresh` run the same work for the same asker after a restart. v2 keeps the job only in `handoff` and in its completion (`BuildCompletion.job`). `request`: the `req.builder.run` as taken, its envelope (the asker: `sender`, `seat`, `role`, `about`) and its body. `event`: the event that started it with no request (`evt.lander.landed` for an artifact), by kind and envelope id, with the inputs it resolved to.",
       "type": "object",
       "properties": {
         "request": {
@@ -17,12 +17,14 @@
           "required": ["env", "body"]
         },
         "event": {
+          "description": "The event by kind and envelope id, with the inputs it resolved to, frozen at the first write: `body` is the `req.builder.run` that the builder would have taken for the same build, so `again` and `fresh` need nothing else. Its `notify` is the seat to tell, where one is.",
           "type": "object",
           "properties": {
             "kind": {"type": "string", "pattern": "^evt(\\.[a-z][a-z0-9_-]*){2,}$"},
-            "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"}
+            "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"},
+            "body": {"$ref": "req.builder.run.v1.schema.json"}
           },
-          "required": ["kind", "id"]
+          "required": ["kind", "id", "body"]
         }
       },
       "oneOf": [{"required": ["request"]}, {"required": ["event"]}]

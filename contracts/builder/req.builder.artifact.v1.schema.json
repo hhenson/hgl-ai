@@ -9,9 +9,9 @@
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
     "step": {
-      "description": "v2's field: the artifact, by the path that its step's `artifacts` names in the build's summary (`artifacts/<step>/<path>`). No part of the path starts with a dot.",
+      "description": "v2's field: the artifact, by the path that its step's `artifacts` names in the build's summary (`artifacts/<step>/<path>`). Any name that v2 collects, spaces and all; no part of the path is `.` or `..`. The builder serves only a path that the build's summary lists, exactly, and that resolves inside that build's artifact directory.",
       "type": "string",
-      "pattern": "^artifacts/[a-z0-9][a-z0-9_.@-]*(/[A-Za-z0-9_+=,-][A-Za-z0-9_.+=,-]*)+$"
+      "pattern": "^artifacts(/([^/.][^/]*|\\.[^/.][^/]*|\\.\\.[^/]+))+$"
     },
     "bytes": {
       "description": "v2 `byte_range`: `START-END`, half-open (byte END is not included), cut to the file's length and to 64 KiB; the last 64 KiB where null or absent.",

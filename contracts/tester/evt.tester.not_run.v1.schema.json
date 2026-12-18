@@ -91,8 +91,8 @@
   "required": ["reason", "kind"],
   "oneOf": [
     {
-      "description": "No builder or tester of the platform asked could take it: `platform` and `arch` are the platform asked, not a host's.",
-      "properties": {"not_run_cause": {"const": "no-builder"}},
+      "description": "No tester of the platform asked has what the test recipe needs: `platform` and `arch` are the platform asked, not a host's. A tester never states `no-builder`: that is the builder's finding.",
+      "properties": {"not_run_cause": {"const": "no-tester"}},
       "required": ["not_run_cause", "arch"]
     },
     {"properties": {"not_run_cause": {"enum": ["invalid-request", "ended", null]}}}

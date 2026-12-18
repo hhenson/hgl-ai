@@ -39,7 +39,7 @@
       "type": "boolean"
     },
     "worktree_trigger": {
-      "description": "v2 `Trigger`, under v2's wire name `worktree_trigger` (a name from before v2's version 5, when only a worktree build named one): which steps run by their `on`. `full` where absent.",
+      "description": "v2 `Trigger`, under v2's wire name `worktree_trigger` (a name from before v2's version 5, when only a worktree build named one): which steps run by their `on`. `full` where absent. Only an `iterate` or `custom` build names one: a gate, Ready and an artifact build select as `full`, a release build as v2's `release_tag`, by its purpose.",
       "oneOf": [
         {"enum": ["full", "release_tag", "workflow_dispatch", "nightly", "manual"]},
         {
@@ -127,9 +127,10 @@
       "required": ["head", "base", "issue", "platform", "arch"]
     },
     {
-      "description": "Ready, as v2's `at_ready` gate job without the merge: the pushed head, every step, the current recipe.",
+      "description": "Ready, as v2's `at_ready` gate job without the merge: the pushed head as it stands (no `base`), every step, the current recipe.",
       "properties": {
         "purpose": {"const": "ready"},
+        "base": {"type": "null"},
         "issue": {"minimum": 1},
         "worktree": {"const": false},
         "steps": {"type": "null"},
@@ -139,11 +140,12 @@
       "required": ["head", "issue"]
     },
     {
-      "description": "A release or an artifact: a commit, on one platform, every step (a step is left out only by `without`, the override).",
+      "description": "A release or an artifact: a commit, on one platform, every step (a step is left out only by `without`, the override). No `worktree_trigger`: the purpose selects the steps, and no selector narrows a build that gives proof.",
       "properties": {
         "purpose": {"enum": ["release", "artifact"]},
         "worktree": {"const": false},
-        "steps": {"type": "null"}
+        "steps": {"type": "null"},
+        "worktree_trigger": {"type": "null"}
       },
       "required": ["head", "platform", "arch"]
     },

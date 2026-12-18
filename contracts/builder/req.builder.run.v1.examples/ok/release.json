@@ -1,22 +1,20 @@
 {
   "env": {
-    "id": "01JFH000000000000000000018",
+    "id": "01JFH000000000000000000149",
     "kind": "req.builder.run",
     "v": 1,
     "time": "20261218T164107Z",
-    "sender": "operator",
+    "sender": "release",
     "until": "20261218T164607Z",
-    "reply": "_INBOX.operator.18"
+    "reply": "_INBOX.release.149"
   },
   "body": {
-    "id": "20261218-171920-5d1a08",
+    "id": "20261218-190000-7e8f90",
     "repo": "hgl-ai",
     "head": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
-    "cold": true,
     "measurement": false,
-    "worktree_trigger": "nightly",
-    "purpose": "artifact",
-    "unit": "tester",
+    "purpose": "release",
+    "unit": "release",
     "platform": "linux",
     "arch": "x86_64"
   }

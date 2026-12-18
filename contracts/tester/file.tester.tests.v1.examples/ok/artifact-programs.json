@@ -3,12 +3,12 @@
   "unit": "tree",
   "step": [
     {
-      "name": "test-schedule",
+      "name": "tree-soak",
       "on": [
         "nightly",
         "release"
       ],
-      "run": "bin/hgl-ai-ci test-schedule",
+      "run": "tests/hgl-ai-tree-soak --format=json --rounds 200",
       "platforms": [
         "linux",
         "macos"
@@ -16,7 +16,10 @@
       "parallel_safe": true,
       "memcap_gb": 40,
       "time": "40m",
-      "parser": "lines"
+      "parser": "cargo",
+      "needs": [
+        "tool:git"
+      ]
     },
     {
       "name": "git-fixtures-integration",
@@ -25,9 +28,6 @@
         "linux",
         "macos"
       ],
-      "env": {
-        "HGL_AI_TEST_SELECT": "changed-paths"
-      },
       "parallel_safe": true,
       "memcap_gb": 32,
       "time": "40m",
@@ -35,7 +35,7 @@
       "needs": [
         "tool:git",
         "tool:nats-server",
-        "step:test-schedule"
+        "step:tree-soak"
       ]
     }
   ]
