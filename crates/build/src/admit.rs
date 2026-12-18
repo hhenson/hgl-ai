@@ -593,6 +593,10 @@ pub async fn admit<H: Hub>(
     let mut shown: Option<(String, String)> = None;
     let mut bound: Option<DateTime<Utc>> = me.bound;
     let mut absent = 0;
+    // When a following gate must leave its waits on the hub. A vetoed gate follows
+    // nothing: its bound never cuts its takeover short, which would leave the record's
+    // pass answering beside its own judgement.
+    let leave = |bound: Option<DateTime<Utc>>| leave_by(bound).filter(|_| !me.fresh);
     loop {
         // Following a leader consumes the intake observation, including
         // when the attachment came from the queue or a previous attempt.
@@ -601,7 +605,7 @@ pub async fn admit<H: Hub>(
             handover = None;
         }
         // A gate's waits on the hub end where its confirmed bound requires it to leave.
-        let Some(read) = before(hub.now(), leave_by(bound), hub.read(&key)).await else {
+        let Some(read) = before(hub.now(), leave(bound), hub.read(&key)).await else {
             return Ok(lapsing(&key));
         };
         let read = read?;
@@ -617,7 +621,7 @@ pub async fn admit<H: Hub>(
             // take, may lie outside the other's plan (hgl-ai#2354).
             let Some(result) = before(
                 hub.now(),
-                leave_by(bound),
+                leave(bound),
                 hub.result(&result_key(&key, &leader)),
             )
             .await
@@ -686,6 +690,12 @@ pub async fn admit<H: Hub>(
                 }
                 conflicts += 1;
                 if conflicts >= CONFLICTS {
+                    // A vetoed gate that could not take the record over is retried: run
+                    // unrecorded, it would leave the record's pass answering.
+                    if me.fresh {
+                        tracing::warn!("admission record {key} kept changing; retrying");
+                        return Ok(None);
+                    }
                     tracing::warn!("admission record {key} kept changing; not recorded");
                     return Ok(Some(Outcome::Run(None)));
                 }
@@ -703,7 +713,7 @@ pub async fn admit<H: Hub>(
                 let current = (a.leader.clone(), a.until.clone());
                 if shown.as_ref() != Some(&current) {
                     // A renewal that does not return in time carries the gate no further.
-                    let Some(renewal) = before(hub.now(), leave_by(bound), hub.following(a)).await
+                    let Some(renewal) = before(hub.now(), leave(bound), hub.following(a)).await
                     else {
                         return Ok(lapsing(&key));
                     };
@@ -719,22 +729,21 @@ pub async fn admit<H: Hub>(
                 // A gate leaves before the bound it last confirmed could lapse unseen:
                 // the next read comes a poll later (hgl-ai#2354). It then runs itself.
                 // Read the time anew: the renewal may have waited.
-                if leave_by(bound).is_some_and(|by| hub.now() >= by) {
+                if leave(bound).is_some_and(|by| hub.now() >= by) {
                     return Ok(lapsing(&key));
                 }
                 // A stopped job starts no further hub read (hgl-ai#1699).
                 if cancelled() {
                     return Ok(None);
                 }
-                let Some(live) = before(hub.now(), leave_by(bound), hub.live(&a.label)).await
-                else {
+                let Some(live) = before(hub.now(), leave(bound), hub.live(&a.label)).await else {
                     return Ok(lapsing(&key));
                 };
                 absent = if live.unwrap_or(true) { 0 } else { absent + 1 };
                 if cancelled() {
                     return Ok(None);
                 }
-                let polled = before(hub.now(), leave_by(bound), tokio::time::sleep(FOLLOW_POLL));
+                let polled = before(hub.now(), leave(bound), tokio::time::sleep(FOLLOW_POLL));
                 if polled.await.is_none() {
                     return Ok(lapsing(&key));
                 }

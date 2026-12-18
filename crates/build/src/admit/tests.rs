@@ -33,6 +33,8 @@ struct World {
     renewal_takes: Duration,
     /// Liveness reads never answer (a partitioned hub).
     stall_live: bool,
+    /// Record writes that find the record changed by another writer first.
+    conflicts: u32,
 }
 
 #[derive(Clone)]
@@ -90,6 +92,11 @@ impl Fake {
         self.world.borrow_mut().renewal_takes = d;
     }
 
+    /// The next `n` record writes find the record just changed by another writer.
+    pub(crate) fn conflict_next_writes(&self, n: u32) {
+        self.world.borrow_mut().conflicts = n;
+    }
+
     /// Liveness reads never answer from now on.
     pub(crate) fn stall_live(&self) {
         self.world.borrow_mut().stall_live = true;
@@ -130,6 +137,15 @@ impl Hub for Fake {
 
     async fn write(&mut self, key: &str, a: &Admission, revision: u64) -> Result<bool, StoreError> {
         let mut w = self.world.borrow_mut();
+        if w.conflicts > 0
+            && let Some((a, _)) = w.records.get(key).cloned()
+        {
+            w.conflicts -= 1;
+            w.writes += 1;
+            let next = u64::from(w.writes) + 100;
+            w.records.insert(key.to_string(), (a, next));
+            return Ok(false);
+        }
         let current = w.records.get(key).map_or(0, |(_, r)| *r);
         if current != revision {
             return Ok(false);

@@ -1434,7 +1434,10 @@ async fn a_slow_failed_renewal_is_judged_at_its_end() {
 
 /// r5 round 2: a gate BUILD-15 vetoed neither takes the record's pass nor follows its
 /// running leader: it leads the record by its revision, so its own failure replaces the
-/// pass, and no other job of the head is answered by that pass afterwards.
+/// pass, and no other job of the head is answered by that pass afterwards. r5 round 4:
+/// it does so even with 10 s left on its confirmed bound (a veto read after the
+/// preflight), when a following gate would leave at once; and a takeover that keeps
+/// conflicting retries the gate rather than running it beside the pass.
 #[tokio::test(start_paused = true)]
 async fn a_vetoed_gate_supersedes_the_records_pass() {
     let a = author_identity(&author("a"));
@@ -1442,6 +1445,7 @@ async fn a_vetoed_gate_supersedes_the_records_pass() {
     let g = gate_identity(&gate("g"));
     let vetoed = Me {
         fresh: true,
+        bound: Some(Fake::new().now() + chrono::Duration::seconds(10)),
         ..me("g", true)
     };
 
@@ -1488,6 +1492,29 @@ async fn a_vetoed_gate_supersedes_the_records_pass() {
     );
     assert_eq!(hub.follows(), 0);
     assert_eq!(hub.record(&key).unwrap().leader, "g");
+
+    // The record keeps changing under the takeover: retried, the pass not left beside
+    // an unrecorded run; the next attempt takes the record over.
+    let mut hub = Fake::new();
+    admit(&mut hub, &me("a", false), &a, &POLICY, None, || false)
+        .await
+        .unwrap();
+    let pass = author_pass("a", hub.now());
+    conclude(&mut hub, &key, &pass).await.unwrap();
+    hub.conflict_next_writes(CONFLICTS);
+    assert_eq!(
+        admit(&mut hub, &vetoed, &g, &POLICY, None, || false)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(hub.record(&key).unwrap().leader, "a");
+    assert_eq!(
+        admit(&mut hub, &vetoed, &g, &POLICY, None, || false)
+            .await
+            .unwrap(),
+        Some(Outcome::Run(Some(key.clone())))
+    );
 }
 
 /// r5 round 3: consecutive slow renewals that fail never carry a following gate past

@@ -1292,7 +1292,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   verified rerun replaced it. A cold or full key's failure does not count. If a failure
   counts, or the read gives an untrusted answer, the gate leads the head's record,
   taking it over by revision. It then builds, so its result replaces the record's
-  evidence. A transient hub error at the veto read or at admission retries the gate,
+  evidence. A vetoed gate follows nothing, so its `running` bound never cuts the
+  takeover short. A takeover that keeps conflicting retries the gate. A transient hub error at the veto read or at admission retries the gate,
   as for an author job. A gate keeps the leader it observed at intake. That is an
   author job of its head that the lane dispatched and has not yet admitted, or a
   leader running then. A gate already held when such an author is dispatched observes
