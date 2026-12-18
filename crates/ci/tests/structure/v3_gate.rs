@@ -463,6 +463,13 @@ fn the_v3_steps_skip_only_a_checkout_older_than_the_gate() {
         gate.change(&[("recipes/hgl-ai.toml", "[[step]]\nname = \"structure\"\n")]);
         let (stdout, _) = assert_output(gate.run_step(step), 0, &[SKIPPED]);
         assert!(!stdout.contains("v3-gate:"), "{step}: {stdout}");
+        // No script here or at the merge base, but the checkout's own recipe names it:
+        // the recipe alone decides, and the step fails.
+        let gate = Gate::with_base(false);
+        gate.change(&[("recipes/hgl-ai.toml", &recipe)]);
+        let output = gate.run_step(step);
+        assert_ne!(output.status.code(), Some(0), "{step}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(SKIPPED));
         // The script deleted, the recipe still naming it: fails.
         let gate = Gate::new();
         gate.change(&[("recipes/hgl-ai.toml", &recipe)]);
