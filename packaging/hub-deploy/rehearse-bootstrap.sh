@@ -152,7 +152,8 @@ echo "$operator ALL=(root) NOPASSWD: /usr/bin/systemctl start hgl-ai-lander.serv
 chmod 0440 etc/sudoers.d/hgl-ai-units
 cp etc/sudoers.d/hgl-ai-units units-before
 # The deploy base exists already; the installer adds its private state.
-mkdir -m 0755 var/lib/hgl-ai-deploy
+deploy_state=var/lib/hgl-ai-deploy
+mkdir -m 0755 "$deploy_state"
 echo 'mirror.test ssh-ed25519 fixture-host-key' > root/.ssh/known_hosts
 echo '# fixture nats.conf' > srvdata/nats.conf
 echo '# fixture hub users, one removal pending' > srvdata/hub-users.toml
@@ -266,11 +267,12 @@ grep -qx 'hand-made helper' var/lib/hgl-ai-bootstrap/saved/_usr_local_sbin_hgl-a
 for line in 'created /etc/hgl-ai/bootstrap.conf' 'replaced /etc/sudoers.d/hgl-ai-units' \
     'created /etc/sudoers.d/hgl-ai-review-recipe' 'created unit /etc/systemd/system/hgl-ai-lander.service' \
     'reloaded hub grants' 'created /etc/hgl-ai/deploy.conf' 'replaced /usr/local/sbin/hgl-ai-deploy' \
-    'created /etc/systemd/system/hgl-ai-deploy.service' 'created /var/lib/hgl-ai-deploy/private'; do
+    'created /etc/systemd/system/hgl-ai-deploy.service' "created /$deploy_state/private"; do
     grep -qxF "$line" var/lib/hgl-ai-bootstrap/created || fail "not recorded: $line"
 done
 ! grep -q 'token' var/lib/hgl-ai-bootstrap/created || fail 'a token it did not write is recorded'
-! grep -q 'sudoers.d/hgl-ai-deploy\|common.sh\|account\|^created /var/lib/hgl-ai-deploy$' var/lib/hgl-ai-bootstrap/created ||
+! grep -q 'sudoers.d/hgl-ai-deploy\|common.sh\|account' var/lib/hgl-ai-bootstrap/created &&
+    ! grep -qxF "created /$deploy_state" var/lib/hgl-ai-bootstrap/created ||
     fail 'a deploy path the installer did not write is recorded'
 [ ! -e staged ] && [ ! -e var/lib/hgl-ai-bootstrap/check/record-args ] || fail 'the staging check staged or left its recorder'
 for line in 'pass: lander unit disabled and inactive' 'pass: lander preflight for hgl-ai' \

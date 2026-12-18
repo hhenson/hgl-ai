@@ -219,7 +219,7 @@ undo only those lines. Replaced files are in `STATE/saved/`, named by path.
 
 | Step | Way back, for the lines in `STATE/created` |
 | --- | --- |
-| deploy | `systemctl disable --now hgl-ai-deploy.service`. Each `created PATH`: remove it (`/var/lib/hgl-ai-deploy/private` before its parent). Each `replaced PATH`: restore it from `STATE/saved/`. `created account USER`: keep or remove it. Run `visudo -c` and `systemctl daemon-reload`. |
+| deploy | `systemctl disable --now hgl-ai-deploy.service`. Each `created PATH`: remove it, a created `private` state directory before its parent. Each `replaced PATH`: restore it from `STATE/saved/`. `created account USER`: keep or remove it. Run `visudo -c` and `systemctl daemon-reload`. |
 | grants | `reloaded hub grants` (listed before the reload): install the previous binary, run `server user apply` as the server account again and remove `STATE/grants.done`. Streams and buckets `init` made stay. |
 | lander | `systemctl disable --now hgl-ai-lander.service`. A created unit: remove it and run `systemctl daemon-reload`. Added tables: restore `landing.toml` from `STATE/landing.toml.before`. A created token: remove the file and revoke the token on the forge. A created key: remove it and its entry on the second host. An added `known_hosts` entry: remove it. |
 | sudoers | Remove a created fragment; restore a replaced one from `STATE/saved/`. Run `visudo -c`. |
