@@ -163,13 +163,8 @@
     },
     "operator": {
       "type": "object",
-      "description": "Added (the card's rewrite): the figures are the operator's. Each window the rewrite set holds until its own reset time (override.usage: each bucket holds until its resets_at), so a short window is released at its reset while a longer one still holds.",
+      "description": "Added (the card's rewrite): the windows whose figures are the operator's, each held with its own source. The fold, in place order: a rewrite (override.usage) sets the windows it names, each with that rewrite's request and place, and leaves every other hold as it was; a reading replaces the buckets of the windows not held and leaves each held window's figure; a hold ends at its own until (override.usage: each bucket holds until its resets_at), and from then a reading supplies that window. So after a 5-hour hold ends, a later reading supplies the 5-hour bucket while the weekly bucket keeps the first rewrite's figure, and a second rewrite of the 5-hour window leaves the first rewrite's weekly hold. Absent when no window is held.",
       "properties": {
-        "request": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{1,160}$",
-          "description": "A message id: v2's event id rule."
-        },
         "windows": {
           "type": "array",
           "items": {
@@ -187,26 +182,37 @@
                 "type": "string",
                 "pattern": "^[0-9]{8}T[0-9]{6}Z$",
                 "description": "The reset time this window's figure holds until: the resets_at the rewrite gave it. A reading of the window before then does not replace it."
+              },
+              "request": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                "description": "A message id: v2's event id rule. The override.usage request that set this window's figure."
+              },
+              "place": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The place of that rewrite's override record (page 3): this window's figure came from it."
               }
             },
             "required": [
               "scope",
               "window",
-              "until"
+              "until",
+              "request",
+              "place"
             ]
           },
-          "description": "The windows the rewrite set, by scope and window as buckets name them, each with its own hold."
+          "description": "The windows held, by scope and window as buckets name them, each with its own hold and source."
         }
       },
       "required": [
-        "request",
         "windows"
       ]
     },
     "place": {
       "type": "integer",
       "minimum": 1,
-      "description": "Added (page 3: a unit that keeps the latest of something keeps the place of the message it came from; the card's rewrite: the operator's figures have the place of the override's record): the place of the reading or the rewrite that the figures came from. Usage tells a reading given again later from a newer one by it, not by a sender's time."
+      "description": "Added (page 3: a unit that keeps the latest of something keeps the place of the message it came from): the fold's checkpoint, the place of the last reading or rewrite folded into this document. A message at or before it is not folded again, so a reading given again later is told from a newer one by place, not by a sender's time. A held window's source is its own operator.windows place; the other buckets are from the last reading folded."
     }
   },
   "required": [

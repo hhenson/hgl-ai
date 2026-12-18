@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.state.task.<repo>.<n>: one task. v2 keeps every task in one text table, state key tasks (crates/gh/src/tasks.rs NotesIndex, render); this is one row of it, with its trees, folded from events. Added: its row of the claimable queue, its open work and its closing (queue, pending, closed_at), which v2 keeps in the backlog and caps keys (#2391).",
+  "description": "doc.state.task.<repo>.<n>: one task. v2 keeps every task in one text table, state key tasks (crates/gh/src/tasks.rs NotesIndex, render); this is one row of it, with its trees, folded from events. Added: its row of the claimable queue, its open work and its closing (queue, pending, slot, closed_at), which v2 keeps in the backlog and caps keys (#2391).",
   "properties": {
     "repo": {
       "type": "string",
@@ -243,15 +243,21 @@
     },
     "queue": {
       "type": "object",
-      "description": "Added (#2391: the backlog fold, the queue of tasks that can be claimed, moves to state; workflow 1: an issue labelled ready reaches the coordinator through this document): v2's QueueRow (crates/forge/src/forge/backlog.rs) of this task. Present while the task can be claimed: open, with the repository's priority or ready label and none of claimed, blocked, needs-owner or PR-ready (v2's Backlog, crates/gh/src/backlog.rs); absent otherwise. A note does not change it. Left out: repo and number (the document's), created and title (no event that state folds carries them).",
+      "description": "Added (#2391: the backlog fold, the queue of tasks that can be claimed, moves to state; workflow 1: an issue labelled ready reaches the coordinator through this document): v2's QueueRow (crates/forge/src/forge/backlog.rs) of this task. Present while the task can be claimed: open, with the repository's priority or ready label and none of claimed, blocked, needs-owner or PR-ready (v2's Backlog, crates/gh/src/backlog.rs); absent otherwise. A note does not change it. The coordinator orders the queue as v2's order (backlog.rs): priority first, then created_at oldest first across the repositories, ties in the configured repository order, then by number. Left out: repo and number (the document's), title (no event that state folds carries it).",
       "properties": {
         "priority": {
           "type": "boolean",
           "description": "v2's QueueRow.priority: the repository's priority label is present; false, its ready label."
+        },
+        "created_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "v2's QueueRow.created: when the issue was opened, from the created_at of the evt.forge.issue issue-labelled folded, the forge's own time as that event has it (v2 writes it compact)."
         }
       },
       "required": [
-        "priority"
+        "priority",
+        "created_at"
       ]
     },
     "pending": {
@@ -293,7 +299,7 @@
           "seq"
         ]
       },
-      "description": "Added (#2391: the open work of each repository is folded here; the coordinator card: a cap counts the open work in the picture): v2's Snapshot.pending (crates/proto/src/capacity.rs) rows of this task, each assign or sendback to a seat that no end or closed note has ended yet (fold, crates/gh/src/routing/cap.rs). With `trees`, the task's open work, which a cap counts. A later note of another kind does not change it."
+      "description": "Added (#2391: the open work of each repository is folded here): v2's Snapshot.pending (crates/proto/src/capacity.rs) rows of this task, each assign or sendback to a seat that no end or closed note has ended yet (fold, crates/gh/src/routing/cap.rs): the seats that hold the task now. It does not decide the cap: `slot` does. A later note of another kind does not change it."
     },
     "closed_at": {
       "type": "string",
@@ -342,6 +348,20 @@
       "required": [
         "place",
         "id"
+      ]
+    },
+    "slot": {
+      "type": "object",
+      "description": "Added (the coordinator card, feature 5: a repository's cap counts its open work, open pull requests up to the merge; issue #2268: a work slot stays held until landing): present while the task holds a slot of its repository's cap, from its first assign or sendback until a closed note for the task or its closing (closed_at); absent otherwise. A Ready, a review, a gate and a landing wait keep it, and so does an end at a seat. `trees` do not count: a tree left on a host after the task closes holds no slot. v2 counts the live trees with the pending rows (cap.rs Work::read); v3 counts the slot alone.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The place of the assign or sendback note that took the slot."
+        }
+      },
+      "required": [
+        "seq"
       ]
     }
   },

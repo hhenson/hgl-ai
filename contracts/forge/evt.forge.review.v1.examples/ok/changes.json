@@ -14,6 +14,7 @@
   "body": {
     "kind": "review",
     "review": 56,
-    "verdict": "changes-requested"
+    "verdict": "changes-requested",
+    "blocking": 2
   }
 }

@@ -165,7 +165,7 @@
     },
     {
       "type": "object",
-      "description": "Added: the forge reports the pull request merged onto main. about.head is the head that was merged. The lander reads it and publishes evt.lander.landed.",
+      "description": "Added: the forge reports the pull request merged onto main. about.head is the head that was merged. The lander reads it and publishes evt.lander.landed. The merged head is the envelope's about.head. v2's check_merge_sha (crates/proto/src/events.rs:246) refuses 40 zeros there as for the merge commits, and a reader of this fact refuses such a message the same way: envelope.v1 checks only the 40 hex, and a body schema cannot constrain the envelope, so the check is the reader's and no example can show it.",
       "properties": {
         "kind": {
           "const": "pull-request-merged"

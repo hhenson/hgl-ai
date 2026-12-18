@@ -16,6 +16,9 @@
       "in_flight": true
     }
   ],
+  "slot": {
+    "seq": 88010
+  },
   "folded": {
     "place": 88010,
     "id": "coordinator-20261218T172000Z-assign-2399"

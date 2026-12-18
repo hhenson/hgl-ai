@@ -17,6 +17,7 @@
     "since": "20261218T164830Z",
     "limit": {
       "name": "not_run_wait"
-    }
+    },
+    "target": "build"
   }
 }

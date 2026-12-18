@@ -114,6 +114,11 @@
             "type": "string"
           },
           "description": "Added (the card: the risk tier is read from the labels): the same labels by name, in the order of `labels`. Required, and empty where every label was removed."
+        },
+        "created_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "Added (#2391: the backlog's queue moves to state): when the issue was opened, the forge's own time, RFC 3339 in UTC with Z. v2's backlog read takes it from the issue list (crates/forge/src/forge/backlog.rs Candidate) and orders the queue by it; here the fact that puts an issue in the queue carries it, so state keeps v2's order on a replay or a later label."
         }
       },
       "required": [
@@ -121,7 +126,8 @@
         "number",
         "updated_at",
         "labels",
-        "names"
+        "names",
+        "created_at"
       ]
     }
   ]

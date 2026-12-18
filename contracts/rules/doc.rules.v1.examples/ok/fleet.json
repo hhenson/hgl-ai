@@ -149,8 +149,7 @@
       }
     ],
     "idle_intake_minutes": 30,
-    "priority_idle_minutes": 30,
-    "review_coordinator_user": "coordinator"
+    "priority_idle_minutes": 30
   },
   "seat": [
     {

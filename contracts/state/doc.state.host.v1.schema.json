@@ -334,17 +334,26 @@
           "size_bytes": {
             "type": "integer",
             "minimum": 0,
-            "description": "v2's TreeRecord.size_bytes, as the listing measures it."
+            "description": "v2's TreeRecord.size_bytes, as the listing measures it: the whole tree (tree list). It does not decide the budget: build_bytes does."
+          },
+          "build_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Added (#2399: the rules' target_budget_gb is a budget on a tree's build directory): the size of the tree's build directory alone, as v2's over_budget measures it (crates/watchers/src/host_disk.rs:302, dir_size of the host's build_dir in the tree), and the figure the budget is held to. null: the tree has no build directory, or it is a symlink, which over_budget skips. Required, so #2386's evt.bridge.host carries it with size_bytes."
           }
         },
         "required": [
           "seat",
           "task",
           "review",
-          "size_bytes"
+          "size_bytes",
+          "build_bytes"
         ]
       },
-      "description": "Added (#2391: state folds the tree sizes of evt.bridge.host into this document; #2399 reads them for the largest trees and the budget): the trees of the last evt.bridge.host folded, with their sizes."
+      "description": "Added (#2391: state folds the tree sizes of evt.bridge.host into this document; #2399 reads them for the largest trees and the budget): the trees of the last evt.bridge.host folded, with their sizes: the whole tree's and its build directory's."
     },
     "updated_at": {
       "type": "string",

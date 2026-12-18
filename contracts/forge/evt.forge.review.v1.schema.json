@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.forge.review: v2's ForgeFact review variant, and an added review-threads fact, internally tagged by `kind`. The envelope's about carries v2's Event repo, pr and commit: repo always, pr and head (v2's commit) always. The count of blocking threads in force for a pull request and head is the one in the latest review or review-threads fact for them, in the hub's order (forge events arrive in order for each pull request, the card). Until one for a head has arrived, a reader has no count for that head and holds it as not known.",
+  "description": "evt.forge.review: v2's ForgeFact review variant, and an added review-threads fact, internally tagged by `kind`. The envelope's about carries v2's Event repo, pr and commit: repo always, pr and head (v2's commit) always. The blocking-thread count: each review and each review-threads fact states it for its pull request and head, as a number or null (not known). The count in force for a pull request and head is the one in the latest of those facts for them, in the hub's order (forge events arrive in order for each pull request, the card). The lander holds a merge of a head while that count is null, more than 0, or absent because no fact for that head has arrived yet: an earlier head's count, or a count before the latest fact, never stands for the current one.",
   "oneOf": [
     {
       "type": "object",
@@ -28,15 +28,19 @@
           "description": "Added (the lander reads the owner's approval): whether the owner wrote the review."
         },
         "blocking": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 0,
-          "description": "Added (the lander reads a blocking thread): threads that block the change and are open after this review, at about.head, as v2's blocking_threads counts them (crates/gh/src/gate.rs:1952). A later review or review-threads fact for the same pull request and head replaces it."
+          "description": "Added (the lander reads a blocking thread): the threads that block the change and are open after this review, at about.head, as v2's blocking_threads counts them (crates/gh/src/gate.rs:1952): unresolved threads of other authors, and the review bot's unresolved P0 and P1 threads at that head (unresolved_threads, :1930). null: the adaptor's read of the threads failed or was incomplete (v2's review_threads returned an error, and its gate refuses to merge then), so the count is not known. Required: every review and review-threads fact states the count, or null."
         }
       },
       "required": [
         "kind",
         "review",
-        "verdict"
+        "verdict",
+        "blocking"
       ]
     },
     {
@@ -47,9 +51,12 @@
           "const": "review-threads"
         },
         "blocking": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 0,
-          "description": "The threads that block the change and are open after the change, at about.head, as v2's blocking_threads counts them: unresolved threads of other authors, and the review bot's unresolved P0 and P1 threads at that head (unresolved_threads, crates/gh/src/gate.rs:1930). It replaces the count of any earlier review or review-threads fact for the same pull request and head."
+          "description": "Added (the lander reads a blocking thread): the threads that block the change and are open after the change, at about.head, as v2's blocking_threads counts them (crates/gh/src/gate.rs:1952): unresolved threads of other authors, and the review bot's unresolved P0 and P1 threads at that head (unresolved_threads, :1930). null: the adaptor's read of the threads failed or was incomplete (v2's review_threads returned an error, and its gate refuses to merge then), so the count is not known. Required: every review and review-threads fact states the count, or null."
         }
       },
       "required": [

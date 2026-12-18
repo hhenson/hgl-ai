@@ -37,7 +37,18 @@
         "issue": 173
       },
       "review": false,
-      "size_bytes": 4831838208
+      "size_bytes": 4831838208,
+      "build_bytes": 4294967296
+    },
+    {
+      "seat": "w4",
+      "task": {
+        "repo": "hgl-ai",
+        "issue": 181
+      },
+      "review": false,
+      "size_bytes": 4831838208,
+      "build_bytes": 536870912
     },
     {
       "seat": "r1",
@@ -46,7 +57,8 @@
         "issue": 170
       },
       "review": true,
-      "size_bytes": 1288490188
+      "size_bytes": 1288490188,
+      "build_bytes": null
     }
   ]
 }

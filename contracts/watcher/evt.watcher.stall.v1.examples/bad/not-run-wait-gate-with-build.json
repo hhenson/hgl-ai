@@ -1,0 +1,24 @@
+{
+  "env": {
+    "id": "stall-not-run-gate-2431",
+    "kind": "evt.watcher.stall",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "not_run_wait",
+    "task": {
+      "repo": "hgl-ai",
+      "issue": 2385
+    },
+    "pr": 2431,
+    "head": "26b14470a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    "since": "20261218T161000Z",
+    "limit": {
+      "name": "not_run_wait"
+    },
+    "target": "gate",
+    "build_id": "20261218-164830-8a0f32"
+  }
+}

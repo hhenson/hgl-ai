@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.watcher.stall: one thing past its limit. v2 has no such message (kind stall has no publisher); each watcher reports by note. The kinds are v2's fleet-health Finding (crates/build-client/src/fleet_health.rs, tag kind, snake_case; an absent Option is null), the disk watcher's level (crates/watchers/src/host_disk.rs), the Ready watchdog (crates/gh/src/routing/watchdog.rs), and the card's cases that v2 lacks, marked added. `limit` is added to each, and `since` to each but stuck_bridge and dispatch_idle, whose `since` is v2's. Timed kinds, each a wait past a limit, require `since` and `limit`: nightly, stale_bridge, stuck_bridge, queued_build, idle_priority_seat, priority_activity_unknown, dispatch_idle, ready_stalled, unread_inbox, schedule_missed, restart_hold, reboot_pending, not_run_wait, forge_aside; overdue_build requires `since`, its limit being the recipe's run time-out in timeout_secs. Kinds with no time keep both optional: missing_bridge, unreachable_builder, non_active_builder, builder_restarts, shutdown_requeues (a count in REQUEUE_WINDOW), priority_evidence_unavailable, disk (a level under min_free_gb). not_run_wait names the work to try again: a build (build_id), a test run (run_id) or a gate (pr and head).",
+  "description": "evt.watcher.stall: one thing past its limit. v2 has no such message (kind stall has no publisher); each watcher reports by note. The kinds are v2's fleet-health Finding (crates/build-client/src/fleet_health.rs, tag kind, snake_case; an absent Option is null), the disk watcher's level (crates/watchers/src/host_disk.rs), the Ready watchdog (crates/gh/src/routing/watchdog.rs), and the card's cases that v2 lacks, marked added. `limit` is added to each, and `since` to each but stuck_bridge and dispatch_idle, whose `since` is v2's. Timed kinds, each a wait past a limit, require `since` and `limit`: nightly, stale_bridge, stuck_bridge, queued_build, idle_priority_seat, priority_activity_unknown, dispatch_idle, ready_stalled, unread_inbox, schedule_missed, restart_hold, reboot_pending, not_run_wait, forge_aside; overdue_build requires `since`, its limit being the recipe's run time-out in timeout_secs. Kinds with no time keep both optional: missing_bridge, unreachable_builder, non_active_builder, builder_restarts, shutdown_requeues (a count in REQUEUE_WINDOW), priority_evidence_unavailable, disk (a level under min_free_gb). not_run_wait names the work to try again by `target` (added): a build (build_id), a test run (run_id) or a gate (pr and head), and carries no other target's fields.",
   "oneOf": [
     {
       "type": "object",
@@ -1200,7 +1200,7 @@
     },
     {
       "type": "object",
-      "description": "Added (the card): a seat that waits on a role's build that was not run. The coordinator asks it again with req.builder.again (coordinator card).",
+      "description": "Added (the card): a seat that waits on a role's build that was not run. The coordinator asks it again with req.builder.again (coordinator card). The other targets' fields are absent.",
       "properties": {
         "kind": {
           "const": "not_run_wait"
@@ -1257,6 +1257,22 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{1,64}$",
           "description": "A build id."
+        },
+        "target": {
+          "const": "build",
+          "description": "Added: which work is retried, so that one stall names one target: build (req.builder.again), run (req.tester.again) or gate (a new req.lander.land)."
+        },
+        "run_id": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "pr": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "head": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
         }
       },
       "required": [
@@ -1264,12 +1280,13 @@
         "seat",
         "build_id",
         "since",
-        "limit"
+        "limit",
+        "target"
       ]
     },
     {
       "type": "object",
-      "description": "Added (the card): a seat that waits on a role's test run that was not run. The coordinator asks it again with req.tester.again (coordinator card).",
+      "description": "Added (the card): a seat that waits on a role's test run that was not run. The coordinator asks it again with req.tester.again (coordinator card). The other targets' fields are absent.",
       "properties": {
         "kind": {
           "const": "not_run_wait"
@@ -1326,6 +1343,22 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{1,64}$",
           "description": "A test run id."
+        },
+        "target": {
+          "const": "run",
+          "description": "Added: which work is retried, so that one stall names one target: build (req.builder.again), run (req.tester.again) or gate (a new req.lander.land)."
+        },
+        "build_id": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "pr": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "head": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
         }
       },
       "required": [
@@ -1333,12 +1366,13 @@
         "seat",
         "run_id",
         "since",
-        "limit"
+        "limit",
+        "target"
       ]
     },
     {
       "type": "object",
-      "description": "Added (the card): a gate whose build or tests were not run, which the lander waits on. The coordinator asks it again with a new req.lander.land for the pull request at the head (coordinator card); the task gives the repository. It names no build or run: a body with build_id or run_id is one of the two branches above, and one that fits two branches is refused.",
+      "description": "Added (the card): a gate whose build or tests were not run, which the lander waits on. The coordinator asks it again with a new req.lander.land for the pull request at the head (coordinator card); the task gives the repository. It names no build or run: build_id and run_id are absent.",
       "properties": {
         "kind": {
           "const": "not_run_wait"
@@ -1400,6 +1434,18 @@
           "type": "string",
           "pattern": "^[0-9a-f]{40}$",
           "description": "The head the gate was for: a full commit."
+        },
+        "target": {
+          "const": "gate",
+          "description": "Added: which work is retried, so that one stall names one target: build (req.builder.again), run (req.tester.again) or gate (a new req.lander.land)."
+        },
+        "build_id": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "run_id": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
         }
       },
       "required": [
@@ -1408,7 +1454,8 @@
         "pr",
         "head",
         "since",
-        "limit"
+        "limit",
+        "target"
       ]
     },
     {

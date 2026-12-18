@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "evt.lander.landed: v2's merged event, EventMerge with MergeFact (crates/proto/src/events.rs). v2's Event repo, pr, commit (the head that landed) and task are the envelope's about. The id is v2's: merged- and SHA-256 of repo, pr and merge commit. Added: merge.previous_main, units, mark and override; one branch of oneOf for each mark.",
+  "description": "evt.lander.landed: v2's merged event, EventMerge with MergeFact (crates/proto/src/events.rs). v2's Event repo, pr, commit (the head that landed) and task are the envelope's about. The id is v2's: merged- and SHA-256 of repo, pr and merge commit. Added: merge.previous_main, units, mark and override; one branch of oneOf for each mark. The merged head is the envelope's about.head. v2's check_merge_sha (crates/proto/src/events.rs:246) refuses 40 zeros there as for the merge commits, and a reader of this fact refuses such a message the same way: envelope.v1 checks only the 40 hex, and a body schema cannot constrain the envelope, so the check is the reader's and no example can show it.",
   "properties": {
     "merge": {
       "type": "object",

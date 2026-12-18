@@ -2,7 +2,8 @@
   "repo": "hgl-ai",
   "issue": 2399,
   "queue": {
-    "priority": false
+    "priority": false,
+    "created_at": "2026-12-15T08:40:02Z"
   },
   "folded": {
     "place": 87990,

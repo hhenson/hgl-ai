@@ -46,15 +46,33 @@
   ],
   "oneOf": [
     {
+      "description": "A write of one key: key and value, and no revert.",
       "required": [
         "key",
         "value"
-      ]
+      ],
+      "properties": {
+        "revert": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      }
     },
     {
+      "description": "A revert: revert alone, with no key and no value.",
       "required": [
         "revert"
-      ]
+      ],
+      "properties": {
+        "key": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "value": {
+          "enum": [],
+          "description": "Absent."
+        }
+      }
     }
   ]
 }

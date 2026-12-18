@@ -593,7 +593,7 @@
     },
     "fleet": {
       "type": "object",
-      "description": "v2's Fleet ([fleet] of the fleet file, crates/config/src/fleet.rs).",
+      "description": "v2's Fleet ([fleet] of the fleet file, crates/config/src/fleet.rs). v2's two review-publisher fields, review_registry and review_coordinator_user, are not carried: the hub checks each message's sender, and the coordinator's identity is its hub.toml's (the designer's ruling on #2385, F14).",
       "properties": {
         "nightly_repos": {
           "type": "array",
@@ -758,16 +758,6 @@
         "priority_idle_minutes": {
           "type": "integer",
           "minimum": 1
-        },
-        "review_registry": {
-          "type": "string",
-          "minLength": 1,
-          "description": "v2's Fleet.review_registry, a path: the trusted public view of the hub user registry for separate service accounts, which the forge reads to know who may publish a review (crates/forge/src/review_publishers.rs). Absent: v2's default under its data directory, where the hub has users."
-        },
-        "review_coordinator_user": {
-          "type": "string",
-          "minLength": 1,
-          "description": "v2's Fleet.review_coordinator_user: the registered hub user that may publish as the coordinator (crates/forge/src/review_publishers.rs)."
         }
       }
     },

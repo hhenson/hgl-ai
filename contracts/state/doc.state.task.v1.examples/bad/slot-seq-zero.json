@@ -1,0 +1,54 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2385,
+  "last": {
+    "seq": 116052,
+    "kind": "receipt",
+    "sender": "builder-b1",
+    "recipient": "impl-1",
+    "at": "20261218T165624Z"
+  },
+  "seats": {
+    "impl-1": {
+      "seq": 116052,
+      "kind": "receipt",
+      "sender": "builder-b1",
+      "recipient": "impl-1",
+      "at": "20261218T165624Z"
+    },
+    "seat-ctl": {
+      "seq": 116068,
+      "kind": "note",
+      "sender": "impl-1",
+      "recipient": "seat-ctl",
+      "at": "20261218T171000Z"
+    }
+  },
+  "trees": [
+    {
+      "host": "build-1",
+      "seat": "impl-1",
+      "review": false,
+      "created_at": "20261218T163400Z",
+      "last": {
+        "seq": 115922,
+        "kind": "assign",
+        "sender": "seat-ctl",
+        "recipient": "impl-1",
+        "at": "20261218T163359Z"
+      }
+    }
+  ],
+  "slot": {
+    "seq": 0
+  },
+  "waits": {
+    "on": "build",
+    "detail": "20261218-164830-8a0f32",
+    "since": "20261218T164830Z"
+  },
+  "folded": {
+    "place": 116068,
+    "id": "impl-1-20261218T171000Z-note-2385"
+  }
+}
