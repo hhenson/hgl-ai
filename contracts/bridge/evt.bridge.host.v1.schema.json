@@ -138,18 +138,27 @@
           "size_bytes": {
             "type": "integer",
             "minimum": 0,
-            "description": "v2 TreeRecord.size_bytes, as the listing measures it."
+            "description": "v2 TreeRecord.size_bytes, as the listing measures it: the whole tree. It does not decide the budget: build_bytes does."
+          },
+          "build_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Added (#2431's doc.state.host, which state folds from this event; #2399): the size of the tree's build directory alone, as v2's over_budget measures it (crates/watchers/src/host_disk.rs, dir_size of the host's build_dir in the tree), the figure the budget is held to. null: the tree has no build directory, or it is a symlink, which over_budget skips."
           }
         },
         "required": [
           "seat",
           "task",
           "review",
-          "size_bytes"
+          "size_bytes",
+          "build_bytes"
         ],
         "description": "One tree, by v2 TreeRecord's names."
       },
-      "description": "Added (#2391): each tree on the host and its size."
+      "description": "Added (#2391): each tree on the host, with the whole tree's size and its build directory's."
     }
   },
   "required": [
@@ -158,5 +167,5 @@
     "work_root_free_gb",
     "trees"
   ],
-  "description": "evt.bridge.host: the host's room, for the watcher's disk check (#2391). From v2 HostRecord (crates/proto/src/records.rs), the heartbeat less its seats. Left out: seats (evt.bridge.seat has each), updated_at (env.time), down_since (the monitor's, not the bridge's). Added: trees, from TreeRecord."
+  "description": "evt.bridge.host: the host's room, for the watcher's disk check (#2391). From v2 HostRecord (crates/proto/src/records.rs), the heartbeat less its seats. Left out: seats (evt.bridge.seat has each), updated_at (env.time), down_since (the monitor's, not the bridge's). Added: trees, from TreeRecord, each with build_bytes (#2431)."
 }

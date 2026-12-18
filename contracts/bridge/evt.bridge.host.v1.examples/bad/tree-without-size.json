@@ -21,7 +21,8 @@
           "repo": "demo",
           "issue": 12
         },
-        "review": false
+        "review": false,
+        "build_bytes": 0
       }
     ]
   }

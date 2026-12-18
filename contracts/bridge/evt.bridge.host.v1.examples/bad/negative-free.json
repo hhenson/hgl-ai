@@ -23,7 +23,8 @@
         },
         "review": false,
         "path": "work/demo-12",
-        "size_bytes": 912000000
+        "size_bytes": 912000000,
+        "build_bytes": 456000000
       },
       {
         "seat": "seat-r",
@@ -32,7 +33,8 @@
           "issue": 40
         },
         "review": true,
-        "size_bytes": 455000000
+        "size_bytes": 455000000,
+        "build_bytes": null
       }
     ]
   }
