@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.builder.built: a build that ran ended, built or failed (builder card). The body is v2's `Summary` (`summary.v1`) as `build_event` (crates/build-client/src/store.rs) publishes it, filled by the builder: the rows of build steps, and no `tests`. Narrowed: `status` is `pass` or `fail`; `head`, `arch`, `purpose` and `unit` are required; a gate, a release and an artifact name `base_sha`, a release and an artifact `version`, a release `packed`; a gate, Ready, release or artifact build that built hands on `test` with `release` and no `steps`. Added beside it: `purpose`, `unit`, `notify`, `test`, `version`, `packed`, `without`, `for`, `replaces`. The envelope's `about` names the change.",
+  "description": "evt.builder.built: a build that ran ended, built or failed (builder card). The body is v2's `Summary` (`summary.v1`) as `build_event` (crates/build-client/src/store.rs) publishes it, filled by the builder: the rows of build steps, and no `tests`. Narrowed: `status` is `pass` or `fail`; `head`, `arch`, `purpose` and `unit` are required; a gate, a release and an artifact name `base_sha`, a release and an artifact `version`, a release `packed`; a gate, Ready, release or artifact build that built hands on `test` with `release` and no `steps`. Added beside it: `purpose`, `unit`, `notify`, `test`, `version`, `packed`, `without`, `for`, `replaces`. The envelope's `about` names the change. Where a seat asked, `env.about.ask` is the envelope id of the `req.builder.run` that this build answers (the record's `asked.request.env.id`, the same after `again` and `fresh`), never the build's id; the `build` note to that seat carries it too, and the tester takes it from here into its record (`doc.tester.run`, `asked.event.ask`) and its `test` note.",
   "$ref": "summary.v1.schema.json",
   "type": "object",
   "properties": {
@@ -102,8 +102,9 @@
       ]
     },
     {
-      "description": "Ready: the pushed head. Built, it hands on the unit's `tests.toml` whole.",
-      "properties": {"purpose": {"const": "ready"}},
+      "description": "Ready: the pushed head, with no merge (no `base_sha`). Only a role asks for it, so `notify` names its seat. Built, it hands on the unit's `tests.toml` whole.",
+      "properties": {"purpose": {"const": "ready"}, "base_sha": {"type": "null"}},
+      "required": ["notify"],
       "oneOf": [
         {"properties": {"status": {"const": "fail"}}},
         {
@@ -145,6 +146,13 @@
         }
       ]
     },
-    {"properties": {"purpose": {"enum": ["iterate", "custom"]}}}
+    {
+      "description": "A role's `iterate` or `custom` build. Where it hands on `test`, `notify` names the seat the tests are for.",
+      "properties": {"purpose": {"enum": ["iterate", "custom"]}},
+      "oneOf": [
+        {"properties": {"test": {"type": "null"}}},
+        {"required": ["test", "notify"]}
+      ]
+    }
   ]
 }

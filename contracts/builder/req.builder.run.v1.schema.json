@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "req.builder.run: build one unit (builder card). From v2's `BuildJob` (the body of a `build` note to a builder inbox). Left out: `v` (the envelope's), `reply_to` (the envelope's `reply`), `train_base` (a projected base; the card's gate is a head merged onto `main`), `verdict` and `at_ready` (`purpose` stands in for them) and `source` (a path on the builder's host; **tree** records the tree). Added: `purpose`, `unit`, `platform`, `arch`, `host`, `for`, `test`. The reply is `accepted` with `{\"id\"}`, or `refused` with the reason. The builder also refuses, as v2 checks a job against its note, what the schema cannot say: a body whose `repo`, `issue` or `head` differs from the envelope's `about.repo`, `about.pr` or `about.head`; a purpose that the sender may not ask (a gate from the lander, a release from release, a role's build from its bridge, page 3); a role's request without the bridge's `seat` and `role` and the task's `about.issue` in the envelope, from which it takes the asker and the task's tree; and a gate, Ready, release or artifact build runs the recipe that the builder holds for the unit from current `main` (the `recipe` way).",
+  "description": "req.builder.run: build one unit (builder card). From v2's `BuildJob` (the body of a `build` note to a builder inbox). Left out: `v` (the envelope's), `reply_to` (the envelope's `reply`), `train_base` (a projected base; the card's gate is a head merged onto `main`), `verdict` and `at_ready` (`purpose` stands in for them) and `source` (a path on the builder's host; **tree** records the tree). Added: `purpose`, `unit`, `platform`, `arch`, `host`, `for`, `test`. The reply is `accepted` with `{\"id\"}`, or `refused` with the reason. The builder also refuses, as v2 checks a job against its note, what the schema cannot say: a body whose `repo`, `issue` or `head` differs from the envelope's `about.repo`, `about.pr` or `about.head`; a purpose that the sender may not ask (page 3: a gate only from the lander; a release only from release; `iterate`, `ready` and `custom` only from a bridge, for one of its seats, since their tests and notes go to a seat; an `artifact` from the operator's command line, as `evt.lander.landed` starts one; the operator asks no other purpose); a role's request without the bridge's `seat` and `role` and the task's `about.issue` in the envelope, from which it takes the asker and the task's tree; and a gate, Ready, release or artifact build runs the recipe that the builder holds for the unit from current `main` (the `recipe` way).",
   "type": "object",
   "properties": {
     "measurement": {
@@ -35,8 +35,13 @@
       "type": "boolean"
     },
     "worktree": {
-      "description": "v2: a build of the role's tree as it stands. In v3 the builder has **tree** record the tree, found by the task in the envelope, so the request names no `head` and no `source` path.",
+      "description": "v2: a build of the role's tree as it stands. In v3 the builder has **tree** record the tree, so the request names no `head` and no `source` path: the copy that `tree` names, or the task's tree (`<host>=<repo>=<issue>`, by the envelope's task) where `tree` is absent.",
       "type": "boolean"
+    },
+    "tree": {
+      "description": "Added (cards: a debugger or a test writer works in a copy and has it built as any role does; #2416's `cmd.tree.record` and relay `send.tree`): the key of the copy that the role's build runs in, `<host>=<repo>=<issue>=<purpose>-<n>`. A key, where `summary.v1`'s `tree` is a git tree. Only with `worktree: true`. The builder runs `tree record TREE --build ID` with it, and uses the task's tree where it is absent. It refuses a key whose host is not its own or whose repository and issue are not the envelope's task.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$"
     },
     "worktree_trigger": {
       "description": "v2 `Trigger`, under v2's wire name `worktree_trigger` (a name from before v2's version 5, when only a worktree build named one): which steps run by their `on`. `full` where absent. Only an `iterate` or `custom` build names one: a gate, Ready and an artifact build select as `full`, a release build as v2's `release_tag`, by its purpose.",
@@ -118,6 +123,7 @@
       "properties": {
         "purpose": {"const": "gate"},
         "base": {"pattern": "^[0-9a-f]{40}$"},
+        "tree": {"type": "null"},
         "issue": {"minimum": 1},
         "worktree": {"const": false},
         "steps": {"type": "null"},
@@ -131,6 +137,7 @@
       "properties": {
         "purpose": {"const": "ready"},
         "base": {"type": "null"},
+        "tree": {"type": "null"},
         "issue": {"minimum": 1},
         "worktree": {"const": false},
         "steps": {"type": "null"},
@@ -143,6 +150,7 @@
       "description": "A release or an artifact: a commit, on one platform, every step (a step is left out only by `without`, the override). No `worktree_trigger`: the purpose selects the steps, and no selector narrows a build that gives proof.",
       "properties": {
         "purpose": {"enum": ["release", "artifact"]},
+        "tree": {"type": "null"},
         "worktree": {"const": false},
         "steps": {"type": "null"},
         "worktree_trigger": {"type": "null"}
@@ -152,7 +160,7 @@
     {
       "properties": {"purpose": {"const": "iterate"}},
       "oneOf": [
-        {"required": ["head"]},
+        {"properties": {"tree": {"type": "null"}}, "required": ["head"]},
         {"properties": {"worktree": {"const": true}}, "required": ["worktree"]}
       ]
     },
@@ -160,7 +168,7 @@
       "properties": {"purpose": {"const": "custom"}},
       "required": ["for"],
       "oneOf": [
-        {"required": ["head"]},
+        {"properties": {"tree": {"type": "null"}}, "required": ["head"]},
         {"properties": {"worktree": {"const": true}}, "required": ["worktree"]}
       ]
     }

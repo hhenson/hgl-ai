@@ -105,11 +105,12 @@
       ]
     },
     {
-      "description": "Release tests of a Ready build: `tests.toml` whole, on the pushed head.",
+      "description": "Release tests of a Ready build: `tests.toml` whole, on the pushed head, with no merge (no `base_sha`).",
       "properties": {
         "kind": {"const": "release"},
         "purpose": {"const": "ready"},
-        "worktree_trigger": {"enum": ["full", null]}
+        "worktree_trigger": {"enum": ["full", null]},
+        "base_sha": {"type": "null"}
       },
       "required": ["build", "purpose", "unit"],
       "oneOf": [

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.tester.run.<id>: the record of one run, written only by the tester. From v2's `RunRecord`: `Summary` (`summary.v1`) flattened, filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`, with `completion`. Added beside it: `replaced`, `kept`, and the tester's fields of `evt.tester.verdict`. A custom run's `pass` or `fail` is a summary, not a verdict.",
+  "description": "doc.tester.run.<id>: the record of one run, written only by the tester. From v2's `RunRecord`: `Summary` (`summary.v1`) flattened, filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`, with `completion`. Added beside it: `replaced`, `kept`, and the tester's fields of `evt.tester.verdict`. Its reader also checks what the schema cannot: where `asked` is an event, the record's `build`, `purpose` and `unit` equal the frozen plan's. A custom run's `pass` or `fail` is a summary, not a verdict.",
   "$ref": "../builder/summary.v1.schema.json",
   "type": "object",
   "properties": {
@@ -199,5 +199,12 @@
       "type": "boolean"
     }
   },
-  "required": ["kind", "asked"]
+  "required": ["kind", "asked"],
+  "oneOf": [
+    {
+      "description": "A rehearsal is always asked (\"each request for one is run\"): its `asked` is the request.",
+      "properties": {"kind": {"const": "rehearsal"}, "asked": {"required": ["request"]}}
+    },
+    {"properties": {"kind": {"enum": ["release", "custom"]}}}
+  ]
 }
