@@ -1,9 +1,10 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "doc.notifier.item.<id>: one notification to the owner, what was sent and whether it arrived. Extracted from v2's `Notification` (`title`, `priority`, `link`), `Priority`, `Failure` and `send` (crates/notify/src/lib.rs), and from the console's kept unsent notices (`on_new_question`, `p2_batch`, `p1_retry`, `disk_retry` in crates/console/src/service.rs). v2 stores no record per item: `send` returns the channel that took it or the failures. Added: `id`, `source`, `state`, `channel`, `failures`, `created_at`, `sent_at`, `next_at`. Key: the item id.",
   "type": "object",
   "required": ["id", "title", "priority", "link", "state"],
   "properties": {
-    "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+    "id": { "description": "The item id; where an item is kept for a message, that message's `env.id` (envelope.v1: up to 160).", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" },
     "title": { "description": "What a channel delivers: never the context.", "type": "string" },
     "priority": {
       "description": "v2's `Priority`, lower-cased: a p1 question and an urgent status are urgent; an hourly p2 batch is high.",

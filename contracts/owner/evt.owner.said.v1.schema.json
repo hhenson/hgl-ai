@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "evt.owner.said: the owner's words that answer no question: a message in a thread (`owner_message`) or the start of a conversation (`start`). Extracted from v2's owner `Event` with `Body::OwnerMessage` and `Body::Start` (crates/owner/src/event.rs), wire names kept; `v`, `sender` and `at` are the envelope's. A close is the state of doc.owner.thread, not a said. Added: `relayed`.",
   "type": "object",
   "required": ["id", "type", "body"],

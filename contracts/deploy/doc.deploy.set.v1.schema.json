@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "doc.deploy.set: the release set, the version of each unit that deploy rolls, named by its commit and its builds, with the runs that prove it. New in v3: v2 deploys one version of one program (`DeployRecord.installed`, `prior`, crates/proto/src/host.rs). It names the work and restates no verdict: the tester's `doc.tester.run.<id>` holds each run's verdict, and deploy reads it in the step in which it acts.",
   "type": "object",
   "required": [

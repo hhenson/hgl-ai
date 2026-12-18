@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "doc.owner.thread.<id>: one question or conversation. Extracted from v2's `Thread`, `Message`, `QOption`, `Answer` and `ThreadState` (crates/owner/src/model.rs), the record of the threads bucket, with their wire names. Added: `relayed` on an answer and a message. A message whose sender is `operator` is the way out `close`: it states no word of the owner. Key: the thread id.",
   "type": "object",
   "required": ["id", "kind", "title", "state", "seat", "created_at", "updated_at", "seq"],

@@ -1,5 +1,6 @@
 {
-  "description": "file.release.release: the release list, `units/release/release.toml`, read as JSON. Extracted from v2's `Config`, `Release`, `VersionConfig`, `Scheme`, `Source`, `Trigger`, `TriggerKind`, `Target`, `Checksums`, `Bottle` and `TapFlow` (crates/forge/src/forge/version_only.rs), with their wire names: v2's file is kept whole (how a version is published). Added in each `[[release]]`, the card's lists: `[[release.platform]]` (the platforms it publishes for, the target and build options of each, and the units carried on each) and `[[release.package]]` (its packages, each with the platform it is made on; a `target` publishes the package of its name).",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "file.release.release: the release list, `units/release/release.toml`, read as JSON. Extracted from v2's `Config`, `Entry`, `Release`, `AdapterRelease`, `VersionConfig`, `Scheme`, `Source`, `Trigger`, `TriggerKind`, `Target`, `Checksums`, `Bottle` and `TapFlow` (crates/forge/src/forge/version_only.rs), with their wire names: v2's file is kept whole (how a version is published). Each `[[release]]` is one of v2's two `Entry` forms, told apart as `Entry::try_from` does: with `version.sources`, a `Release` (explicit version files); without, an `AdapterRelease` (an adapter declaration: `version.source` names the adapter, and the adapter's own inputs are checked when it runs). Added in each `[[release]]`, the card's lists: `[[release.platform]]` (the platforms it publishes for, the target and build options of each, and the units carried on each) and `[[release.package]]` (its packages, each with the platform it is made on; a `target` publishes the package of its name).",
   "type": "object",
   "required": ["release"],
   "properties": {
@@ -8,14 +9,47 @@
       "items": {
         "type": "object",
         "required": ["version", "trigger"],
+        "oneOf": [
+          {
+            "description": "v2's `Release`: `version.sources` is present.",
+            "properties": {
+              "version": {
+                "required": ["sources"],
+                "properties": { "scheme": { "enum": ["year.month.count", "semver"] } }
+              },
+              "trigger": { "required": ["timeout"] },
+              "target": {
+                "items": {
+                  "properties": { "kind": { "enum": ["github-release", "homebrew-tap"] } },
+                  "oneOf": [
+                    { "properties": { "kind": { "const": "github-release" } }, "required": ["assets", "checksums"] },
+                    { "properties": { "kind": { "const": "homebrew-tap" } }, "required": ["repo", "formula", "flow"] }
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "description": "v2's `AdapterRelease` (`AdapterVersion`, `AdapterTrigger`, `AdapterTarget`): no `version.sources`. Other keys of `version`, `trigger` and a target are the adapter's inputs.",
+            "properties": {
+              "version": {
+                "required": ["source"],
+                "properties": {
+                  "source": { "enum": ["cargo-workspace", "gradle-properties", "plugin-xml", "file", "script"] },
+                  "sources": { "description": "Never here: with `sources`, the entry is a `Release`.", "enum": [] }
+                }
+              }
+            }
+          }
+        ],
         "properties": {
           "name": { "type": "string" },
           "version": {
             "type": "object",
             "required": ["scheme", "tag"],
             "properties": {
-              "source": { "description": "Also read by landers that import adapter-only configurations.", "type": "string" },
-              "scheme": { "type": "string", "enum": ["year.month.count", "semver"] },
+              "source": { "description": "An `AdapterRelease` needs it (`AdapterSource`). A `Release` may carry it; landers that import adapter-only configurations read it.", "type": "string" },
+              "scheme": { "description": "`Scheme`; `script` only in an `AdapterRelease` (`AdapterScheme`).", "type": "string", "enum": ["year.month.count", "semver", "script"] },
               "tag": { "type": "string" },
               "sources": {
                 "type": "array",
@@ -34,12 +68,12 @@
           },
           "trigger": {
             "type": "object",
-            "required": ["kind", "timeout"],
+            "required": ["kind"],
             "properties": {
               "kind": { "type": "string", "enum": ["tag", "workflow-dispatch", "none"] },
               "workflow": { "type": "string" },
               "workflows": { "type": "array", "items": { "type": "string" } },
-              "timeout": { "type": "string" }
+              "timeout": { "description": "A `Release` needs it.", "type": "string" }
             }
           },
           "target": {
@@ -48,7 +82,7 @@
               "type": "object",
               "required": ["kind", "name"],
               "properties": {
-                "kind": { "type": "string", "enum": ["github-release", "homebrew-tap"] },
+                "kind": { "description": "`Target`; `jetbrains-marketplace` and `script` only in an `AdapterRelease` (`AdapterTargetKind`).", "type": "string", "enum": ["github-release", "homebrew-tap", "jetbrains-marketplace", "script"] },
                 "name": { "type": "string" },
                 "assets": { "description": "github-release.", "type": "array", "items": { "type": "string" } },
                 "companions": { "type": "array", "items": { "type": "string" } },
@@ -66,11 +100,7 @@
                 },
                 "checks": { "type": "array", "items": { "type": "string" } },
                 "merge": { "type": "boolean" }
-              },
-              "oneOf": [
-                { "properties": { "kind": { "const": "github-release" } }, "required": ["assets", "checksums"] },
-                { "properties": { "kind": { "const": "homebrew-tap" } }, "required": ["repo", "formula", "flow"] }
-              ]
+              }
             }
           },
           "platform": {

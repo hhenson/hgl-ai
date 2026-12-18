@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "cmd.cli.help: `hgl-ai help [--json]` lists every group installed, with the unit that owns it, from the `commands` and `job` lines of each installed `unit.toml`. v2's nearest is the parser's help over its one `Command` list (crates/hgl-ai/src/main.rs). Exit 0; 1 where two units name one group, listed under `conflicts`. It reaches no hub.",
   "type": "object",
   "required": [

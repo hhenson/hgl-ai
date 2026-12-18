@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "evt.deploy.rolled_back: a version's health failed on a host and the version before was put back. v2 has no such message: the outcome is the deploy record (`DeployRecord`, crates/proto/src/host.rs) after `rolling_back`, with `prior` installed again and the reason in `failed`. Fields: `version` (the one that failed), `prior` (the one put back), `reason` (its `failed` entry). Added: `host`, `unit`, `build`, `prior_build`, `platform`, `override`.",
   "type": "object",
   "required": ["host", "unit", "version", "prior", "reason"],

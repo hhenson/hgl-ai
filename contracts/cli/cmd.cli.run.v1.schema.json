@@ -1,5 +1,6 @@
 {
-  "description": "cmd.cli.run: how `hgl-ai <group> ...` finds and runs the program of the unit that owns the group, with the shared flags and exit codes. From v2's `Cli` and `Command` (crates/hgl-ai/src/main.rs), `Ctx`, `NotReady`, `exit_code_for` and the `EXIT_*` codes (crates/hgl-ai/src/cmd/mod.rs). v2 has no lookup: one compiled list of groups in one program. Chosen: the front reads `units/*/unit.toml` under its install root (the parent of the directory that holds `hgl-ai`; `HGL_AI_ROOT` names another), takes the unit whose `commands` line names the group, and runs `units/<unit>/bin/hgl-ai-<unit>` with every argument unchanged, the group first, the same standard input, output and error, and exits with its code. A group that no installed unit names, or that two name, is refused with exit 1 and nothing is run. The shared flags are v2's global ones, which every unit's program takes and means the same by: `--config FILE` (env `HGL_AI_CONFIG`) and `--json`. An example is one run: `args` typed after `hgl-ai`, the `unit` and `program` found, the `argv` given, the `exit` code, and with `--json` the front's own `result` where it fails.",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "cmd.cli.run: how `hgl-ai <group> ...` finds and runs the program of the unit that owns the group, with the shared flags and exit codes. From v2's `Cli` and `Command` (crates/hgl-ai/src/main.rs), `Ctx`, `NotReady`, `exit_code_for` and the `EXIT_*` codes (crates/hgl-ai/src/cmd/mod.rs). v2 has no lookup: one compiled list of groups in one program. Chosen: the front reads `units/*/unit.toml` under its install root (the parent of the directory that holds `hgl-ai`; `HGL_AI_ROOT` names another), takes the unit whose `commands` line names the group, and runs `units/<unit>/bin/hgl-ai-<unit>` (`hgl-ai-<unit>.exe` on Windows) with every argument unchanged and in order, the same standard input, output and error, and exits with its code. A group that no installed unit names, or that two name, is refused with exit 1 and nothing is run. The group is the first argument that is not a shared flag or its value; the shared flags may come before or after it, as v2's global flags may. The shared flags are v2's global ones, which every unit's program takes and means the same by: `--config FILE` (env `HGL_AI_CONFIG`) and `--json`. An example is one run: `args` typed after `hgl-ai`, the `unit` and `program` found, the `argv` given, the `exit` code, and with `--json` the front's own `result` where it fails.",
   "type": "object",
   "required": [
     "args",
@@ -7,7 +8,7 @@
   ],
   "properties": {
     "args": {
-      "description": "The arguments after `hgl-ai`; the first is the group.",
+      "description": "The arguments after `hgl-ai`; the group is the first that is not a shared flag or its value.",
       "type": "array",
       "items": {
         "type": "string"
@@ -25,7 +26,7 @@
     "program": {
       "description": "The program run, relative to the install root.",
       "type": "string",
-      "pattern": "^units/[a-z][a-z0-9-]*/bin/hgl-ai-[a-z][a-z0-9-]*$"
+      "pattern": "^units/[a-z][a-z0-9-]*/bin/hgl-ai-[a-z][a-z0-9-]*(\\.exe)?$"
     },
     "argv": {
       "description": "The arguments the program is given: `args`, unchanged.",

@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "doc.notifier.report: the latest report for the owner, made at a scheduler tick. Extracted from v2's `Digest`, `Report`, `Decision` and `Question` (crates/owner/src/digest.rs) and `Status` with `ReviewCheckpoint` (crates/owner/src/event.rs), wire names and value types kept: `since` and `through` in Unix seconds, `conflicts` a pair of counts, `v` the digest's version. `Status`'s `sender`, `at`, `body` and `review_checkpoint` are the latest status report, which v2 keeps as an event on the owner's stream (`status_post`); its `v` is the digest's. Added: `overrides` (counted by unit and way) and `aside` (each message set aside, by id and kind), which the card asks of the report. Left out: none.",
   "type": "object",
   "required": [

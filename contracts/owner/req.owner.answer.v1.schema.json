@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "req.owner.answer: the owner's input to a thread, from a face (console, slack) or relayed by the operator's command line. Extracted from the console's `Answer`, `Message` and `Start` forms and its `answer`, `message`, `start` and `close` handlers (crates/console/src/threads.rs), which publish v2's owner `Body` with `validate_event` (crates/owner/src/event.rs); the body is that `Event` less the envelope's `v`, `sender` and `at`. `csrf` is the console's web check and is left out. Added: `relayed`, which the operator's command line sets and a face never does. For `start` the owner unit makes the c- id (v2's `start_conversation`) and the reply carries it. The reply is accepted or refused with the reason (validate_event, fold).",
   "type": "object",
   "required": [

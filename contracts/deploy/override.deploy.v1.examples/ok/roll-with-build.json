@@ -15,7 +15,7 @@
     "builds": {
       "linux-x86_64": "b-6e2950"
     },
-    "reason": "the rehearsal fails by a fault of its own (hgl-ai#2500)",
+    "reason": "the rehearsal fails by a fault of its own (example-repo#2500)",
     "thread": "q-0123abcd"
   }
 }

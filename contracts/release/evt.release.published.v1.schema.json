@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "evt.release.published: a release went out at the owner's tag. Extracted from v2's `ConfirmedRelease`, `History`, `Manifest` and `ManifestEntry` (crates/release/src/release_back.rs), wire names kept; v2 keeps it as the `confirmed` part of `ReleaseBackRecord` under the release-back key of the build bucket, and publishes no message. `fork_commit` is the commit of `main` released; `release_commit` the public commit. Added: `version` (v2's `VersionBinding`), `build` (the release build), `runs` (its test runs, platform to run), `packages` (each with its artifacts, unit and platform to build), and under the way `publish` the `override` and what was `missing`.",
   "type": "object",
   "required": ["release_commit", "fork_commit", "tree", "history"],

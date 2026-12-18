@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "doc.deploy.host.<host>: what is installed on one host, for each unit. Each unit's value is v2's `DeployRecord` and `DeployState` (crates/proto/src/host.rs) with its wire names, and that unit's `Status` and `Daemon` (crates/install/src/host/agent.rs). Beside them, the running facts of v2's host report, `report_body` and `put` (crates/install/src/host.rs) under `record`: `running_version`, `running_commit`, `pid`, `started_at`, `updated_at`, `active` and `blocked`. In v2 these are the deploy agent's own process, so they stay at the top. Added: `platform`, `boot`, and `build`, `prior_build` and `without` for each unit. Left out: none. Key: the host.",
   "type": "object",
   "required": [

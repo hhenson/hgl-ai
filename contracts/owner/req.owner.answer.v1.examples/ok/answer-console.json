@@ -1,4 +1,4 @@
 {
   "env": { "id": "01JFH49ZZZZZZZZZZZZZZZZZZ1", "kind": "req.owner.answer", "v": 1, "time": "20261127T110000Z", "sender": "console", "until": "20261127T110200Z" },
-  "body": { "id": "q-0123abcd", "type": "answer", "user": "github:owner-login", "handle": "HPH", "choice": "accept", "note": "keep it simple" }
+  "body": { "id": "q-0123abcd", "type": "answer", "user": "github:owner-login", "handle": "owner-a", "choice": "accept", "note": "keep it simple" }
 }

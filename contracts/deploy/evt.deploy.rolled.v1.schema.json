@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "evt.deploy.rolled: a version of a unit was installed on a host and its health passed. v2 has no such message: the outcome is the deploy record (crates/proto/src/host.rs, `DeployRecord`) going idle with `installed` and `prior`, after an `Install { version, prior }` order. Fields are those: `version` (installed) and `prior`. Added: `host`, `unit`, `build`, `platform`, `without`, `override`.",
   "type": "object",
   "required": ["host", "unit", "version", "build"],

@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "evt.owner.answer: the owner answered a question. Extracted from v2's owner `Event` with `Body::Answer` (crates/owner/src/event.rs), wire names kept: `v`, `sender` and `at` are the envelope's `v`, `sender` and `time`; `id` stays in the body as the thread's id (v2's `Event.id` is the thread, not the message). Added: `relayed`. In v2 this was an event on the owner's own stream; in v3 the owner unit publishes it on `evt.>` after it accepts req.owner.answer.",
   "type": "object",
   "required": ["id", "type", "choice"],

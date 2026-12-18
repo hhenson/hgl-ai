@@ -12,9 +12,9 @@
   "question": "Which rule lowers first?",
   "options": [ { "label": "a", "line": "The first" }, { "label": "b", "line": "The second" } ],
   "suggested": "a",
-  "answer": { "choice": "accept", "option": "a", "note": "keep it simple", "user": "github:owner-login", "handle": "HPH", "at": "20261127T110000Z" },
+  "answer": { "choice": "accept", "option": "a", "note": "keep it simple", "user": "github:owner-login", "handle": "owner-a", "at": "20261127T110000Z" },
   "messages": [
-    { "sender": "owner", "user": "github:owner-login", "handle": "HPH", "at": "20261127T110000Z", "body": "Answer: accept a: The first (note: keep it simple) [HPH, 27 Nov 11:00]" }
+    { "sender": "owner", "user": "github:owner-login", "handle": "owner-a", "at": "20261127T110000Z", "body": "Answer: accept a: The first (note: keep it simple) [owner-a, 27 Nov 11:00]" }
   ],
   "seq": 2
 }

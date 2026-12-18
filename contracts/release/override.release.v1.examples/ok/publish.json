@@ -14,7 +14,7 @@
       "head": "89abcdef0123456789abcdef0123456789abcdef"
     },
     "history": "squash",
-    "reason": "the macOS integration step cannot run: no builder (hgl-ai#2501)",
+    "reason": "the macOS integration step cannot run: no builder (example-repo#2501)",
     "thread": "q-0123abcd"
   }
 }
