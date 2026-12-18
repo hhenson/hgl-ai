@@ -9,8 +9,10 @@
 # --hub keeps to the units of ci/v3-hub-units.txt; without it they are left out.
 # The base is the merge base with HGL_AI_STRUCTURE_BASE if set, else origin/main,
 # then main, as for the `structure` step: a gate build gives a step no changed paths.
-# It builds nothing of v2: its own checks are git, awk and find, and cargo runs only
-# in a v3 package's directory (hgl-ai#2382, "Source in v2").
+# Its two file checks, the lock rule and the contracts' files, are `hgl-ai-ci
+# v3-locks` and `v3-contracts` (crates/ci/src/v3.rs), until hgl-ai#2389 moves them
+# into units/checks. HGL_AI_CI names a built hgl-ai-ci to run in place of
+# `cargo run -p hgl-ai-ci` (its tests set it).
 # Exit 0: passed. 1: a check failed or the change is refused. 2: a usage error.
 set -u
 
@@ -69,127 +71,12 @@ areas_of() {
   done
 }
 
-# Rule 3, read as `cargo_gaps` (crates/seatbelt/src/deps.rs) reads a lock: each
-# `[[package]]` needs a name and a version, and only one with a `source` is fetched.
-# Each such entry of the locks named must be in the root Cargo.lock, source and all.
-lock_errors() {
-  LC_ALL=C awk '
-    function value(line) {
-      sub(/^[a-z]+ = "/, "", line)
-      sub(/"[ \t]*$/, "", line)
-      return line
-    }
-    function flush() {
-      if (pkg && (name == "" || version == "")) {
-        printf "%s: a package without a name or version\n", file
-      } else if (pkg && source != "") {
-        key = name " " version " " source
-        if (file == "Cargo.lock") {
-          known[key] = 1
-        } else if (!(key in known)) {
-          printf "%s: %s %s (%s) is not in the root Cargo.lock; a package that v2 does not have needs a change to v2 first\n", file, name, version, source
-        }
-      }
-      pkg = 0
-      name = version = source = ""
-    }
-    FNR == 1 { flush(); file = FILENAME }
-    /^\[\[package\]\][ \t]*$/ { flush(); pkg = 1; next }
-    /^\[/ { flush(); next }
-    pkg && /^name = "/ { name = value($0) }
-    pkg && /^version = "/ { version = value($0) }
-    pkg && /^source = "/ { source = value($0) }
-    END { flush() }
-  ' Cargo.lock "$@"
-}
-
-# The first check of the contracts: the file is JSON (RFC 8259), by a recursive
-# descent over its text. It says where the first fault is.
-json_error() {
-  LC_ALL=C awk '
-    function fault(what) { if (!bad) { bad = 1; why = what " at byte " p } }
-    function space() { while (p <= n && index(" \t\n\r", substr(s, p, 1))) p++ }
-    function text(   c, e) {
-      p++
-      while (!bad) {
-        if (p > n) { fault("an unterminated string"); return }
-        c = substr(s, p, 1)
-        if (c == "\"") { p++; return }
-        if (c == "\n" || c == "\r" || c == "\t") { fault("a control character in a string"); return }
-        if (c == "\\") {
-          e = substr(s, p + 1, 1)
-          if (index("\"\\/bfnrt", e)) p += 2
-          else if (e == "u" && substr(s, p + 2, 4) ~ /^[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$/) p += 6
-          else { fault("a bad escape"); return }
-        } else p++
-      }
-    }
-    function number() {
-      if (!match(substr(s, p), /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)?/)) { fault("a bad number"); return }
-      p += RLENGTH
-    }
-    function members(end, keyed,   c) {
-      p++
-      space()
-      if (substr(s, p, 1) == end) { p++; return }
-      while (!bad) {
-        space()
-        if (keyed) {
-          if (substr(s, p, 1) != "\"") { fault("a key that is not a string"); return }
-          text()
-          space()
-          if (substr(s, p, 1) != ":") { fault("no colon after a key"); return }
-          p++
-        }
-        value()
-        if (bad) return
-        space()
-        c = substr(s, p, 1)
-        if (c == ",") { p++; continue }
-        if (c == end) { p++; return }
-        fault("no comma or " end)
-        return
-      }
-    }
-    function value(   c) {
-      space()
-      if (p > n) { fault("no value"); return }
-      c = substr(s, p, 1)
-      if (c == "{") members("}", 1)
-      else if (c == "[") members("]", 0)
-      else if (c == "\"") text()
-      else if (c == "-" || c ~ /[0-9]/) number()
-      else if (substr(s, p, 4) == "true" || substr(s, p, 4) == "null") p += 4
-      else if (substr(s, p, 5) == "false") p += 5
-      else fault("an unexpected character")
-    }
-    { s = s $0 "\n" }
-    END {
-      n = length(s)
-      p = 1
-      value()
-      space()
-      if (!bad && p <= n) fault("text after the value")
-      if (bad) print why
-    }
-  ' "$1"
-}
-
-# Each contract file parses, and each `<id>.schema.json` has an ok and a bad example.
-contract_errors() {
-  find contracts -type f -name '*.json' | LC_ALL=C sort | while IFS= read -r file; do
-    why=$(json_error "$file")
-    [ -z "$why" ] || printf '%s: not JSON: %s\n' "$file" "$why"
-    case $file in
-      *.schema.json)
-        id=${file%.schema.json}
-        for kind in ok bad; do
-          set -- "$id.examples/$kind/"*.json
-          [ -f "$1" ] || printf '%s: no %s example in %s\n' "$file" "$kind" "$id.examples/$kind/"
-        done
-        ;;
-    esac
-  done
+ci() {
+  if [ -n "${HGL_AI_CI:-}" ]; then
+    "$HGL_AI_CI" "$@"
+  else
+    cargo run --quiet --locked -p hgl-ai-ci -- "$@"
+  fi
 }
 
 contracts=0
@@ -322,20 +209,12 @@ if [ -n "$checked" ]; then
     fail "units/checks: units"
 else
   locks=
-  [ "$kit" = 0 ] || locks=kit/Cargo.lock
+  [ "$kit" = 0 ] || locks=" kit/Cargo.lock"
   for unit in $gated; do locks="$locks units/$unit/Cargo.lock"; done
-  present=
-  for lock in $locks; do
-    if [ -f "$lock" ]; then present="$present $lock"; else fail "$lock: missing; a v3 package keeps its own lock file"; fi
-  done
-  if [ -n "$present" ]; then
-    say "lock files:$present"
+  if [ -n "$locks" ]; then
+    say "lock files:$locks"
     # shellcheck disable=SC2086 # Paths under kit/ and units/ hold no spaces.
-    errors=$(lock_errors $present)
-    if [ -n "$errors" ]; then
-      printf '%s\n' "$errors" >&2
-      fail "lock files"
-    fi
+    ci v3-locks --root "$root" $locks || fail "lock files"
   fi
 fi
 
@@ -357,11 +236,7 @@ if [ "$contracts" = 1 ]; then
     run kit cargo test --locked --test contracts
   else
     say "contracts: each schema and example parses; each contract has ok and bad examples"
-    errors=$(contract_errors)
-    if [ -n "$errors" ]; then
-      printf '%s\n' "$errors" >&2
-      fail "contracts"
-    fi
+    ci v3-contracts --root "$root" || fail "contracts"
   fi
 fi
 [ "$kit" = 0 ] || gate kit

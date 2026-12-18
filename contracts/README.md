@@ -64,7 +64,23 @@ pattern is v2's check of that field.
 - **A part of a message** (`envelope.v1`, `health.v1`) is described and exemplified as
   that part.
 
-The `description` at the top of each schema says which of these it is.
+**The rule a tool applies:** an example whose top level has exactly the two keys
+`env` and `body` is a whole message: its `env` is checked against `envelope.v1`, and
+its `body` against the schema. Any other example is the value itself, checked against
+the schema. The `description` at the top of each schema says which it is. For the
+common shapes:
+
+| Id | An example is |
+| --- | --- |
+| `envelope.v1` | the value of `env` |
+| `reply.v1` | a whole message: a reply |
+| `override.v1` | a whole message: `req.<unit>.override` |
+| `override-record.v1` | a whole message: `evt.<unit>.override` |
+| `aside.v1` | the value of `doc.<unit>.aside.<id>` |
+| `health.v1` | the value: a reply's `value`, or `<command> health --json` |
+| `up.v1` | a whole message: `evt.<unit>.up` |
+| `file.unit.v1` | the value: `unit.toml` read as JSON |
+| `file.hub.v1` | the value: a `hub.toml` read as JSON |
 
 ## The hub
 
@@ -84,5 +100,16 @@ A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.
 `contracts/<unit>/hub.toml` (`file.hub.v1`) names the unit's identity, who may send
 each `req.<unit>.<name>` ("Who may ask what", page 3), and each exception:
 `evt.roles.>` is published by the bridges, and a unit that writes a note says so.
-`contracts/common/hub.toml` has the streams and the operator's identity. No file lists
-every unit.
+`contracts/common/hub.toml` has the streams and the operator's identity, and names
+once, for every unit, who sends `req.<unit>.health` (deploy, the operator) and
+`req.<unit>.override` (the operator), so no unit's `hub.toml` repeats them. No file
+lists every unit.
+
+**Read rights** are not in `hub.toml`: a unit reads what the `consumes` of its
+`unit.toml` lists. The hub's layout, which **install** applies, makes each unit's
+rights from both files: what it writes from its names and its `hub.toml`, what it
+reads from its `unit.toml`.
+
+**Identities.** A unit has one hub identity, or, where it runs on every work host,
+one for each host, such as `bridge.<host>`. `sender` names it, and the hub checks
+it.

@@ -1,22 +1,21 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "up.v1: the body of `evt.<unit>.up`, which a service publishes when it starts. The kit publishes it. It ports v2's `BridgeInstance` (crates/proto/src/records.rs): `version` is `running_version`; `running_commit`, `started_at`, `id` and `pid` are v2's; `boot` and `host` are added.",
+  "description": "up.v1: the body of `evt.<unit>.up`, which a service publishes when it starts. The kit publishes it. It ports v2's `BridgeInstance` (crates/proto/src/records.rs) with v2's names: `running_version`, `running_commit`, `started_at`, `id`, `pid`. Added: `boot`, `host`. Left out: `upgrading`, `draining_since`, the bridge's drain.",
   "type": "object",
   "required": [
-    "version",
+    "running_version",
     "boot"
   ],
   "properties": {
-    "version": {
+    "running_version": {
       "description": "The unit's version.",
       "type": "string",
       "minLength": 1
     },
     "boot": {
-      "description": "The boot of its host: an id that changes each time the host starts.",
+      "description": "When its host last started, UTC, in the envelope's `time` shape. Deploy compares two boots.",
       "type": "string",
-      "minLength": 1,
-      "maxLength": 128
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
     },
     "host": {
       "description": "The host it runs on.",

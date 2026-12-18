@@ -512,6 +512,10 @@ fn gh_fake_includes_test_code_and_rejects_listed_and_unlisted_growth() {
         "crates/release/tests/t.rs",
         "crates/forge/src/exec.rs",
         "crates/forge/src/exec/test_fake.rs",
+        // v3's copies of v2's tests are counted by v3's `checks` (hgl-ai#2382).
+        "units/forge/src/tests.rs",
+        "kit/src/lib.rs",
+        "contracts/demo/x.rs",
     ] {
         repo.write(exempt, one);
     }

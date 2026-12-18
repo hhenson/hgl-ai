@@ -62,6 +62,16 @@
           "description": "A `moved` note: the id of the note that it names.",
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{1,160}$"
+        },
+        "ask": {
+          "description": "A note: the id of the ask that it answers (a build, a test run, a debug, tests, a question).",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+        },
+        "step": {
+          "description": "A note: the id of the coordinator's decision that it carries out.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
         }
       }
     },

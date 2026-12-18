@@ -1,6 +1,6 @@
 //! `ci/v3-gate.sh` (hgl-ai#2382) in fixture repositories. A stub `cargo` records
-//! where and what the script runs, so no fixture unit is compiled. The script's
-//! own checks need only the tools linked here. They run with `structure`: the gate
+//! where and what the script runs, so no fixture unit is compiled; the two file
+//! checks run the real `hgl-ai-ci`. They run with `structure`: the gate
 //! holds the layout rule of v3, and its own steps are not read by the test audit.
 
 use std::{
@@ -66,7 +66,7 @@ impl Gate {
         // Only what the script and git need, so a missing stub is a missing tool.
         let tools = gate.bin.path().join("tools");
         fs::create_dir_all(&tools).unwrap();
-        for tool in ["sh", "git", "grep", "sed", "sort", "awk", "find"] {
+        for tool in ["sh", "git", "grep", "sed", "sort"] {
             let found = Command::new("sh")
                 .args(["-c", &format!("command -v {tool}")])
                 .output()
@@ -123,6 +123,7 @@ impl Gate {
             .env("HOME", self.bin.path())
             .env("ROOT", &self.root)
             .env("LOG", self.bin.path().join("log"))
+            .env("HGL_AI_CI", env!("CARGO_BIN_EXE_hgl-ai-ci"))
             .output()
             .unwrap()
     }
@@ -287,15 +288,9 @@ fn each_contract_needs_an_ok_and_a_bad_example() {
     assert_eq!(gate.log(), "");
     // Each file is JSON; a fault names the file and where it is.
     let bad = format!("{id}.examples/bad/one.json");
-    for (text, said) in [
-        ("{\"a\": 1,}", "a key that is not a string at byte 9"),
-        ("{\"a\": tru}", "an unexpected character at byte 7"),
-        ("[1 2]", "no comma or ] at byte 4"),
-        ("{} x", "text after the value"),
-        ("", "no value"),
-    ] {
+    for text in ["{\"a\": 1,}", "{\"a\": tru}", "[1 2]", "{} x", ""] {
         gate.repo.write(&bad, text);
-        let said = format!("{bad}: not JSON: {said}");
+        let said = format!("{bad}: does not parse as JSON");
         assert_output(gate.run(&["contracts"]), 1, &[&said, "FAIL contracts"]);
     }
     gate.repo.write(&bad, "[]");

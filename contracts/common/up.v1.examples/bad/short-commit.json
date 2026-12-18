@@ -1,14 +1,14 @@
 {
   "env": {
-    "id": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
+    "id": "01JFKC00000000000000000046",
     "kind": "evt.rules.up",
     "v": 1,
     "time": "20261218T163356Z",
     "sender": "rules"
   },
   "body": {
-    "version": "3.0.0",
-    "boot": "5b1e7c2a",
+    "running_version": "3.0.0",
+    "boot": "20261218T080012Z",
     "running_commit": "478ce08"
   }
 }

@@ -1,14 +1,14 @@
 {
   "env": {
-    "id": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
+    "id": "01JFKC00000000000000000041",
     "kind": "evt.rules.up",
     "v": 1,
     "time": "20261218T163356Z",
     "sender": "rules"
   },
   "body": {
-    "version": "3.0.0",
-    "boot": "5b1e7c2a-9d4f-4e1b-8a3c-2f6d0e9b7a14",
+    "running_version": "3.0.0",
+    "boot": "20261218T080012Z",
     "host": "host-a",
     "running_commit": "478ce0807bfbc374b9cf8c0e2bf44376be449701",
     "started_at": "20261218T163350Z",
