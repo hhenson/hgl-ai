@@ -898,14 +898,25 @@ fn mark_ignored(rows: &mut [Row], ignored: &Cases, integration: bool) -> Result<
     Ok(())
 }
 
-fn steps() -> Result<Vec<Step>> {
-    let recipe: Recipe = toml::from_str(&fs::read_to_string("recipes/hgl-ai.toml")?)?;
+/// Steps of the recipe that are not Rust test steps (hgl-ai#2169). The audit
+/// stops here: a test command written inside one of them is not read. Every
+/// other step of the platform must pass `Step::invocations()`. `web` and `test`
+/// are not listed: they keep their own branches.
+const NOT_TEST_STEPS: &[&str] = &[
+    "test-schedule",
+    "clippy",
+    "fmt",
+    "role-image-sources",
+    "package-x86_64-unknown-linux-musl",
+];
+
+fn audited(recipe: &str, platform: &str) -> Result<Vec<Step>> {
+    let recipe: Recipe = toml::from_str(recipe)?;
     let steps = recipe
         .step
         .into_iter()
         .filter(|s| {
-            s.platforms.iter().any(|p| p == env::consts::OS)
-                && (cargo_test(&s.run).is_some() || matches!(s.name.as_str(), "web" | "test"))
+            s.platforms.iter().any(|p| p == platform) && !NOT_TEST_STEPS.contains(&s.name.as_str())
         })
         .collect::<Vec<_>>();
     ensure!(
@@ -913,6 +924,10 @@ fn steps() -> Result<Vec<Step>> {
         "missing workspace or web step"
     );
     Ok(steps)
+}
+
+fn steps() -> Result<Vec<Step>> {
+    audited(&fs::read_to_string("recipes/hgl-ai.toml")?, env::consts::OS)
 }
 
 pub(crate) fn run(options: Options) -> Result<u8> {

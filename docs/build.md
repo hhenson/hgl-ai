@@ -161,6 +161,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   fail discovery. Ignored default tests need an explicit `--ignored` selection
   or a manual exclusion. Run `cargo run --locked -p hgl-ai-ci -- test-schedule`
   for discovery alone.
+  Every step of the platform except a closed list of non-test steps
+  (`NOT_TEST_STEPS`, `web` and `test`) must hold a recognised `cargo test`
+  command; a new non-test step needs its name added there. A `crates/ci` unit
+  test reads the recipe this way on every gate, on Linux and macOS, with no
+  test build, so a step the audit cannot read fails its own pull request.
 - To audit execution in both tiers on one platform, run
   `cargo run --locked -p hgl-ai-ci -- test-inventory inventory.json` at the
   checkout root with the full recipe toolset. The command discovers and runs
