@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
+    "kind": "req.lander.override",
+    "v": 1,
+    "time": "20261218T163356Z",
+    "sender": "operator",
+    "until": "20261218T163456Z",
+    "reply": "_INBOX.demo.2"
+  },
+  "body": {
+    "way": "merge",
+    "item": {
+      "repo": "demo",
+      "pr": 12,
+      "head": "478ce0807bfbc374b9cf8c0e2bf44376be449701"
+    },
+    "reason": "the macOS builder is down; the owner allowed this head",
+    "thread": "q-2041"
+  }
+}

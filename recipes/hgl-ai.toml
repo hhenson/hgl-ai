@@ -21,7 +21,7 @@ else
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["release.toml", "containers/versions.toml", "crates/**", "**/*.rs", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
+paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
 # An iteration build gives the runner its changed paths; it runs the harnesses of the
 # changed packages and their dependents. A gate build always runs all (hgl-ai#1698).
 env = { HGL_AI_TEST_SELECT = "changed-paths" }
@@ -59,7 +59,7 @@ else
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["crates/**", "**/*.rs", "recipes/**", "ci/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml"]
+paths = ["crates/**", "recipes/**", "ci/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml"]
 parallel_safe = true
 memcap_gb = 40
 time = "40m"
@@ -184,6 +184,49 @@ time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:git"]
 
+# The gate of a v3 change (hgl-ai#2382): `contracts/`, `kit/` and `units/<unit>/` are
+# packages beside the workspace, and no v2 step builds them. Pull requests only, so a
+# build of main, a nightly and a release run no v3. Skip on a checkout with no script.
+[[step]]
+name = "v3"
+# The contracts, the kit and every unit that ci/v3-hub-units.txt does not list.
+on = ["pull-request"]
+run = """
+if [ ! -f ci/v3-gate.sh ]; then
+  echo 'skipped: no v3 gate script in this checkout'
+else
+  sh ci/v3-gate.sh
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
+cargo_group = "v3"
+parallel_safe = true
+memcap_gb = 16
+time = "60m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git", "tool:nats-server"]
+
+[[step]]
+name = "v3-hub"
+# The units of ci/v3-hub-units.txt, which run on the hub host only.
+on = ["pull-request"]
+run = """
+if [ ! -f ci/v3-gate.sh ]; then
+  echo 'skipped: no v3 gate script in this checkout'
+else
+  sh ci/v3-gate.sh --hub
+fi
+"""
+platforms = ["linux"]
+paths = ["kit/**", "units/**", "ci/v3-*"]
+cargo_group = "v3"
+parallel_safe = true
+memcap_gb = 16
+time = "60m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:node", "tool:npm"]
+
 [[step]]
 name = "test-time"
 # The test-time ratchet (design/4-non-functional.md Tests 1, hgl-ai#1072): no unit-tier
@@ -197,7 +240,7 @@ else
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["crates/**", "**/*.rs", "ci/**", "recipes/**", "Cargo.*", ".cargo/**"]
+paths = ["crates/**", "ci/**", "recipes/**", "Cargo.*", ".cargo/**"]
 cargo_group = "checks"
 parallel_safe = true
 memcap_gb = 4
@@ -358,7 +401,7 @@ fixture cargo test --locked -p hgl-ai-release --features integration-tests,test-
   --skip virtual_lease_clock --skip release_back::tests::live_scratch:: --skip release_back::tests::promote::live_
 """
 platforms = ["linux", "macos"]
-paths = ["release.toml", "containers/versions.toml", "crates/**", "**/*.rs", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
+paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
 env = { HGL_AI_TEST_SELECT = "changed-paths" }
 parallel_safe = true
 memcap_gb = 32
@@ -412,7 +455,7 @@ fixture cargo test --locked -p hgl-ai --features integration-tests --bin hgl-ai 
 fixture cargo test --locked -p hgl-ai --features integration-tests --test non_utf8_args --test server_install_args
 """
 platforms = ["linux", "macos"]
-paths = ["release.toml", "containers/versions.toml", "crates/**", "**/*.rs", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
+paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
 env = { HGL_AI_TEST_SELECT = "changed-paths" }
 parallel_safe = true
 memcap_gb = 32

@@ -1,0 +1,76 @@
+# v3 units
+
+v3 is built whole, beside v2, in this repository (hgl-ai#2379). Its architecture is
+`design/v3/`. "v3" is three directories: `contracts/`, `kit/` and `units/`. Nothing of
+v3 replaces a part of v2 while it is built.
+
+## The layout
+
+```
+contracts/common/       the envelope, a reply, the override shapes, health, up, unit.toml, hub.toml
+contracts/<unit>/       <id>.schema.json, <id>.examples/ok and bad, hub.toml
+kit/                    the kit: a package with its own lock file
+units/<unit>/           a unit: unit.toml, recipe.toml, tests.toml, its own manifest and lock file
+units/README.md         this file
+ci/v3-gate.sh           the gate of a v3 change, until v3's own builder and tester gate it
+ci/v3-hub-units.txt     the units that are gated on Linux only
+```
+
+The kit and each unit are packages with a `[workspace]` table of their own. The root
+workspace is `crates/*` and does not see them: a change to v2 builds nothing of v3, and
+a change to a unit builds one directory. `contracts/README.md` gives a contract's id
+and files.
+
+## The rules while v3 is built
+
+1. **One change, one unit:** one directory under `units/`, or the kit, or the
+   contracts, or the rest of the repository. The gate refuses anything else, and
+   `checks` takes that over. One exception: a change to the kit's dependencies
+   (`kit/Cargo.toml` or `kit/Cargo.lock`) also refreshes each unit's lock file, and
+   touches nothing else.
+2. **A unit builds against the kit and the contracts of its own tree,** by path. A
+   change to the kit is gated on the kit and on every unit. After its first task the
+   kit's interface only grows, as a contract does.
+3. **A lock file of the kit or of a unit takes its third-party packages only at the
+   versions that the root `Cargo.lock` names,** from the same source. A package that v2
+   does not have needs a change to v2 first.
+4. **Contracts come before units and only grow.** One that proves wrong gets a new
+   major version beside it.
+5. **Code is copied, never linked.** A unit's README names the v2 commit that it was
+   copied from, so a later fix to v2 can be found and carried over.
+6. **The gate of a v3 change is two steps of v2's recipe,** `v3` and `v3-hub`, which
+   run `ci/v3-gate.sh`, for pull requests only. A unit that runs on the hub host only
+   is listed in `ci/v3-hub-units.txt` and gated on Linux by `v3-hub`. Every other unit,
+   the kit and the contracts are gated on Linux and macOS by `v3`. A unit's own change
+   cannot edit the list: that change would touch two areas.
+7. **Nothing of v3 runs in the fleet,** and v3 never uses v2's streams, buckets or
+   identities.
+
+The rules of `AGENTS.md` on real time, sleeps, polling and time-outs in tests hold for
+v3 by review until `checks` counts them. v2's counts read `crates/` only.
+
+## What the gate runs
+
+`sh ci/v3-gate.sh [--hub] [NAME]`. With no name it judges the change against its merge
+base, as the `structure` step does. A name is `contracts`, `kit` or a unit, and runs
+that one target. `--hub` keeps to the listed units; without it they are left out. Each
+target that is left out is named, and so is the step that gates it.
+
+- **The change:** rule 1. The change that adds the script is exempt. A change to
+  `ci/v3-*` gates every target.
+- **Lock files:** rule 3, for each package that the run gates.
+- **A unit:** in `units/<unit>/`, `cargo fmt --check`,
+  `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` (the
+  unit and contract tiers) and `cargo test --locked --features integration` (its own
+  integration tier). So each unit, and the kit, has a feature named `integration`.
+- **The kit:** the same in `kit/`, then each unit.
+- **The contracts:** each schema and example under `contracts/` parses as JSON, and
+  each `<id>.schema.json` has `ok` and `bad` examples. Where the kit has its test
+  target `contracts` (`kit/tests/contracts.rs`), that runs in place of this.
+- **`units/checks`:** where it exists, the gate runs
+  `cargo run --locked --manifest-path units/checks/Cargo.toml -- change --base BASE`
+  and `-- units` from the repository root in place of the change and lock rules.
+  Exit 0 passes.
+
+A tool that the run needs and the builder lacks (`cargo`, `nats-server`; for `--hub`
+also `forgejo`, `node`, `npm`) fails the run by name.

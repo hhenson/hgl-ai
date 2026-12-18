@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "reply.v1: the body of a reply to a request, on the subject that the request's `reply` names; its kind is the request's with `reply.` for `req.`. It says accepted; done, for an override, which is answered once the unit acted; or refused, with the reason; or it carries the value asked for. A request is answered once, under its id.",
+  "type": "object",
+  "required": [
+    "request",
+    "outcome"
+  ],
+  "properties": {
+    "request": {
+      "description": "The request's id.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,128}$"
+    },
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "accepted",
+        "done",
+        "refused",
+        "value"
+      ]
+    },
+    "reason": {
+      "description": "Why it was refused: for a person, and for the asker to act on.",
+      "type": "string",
+      "minLength": 1
+    },
+    "value": {
+      "description": "The value asked for, as the request's contract says."
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "outcome": {
+          "enum": [
+            "accepted",
+            "done"
+          ]
+        }
+      }
+    },
+    {
+      "properties": {
+        "outcome": {
+          "const": "refused"
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    },
+    {
+      "properties": {
+        "outcome": {
+          "const": "value"
+        }
+      },
+      "required": [
+        "value"
+      ]
+    }
+  ]
+}

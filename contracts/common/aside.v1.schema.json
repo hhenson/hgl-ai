@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "aside.v1: the value of `doc.<unit>.aside.<id>`: one message that the unit set aside by `skip`, whole, with the place that the hub gave it. `unskip` gives it to the unit again with that place. The kit keeps it.",
+  "type": "object",
+  "required": [
+    "message",
+    "place"
+  ],
+  "properties": {
+    "message": {
+      "description": "The message as the hub held it.",
+      "type": "object",
+      "required": [
+        "env",
+        "body"
+      ],
+      "properties": {
+        "env": {
+          "$ref": "envelope.v1.schema.json"
+        }
+      }
+    },
+    "place": {
+      "description": "Where the hub kept the message: its stream and its number there.",
+      "type": "object",
+      "required": [
+        "stream",
+        "seq"
+      ],
+      "properties": {
+        "stream": {
+          "type": "string",
+          "minLength": 1
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "skip": {
+      "description": "The id of the `skip` request that set it aside.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,128}$"
+    }
+  }
+}

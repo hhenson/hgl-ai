@@ -1,0 +1,27 @@
+{
+  "env": {
+    "id": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
+    "kind": "evt.usage.override",
+    "v": 1,
+    "time": "20261218T163356Z",
+    "sender": "usage"
+  },
+  "body": {
+    "request": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
+    "by": "operator",
+    "way": "rewrite",
+    "item": {
+      "id": "account-a",
+      "at": 3
+    },
+    "reason": "the reset time is a day out",
+    "outcome": "done",
+    "before": {
+      "reset": "20261219T000000Z"
+    },
+    "after": {
+      "reset": "20261218T180000Z"
+    },
+    "revision": 4
+  }
+}

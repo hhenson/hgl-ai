@@ -1,0 +1,23 @@
+{
+  "message": {
+    "env": {
+      "id": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
+      "kind": "note.assign",
+      "v": 1,
+      "time": "20261218T163356Z",
+      "sender": "coordinator",
+      "to": "w1",
+      "about": {
+        "repo": "demo",
+        "issue": 7
+      }
+    },
+    "body": {
+      "class": "standard"
+    }
+  },
+  "place": {
+    "stream": "NOTE",
+    "seq": 912
+  }
+}

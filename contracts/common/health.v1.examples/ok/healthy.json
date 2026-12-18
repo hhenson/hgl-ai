@@ -1,0 +1,15 @@
+{
+  "unit": "builder",
+  "version": "3.0.0",
+  "checks": [
+    {
+      "name": "hub",
+      "ok": true
+    },
+    {
+      "name": "disk",
+      "ok": true,
+      "detail": "41% used"
+    }
+  ]
+}

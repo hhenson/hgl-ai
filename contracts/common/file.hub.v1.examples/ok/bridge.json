@@ -1,0 +1,27 @@
+{
+  "unit": "bridge",
+  "identity": "bridge",
+  "publishes": [
+    "evt.roles.>",
+    "note.>"
+  ],
+  "request": [
+    {
+      "name": "req.bridge.run",
+      "senders": [
+        "coordinator",
+        "bridge",
+        "operator"
+      ],
+      "roles": [
+        "controller"
+      ]
+    },
+    {
+      "name": "req.bridge.release",
+      "senders": [
+        "coordinator"
+      ]
+    }
+  ]
+}

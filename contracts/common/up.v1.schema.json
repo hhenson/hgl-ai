@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "up.v1: the body of `evt.<unit>.up`, which a service publishes when it starts. The kit publishes it.",
+  "type": "object",
+  "required": [
+    "version",
+    "boot"
+  ],
+  "properties": {
+    "version": {
+      "description": "The unit's version.",
+      "type": "string",
+      "minLength": 1
+    },
+    "boot": {
+      "description": "The boot of its host: an id that changes each time the host starts.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "host": {
+      "description": "The host it runs on.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    }
+  }
+}

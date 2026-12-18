@@ -1,0 +1,35 @@
+{
+  "unit": "builder",
+  "identity": "builder",
+  "request": [
+    {
+      "name": "req.builder.run",
+      "senders": [
+        "bridge",
+        "lander",
+        "release",
+        "operator"
+      ]
+    },
+    {
+      "name": "req.builder.again",
+      "senders": [
+        "coordinator",
+        "deploy",
+        "bridge",
+        "operator"
+      ],
+      "roles": [
+        "controller"
+      ],
+      "note": "the coordinator by rule; deploy for a build it waits for"
+    },
+    {
+      "name": "req.builder.log",
+      "senders": [
+        "bridge",
+        "operator"
+      ]
+    }
+  ]
+}

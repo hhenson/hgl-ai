@@ -16,6 +16,7 @@ const AUDIT: &str = "00e74582edb1f00c4e75eef6c2b420184e09b6f3";
 const BASELINE: &str = "ci/deployment-literals.tsv";
 const GENERATED: &str = "crates/console/web/dist/";
 const WEB_SOURCE: &str = "crates/console/web/src/";
+const V3: &[&str] = &["contracts/", "kit/", "units/"];
 
 const TEXT_SUFFIXES: &[&str] = &[
     "css",
@@ -579,6 +580,11 @@ fn findings(path: &str, text: &str, generated: bool) -> Vec<Finding> {
 }
 
 fn selected(path: &str) -> bool {
+    // v3's `checks` holds the rule for its own directories, with no baseline: code
+    // copied from `crates/` would fail a baseline kept by path (hgl-ai#2382).
+    if V3.iter().any(|dir| path.starts_with(dir)) {
+        return false;
+    }
     if matches!(
         path,
         BASELINE

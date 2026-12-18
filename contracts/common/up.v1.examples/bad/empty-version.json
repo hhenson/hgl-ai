@@ -1,0 +1,13 @@
+{
+  "env": {
+    "id": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
+    "kind": "evt.rules.up",
+    "v": 1,
+    "time": "20261218T163356Z",
+    "sender": "rules"
+  },
+  "body": {
+    "version": "",
+    "boot": "5b1e7c2a"
+  }
+}

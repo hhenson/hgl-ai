@@ -1,0 +1,15 @@
+{
+  "message": {
+    "env": {
+      "id": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
+      "kind": "evt.forge.pr",
+      "v": 1,
+      "time": "20261218T163356Z",
+      "sender": "forge"
+    },
+    "body": {
+      "repo": "demo",
+      "pr": 12
+    }
+  }
+}

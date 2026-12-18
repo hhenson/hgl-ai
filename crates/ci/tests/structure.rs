@@ -9,6 +9,8 @@ use std::{
 #[path = "support/git.rs"]
 mod git;
 mod support;
+#[path = "structure/v3_gate.rs"]
+mod v3_gate;
 
 use support::{Fixture, assert_output};
 

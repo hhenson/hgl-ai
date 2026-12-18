@@ -1,0 +1,10 @@
+{
+  "version": "3.0.0",
+  "checks": [
+    {
+      "name": "forge",
+      "ok": false,
+      "detail": "the forge refused the token"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
+    "kind": "req.state.override",
+    "v": 1,
+    "time": "20261218T163356Z",
+    "sender": "operator",
+    "until": "20261218T163456Z",
+    "reply": "_INBOX.demo.2"
+  },
+  "body": {
+    "way": "Skip",
+    "item": {
+      "id": "m1"
+    },
+    "reason": "stuck"
+  }
+}

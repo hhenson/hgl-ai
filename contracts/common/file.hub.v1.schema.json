@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "file.hub.v1: a `hub.toml` read as JSON (contracts/README.md, \"Rights follow the names\"). `contracts/<unit>/hub.toml` names the unit; `contracts/common/hub.toml` names the operator and the streams.",
+  "type": "object",
+  "properties": {
+    "unit": {
+      "description": "The unit whose rights these are.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "identity": {
+      "description": "The unit's hub identity. A command unit has none.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "publishes": {
+      "description": "Exceptions: subjects it may publish beyond `evt.<unit>.>` and `doc.<unit>.>`, such as `note.>` for a unit that writes a note.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z_>*][a-z0-9_.>*-]*$"
+      }
+    },
+    "request": {
+      "description": "Who may send each request of the unit.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "senders"
+        ],
+        "properties": {
+          "name": {
+            "description": "The request's subject, `req.<unit>.<name>`.",
+            "type": "string",
+            "pattern": "^req(\\.[a-z][a-z0-9_-]*){2,}$"
+          },
+          "senders": {
+            "description": "Units, or `operator` for the operator's command line.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,31}$"
+            }
+          },
+          "roles": {
+            "description": "Where a bridge sends it: the roles that may ask. Absent: every role.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z-]{0,31}$"
+            }
+          },
+          "note": {
+            "description": "A limit that the table of page 3 states, for a person.",
+            "type": "string"
+          }
+        }
+      }
+    },
+    "operator": {
+      "description": "The operator's hub identity.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "stream": {
+      "description": "The hub's streams.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "subjects"
+        ],
+        "properties": {
+          "name": {
+            "description": "The stream's name.",
+            "type": "string",
+            "pattern": "^[A-Z][A-Z0-9_]*$"
+          },
+          "subjects": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "required": [
+        "unit"
+      ]
+    },
+    {
+      "required": [
+        "operator",
+        "stream"
+      ]
+    }
+  ]
+}
