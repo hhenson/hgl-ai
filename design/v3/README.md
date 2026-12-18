@@ -27,7 +27,7 @@ The owner asked for this on 2026-12-18:
 2. **Most of a gate is integration and fixture steps:** 84% to 87% of its step time, against
    11% to 13% for the workspace's own test, lint and format steps. How much of either is
    compiling is not measured.
-3. **v3 keeps the thirteen parts that `design/` draws and adds twelve.** 25 units, each
+3. **v3 keeps the thirteen parts that `design/` draws and adds thirteen.** 26 units, each
    with one job, its own build, its own version and its own artifact. Each fact has one
    writer.
 4. **Units meet only at contracts:** messages, documents and commands with a schema and
@@ -42,7 +42,7 @@ The owner asked for this on 2026-12-18:
 1. [The current structure, measured](1-baseline.md). The baseline.
 2. [The target architecture](2-architecture.md). The rules of v3, the diagram, the units.
 3. [The boundary contracts](3-contracts.md). One card for each unit.
-4. [The key workflows](4-workflows.md). Eight sequence diagrams.
+4. [The key workflows](4-workflows.md). Ten sequence diagrams.
 5. [The build and change unit](5-build-and-change.md). How a unit builds alone and how a
    feature is split.
 6. [The implementation language](6-language.md). Rust, decided.
@@ -56,35 +56,38 @@ From hgl-ai#2356, 2026-12-18.
 | Priority | How v3 answers | What it costs |
 | --- | --- | --- |
 | The operator only interacts; everything else is automated. | The operator's whole surface is the `hgl-ai` command: ask, answer, adjust a rule, look. Dispatch, review, gate, landing, deploy, recovery and unblocking are workflows with no person in them. | One owner step is left: the root-owned landing settings, by the owner's ruling. With it goes the owner's approval of a record that leaves out a platform no builder can build. |
-| Pragmatic, never so complicated that the system is hard to use. | One command. One status table. One rules document. Every unit is started, stopped and checked the same way. Each unit is small enough to read. | More services: 14 on the hub host, against seven running today and three more built and switched off. More, smaller changes for one feature. |
-| Flexible, so an adjustment is one easy step. | Every fleet rule is data in one document. One command changes it, with the reason. No code change, host file, restart or deploy. | A new kind of typed rule needs a contract change first. A text rule needs nothing. |
+| Pragmatic, never so complicated that the system is hard to use. | One command. One status table. One rules document. Every unit is started, stopped and checked the same way. Each unit is small enough to read. | More services: 14 on the hub host, against seven running today and three more built and switched off. A tester beside the builders. More, smaller changes for one feature. |
+| Flexible, so an adjustment is one easy step. | Every fleet rule is data in one document. One command changes it, with the reason. No code change, host file, restart or deploy. An exception is one step as well: the operator's override lands one change that the rules have not cleared, on the record. | A new kind of typed rule needs a contract change first. A text rule needs nothing. An override lands without the proof, so each one is marked and can be looked at again. |
 
 ## v3 and `design/`
 
 [Page 7](7-from-design.md) reads `design/` line by line against v3. In short:
 
 - **Kept.** The mission, the objectives O1 to O8, the seven lines that always hold (the
-  sixth with one stated gap), and the thirteen parts of the system diagram. Of the 133
-  numbered features and requirements, 121 hold in v3 as `design/` writes them.
+  third with the tester named, the fourth with the operator's override and the sixth with
+  one gap, all stated), and the thirteen parts of the system diagram. Of the 133 numbered
+  features and requirements, 112 hold in v3 as `design/` writes them.
 - **Added.** What `design/` does not have: a unit is also the unit of build, test and
   deploy; contracts are schemas with examples; one change touches one unit; the whole is
-  proven at a rehearsal. Twelve units are added. Ten of them are work that `design/`
+  proven at a rehearsal. Thirteen units are added. Eleven of them are work that `design/`
   describes inside a component page, and two are new: **kit** and **checks**.
-- **Drawn again.** Twelve features, which are these seven matters:
+- **Drawn again.** Twenty-one features, which are these eight matters:
 
 | `design/` | v3 | Why |
 | --- | --- | --- |
 | One program: one `hgl-ai` binary is every service and command. | One artifact for each unit, behind the one command `hgl-ai`. | One binary is one unit of build, test and deploy. That is the loop the owner asked to shorten. |
-| The forge merges. The lander runs a train and builds ahead. | The lander merges with git, one change at a time. No train. The forge still enforces who may push `main`; it no longer checks the statuses at the merge. | One owner of `main`. The order approved on hgl-ai#2356 has this as step 8, and its forge-merge slices (hgl-ai#1045, hgl-ai#1047) are closed. A unit's gate is short. When a landing in another unit moves `main`, a waiting change needs a new verdict on the new `main`, and the builder states it from the work it has. That is what the train was for. |
+| The forge merges. The lander runs a train and builds ahead. | The lander merges with git, one change at a time. No train. The forge still enforces who may push `main`; it no longer checks the statuses at the merge. | One owner of `main`. The order approved on hgl-ai#2356 has this as step 8, and its forge-merge slices (hgl-ai#1045, hgl-ai#1047) are closed. A unit's gate is short. When a landing in another unit moves `main`, a waiting change needs a new gate on the new `main`, and the builder and the tester answer it from the work they have. That is what the train was for. |
 | The changed paths choose a recipe's steps. One recipe for each repository. | The changed unit chooses. One short recipe for each unit of hgl-ai. | Path lists miss tests and select most steps anyway (page 1). |
-| The operator lands what the rules have cleared and deploys at the owner's word. | The coordinator asks the lander; deploy rolls. The operator relays the owner's words, and asks for a landing at the owner's word through the same gate. | The owner's priority of 2026-12-18: the operator only interacts. |
+| The builder builds and tests, and removes its output after each build. | The builder builds, in the task's own tree, which keeps its build output. The tester tests what was built. | The owner, 2026-12-18: building and testing are two responsibilities, and a task's builds use the compiler's own cache. |
+| The operator lands what the rules have cleared and deploys at the owner's word. | The coordinator asks the lander; deploy rolls. The operator relays the owner's words, and asks for a landing at the owner's word through the same gate. It may also override: one named head lands though the rules have not cleared it, on the record. | The owner's priority of 2026-12-18: the operator only interacts. The override is the owner's word of the same day, for faults and exceptional cases. |
 | On a spent allowance the controller moves the work. | The bridge and the coordinator move it by the account order in the rules document. | No model turn for a rule. The owner approved cutting hgl-ai#1028 on 2026-12-18. |
 | A release is a landing: the version change goes through the gate. | A release publishes a landed commit, once every unit's whole recipe has passed there. No version is bumped by hand. | A unit's version is its commit. |
 | An owner's decision is not a rule until it is recorded on the forge. | A change to the rules document takes effect at once and is recorded on the forge just after. A record that fails is tried again and reported. | A hold must work in one step, also when the forge is slow or down. |
 
 Three pages change form. Review is a workflow across units, with every feature of the
-review page kept. The seats page becomes the seat adaptors, **cap** and rows of the rules
-document. An upgrade is **deploy**'s, and **install** keeps set-up and `doctor`.
+review page kept but review 5, which names the builder for the tests. The seats page
+becomes the seat adaptors, **cap** and rows of the rules document. An upgrade is
+**deploy**'s, and **install** keeps set-up and `doctor`.
 
 Where the first draft of v3 had followed the code and not `design/`, it now follows
 `design/`. The watcher and the notifier are units of their own. A role speaks to the hub
@@ -101,11 +104,43 @@ record is on hgl-ai#2362.
 | 1 | Repositories | One repository, hgl-ai. Each unit is a directory. `checks` enforces the boundary. | A fix to the bridge is a change under `units/bridge/`. |
 | 2 | One change, one unit | Strict. A contract change and its provider are two changes. | A new optional field is one change. The unit that fills it is another. |
 | 3 | Platforms | A unit is gated only on the platforms it runs on. A platform is left out of a unit's gate only where the root-owned landing settings and the record in the unit's recipe both say so, so a change cannot lower its own gate. | The coordinator runs only on the Linux hub host. Its gate has no macOS build. |
-| 4 | Where the whole is proven | At a rehearsal before each roll, and every night. | A builder change passes its own gate and breaks the lander's reading of a verdict. The rehearsal stops it before it is deployed, not before it lands. The fix adds the missing contract example. |
+| 4 | Where the whole is proven | At a rehearsal before each roll, and every night. | A builder change passes its own gate and breaks the lander's reading of a build's result. The rehearsal stops it before it is deployed, not before it lands. The fix adds the missing contract example. |
 | 5 | Language | Rust, with no trial of another language. See [page 6](6-language.md). | A unit cut out of today's code stays Rust. A new unit is written in Rust. |
 
 On the language the owner said: "Stick with rust for now, hopefully the smaller surface
 makes the compiler cost less important."
+
+## Added by the owner
+
+On 2026-12-18 the owner added three points to the proposal. The words are on hgl-ai#2362.
+
+| | The owner's point | Where it is drawn |
+| --- | --- | --- |
+| 1 | The landing rules include the operator's override: when the operator says a change is good to land, the lander lands it. | The lander's [card](3-contracts.md#lander). [Workflow 5](4-workflows.md#5-landing). |
+| 2 | An implementor never builds directly. It works through a builder, on its own host unless it says otherwise. A task's tree is also its build tree and keeps its build cache. A builder builds, and then its job is over. Testing is its own job, on the built artifacts, with its own resources: release testing by the required recipes, and custom testing that an implementor or a reviewer asks for. | The [builder](3-contracts.md#builder), [tester](3-contracts.md#tester) and [tree](3-contracts.md#tree) cards. Workflows [2](4-workflows.md#2-a-turn), [4](4-workflows.md#4-build-test-and-gate) and [9](4-workflows.md#9-a-custom-test). [Page 5](5-build-and-change.md#where-a-unit-is-built-and-tested). |
+| 3 | Debugging and testing are skills. Debugging is a seat over a debug tree, and testing by a seat is probably the same. | The [roles](3-contracts.md#roles) card. Workflows [9](4-workflows.md#9-a-custom-test) and [10](4-workflows.md#10-a-debug). |
+
+Where the words left room, v3 reads them as follows. Each is for the owner to confirm.
+
+1. **"The release is good to land"** is read as the change that is to land: one pull
+   request at one head. Publishing to GitHub is not changed, and still needs the owner's
+   tag.
+2. **An override sets aside every prerequisite,** the owner's bar and an open question to
+   the owner among them. It is the operator's alone, it names one head, and it changes no
+   setting. The root-owned landing settings name the operator as the one that may
+   override.
+3. **What landed by an override is proven before it is installed.** Deploy rolls a
+   version only when it built and passed its release tests at the landed commit.
+4. **"Non-release builds"** are the builds that a role asks for while it works. A build
+   for a gate, a release or an artifact is of a commit, on a builder of each platform.
+5. **"If the code builds correctly"** takes in the checks that read the source and run
+   nothing: `checks`, format and lint are steps of the build recipe.
+6. **"Testing is its own role"** is drawn twice: as a unit, the tester, which runs tests
+   and has no model, and as a seat, the test writer, which writes tests when asked.
+7. **"May make code change and compile code."** A debugger and a test writer change code
+   only in a copy of the tree, and the builder compiles it, as for every role. A fix
+   reaches the branch through the implementor, as `design/` has it.
+8. **The rehearsal is release testing,** so the tester runs it.
 
 ## Not in this proposal
 
@@ -114,3 +149,4 @@ makes the compiler cost less important."
 - The schemas themselves. The contracts page gives each contract's name, owner and
   guarantees; the fields are written when a unit is cut out.
 - The design of the rehearsal's fake seats.
+- The text of the building, testing and debugging skills.

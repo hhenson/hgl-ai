@@ -10,9 +10,11 @@ contracts/<unit>/<name>.v1.examples/ok/    messages every reader must accept
 contracts/<unit>/<name>.v1.examples/bad/   messages every reader must refuse
 kit/                                       the kit
 units/<unit>/unit.toml                     what the unit is
-units/<unit>/recipe.toml                   how it is built and tested; any platform left out
+units/<unit>/recipe.toml                   how it is built; any platform left out
+units/<unit>/tests.toml                    its release tests, which the tester runs
 units/<unit>/...                           its manifest, lock file, source and tests
 units/release/release.toml                 what the release publishes
+units/deploy/rehearsal.toml                the rehearsal's recipe
 ```
 
 `unit.toml` is the unit's own statement of its boundary. The unit writes it, in its own
@@ -38,16 +40,48 @@ commands  = ["bridge"]
    the new commit, in a change of its own.
 3. **Contracts are read from the same commit.** That is safe because a contract only grows
    inside a major version (V5), and `checks` refuses a change to one that does anything
-   else. A unit names the major version it uses, such as `builder.verdict.v1`, and nothing
+   else. A unit names the major version it uses, such as `builder.built.v1`, and nothing
    finer.
 4. **Third-party packages are compiled once for each builder,** through a shared compile
    cache. Its key is a fingerprint of all that changes the output: package, version,
    features, target, profile and compiler. `checks` reports a unit whose third-party
    versions lag the others. They are brought level one unit at a time.
 
+## Where a unit is built and tested
+
+The owner, 2026-12-18: an implementor never builds directly, a task's tree is its build
+tree and keeps its build cache, and building and testing are two jobs.
+
+1. **Every build goes through a builder.** No agent runs a compiler. A build that a role
+   asks for runs on the builder of the role's own host, unless the role names another
+   platform or host. A build for a gate, a release or an artifact is of a commit, on a
+   builder of each platform asked.
+2. **The task's tree is the build tree.** A task has one tree on a host. The agent works
+   in it and the builder builds in it, so the code is checked out once. On a host where
+   no seat has the task, the builder's builds of it run in one tree as well. The trees of
+   a repository on a host share their git objects.
+3. **The tree keeps its build output.** From one build to the next the compiler builds
+   only what changed. The output goes with the tree, when the task lands or closes.
+4. **A copy for what must not disturb the tree.** A review, a debug and a test that
+   changes code each get a copy. So does a gate's merge on the host where the task is
+   worked, and only when the work of the `ready` build cannot answer the gate. A copy
+   that is built starts from the tree's build output. Where the file system can share
+   files, it costs only what it changes.
+5. **The builder's job is over when the code builds.** It compiles the unit, its test
+   programs and its packages, and packs them as the build's artifacts. Checks, format
+   and lint read the source and run nothing, so they are steps of the build recipe.
+6. **The tester tests the artifacts.** It does not need the source, and it has hosts and
+   limits of its own. It compiles nothing: code that a test needs is compiled by the builder,
+   against the unit's artifacts.
+7. **Testing is of two kinds.** Release testing follows the unit's `tests.toml`, whole,
+   and gives the verdict. Custom testing is asked for by an implementor or a reviewer
+   while a feature is developed: scripts, or code compiled against the standard
+   artifacts. It gives a summary and no verdict.
+
 ## What a unit's gate runs
 
-Three tiers, all inside the unit.
+Three tiers, all inside the unit. They are the unit's release test recipe. The builder
+compiles them with the unit, and the tester runs them.
 
 | Tier | What it proves | Uses |
 | --- | --- | --- |
@@ -107,8 +141,8 @@ this out again for each gate it asks and once more before it merges. So:
   which requirement 7 gives the owner.
 
 A unit that runs only on the hub host is gated on Linux only once its record has landed
-and its row is set. Deploy installs a version on a host only where its gate passed on that
-host's platform.
+and its row is set. Deploy installs a version on a host only where it built and passed its
+release tests on that host's platform.
 
 A package goes with its platform. The release unit's recipe makes each package on the
 platform it is for, from the artifacts that the builder keeps for the units; it builds no
@@ -184,8 +218,10 @@ line, and a change to `proto` alone selects 47 of the 74 gate steps on Linux.
 | Workspaces | None over the units. No shared lock file, no shared version. |
 | Versioning | A unit's version is a commit of `main` that changed it. Nothing is bumped by hand. The kit is named by commit. A contract's major version is in its name. |
 | Contracts | Every boundary has a schema and examples. A contract only grows. Two major versions are served side by side while readers move, and the old one is served until no installed or kept version reads it. |
-| The gate | Finds the unit from the changed paths. Runs that unit's recipe, on each platform of its gate. States each verdict for the head and `main` in hand; uses the work of an earlier build only when all that the unit's build reads is the same. |
-| The builder | A compile cache shared across units, keyed by a build fingerprint. An artifact for each unit, kept by version. |
+| The gate | Finds the unit from the changed paths. Builds it by its build recipe and tests it by its release test recipe, on each platform of its gate. States each result for the head and `main` in hand; uses the work of an earlier build or test run only when all that it reads is the same. |
+| The builder | Builds in the task's tree, which keeps its build output. A compile cache for third-party packages, shared across units and keyed by a build fingerprint. Artifacts for each build, and for each unit by version. |
+| The tester | Runs on a build's artifacts and does not need the source. It has resources of its own. Release testing by the unit's recipe. Custom testing on request. |
+| The task's tree | One for a task on a host, for work and for the role's builds. A copy for a review, a debug, a test that changes code or a gate's merge. |
 | Tests | No test of one unit starts another unit. Fakes come from the contract examples, not from another unit's code. |
 | Review | A reviewer reads one unit's diff against its contracts. |
 | Deploy | Rolls one unit. Keeps the version before. Runs the rehearsal first. Knows what each installed and kept version consumes. |
@@ -203,6 +239,9 @@ line, and a change to `proto` alone selects 47 of the 74 gate steps on Linux.
 4. **Third-party packages are held level by a check,** not by one lock file.
 5. **One hub identity for each unit that is a service,** and one for the operator, so the
    hub can enforce one writer (V2). The installer creates them.
+6. **Artifacts travel and build output stays.** A test host fetches what a build host
+   made. A task's tree keeps its build output until the task ends, so a disk holds more
+   between builds than it does today.
 
 ## Targets
 
