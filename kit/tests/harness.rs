@@ -219,7 +219,32 @@ fn the_command_tests() {
     let toml = unit_toml("name = \"echo\"\nprovides = [\"cmd.echo.say.v1\"]\n");
     let report = contract::command(&contracts(), &toml, &Echo);
     report.assert_clean();
-    assert_eq!(report.played.len(), 4);
+    assert_eq!(report.played.len(), 5);
+}
+
+/// Accepts all that it is given.
+struct Lax;
+
+impl Command for Lax {
+    fn unit(&self) -> &str {
+        "echo"
+    }
+    fn version(&self) -> &str {
+        "v1"
+    }
+    fn run(&self, _: &command::Ctx) -> anyhow::Result<Done> {
+        Ok(Done::new(json!({ "said": "hi" }), "hi"))
+    }
+}
+
+/// A bad example fails, also one whose example says `exit: 0`.
+#[test]
+fn a_command_that_accepts_a_bad_example_is_found() {
+    let toml = unit_toml("name = \"echo\"\nprovides = [\"cmd.echo.say.v1\"]\n");
+    let all = contract::command(&contracts(), &toml, &Lax)
+        .findings
+        .join("\n");
+    assert!(all.contains("bad/2.json: a bad example exits 0"), "{all}");
 }
 
 /// Says the wrong thing, and cannot reach the hub when it should refuse its input.

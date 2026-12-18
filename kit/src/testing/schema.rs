@@ -186,8 +186,8 @@ impl Schemas {
                 "$ref" => match v.as_str().map(|r| (r, self.target(file, r))) {
                     Some((r, Ok((target, pointer)))) => {
                         let whole = self.load(&target).unwrap_or(Value::Null);
-                        if whole.pointer(&pointer).is_none() {
-                            problems.push(format!("{}: $ref {r} names nothing", here()));
+                        if schema_at(&whole, &pointer).is_none() {
+                            problems.push(format!("{}: $ref {r} names no schema", here()));
                         }
                         if target != file {
                             self.words_of_file(&target, problems, seen);
@@ -253,15 +253,18 @@ impl Schemas {
             return;
         }
         let Some(map) = s.as_object() else {
+            if *s == Value::Bool(false) {
+                errors.push(format!("{}: the schema is false", place()));
+            }
             return;
         };
         if let Some(r) = map.get("$ref").and_then(Value::as_str) {
             match self.target(file, r) {
                 Ok((target, pointer)) => {
                     let whole = self.load(&target).unwrap_or(Value::Null);
-                    match whole.pointer(&pointer) {
+                    match schema_at(&whole, &pointer) {
                         Some(sub) => self.check(&sub.clone(), &target, v, at, errors, depth + 1),
-                        None => errors.push(format!("{}: $ref {r} names nothing", place())),
+                        None => errors.push(format!("{}: $ref {r} names no schema", place())),
                     }
                 }
                 Err(e) => errors.push(format!("{}: {e}", place())),
@@ -369,15 +372,28 @@ impl Schemas {
     }
 }
 
-/// Two JSON numbers in order, exactly where both are integers.
+/// Two JSON numbers in order, exactly: an integer against a float too.
 fn compare(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering::{Equal, Greater, Less};
     let int = |v: &Value| {
         v.as_i64()
             .map(i128::from)
             .or_else(|| v.as_u64().map(i128::from))
     };
+    // An integer against a float, by the float's floor, which is exact in i128.
+    let against = |x: i128, f: f64| match f {
+        f if f.is_nan() => None,
+        f if f >= 2f64.powi(126) => Some(Less),
+        f if f < -(2f64.powi(126)) => Some(Greater),
+        f => match x.cmp(&(f.floor() as i128)) {
+            Equal if f > f.floor() => Some(Less),
+            o => Some(o),
+        },
+    };
     match (int(a), int(b)) {
         (Some(x), Some(y)) => Some(x.cmp(&y)),
+        (Some(x), None) => against(x, b.as_f64()?),
+        (None, Some(y)) => against(y, a.as_f64()?).map(std::cmp::Ordering::reverse),
         _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
     }
 }
@@ -407,6 +423,32 @@ fn is_type(name: &str, v: &Value) -> bool {
         "integer" => v.is_i64() || v.is_u64() || v.as_f64().is_some_and(|f| f.fract() == 0.0),
         _ => false,
     }
+}
+
+/// The schema that `pointer` names in `whole`: each step a keyword that holds a schema,
+/// or a name or an index under one that holds several; and there an object or a boolean.
+fn schema_at<'a>(whole: &'a Value, pointer: &str) -> Option<&'a Value> {
+    let mut steps = pointer.split('/').skip(1);
+    while let Some(step) = steps.next() {
+        match step {
+            "items"
+            | "additionalProperties"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "contains"
+            | "propertyNames" => {}
+            "properties" | "$defs" | "definitions" | "patternProperties" | "anyOf" | "oneOf"
+            | "allOf" | "prefixItems" => {
+                steps.next()?;
+            }
+            _ => return None,
+        }
+    }
+    whole
+        .pointer(pointer)
+        .filter(|n| n.is_object() || n.is_boolean())
 }
 
 #[cfg(test)]
@@ -459,15 +501,15 @@ mod tests {
                 "u/out.v1.schema.json",
                 json!({ "$ref": "../../outside.json" }),
             ),
-            // Two that refer to each other by relative paths, and a pointer that names
-            // nothing.
+            // Two that refer to each other by relative paths, and pointers that name
+            // nothing, or no schema.
             (
                 "u/a.v1.schema.json",
                 json!({ "properties": { "b": { "$ref": "../u/b.v1.schema.json" } } }),
             ),
             (
                 "u/b.v1.schema.json",
-                json!({ "properties": { "a": { "$ref": "../u/a.v1.schema.json#/properties" } } }),
+                json!({ "properties": { "a": { "$ref": "../u/a.v1.schema.json#/properties/b" } } }),
             ),
             (
                 "u/big.v1.schema.json",
@@ -486,7 +528,10 @@ mod tests {
             ),
             (
                 "u/lost.v1.schema.json",
-                json!({ "$ref": "a.v1.schema.json#/properties/c" }),
+                json!({ "description": "lost", "properties": {
+                    "x": { "$ref": "a.v1.schema.json#/properties/c" },
+                    "y": { "$ref": "#/description" }
+                } }),
             ),
         ]);
         let mut s = Schemas::new(std::slice::from_ref(&root));
@@ -539,10 +584,21 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(s.validate(&big, &json!({ "one": 1.5 })).len(), 1);
+        let (big, float) = (json!(9007199254740993_u64), json!(9007199254740992.0));
+        assert_eq!(compare(&big, &float), Some(std::cmp::Ordering::Greater));
+        assert_eq!(compare(&float, &big), Some(std::cmp::Ordering::Less));
+        assert!(!same(&big, &float) && same(&json!(3), &json!(3.0)));
+        assert_eq!(
+            compare(&json!(-2), &json!(-1.5)),
+            Some(std::cmp::Ordering::Less)
+        );
         assert_eq!(s.check_words(&root.join("u/words.v1.schema.json")).len(), 2);
         let lost = s.check_words(&root.join("u/lost.v1.schema.json"));
-        assert_eq!(lost.len(), 1, "{lost:?}");
-        assert!(lost[0].ends_with("$ref a.v1.schema.json#/properties/c names nothing"));
+        assert_eq!(lost.len(), 2, "{lost:?}");
+        assert!(lost[0].ends_with("$ref a.v1.schema.json#/properties/c names no schema"));
+        assert!(lost[1].ends_with("$ref #/description names no schema"));
+        let lost = root.join("u/lost.v1.schema.json");
+        assert_eq!(s.validate(&lost, &json!({ "y": 1 })).len(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

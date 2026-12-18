@@ -191,10 +191,11 @@ fn launcher(dir: &Path, exe: &Path) -> Result<PathBuf, String> {
         "@echo off\r\nsetlocal\r\nset /a i=0\r\n:args\r\nif [%1]==[] goto run\r\n\
          set \"{ARG_ENV}%i%=%~1\"\r\nset /a i+=1\r\nshift\r\ngoto args\r\n:run\r\n\
          set {ARGC_ENV}=%i%\r\nset \"{DIR_ENV}={dir}\"\r\n\
-         set \"{OUT_ENV}={dir}\\out.%RANDOM%%RANDOM%.txt\"\r\n\
+         :reserve\r\nset \"out={dir}\\out.%RANDOM%%RANDOM%\"\r\n\
+         mkdir \"%out%\" 2>nul || goto reserve\r\nset \"{OUT_ENV}=%out%\\out.txt\"\r\n\
          \"{exe}\" {TEST} --exact --quiet --nocapture --test-threads 1 >nul\r\n\
          set code=%errorlevel%\r\n\
-         if exist \"%{OUT_ENV}%\" (type \"%{OUT_ENV}%\" & del \"%{OUT_ENV}%\")\r\nexit /b %code%\r\n",
+         if exist \"%{OUT_ENV}%\" type \"%{OUT_ENV}%\"\r\nrmdir /s /q \"%out%\"\r\nexit /b %code%\r\n",
         dir = dir.display(),
         exe = exe.display(),
     );
@@ -229,7 +230,10 @@ fn serve(dir: &Path) -> Result<(i32, String), String> {
         .map(|i| std::env::var(format!("{ARG_ENV}{i}")).unwrap_or_default())
         .collect();
     let (plain, request) = split(&args)?;
-    let run = json!({ "args": plain, "request": request });
+    let mut run = json!({ "args": plain });
+    if let Some(request) = &request {
+        run["request"] = request.clone();
+    }
     let mut runs = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -247,11 +251,11 @@ fn serve(dir: &Path) -> Result<(i32, String), String> {
             Some(name) => e["name"] == name.trim(),
             None => {
                 let ex = &e["example"];
-                ex["args"] == json!(plain) && *ex.get("request").unwrap_or(&Value::Null) == request
+                ex["args"] == json!(plain) && ex.get("request") == request.as_ref()
             }
         })
         .map(|e| &e["example"])
-        .ok_or_else(|| format!("no example answers {plain:?} with {request}"))?;
+        .ok_or_else(|| format!("no example answers {plain:?} with {request:?}"))?;
     let code = chosen["exit"].as_i64().unwrap_or(0) as i32;
     let out = match chosen.get("result") {
         Some(result) => format!("{result}\n"),
@@ -262,10 +266,10 @@ fn serve(dir: &Path) -> Result<(i32, String), String> {
 
 /// The arguments and the request, as [`crate::command::parse`] reads them for the
 /// command itself: `--json`, `--host-file FILE` and `--request FILE` taken out, and the
-/// request read within its limit.
-fn split(args: &[String]) -> Result<(Vec<String>, Value), String> {
+/// request read within its limit: absent, or present, `null` too.
+fn split(args: &[String]) -> Result<(Vec<String>, Option<Value>), String> {
     let ctx = crate::command::parse(args, &mut std::io::stdin()).map_err(|e| format!("{e:#}"))?;
-    Ok((ctx.args, ctx.request.unwrap_or(Value::Null)))
+    Ok((ctx.args, ctx.request))
 }
 
 #[cfg(test)]
@@ -299,7 +303,7 @@ mod tests {
         let args: Vec<String> = args.map(String::from).to_vec();
         assert_eq!(
             split(&args).unwrap(),
-            (vec!["say".into(), "--loud".into()], Value::Null)
+            (vec!["say".into(), "--loud".into()], None)
         );
         assert!(split(&["--host-file".into()]).is_err());
     }

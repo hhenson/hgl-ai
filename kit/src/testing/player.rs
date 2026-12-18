@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::clock::utc_stamp;
+use crate::clock::{parse_stamp, utc_stamp};
 use crate::hub::memory::MemoryHub;
 use crate::hub::{Hub, Message, Place};
 use crate::testing::schema::Schemas;
@@ -315,7 +315,17 @@ pub struct Given {
 }
 
 /// The player's answers to what the unit asks of others; they end when it is dropped.
-pub struct Answering(Vec<tokio::task::JoinHandle<()>>);
+pub struct Answering(
+    Vec<tokio::task::JoinHandle<()>>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+);
+
+impl Answering {
+    /// Each answer that the hub refused, so that the unit's wait on it is not hidden.
+    pub fn findings(&self) -> Vec<String> {
+        self.1.lock().map(|f| f.clone()).unwrap_or_default()
+    }
+}
 
 impl Drop for Answering {
     fn drop(&mut self) {
@@ -460,6 +470,20 @@ impl Player {
         if request && (good || !env.contains_key("reply")) {
             env.insert("reply".into(), format!("_INBOX.{OPERATOR}.{fresh}").into());
         }
+        // A bad request's `until`, where it is not what the example breaks, is ahead of
+        // the clock, so that the unit reads what it breaks and does not refuse it as late.
+        let stamp = env
+            .get("until")
+            .and_then(Value::as_str)
+            .and_then(parse_stamp);
+        if !good && request && stamp.is_some_and(|t| t < self.clock.now()) {
+            let mut ahead = v.clone();
+            ahead["env"]["until"] = utc_stamp(self.until()).into();
+            if !self.contracts.check(id, &ahead).is_empty() {
+                v = ahead;
+            }
+        }
+        let env = v["env"].as_object().expect("an env");
         let given_id = env.get("id").and_then(Value::as_str).map(str::to_owned);
         let reply = env.get("reply").and_then(Value::as_str).map(str::to_owned);
         if good && let Some(body) = v.get("body").filter(|b| b.is_object()) {
@@ -523,7 +547,7 @@ impl Player {
     /// (`req.<other>.<name>` in its `consumes`) in that unit's name, `accepted`, so that
     /// no wait on it hangs. Dropping the handle ends it.
     pub async fn answer_requests(&self, unit: &UnitToml) -> Answering {
-        let mut tasks = Vec::new();
+        let (mut tasks, findings) = (Vec::new(), Arc::<std::sync::Mutex<Vec<String>>>::default());
         let others: std::collections::BTreeSet<String> = unit
             .consumes
             .iter()
@@ -536,22 +560,24 @@ impl Player {
             let Ok(mut taken) = hub.requests(&other).await else {
                 continue;
             };
+            let found = Arc::clone(&findings);
             tasks.push(tokio::spawn(async move {
                 use futures::StreamExt as _;
                 while let Some(Ok(d)) = taken.next().await {
                     if let Ok(m) = &d.message
                         && m.env.reply.is_some()
+                        && let Err(e) = hub
+                            .answer(m, crate::way::Reply::accepted().body(&m.env.id))
+                            .await
                     {
-                        drop(
-                            hub.answer(m, crate::way::Reply::accepted().body(&m.env.id))
-                                .await,
-                        );
+                        let why = format!("{} {}: no answer: {e}", m.env.kind, m.env.id);
+                        found.lock().map(|mut f| f.push(why)).ok();
                     }
                     drop(d.ack().await);
                 }
             }));
         }
-        Answering(tasks)
+        Answering(tasks, findings)
     }
 
     /// Ask `unit` a request in the operator's name: `req.<unit>.<name>` with `body`.
@@ -654,7 +680,16 @@ impl Player {
             if !mine(&w.writer) {
                 continue;
             }
-            let own = w.name.starts_with(&format!("doc.{}.", unit.name));
+            let key = w.name.strip_prefix(&format!("doc.{}.", unit.name));
+            let own = key.is_some();
+            // The kit's own private documents, which no contract names.
+            if key.is_some_and(|k| {
+                ["override-claim.", "stuck."]
+                    .iter()
+                    .any(|p| k.starts_with(p))
+            }) {
+                continue;
+            }
             match doc_contract_of(unit, &w.name) {
                 Some(id) => {
                     for e in self.contracts.check_value(&id, &w.value) {

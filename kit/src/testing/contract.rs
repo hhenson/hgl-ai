@@ -158,6 +158,7 @@ where
     if let Err(e) = running.stop().await {
         r.findings.push(format!("{name} stopped with {e}"));
     }
+    r.findings.extend(answering.findings());
     drop(answering);
     r.findings.extend(player.check_published(&unit));
     r
@@ -243,11 +244,14 @@ async fn ask_examples(player: &mut Player, running: &mut Running, id: &str, r: &
                 .reply
                 .as_deref()
                 .and_then(|subject| player.hub.take_reply(subject))
-                .and_then(|m| Reply::of(&m.body))
-                .map(|(_, reply)| reply);
+                .and_then(|m| Reply::of(&m.body));
             match reply {
                 None => r.findings.push(format!("{file}: no reply")),
-                Some(reply) if good == (reply.state == State::Refused) => {
+                Some((to, _)) if given.id.as_ref().is_some_and(|id| *id != to) => {
+                    r.findings
+                        .push(format!("{file}: a reply to {to}, not to it"));
+                }
+                Some((_, reply)) if good == (reply.state == State::Refused) => {
                     r.findings.push(format!("{file}: {reply:?}"));
                 }
                 Some(_) => {}
@@ -299,9 +303,10 @@ pub fn command(contracts: &[PathBuf], unit_toml: &Path, cmd: &dyn Command) -> Re
                 let (code, printed) = run(cmd, &args, request);
                 let file = ex.file.display();
                 // The example's exit, and its result's fields; what is printed may add more.
+                // A bad one's exit is a detail of how it fails, where it names one.
                 let exit = ex.value.get("exit").and_then(Value::as_i64);
                 let wanted = exit.unwrap_or(if good { 0 } else { 1 });
-                if i64::from(code) != wanted {
+                if i64::from(code) != wanted && (good || wanted != 0) {
                     r.findings.push(format!(
                         "{file}: exit {code}, where the example has {wanted}"
                     ));
@@ -325,7 +330,20 @@ pub fn command(contracts: &[PathBuf], unit_toml: &Path, cmd: &dyn Command) -> Re
                         }
                     }
                     (true, Err(e)) => r.findings.push(format!("{file}: exit {code}: {e}")),
-                    (false, _) => {}
+                    // A bad one fails, whatever exit its example names, as it says.
+                    (false, _) if code == 0 => {
+                        r.findings.push(format!("{file}: a bad example exits 0"));
+                    }
+                    (false, Ok(result)) => {
+                        if let Some(expected) = ex.value.get("result")
+                            && !within(expected, &result)
+                        {
+                            r.findings.push(format!(
+                                "{file}: it printed {result}, where the example has {expected}"
+                            ));
+                        }
+                    }
+                    (false, Err(_)) => {}
                 }
             }
         }
