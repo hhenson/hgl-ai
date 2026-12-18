@@ -1104,3 +1104,253 @@ async fn an_attached_gates_running_bound_outlasts_its_follow() {
                 - chrono::Duration::from_std(FOLLOW_POLL).unwrap()
     );
 }
+
+/// r5 round 1: a delivery a handoff fenced is no leader while it still runs either. A
+/// gate does not follow it: it takes the record over by its revision, and the intake
+/// check counts no hit.
+#[tokio::test(start_paused = true)]
+async fn a_gate_never_follows_a_moved_running_leader() {
+    let mut hub = Fake::new();
+    let a = author_identity(&author("a"));
+    let key = a.key();
+    let leader = Me {
+        delivery: Some(7),
+        ..me("a", false)
+    };
+    admit(&mut hub, &leader, &a, &POLICY, None, || false)
+        .await
+        .unwrap();
+    hub.move_build("a", "lab2", 7);
+    let g = gate_identity(&gate("g"));
+    assert_eq!(
+        matching(&mut hub, &me("g", true), &g, &POLICY)
+            .await
+            .unwrap(),
+        Match::Miss(Some("a".into()))
+    );
+    assert_eq!(
+        admit(&mut hub, &me("g", true), &g, &POLICY, None, || false)
+            .await
+            .unwrap(),
+        Some(Outcome::Run(Some(key.clone())))
+    );
+    assert_eq!(hub.record(&key).unwrap().leader, "g");
+    assert_eq!(hub.follows(), 0);
+}
+
+/// A gate following the author build `a`; `ends` runs once it has attached.
+fn following_gate(hub: &Fake) -> impl std::future::Future<Output = Option<Outcome>> + use<> {
+    let mut hub = hub.clone();
+    let g = gate_identity(&gate("g"));
+    async move {
+        admit(&mut hub, &me("g", true), &g, &POLICY, None, || false)
+            .await
+            .unwrap()
+    }
+}
+
+/// r5 round 1: a renewal of the gate's `running` bound that failed is shown again
+/// until it is confirmed, and a leader re-led under the same ID (a redelivery renews
+/// its record) is shown again too.
+#[tokio::test(start_paused = true)]
+async fn a_failed_or_outdated_renewal_is_published_again() {
+    let far = Fake::new().now() + chrono::Duration::days(1);
+    let a = author_identity(&author("a"));
+    let key = a.key();
+
+    // The first publication fails; the next poll publishes again.
+    let hub = Fake::new();
+    admit(&mut hub.clone(), &me("a", false), &a, &POLICY, None, || {
+        false
+    })
+    .await
+    .unwrap();
+    hub.renew([Renewal::Failed, Renewal::Until(far)]);
+    let ends = {
+        let mut hub = hub.clone();
+        let key = key.clone();
+        async move {
+            hub.a_job_follows().await;
+            hub.a_job_follows().await;
+            let s = author_pass("a", hub.now());
+            conclude(&mut hub, &key, &s).await.unwrap();
+        }
+    };
+    let (out, ended) = race(following_gate(&hub), ends).await;
+    assert!(ended.is_some(), "the failed publication is retried");
+    assert!(matches!(out, Some(Outcome::Answer(_, ReuseKind::Attached))));
+    assert_eq!(hub.attachments(), ["a", "a"]);
+
+    // The same leader re-leads its record with a new bound: published again. Were it
+    // not, the follower would lead once the short bound expired.
+    let hub = Fake::new();
+    let short = Me {
+        budget: Duration::from_secs(120),
+        ..me("a", false)
+    };
+    admit(&mut hub.clone(), &short, &a, &POLICY, None, || false)
+        .await
+        .unwrap();
+    hub.renew([Renewal::Until(far), Renewal::Until(far)]);
+    let ends = {
+        let mut hub = hub.clone();
+        let key = key.clone();
+        async move {
+            hub.a_job_follows().await;
+            let mut renewed = hub.record(&key).unwrap();
+            renewed.until = hgl_ai_proto::utc_stamp(hub.now() + chrono::Duration::hours(1));
+            hub.put_record(&key, renewed);
+            hub.a_job_follows().await;
+            let s = author_pass("a", hub.now());
+            conclude(&mut hub, &key, &s).await.unwrap();
+        }
+    };
+    let (out, ended) = race(following_gate(&hub), ends).await;
+    assert!(ended.is_some(), "the renewed record is shown again");
+    assert!(matches!(out, Some(Outcome::Answer(_, ReuseKind::Attached))));
+    assert_eq!(hub.attachments(), ["a", "a"]);
+}
+
+/// r5 round 1: a gate whose last confirmed `running` bound is about to lapse leaves
+/// the admission before it does, and runs itself; its verdict never shows a lapsed bound
+/// while it waits. Were it to stay, it would lead only once the leader's bound expired.
+#[tokio::test(start_paused = true)]
+async fn a_gate_leaves_before_its_confirmed_bound_lapses() {
+    let hub = Fake::new();
+    let a = author_identity(&author("a"));
+    let short = Me {
+        budget: Duration::from_secs(120),
+        ..me("a", false)
+    };
+    admit(&mut hub.clone(), &short, &a, &POLICY, None, || false)
+        .await
+        .unwrap();
+    let bound = hub.now() + chrono::Duration::seconds(30);
+    hub.renew([Renewal::Until(bound)]);
+    let follower = {
+        let hub = hub.clone();
+        async move { (following_gate(&hub).await, hub.now()) }
+    };
+    let ((out, left), _) = race(follower, std::future::pending::<()>()).await;
+    assert_eq!(out, Some(Outcome::Run(None)));
+    assert!(left < bound);
+    assert_eq!(hub.record(&a.key()).unwrap().leader, "a");
+    assert_eq!(hub.attachments(), ["a"]);
+}
+
+/// r5 round 1: with no pass window (`reuse_pass_hours = 0`), a gate queued behind the
+/// running author build on a one-slot lane keeps the leader it saw at intake. At its
+/// claim, after its checkout, that leader's pass answers it as an attachment; without
+/// the observation it would lead and run the recipe a second time.
+#[tokio::test(start_paused = true)]
+async fn a_gate_queued_behind_its_author_with_no_window_is_answered() {
+    let no_window = Policy {
+        dedupe: true,
+        reuse_pass: None,
+    };
+    let mut hub = Fake::new();
+    let a = author_identity(&author("a"));
+    let key = a.key();
+    admit(&mut hub, &me("a", false), &a, &no_window, None, || false)
+        .await
+        .unwrap();
+    // Intake: the gate waits for the lane's one slot.
+    let g = gate_identity(&gate("g"));
+    let queued = Me {
+        has_slot: false,
+        ..me("g", true)
+    };
+    assert_eq!(
+        matching(&mut hub, &queued, &g, &no_window).await.unwrap(),
+        Match::Hit("a".into(), ReuseKind::Attached)
+    );
+    // The author passes and frees the slot; the gate claims it.
+    let s = author_pass("a", hub.now());
+    conclude(&mut hub, &key, &s).await.unwrap();
+    tokio::time::advance(FOLLOW_POLL).await;
+    let Some(Outcome::Answer(from, ReuseKind::Attached)) = admit(
+        &mut hub.clone(),
+        &me("g", true),
+        &g,
+        &no_window,
+        Some("a".into()),
+        || false,
+    )
+    .await
+    .unwrap() else {
+        panic!("the observed leader answers");
+    };
+    assert_eq!(from.id, "a");
+    assert_eq!(
+        admit(&mut hub, &me("g", true), &g, &no_window, None, || false)
+            .await
+            .unwrap(),
+        Some(Outcome::Run(Some(key)))
+    );
+}
+
+/// r5 round 1: `build run --base` that is no pull request head keeps one kind's rules:
+/// a merge leader's failure answers its attached follower, and its pass chosen by path
+/// answers within the window. Only the shared head identity crosses kinds.
+#[tokio::test(start_paused = true)]
+async fn a_base_build_that_is_no_head_keeps_its_own_kind() {
+    const MERGE: &str = "5555555555555555555555555555555555555555";
+    let base_job = |id: &str| BuildJob {
+        base: Some(BASE.into()),
+        ..job(id)
+    };
+    let a = Identity::of(&base_job("a"), 5, &PLAN, &lane("lab1", "linux")).unwrap();
+    assert!(!a.is_head());
+    let key = a.key();
+    let merged = |status, at| {
+        let mut s = gate_result("a", at, StepSelection::Unrelated);
+        s.status = status;
+        s.issue = Some(7);
+        s.checkout_sha = Some(MERGE.into());
+        s
+    };
+
+    let hub = Fake::new();
+    admit(&mut hub.clone(), &me("a", false), &a, &POLICY, None, || {
+        false
+    })
+    .await
+    .unwrap();
+    let follower = {
+        let mut hub = hub.clone();
+        let a = a.clone();
+        async move {
+            admit(&mut hub, &me("b", false), &a, &POLICY, None, || false)
+                .await
+                .unwrap()
+        }
+    };
+    let ends = {
+        let mut hub = hub.clone();
+        let key = key.clone();
+        async move {
+            hub.a_job_follows().await;
+            let s = merged(BuildStatus::Fail, hub.now());
+            conclude(&mut hub, &key, &s).await.unwrap();
+        }
+    };
+    let (out, _) = race(follower, ends).await;
+    let Some(Outcome::Answer(s, ReuseKind::Attached)) = out else {
+        panic!("the merge's failure answers its follower: {out:?}");
+    };
+    assert_eq!(s.status, BuildStatus::Fail);
+
+    let mut hub = Fake::new();
+    admit(&mut hub, &me("a", false), &a, &POLICY, None, || false)
+        .await
+        .unwrap();
+    let s = merged(BuildStatus::Pass, hub.now());
+    conclude(&mut hub, &key, &s).await.unwrap();
+    let out = admit(&mut hub, &me("b", false), &a, &POLICY, None, || false)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&out, Some(Outcome::Answer(s, _)) if s.status == BuildStatus::Pass),
+        "{out:?}"
+    );
+}

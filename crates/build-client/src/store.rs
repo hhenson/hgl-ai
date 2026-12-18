@@ -1142,6 +1142,39 @@ pub async fn read_recorded(
     Ok((raw, v))
 }
 
+/// BUILD-15's same-tree veto (hgl-ai#600), as a builder applies it before a gate
+/// takes another execution's pass (hgl-ai#2354): a `fail` of `tree` under `recipe`
+/// among `values`, the verdicts of the gate's pull request and verdict name in any key.
+pub fn same_tree_vetoes(values: &[VerdictValue], recipe: u64, tree: &str) -> bool {
+    values.iter().any(|v| {
+        v.word == VerdictWord::Fail && v.recipe == Some(recipe) && v.tree.as_deref() == Some(tree)
+    })
+}
+
+/// [`same_tree_vetoes`] over every verdict key of `repo#pr` for verdict `name`, each read
+/// as its current writer's ([`effective_verdict`]). A failure of the same tree in any of
+/// them, under whatever pair, refuses the reuse; the gate builds instead.
+pub async fn same_tree_failed(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    name: &str,
+    recipe: u64,
+    tree: &str,
+) -> Result<bool, StoreError> {
+    let prefix = format!("{}{name}.", hgl_ai_proto::build::verdict_prefix(repo, pr));
+    let mut values = Vec::new();
+    for key in bus.verdict_keys(&prefix).await? {
+        let Some(e) = bus.verdict_get(&key).await? else {
+            continue;
+        };
+        if let Some(v) = Box::pin(effective_verdict(bus, e.value.trim())).await? {
+            values.push(v);
+        }
+    }
+    Ok(same_tree_vetoes(&values, recipe, tree))
+}
+
 /// Whether a gate job already has a pass or fail for its exact pair and recipe.
 pub async fn verdict_exists(bus: &Bus, job: &BuildJob, recipe: u64) -> Result<bool, StoreError> {
     let (Some(key), Some(base)) = (job.verdict_key(recipe), &job.base) else {
@@ -1881,6 +1914,32 @@ pub fn parse_receipt(n: &Note, id: &str) -> Result<Summary, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// hgl-ai#2354 r5: BUILD-15's same-tree veto as the builder applies it. A pass of
+    /// the tree on one base and a failure of it on another: no reuse.
+    #[test]
+    fn a_failure_of_the_same_tree_vetoes_reuse() {
+        let tree = "3".repeat(40);
+        let value = |word: &str, main: &str, recipe: u64, tree: &str| {
+            VerdictValue::parse(&format!(
+                "{} {main} {word} b-1 lab1 r{recipe}@7 tree={tree}",
+                "1".repeat(40)
+            ))
+            .unwrap()
+        };
+        let pass = value("pass", &"a".repeat(40), 5, &tree);
+        let fail = value("fail", &"b".repeat(40), 5, &tree);
+        assert!(same_tree_vetoes(&[pass.clone(), fail], 5, &tree));
+        assert!(!same_tree_vetoes(std::slice::from_ref(&pass), 5, &tree));
+        // Another tree's or another recipe's failure does not veto.
+        let other_tree = value("fail", &"b".repeat(40), 5, &"4".repeat(40));
+        let other_recipe = value("fail", &"b".repeat(40), 4, &tree);
+        assert!(!same_tree_vetoes(
+            &[pass, other_tree, other_recipe],
+            5,
+            &tree
+        ));
+    }
 
     #[test]
     fn a_review_blob_parses_as_stored_and_never_keeps_a_foreign_record() {

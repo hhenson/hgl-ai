@@ -1287,16 +1287,29 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   admits only after its own checkout. The builder proves the checkout is the head
   itself, with `base` an ancestor, a clean status, an index on the head's tree and
   every submodule present at its commit. A merge commit, or any doubt, runs the gate
-  as before. A leading gate's retry checkout proves the head again. If it cannot,
+  as before. The gate also takes nothing BUILD-15 would refuse: a failure of the same
+  tree, recipe and verdict name under another key of the pull request (or an unreadable
+  verdict) runs the gate. A transient hub error at its admission retries it, as for an
+  author job. A gate queued behind a running author build keeps the leader it saw at
+  intake. At its claim, that leader's result decides it as if it had followed, even
+  with `reuse_pass_hours = 0`. A leading gate's retry checkout proves the head again. If it cannot,
   the record ends unjudged or the run's binding is cleared; if neither can be done,
   the retry ends `not-run`. A gate holds its slot while it follows. Its `running`
   verdict is renewed at each attachment, with the leader's budget and 5 minutes, and
-  again if it then runs. An answered gate runs its own offline Cargo preflight. An
+  again if it then runs. A renewal that failed is retried each poll, and a leader that
+  re-leads its record under the same ID is shown again. A gate whose confirmed bound
+  is within two polls of lapsing leaves the admission and runs. These writes, the
+  same-tree check and the final stop read are bounded by the job's stop budget
+  (hgl-ai#1699). An answered gate runs its own offline Cargo preflight. An
   ahead gate then reads its stop once more: a recorded stop wins, and an unreadable
   or undecodable queue gives no answer. The record names the leader's delivery (PC-11): only that
   delivery ends it, and only while no handoff has fenced it. A result from a fenced
-  delivery answers no job. Between kinds, and
-  between gates, only a pass that ran every step answers. That means: checkout at the
+  delivery answers no job, and nobody follows a fenced delivery still running: the
+  record is taken over by its revision. Between kinds, and
+  between gates, only a pass that ran every step answers. These rules apply to the
+  head's shared record only. A `build run --base` that is not the head (a merge) keeps
+  the one-kind rules: its failure answers its followers, its pass chosen by path answers
+  within the window. That means: checkout at the
   head, every planned step passed, except those the trigger leaves out, and none
   left out or narrowed by path. An author pass (no base, so no path selection) answers
   a gate. A gate's pass answers an author only where its path selection kept every

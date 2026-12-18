@@ -27,6 +27,8 @@ struct World {
     lose_result_reply: bool,
     /// Handoffs: a moved build's new owner label and the last delivery it fenced.
     moved: BTreeMap<String, (String, u64)>,
+    /// What the next attachments publish; then [`Renewal::Unbounded`].
+    renewals: std::collections::VecDeque<Renewal>,
 }
 
 #[derive(Clone)]
@@ -72,6 +74,24 @@ impl Fake {
             .borrow_mut()
             .moved
             .insert(id.to_string(), (to.to_string(), through));
+    }
+
+    /// The next attachments publish these, in order (a gate's `running` bound).
+    pub(crate) fn renew(&self, renewals: impl IntoIterator<Item = Renewal>) {
+        self.world.borrow_mut().renewals.extend(renewals);
+    }
+
+    /// The leaders attached to, in order.
+    pub(crate) fn attachments(&self) -> Vec<String> {
+        self.followed.borrow().clone()
+    }
+
+    /// Replace record `key` as another writer would.
+    pub(crate) fn put_record(&self, key: &str, a: Admission) {
+        let mut w = self.world.borrow_mut();
+        w.writes += 1;
+        let next = u64::from(w.writes) + 100;
+        w.records.insert(key.to_string(), (a, next));
     }
 
     /// The next `n` record reads fail, as a hub that does not answer.
@@ -141,9 +161,11 @@ impl Hub for Fake {
         })
     }
 
-    async fn following(&mut self, leader: &Admission) {
+    async fn following(&mut self, leader: &Admission) -> Renewal {
         self.followed.borrow_mut().push(leader.leader.clone());
         self.attached.notify_one();
+        let next = self.world.borrow_mut().renewals.pop_front();
+        next.unwrap_or(Renewal::Unbounded)
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -1069,9 +1091,9 @@ impl Hub for Saving<'_> {
     ) -> Result<bool, StoreError> {
         self.hub.owns(leader, label, delivery).await
     }
-    async fn following(&mut self, leader: &Admission) {
+    async fn following(&mut self, leader: &Admission) -> Renewal {
         save_attached(self.dir, &self.key, &leader.leader).unwrap();
-        self.hub.following(leader).await;
+        self.hub.following(leader).await
     }
     fn now(&self) -> DateTime<Utc> {
         self.hub.now()
