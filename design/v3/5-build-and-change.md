@@ -60,7 +60,9 @@ tree and keeps its build cache, and building and testing are two jobs.
 2. **The task's tree is the build tree.** A task has one tree on a host. The agent works
    in it and the builder builds in it, so the code is checked out once. On a host where
    no seat has the task, the builder's builds of it run in one tree as well. The trees of
-   a repository on a host share their git objects.
+   a repository on a host share their git objects. The owner agreed one tree for each
+   task on a host on 2026-12-18, for the fleet as it runs today. A later deployment on
+   Kubernetes may place trees differently, and that is not designed here.
 3. **The tree keeps its build output.** From one build to the next the compiler builds
    only what changed. The output goes with the tree, when the task lands or closes.
 4. **A copy for what must not disturb the tree.** A review, a debug and a test that

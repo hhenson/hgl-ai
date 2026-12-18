@@ -2,7 +2,9 @@
 
 **Status: proposed, for the owner's review.** The architecture is not agreed. On
 2026-12-18 the owner decided the five choices that the proposal put; they are
-[below](#decided-by-the-owner). Migration is not planned here: it follows the owner's
+[below](#decided-by-the-owner). The same day the owner agreed eight readings of the points
+that the owner had added, and one tree for each task on a host; they are under
+[Added by the owner](#added-by-the-owner). Migration is not planned here: it follows the owner's
 agreement of the architecture. Tracking issue: hgl-ai#2362.
 
 **v3 starts from [`design/`](../README.md).** `design/` is the reference: a good starting
@@ -121,7 +123,11 @@ On 2026-12-18 the owner added four points to the proposal. The words are on hgl-
 | 3 | Debugging and testing are skills. Debugging is a seat over a debug tree, and testing by a seat is probably the same. | The [roles](3-contracts.md#roles) card. Workflows [9](4-workflows.md#9-a-custom-test) and [10](4-workflows.md#10-a-debug). |
 | 4 | As for the landing, each component's data needs corrective tooling for what would stall the work: a way out that overrides a constraint, rewrites an envelope or bypasses a control. These belong to the operator, under the owner's direction. | [The way out](3-contracts.md#the-way-out) and the **Way out** row of each card. [Workflow 11](4-workflows.md#11-a-way-out). Rule V12. |
 
-Where the words left room, v3 reads them as follows. Each is for the owner to confirm.
+Where the words left room, v3 reads them as follows. The owner agreed readings 1 to 8 on
+2026-12-18. They had been put as a to h, and the owner said: "a-h look good". Readings 9
+to 12 are for the owner to confirm. The architecture as a whole stays proposed.
+
+Agreed by the owner:
 
 1. **"The release is good to land"** is read as the change that is to land: one pull
    request at one head. Publishing to GitHub is not changed, and still needs the owner's
@@ -142,6 +148,9 @@ Where the words left room, v3 reads them as follows. Each is for the owner to co
    only in a copy of the tree, and the builder compiles it, as for every role. A fix
    reaches the branch through the implementor, as `design/` has it.
 8. **The rehearsal is release testing,** so the tester runs it.
+
+For the owner to confirm:
+
 9. **"Each component's data-set"** is every unit that owns a record or a control which
    can hold work back. Each has ways of its own, all in one shape. A unit that holds
    nothing has none.
@@ -161,6 +170,12 @@ Where the words left room, v3 reads them as follows. Each is for the owner to co
     `hgl-ai deploy override roll` is its stated exception, a second step with its own
     record.
 
+**One tree for each task on a host** is agreed by the owner as well, 2026-12-18: "One per
+host makes sense, that was really what I was getting at. When we move to a kubernetes env,
+this may be dealt with slightly differently, but for my current state this is correct."
+It is drawn on the [tree](3-contracts.md#tree) card and on
+[page 5](5-build-and-change.md#where-a-unit-is-built-and-tested).
+
 ## Not in this proposal
 
 - The migration plan, and any change to code or to `design/`. Where page 7 finds `design/`
@@ -168,4 +183,5 @@ Where the words left room, v3 reads them as follows. Each is for the owner to co
 - The schemas themselves. The contracts page gives each contract's name, owner and
   guarantees; the fields are written when a unit is cut out.
 - The design of the rehearsal's fake seats.
-- The text of the building, testing and debugging skills.
+- The text of the building, testing and debugging skills. v3 only names them, which the
+  owner accepted on 2026-12-18. Their text is written with the implementation design.

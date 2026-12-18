@@ -184,7 +184,8 @@ Building, testing and debugging are skills as well: text that **roles** gives a 
 that its model knows how to ask for a build, how to write and run a custom test, and how
 to debug. No role compiles or tests in its own turn. A build goes through the **builder**
 and a test through the **tester**. A debugger and a test writer are seats that work over a
-copy of a built tree.
+copy of a built tree. v3 only names the three skills, which the owner accepted on
+2026-12-18: their text is written as part of the implementation design.
 
 A way out is a contract, not a unit. Every unit that can hold work back offers the same
 request, `req.<unit>.override`, and states the same record
