@@ -1,0 +1,67 @@
+{
+  "description": "`units/<unit>/tests.toml`, the unit's release test recipe, read as JSON (tester card; page 5, 'What a unit's gate runs'). The builder packs it into the artifact; the tester runs it whole, on the artifacts, after a ready, gate, release or artifact build, and gives the verdict. Its steps are the unit's three tiers. Each step runs under a cap, on the platform the artifacts were built for, and compiles nothing. From the test steps of v2's `Recipe` (`crates/build-client/src/recipe.rs`).",
+  "type": "object",
+  "properties": {
+    "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+    "env": {"description": "Environment of every step.", "type": "object"},
+    "step": {
+      "description": "The steps, in the order they are run.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+          "tier": {
+            "description": "`unit`: the unit's logic, no real time, no process, no hub. `contract`: what it publishes against its schemas, and the examples of what it reads. `integration`: the real unit as a process, with a real hub and real git where its job needs them, and every other unit played from the contract examples.",
+            "enum": ["unit", "contract", "integration"]
+          },
+          "run": {
+            "description": "The command, run in the artifact's directory: one for every platform, or a table of platform to command, with `default` for the others. It runs programs and scripts that the artifact carries.",
+            "oneOf": [{"type": "string", "minLength": 1}, {"type": "object"}]
+          },
+          "cwd": {
+            "description": "Relative to the artifact; `.` where absent.",
+            "type": "string",
+            "pattern": "^\\.$|^[A-Za-z0-9_+-][A-Za-z0-9._+-]*(/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)*$"
+          },
+          "env": {"type": "object"},
+          "platforms": {
+            "type": "array",
+            "items": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"}
+          },
+          "time": {
+            "description": "The hard time limit; `60m` where absent.",
+            "type": "string",
+            "pattern": "^([0-9]+[hms])+$"
+          },
+          "memcap_gb": {
+            "description": "The memory cap; 32 where absent.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "address_limit": {"type": "boolean"},
+          "parser": {"enum": ["cargo", "ctest", "catch2", "junit", "hgl-test", "lines"]},
+          "patterns": {
+            "type": "object",
+            "properties": {
+              "error": {"type": "array", "items": {"type": "string"}},
+              "warning": {"type": "array", "items": {"type": "string"}}
+            }
+          },
+          "needs": {
+            "description": "What the tester instance must have: `tool:` (a command, such as `tool:nats-server` or `tool:git`) or `step:` (or a bare name, an earlier step that must pass). An instance that lacks one does not take the run; where none has it, the run is not run.",
+            "type": "array",
+            "items": {"type": "string", "pattern": "^((tool|step):)?[A-Za-z0-9_.+-]+$"}
+          },
+          "tests": {
+            "description": "The names of the tests in the step, where a role may name one of them for a custom run.",
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 200}
+          }
+        },
+        "required": ["name", "tier", "run"]
+      }
+    }
+  },
+  "required": ["unit", "step"]
+}

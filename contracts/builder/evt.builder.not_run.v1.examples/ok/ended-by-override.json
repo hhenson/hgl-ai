@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "01JFH7A0S9D8F7G6H5J4K3L2M1",
+    "kind": "evt.builder.not_run",
+    "v": 1,
+    "time": "2026-12-18T18:02:11Z",
+    "sender": "builder",
+    "about": {"repo": "hgl-ai", "issue": 2406}
+  },
+  "body": {
+    "build": "20261218-170511-b07e42",
+    "reason": "ended by the operator's override",
+    "cause": "ended",
+    "purpose": "iterate",
+    "unit": "builder",
+    "tree": "hgl-ai#2406"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "01JFH9C0X1Z2A3S4D5F6G7H8JA",
+    "kind": "req.builder.again",
+    "v": 1,
+    "time": "2026-12-18T18:20:00Z",
+    "sender": "deploy",
+    "until": "2026-12-18T18:21:00Z",
+    "reply": "reply.deploy.01JFH9C0X1Z2A3S4D5F6G7H8JA"
+  },
+  "body": {"build": "20261218-163402-3fa9c1"}
+}

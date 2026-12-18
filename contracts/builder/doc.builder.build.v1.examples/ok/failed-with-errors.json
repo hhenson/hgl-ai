@@ -1,0 +1,24 @@
+{
+  "id": "20261218-180501-77ab10",
+  "status": "failed",
+  "purpose": "ready",
+  "unit": "tester",
+  "platform": "linux-x86_64",
+  "commit": "081758b904176822cd468d609fe391b124fd07d3",
+  "reason": "step compile failed",
+  "steps": [{"name": "compile", "stage": "compile", "status": "fail", "exit": 101, "errors": 1}],
+  "errors": [
+    {
+      "step": "compile",
+      "file": "src/run.rs",
+      "line": 41,
+      "col": 9,
+      "code": "E0308",
+      "message": "mismatched types",
+      "count": 1,
+      "start": 1200,
+      "end": 1830
+    }
+  ],
+  "errors_total": 1
+}

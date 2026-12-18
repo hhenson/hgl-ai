@@ -1,0 +1,71 @@
+{
+  "description": "req.builder.run: build one unit (builder card). The body; the envelope's `about` names the repository, the task or pull request and the head, and `id` keys the build so a request handed over twice builds once. The reply, on `reply`, is accepted with the value `{\"build\": \"<id>\"}`, the build's id, or refused with the reason. What the build then did is `evt.builder.built` or `evt.builder.not_run`. From v2's `BuildJob`.",
+  "type": "object",
+  "properties": {
+    "purpose": {
+      "description": "`gate` (the lander), `release` (the release unit), `ready`, `iterate` and `custom` (a role, through its bridge), `artifact` (the operator; the builder builds the artifact of a landed unit on `evt.lander.landed` with no request).",
+      "enum": ["iterate", "ready", "gate", "custom", "release", "artifact"]
+    },
+    "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+    "commit": {
+      "description": "The commit to build: a gate's head, the commit of `main` of a release or an artifact, a `ready` build's pushed head, or a commit that a role pushed (its head, or a reviewer's probe branch).",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "main": {
+      "description": "A gate: the commit of `main` that `commit` is merged onto.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "tree": {
+      "description": "An `iterate` or `custom` build of the role's tree as it stands, on the role's own host: the tree, as **tree** names it. The builder has **tree** record it as a commit first.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "platform": {
+      "description": "Where the asker wants one: the platform to build on.",
+      "type": "string",
+      "pattern": "^[a-z0-9]+-[a-z0-9_]+$"
+    },
+    "host": {
+      "description": "Where the asker wants one: the builder's host. A role's build runs by default on its own host.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+    },
+    "for": {
+      "description": "A custom build: the build whose artifacts the role's tests are compiled against. It goes to the builder that made that build.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "test": {
+      "description": "What is to be tested once it has built. Ready, gate, release and artifact builds always go on to `release`; an iterate or custom build to the tests named here, or to nothing where this is absent.",
+      "type": "object",
+      "properties": {
+        "what": {"enum": ["release", "named"]},
+        "tests": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 200}},
+        "times": {"type": "integer", "minimum": 1, "maximum": 1000}
+      },
+      "required": ["what"]
+    },
+    "seat": {
+      "description": "For a role's build: the seat that asked, which the bridge sets. The `build` or `test` note goes there.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+    }
+  },
+  "required": ["purpose", "unit"],
+  "oneOf": [
+    {"properties": {"purpose": {"const": "gate"}}, "required": ["commit", "main"]},
+    {"properties": {"purpose": {"enum": ["ready", "release", "artifact"]}}, "required": ["commit"]},
+    {
+      "properties": {"purpose": {"const": "iterate"}},
+      "oneOf": [{"required": ["tree"]}, {"required": ["commit"]}]
+    },
+    {
+      "properties": {"purpose": {"const": "custom"}},
+      "required": ["for"],
+      "oneOf": [{"required": ["tree"]}, {"required": ["commit"]}]
+    }
+  ]
+}

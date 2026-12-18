@@ -1,0 +1,20 @@
+# The tester on the hub (contracts/README.md, "Rights follow the names"; page 3,
+# "Who may ask what"). It publishes evt.tester.> and writes doc.tester.>.
+# `bridge` is every bridge's identity: the hub cannot tell one role from another,
+# so the bridge checks that the role of its seat may send the request.
+# The tester reads the builder's artifacts by the grant in contracts/builder/hub.toml.
+
+unit = "tester"
+identity = "tester"
+
+[requests]
+run = ["bridge", "deploy", "operator"]
+again = ["coordinator", "deploy", "bridge", "operator"]
+log = ["bridge", "operator"]
+health = ["deploy", "operator"]
+override = ["operator"]
+
+# Exceptions to the rights that follow the names.
+[exceptions]
+# The `test` note: the summary of a run, to the seat that asked.
+notes = ["test"]

@@ -1,0 +1,6 @@
+{
+  "build": "20261218-163402-3fa9c1",
+  "unit": "builder",
+  "platform": "linux-x86_64",
+  "files": [{"path": "bin/hgl-ai-builder", "size": 18874368}]
+}

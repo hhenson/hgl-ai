@@ -1,0 +1,64 @@
+{
+  "unit": "builder",
+  "env": {"CARGO_TERM_COLOR": "never"},
+  "step": [
+    {
+      "name": "checks",
+      "stage": "checks",
+      "run": "hgl-ai checks change && hgl-ai checks units",
+      "time": "5m"
+    },
+    {"name": "fmt", "stage": "format", "run": "cargo fmt --check", "needs": ["tool:cargo"]},
+    {
+      "name": "clippy",
+      "stage": "lint",
+      "run": "cargo clippy --all-targets --locked -- -D warnings",
+      "parser": "cargo",
+      "needs": ["tool:cargo"],
+      "time": "30m"
+    },
+    {
+      "name": "compile",
+      "stage": "compile",
+      "run": "cargo build --release --locked --tests --message-format=json",
+      "parser": "cargo",
+      "memcap_gb": 48,
+      "needs": ["tool:cargo", "step:clippy"]
+    },
+    {
+      "name": "compile-musl",
+      "stage": "compile",
+      "platforms": ["linux-x86_64"],
+      "target": "x86_64-unknown-linux-musl",
+      "run": "cargo build --release --locked --target x86_64-unknown-linux-musl"
+    },
+    {
+      "name": "pack",
+      "stage": "pack",
+      "run": {"default": "sh pack.sh", "windows-x86_64": "pwsh pack.ps1"},
+      "artifacts": [
+        {"path": "target/release/hgl-ai-builder", "to": "bin/"},
+        {"path": "$HGL_AI_BUILD_DIR/tests", "to": "tests/"},
+        {"path": "unit.toml", "to": "unit.toml"},
+        {"path": "tests.toml", "to": "tests.toml"}
+      ]
+    }
+  ],
+  "left_out": [
+    {
+      "what": "platform",
+      "platform": "linux-arm64",
+      "by": "owner",
+      "on": "2026-12-18",
+      "why": "no builder of linux-arm64 yet"
+    },
+    {
+      "what": "target",
+      "platform": "macos-arm64",
+      "target": "aarch64-apple-darwin",
+      "by": "owner",
+      "on": "2026-12-18",
+      "why": "the plain build is the release target"
+    }
+  ]
+}

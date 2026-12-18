@@ -1,0 +1,32 @@
+{
+  "id": "20261218-181500-6e7f80",
+  "status": "failed",
+  "kind": "custom",
+  "build": "20261218-163402-3fa9c1",
+  "tests": ["integration::again_after_restart"],
+  "times": 20,
+  "kept": true,
+  "asker": {"message": "01JFHF0A1S2D3F4G5H6J7K8L9Z", "sender": "bridge-host1", "seat": "w4"},
+  "steps": [
+    {
+      "name": "integration",
+      "tier": "custom",
+      "status": "fail",
+      "attempt": 7,
+      "exit": 101,
+      "tests": {
+        "passed": 0,
+        "failed": 1,
+        "skipped": 0,
+        "failures": [
+          {
+            "name": "again_after_restart",
+            "message": "the run was answered twice",
+            "start": 5120,
+            "end": 6004
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "description": "evt.builder.not_run: a build that was asked for and could not run, or that `end` or a restart ended as not run (builder card, builder 8). No result and no note follow; `req.builder.again` runs it for the same commit or tree, purpose and asker. The body; the envelope's `about` names the change. From v2's `not-run` event and `NotRunCause`.",
+  "type": "object",
+  "properties": {
+    "build": {
+      "description": "The build that was not run: the key of `doc.builder.build.<id>`.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "reason": {
+      "description": "Why, for a person: one line.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "cause": {
+      "description": "Why, for a rule. Known values: `ended` (the `end` way), `restart` (the builder restarted under it), `tree-taken` (a turn has the role's tree), `no-builder` (no builder of the platform or host asked), `no-artifact` (an artifact that a custom or release build needs is not held), `merge` (the head does not merge onto `main`), `invalid-request`, `late`, `host` (a tool or a resource of the host is missing). A reader treats a value it does not know as `host`.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,39}$"
+    },
+    "purpose": {"enum": ["iterate", "ready", "gate", "custom", "release", "artifact"]},
+    "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+    "platform": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"},
+    "host": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
+    "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "main": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "tree": {"type": "string", "minLength": 1, "maxLength": 200},
+    "replaces": {
+      "description": "Set where the build not run was a `fresh` one: the build whose work it was to replace.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "asker": {
+      "type": "object",
+      "properties": {
+        "message": {"type": "string", "minLength": 1, "maxLength": 160},
+        "sender": {"type": "string", "minLength": 1, "maxLength": 63},
+        "seat": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"}
+      },
+      "required": ["message", "sender"]
+    }
+  },
+  "required": ["build", "reason", "purpose", "unit"]
+}

@@ -1,0 +1,45 @@
+{
+  "id": "20261218-172233-9c04ee",
+  "status": "passed",
+  "kind": "release",
+  "build": "20261218-163402-3fa9c1",
+  "unit": "builder",
+  "platform": "linux-x86_64",
+  "host": "test-a",
+  "recipe": {"sha256": "7dffbfacaf1765f2df3440056aeeffa686f3f635caa7278dbdd3451500d5dbbf"},
+  "asker": {"message": "01JFH3J0V5T6R7E8W9Q0A1S2D3", "sender": "lander"},
+  "replaced": {
+    "by": "20261218-190000-1f2e3d",
+    "override": "01JFHJ0A1S2D3F4G5H6J7K8L9Y",
+    "time": "2026-12-18T19:00:00Z"
+  },
+  "started_at": "2026-12-18T17:22:33Z",
+  "ended_at": "2026-12-18T17:24:19Z",
+  "wall_ms": 106000,
+  "log_bytes": 220114,
+  "steps": [
+    {
+      "name": "unit",
+      "tier": "unit",
+      "status": "pass",
+      "wall_ms": 8000,
+      "tests": {"passed": 412, "failed": 0, "skipped": 0}
+    },
+    {
+      "name": "contract",
+      "tier": "contract",
+      "status": "pass",
+      "wall_ms": 3000,
+      "tests": {"passed": 61, "failed": 0, "skipped": 0}
+    },
+    {
+      "name": "integration",
+      "tier": "integration",
+      "status": "pass",
+      "wall_ms": 95000,
+      "peak_bytes": 1073741824,
+      "cap_bytes": 8589934592,
+      "tests": {"passed": 23, "failed": 0, "skipped": 0}
+    }
+  ]
+}

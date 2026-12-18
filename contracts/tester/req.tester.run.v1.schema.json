@@ -1,0 +1,67 @@
+{
+  "description": "req.tester.run: test what was built (tester card). Release tests after a build need no request: the tester takes them from `evt.builder.built`. This asks for a custom run (a role: named tests of the build's release recipe, or its own tests that a custom build packed, each run `times` times) or a rehearsal (deploy: the release set under deploy's `rehearsal.toml`). The reply is accepted with the value `{\"run\": \"<id>\"}`, or refused with the reason. A rehearsal is run for each request and never answered from earlier work.",
+  "type": "object",
+  "properties": {
+    "kind": {"enum": ["custom", "rehearsal"]},
+    "build": {
+      "description": "A custom run: the build whose artifacts carry the tests.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "tests": {
+      "description": "A custom run: the tests, by name in the artifact or in its `tests.toml`.",
+      "type": "array",
+      "items": {"type": "string", "minLength": 1, "maxLength": 200}
+    },
+    "times": {
+      "description": "How many times each test is run; 1 where absent.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    },
+    "set": {
+      "description": "A rehearsal: the release set, each unit at its version by the builds that made its artifacts, one for each platform, and the build of deploy whose artifact carried the rehearsal's recipe.",
+      "type": "object",
+      "properties": {
+        "units": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+              "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+              "builds": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "platform": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"},
+                    "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+                  },
+                  "required": ["platform", "build"]
+                }
+              }
+            },
+            "required": ["unit", "version", "builds"]
+          }
+        },
+        "deploy": {
+          "description": "The build of deploy that carried `rehearsal.toml`.",
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+        }
+      },
+      "required": ["units", "deploy"]
+    },
+    "seat": {
+      "description": "For a role's run: the seat that asked, which the bridge sets. The `test` note goes there.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+    }
+  },
+  "required": ["kind"],
+  "oneOf": [
+    {"properties": {"kind": {"const": "custom"}}, "required": ["build", "tests"]},
+    {"properties": {"kind": {"const": "rehearsal"}}, "required": ["set"]}
+  ]
+}

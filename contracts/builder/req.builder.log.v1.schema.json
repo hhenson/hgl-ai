@@ -1,0 +1,20 @@
+{
+  "description": "req.builder.log: a byte range of a build's log (builder card). The reply is the value `{\"from\": N, \"bytes\": \"<base64>\", \"size\": N, \"ended\": true|false}`: the bytes from `from`, at most `length` of them, base64; the log's size so far; and whether the log is complete. A range past the end gives no bytes. Refused where the builder holds no log of that build.",
+  "type": "object",
+  "properties": {
+    "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+    "step": {
+      "description": "One step's log; the whole build's where absent.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
+    },
+    "from": {"description": "The first byte.", "type": "integer", "minimum": 0},
+    "length": {
+      "description": "At most this many bytes; 65536 where absent. Bounded so that the reply fits one hub message.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 524288
+    }
+  },
+  "required": ["build", "from"]
+}

@@ -1,0 +1,13 @@
+{
+  "description": "req.builder.again: run again a build that was not run, or one whose work a `fresh` build replaced (builder card). It runs for the same commit or tree, the same purpose and the same asker as the first, and ends as any build does. The reply is accepted with the value `{\"build\": \"<id>\"}`, the build that now answers, or refused with the reason (the build has a result whose work stands).",
+  "type": "object",
+  "properties": {
+    "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+    "reason": {
+      "description": "Why it is asked again, for the record.",
+      "type": "string",
+      "maxLength": 512
+    }
+  },
+  "required": ["build"]
+}

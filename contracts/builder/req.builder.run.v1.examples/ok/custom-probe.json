@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "01JFH8B1N2M3K4J5H6G7F8D9S0",
+    "kind": "req.builder.run",
+    "v": 1,
+    "time": "2026-12-18T18:10:00Z",
+    "sender": "bridge-host1",
+    "seat": "r2",
+    "role": "reviewer",
+    "about": {"repo": "hgl-ai", "issue": 2406, "pr": 2421},
+    "until": "2026-12-18T18:11:00Z",
+    "reply": "reply.bridge-host1.01JFH8B1N2M3K4J5H6G7F8D9S0"
+  },
+  "body": {
+    "purpose": "custom",
+    "unit": "builder",
+    "for": "20261218-163402-3fa9c1",
+    "commit": "ccbf88defa6735783eca30df2ca7b5c14d2f6401",
+    "test": {"what": "named", "tests": ["tests/probe-recipe.sh"], "times": 5}
+  }
+}

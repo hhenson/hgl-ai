@@ -1,0 +1,5 @@
+{
+  "unit": "builder",
+  "step": [{"name": "compile", "stage": "compile", "run": "cargo build --locked"}],
+  "left_out": [{"what": "platform", "platform": "linux-arm64", "by": "owner", "on": "2026-12-18"}]
+}

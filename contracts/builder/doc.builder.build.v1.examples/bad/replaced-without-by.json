@@ -1,0 +1,8 @@
+{
+  "id": "20261218-163402-3fa9c1",
+  "status": "built",
+  "purpose": "gate",
+  "unit": "builder",
+  "platform": "linux-x86_64",
+  "replaced": {"override": "01JFH5K0P9O8I7U6Y5T4R3E2W1"}
+}

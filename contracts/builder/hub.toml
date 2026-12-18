@@ -1,0 +1,24 @@
+# The builder on the hub (contracts/README.md, "Rights follow the names"; page 3,
+# "Who may ask what"). It publishes evt.builder.> and writes doc.builder.>.
+# `bridge` is every bridge's identity: the hub cannot tell one role from another,
+# so the bridge checks that the role of its seat may send the request.
+
+unit = "builder"
+identity = "builder"
+
+[requests]
+run = ["bridge", "lander", "release", "operator"]
+again = ["coordinator", "deploy", "bridge", "operator"]
+log = ["bridge", "operator"]
+health = ["deploy", "operator"]
+override = ["operator"]
+
+# Exceptions to the rights that follow the names.
+[exceptions]
+# The `build` note: the summary of a build, to the seat that asked.
+notes = ["build"]
+
+# A build's artifacts, kept by build (file.builder.artifact.v1): object
+# `<build>/<path>` of this object store. The builder writes it; these read it.
+[exceptions.objects.obj_builder]
+readers = ["tester", "deploy", "release"]

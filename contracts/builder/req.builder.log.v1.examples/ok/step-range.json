@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "01JFHA0Q9W8E7R6T5Y4U3I2O1P",
+    "kind": "req.builder.log",
+    "v": 1,
+    "time": "2026-12-18T18:20:00Z",
+    "sender": "bridge-host2",
+    "until": "2026-12-18T18:21:00Z",
+    "reply": "reply.bridge-host2.01JFHA0Q9W8E7R6T5Y4U3I2O1P"
+  },
+  "body": {"build": "20261218-170511-b07e42", "step": "clippy", "from": 0, "length": 65536}
+}

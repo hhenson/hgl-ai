@@ -1,0 +1,170 @@
+{
+  "description": "`units/<unit>/recipe.toml`, the unit's build recipe, read as JSON (builder card; page 5). Its steps are checks, format, lint, compile and pack; \"it built\" means that each that was not skipped passed. It records each platform, release target and package that the unit leaves out, with who decided, when and why. The builder takes it from `main` when the unit lands. From v2's `Recipe` (`crates/build-client/src/recipe.rs`), less what selects steps by path or trigger: a unit is built whole.",
+  "type": "object",
+  "properties": {
+    "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+    "env": {"description": "Environment of every step.", "type": "object"},
+    "step": {
+      "description": "The steps, in the order they are run.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+          "stage": {
+            "description": "Which of the five kinds of step it is.",
+            "enum": ["checks", "format", "lint", "compile", "pack"]
+          },
+          "run": {
+            "description": "The command: one for every platform, or a table of platform to command, with `default` for the others.",
+            "oneOf": [{"type": "string", "minLength": 1}, {"type": "object"}]
+          },
+          "cwd": {
+            "description": "Relative to the unit's directory; `.` where absent.",
+            "type": "string",
+            "minLength": 1
+          },
+          "env": {"type": "object"},
+          "platforms": {
+            "description": "The platforms it runs on; all of the recipe's where absent.",
+            "type": "array",
+            "items": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"}
+          },
+          "target": {
+            "description": "The compiler target it builds, where it is not the host's: a release target (`x86_64-unknown-linux-musl`).",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+          },
+          "package": {
+            "description": "A pack step of the release unit: the package of the release list that it makes.",
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
+          },
+          "time": {
+            "description": "The hard time limit; `60m` where absent.",
+            "type": "string",
+            "pattern": "^([0-9]+[hms])+$"
+          },
+          "memcap_gb": {
+            "description": "The memory cap; 32 where absent.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "memory_per_job_mib": {"type": "integer", "minimum": 1},
+          "job_budget_mib": {"type": "integer", "minimum": 1},
+          "parallel_safe": {"type": "boolean"},
+          "cargo_group": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"},
+          "cxx_cache": {
+            "type": "object",
+            "properties": {
+              "source": {"type": "string"},
+              "mode": {"type": "string"},
+              "direct": {"type": "boolean"}
+            },
+            "required": ["source", "mode"]
+          },
+          "address_limit": {"type": "boolean"},
+          "macos_debug": {"type": "boolean"},
+          "parser": {
+            "enum": [
+              "cargo",
+              "gcc",
+              "clang",
+              "msvc",
+              "ctest",
+              "catch2",
+              "junit",
+              "hgl-test",
+              "lines"
+            ]
+          },
+          "patterns": {
+            "type": "object",
+            "properties": {
+              "error": {"type": "array", "items": {"type": "string"}},
+              "warning": {"type": "array", "items": {"type": "string"}}
+            }
+          },
+          "needs": {
+            "description": "What it needs before it starts: `sdk:`, `tool:`, `step:` (or a bare name), `source:` or `git:`.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^((sdk|tool|step|source|git):)?[A-Za-z0-9_.+-]+$"
+            }
+          },
+          "artifacts": {
+            "description": "A pack step: what goes into the build's artifact. `path` is relative to `cwd` (or `$HGL_AI_BUILD_DIR/...`); `to` is its place in the artifact ([file.builder.artifact.v1](file.builder.artifact.v1.schema.json)).",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {"type": "string", "minLength": 1, "maxLength": 1024},
+                "to": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_+-][A-Za-z0-9._+-]*(/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)*/?$"
+                }
+              },
+              "required": ["path", "to"]
+            }
+          }
+        },
+        "required": ["name", "stage", "run"]
+      }
+    },
+    "source": {
+      "description": "Pinned archives that steps read offline (v2 `[[source]]`).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"},
+          "url": {"type": "string", "pattern": "^https://[!-~]+$", "maxLength": 2048},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        },
+        "required": ["name", "url", "sha256"]
+      }
+    },
+    "git": {
+      "description": "Pinned fleet repositories (v2 `[[git]]`).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"},
+          "repo": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$"},
+          "rev": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+          "cargo": {"type": "boolean"}
+        },
+        "required": ["name", "repo", "rev"]
+      }
+    },
+    "left_out": {
+      "description": "What the unit leaves out, each with who decided, when and why. It counts only where the recipe on current `main` has it too, and, for a platform of the gate, the root-owned landing settings leave it out.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "what": {"enum": ["platform", "target", "package"]},
+          "platform": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"},
+          "target": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,80}$"},
+          "package": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+          "by": {"description": "Who decided.", "type": "string", "minLength": 1, "maxLength": 200},
+          "on": {
+            "description": "When: a date, `YYYY-MM-DD`.",
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+          },
+          "why": {"type": "string", "minLength": 1, "maxLength": 2048}
+        },
+        "required": ["what", "by", "on", "why"],
+        "oneOf": [
+          {"properties": {"what": {"const": "platform"}}, "required": ["platform"]},
+          {"properties": {"what": {"const": "target"}}, "required": ["platform", "target"]},
+          {"properties": {"what": {"const": "package"}}, "required": ["package"]}
+        ]
+      }
+    }
+  },
+  "required": ["unit", "step"]
+}

@@ -1,0 +1,34 @@
+{
+  "description": "evt.tester.not_run: a run that could not run, or that `end` or a restart ended as not run (tester card). No verdict and no note follow; `req.tester.again` runs it for the same build, tests and asker. The body; the envelope's `about` names the change. From v2's `not-run` event.",
+  "type": "object",
+  "properties": {
+    "run": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+    "reason": {
+      "description": "Why, for a person: one line.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "cause": {
+      "description": "Why, for a rule. Known values: `ended`, `restart`, `no-tester` (no instance runs that platform and has what the recipe asks for), `no-artifact` (an artifact named cannot be fetched), `invalid-request`, `late`, `host`. A reader treats a value it does not know as `host`.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,39}$"
+    },
+    "kind": {"enum": ["release", "rehearsal", "custom"]},
+    "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+    "purpose": {"enum": ["iterate", "ready", "gate", "custom", "release", "artifact"]},
+    "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+    "platform": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"},
+    "replaces": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+    "asker": {
+      "type": "object",
+      "properties": {
+        "message": {"type": "string", "minLength": 1, "maxLength": 160},
+        "sender": {"type": "string", "minLength": 1, "maxLength": 63},
+        "seat": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"}
+      },
+      "required": ["message", "sender"]
+    }
+  },
+  "required": ["run", "reason", "kind"]
+}

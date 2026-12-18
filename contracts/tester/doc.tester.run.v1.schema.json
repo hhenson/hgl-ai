@@ -1,0 +1,176 @@
+{
+  "description": "doc.tester.run.<id>: the record of one test run, keyed by its id, written only by the tester. The lander, deploy and the release unit read it in the step in which they act: where `replaced` is set, every verdict that states this run's work counts for nothing. From v2's `RunRecord` and the test parts of `Summary` (`Tests`, `TestFailure`).",
+  "type": "object",
+  "properties": {
+    "id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+    "status": {
+      "description": "`passed`, `failed` and `not_run` are final. A custom run's `passed` or `failed` is a summary, not a verdict.",
+      "enum": ["queued", "running", "passed", "failed", "not_run"]
+    },
+    "kind": {"enum": ["release", "rehearsal", "custom"]},
+    "build": {
+      "description": "A release or custom run: the build whose artifacts it runs on.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "set": {
+      "description": "A rehearsal: the release set, each unit at its version by the builds that made its artifacts, one for each platform, and the build of deploy whose artifact carried the rehearsal's recipe.",
+      "type": "object",
+      "properties": {
+        "units": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+              "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+              "builds": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "platform": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"},
+                    "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+                  },
+                  "required": ["platform", "build"]
+                }
+              }
+            },
+            "required": ["unit", "version", "builds"]
+          }
+        },
+        "deploy": {
+          "description": "The build of deploy that carried `rehearsal.toml`.",
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+        }
+      },
+      "required": ["units", "deploy"]
+    },
+    "tests": {
+      "description": "A custom run: the tests named.",
+      "type": "array",
+      "items": {"type": "string", "minLength": 1, "maxLength": 200}
+    },
+    "times": {"type": "integer", "minimum": 1, "maximum": 1000},
+    "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+    "platform": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"},
+    "host": {
+      "description": "The tester instance that has the run.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+    },
+    "recipe": {
+      "type": "object",
+      "properties": {"sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+      "required": ["sha256"]
+    },
+    "asker": {
+      "type": "object",
+      "properties": {
+        "message": {"type": "string", "minLength": 1, "maxLength": 160},
+        "sender": {"type": "string", "minLength": 1, "maxLength": 63},
+        "seat": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"}
+      },
+      "required": ["message", "sender"]
+    },
+    "work": {
+      "description": "Where this run states the work of another, the run that did it.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "replaces": {
+      "description": "A `fresh` run: the run whose work it replaces.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "replaced": {
+      "description": "Set by the tester's first write for a `fresh` override, on the record of the run that did the earlier work. Never cleared.",
+      "type": "object",
+      "properties": {
+        "by": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+        "override": {"type": "string", "minLength": 1, "maxLength": 160},
+        "time": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        }
+      },
+      "required": ["by"]
+    },
+    "ended": {
+      "description": "Set when the `end` way, or a restart of the tester, ended the run as not run.",
+      "type": "object",
+      "properties": {
+        "by": {"enum": ["override", "restart"]},
+        "override": {"type": "string", "minLength": 1, "maxLength": 160}
+      },
+      "required": ["by"]
+    },
+    "kept": {
+      "description": "A failed run whose artifacts and log are kept while a debug of it is asked.",
+      "type": "boolean"
+    },
+    "reason": {"type": "string", "maxLength": 512},
+    "cause": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+    "queued_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "started_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "ended_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "wall_ms": {"type": "integer", "minimum": 0},
+    "log_bytes": {"type": "integer", "minimum": 0},
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+          "tier": {"enum": ["unit", "contract", "integration", "rehearsal", "custom"]},
+          "status": {"enum": ["running", "pass", "fail", "skipped", "not_run", "stopped"]},
+          "attempt": {
+            "description": "A custom run asked for more than once: which time this is.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "exit": {"type": "integer"},
+          "reason": {"type": "string", "maxLength": 512},
+          "wall_ms": {"type": "integer", "minimum": 0},
+          "peak_bytes": {"type": "integer", "minimum": 0},
+          "cap_bytes": {"type": "integer", "minimum": 0},
+          "limit": {"enum": ["time", "memory"]},
+          "log_bytes": {"type": "integer", "minimum": 0},
+          "tests": {
+            "type": "object",
+            "properties": {
+              "passed": {"type": "integer", "minimum": 0},
+              "failed": {"type": "integer", "minimum": 0},
+              "skipped": {"type": "integer", "minimum": 0},
+              "failures": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 500},
+                    "message": {"type": "string", "maxLength": 2048},
+                    "start": {"type": "integer", "minimum": 0},
+                    "end": {"type": "integer", "minimum": 0}
+                  },
+                  "required": ["name"]
+                }
+              }
+            }
+          }
+        },
+        "required": ["name", "status"]
+      }
+    }
+  },
+  "required": ["id", "status", "kind"]
+}

@@ -1,0 +1,4 @@
+{
+  "unit": "builder",
+  "step": [{"name": "unit", "tier": "unit", "run": "tests/unit", "cwd": "../src"}]
+}

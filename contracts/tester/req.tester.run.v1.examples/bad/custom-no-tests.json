@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "01JFHF0A1S2D3F4G5H6J7K8L9Y",
+    "kind": "req.tester.run",
+    "v": 1,
+    "time": "2026-12-18T18:40:00Z",
+    "sender": "bridge-host1",
+    "until": "2026-12-18T18:41:00Z",
+    "reply": "reply.bridge-host1.01JFHF0A1S2D3F4G5H6J7K8L9Y"
+  },
+  "body": {"kind": "custom", "build": "20261218-163402-3fa9c1"}
+}

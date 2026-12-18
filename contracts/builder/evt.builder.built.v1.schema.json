@@ -1,0 +1,139 @@
+{
+  "description": "evt.builder.built: a build that ran has ended, built or failed (builder card). The body; the envelope's `about` names the repository, the task or pull request and the head. From v2's `Summary` and the `verdict` event of a build.",
+  "type": "object",
+  "properties": {
+    "build": {
+      "description": "This build: the one asked for, and the key of `doc.builder.build.<id>`.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "result": {
+      "description": "`built`: every step of the recipe that was not skipped passed. `failed`: a step failed.",
+      "enum": ["built", "failed"]
+    },
+    "purpose": {
+      "description": "What the build was asked for. Only `gate` counts for a landing; `ready` counts for Ready; `iterate` and `custom` count for no change.",
+      "enum": ["iterate", "ready", "gate", "custom", "release", "artifact"]
+    },
+    "unit": {
+      "description": "The unit that was built.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,39}$"
+    },
+    "platform": {
+      "description": "The platform built on: an operating system and a processor, as `unit.toml` names it (`linux-x86_64`, `macos-arm64`).",
+      "type": "string",
+      "pattern": "^[a-z0-9]+-[a-z0-9_]+$"
+    },
+    "host": {
+      "description": "The builder that ran the build that did the work.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+    },
+    "commit": {
+      "description": "What was built. For a gate, the head that was merged onto `main`. For a release or an artifact, the commit of `main`. For a `ready` build, the pushed head. For a build of a role's tree as it stood, the commit that **tree** recorded of it.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "main": {
+      "description": "The commit of `main` that `commit` was merged onto. Required for a gate.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "tree": {
+      "description": "For a build of a role's tree as it stood: the tree, as **tree** names it.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "recipe": {
+      "description": "The build recipe the builder used: `units/<unit>/recipe.toml` as it stands at `commit` of `main`, the one the builder last took.",
+      "type": "object",
+      "properties": {
+        "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "required": ["commit"]
+    },
+    "work": {
+      "description": "The build whose work this result states: `build` itself where it ran, or the earlier build whose work it used again. Readers that act on a result read `doc.builder.build.<work>` first.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "replaces": {
+      "description": "Set on the result of a `fresh` build: the build whose work it replaces.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "skipped": {
+      "description": "Steps that were not run: `recorded`, a step that the recipe on that `main` records as left out; `without`, the one step that the `without` override left out. A result with a `without` step is marked and is no proof.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "step": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+          "cause": {"enum": ["recorded", "without"]}
+        },
+        "required": ["step", "cause"]
+      }
+    },
+    "version": {
+      "description": "For an artifact or a release build: the unit's version, the commit of `main` that last changed it.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "packed": {
+      "description": "For the release unit: each unit's artifact that it packed, by the build that made it.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+          "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+          "platform": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"},
+          "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+        },
+        "required": ["unit", "build"]
+      }
+    },
+    "test": {
+      "description": "What is to be tested now that the code has built; absent where nothing is. `release`: the unit's `tests.toml`, whole (after a ready, gate, release or artifact build). `named`: the tests the role named, `times` times each.",
+      "type": "object",
+      "properties": {
+        "what": {"enum": ["release", "named"]},
+        "tests": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 200}},
+        "times": {"type": "integer", "minimum": 1, "maximum": 1000}
+      },
+      "required": ["what"]
+    },
+    "asker": {
+      "description": "Who asked: the id of the request (or, for an artifact build, of the `evt.lander.landed` event), its sender, and for a role the seat. The builder's or the tester's note goes to that seat.",
+      "type": "object",
+      "properties": {
+        "message": {"type": "string", "minLength": 1, "maxLength": 160},
+        "sender": {"type": "string", "minLength": 1, "maxLength": 63},
+        "seat": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"}
+      },
+      "required": ["message", "sender"]
+    },
+    "steps": {
+      "description": "Each step as it ended, in recipe order. The record has the detail.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+          "status": {"enum": ["pass", "fail", "skipped", "not_run", "stopped"]},
+          "wall_ms": {"type": "integer", "minimum": 0}
+        },
+        "required": ["name", "status"]
+      }
+    },
+    "wall_ms": {"type": "integer", "minimum": 0}
+  },
+  "required": ["build", "result", "purpose", "unit", "platform", "commit", "work"],
+  "oneOf": [
+    {"properties": {"purpose": {"const": "gate"}}, "required": ["main"]},
+    {"properties": {"purpose": {"enum": ["iterate", "ready", "custom", "release", "artifact"]}}}
+  ]
+}

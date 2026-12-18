@@ -1,0 +1,20 @@
+{
+  "description": "req.tester.log: a byte range of a run's log (tester card). The reply is the value `{\"from\": N, \"bytes\": \"<base64>\", \"size\": N, \"ended\": true|false}`, as for `req.builder.log`. Refused where the tester holds no log of that run.",
+  "type": "object",
+  "properties": {
+    "run": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+    "step": {
+      "description": "One step's log; the whole run's where absent.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
+    },
+    "from": {"type": "integer", "minimum": 0},
+    "length": {
+      "description": "At most this many bytes; 65536 where absent.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 524288
+    }
+  },
+  "required": ["run", "from"]
+}

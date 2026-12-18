@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "01JFH6Q1W2E3R4T5Y6U7I8O9P2",
+    "kind": "evt.builder.not_run",
+    "v": 1,
+    "time": "2026-12-18T17:30:00Z",
+    "sender": "builder",
+    "about": {"repo": "hgl-ai"}
+  },
+  "body": {
+    "build": "20261218-172959-0C1D2E",
+    "reason": "no builder of linux-arm64",
+    "purpose": "gate",
+    "unit": "builder"
+  }
+}

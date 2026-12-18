@@ -1,0 +1,119 @@
+{
+  "description": "evt.tester.verdict: release tests of one build, or the rehearsal of one release set, passed or failed (tester card). Custom runs give no verdict. The body; the envelope's `about` names the change. A verdict counts only with the build that it tested, and only while the work under both stands: readers read `doc.tester.run.<work>` and `doc.builder.build.<build>`. From v2's `VerdictValue` and the `verdict` event.",
+  "type": "object",
+  "properties": {
+    "run": {
+      "description": "This run: the key of `doc.tester.run.<id>`.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "verdict": {"enum": ["passed", "failed"]},
+    "kind": {
+      "description": "`release`: a unit's `tests.toml`, whole, on one build's artifacts. `rehearsal`: deploy's `rehearsal.toml` on a release set.",
+      "enum": ["release", "rehearsal"]
+    },
+    "work": {
+      "description": "The run whose work this verdict states: `run` itself where it ran, or the earlier run of the same artifacts under the same recipe. A rehearsal always states its own.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "replaces": {
+      "description": "The verdict of a `fresh` run: the run whose work it replaces.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "build": {
+      "description": "A release run: the build whose artifacts were tested. Through it, the commit, `main`, the build recipe and the platform.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "purpose": {
+      "description": "A release run: the purpose of the build tested, copied from `evt.builder.built`. Release tests of a `ready` build count for Ready and for no gate.",
+      "enum": ["ready", "gate", "release", "artifact"]
+    },
+    "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+    "platform": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"},
+    "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "main": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "set": {
+      "description": "A rehearsal: the release set, each unit at its version by the builds that made its artifacts, one for each platform, and the build of deploy whose artifact carried the rehearsal's recipe.",
+      "type": "object",
+      "properties": {
+        "units": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+              "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+              "builds": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "platform": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"},
+                    "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+                  },
+                  "required": ["platform", "build"]
+                }
+              }
+            },
+            "required": ["unit", "version", "builds"]
+          }
+        },
+        "deploy": {
+          "description": "The build of deploy that carried `rehearsal.toml`.",
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+        }
+      },
+      "required": ["units", "deploy"]
+    },
+    "recipe": {
+      "description": "The test recipe: SHA-256 of the `tests.toml` (or `rehearsal.toml`) in the artifact it was taken from.",
+      "type": "object",
+      "properties": {"sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+      "required": ["sha256"]
+    },
+    "asker": {
+      "description": "Who the run is for: the asker of the build tested, or of the rehearsal.",
+      "type": "object",
+      "properties": {
+        "message": {"type": "string", "minLength": 1, "maxLength": 160},
+        "sender": {"type": "string", "minLength": 1, "maxLength": 63},
+        "seat": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"}
+      },
+      "required": ["message", "sender"]
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+          "status": {"enum": ["pass", "fail", "skipped", "not_run", "stopped"]},
+          "wall_ms": {"type": "integer", "minimum": 0}
+        },
+        "required": ["name", "status"]
+      }
+    },
+    "failures": {
+      "description": "The failing tests, bounded.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "step": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+          "name": {"type": "string", "minLength": 1, "maxLength": 500}
+        },
+        "required": ["step", "name"]
+      }
+    },
+    "wall_ms": {"type": "integer", "minimum": 0}
+  },
+  "required": ["run", "verdict", "kind", "work"],
+  "oneOf": [
+    {"properties": {"kind": {"const": "release"}}, "required": ["build"]},
+    {"properties": {"kind": {"const": "rehearsal"}}, "required": ["set"]}
+  ]
+}

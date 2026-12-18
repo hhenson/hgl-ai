@@ -1,0 +1,33 @@
+{
+  "unit": "builder",
+  "env": {"RUST_BACKTRACE": "1"},
+  "step": [
+    {
+      "name": "unit",
+      "tier": "unit",
+      "run": "tests/unit-7c1e2a --format=json",
+      "parser": "cargo",
+      "time": "10m"
+    },
+    {
+      "name": "contract",
+      "tier": "contract",
+      "run": "tests/contract-7c1e2a --format=json",
+      "parser": "cargo",
+      "needs": ["step:unit"]
+    },
+    {
+      "name": "integration",
+      "tier": "integration",
+      "run": {
+        "default": "tests/integration-5d0b11 --format=json",
+        "windows-x86_64": "tests/integration-5d0b11.exe --format=json"
+      },
+      "parser": "cargo",
+      "needs": ["tool:nats-server", "tool:git", "step:contract"],
+      "memcap_gb": 8,
+      "time": "20m",
+      "tests": ["again_after_restart", "end_frees_the_tree"]
+    }
+  ]
+}

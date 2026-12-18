@@ -1,0 +1,33 @@
+{
+  "unit": "release",
+  "step": [
+    {"name": "checks", "stage": "checks", "run": "hgl-ai checks units"},
+    {
+      "name": "archive",
+      "stage": "pack",
+      "package": "archive",
+      "run": "sh pack-archive.sh",
+      "artifacts": [{"path": "dist/hgl-ai.tar.gz", "to": "package/"}]
+    },
+    {
+      "name": "formula",
+      "stage": "pack",
+      "package": "homebrew",
+      "platforms": ["macos-arm64"],
+      "run": "sh pack-formula.sh",
+      "artifacts": [{"path": "dist/hgl-ai.rb", "to": "package/"}]
+    }
+  ],
+  "git": [
+    {"name": "tap", "repo": "homebrew-tap", "rev": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1"}
+  ],
+  "left_out": [
+    {
+      "what": "package",
+      "package": "windows-zip",
+      "by": "owner",
+      "on": "2026-12-18",
+      "why": "no Windows release yet"
+    }
+  ]
+}
