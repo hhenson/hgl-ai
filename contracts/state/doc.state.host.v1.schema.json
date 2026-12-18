@@ -1,0 +1,148 @@
+{
+  "type": "object",
+  "description": "doc.state.host.<host>: a host, folded from events: v2's HostRecord.",
+  "properties": {
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "A host label: v2's host rule."
+    },
+    "bridge": {
+      "type": "object",
+      "description": "The bridge of the host, as its evt.bridge.up said.",
+      "properties": {
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Its version."
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full 40-character commit."
+        },
+        "started": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        }
+      },
+      "required": [
+        "version"
+      ]
+    },
+    "boot": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "The host's boot, as its services' evt.<unit>.up name it."
+    },
+    "seats": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+        "description": "A seat name: v2's seat rule."
+      }
+    },
+    "units": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "unit": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "description": "A unit's name."
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "Its version."
+          },
+          "boot": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "The boot it published up in."
+          },
+          "up": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          }
+        },
+        "required": [
+          "unit",
+          "version"
+        ]
+      },
+      "description": "The services that published up on the host."
+    },
+    "drain": {
+      "type": "object",
+      "description": "The bridge's last answer to a restart hold (evt.bridge.drain).",
+      "properties": {
+        "hold": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "The restart hold's name."
+        },
+        "boot": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "The boot the answer was given in."
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "stopped",
+            "not-stopped"
+          ]
+        }
+      },
+      "required": [
+        "hold",
+        "state"
+      ]
+    },
+    "memcap_gb": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "v2's HostRecord memcap_gb."
+    },
+    "free_gb": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "v2's work_root_free_gb."
+    },
+    "folded": {
+      "type": "object",
+      "description": "The last event folded into this document: its place and its id.",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A place in the hub's stream: a number that only rises."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        }
+      },
+      "required": [
+        "place",
+        "id"
+      ]
+    }
+  },
+  "required": [
+    "host",
+    "folded"
+  ]
+}

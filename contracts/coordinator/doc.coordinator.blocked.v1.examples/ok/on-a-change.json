@@ -1,0 +1,15 @@
+{
+  "task": {
+    "repo": "hgl-ai",
+    "issue": 2391
+  },
+  "on": [
+    {
+      "repo": "hgl-ai",
+      "pr": 2410,
+      "why": "the state unit reads the contracts it adds"
+    }
+  ],
+  "since": "20261218T170000Z",
+  "decision": "dec-2391-block-1"
+}

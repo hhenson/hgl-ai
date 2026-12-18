@@ -1,0 +1,34 @@
+{
+  "args": [
+    "coordinator",
+    "why",
+    "hgl-ai#2391",
+    "--json"
+  ],
+  "result": {
+    "task": {
+      "repo": "hgl-ai",
+      "issue": 2391
+    },
+    "decisions": [
+      {
+        "id": "dec-2391-block-1",
+        "step": "block",
+        "reason": "waits on hgl-ai#2410",
+        "place": 88050,
+        "in_force": true
+      }
+    ],
+    "blocked": {
+      "on": [
+        {
+          "repo": "hgl-ai",
+          "pr": 2410
+        }
+      ],
+      "since": "20261218T170000Z",
+      "revision": 7
+    }
+  },
+  "exit": 2
+}

@@ -1,0 +1,155 @@
+{
+  "type": "object",
+  "description": "evt.forge.pr: a pull request on the forge changed.",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "number": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "An issue or pull request number."
+    },
+    "action": {
+      "type": "string",
+      "enum": [
+        "opened",
+        "edited",
+        "pushed",
+        "closed",
+        "reopened",
+        "merged",
+        "labelled"
+      ],
+      "description": "v2's PullRequest* facts; pushed is v2's synchronized, and carries the push."
+    },
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "The head after the change."
+    },
+    "before": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "For pushed: the head before."
+    },
+    "base": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "The branch it targets."
+    },
+    "branch": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Its head branch."
+    },
+    "draft": {
+      "type": "boolean"
+    },
+    "author": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+      "description": "A forge account, as the forge names it."
+    },
+    "task": {
+      "type": "object",
+      "description": "The task the pull request is for, where its body or branch names one.",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "An issue or pull request number."
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ]
+    },
+    "labels": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "description": "A label's name."
+      },
+      "description": "Every label after the change, sorted."
+    },
+    "risk": {
+      "type": "string",
+      "enum": [
+        "low",
+        "ordinary",
+        "sensitive"
+      ],
+      "description": "The risk tier its labels give."
+    },
+    "revision": {
+      "type": "object",
+      "description": "For edited.",
+      "properties": {
+        "updated_at": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "The forge's own time of the change, RFC 3339."
+        },
+        "fingerprint": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "v2's Revision fingerprint: SHA-256 of the changed fields; edit text is hashed."
+        }
+      },
+      "required": [
+        "updated_at",
+        "fingerprint"
+      ]
+    },
+    "merged": {
+      "type": "object",
+      "description": "For merged.",
+      "properties": {
+        "commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full 40-character commit."
+        },
+        "by_owner": {
+          "type": "boolean",
+          "description": "A merge by the owner's own hand, not the lander's."
+        },
+        "by": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "description": "A forge account, as the forge names it."
+        }
+      },
+      "required": [
+        "commit",
+        "by_owner"
+      ]
+    },
+    "closed_at": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40,
+      "description": "For closed: the forge's time, RFC 3339."
+    }
+  },
+  "required": [
+    "repo",
+    "number",
+    "action",
+    "head"
+  ]
+}

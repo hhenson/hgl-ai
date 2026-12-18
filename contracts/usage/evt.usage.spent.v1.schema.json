@@ -1,0 +1,78 @@
+{
+  "type": "object",
+  "description": "evt.usage.spent: an account's allowance is spent. v2's allowance-spent and QuotaRefusal.",
+  "properties": {
+    "account": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}\\.[0-9a-f]{12}$",
+      "description": "An account: the runtime and v2's 12-hex fingerprint of its own account id."
+    },
+    "runtime": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "An agent runtime, such as claude or codex."
+    },
+    "scope": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "window": {
+      "type": "string",
+      "pattern": "^([0-9]+[hm]|week)$"
+    },
+    "resets_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When it resets, where known."
+    },
+    "seat": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "v2's QuotaRefusal: the seat whose turn was refused."
+    },
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "A host label: v2's host rule."
+    },
+    "family": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "A model family: v2's family rule."
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the vendor refused."
+    },
+    "from": {
+      "type": "object",
+      "description": "The message that showed it spent.",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A place in the hub's stream: a number that only rises."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        }
+      },
+      "required": [
+        "place"
+      ]
+    }
+  },
+  "required": [
+    "account",
+    "runtime"
+  ]
+}

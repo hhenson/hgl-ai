@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "land-2410-2",
+    "kind": "req.lander.land",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "console",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.console.land-2410-2"
+  },
+  "body": {
+    "repo": "hgl-ai",
+    "pr": 2410,
+    "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+    "thread": "q-9c8d7e6f"
+  }
+}

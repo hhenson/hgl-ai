@@ -1,0 +1,320 @@
+{
+  "type": "object",
+  "description": "doc.state.pr.<repo>.<n>: a pull request, folded from events.",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "number": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "An issue or pull request number."
+    },
+    "task": {
+      "type": "object",
+      "description": "A task: its repository and issue.",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "An issue or pull request number."
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ]
+    },
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A full 40-character commit."
+    },
+    "base": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "The branch it targets."
+    },
+    "branch": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Its head branch."
+    },
+    "state": {
+      "type": "string",
+      "enum": [
+        "open",
+        "closed",
+        "merged"
+      ]
+    },
+    "draft": {
+      "type": "boolean"
+    },
+    "risk": {
+      "type": "string",
+      "enum": [
+        "low",
+        "ordinary",
+        "sensitive"
+      ],
+      "description": "The risk tier triage set."
+    },
+    "author": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "The seat that published Ready."
+    },
+    "ready": {
+      "type": "object",
+      "description": "The last Ready.",
+      "properties": {
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full 40-character commit."
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A place in the hub's stream: a number that only rises."
+        },
+        "override": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "head",
+        "seat"
+      ]
+    },
+    "receipts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "head": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "A full 40-character commit."
+          },
+          "seat": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          },
+          "family": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "description": "A model family: v2's family rule."
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "clean",
+              "findings"
+            ]
+          },
+          "place": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "A place in the hub's stream: a number that only rises."
+          }
+        },
+        "required": [
+          "head",
+          "seat",
+          "verdict"
+        ]
+      },
+      "description": "Review receipts, at each head."
+    },
+    "signoff": {
+      "type": "object",
+      "properties": {
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full 40-character commit."
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A place in the hub's stream: a number that only rises."
+        }
+      },
+      "required": [
+        "head",
+        "seat"
+      ]
+    },
+    "gate": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "platform": {
+            "type": "string",
+            "pattern": "^[a-z0-9]+-[a-z0-9_]+$",
+            "description": "A platform, such as linux-x86_64 or macos-arm64."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "pass",
+              "fail",
+              "missing",
+              "running"
+            ]
+          },
+          "build": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "description": "A build id."
+          },
+          "run": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "description": "A test run id."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "For missing: the builder's or the tester's reason."
+          }
+        },
+        "required": [
+          "platform",
+          "state"
+        ]
+      },
+      "description": "The gate for the head on the current main, by platform."
+    },
+    "landing": {
+      "type": "object",
+      "description": "As the lander's events say.",
+      "properties": {
+        "queued": {
+          "type": "boolean"
+        },
+        "under_way": {
+          "type": "boolean"
+        },
+        "refused": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "The last refusal, where the lander refused."
+        }
+      }
+    },
+    "merge": {
+      "type": "object",
+      "properties": {
+        "commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full 40-character commit."
+        },
+        "by": {
+          "type": "string",
+          "enum": [
+            "rules",
+            "override",
+            "owner"
+          ]
+        }
+      },
+      "required": [
+        "commit",
+        "by"
+      ]
+    },
+    "waits": {
+      "type": "object",
+      "description": "What a waiting item waits for (the card: each waiting item says what it waits for).",
+      "properties": {
+        "on": {
+          "type": "string",
+          "enum": [
+            "seat",
+            "review",
+            "signoff",
+            "build",
+            "test",
+            "gate",
+            "landing",
+            "owner",
+            "change",
+            "author",
+            "controller",
+            "hold",
+            "allowance"
+          ],
+          "description": "What the item waits for."
+        },
+        "detail": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "What exactly: a seat, a build id, a change, a thread."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        }
+      },
+      "required": [
+        "on",
+        "since"
+      ]
+    },
+    "folded": {
+      "type": "object",
+      "description": "The last event folded into this document: its place and its id.",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A place in the hub's stream: a number that only rises."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        }
+      },
+      "required": [
+        "place",
+        "id"
+      ]
+    }
+  },
+  "required": [
+    "repo",
+    "number",
+    "state",
+    "folded"
+  ]
+}

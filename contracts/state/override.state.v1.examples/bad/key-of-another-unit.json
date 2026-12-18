@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "ov-20261218-020",
+    "kind": "req.state.override",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "operator",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.operator.ov-20261218-020"
+  },
+  "body": {
+    "way": "rebuild",
+    "item": {
+      "key": "doc.rules"
+    },
+    "reason": "the picture missed a receipt",
+    "thread": "q-7a1b2c3d"
+  }
+}

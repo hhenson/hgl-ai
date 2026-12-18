@@ -1,0 +1,23 @@
+{
+  "repo": "hgl-ai",
+  "mark": "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f",
+  "asks": [
+    {
+      "pr": 2410,
+      "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+      "state": "gating",
+      "request": "land-2410-1",
+      "by": "coordinator",
+      "since": "20261218T200000Z"
+    },
+    {
+      "pr": 2376,
+      "head": "2e1f00112233445566778899aabbccddeeff0011",
+      "revision": 1,
+      "state": "waiting",
+      "request": "land-2376-4",
+      "by": "coordinator",
+      "since": "20261218T200500Z"
+    }
+  ]
+}

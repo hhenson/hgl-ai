@@ -1,0 +1,155 @@
+{
+  "type": "object",
+  "description": "file.lander.landing: the root-owned landing settings, read as JSON. The lander and the coordinator read it; only the owner writes it, with sudo. No agent can write the place it is read from.",
+  "properties": {
+    "tiers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "tier": {
+            "type": "string",
+            "enum": [
+              "low",
+              "ordinary",
+              "sensitive"
+            ]
+          },
+          "review": {
+            "type": "boolean",
+            "description": "Whether a clean receipt at the head, from a family other than the author's, is needed: v2's review_receipt."
+          },
+          "rounds": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Where set, how many clean rounds."
+          }
+        },
+        "required": [
+          "tier",
+          "review"
+        ]
+      },
+      "description": "What each risk tier needs."
+    },
+    "paths": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "A path pattern, as the recipe's."
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "low",
+              "ordinary",
+              "sensitive"
+            ]
+          }
+        },
+        "required": [
+          "pattern",
+          "tier"
+        ]
+      },
+      "description": "The tier that the paths a change touches raise it to."
+    },
+    "units": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+            "description": "A repository name: v2's check_repo."
+          },
+          "unit": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "description": "A unit's name."
+          },
+          "platforms": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9]+-[a-z0-9_]+$",
+              "description": "A platform, such as linux-x86_64 or macos-arm64."
+            },
+            "description": "The platforms of the unit's gate: v2's verdicts."
+          },
+          "left_out": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9]+-[a-z0-9_]+$",
+              "description": "A platform, such as linux-x86_64 or macos-arm64."
+            },
+            "description": "The platforms the settings leave out. One counts only where the unit's recipe records it too, on current main as well."
+          }
+        },
+        "required": [
+          "repo",
+          "unit",
+          "platforms"
+        ]
+      },
+      "description": "The platforms each unit's gate needs."
+    },
+    "repos": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+            "description": "A repository name: v2's check_repo."
+          },
+          "bar": {
+            "type": "string",
+            "enum": [
+              "architect",
+              "owner"
+            ],
+            "description": "The owner's bar: the architect's sign-off and a clean receipt, or the owner's own approval, at the head."
+          },
+          "platforms": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9]+-[a-z0-9_]+$",
+              "description": "A platform, such as linux-x86_64 or macos-arm64."
+            },
+            "description": "The gate's platforms for a change outside units/: v2's verdicts."
+          }
+        },
+        "required": [
+          "repo",
+          "bar"
+        ]
+      },
+      "description": "Per repository."
+    },
+    "overriders": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{0,62}$",
+        "description": "A hub identity, such as operator."
+      },
+      "description": "Who may override: the senders the lander obeys req.lander.override from."
+    }
+  },
+  "required": [
+    "tiers",
+    "units",
+    "repos",
+    "overriders"
+  ]
+}

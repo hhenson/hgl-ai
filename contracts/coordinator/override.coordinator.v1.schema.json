@@ -1,0 +1,156 @@
+{
+  "description": "override.coordinator: the body of req.coordinator.override for the ways on the coordinator's card. skip and unskip are every service's, in common's override.v1.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "way": {
+          "const": "step",
+          "description": "step TASK STEP (override a constraint)."
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "object",
+              "description": "A task: its repository and issue.",
+              "properties": {
+                "repo": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+                  "description": "A repository name: v2's check_repo."
+                },
+                "issue": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "An issue or pull request number."
+                }
+              },
+              "required": [
+                "repo",
+                "issue"
+              ]
+            },
+            "step": {
+              "type": "string",
+              "enum": [
+                "assign",
+                "review",
+                "signoff",
+                "sendback",
+                "land",
+                "landed",
+                "closed",
+                "pin",
+                "debug",
+                "write-tests",
+                "again",
+                "release",
+                "unblock",
+                "block",
+                "controller",
+                "wait"
+              ],
+              "description": "The step to take now."
+            },
+            "seat": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "The seat the step goes to."
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The head the step is for, where it acts on a change."
+            },
+            "over": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "--over SEAT: the first seat's bridge does not answer; another bridge takes the release over the turn its document shows."
+            }
+          },
+          "required": [
+            "task",
+            "step",
+            "seat"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "A reason: one line."
+        },
+        "thread": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "The thread of an owner's ruling."
+        }
+      },
+      "required": [
+        "way",
+        "item",
+        "reason"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "way": {
+          "const": "unblock",
+          "description": "unblock TASK (rewrite a record)."
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "object",
+              "description": "A task: its repository and issue.",
+              "properties": {
+                "repo": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+                  "description": "A repository name: v2's check_repo."
+                },
+                "issue": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "An issue or pull request number."
+                }
+              },
+              "required": [
+                "repo",
+                "issue"
+              ]
+            },
+            "at": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "--at REVISION: the revision of doc.coordinator.blocked that `hgl-ai coordinator why` showed."
+            }
+          },
+          "required": [
+            "task",
+            "at"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "A reason: one line."
+        },
+        "thread": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "The thread of an owner's ruling."
+        }
+      },
+      "required": [
+        "way",
+        "item",
+        "reason"
+      ]
+    }
+  ]
+}

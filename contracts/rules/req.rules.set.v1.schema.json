@@ -1,0 +1,45 @@
+{
+  "type": "object",
+  "description": "req.rules.set: one change to doc.rules. Either `key` with `value`, or `revert`. The reply carries the new revision, or the refusal with its reason: a typed value that fails its check, an asker the key does not allow, a moved revision.",
+  "properties": {
+    "key": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,31}(\\.[A-Za-z0-9][A-Za-z0-9_.=-]{0,99})?$",
+      "description": "A key of doc.rules: a section, or a section and the name of one entry of it, joined by a dot (`caps.hgl-ai`, `holds.reboot-build-1`, `text.tests`)."
+    },
+    "value": {
+      "description": "The new value, checked against doc.rules before it is written: for a section, the whole list; for an entry, the entry, whose name is the key's. null removes the key."
+    },
+    "revert": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Instead of key and value: the document as it stood at this revision becomes a new revision (`hgl-ai rules revert`)."
+    },
+    "at": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Where given, the revision the asker read: rules refuses where the document has moved."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "The asker's text. It is not the owner's words."
+    },
+    "by": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Who asked, as a person reads it: `owner`, `controller`, `deploy`."
+    },
+    "thread": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "description": "Where the change rests on an owner's ruling, its thread."
+    }
+  },
+  "required": [
+    "reason",
+    "by"
+  ]
+}

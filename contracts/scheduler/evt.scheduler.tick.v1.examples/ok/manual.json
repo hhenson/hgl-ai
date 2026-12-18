@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "tick-nightly-g1-77",
+    "kind": "evt.scheduler.tick",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "scheduler"
+  },
+  "body": {
+    "schedule": "nightly",
+    "seq": 77,
+    "due": "20261218T171000Z",
+    "not_after": "20261218T181000Z",
+    "manual": true
+  }
+}

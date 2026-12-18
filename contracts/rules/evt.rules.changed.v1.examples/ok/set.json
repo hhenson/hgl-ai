@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "rules-rev-42",
+    "kind": "evt.rules.changed",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "rules"
+  },
+  "body": {
+    "revision": 42,
+    "cause": "set",
+    "keys": [
+      "caps.hgl-ai"
+    ],
+    "request": "rs-20261218-001",
+    "reason": "two more v3 seats",
+    "by": "owner",
+    "thread": "q-48e3329e"
+  }
+}

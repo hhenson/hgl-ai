@@ -1,0 +1,88 @@
+{
+  "type": "object",
+  "description": "doc.usage.seat.<seat>: a seat's record.",
+  "properties": {
+    "seat": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "A seat name: v2's seat rule."
+    },
+    "runtime": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "An agent runtime, such as claude or codex."
+    },
+    "account": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}\\.[0-9a-f]{12}$",
+      "description": "An account: the runtime and v2's 12-hex fingerprint of its own account id."
+    },
+    "turns": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "failures": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "spent": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Turns refused because the allowance was spent."
+    },
+    "input_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "output_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "last_turn": {
+      "type": "object",
+      "properties": {
+        "ended": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        },
+        "ending": {
+          "type": "string",
+          "enum": [
+            "ended",
+            "failed",
+            "spent"
+          ]
+        }
+      },
+      "required": [
+        "ended",
+        "ending"
+      ]
+    },
+    "folded": {
+      "type": "object",
+      "description": "The last event folded into this document: its place and its id.",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A place in the hub's stream: a number that only rises."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        }
+      },
+      "required": [
+        "place",
+        "id"
+      ]
+    }
+  },
+  "required": [
+    "seat",
+    "folded"
+  ]
+}

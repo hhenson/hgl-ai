@@ -1,0 +1,139 @@
+{
+  "description": "req.forge.write: one write that records no event, keyed so it happens once. The reply says done, with what the forge gave (an issue's number, a comment's id), or refused with the reason. A label that lowers a change's risk tier is written only at the owner's word.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "open-issue"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "The write's key: the adaptor writes once for each key."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "The title."
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536,
+          "description": "Markdown."
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "A label's name."
+          }
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "repo",
+        "title",
+        "body"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "comment"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "The write's key: the adaptor writes once for each key."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "An issue or pull request number."
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536,
+          "description": "Markdown."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "repo",
+        "number",
+        "body"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "label"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "The write's key: the adaptor writes once for each key."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "An issue or pull request number."
+        },
+        "add": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "A label's name."
+          }
+        },
+        "remove": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "A label's name."
+          }
+        },
+        "thread": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "For a label that lowers a risk tier: the owner's word."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "repo",
+        "number"
+      ]
+    }
+  ]
+}

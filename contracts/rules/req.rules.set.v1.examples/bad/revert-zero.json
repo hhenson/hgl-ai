@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "rs-20261218-004",
+    "kind": "req.rules.set",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "operator",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.operator.rs-20261218-004"
+  },
+  "body": {
+    "revert": 0,
+    "reason": "undo the cap change",
+    "by": "owner"
+  }
+}

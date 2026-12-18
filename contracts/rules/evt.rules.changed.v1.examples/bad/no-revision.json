@@ -1,0 +1,15 @@
+{
+  "env": {
+    "id": "rules-rev-x",
+    "kind": "evt.rules.changed",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "rules"
+  },
+  "body": {
+    "cause": "set",
+    "keys": [
+      "caps"
+    ]
+  }
+}

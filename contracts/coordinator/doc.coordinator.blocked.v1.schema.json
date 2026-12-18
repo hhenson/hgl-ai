@@ -1,0 +1,121 @@
+{
+  "type": "object",
+  "description": "doc.coordinator.blocked.<repo>.<n>: the blocked state of a task (the card leaves it unnamed). Its revision is the bucket's, and unblock names it. The key is deleted when the task is unblocked.",
+  "properties": {
+    "task": {
+      "type": "object",
+      "description": "A task: its repository and issue.",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "An issue or pull request number."
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ]
+    },
+    "on": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "A change the task waits on: a pull request, or an issue whose change has no pull request yet.",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+            "description": "A repository name: v2's check_repo."
+          },
+          "pr": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "An issue or pull request number."
+          },
+          "issue": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "An issue or pull request number."
+          },
+          "head": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "A full 40-character commit."
+          },
+          "why": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Why the task waits on it."
+          }
+        },
+        "required": [
+          "repo"
+        ]
+      },
+      "description": "What the task waits on. When each of these has landed, the task is unblocked."
+    },
+    "since": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+    },
+    "decision": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The decision that blocked the task."
+    },
+    "refused_step": {
+      "type": "object",
+      "description": "A step the coordinator refused whose release the bridge wrote: the task is passed to the controller seat, and `why` shows it.",
+      "properties": {
+        "request": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        },
+        "step": {
+          "type": "string",
+          "enum": [
+            "assign",
+            "review",
+            "signoff",
+            "sendback",
+            "land",
+            "landed",
+            "closed",
+            "pin",
+            "debug",
+            "write-tests",
+            "again",
+            "release",
+            "unblock",
+            "block",
+            "controller",
+            "wait"
+          ],
+          "description": "The step: a note the coordinator sends (assign, review, signoff, sendback, landed, closed, pin, debug, write-tests), an ask (land: req.lander.land; again: req.builder.again or req.tester.again; release: req.bridge.release), a change of the task's blocked state (block, unblock), a pass to the controller seat (controller), or no step yet (wait)."
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        }
+      },
+      "required": [
+        "request",
+        "step"
+      ]
+    }
+  },
+  "required": [
+    "task",
+    "on"
+  ]
+}

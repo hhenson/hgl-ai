@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "forge-pr-x",
+    "kind": "evt.forge.pr",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "forge"
+  },
+  "body": {
+    "repo": "hgl-ai",
+    "number": 2412,
+    "action": "merged",
+    "head": "2e1f00112233445566778899aabbccddeeff0011",
+    "merged": {
+      "by_owner": true
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "env": {
+    "id": "stall-not-run-b-91c3-1042",
+    "kind": "evt.watcher.stall",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "watcher",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2385
+    }
+  },
+  "body": {
+    "what": "not-run",
+    "item": "b-91c3",
+    "since": "an hour ago",
+    "limit": {
+      "name": "not-run",
+      "seconds": 1800,
+      "rules_revision": 42
+    },
+    "tick": {
+      "schedule": "watch",
+      "seq": 1042
+    },
+    "task": {
+      "repo": "hgl-ai",
+      "issue": 2385
+    },
+    "seat": "w90",
+    "build": "b-91c3"
+  }
+}

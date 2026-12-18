@@ -1,0 +1,53 @@
+{
+  "env": {
+    "id": "lander-status-2410-3",
+    "kind": "evt.lander.status",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "lander",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2410,
+      "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
+    }
+  },
+  "body": {
+    "repo": "hgl-ai",
+    "pr": 2410,
+    "main": "2e1f00112233445566778899aabbccddeeff0011",
+    "state": "waiting",
+    "tier": "ordinary",
+    "prerequisites": [
+      {
+        "name": "review",
+        "holds": true
+      },
+      {
+        "name": "gate",
+        "holds": true,
+        "platform": "linux-x86_64",
+        "build": "b-91c2",
+        "run": "r-4410"
+      },
+      {
+        "name": "gate",
+        "holds": false,
+        "platform": "macos-arm64",
+        "detail": "not run: no builder of the platform is up"
+      },
+      {
+        "name": "bar",
+        "holds": true
+      }
+    ],
+    "units": [
+      {
+        "unit": "contracts",
+        "platforms": [
+          "linux-x86_64",
+          "macos-arm64"
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,111 @@
+{
+  "description": "override.lander: the body of req.lander.override for the ways on the lander's card. The lander obeys it only from a sender the landing settings name. skip and unskip are every service's, in common's override.v1.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "way": {
+          "const": "merge",
+          "description": "merge PR HEAD (override a constraint): land this head whatever else is missing or fails."
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "pr": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "An issue or pull request number."
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The head to land: checked against the pull request."
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "head"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "A reason: one line."
+        },
+        "thread": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "The thread of an owner's ruling."
+        }
+      },
+      "required": [
+        "way",
+        "item",
+        "reason"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "way": {
+          "const": "drop",
+          "description": "drop PR HEAD (rewrite a record): one ask leaves the queue."
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "pr": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "An issue or pull request number."
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The head the ask was made for, as `hgl-ai land pending` listed it."
+            },
+            "at": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "--at REVISION: the entry's revision."
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "head",
+            "at"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "A reason: one line."
+        },
+        "thread": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "The thread of an owner's ruling."
+        }
+      },
+      "required": [
+        "way",
+        "item",
+        "reason"
+      ]
+    }
+  ]
+}

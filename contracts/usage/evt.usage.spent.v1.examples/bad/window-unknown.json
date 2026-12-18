@@ -1,0 +1,25 @@
+{
+  "env": {
+    "id": "usage-spent-claude-0a1b2c3d4e5f-1",
+    "kind": "evt.usage.spent",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "usage"
+  },
+  "body": {
+    "account": "claude.0a1b2c3d4e5f",
+    "runtime": "claude",
+    "scope": "all",
+    "window": "fortnight",
+    "resets_at": "20261221T000000Z",
+    "seat": "w90",
+    "host": "build-1",
+    "family": "claude",
+    "model": "claude-opus-5-5",
+    "at": "20261218T163000Z",
+    "from": {
+      "place": 88004,
+      "id": "bridge-turn-w90-115901"
+    }
+  }
+}

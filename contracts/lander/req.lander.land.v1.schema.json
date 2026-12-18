@@ -1,0 +1,31 @@
+{
+  "type": "object",
+  "description": "req.lander.land: land this pull request at this head, by the landing rules. Every ask goes through the same gate. The reply says the ask is queued, or refuses it with the reason.",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "An issue or pull request number."
+    },
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A full 40-character commit."
+    },
+    "thread": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "description": "From console, slack or the operator: the owner's word it rests on."
+    }
+  },
+  "required": [
+    "repo",
+    "pr",
+    "head"
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "env": {
+    "id": "landed-hgl-ai-2411",
+    "kind": "evt.lander.landed",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "lander",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2411,
+      "head": "2e1f00112233445566778899aabbccddeeff0011"
+    }
+  },
+  "body": {
+    "repo": "hgl-ai",
+    "pr": 2411,
+    "head": "2e1f00112233445566778899aabbccddeeff0011",
+    "merge_commit": "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f",
+    "resulting_main": "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f",
+    "units": [
+      {
+        "unit": "rules",
+        "platforms": [
+          "linux-x86_64"
+        ]
+      },
+      {
+        "unit": "state",
+        "platforms": [
+          "linux-x86_64"
+        ]
+      }
+    ],
+    "by": "override",
+    "override": {
+      "request": "ov-20261218-040",
+      "by": "operator",
+      "reason": "a defect in the one-unit check",
+      "unmet": [
+        {
+          "name": "one-unit",
+          "holds": false,
+          "detail": "touches units/rules and units/state"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "unit": "forge",
+  "overrides": [
+    {
+      "request": "ov-20261218-010",
+      "way": "skip",
+      "item": "evt-lander-landed-2366",
+      "outcome": "done",
+      "by": "operator",
+      "reason": "the forge refuses the comment",
+      "place": 88500,
+      "time": "20261218T210000Z"
+    }
+  ],
+  "aside": [
+    {
+      "message": "evt-lander-landed-2366",
+      "kind": "evt.lander.landed",
+      "place": 87001,
+      "since": 88500
+    }
+  ],
+  "folded": {
+    "place": 88500,
+    "id": "forge-override-ov-20261218-010"
+  }
+}

@@ -1,0 +1,178 @@
+{
+  "type": "object",
+  "description": "evt.lander.landed: a change landed on main. Its id binds the repository, the pull request and the merge commit, as v2's merged event does.",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "An issue or pull request number."
+    },
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "The head that landed."
+    },
+    "merge_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "v2's EventMerge merge_commit."
+    },
+    "resulting_main": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "v2's EventMerge resulting_main: main after the push."
+    },
+    "task": {
+      "type": "object",
+      "description": "A task: its repository and issue.",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "An issue or pull request number."
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ]
+    },
+    "units": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "unit": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "description": "A unit's name."
+          },
+          "platforms": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9]+-[a-z0-9_]+$",
+              "description": "A platform, such as linux-x86_64 or macos-arm64."
+            },
+            "description": "The platforms of the unit's gate."
+          }
+        },
+        "required": [
+          "unit",
+          "platforms"
+        ]
+      },
+      "description": "Each unit the change touches, with the platforms of its gate."
+    },
+    "by": {
+      "type": "string",
+      "enum": [
+        "rules",
+        "override",
+        "owner"
+      ],
+      "description": "rules: by the landing rules; override: by req.lander.override (merge); owner: a merge by the owner's own hand, recorded."
+    },
+    "override": {
+      "type": "object",
+      "description": "For by = override.",
+      "properties": {
+        "request": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        },
+        "by": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Who asked."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "A reason: one line."
+        },
+        "unmet": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "enum": [
+                  "review",
+                  "gate",
+                  "thread",
+                  "bar",
+                  "question",
+                  "one-unit",
+                  "open",
+                  "mergeable",
+                  "settings"
+                ],
+                "description": "A landing prerequisite: the review the tier asks for; the gate on a platform; no blocking thread; the owner's bar; no question to the owner open on the change; one change, one unit; the pull request open at this head; git can merge the head onto main; the landing settings could be read."
+              },
+              "holds": {
+                "type": "boolean",
+                "description": "Whether it holds."
+              },
+              "platform": {
+                "type": "string",
+                "pattern": "^[a-z0-9]+-[a-z0-9_]+$",
+                "description": "For gate: the platform."
+              },
+              "build": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,64}$",
+                "description": "A build id."
+              },
+              "run": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,64}$",
+                "description": "A test run id."
+              },
+              "detail": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+                "description": "What is missing or fails, or the builder's or the tester's reason."
+              }
+            },
+            "required": [
+              "name",
+              "holds"
+            ]
+          },
+          "description": "Each prerequisite that did not hold."
+        }
+      },
+      "required": [
+        "request",
+        "by",
+        "reason",
+        "unmet"
+      ]
+    }
+  },
+  "required": [
+    "repo",
+    "pr",
+    "head",
+    "merge_commit",
+    "resulting_main",
+    "units",
+    "by"
+  ]
+}

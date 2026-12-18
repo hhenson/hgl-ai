@@ -1,0 +1,269 @@
+{
+  "type": "object",
+  "description": "cmd.coordinator.why: `hgl-ai coordinator why TASK`, read by the operator before an override. It takes no request file. An example is one run: its arguments, its JSON result and its exit code.",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      },
+      "description": "The arguments after `hgl-ai`: coordinator why TASK [--json]; TASK is REPO#N."
+    },
+    "result": {
+      "description": "The JSON result: the task's decisions and its blocked state, or the error.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "object",
+              "description": "A task: its repository and issue.",
+              "properties": {
+                "repo": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+                  "description": "A repository name: v2's check_repo."
+                },
+                "issue": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "An issue or pull request number."
+                }
+              },
+              "required": [
+                "repo",
+                "issue"
+              ]
+            },
+            "decisions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                    "description": "A message id: v2's event id rule."
+                  },
+                  "step": {
+                    "type": "string",
+                    "enum": [
+                      "assign",
+                      "review",
+                      "signoff",
+                      "sendback",
+                      "land",
+                      "landed",
+                      "closed",
+                      "pin",
+                      "debug",
+                      "write-tests",
+                      "again",
+                      "release",
+                      "unblock",
+                      "block",
+                      "controller",
+                      "wait"
+                    ],
+                    "description": "The step: a note the coordinator sends (assign, review, signoff, sendback, landed, closed, pin, debug, write-tests), an ask (land: req.lander.land; again: req.builder.again or req.tester.again; release: req.bridge.release), a change of the task's blocked state (block, unblock), a pass to the controller seat (controller), or no step yet (wait)."
+                  },
+                  "seat": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                    "description": "A seat name: v2's seat rule."
+                  },
+                  "head": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$",
+                    "description": "A full 40-character commit."
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "description": "A reason: one line."
+                  },
+                  "place": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "A place in the hub's stream: a number that only rises."
+                  },
+                  "in_force": {
+                    "type": "boolean",
+                    "description": "Whether the decision is in force."
+                  },
+                  "acted": {
+                    "type": "boolean"
+                  },
+                  "override": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                    "description": "The override's request, where it was one."
+                  }
+                },
+                "required": [
+                  "id",
+                  "step",
+                  "in_force"
+                ]
+              },
+              "description": "The task's decisions, oldest first."
+            },
+            "blocked": {
+              "type": "object",
+              "description": "The task's blocked state, where it has one.",
+              "properties": {
+                "on": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "description": "A change the task waits on: a pull request, or an issue whose change has no pull request yet.",
+                    "properties": {
+                      "repo": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+                        "description": "A repository name: v2's check_repo."
+                      },
+                      "pr": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "An issue or pull request number."
+                      },
+                      "issue": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "An issue or pull request number."
+                      },
+                      "head": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{40}$",
+                        "description": "A full 40-character commit."
+                      },
+                      "why": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "description": "Why the task waits on it."
+                      }
+                    },
+                    "required": [
+                      "repo"
+                    ]
+                  }
+                },
+                "since": {
+                  "type": "string",
+                  "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                  "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+                },
+                "revision": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "The revision that `unblock --at` names."
+                },
+                "refused_step": {
+                  "type": "object",
+                  "properties": {
+                    "request": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                      "description": "A message id: v2's event id rule."
+                    },
+                    "step": {
+                      "type": "string",
+                      "enum": [
+                        "assign",
+                        "review",
+                        "signoff",
+                        "sendback",
+                        "land",
+                        "landed",
+                        "closed",
+                        "pin",
+                        "debug",
+                        "write-tests",
+                        "again",
+                        "release",
+                        "unblock",
+                        "block",
+                        "controller",
+                        "wait"
+                      ],
+                      "description": "The step: a note the coordinator sends (assign, review, signoff, sendback, landed, closed, pin, debug, write-tests), an ask (land: req.lander.land; again: req.builder.again or req.tester.again; release: req.bridge.release), a change of the task's blocked state (block, unblock), a pass to the controller seat (controller), or no step yet (wait)."
+                    },
+                    "seat": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                      "description": "A seat name: v2's seat rule."
+                    }
+                  },
+                  "required": [
+                    "request",
+                    "step"
+                  ]
+                }
+              },
+              "required": [
+                "on",
+                "revision"
+              ]
+            },
+            "waits": {
+              "type": "object",
+              "properties": {
+                "on": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200,
+                  "description": "What the task waits for."
+                },
+                "since": {
+                  "type": "string",
+                  "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                  "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+                }
+              },
+              "required": [
+                "on"
+              ]
+            }
+          },
+          "required": [
+            "task",
+            "decisions"
+          ]
+        },
+        {
+          "type": "object",
+          "description": "The result where the exit code is not 0.",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "description": "What went wrong."
+            }
+          },
+          "required": [
+            "error"
+          ]
+        }
+      ]
+    },
+    "exit": {
+      "description": "0 done, 1 failed (no such task), 10 the hub cannot be reached.",
+      "enum": [
+        0,
+        1,
+        10
+      ]
+    }
+  },
+  "required": [
+    "args",
+    "result",
+    "exit"
+  ]
+}

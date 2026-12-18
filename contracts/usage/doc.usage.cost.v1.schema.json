@@ -1,0 +1,151 @@
+{
+  "type": "object",
+  "description": "doc.usage.cost.<repo>.<pr>: what a change cost.",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "An issue or pull request number."
+    },
+    "task": {
+      "type": "object",
+      "description": "A task: its repository and issue.",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "An issue or pull request number."
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ]
+    },
+    "runs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "seat": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "controller",
+              "architect",
+              "triage",
+              "implementor",
+              "reviewer"
+            ],
+            "description": "A role: v2's roles."
+          },
+          "family": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "description": "A model family: v2's family rule."
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "turns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "input_tokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "v2's ProviderTurnUsage."
+          },
+          "output_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "seconds": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "seat",
+          "turns"
+        ]
+      },
+      "description": "By seat: what the runs on the change cost, from evt.roles.run."
+    },
+    "review_rounds": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Rounds of review, from evt.roles.receipt."
+    },
+    "failures": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Failed turns, from evt.bridge.turn."
+    },
+    "escaped": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Defects traced to it after it landed, from evt.roles.escaped."
+    },
+    "landed": {
+      "type": "object",
+      "description": "From evt.lander.landed.",
+      "properties": {
+        "merge_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full 40-character commit."
+        },
+        "time": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        }
+      },
+      "required": [
+        "merge_commit"
+      ]
+    },
+    "folded": {
+      "type": "object",
+      "description": "The last event folded into this document: its place and its id.",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A place in the hub's stream: a number that only rises."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        }
+      },
+      "required": [
+        "place",
+        "id"
+      ]
+    }
+  },
+  "required": [
+    "repo",
+    "pr",
+    "folded"
+  ]
+}

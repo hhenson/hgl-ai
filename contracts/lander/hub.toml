@@ -1,0 +1,17 @@
+# The hub rights of the lander (contracts/README.md; file.hub.v1).
+# It publishes evt.lander.> and writes doc.lander.> by its name.
+unit = "lander"
+identity = "lander"
+
+[requests."req.lander.land"]
+senders = ["coordinator", "console", "slack", "operator"]
+only.console = "at the owner's word"
+only.slack = "at the owner's word"
+only.operator = "at the owner's word"
+
+[requests."req.lander.health"]
+senders = ["deploy", "operator"]
+
+[requests."req.lander.override"]
+senders = ["operator"]
+only.operator = "the lander obeys it only from a sender that the landing settings name (file.lander.landing.v1, overriders)"

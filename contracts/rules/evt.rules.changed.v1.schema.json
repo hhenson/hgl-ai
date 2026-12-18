@@ -1,0 +1,61 @@
+{
+  "type": "object",
+  "description": "evt.rules.changed: a new revision of doc.rules. The document at that revision is read by revision.",
+  "properties": {
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "A document revision: the bucket's."
+    },
+    "cause": {
+      "type": "string",
+      "enum": [
+        "set",
+        "revert",
+        "ended"
+      ],
+      "description": "set: a req.rules.set with a key; revert: a req.rules.set with revert; ended: a hold or a stop removed at its end, with no asker."
+    },
+    "keys": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]{0,31}(\\.[A-Za-z0-9][A-Za-z0-9_.=-]{0,99})?$",
+        "description": "A key of doc.rules: a section, or a section and the name of one entry of it, joined by a dot (`caps.hgl-ai`, `holds.reboot-build-1`, `text.tests`)."
+      },
+      "description": "The keys that changed."
+    },
+    "request": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The id of the req.rules.set, for set and revert."
+    },
+    "reverted_to": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "For revert: the revision taken again."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "The asker's text, or for ended the end that passed."
+    },
+    "by": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Who asked."
+    },
+    "thread": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "description": "The thread of an owner's ruling."
+    }
+  },
+  "required": [
+    "revision",
+    "cause",
+    "keys"
+  ]
+}

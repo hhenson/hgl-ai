@@ -1,0 +1,40 @@
+{
+  "type": "object",
+  "description": "evt.scheduler.tick: a timed job is due. v2's TickEvent. The scheduler does none of the work.",
+  "properties": {
+    "schedule": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_=-]{0,63}$",
+      "description": "The schedule: its name in doc.rules (v2's TimerName)."
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "v2's tick seq: per schedule, it starts at 1 and only rises."
+    },
+    "due": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "The slot, or for a manual tick the instant of the trigger."
+    },
+    "not_after": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "A reader may drop the tick after this."
+    },
+    "manual": {
+      "type": "boolean",
+      "description": "A tick from `hgl-ai schedule trigger`."
+    },
+    "late": {
+      "type": "boolean",
+      "description": "A tick of a slot missed while the scheduler was down: it fires once."
+    }
+  },
+  "required": [
+    "schedule",
+    "seq",
+    "due",
+    "not_after"
+  ]
+}

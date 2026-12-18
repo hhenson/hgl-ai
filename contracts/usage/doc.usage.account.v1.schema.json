@@ -1,0 +1,196 @@
+{
+  "type": "object",
+  "description": "doc.usage.account.<id>: what an account has left, its reset times and the forecast. The id is <runtime>.<fingerprint>: v2's usage key.",
+  "properties": {
+    "account": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}\\.[0-9a-f]{12}$",
+      "description": "An account: the runtime and v2's 12-hex fingerprint of its own account id."
+    },
+    "runtime": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "An agent runtime, such as claude or codex."
+    },
+    "fingerprint": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{12}$",
+      "description": "v2's 12-hex fingerprint of the runtime's account id."
+    },
+    "label": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_., -]{0,31}$",
+      "description": "v2's owner-given label."
+    },
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "The host that last reported the login."
+    },
+    "plan": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "The plan, as the vendor names it."
+    },
+    "observed_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the source's numbers were true."
+    },
+    "buckets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "One limit of a login: v2's UsageBucket.",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "v2's UsageBucket scope: all, a model, claude+gpt."
+          },
+          "window": {
+            "type": "string",
+            "pattern": "^([0-9]+[hm]|week)$",
+            "description": "v2's window: 5h, week, or <minutes>m."
+          },
+          "used_pct": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100,
+            "description": "Percent used, 0 to 100: what is left is 100 less this."
+          },
+          "resets_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "When the window resets."
+          }
+        },
+        "required": [
+          "scope",
+          "window",
+          "used_pct"
+        ]
+      },
+      "description": "What is left, by limit."
+    },
+    "exhaustion": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "window": {
+            "type": "string",
+            "pattern": "^([0-9]+[hm]|week)$"
+          },
+          "observed_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          },
+          "resets_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          }
+        },
+        "required": [
+          "scope",
+          "window",
+          "resets_at"
+        ]
+      },
+      "description": "v2's UsageExhaustion: a spent window that a lower later reading does not reopen."
+    },
+    "limit_reached": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "The limit the source says was reached."
+    },
+    "replaced_by": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}\\.[0-9a-f]{12}$",
+      "description": "v2's replaced_by: the host's current login of the runtime."
+    },
+    "forecast": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "window": {
+            "type": "string",
+            "pattern": "^([0-9]+[hm]|week)$"
+          },
+          "spent_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "When the window is forecast to be spent."
+          }
+        },
+        "required": [
+          "scope",
+          "window",
+          "spent_at"
+        ]
+      },
+      "description": "The forecast."
+    },
+    "operator": {
+      "type": "object",
+      "description": "Where the figures are the operator's (rewrite): they hold until that reset time.",
+      "properties": {
+        "request": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        },
+        "until": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "The reset time it holds until."
+        }
+      },
+      "required": [
+        "request",
+        "until"
+      ]
+    },
+    "from": {
+      "type": "object",
+      "description": "The message the figures came from; a value comes only from a message with a later place.",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A place in the hub's stream: a number that only rises."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        }
+      },
+      "required": [
+        "place"
+      ]
+    }
+  },
+  "required": [
+    "account",
+    "runtime",
+    "buckets",
+    "from"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "task": {
+    "repo": "hgl-ai",
+    "issue": 2399
+  },
+  "on": [
+    {
+      "repo": "hgl-ai",
+      "issue": 2382
+    },
+    {
+      "repo": "hgl-ai",
+      "issue": 2383
+    }
+  ]
+}

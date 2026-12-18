@@ -1,0 +1,10 @@
+# The hub rights of the watcher (contracts/README.md; file.hub.v1).
+# It publishes evt.watcher.> and writes doc.watcher.> by its name.
+unit = "watcher"
+identity = "watcher"
+
+[requests."req.watcher.health"]
+senders = ["deploy", "operator"]
+
+[requests."req.watcher.override"]
+senders = ["operator"]

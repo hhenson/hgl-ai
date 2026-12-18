@@ -1,0 +1,239 @@
+{
+  "caps": [
+    {
+      "repo": "hgl-ai",
+      "cap": 6,
+      "feature_intake": true
+    },
+    {
+      "repo": "hgraph",
+      "cap": 4
+    }
+  ],
+  "seats": [
+    {
+      "seat": "controller",
+      "host": "hub-1",
+      "role": "controller",
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "account": "claude.0a1b2c3d4e5f"
+    },
+    {
+      "seat": "w90",
+      "host": "build-1",
+      "role": "implementor",
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "account": "claude.0a1b2c3d4e5f"
+    },
+    {
+      "seat": "neon",
+      "host": "build-1",
+      "role": "reviewer",
+      "runtime": "agy",
+      "family": "gemini",
+      "model": "gemini-3-pro",
+      "account": "agy.5f4e3d2c1b0a"
+    }
+  ],
+  "capabilities": [
+    {
+      "seat": "w90",
+      "role": "implementor",
+      "complexity": "complex",
+      "risk": "any"
+    },
+    {
+      "seat": "neon",
+      "role": "reviewer",
+      "complexity": "any",
+      "risk": "any"
+    }
+  ],
+  "accounts": [
+    {
+      "runtime": "claude",
+      "order": [
+        "claude.0a1b2c3d4e5f",
+        "claude.6a7b8c9d0e1f"
+      ]
+    }
+  ],
+  "stops": [
+    {
+      "account": "claude.6a7b8c9d0e1f",
+      "reason": "weekly quota reached",
+      "by": "controller",
+      "at": "20261218T120000Z",
+      "until": "20261221T000000Z"
+    }
+  ],
+  "holds": [
+    {
+      "name": "7",
+      "host": "build-1",
+      "seats": [
+        "w90"
+      ],
+      "reason": "disk check",
+      "by": "controller",
+      "at": "20261218T160000Z",
+      "until": "20261218T180000Z"
+    },
+    {
+      "name": "reboot-build-1",
+      "host": "build-1",
+      "restart": true,
+      "reason": "kernel update",
+      "by": "deploy",
+      "at": "20261218T163000Z"
+    }
+  ],
+  "freezes": [
+    {
+      "repo": "hgraph",
+      "reason": "release week",
+      "by": "owner",
+      "at": "20261218T090000Z"
+    }
+  ],
+  "reviews": [
+    {
+      "name": "complex",
+      "class": "complex",
+      "rounds": [
+        {
+          "seats": [
+            "neon"
+          ]
+        },
+        {
+          "seats": [
+            "sol"
+          ]
+        },
+        {
+          "seats": [
+            "astra"
+          ],
+          "final": true
+        }
+      ]
+    }
+  ],
+  "priorities": [
+    {
+      "repo": "hgl-ai",
+      "issue": 2382,
+      "reason": "the v3 base lands first"
+    }
+  ],
+  "schedules": [
+    {
+      "name": "watch",
+      "spec": {
+        "schedule": {
+          "every": {
+            "period": 300,
+            "offset": 0
+          }
+        },
+        "not_after": 300,
+        "grace": 300
+      },
+      "by": "controller",
+      "at": "20261206T120000Z"
+    },
+    {
+      "name": "nightly",
+      "spec": {
+        "schedule": {
+          "cron": {
+            "expr": "0 2 * * *",
+            "tz": "Europe/London"
+          }
+        },
+        "not_after": 3600,
+        "grace": 7200
+      },
+      "by": "owner",
+      "at": "20261206T120000Z"
+    }
+  ],
+  "stall_limits": [
+    {
+      "what": "pr-waits",
+      "seconds": 1800
+    },
+    {
+      "what": "idle-seat",
+      "seconds": 1800
+    },
+    {
+      "what": "unread-inbox",
+      "seconds": 3600
+    }
+  ],
+  "urgent": [
+    "evt.watcher.stall",
+    "evt.lander.refused"
+  ],
+  "pins": [
+    {
+      "unit": "bridge",
+      "version": "2026.12.11",
+      "build": "b-7f3a21",
+      "reason": "rolled back: health failed",
+      "by": "deploy",
+      "at": "20261218T150000Z"
+    }
+  ],
+  "askers": [
+    {
+      "section": "caps",
+      "who": [
+        "owner"
+      ]
+    },
+    {
+      "section": "holds",
+      "who": [
+        "owner",
+        "controller",
+        "deploy"
+      ]
+    },
+    {
+      "section": "pins",
+      "who": [
+        "owner",
+        "deploy"
+      ]
+    },
+    {
+      "section": "text",
+      "who": [
+        "owner",
+        "controller"
+      ]
+    }
+  ],
+  "text": [
+    {
+      "name": "every-turn",
+      "text": "Act on the notes below; record a judgement a later turn needs."
+    },
+    {
+      "name": "tests",
+      "text": "No sleeps or generic time-outs in tests; a new sleep, polling loop or deadline assertion is a P2 review finding."
+    },
+    {
+      "name": "caps",
+      "text": "Never raise an open-PR cap; raise priority."
+    }
+  ]
+}

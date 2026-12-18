@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "forge-issue-hgl-ai-2385-opened",
+    "kind": "evt.forge.issue",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "forge"
+  },
+  "body": {
+    "repo": "hgl-ai",
+    "number": 2385,
+    "action": "opened",
+    "title": "v3 contracts: the flow services",
+    "author": "hgl-bot",
+    "labels": []
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "env": {
+    "id": "forge-review-hgl-ai-2410-55",
+    "kind": "evt.forge.review",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "forge",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2410,
+      "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
+    }
+  },
+  "body": {
+    "repo": "hgl-ai",
+    "pr": 2410,
+    "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+    "review": 55,
+    "verdict": "lgtm",
+    "author": "owner-login",
+    "owner": true,
+    "blocking": 0
+  }
+}

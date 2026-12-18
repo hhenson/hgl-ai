@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "forge-issue-hgl-ai-2385-edited-1",
+    "kind": "evt.forge.issue",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "forge"
+  },
+  "body": {
+    "repo": "hgl-ai",
+    "number": 2385,
+    "action": "edited",
+    "revision": {
+      "updated_at": "2026-12-18T16:30:00Z",
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+}

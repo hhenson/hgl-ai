@@ -1,0 +1,32 @@
+{
+  "env": {
+    "id": "dec-2385-assign-1",
+    "kind": "evt.coordinator.decision",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2385
+    }
+  },
+  "body": {
+    "task": {
+      "repo": "hgl-ai",
+      "issue": 2385
+    },
+    "step": "assign",
+    "seat": "w90",
+    "reason": "first free complex implementor under the hgl-ai cap",
+    "rule": "assign-by-capability",
+    "trigger": {
+      "place": 87990,
+      "id": "forge-issue-2385-labelled"
+    },
+    "candidates": [
+      "w90",
+      "w91"
+    ],
+    "rules_revision": 41
+  }
+}

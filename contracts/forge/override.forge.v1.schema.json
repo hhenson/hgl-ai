@@ -1,0 +1,45 @@
+{
+  "type": "object",
+  "description": "override.forge: the body of req.forge.override for the ways on the forge adaptor's card. skip and unskip are every service's, in common's override.v1. The command group is `hgl-ai forge`.",
+  "properties": {
+    "way": {
+      "const": "read",
+      "description": "read REPO N (rewrite a record): the adaptor reads the issue or the pull request on the forge and publishes its state again as events."
+    },
+    "item": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "An issue or pull request number."
+        }
+      },
+      "required": [
+        "repo",
+        "number"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "A reason: one line."
+    },
+    "thread": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "description": "The thread of an owner's ruling."
+    }
+  },
+  "required": [
+    "way",
+    "item",
+    "reason"
+  ]
+}

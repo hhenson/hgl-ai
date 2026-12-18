@@ -1,0 +1,79 @@
+{
+  "type": "object",
+  "description": "evt.forge.issue: an issue on the forge changed.",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "number": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "An issue or pull request number."
+    },
+    "action": {
+      "type": "string",
+      "enum": [
+        "opened",
+        "edited",
+        "closed",
+        "reopened",
+        "labelled"
+      ],
+      "description": "v2's Issue* forge facts."
+    },
+    "title": {
+      "type": "string",
+      "maxLength": 256,
+      "description": "The title."
+    },
+    "author": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+      "description": "A forge account, as the forge names it."
+    },
+    "labels": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "description": "A label's name."
+      },
+      "description": "For opened and labelled: every label after the change, sorted."
+    },
+    "revision": {
+      "type": "object",
+      "description": "For edited.",
+      "properties": {
+        "updated_at": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "The forge's own time of the change, RFC 3339."
+        },
+        "fingerprint": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "v2's Revision fingerprint: SHA-256 of the changed fields; edit text is hashed."
+        }
+      },
+      "required": [
+        "updated_at",
+        "fingerprint"
+      ]
+    },
+    "closed_at": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40,
+      "description": "For closed: the forge's time, RFC 3339."
+    }
+  },
+  "required": [
+    "repo",
+    "number",
+    "action"
+  ]
+}

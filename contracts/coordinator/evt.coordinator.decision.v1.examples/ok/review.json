@@ -1,0 +1,31 @@
+{
+  "env": {
+    "id": "dec-2385-review-1",
+    "kind": "evt.coordinator.decision",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2385,
+      "pr": 2410,
+      "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
+    }
+  },
+  "body": {
+    "task": {
+      "repo": "hgl-ai",
+      "issue": 2385
+    },
+    "step": "review",
+    "seat": "neon",
+    "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+    "pr": 2410,
+    "reason": "Ready and the pull request at this head have arrived",
+    "rule": "review-round-1",
+    "trigger": {
+      "place": 88001,
+      "id": "roles-ready-w90-2410"
+    }
+  }
+}

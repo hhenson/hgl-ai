@@ -1,0 +1,15 @@
+# The hub rights of the forge adaptor (contracts/README.md; file.hub.v1).
+# It publishes evt.forge.> and writes doc.forge.> by its name.
+unit = "forge"
+identity = "forge"
+
+[requests."req.forge.write"]
+# "bridge" is every bridge's identity, one for each host: bridge-<host>.
+senders = ["bridge", "release"]
+only.bridge = "for its roles; the bridge checks the role"
+
+[requests."req.forge.health"]
+senders = ["deploy", "operator"]
+
+[requests."req.forge.override"]
+senders = ["operator"]

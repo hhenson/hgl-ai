@@ -1,0 +1,33 @@
+{
+  "repo": "hgl-ai",
+  "pr": 2410,
+  "task": {
+    "repo": "hgl-ai",
+    "issue": 2385
+  },
+  "runs": [
+    {
+      "seat": "w90",
+      "role": "implementor",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "turns": 3,
+      "input_tokens": 1800000,
+      "output_tokens": 95000,
+      "seconds": 5400
+    },
+    {
+      "seat": "neon",
+      "role": "reviewer",
+      "family": "gemini",
+      "model": "gemini-3-pro",
+      "turns": 1
+    }
+  ],
+  "review_rounds": 1,
+  "failures": 0,
+  "folded": {
+    "place": 88800,
+    "id": "roles-run-neon-2410-1"
+  }
+}

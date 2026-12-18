@@ -1,0 +1,42 @@
+{
+  "args": [
+    "land",
+    "pending",
+    "hgl-ai",
+    "--json"
+  ],
+  "result": {
+    "repos": [
+      {
+        "repo": "hgl-ai",
+        "asks": [
+          {
+            "pr": 2410,
+            "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+            "revision": 3,
+            "state": "gating",
+            "since": "20261218T200000Z",
+            "by": "coordinator",
+            "missing": [
+              {
+                "name": "gate",
+                "holds": false,
+                "platform": "macos-arm64",
+                "detail": "running"
+              }
+            ]
+          },
+          {
+            "pr": 2376,
+            "head": "2e1f00112233445566778899aabbccddeeff0011",
+            "revision": 1,
+            "state": "waiting",
+            "since": "20261218T200500Z",
+            "by": "coordinator"
+          }
+        ]
+      }
+    ]
+  },
+  "exit": 0
+}

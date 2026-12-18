@@ -1,0 +1,16 @@
+{
+  "schedules": [
+    {
+      "name": "watch",
+      "spec": {
+        "schedule": {
+          "every": {
+            "period": 0
+          }
+        },
+        "not_after": 300,
+        "grace": 300
+      }
+    }
+  ]
+}

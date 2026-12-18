@@ -1,0 +1,174 @@
+{
+  "type": "object",
+  "description": "cmd.lander.pending: `hgl-ai land pending`, read by the operator before `drop` and by the controller role. It takes no request file. An example is one run: its arguments, its JSON result and its exit code.",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      },
+      "description": "The arguments after `hgl-ai`: land pending [REPO] [--json]."
+    },
+    "result": {
+      "description": "The JSON result: the asks in each queue, or the error.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "repos": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+                    "description": "A repository name: v2's check_repo."
+                  },
+                  "asks": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "pr": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "An issue or pull request number."
+                        },
+                        "head": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{40}$",
+                          "description": "A full 40-character commit."
+                        },
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "The entry's revision: `drop --at` names it."
+                        },
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "waiting",
+                            "gating",
+                            "under-way"
+                          ]
+                        },
+                        "since": {
+                          "type": "string",
+                          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+                        },
+                        "by": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 64,
+                          "description": "Who asked."
+                        },
+                        "missing": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "name": {
+                                "type": "string",
+                                "enum": [
+                                  "review",
+                                  "gate",
+                                  "thread",
+                                  "bar",
+                                  "question",
+                                  "one-unit",
+                                  "open",
+                                  "mergeable",
+                                  "settings"
+                                ],
+                                "description": "A landing prerequisite: the review the tier asks for; the gate on a platform; no blocking thread; the owner's bar; no question to the owner open on the change; one change, one unit; the pull request open at this head; git can merge the head onto main; the landing settings could be read."
+                              },
+                              "holds": {
+                                "type": "boolean",
+                                "description": "Whether it holds."
+                              },
+                              "platform": {
+                                "type": "string",
+                                "pattern": "^[a-z0-9]+-[a-z0-9_]+$",
+                                "description": "For gate: the platform."
+                              },
+                              "build": {
+                                "type": "string",
+                                "pattern": "^[A-Za-z0-9_-]{1,64}$",
+                                "description": "A build id."
+                              },
+                              "run": {
+                                "type": "string",
+                                "pattern": "^[A-Za-z0-9_-]{1,64}$",
+                                "description": "A test run id."
+                              },
+                              "detail": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 512,
+                                "description": "What is missing or fails, or the builder's or the tester's reason."
+                              }
+                            },
+                            "required": [
+                              "name",
+                              "holds"
+                            ]
+                          },
+                          "description": "What the ask waits for."
+                        }
+                      },
+                      "required": [
+                        "pr",
+                        "head",
+                        "revision",
+                        "state"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "repo",
+                  "asks"
+                ]
+              }
+            }
+          },
+          "required": [
+            "repos"
+          ]
+        },
+        {
+          "type": "object",
+          "description": "The result where the exit code is not 0.",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "description": "What went wrong."
+            }
+          },
+          "required": [
+            "error"
+          ]
+        }
+      ]
+    },
+    "exit": {
+      "description": "0 done, 1 failed, 10 the hub cannot be reached.",
+      "enum": [
+        0,
+        1,
+        10
+      ]
+    }
+  },
+  "required": [
+    "args",
+    "result",
+    "exit"
+  ]
+}

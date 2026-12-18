@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "rules-rev-43",
+    "kind": "evt.rules.changed",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "rules"
+  },
+  "body": {
+    "revision": 43,
+    "cause": "ended",
+    "keys": [
+      "holds.7"
+    ],
+    "reason": "until 20261218T180000Z"
+  }
+}

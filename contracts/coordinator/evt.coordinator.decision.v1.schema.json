@@ -1,0 +1,150 @@
+{
+  "type": "object",
+  "description": "evt.coordinator.decision: the coordinator's decision for one task, head and step, with its reason. Its id is the decision's id. It takes v2's decision-routing, decision-controller and decision-owner into one kind: the coordinator is its one writer.",
+  "properties": {
+    "task": {
+      "type": "object",
+      "description": "A task: its repository and issue.",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "An issue or pull request number."
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ]
+    },
+    "step": {
+      "type": "string",
+      "enum": [
+        "assign",
+        "review",
+        "signoff",
+        "sendback",
+        "land",
+        "landed",
+        "closed",
+        "pin",
+        "debug",
+        "write-tests",
+        "again",
+        "release",
+        "unblock",
+        "block",
+        "controller",
+        "wait"
+      ],
+      "description": "The step: a note the coordinator sends (assign, review, signoff, sendback, landed, closed, pin, debug, write-tests), an ask (land: req.lander.land; again: req.builder.again or req.tester.again; release: req.bridge.release), a change of the task's blocked state (block, unblock), a pass to the controller seat (controller), or no step yet (wait)."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "A reason: one line."
+    },
+    "rule": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+      "description": "The rule that decided: its name in the coordinator's rules, or `override`."
+    },
+    "seat": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "The seat the step goes to."
+    },
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "The head the step is for."
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The pull request, where it is not the task's issue."
+    },
+    "trigger": {
+      "type": "object",
+      "description": "The message that the decision answers: v2's RoutingEvent trigger.",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A place in the hub's stream: a number that only rises."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        }
+      },
+      "required": [
+        "place"
+      ]
+    },
+    "candidates": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+        "description": "A seat name: v2's seat rule."
+      },
+      "description": "The seats the rule chose among: v2's candidates."
+    },
+    "rules_revision": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The revision of doc.rules the decision was made under."
+    },
+    "supersedes": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The decision this one replaces, which is in force no longer."
+    },
+    "acted": {
+      "type": "boolean",
+      "description": "false: a new rule that runs without acting; its decision is published and not acted on. Absent means true."
+    },
+    "override": {
+      "type": "object",
+      "description": "Where the decision is an override's step: its request.",
+      "properties": {
+        "request": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        },
+        "over": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "The seat named with --over."
+        }
+      },
+      "required": [
+        "request"
+      ]
+    },
+    "build": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "description": "For again or debug: the build."
+    },
+    "run": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "description": "For again or debug: the test run."
+    }
+  },
+  "required": [
+    "task",
+    "step",
+    "reason"
+  ]
+}

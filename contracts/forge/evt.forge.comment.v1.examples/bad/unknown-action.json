@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "forge-comment-hgl-ai-2385-901",
+    "kind": "evt.forge.comment",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "forge"
+  },
+  "body": {
+    "repo": "hgl-ai",
+    "number": 2385,
+    "comment": 901,
+    "action": "pinned",
+    "author": "hgl-bot",
+    "owner": false
+  }
+}

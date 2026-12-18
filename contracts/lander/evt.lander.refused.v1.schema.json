@@ -1,0 +1,96 @@
+{
+  "type": "object",
+  "description": "evt.lander.refused: a land ask the rules refuse, with what is missing.",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "An issue or pull request number."
+    },
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A full 40-character commit."
+    },
+    "main": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A full 40-character commit."
+    },
+    "missing": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": [
+              "review",
+              "gate",
+              "thread",
+              "bar",
+              "question",
+              "one-unit",
+              "open",
+              "mergeable",
+              "settings"
+            ],
+            "description": "A landing prerequisite: the review the tier asks for; the gate on a platform; no blocking thread; the owner's bar; no question to the owner open on the change; one change, one unit; the pull request open at this head; git can merge the head onto main; the landing settings could be read."
+          },
+          "holds": {
+            "type": "boolean",
+            "description": "Whether it holds."
+          },
+          "platform": {
+            "type": "string",
+            "pattern": "^[a-z0-9]+-[a-z0-9_]+$",
+            "description": "For gate: the platform."
+          },
+          "build": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "description": "A build id."
+          },
+          "run": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "description": "A test run id."
+          },
+          "detail": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "What is missing or fails, or the builder's or the tester's reason."
+          }
+        },
+        "required": [
+          "name",
+          "holds"
+        ]
+      },
+      "description": "Each prerequisite that is missing or fails."
+    },
+    "request": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The req.lander.land that was refused."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "A reason: one line."
+    }
+  },
+  "required": [
+    "repo",
+    "pr",
+    "head",
+    "missing"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "seat": "w91",
+  "host": "build-1",
+  "role": "implementor",
+  "state": "held",
+  "held": {
+    "hold": "7",
+    "rules_revision": 41
+  },
+  "waits": {
+    "on": "hold",
+    "detail": "7",
+    "since": "20261218T160000Z"
+  },
+  "folded": {
+    "place": 88010,
+    "id": "bridge-seat-w91-12"
+  }
+}

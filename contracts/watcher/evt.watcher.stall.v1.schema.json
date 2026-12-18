@@ -1,0 +1,131 @@
+{
+  "type": "object",
+  "description": "evt.watcher.stall: one thing past its limit, on one tick of the watcher's schedule.",
+  "properties": {
+    "what": {
+      "type": "string",
+      "enum": [
+        "pr-waits",
+        "idle-seat",
+        "unread-inbox",
+        "disk",
+        "schedule-missed",
+        "restart-hold",
+        "reboot-pending",
+        "not-run",
+        "forge-aside"
+      ],
+      "description": "What is stuck, as the card lists it: a pull request that waits; an idle seat beside ready work; an unread inbox; a disk that is filling; a schedule that did not run; a restart hold that was not cleared; a host stopped for a reboot and not rebooted; a seat that waits on a build or a test run that was not run; a record that the forge adaptor set aside and has not written."
+    },
+    "item": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Which one: a document's key, a seat, a host, a schedule, a build or a message id."
+    },
+    "since": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "Since when it has been so."
+    },
+    "limit": {
+      "type": "object",
+      "description": "Which limit was passed.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "description": "The limit's `what` in doc.rules stall_limits."
+        },
+        "seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The limit."
+        },
+        "rules_revision": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A document revision: the bucket's."
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "tick": {
+      "type": "object",
+      "description": "The tick the watcher looked on.",
+      "properties": {
+        "schedule": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_=-]{0,63}$",
+          "description": "A schedule's name: v2's TimerName."
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "schedule",
+        "seq"
+      ]
+    },
+    "task": {
+      "type": "object",
+      "description": "A task: its repository and issue.",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "An issue or pull request number."
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ]
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "An issue or pull request number."
+    },
+    "seat": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "A seat name: v2's seat rule."
+    },
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "A host label: v2's host rule."
+    },
+    "build": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "description": "For not-run: the build that was not run."
+    },
+    "run": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "description": "For not-run: the test run that was not run."
+    }
+  },
+  "required": [
+    "what",
+    "item",
+    "since",
+    "limit"
+  ]
+}

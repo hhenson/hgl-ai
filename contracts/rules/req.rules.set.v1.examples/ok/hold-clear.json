@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "rs-20261218-003",
+    "kind": "req.rules.set",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "operator",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.operator.rs-20261218-003"
+  },
+  "body": {
+    "key": "holds.7",
+    "value": null,
+    "reason": "disk checked",
+    "by": "owner"
+  }
+}

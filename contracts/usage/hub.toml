@@ -1,0 +1,10 @@
+# The hub rights of the usage unit (contracts/README.md; file.hub.v1).
+# It publishes evt.usage.> and writes doc.usage.> by its name.
+unit = "usage"
+identity = "usage"
+
+[requests."req.usage.health"]
+senders = ["deploy", "operator"]
+
+[requests."req.usage.override"]
+senders = ["operator"]

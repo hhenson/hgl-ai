@@ -1,0 +1,78 @@
+{
+  "type": "object",
+  "description": "doc.lander.queue.<repo>: the lander's queue for one repository.",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "asks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "pr": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "An issue or pull request number."
+          },
+          "head": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "The head the ask was made for."
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The entry's own revision: it rises at each change of the entry. drop names it."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "waiting",
+              "gating",
+              "under-way"
+            ]
+          },
+          "request": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The req.lander.land, or the override, that made the ask."
+          },
+          "by": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "Who asked."
+          },
+          "since": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          },
+          "override": {
+            "type": "boolean",
+            "description": "An override's merge: it goes ahead of the asks that wait for evidence."
+          }
+        },
+        "required": [
+          "pr",
+          "head",
+          "revision",
+          "state"
+        ]
+      },
+      "description": "The asks in the order the lander takes them."
+    },
+    "mark": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "The lander's mark, as it last moved it."
+    }
+  },
+  "required": [
+    "repo",
+    "asks"
+  ]
+}

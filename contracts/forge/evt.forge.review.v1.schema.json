@@ -1,0 +1,56 @@
+{
+  "type": "object",
+  "description": "evt.forge.review: a review on a pull request.",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "An issue or pull request number."
+    },
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "The head the review is at."
+    },
+    "review": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The review's id on the forge."
+    },
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "approved",
+        "changes-requested",
+        "commented"
+      ],
+      "description": "v2's ReviewVerdict."
+    },
+    "author": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+      "description": "A forge account, as the forge names it."
+    },
+    "owner": {
+      "type": "boolean",
+      "description": "Whether the owner wrote it: an approval by the owner is the owner's bar."
+    },
+    "blocking": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Threads that block the change, open after this review."
+    }
+  },
+  "required": [
+    "repo",
+    "pr",
+    "head",
+    "review",
+    "verdict"
+  ]
+}

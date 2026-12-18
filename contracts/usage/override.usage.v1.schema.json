@@ -1,0 +1,74 @@
+{
+  "type": "object",
+  "description": "override.usage: the body of req.usage.override for the ways on usage's card. skip and unskip are every service's, in common's override.v1.",
+  "properties": {
+    "way": {
+      "const": "rewrite",
+      "description": "rewrite ACCOUNT (rewrite a record): what is left and the reset time are set as the operator gives them, marked as the operator's."
+    },
+    "item": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,22}\\.[0-9a-f]{12}$",
+          "description": "An account: the runtime and v2's 12-hex fingerprint of its own account id."
+        },
+        "buckets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "scope": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "window": {
+                "type": "string",
+                "pattern": "^([0-9]+[hm]|week)$"
+              },
+              "used_pct": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100
+              },
+              "resets_at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+              }
+            },
+            "required": [
+              "scope",
+              "window",
+              "used_pct",
+              "resets_at"
+            ]
+          },
+          "description": "The figures, each with its reset time, until which they hold."
+        }
+      },
+      "required": [
+        "account",
+        "buckets"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "A reason: one line."
+    },
+    "thread": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "description": "The thread of an owner's ruling."
+    }
+  },
+  "required": [
+    "way",
+    "item",
+    "reason"
+  ]
+}

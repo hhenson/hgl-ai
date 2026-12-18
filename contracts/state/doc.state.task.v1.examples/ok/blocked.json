@@ -1,0 +1,42 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2385,
+  "title": "v3 contracts: the flow services",
+  "class": "complex",
+  "risk": "ordinary",
+  "state": "ready",
+  "seats": [
+    {
+      "seat": "w90",
+      "role": "implementor",
+      "since": "20261218T163359Z",
+      "note": "n-115922"
+    },
+    {
+      "seat": "neon",
+      "role": "reviewer",
+      "since": "20261218T190000Z"
+    }
+  ],
+  "pr": 2410,
+  "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+  "decision": "dec-2385-review-1",
+  "waits": {
+    "on": "review",
+    "detail": "neon",
+    "since": "20261218T190000Z"
+  },
+  "folded": {
+    "place": 88123,
+    "id": "dec-2385-review-1"
+  },
+  "blocked": {
+    "on": [
+      {
+        "repo": "hgl-ai",
+        "pr": 2390
+      }
+    ],
+    "revision": 7
+  }
+}

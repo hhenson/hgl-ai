@@ -1,0 +1,65 @@
+{
+  "tiers": [
+    {
+      "tier": "trivial",
+      "review": true
+    },
+    {
+      "tier": "ordinary",
+      "review": true
+    },
+    {
+      "tier": "sensitive",
+      "review": true,
+      "rounds": 2
+    }
+  ],
+  "paths": [
+    {
+      "pattern": "recipes/**",
+      "tier": "sensitive"
+    },
+    {
+      "pattern": "ci/v3-*",
+      "tier": "sensitive"
+    }
+  ],
+  "units": [
+    {
+      "repo": "hgl-ai",
+      "unit": "contracts",
+      "platforms": [
+        "linux-x86_64",
+        "macos-arm64"
+      ]
+    },
+    {
+      "repo": "hgl-ai",
+      "unit": "lander",
+      "platforms": [
+        "linux-x86_64",
+        "macos-arm64"
+      ],
+      "left_out": [
+        "macos-arm64"
+      ]
+    }
+  ],
+  "repos": [
+    {
+      "repo": "hgl-ai",
+      "bar": "architect",
+      "platforms": [
+        "linux-x86_64",
+        "macos-arm64"
+      ]
+    },
+    {
+      "repo": "hgraph",
+      "bar": "owner"
+    }
+  ],
+  "overriders": [
+    "operator"
+  ]
+}

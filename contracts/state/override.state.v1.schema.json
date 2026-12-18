@@ -1,0 +1,39 @@
+{
+  "type": "object",
+  "description": "override.state: the body of req.state.override for the ways on state's card. skip and unskip are every service's, in common's override.v1.",
+  "properties": {
+    "way": {
+      "const": "rebuild",
+      "description": "rebuild KEY (rewrite a record): one document is folded again from the events."
+    },
+    "item": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "pattern": "^doc\\.state\\.(task|pr|seat|host|unit)\\.[A-Za-z0-9_.=-]{1,160}$",
+          "description": "The document's key."
+        }
+      },
+      "required": [
+        "key"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "A reason: one line."
+    },
+    "thread": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "description": "The thread of an owner's ruling."
+    }
+  },
+  "required": [
+    "way",
+    "item",
+    "reason"
+  ]
+}
