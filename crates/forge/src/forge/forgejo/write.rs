@@ -530,12 +530,13 @@ fn thread_id(thread: &str) -> Option<(u64, Option<u64>)> {
         .map(|n| (n, None))
 }
 
-/// A marker alone cannot vouch for a disposition whose text was edited.
+/// A marker alone cannot vouch for a disposition whose text was edited. Only this
+/// provider's login makes its reply.
 fn exact_reply<'a>(c: &'a Conversation, text: &str) -> Option<&'a Value> {
     c.comments
         .iter()
         .skip(1)
-        .find(|m| m["body"].as_str() == Some(text))
+        .find(|m| m["body"].as_str() == Some(text) && c.by_writer(m))
 }
 
 /// A previously settled reply can still carry this marker after an edit.
@@ -546,9 +547,7 @@ fn unsettled_reply<'a>(
     record: &findings::FindingRecord,
 ) -> Option<&'a Value> {
     c.comments.iter().skip(1).find(|m| {
-        m.get("body")
-            .and_then(Value::as_str)
-            .is_some_and(|b| b.contains(marker))
+        c.carries(m, marker)
             && m["id"]
                 .as_u64()
                 .is_some_and(|id| !record.replies.contains(&id))
@@ -844,6 +843,14 @@ impl ForgeWrite for ForgejoForge<'_> {
         };
         let key = self.thread_key(repo, number, c.id);
         let (mut record, mut revision) = findings::ensure_open(store, &key).await?;
+        // A claim's reply is known by its marker on this provider's comment. Without the
+        // login it cannot be found, and an expired claim must not be posted over.
+        if c.writer_unread && record.pending.is_some() {
+            return Err(resp(
+                "thread reply",
+                "the writer's login is unreadable while a reply is claimed; nothing written",
+            ));
+        }
         let authorized = reply.seen.map(Read::decode).transpose()?;
         let changed = |c: &Conversation, r: &findings::FindingRecord| {
             authorized.as_ref().is_some_and(|v| {

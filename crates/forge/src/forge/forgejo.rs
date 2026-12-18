@@ -749,9 +749,28 @@ struct Conversation {
     signed: i64,
     first: Value,
     comments: Vec<Value>,
+    /// This provider's login, read when a comment of the pull request carries a reply
+    /// marker: only its comments can be the provider's reply by a marker (hgl-ai#1017).
+    writer: Option<String>,
+    /// A comment carries a reply marker and the login could not be read: no marker is
+    /// trusted, and no reply is posted while a claim is pending.
+    writer_unread: bool,
 }
 
 impl Conversation {
+    /// Whether `m` was made by this provider's login.
+    fn by_writer(&self, m: &Value) -> bool {
+        self.writer
+            .as_deref()
+            .zip(str_at(m, "/user/login"))
+            .is_some_and(|(w, l)| w.eq_ignore_ascii_case(&l))
+    }
+
+    /// Whether `m` is this provider's comment carrying `marker`.
+    fn carries(&self, m: &Value, marker: &str) -> bool {
+        self.by_writer(m) && str_at(m, "/body").is_some_and(|b| b.contains(marker))
+    }
+
     /// The first comment after `covered`, and its author when every comment after `covered`
     /// is by one identity (one login and one seat named on the first line); `None` otherwise.
     fn opened_after(&self, covered: u64, own: &BTreeSet<u64>) -> (&Value, Option<String>) {
@@ -790,8 +809,8 @@ impl Conversation {
         )
     }
 
-    /// This provider's own replies in the conversation: those the record lists, and one
-    /// carrying the marker of the record's pending claim (posted, not yet settled).
+    /// This provider's own replies in the conversation: those the record lists, and one its
+    /// login made carrying the marker of the record's pending claim (posted, not settled).
     fn own_replies(&self, record: Option<&findings::FindingRecord>) -> BTreeSet<u64> {
         let Some(record) = record else {
             return BTreeSet::new();
@@ -803,7 +822,7 @@ impl Conversation {
                 self.comments
                     .iter()
                     .skip(1)
-                    .filter(|m| str_at(m, "/body").is_some_and(|b| b.contains(&marker)))
+                    .filter(|m| self.carries(m, &marker))
                     .filter_map(|m| m.get("id").and_then(Value::as_u64)),
             );
         }
@@ -2127,17 +2146,27 @@ impl<'a> ForgejoForge<'a> {
     /// comment it lists among its replies, or one this provider's login made carrying its
     /// pending claim's marker (a secret only the record knows), is that thread's, on the same
     /// file. A reply that opened a conversation at its own line brings the comments that
-    /// followed it there. Without the login, a marked comment stays a thread of its own.
+    /// followed it there. Each reply goes to the thread whose record owns it, whatever
+    /// conversation it was kept in. Without the login, no marked comment joins a thread.
     async fn conversations(&self, repo: &str, number: u64) -> Result<Vec<Conversation>> {
-        let groups = self.line_conversations(repo, number).await?;
+        let mut groups = self.line_conversations(repo, number).await?;
+        let marked = groups
+            .iter()
+            .flat_map(|g| &g.comments)
+            .any(|m| str_at(m, "/body").is_some_and(|b| b.contains(findings::REPLY_MARKER)));
+        if marked {
+            let writer = self.read_account().await.ok();
+            for g in &mut groups {
+                g.writer_unread = writer.is_none();
+                g.writer.clone_from(&writer);
+            }
+        }
         let Some(store) = self.findings else {
             return Ok(groups);
         };
         let id_of = |m: &Value| m.get("id").and_then(Value::as_u64);
         // A reply's ID -> the thread whose record owns it.
         let mut owner: BTreeMap<u64, u64> = BTreeMap::new();
-        // This provider's login, read once if a marked comment needs it.
-        let mut writer: Option<Option<String>> = None;
         for g in &groups {
             // Only a later comment at another line of the same file can be one to join.
             let later: Vec<(u64, &Value)> = groups
@@ -2158,22 +2187,9 @@ impl<'a> ForgejoForge<'a> {
                 .as_ref()
                 .map(|p| findings::reply_marker(&record, &p.head, &p.reply));
             for (id, m) in later {
-                let marked = pending
-                    .as_deref()
-                    .is_some_and(|mark| str_at(m, "/body").is_some_and(|b| b.contains(mark)));
-                let mut own = record.replies.contains(&id);
-                if !own && marked {
-                    if writer.is_none() {
-                        writer = Some(self.read_account().await.ok());
-                    }
-                    let login = str_at(m, "/user/login");
-                    own = writer
-                        .as_ref()
-                        .and_then(Option::as_deref)
-                        .zip(login)
-                        .is_some_and(|(w, l)| w.eq_ignore_ascii_case(&l));
-                }
-                if own {
+                if record.replies.contains(&id)
+                    || pending.as_deref().is_some_and(|mark| g.carries(m, mark))
+                {
                     owner.entry(id).or_insert(g.id);
                 }
             }
@@ -2192,25 +2208,27 @@ impl<'a> ForgejoForge<'a> {
             }
             to
         };
+        // Each owned reply goes to the thread whose record owns it. The other comments of a
+        // conversation a reply opened follow that reply's thread.
         let mut joining: BTreeMap<u64, Vec<Value>> = BTreeMap::new();
         let mut kept = Vec::with_capacity(groups.len());
         for mut h in groups {
-            if owner.contains_key(&h.id) {
-                joining
-                    .entry(target(h.id))
-                    .or_default()
-                    .append(&mut h.comments);
-                continue;
+            let follow = owner.contains_key(&h.id).then(|| target(h.id));
+            let mut stay = Vec::new();
+            for m in std::mem::take(&mut h.comments) {
+                match id_of(&m)
+                    .filter(|id| owner.contains_key(id))
+                    .map(target)
+                    .or(follow)
+                {
+                    Some(to) => joining.entry(to).or_default().push(m),
+                    None => stay.push(m),
+                }
             }
-            let (out, stay) = std::mem::take(&mut h.comments)
-                .into_iter()
-                .partition::<Vec<_>, _>(|m| id_of(m).is_some_and(|id| owner.contains_key(&id)));
-            for m in out {
-                let to = target(id_of(&m).expect("an owned reply has an ID"));
-                joining.entry(to).or_default().push(m);
+            if follow.is_none() {
+                h.comments = stay;
+                kept.push(h);
             }
-            h.comments = stay;
-            kept.push(h);
         }
         for c in &mut kept {
             if let Some(mut more) = joining.remove(&c.id) {
@@ -2253,6 +2271,8 @@ impl<'a> ForgejoForge<'a> {
                 signed,
                 first,
                 comments,
+                writer: None,
+                writer_unread: false,
             });
         }
         Ok(out)

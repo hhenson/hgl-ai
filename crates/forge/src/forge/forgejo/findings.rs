@@ -269,8 +269,11 @@ pub fn reply_marker(record: &FindingRecord, head: &str, reply: &str) -> String {
         record.marker,
         head.to_ascii_lowercase()
     ));
-    format!("<!-- hgl-ai reply {mark} -->")
+    format!("{REPLY_MARKER}{mark} -->")
 }
+
+/// How every reply marker begins.
+pub const REPLY_MARKER: &str = "<!-- hgl-ai reply ";
 
 /// Where the records are kept: the hub's state bucket, or memory in tests.
 pub trait FindingStore: Send + Sync {

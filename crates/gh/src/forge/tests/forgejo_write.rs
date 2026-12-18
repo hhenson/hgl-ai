@@ -94,6 +94,8 @@ struct State {
     pull_fails: bool,
     /// The new-side line Forgejo keeps a posted reply at, if not the one asked (hgl-ai#1017).
     reply_line: Option<u64>,
+    /// The account read fails (HTTP 500).
+    user_fails: bool,
 }
 
 /// A stateful Forgejo for pull request #7 of `org-alpha/alpha`.
@@ -138,6 +140,7 @@ impl Fake {
                 on_pull_read: None,
                 pull_fails: false,
                 reply_line: None,
+                user_fails: false,
             }),
         })
     }
@@ -267,6 +270,7 @@ impl Fake {
             ),
             p if p == format!("{R}/issues/7/comments") => Self::page(s.issue_comments.clone()),
             p if p == format!("{R}/issues") => Self::page(s.issues.clone()),
+            "user" if s.user_fails => Self::json(500, json!({})),
             "user" => Self::json(200, json!({"login": "bridge-host"})),
             // The open list of `open_pull_evidence` (#832 PR 2): #7 alone, from this repository.
             p if p == format!("{R}/pulls") => Self::page(vec![json!({
@@ -3808,8 +3812,9 @@ async fn a_moved_reply_keeps_exact_head_validation() {
     );
 }
 
-/// The owner/controller/opener rule is unchanged for a thread whose reply moved: another
-/// seat is refused with nothing written.
+/// The owner/controller/opener rule is unchanged for a thread whose reply moved: with the
+/// moved reply joined to the starter, another seat is refused with nothing written, and the
+/// opener's retry finds the reply.
 #[tokio::test]
 async fn a_moved_thread_is_resolved_only_by_its_opener_the_owner_or_the_controller() {
     let fx = Fx::new();
@@ -3817,6 +3822,18 @@ async fn a_moved_thread_is_resolved_only_by_its_opener_the_owner_or_the_controll
     let t = fx.moving_thread();
     let forge = fx.forge(None).with_existing_findings(&store);
     let s = settings();
+    let opener = Asker::Seat(seat("w5"));
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    assert!(
+        thread_resolve::resolve(&forge, &s, "alpha", &opener, &fx.request(t, HEAD), &none())
+            .await
+            .is_err()
+    );
+    fx.fake.set(|s| s.review_answer = Answer::Ok);
+    let threads = forge.review_threads("alpha", 7).await.unwrap();
+    assert_eq!(threads.len(), 1, "the moved reply is regrouped");
+    let before = findings::read(&store, &key(t)).await.unwrap();
+    let writes = fx.fake.writes().len();
     let err = thread_resolve::resolve(
         &forge,
         &s,
@@ -3828,20 +3845,15 @@ async fn a_moved_thread_is_resolved_only_by_its_opener_the_owner_or_the_controll
     .await
     .unwrap_err();
     assert!(matches!(err, Error::ThreadForbidden));
-    assert!(fx.fake.writes().is_empty());
+    assert_eq!(fx.fake.writes().len(), writes);
+    assert_eq!(findings::read(&store, &key(t)).await.unwrap(), before);
     assert_eq!(
-        thread_resolve::resolve(
-            &forge,
-            &s,
-            "alpha",
-            &Asker::Seat(seat("w5")),
-            &fx.request(t, HEAD),
-            &none(),
-        )
-        .await
-        .unwrap(),
+        thread_resolve::resolve(&forge, &s, "alpha", &opener, &fx.request(t, HEAD), &none())
+            .await
+            .unwrap(),
         ThreadResolution::Resolved
     );
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
 }
 
 /// Only this provider's login carries a claim's marker into the thread: another login quoting
@@ -3869,5 +3881,168 @@ async fn a_quoted_marker_by_another_login_joins_no_thread() {
     let mut state: Vec<_> = threads.iter().map(|t| (t.id.clone(), t.resolved)).collect();
     state.sort();
     assert_eq!(state, vec![(tid(t), false), (tid(quote), false)]);
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+}
+
+impl Fx {
+    /// The ID and body of the newest review's first code comment.
+    fn last_reply(&self) -> (u64, String) {
+        let mut out = (0, String::new());
+        self.fake.set(|s| {
+            let c = &s.reviews.last().unwrap().2[0];
+            out = (
+                c["id"].as_u64().unwrap(),
+                c["body"].as_str().unwrap().to_owned(),
+            );
+        });
+        out
+    }
+}
+
+/// Review r23 P1: a foreign comment quoting the pending claim's marker is never the claim's
+/// reply. Following the moved reply at its line it is a question (it changes the read, and
+/// the retry answers it); alone, it joins no thread and settles no claim.
+#[tokio::test]
+async fn a_foreign_quote_of_the_claims_marker_is_never_its_reply() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.moving_thread();
+    let request = fx.request(t, HEAD);
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    fx.resolve_as_controller(&store, &request).await;
+    fx.fake.set(|s| s.review_answer = Answer::Ok);
+    let (reply, body) = fx.last_reply();
+    let forge = fx.forge(None).with_existing_findings(&store);
+    let before = forge.review_threads("alpha", 7).await.unwrap();
+    let quote = fx.fake.thread("owner-login", &body, CAP, MOVED_LINE);
+    let threads = forge.review_threads("alpha", 7).await.unwrap();
+    assert_eq!(threads.len(), 1, "the quote follows the moved reply");
+    assert_ne!(threads[0].seen, before[0].seen, "the quote is a question");
+    assert_eq!(
+        fx.resolve_as_controller(&store, &request).await,
+        ResolveOutcome::Resolved
+    );
+    assert_eq!(
+        fx.fake.posts_to("pulls/7/reviews"),
+        2,
+        "the question is answered"
+    );
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert!(record.replies.contains(&reply) && !record.replies.contains(&quote));
+
+    // Alone: the claim's own reply is gone and only the quote carries its marker.
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.moving_thread();
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    fx.resolve_as_controller(&store, &request).await;
+    fx.fake.set(|s| s.review_answer = Answer::Ok);
+    let (reply, body) = fx.last_reply();
+    fx.fake.set(|s| {
+        s.reviews
+            .retain(|(_, _, c)| c[0]["id"].as_u64() != Some(reply))
+    });
+    let quote = fx.fake.thread("owner-login", &body, CAP, MOVED_LINE);
+    let claimed = findings::read(&store, &key(t)).await.unwrap();
+    let forge = fx.forge(None).with_existing_findings(&store);
+    let mut state: Vec<_> = forge
+        .review_threads("alpha", 7)
+        .await
+        .unwrap()
+        .iter()
+        .map(|t| (t.id.clone(), t.resolved))
+        .collect();
+    state.sort();
+    assert_eq!(state, vec![(tid(t), false), (tid(quote), false)]);
+    assert_eq!(
+        fx.resolve_as_controller(&store, &request).await,
+        ResolveOutcome::FindingChanged {
+            during: "pending reply claim".into(),
+            reply_acknowledged: false,
+        }
+    );
+    assert_eq!(findings::read(&store, &key(t)).await.unwrap(), claimed);
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+}
+
+/// Review r23 P2: two threads whose replies Forgejo keeps at one line. Each reply goes to
+/// the thread whose record owns it, not to the thread of the first reply at that line.
+#[tokio::test]
+async fn co_located_moved_replies_go_to_the_threads_that_own_them() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    fx.fake.set(|s| s.reply_line = Some(MOVED_LINE));
+    let a = fx
+        .fake
+        .thread("bridge-host", "[codex] (w5, gpt) P1: first", CAP, 10);
+    let b = fx
+        .fake
+        .thread("bridge-host", "[codex] (w6, gpt) P1: second", CAP, 20);
+    for t in [a, b] {
+        assert_eq!(
+            fx.resolve_as_controller(&store, &fx.request(t, HEAD)).await,
+            ResolveOutcome::Resolved
+        );
+    }
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 2);
+    let state: Vec<_> = fx
+        .forge(None)
+        .with_existing_findings(&store)
+        .review_threads("alpha", 7)
+        .await
+        .unwrap()
+        .iter()
+        .map(|t| (t.id.clone(), t.resolved))
+        .collect();
+    assert_eq!(state, vec![(tid(a), true), (tid(b), true)]);
+    for t in [a, b] {
+        let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+        assert_eq!(record.replies.len(), 1);
+        assert!(fx.lines().contains(&(record.replies[0], MOVED_LINE)));
+    }
+    let (ra, _) = findings::read(&store, &key(a)).await.unwrap().unwrap();
+    let (rb, _) = findings::read(&store, &key(b)).await.unwrap().unwrap();
+    assert_ne!(ra.replies, rb.replies);
+}
+
+/// Review r23 P2: with a claim expired and the writer's login unreadable, the claim's reply
+/// cannot be found, so nothing is posted over it. Once the login reads, the retry finds the
+/// reply and posts nothing.
+#[tokio::test]
+async fn an_unreadable_login_after_claim_expiry_posts_nothing() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.moving_thread();
+    let request = fx.request(t, HEAD);
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    fx.resolve_as_controller(&store, &request).await;
+    fx.fake.set(|s| {
+        s.review_answer = Answer::Ok;
+        s.user_fails = true;
+    });
+    fx.advance(findings::CLAIM_TTL + 1);
+    let claimed = findings::read(&store, &key(t)).await.unwrap();
+    let forge = fx.forge(None).with_existing_findings(&store);
+    let s = settings();
+    let controller = Asker::Seat(s.controller.clone());
+    let err = thread_resolve::resolve(&forge, &s, "alpha", &controller, &request, &none())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("login is unreadable"), "{err}");
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+    assert_eq!(findings::read(&store, &key(t)).await.unwrap(), claimed);
+    assert!(
+        forge
+            .review_threads("alpha", 7)
+            .await
+            .unwrap()
+            .iter()
+            .all(|t| !t.resolved)
+    );
+    fx.fake.set(|s| s.user_fails = false);
+    assert_eq!(
+        fx.resolve_as_controller(&store, &request).await,
+        ResolveOutcome::Resolved
+    );
     assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
 }
