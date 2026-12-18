@@ -1,0 +1,26 @@
+{
+  "env": {
+    "id": "note-0028-7c1e",
+    "kind": "note.build",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "builder.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "to": "seat-a"
+  },
+  "body": {
+    "v": 1,
+    "id": "b",
+    "repo": "demo",
+    "host": "lab1",
+    "platform": "linux",
+    "executor": "local",
+    "status": "passed",
+    "started_at": "20261127T083000Z",
+    "log_dir": "",
+    "steps": []
+  }
+}

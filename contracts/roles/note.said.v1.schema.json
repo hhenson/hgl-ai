@@ -1,28 +1,26 @@
 {
   "type": "object",
   "properties": {
-    "thread": {
+    "body": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "An id: one item, never a second."
-    },
-    "text": {
-      "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     },
     "by": {
       "type": "string",
-      "minLength": 1,
-      "description": "The owner's handle."
+      "pattern": "^[A-Za-z0-9_.'-]([A-Za-z0-9 _.'-]{0,29}[A-Za-z0-9_.'-])?$",
+      "description": "v2 Note.by: the owner's handle (check_handle); only an owner note has it."
     },
-    "relayed": {
-      "type": "boolean",
-      "description": "Relayed by the operator."
+    "priority": {
+      "enum": [
+        "normal",
+        "high"
+      ],
+      "description": "v2 NotePriority; absent is normal."
     }
   },
   "required": [
-    "thread",
-    "text"
+    "body"
   ],
-  "description": "note.said: the owner's: the owner's words to a seat, on a thread of their own. Body of a note to a seat. From v2 Note kind `note` from the owner."
+  "description": "note.said: the owner's: the owner's words to a seat, unasked. From v2 kind `note` from the owner (Effects.notes). Body of a v2 Note (crates/proto/src/note.rs), less the envelope: created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about."
 }

@@ -3,13 +3,13 @@
     "id": "evt-0010-7c1e",
     "kind": "evt.bridge.drain",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "bridge.host-a"
   },
   "body": {
     "host": "host-a",
-    "hold": "restart-host-a",
-    "boot": "b7e0c2d4",
+    "hold": 4,
+    "boot": "b",
     "outcome": "drained"
   }
 }

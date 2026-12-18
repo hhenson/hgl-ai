@@ -1,17 +1,21 @@
 {
   "args": [
-    "--question-file",
-    "q.md",
+    "--title",
+    "Drain wording",
+    "--priority",
+    "p2",
+    "--question",
+    "Keep the v2 drain wording?",
     "--option",
-    "a=Keep it",
+    "a:Keep it",
     "--option",
-    "b=Use the card's",
+    "b:Use the card's",
     "--suggest",
     "b",
     "--json"
   ],
   "exit": 0,
   "result": {
-    "id": "evt-0022-7c1e"
+    "id": "q-0123abcd"
   }
 }

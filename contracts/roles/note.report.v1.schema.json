@@ -1,6 +1,11 @@
 {
   "type": "object",
   "properties": {
+    "body": {
+      "type": "string",
+      "minLength": 1,
+      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+    },
     "of": {
       "enum": [
         "debug",
@@ -22,19 +27,6 @@
       "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
       "description": "A test run of the tester."
     },
-    "text": {
-      "type": "string",
-      "minLength": 1
-    },
-    "cause": {
-      "type": "string",
-      "minLength": 1
-    },
-    "change": {
-      "type": "string",
-      "minLength": 1,
-      "description": "The change the debugger proposes."
-    },
     "branch": {
       "type": "string",
       "minLength": 1,
@@ -47,8 +39,8 @@
     }
   },
   "required": [
-    "of",
-    "text"
+    "body",
+    "of"
   ],
-  "description": "note.report: a role's: a debugger's cause and proposed change, or a test writer's tests and what they showed, to the seat that asked. Body of a note to a seat. New."
+  "description": "note.report: a role's: a debugger's cause and proposed change, or a test writer's tests and what they showed, to the seat that asked. No v2 source. The text is v2's Note.body."
 }

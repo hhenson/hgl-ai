@@ -21,10 +21,37 @@
               "result"
             ]
           },
-          "session": {
+          "session_id": {
             "type": "string",
             "minLength": 1,
-            "description": "The vendor session, new or continued."
+            "description": "The session, thread or conversation id."
+          },
+          "result_ok": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "true success, false an error result, null none seen."
+          },
+          "quota": {
+            "type": "boolean",
+            "description": "Refused for quota: the allowance is spent."
+          },
+          "rate_limit": {
+            "type": "boolean",
+            "description": "A vendor rate limit; a retry may pass."
+          },
+          "network": {
+            "type": "boolean",
+            "description": "A network error; a retry may pass."
+          },
+          "activity": {
+            "type": "boolean",
+            "description": "Output beyond the vendor's refusal protocol."
+          },
+          "error": {
+            "type": "string",
+            "maxLength": 500
           },
           "input_tokens": {
             "type": "integer",
@@ -34,50 +61,52 @@
             "type": "integer",
             "minimum": 0
           },
-          "limit": {
-            "enum": [
-              "spent",
-              "rate"
+          "ended": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "exited",
+                  "timed-out",
+                  "memory-cap",
+                  "stopped",
+                  "controller-ended",
+                  "shutdown-killed",
+                  "spawn-failed",
+                  "cannot-start"
+                ],
+                "description": "v2 Ended, by variant: exited by itself; the time or memory cap; stopped as its task ended; ended after the controller's answer; killed at shutdown; not started (a retry may start it); cannot start (a retry fails the same way)."
+              },
+              "status": {
+                "type": "integer",
+                "description": "exited: the status, 128 + N for signal N."
+              },
+              "why": {
+                "type": "string",
+                "minLength": 1,
+                "description": "controller-ended, spawn-failed, cannot-start: the reason."
+              }
+            },
+            "required": [
+              "kind"
             ],
-            "description": "spent: the account's allowance. rate: a rate limit that passes."
-          },
-          "resets": {
-            "type": "string",
-            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
-            "description": "UTC, for a person to read. It orders nothing."
-          },
-          "ending": {
-            "enum": [
-              "done",
-              "spent",
-              "rate",
-              "refused",
-              "crashed",
-              "network",
-              "start-failed"
-            ],
-            "description": "done: the model finished. spent: the allowance is spent. refused: the vendor refused the run. crashed: the CLI failed. From v2 Parsed (quota, rate_limit, network, result_ok)."
-          },
-          "exit": {
-            "type": "integer",
-            "description": "The vendor CLI's exit status."
-          },
-          "error": {
-            "type": "string",
-            "minLength": 1
+            "description": "v2 Ended (crates/seats/src/proc.rs), as {kind, status | why}."
           }
         },
         "required": [
           "line"
         ],
-        "description": "One line.",
+        "description": "One line on stdout, one JSON object. The fields are v2 Parsed's and Ended's.",
         "oneOf": [
           {
             "properties": {
               "line": {
                 "const": "started"
               }
-            }
+            },
+            "required": [
+              "session_id"
+            ]
           },
           {
             "properties": {
@@ -92,9 +121,7 @@
                 "const": "limit"
               }
             },
-            "required": [
-              "limit"
-            ]
+            "description": "quota or rate_limit is true."
           },
           {
             "properties": {
@@ -103,7 +130,8 @@
               }
             },
             "required": [
-              "ending"
+              "ended",
+              "result_ok"
             ]
           }
         ]
@@ -121,7 +149,7 @@
     "exit",
     "lines"
   ],
-  "description": "cmd.seat.run: `<adaptor> run --worktree DIR --model MODEL [--effort E] [--session ID] --prompt-file FILE`: a prompt in a worktree, in a new or a continued session. Lines out: started, usage, limit, and last the result with its session. Exit 0 where the result is done, else 1. Every vendor gives the same shapes. From v2 crates/seats/src/adapter.rs.",
+  "description": "cmd.seat.run: `<adaptor> run --cwd DIR --model MODEL [--effort E] [--resume SESSION] [--writable DIR]... [--capture] < PROMPT`: one vendor run (v2 TurnInput, crates/seats/src/adapter.rs). Lines out: started, usage, limit, and last the result with its session. A spent allowance (quota), a refusal (result_ok false) and a crash (ended exited non-zero) are told apart. Exit 0 where v2's success holds (exited 0 and result_ok true), else 1.",
   "oneOf": [
     {
       "properties": {

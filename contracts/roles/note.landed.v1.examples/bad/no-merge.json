@@ -3,17 +3,17 @@
     "id": "note-0013-7c1e",
     "kind": "note.landed",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "coordinator",
     "about": {
       "repo": "demo",
-      "issue": 12
+      "issue": 12,
+      "pr": 40,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
     },
     "to": "seat-a"
   },
   "body": {
-    "repo": "demo",
-    "issue": 12,
-    "pr": 40
+    "body": "[claude] Landed on demo main: #40 at cccccccc (drain answer). Closes #12. Heads are in state/main.\n"
   }
 }

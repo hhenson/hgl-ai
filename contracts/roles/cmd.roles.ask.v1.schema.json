@@ -18,7 +18,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.roles.ask: `hgl-ai ask --question-file FILE [--option KEY=TEXT]... [--suggest KEY] [--json]`: a question for the owner. From v2 `hgl-ai ask`.",
+  "description": "cmd.roles.ask: `hgl-ai ask --title T --priority p1|p2|p3 --question Q [--issue R#N] [--context C | --context-file FILE] [--option LABEL:LINE]... [--suggest LABEL] [--json]` (v2 AskArgs, crates/hgl-ai/src/cmd/owner.rs). It sends evt.roles.question; v2's `--from` is the seat the bridge stamps.",
   "oneOf": [
     {
       "properties": {
@@ -32,8 +32,8 @@
           "properties": {
             "id": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "The evt.roles.question it was sent as; the owner unit keys the thread by it."
+              "pattern": "^q-[0-9a-f]{8}$",
+              "description": "v2: the thread id, `q-` and 8 hex."
             }
           },
           "required": [

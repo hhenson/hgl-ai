@@ -1,0 +1,36 @@
+{
+  "args": [
+    "--request",
+    "make.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "seat": "seat-a",
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "create": {
+      "kind": "implement",
+      "title": "Fix the drain answer"
+    }
+  },
+  "result": {
+    "dir": "work/demo-12",
+    "file": {
+      "seat": "seat-a",
+      "repo": "demo",
+      "issue": 12,
+      "review": false,
+      "branch": "q12-fix",
+      "base": "origin/main",
+      "main": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344",
+      "start": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344",
+      "created_at": "20261218T163300Z",
+      "sessions": {},
+      "class": "complex"
+    },
+    "reused": false
+  }
+}

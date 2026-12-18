@@ -1,22 +1,24 @@
 {
   "env": {
-    "id": "req-0020-7c1e",
+    "id": "req-0023-7c1e",
     "kind": "req.bridge.run",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "operator",
-    "until": "2026-12-18T16:39:00Z",
+    "until": "20261218T163900Z",
     "reply": "_INBOX.coordinator.7c1e"
   },
   "body": {
-    "action": "end",
     "wait": {
       "seat": "seat-a",
       "task": {
         "repo": "demo",
         "issue": 12
-      },
-      "on": "b-5521"
-    }
+      }
+    },
+    "decision": {
+      "action": "end"
+    },
+    "reason": "build will not come"
   }
 }

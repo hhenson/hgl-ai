@@ -1,21 +1,23 @@
 {
   "type": "object",
   "properties": {
-    "turn": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "The turn."
-    },
     "phase": {
       "enum": [
         "started",
         "ended",
         "failed"
-      ]
+      ],
+      "description": "Added (card). v2 publishes only a failure as an event."
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+      "description": "v2 turn id: <UTC>-<host>-<seat>-<instance>-<n> (turns.rs check_id)."
     },
     "host": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "maxLength": 64
     },
     "seat": {
       "type": "string",
@@ -25,20 +27,24 @@
     "role": {
       "enum": [
         "controller",
-        "triage",
         "architect",
+        "triage",
         "implementor",
         "reviewer",
         "debugger",
         "test-writer",
         "pin-updater"
       ],
-      "description": "A role that roles runs in a seat."
+      "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2)."
     },
     "runtime": {
-      "type": "string",
-      "minLength": 1,
-      "description": "The vendor CLI: claude, codex, agy, kimi."
+      "enum": [
+        "claude",
+        "codex",
+        "agy",
+        "kimi"
+      ],
+      "description": "v2 Runtime."
     },
     "family": {
       "type": "string",
@@ -47,55 +53,21 @@
     },
     "model": {
       "type": "string",
-      "minLength": 1
+      "maxLength": 128
     },
     "effort": {
       "type": "string",
       "minLength": 1
     },
-    "account": {
-      "type": "string",
-      "minLength": 1
-    },
-    "note": {
+    "target": {
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-          "description": "The note's envelope id."
-        },
         "kind": {
-          "type": "string",
-          "minLength": 1
+          "enum": [
+            "inbox",
+            "tree"
+          ]
         },
-        "place": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "The place the hub gave a message in its stream."
-        },
-        "sender": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "required": [
-        "id"
-      ],
-      "description": "The note the turn delivers."
-    },
-    "override": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "A turn that an override started (`ready`): the request."
-    },
-    "task": {
-      "type": "object",
-      "required": [
-        "repo",
-        "issue"
-      ],
-      "properties": {
         "repo": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
@@ -104,46 +76,303 @@
         "issue": {
           "type": "integer",
           "minimum": 1
+        },
+        "review": {
+          "type": "boolean"
         }
       },
-      "description": "A task: repository and issue."
+      "required": [
+        "kind"
+      ],
+      "description": "v2 TurnTarget.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "inbox"
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "tree"
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        }
+      ]
     },
-    "tree": {
+    "started_at": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "A tree of tree, by its id on its host."
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
     },
-    "started": {
+    "ended_at": {
       "type": "string",
-      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
-      "description": "UTC, for a person to read. It orders nothing."
-    },
-    "ended": {
-      "type": "string",
-      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
-      "description": "UTC, for a person to read. It orders nothing."
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
     },
     "duration_ms": {
       "type": "integer",
       "minimum": 0
+    },
+    "outcome": {
+      "enum": [
+        "running",
+        "clean",
+        "quota",
+        "failed",
+        "stopped",
+        "shutdown",
+        "blocked",
+        "busy",
+        "prep-failed",
+        "cannot-start"
+      ],
+      "description": "v2 TurnRecord.outcome, as roles writes it."
+    },
+    "trigger": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "A stream sequence."
+          },
+          "delivery": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "A stream sequence."
+          },
+          "kind": {
+            "type": "string",
+            "description": "v2 Kind of a note."
+          },
+          "from": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat."
+          },
+          "to": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat."
+          },
+          "repo": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "description": "A repository key."
+          },
+          "issue": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+          },
+          "preview": {
+            "type": "string",
+            "maxLength": 1024
+          }
+        },
+        "required": [
+          "seq",
+          "delivery",
+          "kind",
+          "from",
+          "to",
+          "at",
+          "preview"
+        ],
+        "description": "v2 TurnTrigger."
+      },
+      "description": "The notes that woke the turn."
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "enum": [
+              "note",
+              "github",
+              "command",
+              "decision",
+              "status"
+            ]
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+          },
+          "note_kind": {
+            "type": "string",
+            "description": "v2 Kind of a note."
+          },
+          "to": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat."
+          },
+          "repo": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "description": "A repository key."
+          },
+          "issue": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "head": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "A full commit."
+          },
+          "op": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "argv": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "exit": {
+            "type": "integer"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 512
+          }
+        },
+        "required": [
+          "kind",
+          "at"
+        ],
+        "description": "v2 TurnAction."
+      }
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 8192
+    },
+    "error": {
+      "type": "string",
+      "maxLength": 512
+    },
+    "thinking": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "summary",
+            "full",
+            "none"
+          ]
+        },
+        "runtime": {
+          "enum": [
+            "claude",
+            "codex",
+            "agy",
+            "kimi"
+          ],
+          "description": "v2 Runtime."
+        },
+        "text": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "runtime",
+        "text"
+      ],
+      "description": "v2 TurnThinking."
+    },
+    "runbook": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "const": "controller.runbook"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "key",
+        "revision"
+      ],
+      "description": "v2 TurnRunbook."
+    },
+    "files_changed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "note": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "kind": {
+          "type": "string",
+          "description": "v2 Kind of a note."
+        },
+        "from": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat."
+        }
+      },
+      "required": [
+        "seq",
+        "kind",
+        "from"
+      ],
+      "description": "v2 EventNoteRef: the note the run handled."
+    },
+    "override": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "Added (card): a turn that the bridge's `ready` override started."
     },
     "ending": {
       "type": "object",
       "properties": {
         "kind": {
           "enum": [
-            "done",
             "crashed",
             "limit",
             "start-failed",
-            "ended",
-            "spent",
+            "controller-ended",
+            "allowance-spent",
             "restart"
           ],
-          "description": "done: the turn ran to its end. crashed: the runtime failed. limit: a hard limit stopped it. start-failed: it could not start. ended: req.bridge.run ended it. spent: the allowance is spent. restart: the bridge found it started and not ended. From v2 EventEnding."
+          "description": "v2 EventEnding; restart is added (card): a turn the bridge found started and not ended."
         },
         "exit": {
           "type": "integer"
+        },
+        "why": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
         },
         "limit": {
           "enum": [
@@ -151,37 +380,102 @@
             "memory"
           ]
         },
-        "why": {
+        "reason": {
           "type": "string",
-          "minLength": 1
-        },
-        "request": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-          "description": "ended: the req.bridge.run that ended it."
+          "minLength": 1,
+          "maxLength": 512
         }
       },
       "required": [
         "kind"
       ],
-      "description": "How the turn ended."
+      "description": "v2 EventEnding (crates/proto/src/events.rs).",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "crashed",
+                "allowance-spent",
+                "restart"
+              ]
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "limit"
+            }
+          },
+          "required": [
+            "limit"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "start-failed"
+            }
+          },
+          "required": [
+            "why"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "controller-ended"
+            }
+          },
+          "required": [
+            "reason"
+          ]
+        }
+      ]
     },
-    "summary": {
+    "progress": {
       "type": "string",
-      "minLength": 1
+      "maxLength": 4096
     },
-    "files_changed": {
-      "type": "integer",
-      "minimum": 0
+    "retry": {
+      "type": "object",
+      "properties": {
+        "cause": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "wait_secs": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "cause",
+        "attempt",
+        "count",
+        "wait_secs"
+      ],
+      "description": "v2 EventRetry."
     }
   },
   "required": [
-    "turn",
     "phase",
+    "id",
     "host",
-    "seat"
+    "seat",
+    "started_at"
   ],
-  "description": "evt.bridge.turn: a turn started, ended or failed, with its note and its ending. From v2 TurnRecord (crates/proto/src/turns.rs) and the event kinds `run` and `failed`.",
+  "description": "evt.bridge.turn: a turn started, ended or failed, with its note and its ending. From v2 TurnRecord (crates/proto/src/turns.rs) and the `failed` Event: ending, note, progress, retry (crates/proto/src/events.rs).",
   "oneOf": [
     {
       "properties": {
@@ -193,13 +487,24 @@
     {
       "properties": {
         "phase": {
-          "enum": [
-            "ended",
-            "failed"
-          ]
+          "const": "ended"
         }
       },
       "required": [
+        "ended_at",
+        "duration_ms",
+        "outcome"
+      ]
+    },
+    {
+      "properties": {
+        "phase": {
+          "const": "failed"
+        }
+      },
+      "required": [
+        "ended_at",
+        "outcome",
         "ending"
       ]
     }

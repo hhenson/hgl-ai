@@ -6,9 +6,14 @@
   ],
   "exit": 0,
   "request": {
-    "turn": "t-0050",
+    "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
     "seat": "seat-a",
     "role": "implementor",
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12
+    },
     "override": {
       "request": "req-0095-7c1e",
       "way": "ready",
@@ -18,15 +23,12 @@
     }
   },
   "result": {
-    "outcome": "done",
+    "outcome": "clean",
     "messages": [
       {
         "kind": "evt.roles.ready",
         "body": {
-          "repo": "demo",
-          "issue": 12,
-          "branch": "q12-fix",
-          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+          "body": "[claude] (seat-a) Ready: demo#40 at 4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695\n",
           "override": "req-0095-7c1e"
         }
       }

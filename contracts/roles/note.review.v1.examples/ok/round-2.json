@@ -1,0 +1,30 @@
+{
+  "env": {
+    "id": "note-0005-7c1e",
+    "kind": "note.review",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 40,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+    },
+    "to": "seat-r"
+  },
+  "body": {
+    "body": "[coord] Review demo#40 again.\n",
+    "review": {
+      "round": 2,
+      "earlier": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+      "findings": [
+        {
+          "seq": 116020,
+          "reviewer": "seat-r",
+          "link": "pulls/40#review-9",
+          "text": "drain answers early"
+        }
+      ]
+    }
+  }
+}

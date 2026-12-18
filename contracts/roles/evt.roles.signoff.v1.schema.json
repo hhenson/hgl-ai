@@ -1,6 +1,9 @@
 {
   "type": "object",
   "properties": {
+    "kind": {
+      "const": "signoff"
+    },
     "repo": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
@@ -20,6 +23,16 @@
       "pattern": "^[0-9a-f]{40}$",
       "description": "A full commit."
     },
+    "review_base": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A stack delta: the exact predecessor it left out."
+    },
+    "reviewer": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "A seat."
+    },
     "family": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]{0,22}$",
@@ -29,15 +42,51 @@
       "type": "string",
       "minLength": 1
     },
+    "verdict": {
+      "const": "clean"
+    },
     "evidence": {
-      "type": "string",
-      "minLength": 1
+      "type": "string"
+    },
+    "limitations": {
+      "type": "string"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "rule": {
+            "type": "string",
+            "minLength": 1,
+            "description": "An existing pre-check id that should have caught it."
+          }
+        },
+        "description": "v2 ReceiptFinding."
+      }
+    },
+    "disputes": {
+      "type": "object",
+      "description": "Finding rule to outcome (v2 BTreeMap).",
+      "additionalProperties": {
+        "enum": [
+          "upheld",
+          "false-positive"
+        ]
+      }
     }
   },
   "required": [
+    "kind",
     "repo",
     "pr",
-    "head"
+    "head",
+    "main",
+    "reviewer",
+    "family",
+    "model",
+    "verdict",
+    "evidence"
   ],
-  "description": "evt.roles.signoff: the architect's sign-off at one head. Counts only for a seat whose role is architect. From v2 ReceiptKind::Signoff."
+  "description": "evt.roles.signoff: the architect's sign-off at one head. From v2 fn signoff (crates/gh/src/verdict.rs): a ReviewReceipt of kind `signoff`, verdict clean, which v2 sends as a receipt note and posts on the pull request."
 }

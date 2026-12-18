@@ -18,11 +18,11 @@
     "step": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "The `step` decision that takes the task from the seat."
+      "description": "The coordinator's `step` that takes the task from the seat."
     },
     "over": {
       "type": "boolean",
-      "description": "Write over a turn that the document shows (`--over`): only where the seat's own bridge does not answer."
+      "description": "Write over a turn that the document shows (`--over`)."
     }
   },
   "required": [
@@ -31,5 +31,5 @@
     "issue",
     "step"
   ],
-  "description": "req.bridge.release: take a task from a seat; the bridge starts no further turn of it there. New. The reply is reply.v1; a refusal names the turn that runs."
+  "description": "req.bridge.release: take a task from a seat. v2 has no such request; EndedRecord is the nearest, and the seat and task are v2 TaskFile's names. The reply is reply.v1."
 }

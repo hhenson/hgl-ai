@@ -1,0 +1,10 @@
+{
+  "request": {
+    "read": {
+      "doc": "doc.rules"
+    }
+  },
+  "reply": {
+    "ok": {}
+  }
+}

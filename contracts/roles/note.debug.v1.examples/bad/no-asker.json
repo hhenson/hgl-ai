@@ -3,7 +3,7 @@
     "id": "note-0019-7c1e",
     "kind": "note.debug",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "coordinator",
     "about": {
       "repo": "demo",
@@ -12,6 +12,7 @@
     "to": "seat-dbg"
   },
   "body": {
+    "body": "x",
     "run": "r-881",
     "ask": "evt-0021-7c1e"
   }

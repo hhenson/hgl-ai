@@ -1,27 +1,48 @@
 {
   "type": "object",
   "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "The build that was tested (Summary.id)."
+    },
     "run": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "A test run of the tester."
+      "description": "Added (card): the test run."
     },
-    "build": {
+    "repo": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "A build of the builder."
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "A repository key."
     },
-    "kind": {
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A full commit."
+    },
+    "host": {
+      "type": "string",
+      "minLength": 1
+    },
+    "platform": {
       "enum": [
-        "release",
-        "custom"
+        "linux",
+        "macos",
+        "windows"
       ]
     },
-    "result": {
+    "status": {
       "enum": [
-        "passed",
-        "failed"
-      ]
+        "queued",
+        "paused",
+        "running",
+        "pass",
+        "fail",
+        "not-run",
+        "stopped"
+      ],
+      "description": "v2 BuildStatus."
     },
     "steps": {
       "type": "array",
@@ -32,39 +53,263 @@
             "type": "string",
             "minLength": 1
           },
-          "result": {
+          "status": {
             "enum": [
-              "passed",
-              "failed",
-              "not-run"
+              "running",
+              "pass",
+              "fail",
+              "not-run",
+              "skipped",
+              "stopped"
             ]
+          },
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "exit": {
+            "type": "integer"
+          },
+          "wall_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cpu_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "peak_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cap_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "log_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "errors": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "limit": {
+            "enum": [
+              "memory",
+              "time"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "flaky": {
+            "type": "boolean"
+          },
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "time_limit_secs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "first_attempt": {
+            "type": "object",
+            "properties": {
+              "exit": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "wall_ms": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "log_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "errors": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "warnings": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "artifacts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "v2 FailedAttempt."
+          },
+          "start_offset_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "admission_wait_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "jobs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cmake_jobs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cache": {
+            "enum": [
+              "hit",
+              "partial",
+              "miss"
+            ]
+          },
+          "cxx_cache": {
+            "type": "object",
+            "properties": {
+              "seed": {
+                "type": "string"
+              },
+              "hits": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "misses": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "uncacheable": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "breakdown": {
+                "type": "object"
+              }
+            },
+            "description": "v2 CxxStats."
+          },
+          "selection": {
+            "enum": [
+              "unrelated",
+              "matched",
+              "unnamed",
+              "unavailable",
+              "required",
+              "full",
+              "release-tag",
+              "workflow-dispatch",
+              "nightly"
+            ]
+          },
+          "trigger_skip": {
+            "enum": [
+              "main-only",
+              "release-only",
+              "main-release-only",
+              "trigger-mismatch"
+            ]
+          },
+          "changed_paths": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "log": {
+            "type": "string"
           }
         },
         "required": [
           "name",
-          "result"
-        ]
+          "status"
+        ],
+        "description": "v2 StepSummary."
       }
     },
-    "failing": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "minLength": 1
+    "tests": {
+      "type": "object",
+      "properties": {
+        "passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failures": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "step": {
+                "type": "string",
+                "minLength": 1
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "message": {
+                "type": "string"
+              },
+              "start": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "end": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "source": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "name",
+              "message",
+              "start",
+              "end"
+            ],
+            "description": "v2 TestFailure."
+          }
+        }
       },
-      "description": "The failing tests."
-    },
-    "summary": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
+      "required": [
+        "passed",
+        "failed",
+        "skipped"
+      ],
+      "description": "v2 Tests."
     }
   },
   "required": [
+    "id",
     "run",
-    "build",
-    "result"
+    "status",
+    "tests"
   ],
-  "description": "note.test: the tester's: the summary of a test run the seat asked for, or that followed a build it asked for. Body of a note to a seat. New: the test half of v2's `build` note."
+  "description": "note.test: the tester's: the summary of a test run the seat asked for, or that followed a build it asked for. From the tests part of v2 Summary (Tests, TestFailure, and the steps that ran them): v2 has no kind `test`. `run` is added: the tester's run."
 }

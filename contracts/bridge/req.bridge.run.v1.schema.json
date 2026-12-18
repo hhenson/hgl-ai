@@ -1,17 +1,60 @@
 {
   "type": "object",
   "properties": {
-    "action": {
-      "enum": [
-        "end",
-        "go-on"
-      ],
-      "description": "end: end a run or a wait. go-on: let a run go on to a new soft limit."
-    },
     "turn": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "The running turn."
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "The running turn (v2 SoftLimitAnswer.turn)."
+    },
+    "warning": {
+      "type": "string",
+      "pattern": "^soft-limit-[A-Za-z0-9_-]{1,149}$",
+      "description": "The soft-limit warning answered (its event id)."
+    },
+    "decision": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "enum": [
+            "go-on",
+            "end"
+          ]
+        },
+        "after_secs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "go-on: the next soft deadline, this many seconds after the answer is applied."
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "description": "v2 SoftLimitDecision.",
+      "oneOf": [
+        {
+          "properties": {
+            "action": {
+              "const": "go-on"
+            }
+          },
+          "required": [
+            "after_secs"
+          ]
+        },
+        {
+          "properties": {
+            "action": {
+              "const": "end"
+            }
+          }
+        }
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
     },
     "wait": {
       "type": "object",
@@ -23,10 +66,6 @@
         },
         "task": {
           "type": "object",
-          "required": [
-            "repo",
-            "issue"
-          ],
           "properties": {
             "repo": {
               "type": "string",
@@ -38,39 +77,34 @@
               "minimum": 1
             }
           },
-          "description": "A task: repository and issue."
-        },
-        "on": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-          "description": "The build or run waited for."
+          "required": [
+            "repo",
+            "issue"
+          ],
+          "description": "v2 TaskKey."
         }
       },
       "required": [
         "seat",
         "task"
       ],
-      "description": "A seat's wait on a build or a test run."
-    },
-    "soft_limit_s": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "go-on: the new soft limit, in seconds from now."
-    },
-    "reason": {
-      "type": "string",
-      "minLength": 1
+      "description": "Added (card): end a seat's wait on a build or a test run."
     }
   },
   "required": [
-    "action"
+    "decision",
+    "reason"
   ],
-  "description": "req.bridge.run: end a run or a wait, or let a run go on to a new soft limit. From v2's soft-limit answer (crates/roles/src/soft_limit.rs). The reply is reply.v1.",
+  "description": "req.bridge.run: end a run or a wait, or let a run go on to a new soft limit. From v2 SoftLimitAnswer (crates/proto/src/soft_limit.rs), sent today as a control note to the seat; `wait` is added. The reply is reply.v1.",
   "oneOf": [
     {
       "properties": {
-        "action": {
-          "const": "end"
+        "decision": {
+          "properties": {
+            "action": {
+              "const": "end"
+            }
+          }
         }
       },
       "required": [
@@ -79,8 +113,12 @@
     },
     {
       "properties": {
-        "action": {
-          "const": "end"
+        "decision": {
+          "properties": {
+            "action": {
+              "const": "end"
+            }
+          }
         }
       },
       "required": [
@@ -89,13 +127,17 @@
     },
     {
       "properties": {
-        "action": {
-          "const": "go-on"
+        "decision": {
+          "properties": {
+            "action": {
+              "const": "go-on"
+            }
+          }
         }
       },
       "required": [
         "turn",
-        "soft_limit_s"
+        "warning"
       ]
     }
   ]

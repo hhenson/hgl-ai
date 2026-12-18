@@ -19,31 +19,22 @@
               "result"
             ]
           },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The line as v2 prints it on stderr, with the prefix `hgl-ai cap:` (CapOutcome::report, peak_line)."
+          },
           "limit": {
             "enum": [
-              "none",
               "memory",
               "time"
             ],
-            "description": "soft: the soft limit passed. result: the hard limit hit, or none."
+            "description": "soft: the soft limit passed. New."
           },
           "soft": {
             "type": "string",
             "minLength": 1,
-            "description": "soft: the soft limit, as given (`6G`, `20m`)."
-          },
-          "hard": {
-            "type": "string",
-            "minLength": 1,
-            "description": "result: the hard limit hit, as given."
-          },
-          "peak_bytes": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "sampled": {
-            "type": "boolean",
-            "description": "The peak is the watchdog's sample."
+            "description": "soft: the soft limit as given (`6G`, `20m`). New."
           },
           "status": {
             "type": "integer",
@@ -51,46 +42,69 @@
           },
           "command_status": {
             "type": "integer",
-            "description": "The command's own status."
-          },
-          "killed": {
-            "type": "boolean",
-            "description": "KILL was needed after TERM."
-          },
-          "stopped": {
-            "type": "boolean",
-            "description": "Ended by a stop from outside."
-          },
-          "started": {
-            "type": "boolean",
-            "description": "false: the command never started."
+            "description": "The command's own status, 128 + signal."
           },
           "method": {
             "enum": [
               "scope",
               "rlimit"
             ]
+          },
+          "memory_limit": {
+            "type": "boolean"
+          },
+          "time_limit": {
+            "type": "boolean"
+          },
+          "stopped": {
+            "type": "boolean",
+            "description": "Ended by a stop from outside."
+          },
+          "killed": {
+            "type": "boolean",
+            "description": "KILL was needed after TERM and the grace."
+          },
+          "oom_kills": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "local_oom": {
+            "type": "boolean"
+          },
+          "scope_kills_reported": {
+            "type": "boolean"
+          },
+          "peak_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mem_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The memory limit (CapSpec)."
+          },
+          "started": {
+            "type": "boolean",
+            "description": "false: systemd-run did not start it."
+          },
+          "forwarded": {
+            "type": "boolean",
+            "description": "A TERM, INT or HUP was forwarded."
           }
         },
         "required": [
-          "cap",
-          "limit"
+          "cap"
         ],
-        "description": "One line on stderr, as one JSON object.",
+        "description": "One line on stderr, one JSON object.",
         "oneOf": [
           {
             "properties": {
               "cap": {
                 "const": "soft"
-              },
-              "limit": {
-                "enum": [
-                  "memory",
-                  "time"
-                ]
               }
             },
             "required": [
+              "limit",
               "soft"
             ]
           },
@@ -101,7 +115,10 @@
               }
             },
             "required": [
-              "status"
+              "status",
+              "command_status",
+              "memory_limit",
+              "time_limit"
             ]
           }
         ]
@@ -119,7 +136,7 @@
     "exit",
     "lines"
   ],
-  "description": "cmd.cap.run: `hgl-ai cap SIZE --time DUR [--soft SIZE] [--soft-time DUR] -- CMD`. One `soft` line each time a soft limit is passed, and the run goes on; one `result` line that names the limit hit and the peak. The whole process tree stops at a hard limit. Exit: the command's own status, or 137 or 143 where a limit stopped it. From v2 CapOutcome::report and peak_line (crates/cap/src/lib.rs).",
+  "description": "cmd.cap.run: `hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit] [--soft SIZE] [--soft-time DUR] -- CMD...` (v2 Args, crates/hgl-ai/src/cmd/cap.rs; the two soft flags are new). SIZE is a number and a unit (B, K, M, G, T, P, powers of 1024); DUR is an integer and s, m, h or d. One `soft` line each time a soft limit passes, and the run goes on; one `result` line with v2 CapOutcome: the limit hit and the peak. Exit, as v2 final_status: the memory limit gives the command's 137 or 143, else 137; the time limit or a stop gives 137 where KILL was needed, else 143; otherwise the command's own status. 127: the command was not found; 126: it could not be started.",
   "oneOf": [
     {
       "properties": {

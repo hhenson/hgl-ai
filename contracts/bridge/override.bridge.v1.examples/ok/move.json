@@ -1,11 +1,11 @@
 {
   "env": {
-    "id": "req-0030-7c1e",
+    "id": "req-0032-7c1e",
     "kind": "req.bridge.override",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "operator",
-    "until": "2026-12-18T16:39:00Z",
+    "until": "20261218T163900Z",
     "reply": "_INBOX.operator.7c1e"
   },
   "body": {
@@ -18,6 +18,6 @@
       "seat": "seat-d"
     },
     "reason": "seat-c is gone",
-    "thread": "th-77"
+    "thread": "q-0123abcd"
   }
 }

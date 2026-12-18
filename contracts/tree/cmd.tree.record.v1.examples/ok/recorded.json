@@ -1,15 +1,15 @@
 {
   "args": [
-    "demo-12",
+    "work/demo-12",
     "--build",
-    "b-5521",
+    "20261218-164657-83181b",
     "--json"
   ],
   "exit": 0,
   "result": {
-    "tree": "demo-12",
-    "build": "b-5521",
-    "commit": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
-    "ref": "refs/hgl/build/b-5521"
+    "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+    "source_head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "tree": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344",
+    "source": "snapshots/20261218-164657-83181b.bundle"
   }
 }

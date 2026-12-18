@@ -3,7 +3,7 @@
     "id": "note-0001-7c1e",
     "kind": "note.assign",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "coordinator",
     "about": {
       "repo": "demo",
@@ -12,11 +12,7 @@
     "to": "seat-a"
   },
   "body": {
-    "repo": "demo",
-    "issue": 12,
-    "class": "complex",
-    "title": "Fix drain",
-    "text": "Read the issue body in full.",
-    "step": "dec-300"
+    "body": "[coord] Assign demo#12: fix the drain answer.\n",
+    "class": "complex"
   }
 }

@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "evt-0026-7c1e",
+    "kind": "evt.roles.limit",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "seat": "seat-a",
+    "role": "implementor"
+  },
+  "body": {
+    "progress": "x"
+  }
+}

@@ -34,7 +34,7 @@
     "item",
     "reason"
   ],
-  "description": "override.bridge: the ways of req.bridge.override, and what each names. The rest of the shape is override.v1 of contracts/common.",
+  "description": "override.bridge: the ways of req.bridge.override and what each names. From v2 ResendArgs (crates/hgl-ai/src/cmd/note/resend.rs) for a note, and the tree RemoveArgs and SetBranchArgs (crates/hgl-ai/src/cmd/tree.rs). The rest of the shape is override.v1.",
   "oneOf": [
     {
       "properties": {
@@ -47,7 +47,7 @@
             "note": {
               "type": "string",
               "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "The note's envelope id."
+              "description": "Added: the note's envelope id."
             },
             "at": {
               "type": [
@@ -55,7 +55,17 @@
                 "null"
               ],
               "minimum": 1,
-              "description": "The revision of doc.bridge.note.<id> as `hgl-ai bridge status` showed it; null for `--at none`, a note with no document yet."
+              "description": "Added (card): the revision of doc.bridge.note.<id> as `hgl-ai bridge status` showed it; null for `--at none`."
+            },
+            "seat": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "v2 ResendArgs.seat: the seat the note was for."
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "v2 ResendArgs.seq: the note's stream sequence."
             }
           },
           "required": [
@@ -102,7 +112,7 @@
       "required": [
         "item"
       ],
-      "description": "ready: bypass a control: a turn in which the role publishes Ready for that head though no `test` note said pass."
+      "description": "ready: bypass a control: a turn in which the role publishes Ready for that head though no `test` note said pass. No v2 source."
     },
     {
       "properties": {
@@ -115,7 +125,7 @@
             "note": {
               "type": "string",
               "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "The note's envelope id."
+              "description": "Added: the note's envelope id."
             },
             "at": {
               "type": [
@@ -123,7 +133,17 @@
                 "null"
               ],
               "minimum": 1,
-              "description": "The revision of doc.bridge.note.<id> as `hgl-ai bridge status` showed it; null for `--at none`, a note with no document yet."
+              "description": "Added (card): the revision of doc.bridge.note.<id> as `hgl-ai bridge status` showed it; null for `--at none`."
+            },
+            "seat": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "v2 ResendArgs.seat: the seat the note was for."
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "v2 ResendArgs.seq: the note's stream sequence."
             }
           },
           "required": [
@@ -148,7 +168,7 @@
             "note": {
               "type": "string",
               "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "The note's envelope id."
+              "description": "Added: the note's envelope id."
             },
             "at": {
               "type": [
@@ -156,7 +176,17 @@
                 "null"
               ],
               "minimum": 1,
-              "description": "The revision of doc.bridge.note.<id> as `hgl-ai bridge status` showed it; null for `--at none`, a note with no document yet."
+              "description": "Added (card): the revision of doc.bridge.note.<id> as `hgl-ai bridge status` showed it; null for `--at none`."
+            },
+            "seat": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "v2 ResendArgs.seat: the seat the note was for."
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "v2 ResendArgs.seq: the note's stream sequence."
             }
           },
           "required": [
@@ -192,26 +222,42 @@
         "item": {
           "type": "object",
           "properties": {
-            "tree": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "A tree of tree, by its id on its host."
-            },
             "host": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "description": "Added: the host whose bridge runs tree."
+            },
+            "seat": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat."
+            },
+            "repo": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+              "description": "A repository key."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "review": {
+              "type": "boolean"
             }
           },
           "required": [
-            "tree",
-            "host"
-          ]
+            "host",
+            "seat",
+            "repo",
+            "issue"
+          ],
+          "description": "v2 tree RemoveArgs: SEAT REPO ISSUE [--review]."
         }
       },
       "required": [
         "item"
       ],
-      "description": "tree-remove: rewrite a record: the bridge runs `tree remove` on its host."
+      "description": "tree-remove: rewrite a record: `hgl-ai tree remove` on that host."
     },
     {
       "properties": {
@@ -221,19 +267,19 @@
         "item": {
           "type": "object",
           "properties": {
-            "tree": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "A tree of tree, by its id on its host."
-            },
             "host": {
               "type": "string",
               "minLength": 1
+            },
+            "tree": {
+              "type": "string",
+              "minLength": 1,
+              "description": "v2 SetBranchArgs.TREE: <host>.<seat>.<repo>-<issue>."
             }
           },
           "required": [
-            "tree",
-            "host"
+            "host",
+            "tree"
           ]
         },
         "options": {
@@ -246,14 +292,15 @@
           },
           "required": [
             "branch"
-          ]
+          ],
+          "description": "v2 SetBranchArgs.BRANCH."
         }
       },
       "required": [
         "item",
         "options"
       ],
-      "description": "tree-set-branch: rewrite a record: the bridge runs `tree set-branch` on its host."
+      "description": "tree-set-branch: rewrite a record: `hgl-ai tree set-branch` on that host."
     }
   ]
 }

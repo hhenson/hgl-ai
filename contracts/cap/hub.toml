@@ -1,4 +1,4 @@
-# cap is a command: it holds no hub identity and keeps nothing. roles, the builder and the
+# cap is a command: no hub identity, and it keeps nothing. roles, the builder and the
 # tester run it and read its lines.
 unit = "cap"
 identity = "none"

@@ -1,11 +1,7 @@
 {
   "args": [
-    "--repo",
-    "demo",
-    "--issue",
-    "12",
-    "--user",
-    "builder",
+    "--request",
+    "make.json",
     "--json"
   ],
   "exit": 1,

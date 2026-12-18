@@ -1,56 +1,63 @@
 {
   "type": "object",
   "properties": {
-    "repo": {
+    "body": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-      "description": "The repository that pins."
+      "minLength": 1,
+      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     },
-    "issue": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "landed": {
-      "type": "object",
-      "properties": {
-        "repo": {
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-          "description": "A repository key."
+    "want": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "sha": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "A full commit."
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "description": "`<repo> main` or `<sub> in <from>`."
+          }
         },
-        "pr": {
-          "type": "integer",
-          "minimum": 1
-        },
-        "merge": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{40}$",
-          "description": "A full commit."
-        },
-        "version": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "required": [
-        "repo",
-        "merge"
-      ],
-      "description": "What landed."
+        "required": [
+          "path",
+          "sha",
+          "source"
+        ]
+      }
     },
-    "text": {
-      "type": "string",
-      "minLength": 1
-    },
-    "step": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "The decision that sent the note."
+    "have": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
     }
   },
   "required": [
-    "repo",
-    "landed"
+    "body",
+    "want"
   ],
-  "description": "note.pin: the coordinator's: another repository pins the landed one; the role that takes it runs no model. Body of a note to a seat. New (page 4, workflow 5)."
+  "description": "note.pin: the coordinator's: another repository pins the landed one; the role that takes it runs no model. From v2 pins Plan (crates/gh/src/pins.rs), which v2's tool acts on itself and sends to no seat: `want` is its (path, wanted sha, source) and `have` its (path, sha)."
 }

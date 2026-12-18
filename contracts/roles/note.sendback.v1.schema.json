@@ -1,51 +1,15 @@
 {
   "type": "object",
   "properties": {
-    "repo": {
+    "body": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-      "description": "A repository key."
-    },
-    "issue": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "pr": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "head": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "The head the findings are at."
+      "minLength": 1,
+      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     },
     "branch": {
       "type": "string",
-      "minLength": 1
-    },
-    "findings": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "receipt": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-            "description": "The receipt event that holds the finding."
-          },
-          "text": {
-            "type": "string",
-            "minLength": 1
-          },
-          "link": {
-            "type": "string",
-            "minLength": 1
-          }
-        },
-        "required": [
-          "text"
-        ]
-      }
+      "minLength": 1,
+      "description": "v2 Note.branch: the head branch on origin."
     },
     "class": {
       "enum": [
@@ -53,28 +17,24 @@
         "standard",
         "complex"
       ],
-      "description": "A class moved up."
+      "description": "A class moved up (ROLE-15)."
     },
     "sendback_class": {
       "enum": [
         "precheck"
-      ]
+      ],
+      "description": "v2 SendbackClass."
     },
-    "text": {
-      "type": "string",
-      "minLength": 1
-    },
-    "step": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "The decision that sent the note."
+    "priority": {
+      "enum": [
+        "normal",
+        "high"
+      ],
+      "description": "v2 NotePriority; absent is normal."
     }
   },
   "required": [
-    "repo",
-    "issue",
-    "head",
-    "text"
+    "body"
   ],
-  "description": "note.sendback: the coordinator's: findings go back to the author. Body of a note to a seat. From v2 Note kind `sendback` with its class and sendback class."
+  "description": "note.sendback: the coordinator's: findings go back to the author. From v2 kind `sendback`. Body of a v2 Note (crates/proto/src/note.rs), less the envelope: created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about."
 }

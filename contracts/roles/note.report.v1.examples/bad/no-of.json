@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "note-0034-7c1e",
+    "kind": "note.report",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-b",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "to": "seat-a"
+  },
+  "body": {
+    "body": "x"
+  }
+}

@@ -10,8 +10,24 @@
   ],
   "exit": 0,
   "result": {
-    "id": "note-0020-7c1e",
-    "kind": "note.report",
-    "to": "seat-a"
+    "seq": 116100,
+    "duplicate": false,
+    "note": {
+      "env": {
+        "id": "note-0020-7c1e",
+        "kind": "note.report",
+        "v": 1,
+        "time": "20261218T170000Z",
+        "sender": "bridge.host-b",
+        "to": "seat-a"
+      },
+      "body": {
+        "of": "debug",
+        "body": "the clear is read late"
+      }
+    },
+    "family": "claude",
+    "model": "opus",
+    "runtime": "claude"
   }
 }

@@ -3,18 +3,22 @@
     "id": "evt-0003-7c1e",
     "kind": "evt.bridge.seat",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "bridge.host-a"
   },
   "body": {
     "host": "host-a",
-    "seat": "seat-b",
+    "seat": "seat-a",
+    "role": "implementor",
+    "runtime": "codex",
+    "family": "gpt",
+    "model": "test-model",
     "state": "held",
     "held": {
-      "hold": "restart-host-a",
-      "rules": 81,
-      "reason": "restart",
-      "queued": 2
+      "id": 4,
+      "reason": "restart host-a",
+      "queued": 2,
+      "rules": 81
     }
   }
 }

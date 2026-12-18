@@ -3,7 +3,7 @@
     "id": "note-0022-7c1e",
     "kind": "note.write-tests",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "coordinator",
     "about": {
       "repo": "demo",
@@ -12,6 +12,7 @@
     "to": "seat-tw"
   },
   "body": {
+    "body": "x",
     "asker": "seat-a",
     "ask": "evt-0023-7c1e"
   }

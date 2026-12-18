@@ -11,10 +11,14 @@
     "request": {
       "type": "object",
       "properties": {
-        "turn": {
+        "turn_id": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-          "description": "An id: one item, never a second."
+          "minLength": 1,
+          "description": "v2 Job.turn_id."
+        },
+        "notes_stream": {
+          "type": "integer",
+          "description": "v2's HGL_NOTES generation (i128)."
         },
         "seat": {
           "type": "string",
@@ -22,40 +26,313 @@
           "description": "A seat."
         },
         "role": {
-          "enum": [
-            "controller",
-            "triage",
-            "architect",
-            "implementor",
-            "reviewer",
-            "debugger",
-            "test-writer",
-            "pin-updater"
-          ],
-          "description": "A role that roles runs in a seat."
-        },
-        "host": {
           "type": "string",
-          "minLength": 1
+          "description": "Added (card): the seat's role, from the rules document."
         },
-        "note": {
+        "target": {
           "type": "object",
           "properties": {
-            "env": {
-              "type": "object"
+            "kind": {
+              "enum": [
+                "inbox",
+                "tree"
+              ]
             },
-            "body": {},
-            "place": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+              "description": "A repository key."
+            },
+            "issue": {
               "type": "integer",
-              "minimum": 1,
-              "description": "The place the hub gave a message in its stream."
+              "minimum": 1
+            },
+            "review": {
+              "type": "boolean"
             }
           },
           "required": [
-            "env",
-            "place"
+            "kind"
           ],
-          "description": "The note itself, as the hub holds it, with its place."
+          "description": "v2 Target / TurnTarget."
+        },
+        "create": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "implement",
+                "pull-request",
+                "review"
+              ],
+              "description": "v2 Create, by variant."
+            },
+            "title": {
+              "type": "string",
+              "minLength": 1
+            },
+            "base": {
+              "type": "string",
+              "minLength": 1
+            },
+            "branch": {
+              "type": "string",
+              "minLength": 1
+            },
+            "verdict_heads": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$",
+                "description": "A full commit."
+              }
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "A full commit."
+            },
+            "stamp": {
+              "type": "object",
+              "description": "v2 ReviewStamp."
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "description": "v2 Create (crates/proto/src/task_tree.rs): the tree the turn needs.",
+          "oneOf": [
+            {
+              "properties": {
+                "kind": {
+                  "const": "implement"
+                }
+              },
+              "required": [
+                "title"
+              ]
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "pull-request"
+                }
+              },
+              "required": [
+                "branch",
+                "verdict_heads"
+              ]
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "review"
+                }
+              },
+              "required": [
+                "head"
+              ]
+            }
+          ]
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "A stream sequence."
+              },
+              "delivery": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "note": {
+                "type": "object",
+                "properties": {
+                  "env": {
+                    "type": "object"
+                  },
+                  "body": {}
+                },
+                "required": [
+                  "env",
+                  "body"
+                ],
+                "description": "The note itself, as the hub holds it."
+              }
+            },
+            "required": [
+              "seq",
+              "delivery",
+              "note"
+            ],
+            "description": "v2 Job.notes: (seq, delivery count, note)."
+          },
+          "description": "The notes the turn delivers."
+        },
+        "set_trees": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "task": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+                    "description": "A repository key."
+                  },
+                  "issue": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "required": [
+                  "repo",
+                  "issue"
+                ]
+              },
+              "create": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "implement",
+                      "pull-request",
+                      "review"
+                    ],
+                    "description": "v2 Create, by variant."
+                  },
+                  "title": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "base": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "branch": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "verdict_heads": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{40}$",
+                      "description": "A full commit."
+                    }
+                  },
+                  "head": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$",
+                    "description": "A full commit."
+                  },
+                  "stamp": {
+                    "type": "object",
+                    "description": "v2 ReviewStamp."
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "description": "v2 Create (crates/proto/src/task_tree.rs): the tree the turn needs.",
+                "oneOf": [
+                  {
+                    "properties": {
+                      "kind": {
+                        "const": "implement"
+                      }
+                    },
+                    "required": [
+                      "title"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "const": "pull-request"
+                      }
+                    },
+                    "required": [
+                      "branch",
+                      "verdict_heads"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "const": "review"
+                      }
+                    },
+                    "required": [
+                      "head"
+                    ]
+                  }
+                ]
+              }
+            },
+            "required": [
+              "task",
+              "create"
+            ]
+          },
+          "description": "v2 Job.set_trees: the review trees of a review set's other members."
+        },
+        "sequence_start": {
+          "type": "object",
+          "properties": {
+            "seq": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "A stream sequence."
+            },
+            "message_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "ordinal": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "seq",
+            "message_id"
+          ],
+          "description": "v2 SequenceAdmission."
+        },
+        "hold": {
+          "type": "string",
+          "minLength": 1,
+          "description": "v2 Job.hold."
+        },
+        "mode": {
+          "type": "string",
+          "minLength": 1,
+          "description": "v2 Job.mode."
+        },
+        "rules": {
+          "type": "object",
+          "properties": {
+            "revision": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "A document's revision on the hub."
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "revision",
+            "text"
+          ],
+          "description": "Added (card): the controller role's text rules at the current revision."
         },
         "override": {
           "type": "object",
@@ -90,92 +367,20 @@
             "issue",
             "head"
           ],
-          "description": "A turn that the bridge's `ready` override starts: no model runs."
-        },
-        "rules": {
-          "type": "object",
-          "properties": {
-            "revision": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "A document's revision on the hub."
-            },
-            "text": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "revision",
-            "text"
-          ],
-          "description": "The controller role only: the controller's text rules at the current revision."
-        },
-        "seat_binding": {
-          "type": "object",
-          "properties": {
-            "runtime": {
-              "type": "string",
-              "minLength": 1,
-              "description": "The vendor CLI: claude, codex, agy, kimi."
-            },
-            "family": {
-              "type": "string",
-              "pattern": "^[a-z][a-z0-9-]{0,22}$",
-              "description": "A model family."
-            },
-            "model": {
-              "type": "string",
-              "minLength": 1
-            },
-            "effort": {
-              "type": "string",
-              "minLength": 1
-            },
-            "account": {
-              "type": "string",
-              "minLength": 1
-            }
-          },
-          "required": [
-            "runtime",
-            "model"
-          ],
-          "description": "What the seat runs."
-        },
-        "limits": {
-          "type": "object",
-          "properties": {
-            "soft_s": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "hard_s": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "memory": {
-              "type": "string",
-              "minLength": 1
-            }
-          },
-          "description": "The turn's caps."
-        },
-        "session": {
-          "type": "string",
-          "minLength": 1,
-          "description": "The vendor session to continue."
+          "description": "Added (card): a turn the bridge's `ready` override starts; no model runs."
         }
       },
       "required": [
-        "turn",
+        "turn_id",
         "seat",
-        "role"
+        "role",
+        "target"
       ],
-      "description": "The turn request: what the bridge gives roles.",
+      "description": "The turn request: v2 Job (crates/bridge/src/turn.rs), less its in-process handles.",
       "oneOf": [
         {
           "required": [
-            "note"
+            "notes"
           ]
         },
         {
@@ -195,7 +400,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.roles.turn: `roles turn --request FILE --json`: one turn. Turn request in; the checked messages and the turn result out. Exit 0 where the turn ran, whatever its outcome. From v2 crates/roles/src/turn.rs and the bridge's role service.",
+  "description": "cmd.roles.turn: `roles turn --request FILE --json`: one turn. The turn request in; the checked messages and the turn result out. Exit 0 where the turn ran, whatever its outcome. From v2 RoleService::turn (crates/bridge/src/role_service.rs), an in-process call today.",
   "oneOf": [
     {
       "properties": {
@@ -209,12 +414,92 @@
           "properties": {
             "outcome": {
               "enum": [
-                "done",
-                "crashed",
-                "limit",
-                "spent",
-                "refused"
-              ]
+                "clean",
+                "quota",
+                "failed",
+                "stopped",
+                "shutdown",
+                "blocked",
+                "busy",
+                "prep-failed",
+                "cannot-start"
+              ],
+              "description": "v2 Outcome, by variant."
+            },
+            "why": {
+              "type": "string",
+              "description": "quota, blocked, busy, prep-failed, cannot-start: v2's text."
+            },
+            "failure": {
+              "type": "object",
+              "properties": {
+                "why": {
+                  "type": "string"
+                },
+                "ending": {
+                  "type": "object",
+                  "description": "v2 EventEnding."
+                },
+                "cause": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "progress": {
+                  "type": "string",
+                  "maxLength": 4096
+                },
+                "note": {
+                  "type": "object",
+                  "properties": {
+                    "seq": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "kind": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "from": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                      "description": "A seat."
+                    }
+                  },
+                  "required": [
+                    "seq",
+                    "kind",
+                    "from"
+                  ]
+                },
+                "task": {
+                  "type": "object",
+                  "properties": {
+                    "repo": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+                      "description": "A repository key."
+                    },
+                    "issue": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  },
+                  "required": [
+                    "repo",
+                    "issue"
+                  ]
+                },
+                "turn_id": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "why",
+                "ending",
+                "turn_id"
+              ],
+              "description": "v2 Failure."
             },
             "messages": {
               "type": "array",
@@ -241,41 +526,59 @@
                   "kind",
                   "body"
                 ],
-                "description": "A checked message for the bridge to stamp and send."
+                "description": "Added (card): a checked message for the bridge to stamp and publish."
               },
-              "description": "The checked messages, in order. The bridge publishes each."
+              "description": "Added (card): the checked messages, in order."
             },
-            "session": {
-              "type": "string",
-              "minLength": 1
-            },
-            "summary": {
-              "type": "string",
-              "minLength": 1
-            },
-            "usage": {
-              "type": "object",
-              "properties": {
-                "input_tokens": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "output_tokens": {
-                  "type": "integer",
-                  "minimum": 0
-                }
-              }
-            },
-            "error": {
-              "type": "string",
-              "minLength": 1
+            "record": {
+              "$ref": "../bridge/evt.bridge.turn.v1.schema.json",
+              "description": "The turn record, as evt.bridge.turn has it (v2 TurnRecord, which roles writes in crates/roles/src/record.rs)."
             }
           },
           "required": [
             "outcome",
             "messages"
           ],
-          "description": "The turn result."
+          "description": "The turn result: v2 TurnOut.outcome, with the checked messages.",
+          "oneOf": [
+            {
+              "properties": {
+                "outcome": {
+                  "const": "failed"
+                }
+              },
+              "required": [
+                "failure"
+              ]
+            },
+            {
+              "properties": {
+                "outcome": {
+                  "enum": [
+                    "clean",
+                    "stopped",
+                    "shutdown"
+                  ]
+                }
+              }
+            },
+            {
+              "properties": {
+                "outcome": {
+                  "enum": [
+                    "quota",
+                    "blocked",
+                    "busy",
+                    "prep-failed",
+                    "cannot-start"
+                  ]
+                }
+              },
+              "required": [
+                "why"
+              ]
+            }
+          ]
         }
       },
       "required": [

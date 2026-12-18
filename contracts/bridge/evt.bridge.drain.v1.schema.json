@@ -6,26 +6,31 @@
       "minLength": 1
     },
     "hold": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "The restart hold answered."
+      "type": "integer",
+      "minimum": 0,
+      "description": "Added (card): the restart hold answered, by its id as SeatHeld has it."
     },
     "rules": {
       "type": "integer",
       "minimum": 1,
-      "description": "The revision of the rules document that carried the hold."
+      "description": "Added (card): the rules revision that carried the hold."
     },
     "boot": {
       "type": "string",
       "minLength": 1,
-      "description": "The host's boot that the answer protects."
+      "description": "Added (card): the boot the answer protects."
     },
     "outcome": {
       "enum": [
         "stopped",
         "not-stopped"
       ],
-      "description": "stopped: every seat of the host was held, and no turn starts in this boot. not-stopped: the clear of the hold was read first."
+      "description": "Added (card): stopped, every seat held and no turn in this boot; not-stopped, the clear was read first."
+    },
+    "draining_since": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "v2 BridgeInstance.draining_since: the first heartbeat that saw the bridge draining its seats."
     },
     "seats": {
       "type": "array",
@@ -34,7 +39,7 @@
         "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
         "description": "A seat."
       },
-      "description": "The seats of the host."
+      "description": "The host's seats."
     }
   },
   "required": [
@@ -43,5 +48,5 @@
     "boot",
     "outcome"
   ],
-  "description": "evt.bridge.drain: the one answer to one restart hold on a host. New: v2 has no drain answer."
+  "description": "evt.bridge.drain: one answer to one restart hold. v2 has no such answer; from BridgeInstance.draining_since (crates/proto/src/records.rs)."
 }

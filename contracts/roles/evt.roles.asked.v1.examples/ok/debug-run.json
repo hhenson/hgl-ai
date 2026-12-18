@@ -1,9 +1,9 @@
 {
   "env": {
-    "id": "evt-0026-7c1e",
+    "id": "evt-0029-7c1e",
     "kind": "evt.roles.asked",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "bridge.host-a",
     "about": {
       "repo": "demo",
@@ -15,8 +15,6 @@
   "body": {
     "ask": "debug",
     "run": "r-881",
-    "repo": "demo",
-    "issue": 12,
-    "text": "drain test fails one time in five"
+    "body": "drain test fails one time in five"
   }
 }

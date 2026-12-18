@@ -3,7 +3,7 @@
     "id": "note-0018-7c1e",
     "kind": "note.debug",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "coordinator",
     "about": {
       "repo": "demo",
@@ -12,9 +12,9 @@
     "to": "seat-dbg"
   },
   "body": {
+    "body": "Debug run r-881 for seat-a.\n",
     "run": "r-881",
     "asker": "seat-a",
-    "ask": "evt-0021-7c1e",
-    "text": "drain test fails one time in five"
+    "ask": "evt-0021-7c1e"
   }
 }

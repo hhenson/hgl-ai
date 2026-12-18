@@ -1,6 +1,26 @@
 {
   "type": "object",
   "properties": {
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "priority": {
+      "enum": [
+        "p1",
+        "p2",
+        "p3"
+      ]
+    },
+    "issue": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]+#[1-9][0-9]*$",
+      "description": "R#N."
+    },
+    "context": {
+      "type": "string"
+    },
     "question": {
       "type": "string",
       "minLength": 1
@@ -10,42 +30,31 @@
       "items": {
         "type": "object",
         "properties": {
-          "key": {
+          "label": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[A-Za-z0-9_-]{1,16}$"
           },
-          "text": {
+          "line": {
             "type": "string",
             "minLength": 1
           }
         },
         "required": [
-          "key",
-          "text"
+          "label",
+          "line"
         ]
       }
     },
-    "suggestion": {
+    "suggested": {
       "type": "string",
       "minLength": 1,
-      "description": "The key of the option the role suggests."
-    },
-    "repo": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-      "description": "A repository key."
-    },
-    "issue": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "pr": {
-      "type": "integer",
-      "minimum": 1
+      "description": "One of the option labels."
     }
   },
   "required": [
+    "title",
+    "priority",
     "question"
   ],
-  "description": "evt.roles.question: a question for the owner; the owner unit makes it one thread. From v2 event kind `question`."
+  "description": "evt.roles.question: a question for the owner. From v2 Ask (crates/owner/src/event.rs, OWN-2), which `hgl-ai ask` publishes; the owner unit makes it one thread."
 }

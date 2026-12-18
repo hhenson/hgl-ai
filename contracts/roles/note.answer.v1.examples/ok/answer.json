@@ -3,7 +3,7 @@
     "id": "note-0023-7c1e",
     "kind": "note.answer",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "owner",
     "about": {
       "repo": "demo",
@@ -12,8 +12,7 @@
     "to": "seat-a"
   },
   "body": {
-    "thread": "th-77",
-    "option": "b",
-    "answer": "Use the card's wording."
+    "body": "[owner] Answer q-0123abcd: b. Use the card's wording.\n",
+    "by": "HPH"
   }
 }

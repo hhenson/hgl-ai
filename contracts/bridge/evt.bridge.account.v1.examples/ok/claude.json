@@ -1,24 +1,25 @@
 {
   "env": {
-    "id": "evt-0016-7c1e",
+    "id": "evt-0017-7c1e",
     "kind": "evt.bridge.account",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "bridge.host-a"
   },
   "body": {
-    "host": "host-a",
     "runtime": "claude",
-    "account": "acct-5e1f",
+    "account": "5e1f0c2a9b77",
+    "host": "host-a",
     "plan": "max",
-    "observed": "2026-12-18T16:20:00Z",
-    "collected": "2026-12-18T16:20:04Z",
+    "observed_at": "20261218T162000Z",
+    "collected_at": "20261218T162004Z",
+    "source_age_s": 4,
     "buckets": [
       {
         "scope": "all",
         "window": "5h",
         "used_pct": 42.5,
-        "resets": "2026-12-18T19:00:00Z"
+        "resets_at": "20261218T190000Z"
       },
       {
         "scope": "all",

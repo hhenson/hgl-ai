@@ -1,0 +1,19 @@
+{
+  "args": [
+    "--cwd",
+    "src",
+    "--model",
+    "opus"
+  ],
+  "exit": 1,
+  "lines": [
+    {
+      "line": "result",
+      "result_ok": null,
+      "ended": {
+        "kind": "cannot-start",
+        "why": "no such program"
+      }
+    }
+  ]
+}

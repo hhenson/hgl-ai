@@ -10,7 +10,17 @@
   ],
   "exit": 0,
   "result": {
-    "id": "evt-0021-7c1e",
-    "kind": "evt.roles.asked"
+    "seq": 116101,
+    "duplicate": false,
+    "note": {
+      "env": {
+        "kind": "evt.roles.asked"
+      },
+      "body": {
+        "ask": "debug",
+        "run": "r-881",
+        "body": "fails one time in five"
+      }
+    }
   }
 }

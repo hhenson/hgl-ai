@@ -1,11 +1,8 @@
 {
-  "args": [
-    "--request",
-    "turn.json"
-  ],
+  "args": [],
   "exit": 0,
   "result": {
-    "outcome": "done",
+    "outcome": "clean",
     "messages": [
       {
         "kind": "evt.lander.landed",

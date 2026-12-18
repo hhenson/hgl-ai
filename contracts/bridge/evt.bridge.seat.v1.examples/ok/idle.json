@@ -1,19 +1,22 @@
 {
   "env": {
-    "id": "evt-0001-7c1e",
+    "id": "evt-0002-7c1e",
     "kind": "evt.bridge.seat",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "bridge.host-a"
   },
   "body": {
     "host": "host-a",
     "seat": "seat-a",
-    "state": "idle",
     "role": "implementor",
-    "runtime": "claude",
-    "family": "claude",
-    "model": "opus",
-    "since": "2026-12-18T16:30:00Z"
+    "runtime": "codex",
+    "family": "gpt",
+    "model": "test-model",
+    "state": "idle",
+    "activity": {
+      "observed_since": "20261218T120000Z",
+      "last_turn_ended_at": "20261218T163300Z"
+    }
   }
 }

@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "note-0031-7c1e",
+    "kind": "note.test",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "tester",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "to": "seat-a"
+  },
+  "body": {
+    "id": "b",
+    "run": "r",
+    "status": "pass"
+  }
+}

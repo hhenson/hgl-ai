@@ -1,15 +1,12 @@
 {
-  "args": [],
-  "exit": 0,
   "request": {
-    "turn": "t-0042",
-    "seat": "seat-a",
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
     "send": {
       "kind": "evt.lander.landed",
       "body": {}
     }
   },
-  "result": {
-    "id": "evt-1"
+  "reply": {
+    "ok": {}
   }
 }

@@ -1,56 +1,511 @@
 {
   "type": "object",
   "properties": {
-    "build": {
+    "v": {
+      "const": 1
+    },
+    "id": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "A build of the builder."
+      "description": "The build."
     },
-    "purpose": {
-      "enum": [
-        "iterate",
-        "ready",
-        "gate",
-        "custom",
-        "release",
-        "artifact"
-      ]
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "A repository key."
     },
-    "result": {
-      "enum": [
-        "built",
-        "failed"
-      ]
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A full commit."
     },
-    "platform": {
+    "source_head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A full commit."
+    },
+    "checkout_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A full commit."
+    },
+    "tree": {
+      "type": "string"
+    },
+    "base": {
       "type": "string",
       "minLength": 1
+    },
+    "base_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A full commit."
     },
     "host": {
       "type": "string",
       "minLength": 1
     },
-    "commit": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "What was built: the head, or the commit recorded of the tree."
+    "platform": {
+      "enum": [
+        "linux",
+        "macos",
+        "windows"
+      ]
     },
-    "summary": {
+    "executor": {
+      "enum": [
+        "local",
+        "ssh"
+      ]
+    },
+    "proxy": {
+      "type": "string",
+      "minLength": 1
+    },
+    "requester": {
+      "type": "string",
+      "minLength": 1
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "status": {
+      "enum": [
+        "queued",
+        "paused",
+        "running",
+        "pass",
+        "fail",
+        "not-run",
+        "stopped"
+      ],
+      "description": "v2 BuildStatus."
+    },
+    "reason": {
+      "type": "string"
+    },
+    "started_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+    },
+    "ended_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+    },
+    "wall_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "log_dir": {
+      "type": "string"
+    },
+    "steps": {
       "type": "array",
       "items": {
-        "type": "string"
-      },
-      "description": "A few lines."
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "enum": [
+              "running",
+              "pass",
+              "fail",
+              "not-run",
+              "skipped",
+              "stopped"
+            ]
+          },
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "exit": {
+            "type": "integer"
+          },
+          "wall_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cpu_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "peak_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cap_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "log_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "errors": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "limit": {
+            "enum": [
+              "memory",
+              "time"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "flaky": {
+            "type": "boolean"
+          },
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "time_limit_secs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "first_attempt": {
+            "type": "object",
+            "properties": {
+              "exit": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "wall_ms": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "log_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "errors": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "warnings": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "artifacts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "v2 FailedAttempt."
+          },
+          "start_offset_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "admission_wait_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "jobs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cmake_jobs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cache": {
+            "enum": [
+              "hit",
+              "partial",
+              "miss"
+            ]
+          },
+          "cxx_cache": {
+            "type": "object",
+            "properties": {
+              "seed": {
+                "type": "string"
+              },
+              "hits": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "misses": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "uncacheable": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "breakdown": {
+                "type": "object"
+              }
+            },
+            "description": "v2 CxxStats."
+          },
+          "selection": {
+            "enum": [
+              "unrelated",
+              "matched",
+              "unnamed",
+              "unavailable",
+              "required",
+              "full",
+              "release-tag",
+              "workflow-dispatch",
+              "nightly"
+            ]
+          },
+          "trigger_skip": {
+            "enum": [
+              "main-only",
+              "release-only",
+              "main-release-only",
+              "trigger-mismatch"
+            ]
+          },
+          "changed_paths": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "log": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "status"
+        ],
+        "description": "v2 StepSummary."
+      }
     },
-    "cold": {
-      "type": "boolean",
-      "description": "A custom build that fetched the artifacts."
+    "errors_total": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "errors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "step": {
+            "type": "string",
+            "minLength": 1
+          },
+          "message": {
+            "type": "string"
+          },
+          "start": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "col": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "code": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "step",
+          "message",
+          "start",
+          "end"
+        ],
+        "description": "v2 Diag."
+      }
+    },
+    "warnings_total": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "warnings": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "description": "Warning name to count."
+    },
+    "tests": {
+      "type": "object",
+      "properties": {
+        "passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failures": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "step": {
+                "type": "string",
+                "minLength": 1
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "message": {
+                "type": "string"
+              },
+              "start": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "end": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "source": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "name",
+              "message",
+              "start",
+              "end"
+            ],
+            "description": "v2 TestFailure."
+          }
+        }
+      },
+      "required": [
+        "passed",
+        "failed",
+        "skipped"
+      ],
+      "description": "v2 Tests."
+    },
+    "recipe_rev": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "total_steps": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "dirty": {
+      "type": "boolean"
+    },
+    "worktree": {
+      "type": "boolean"
+    },
+    "builder_job": {
+      "type": "boolean"
+    },
+    "slot": {
+      "enum": [
+        "warm",
+        "cold"
+      ]
+    },
+    "reused": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "minLength": 1
+        },
+        "host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "how": {
+          "enum": [
+            "attached",
+            "pass"
+          ]
+        }
+      },
+      "required": [
+        "from",
+        "host",
+        "how"
+      ],
+      "description": "v2 Reused: the work came from another build."
+    },
+    "reoffered_from": {
+      "type": "string",
+      "minLength": 1
+    },
+    "queued_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "queue_position": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "not_run_cause": {
+      "enum": [
+        "invalid-request"
+      ]
     }
   },
   "required": [
-    "build",
-    "result",
-    "summary"
+    "v",
+    "id",
+    "repo",
+    "host",
+    "platform",
+    "executor",
+    "status",
+    "started_at",
+    "log_dir",
+    "steps"
   ],
-  "description": "note.build: the builder's: the summary of a build the seat asked for, where it failed or nothing is to be tested. Body of a note to a seat. From v2 Note kind `build` (crates/proto/src/build.rs)."
+  "description": "note.build: the builder's: the summary of a build the seat asked for. From v2 Summary as receipt_body writes it (crates/build-client/src/store.rs, crates/proto/src/build.rs): in v2 the summary comes back as a `receipt` note from `builder-<label>`. The request is req.builder.run (#2387)."
 }

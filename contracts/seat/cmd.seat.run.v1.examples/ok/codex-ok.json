@@ -1,0 +1,37 @@
+{
+  "args": [
+    "--cwd",
+    "src",
+    "--model",
+    "gpt-5",
+    "--effort",
+    "high"
+  ],
+  "exit": 0,
+  "lines": [
+    {
+      "line": "started",
+      "session_id": "00000000-0000-4000-8000-000000000002"
+    },
+    {
+      "line": "usage",
+      "input_tokens": 15954,
+      "output_tokens": 5
+    },
+    {
+      "line": "result",
+      "session_id": "00000000-0000-4000-8000-000000000002",
+      "result_ok": true,
+      "quota": false,
+      "rate_limit": false,
+      "network": false,
+      "activity": true,
+      "input_tokens": 15954,
+      "output_tokens": 5,
+      "ended": {
+        "kind": "exited",
+        "status": 0
+      }
+    }
+  ]
+}

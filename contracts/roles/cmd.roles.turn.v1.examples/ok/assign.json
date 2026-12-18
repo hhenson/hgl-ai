@@ -6,60 +6,56 @@
   ],
   "exit": 0,
   "request": {
-    "turn": "t-0042",
+    "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
     "seat": "seat-a",
     "role": "implementor",
-    "host": "host-a",
-    "note": {
-      "env": {
-        "id": "note-0007-7c1e",
-        "kind": "note.assign",
-        "v": 1,
-        "time": "2026-12-18T16:30:00Z",
-        "sender": "coordinator",
-        "to": "seat-a",
-        "about": {
-          "repo": "demo",
-          "issue": 12
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12
+    },
+    "create": {
+      "kind": "implement",
+      "title": "Fix drain"
+    },
+    "notes": [
+      {
+        "seq": 115923,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "note-0007-7c1e",
+            "kind": "note.assign",
+            "v": 1,
+            "time": "20261218T163000Z",
+            "sender": "coordinator",
+            "to": "seat-a",
+            "about": {
+              "repo": "demo",
+              "issue": 12
+            }
+          },
+          "body": {
+            "body": "Read the issue body in full.\n",
+            "class": "complex"
+          }
         }
-      },
-      "body": {
-        "repo": "demo",
-        "issue": 12,
-        "text": "Fix drain."
-      },
-      "place": 115923
-    },
-    "seat_binding": {
-      "runtime": "claude",
-      "family": "claude",
-      "model": "opus"
-    },
-    "limits": {
-      "soft_s": 3600,
-      "hard_s": 7200,
-      "memory": "8G"
-    }
+      }
+    ]
   },
   "result": {
-    "outcome": "done",
-    "session": "s-9a1",
+    "outcome": "clean",
     "messages": [
       {
         "kind": "req.builder.run",
         "body": {
-          "purpose": "ready",
-          "tree": "demo-12"
+          "purpose": "ready"
         },
         "about": {
           "repo": "demo",
           "issue": 12
         }
       }
-    ],
-    "usage": {
-      "input_tokens": 182000,
-      "output_tokens": 9100
-    }
+    ]
   }
 }

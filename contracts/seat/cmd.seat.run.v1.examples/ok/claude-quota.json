@@ -1,0 +1,33 @@
+{
+  "args": [
+    "--cwd",
+    "src",
+    "--model",
+    "opus",
+    "--resume",
+    "s-9a1"
+  ],
+  "exit": 1,
+  "lines": [
+    {
+      "line": "started",
+      "session_id": "s-9a1"
+    },
+    {
+      "line": "limit",
+      "quota": true
+    },
+    {
+      "line": "result",
+      "session_id": "s-9a1",
+      "result_ok": false,
+      "quota": true,
+      "activity": false,
+      "error": "usage limit reached",
+      "ended": {
+        "kind": "exited",
+        "status": 1
+      }
+    }
+  ]
+}

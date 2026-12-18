@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "evt-0028-7c1e",
+    "kind": "evt.roles.escaped",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 50,
+      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+    },
+    "seat": "seat-t",
+    "role": "triage"
+  },
+  "body": "drain"
+}

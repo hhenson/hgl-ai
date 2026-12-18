@@ -1,56 +1,34 @@
 {
   "type": "object",
   "properties": {
-    "repo": {
+    "body": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-      "description": "A repository key."
-    },
-    "issue": {
-      "type": "integer",
-      "minimum": 1
+      "minLength": 1,
+      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     },
     "class": {
       "enum": [
         "simple",
         "standard",
         "complex"
-      ]
-    },
-    "title": {
-      "type": "string",
-      "minLength": 1
-    },
-    "base": {
-      "type": "string",
-      "minLength": 1,
-      "description": "The ref to start from, where not main."
-    },
-    "branch": {
-      "type": "string",
-      "minLength": 1,
-      "description": "The task's branch, where it has one already."
+      ],
+      "description": "v2 TaskClass."
     },
     "priority": {
       "enum": [
         "normal",
         "high"
-      ]
+      ],
+      "description": "v2 NotePriority; absent is normal."
     },
-    "text": {
+    "base": {
       "type": "string",
-      "minLength": 1
-    },
-    "step": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "The decision that sent the note."
+      "minLength": 1,
+      "description": "v2 Note.base: the ref the tree starts from, where not main."
     }
   },
   "required": [
-    "repo",
-    "issue",
-    "text"
+    "body"
   ],
-  "description": "note.assign: the coordinator's: a task for a seat. Body of a note to a seat. From v2 Note kind `assign` (crates/proto/src/note.rs)."
+  "description": "note.assign: the coordinator's: a task for a seat. From v2 kind `assign`. Body of a v2 Note (crates/proto/src/note.rs), less the envelope: created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about."
 }

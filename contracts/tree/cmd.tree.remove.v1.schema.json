@@ -18,7 +18,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.remove: `hgl-ai tree remove TREE [--save] --json`: remove a tree and every copy of it. Without `--save` it is refused (code `unpushed`) where the tree holds work that is not on the forge; with it, that work is saved on the host first and the result says where. Refused (code `in-use`) while a turn or a build has the tree. From v2 Trees::remove and Removed (crates/proto/src/task_tree.rs).",
+  "description": "cmd.tree.remove: `hgl-ai tree remove SEAT REPO ISSUE [--review] --json` (v2 RemoveArgs): remove a tree, and every copy of it. Work that is not on the forge is saved first (`salvage`). Refused (code `in-use`) while a turn or a build has the tree.",
   "oneOf": [
     {
       "properties": {
@@ -30,50 +30,49 @@
         "result": {
           "type": "object",
           "properties": {
-            "tree": {
+            "key": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "A tree of tree, by its id on its host."
+              "minLength": 1
             },
-            "removed": {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-                "description": "A tree of tree, by its id on its host."
-              },
-              "description": "The trees removed: the tree and every copy of it."
+            "dir": {
+              "type": "string",
+              "minLength": 1
             },
-            "saved": {
-              "type": "object",
-              "properties": {
-                "where": {
-                  "type": "string",
-                  "minLength": 1,
-                  "description": "On the host, outside the tree."
-                },
-                "commits": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "uncommitted": {
-                  "type": "boolean"
-                }
-              },
-              "required": [
-                "where"
+            "branch": {
+              "type": [
+                "string",
+                "null"
               ],
-              "description": "Work that was not on the forge, saved first."
+              "description": "The task's branch on the remote."
+            },
+            "local_branch": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "freed_bytes": {
               "type": "integer",
               "minimum": 0
+            },
+            "salvage": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Where the uncommitted changes and unpushed commits were saved, outside the tree."
+            },
+            "deregistered": {
+              "type": "boolean"
             }
           },
           "required": [
-            "tree",
-            "removed"
-          ]
+            "key",
+            "dir",
+            "freed_bytes",
+            "deregistered"
+          ],
+          "description": "v2 Removed (crates/proto/src/task_tree.rs) as `tree remove` prints it."
         }
       },
       "required": [

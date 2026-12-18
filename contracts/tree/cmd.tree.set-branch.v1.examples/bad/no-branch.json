@@ -1,0 +1,10 @@
+{
+  "args": [
+    "host-a.seat-a.demo-12",
+    "q12-fix"
+  ],
+  "exit": 0,
+  "result": {
+    "key": "host-a.seat-a.demo-12"
+  }
+}

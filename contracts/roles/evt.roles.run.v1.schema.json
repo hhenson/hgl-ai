@@ -1,25 +1,37 @@
 {
   "type": "object",
   "properties": {
-    "turn": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "An id: one item, never a second."
+    "kind": {
+      "const": "provider_turn",
+      "description": "v2's serde tag."
     },
     "runtime": {
-      "type": "string",
-      "minLength": 1,
-      "description": "The vendor CLI: claude, codex, agy, kimi."
+      "enum": [
+        "claude",
+        "codex",
+        "agy",
+        "kimi"
+      ],
+      "description": "v2 Runtime."
     },
     "account": {
       "type": "string",
-      "minLength": 1,
-      "description": "The fingerprint of the vendor's account id."
+      "pattern": "^[0-9a-f]{12}$",
+      "description": "v2 check_account: the first 12 hex digits of the SHA-256 of the vendor's account id."
+    },
+    "host": {
+      "type": "string",
+      "minLength": 1
+    },
+    "seat": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "A seat."
     },
     "provider": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]{0,22}$",
-      "description": "The family whose service served the run."
+      "description": "A model family."
     },
     "family": {
       "type": "string",
@@ -30,51 +42,35 @@
       "type": "string",
       "minLength": 1
     },
-    "effort": {
+    "at": {
       "type": "string",
-      "minLength": 1
-    },
-    "task": {
-      "type": "object",
-      "required": [
-        "repo",
-        "issue"
-      ],
-      "properties": {
-        "repo": {
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-          "description": "A repository key."
-        },
-        "issue": {
-          "type": "integer",
-          "minimum": 1
-        }
-      },
-      "description": "A task: repository and issue."
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
     },
     "input_tokens": {
-      "type": "integer",
+      "type": [
+        "integer",
+        "null"
+      ],
       "minimum": 0
     },
     "output_tokens": {
-      "type": "integer",
+      "type": [
+        "integer",
+        "null"
+      ],
       "minimum": 0
-    },
-    "duration_ms": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "session": {
-      "type": "string",
-      "minLength": 1
     }
   },
   "required": [
-    "turn",
     "runtime",
     "account",
-    "model"
+    "host",
+    "seat",
+    "provider",
+    "family",
+    "model",
+    "at"
   ],
-  "description": "evt.roles.run: a run's usage. From v2 ProviderTurnUsage (crates/proto/src/usage.rs) and event kind `run`."
+  "description": "evt.roles.run: a run's usage. From v2 ProviderTurnUsage (crates/proto/src/usage.rs), which v2 writes to the usage log (crates/bus/src/usage.rs usage_provider_turn)."
 }

@@ -1,44 +1,25 @@
 {
   "type": "object",
   "properties": {
-    "repo": {
+    "body": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-      "description": "A repository key."
-    },
-    "issue": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "pr": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "head": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "A full commit."
-    },
-    "merge": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "The merge commit on main."
+      "minLength": 1,
+      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     },
     "branch": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "description": "v2 Note.branch: the head branch on origin."
     },
-    "step": {
+    "base": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "The decision that sent the note."
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "v2: the merge commit on main (for_note reads it as merge_commit)."
     }
   },
   "required": [
-    "repo",
-    "issue",
-    "pr",
-    "merge"
+    "body",
+    "base"
   ],
-  "description": "note.landed: the coordinator's: the task's change landed; the turn clears the tree. Body of a note to a seat. From v2 Note kind `landed`."
+  "description": "note.landed: the coordinator's: the task's change landed; the turn clears the tree. From v2 kind `landed` (crates/gh/src/state.rs landed_body). Body of a v2 Note (crates/proto/src/note.rs), less the envelope: created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about."
 }

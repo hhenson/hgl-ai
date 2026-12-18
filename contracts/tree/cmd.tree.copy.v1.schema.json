@@ -8,6 +8,115 @@
       },
       "description": "The arguments after the command's name."
     },
+    "request": {
+      "type": "object",
+      "properties": {
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "The copy's one user."
+        },
+        "task": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+              "description": "A repository key."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ],
+          "description": "v2 TaskKey."
+        },
+        "create": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "implement",
+                "pull-request",
+                "review"
+              ],
+              "description": "v2 Create, by variant."
+            },
+            "title": {
+              "type": "string",
+              "minLength": 1
+            },
+            "base": {
+              "type": "string",
+              "minLength": 1
+            },
+            "branch": {
+              "type": "string",
+              "minLength": 1
+            },
+            "verdict_heads": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$",
+                "description": "A full commit."
+              }
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "A full commit."
+            },
+            "stamp": {
+              "type": "object",
+              "description": "v2 ReviewStamp (contracts/roles note.review)."
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "description": "v2 Create.",
+          "oneOf": [
+            {
+              "properties": {
+                "kind": {
+                  "const": "review"
+                }
+              },
+              "required": [
+                "head"
+              ],
+              "description": "A copy: head merged onto base, detached."
+            }
+          ]
+        },
+        "purpose": {
+          "enum": [
+            "review",
+            "debug",
+            "test",
+            "gate"
+          ],
+          "description": "Added (card): what the copy is for."
+        },
+        "from_build": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "Added (card): start from this finished build's output."
+        }
+      },
+      "required": [
+        "seat",
+        "task",
+        "create",
+        "purpose"
+      ],
+      "description": "v2 Create::Review, the variant a copy is."
+    },
     "exit": {
       "type": "integer",
       "minimum": 0,
@@ -18,7 +127,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.copy: `hgl-ai tree copy TREE --at COMMIT --purpose P [--from-build BUILD] --json`: a second tree of the task at a commit, sharing its git objects; to be built, it starts from the build output of the last finished build. New.",
+  "description": "cmd.tree.copy: `hgl-ai tree copy --request FILE --json`: a second tree of the task at a commit, sharing its git objects. From v2 Trees::create with Create::Review.",
   "oneOf": [
     {
       "properties": {
@@ -30,112 +139,211 @@
         "result": {
           "type": "object",
           "properties": {
-            "tree": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "A tree of tree, by its id on its host."
-            },
-            "kind": {
-              "enum": [
-                "task",
-                "copy",
-                "main"
-              ],
-              "description": "task: the one tree of a task on the host. copy: a second tree made at a commit for one purpose. main: the tree of a repository's main on a build host."
-            },
-            "repo": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-              "description": "A repository key."
-            },
-            "issue": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "of": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "copy: the task's tree."
-            },
-            "purpose": {
-              "enum": [
-                "review",
-                "debug",
-                "test",
-                "gate"
-              ]
-            },
-            "user": {
+            "dir": {
               "type": "string",
               "minLength": 1,
-              "description": "Who has the tree: a seat, `builder`, or the id of a copy's maker."
+              "description": "Where the tree is on this host; for this host's use only."
             },
-            "branch": {
-              "type": "string",
-              "minLength": 1
+            "file": {
+              "type": "object",
+              "properties": {
+                "notes_stream": {
+                  "type": "integer",
+                  "description": "v2's HGL_NOTES generation (i128)."
+                },
+                "seat": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                  "description": "A seat."
+                },
+                "repo": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+                  "description": "A repository key."
+                },
+                "issue": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "review": {
+                  "type": "boolean"
+                },
+                "head": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$",
+                  "description": "A full commit."
+                },
+                "branch": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "base": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The ref the tree started from."
+                },
+                "main": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$",
+                  "description": "The commit `base` named at creation."
+                },
+                "start": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$",
+                  "description": "HEAD right after creation; commits from here on are the task's."
+                },
+                "created_at": {
+                  "type": "string",
+                  "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                  "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+                },
+                "conflicts": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "stamp": {
+                  "type": "object",
+                  "description": "v2 ReviewStamp (contracts/roles note.review)."
+                },
+                "earlier_fetched": {
+                  "type": "boolean"
+                },
+                "set": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "pr": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "head": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{40}$",
+                        "description": "A full commit."
+                      }
+                    },
+                    "required": [
+                      "pr",
+                      "head"
+                    ]
+                  }
+                },
+                "sessions": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "description": "Agent session ids by runtime."
+                },
+                "seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "A stream sequence."
+                },
+                "families": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{0,22}$",
+                    "description": "A model family."
+                  }
+                },
+                "class": {
+                  "enum": [
+                    "simple",
+                    "standard",
+                    "complex"
+                  ],
+                  "description": "v2 TaskClass."
+                },
+                "class_seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "A stream sequence."
+                },
+                "class_stream": {
+                  "type": "integer",
+                  "description": "v2's HGL_NOTES generation (i128)."
+                },
+                "created_stream": {
+                  "type": "integer",
+                  "description": "v2's HGL_NOTES generation (i128)."
+                },
+                "handoff_seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "A stream sequence."
+                },
+                "assign_seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "A stream sequence."
+                },
+                "assign_done_stream": {
+                  "type": "integer",
+                  "description": "v2's HGL_NOTES generation (i128)."
+                },
+                "assign_done_seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "A stream sequence."
+                },
+                "sequence_start": {
+                  "type": "object",
+                  "properties": {
+                    "seq": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "A stream sequence."
+                    },
+                    "message_id": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "ordinal": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "seq",
+                    "message_id"
+                  ]
+                },
+                "local_branch": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "seat",
+                "repo",
+                "issue",
+                "base",
+                "start",
+                "created_at"
+              ],
+              "description": "v2 TaskFile, task.json (crates/proto/src/task_tree.rs)."
             },
-            "base": {
-              "type": "string",
-              "minLength": 1
+            "reused": {
+              "type": "boolean",
+              "description": "The tree existed and was kept."
             },
-            "main": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{40}$",
-              "description": "The commit `base` named at creation."
-            },
-            "start": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{40}$",
-              "description": "HEAD right after creation."
-            },
-            "head": {
+            "pushed_pr_head": {
               "type": "string",
               "pattern": "^[0-9a-f]{40}$",
               "description": "A full commit."
-            },
-            "clean": {
-              "type": "boolean"
-            },
-            "path": {
-              "type": "string",
-              "minLength": 1,
-              "description": "Where it is on this host; for this host's use only."
-            },
-            "size_bytes": {
-              "type": "integer",
-              "minimum": 0
-            },
-            "records": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "build": {
-                    "type": "string",
-                    "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-                    "description": "A build of the builder."
-                  },
-                  "commit": {
-                    "type": "string",
-                    "pattern": "^[0-9a-f]{40}$",
-                    "description": "A full commit."
-                  }
-                },
-                "required": [
-                  "build",
-                  "commit"
-                ]
-              },
-              "description": "The commits recorded of the tree, by build."
             }
           },
           "required": [
-            "tree",
-            "of",
-            "purpose",
-            "head",
-            "path"
-          ]
+            "dir",
+            "file",
+            "reused"
+          ],
+          "description": "v2 Created (crates/tree/src/lib.rs), less its TreeRecord."
         }
       },
       "required": [

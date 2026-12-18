@@ -18,7 +18,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.list: `hgl-ai tree list --json`: the host's trees and their copies. From v2 LocalTree.",
+  "description": "cmd.tree.list: `hgl-ai tree list [--stale] [--local] --json` (v2 ListArgs, crates/hgl-ai/src/cmd/tree.rs): the trees, one array.",
   "oneOf": [
     {
       "properties": {
@@ -28,30 +28,26 @@
           ]
         },
         "result": {
-          "type": "object",
-          "properties": {
-            "host": {
-              "type": "string",
-              "minLength": 1
-            },
-            "trees": {
-              "type": "array",
-              "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "notes_stream": {
+                "type": "integer",
+                "description": "v2's HGL_NOTES generation (i128)."
+              },
+              "host": {
+                "type": "string",
+                "minLength": 1
+              },
+              "seat": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                "description": "A seat."
+              },
+              "task": {
                 "type": "object",
                 "properties": {
-                  "tree": {
-                    "type": "string",
-                    "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-                    "description": "A tree of tree, by its id on its host."
-                  },
-                  "kind": {
-                    "enum": [
-                      "task",
-                      "copy",
-                      "main"
-                    ],
-                    "description": "task: the one tree of a task on the host. copy: a second tree made at a commit for one purpose. main: the tree of a repository's main on a build host."
-                  },
                   "repo": {
                     "type": "string",
                     "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
@@ -60,96 +56,137 @@
                   "issue": {
                     "type": "integer",
                     "minimum": 1
-                  },
-                  "of": {
-                    "type": "string",
-                    "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-                    "description": "copy: the task's tree."
-                  },
-                  "purpose": {
-                    "enum": [
-                      "review",
-                      "debug",
-                      "test",
-                      "gate"
-                    ]
-                  },
-                  "user": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Who has the tree: a seat, `builder`, or the id of a copy's maker."
-                  },
-                  "branch": {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  "base": {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  "main": {
-                    "type": "string",
-                    "pattern": "^[0-9a-f]{40}$",
-                    "description": "The commit `base` named at creation."
-                  },
-                  "start": {
-                    "type": "string",
-                    "pattern": "^[0-9a-f]{40}$",
-                    "description": "HEAD right after creation."
-                  },
-                  "head": {
-                    "type": "string",
-                    "pattern": "^[0-9a-f]{40}$",
-                    "description": "A full commit."
-                  },
-                  "clean": {
-                    "type": "boolean"
-                  },
-                  "path": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Where it is on this host; for this host's use only."
-                  },
-                  "size_bytes": {
-                    "type": "integer",
-                    "minimum": 0
-                  },
-                  "records": {
-                    "type": "array",
-                    "items": {
-                      "type": "object",
-                      "properties": {
-                        "build": {
-                          "type": "string",
-                          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-                          "description": "A build of the builder."
-                        },
-                        "commit": {
-                          "type": "string",
-                          "pattern": "^[0-9a-f]{40}$",
-                          "description": "A full commit."
-                        }
-                      },
-                      "required": [
-                        "build",
-                        "commit"
-                      ]
-                    },
-                    "description": "The commits recorded of the tree, by build."
                   }
                 },
                 "required": [
-                  "tree",
-                  "kind",
-                  "repo"
+                  "repo",
+                  "issue"
                 ],
-                "description": "A tree. From v2 TreeRecord and TaskFile."
+                "description": "v2 TaskKey."
+              },
+              "review": {
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string",
+                "minLength": 1
+              },
+              "branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "created_at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+              },
+              "size_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "families": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9-]{0,22}$",
+                  "description": "A model family."
+                }
+              },
+              "class": {
+                "enum": [
+                  "simple",
+                  "standard",
+                  "complex"
+                ],
+                "description": "v2 TaskClass."
+              },
+              "class_seq": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "A stream sequence."
+              },
+              "class_stream": {
+                "type": "integer",
+                "description": "v2's HGL_NOTES generation (i128)."
+              },
+              "created_stream": {
+                "type": "integer",
+                "description": "v2's HGL_NOTES generation (i128)."
+              },
+              "seq": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "A stream sequence."
+              },
+              "handoff_seq": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "A stream sequence."
+              },
+              "assign_seq": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "A stream sequence."
+              },
+              "assign_done_stream": {
+                "type": "integer",
+                "description": "v2's HGL_NOTES generation (i128)."
+              },
+              "assign_done_seq": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "A stream sequence."
+              },
+              "sequence_start": {
+                "type": "object",
+                "properties": {
+                  "seq": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "A stream sequence."
+                  },
+                  "message_id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "ordinal": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "seq",
+                  "message_id"
+                ]
+              },
+              "age_secs": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "stale": {
+                "enum": [
+                  "old",
+                  "closed",
+                  "old, closed"
+                ]
               }
-            }
-          },
-          "required": [
-            "trees"
-          ]
+            },
+            "required": [
+              "host",
+              "seat",
+              "task",
+              "review",
+              "path",
+              "branch",
+              "created_at"
+            ],
+            "description": "v2 TreeRecord (crates/proto/src/records.rs), with list's age_secs and stale."
+          }
         }
       },
       "required": [

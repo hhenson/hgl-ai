@@ -3,16 +3,20 @@
     "id": "req-0021-7c1e",
     "kind": "req.bridge.run",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "bridge.host-a",
     "seat": "seat-ctl",
     "role": "controller",
-    "until": "2026-12-18T16:39:00Z",
+    "until": "20261218T163900Z",
     "reply": "_INBOX.coordinator.7c1e"
   },
   "body": {
-    "action": "go-on",
-    "turn": "t-0042",
-    "soft_limit_s": 1800
+    "turn": "20261218T163300Z-host-a-seat-a-4242-7",
+    "warning": "soft-limit-a",
+    "decision": {
+      "action": "go-on",
+      "after_secs": 1800
+    },
+    "reason": "tests are running"
   }
 }

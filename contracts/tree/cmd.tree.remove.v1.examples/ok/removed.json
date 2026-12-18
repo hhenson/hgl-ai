@@ -1,15 +1,18 @@
 {
   "args": [
-    "demo-12",
+    "seat-a",
+    "demo",
+    "12",
     "--json"
   ],
   "exit": 0,
   "result": {
-    "tree": "demo-12",
-    "removed": [
-      "demo-12",
-      "demo-12.debug-1"
-    ],
-    "freed_bytes": 912000000
+    "key": "host-a.seat-a.demo-12",
+    "dir": "work/demo-12",
+    "branch": "q12-fix",
+    "local_branch": "q12-fix",
+    "freed_bytes": 912000000,
+    "salvage": "salvage/demo-12.patch",
+    "deregistered": true
   }
 }

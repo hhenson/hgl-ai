@@ -1,0 +1,28 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "runtime": "codex",
+    "account": "5e1f0c2a9b77",
+    "host": "host-a",
+    "plan": "pro",
+    "observed_at": "20261218T160000Z",
+    "collected_at": "20261218T160004Z",
+    "source_age_s": 4,
+    "buckets": [
+      {
+        "scope": "all",
+        "window": "5h",
+        "used_pct": 12.5,
+        "resets_at": "20261218T190000Z"
+      },
+      {
+        "scope": "all",
+        "window": "week",
+        "used_pct": 40
+      }
+    ]
+  }
+}

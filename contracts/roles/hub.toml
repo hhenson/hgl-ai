@@ -2,11 +2,8 @@
 unit = "roles"
 identity = "none"
 
-# Exception: evt.roles.> is published by the bridges, and by nothing else. The bridge that
-# ran the turn publishes what roles checked, and checks the seat's role itself.
-[exceptions."evt.roles.>"]
-published_by = ["bridge.<host>"]
-
-# The notes a role writes (`report`) go out the same way.
-[exceptions."note.>"]
-published_by = ["bridge.<host>"]
+# Exceptions: evt.roles.> is published by the bridges and by nothing else; a role's notes
+# (`report`) go out through its bridge in the same way.
+[exceptions]
+"evt.roles.>" = ["bridge.<host>"]
+"note.>" = ["bridge.<host>"]

@@ -1,0 +1,10 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "codex: not logged in",
+    "code": "skipped"
+  }
+}

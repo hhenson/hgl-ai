@@ -1,25 +1,17 @@
-# The bridge's rights on the hub (contracts/README.md, "Rights follow the names").
+# The bridge on the hub: one identity for each work host, so the hub proves which bridge
+# published. It publishes evt.bridge.> and writes doc.bridge.>.
 unit = "bridge"
-# One identity for each work host; the hub proves which bridge published.
 identity = "bridge.<host>"
 
-# Exceptions to evt.bridge.> and doc.bridge.>:
-# evt.roles.> is roles', published by the bridge that ran the turn (contracts/roles/hub.toml).
+# Exceptions: it publishes evt.roles.> for the roles it runs (contracts/roles/hub.toml), and it
+# writes notes: its roles' (`report`) and its own `moved`.
 publishes = ["evt.roles.>"]
-# The notes of its roles, and its own `moved` note.
 notes = true
 
-# Who may send each req.bridge.<name> (page 3, "Who may ask what").
-[requests."req.bridge.run"]
-senders = ["coordinator", "bridge.<host>", "operator"]
-note = "a bridge for its controller role only"
-
-[requests."req.bridge.release"]
-senders = ["coordinator"]
-note = "for a `step` override that takes a task from a seat"
-
-[requests."req.bridge.override"]
-senders = ["operator"]
-
-[requests."req.bridge.health"]
-senders = ["deploy", "operator"]
+# Who may send each req.bridge.<name> (page 3, "Who may ask what"). A bridge sends
+# req.bridge.run for its controller role only.
+[requests]
+run = ["coordinator", "bridge.<host>", "operator"]
+release = ["coordinator"]
+health = ["deploy", "operator"]
+override = ["operator"]

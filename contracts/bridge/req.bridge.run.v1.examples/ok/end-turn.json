@@ -1,16 +1,18 @@
 {
   "env": {
-    "id": "req-0019-7c1e",
+    "id": "req-0022-7c1e",
     "kind": "req.bridge.run",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "coordinator",
-    "until": "2026-12-18T16:39:00Z",
+    "until": "20261218T163900Z",
     "reply": "_INBOX.coordinator.7c1e"
   },
   "body": {
-    "action": "end",
-    "turn": "t-0042",
+    "turn": "20261218T163300Z-host-a-seat-a-4242-7",
+    "decision": {
+      "action": "end"
+    },
     "reason": "soft limit passed twice"
   }
 }

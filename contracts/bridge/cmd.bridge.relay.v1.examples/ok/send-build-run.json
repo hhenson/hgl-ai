@@ -1,0 +1,21 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "send": {
+      "kind": "req.builder.run",
+      "body": {
+        "purpose": "iterate"
+      },
+      "about": {
+        "repo": "demo",
+        "issue": 12
+      }
+    }
+  },
+  "reply": {
+    "ok": {
+      "id": "req-0100-7c1e",
+      "outcome": "accepted"
+    }
+  }
+}

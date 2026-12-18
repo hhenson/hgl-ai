@@ -1,22 +1,14 @@
 {
-  "args": [
-    "--request",
-    "relay.json",
-    "--json"
-  ],
-  "exit": 0,
   "request": {
-    "turn": "t-0042",
-    "seat": "seat-a",
-    "command": "status",
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
     "read": {
       "doc": "doc.state.task.demo.12"
     }
   },
-  "result": {
-    "value": {
-      "step": "review"
-    },
-    "revision": 40
+  "reply": {
+    "ok": {
+      "value": {},
+      "revision": 40
+    }
   }
 }

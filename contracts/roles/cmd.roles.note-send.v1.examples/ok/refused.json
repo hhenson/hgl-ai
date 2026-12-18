@@ -1,11 +1,11 @@
 {
   "args": [
     "--to",
-    "seat-a",
+    "all",
     "--kind",
     "assign",
-    "--body-file",
-    "a.md",
+    "--body",
+    "x",
     "--json"
   ],
   "exit": 1,

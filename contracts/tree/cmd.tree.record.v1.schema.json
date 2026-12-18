@@ -18,7 +18,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.record: `hgl-ai tree record TREE --build BUILD --json`: record the tree as it stands as a commit kept under the build's id. New.",
+  "description": "cmd.tree.record: `hgl-ai tree record DIR --build ID --json`: the tree as it stands, as a commit kept under the build's id; no branch moves and no file changes. From v2 the builder's stage(src, dir, id).",
   "oneOf": [
     {
       "properties": {
@@ -30,32 +30,34 @@
         "result": {
           "type": "object",
           "properties": {
-            "tree": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "A tree of tree, by its id on its host."
-            },
-            "build": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "A build of the builder."
-            },
-            "commit": {
+            "head": {
               "type": "string",
               "pattern": "^[0-9a-f]{40}$",
-              "description": "The tree as it stands, as a commit. No branch moves."
+              "description": "The recorded commit."
             },
-            "ref": {
+            "source_head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The checkout's HEAD."
+            },
+            "tree": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "write-tree of the private index."
+            },
+            "source": {
               "type": "string",
               "minLength": 1,
-              "description": "Where the commit is kept."
+              "description": "The bundle that holds the commit, <id>.bundle; ref refs/hgl/snapshot."
             }
           },
           "required": [
+            "head",
+            "source_head",
             "tree",
-            "build",
-            "commit"
-          ]
+            "source"
+          ],
+          "description": "v2 Snapshot (crates/build/src/worktree.rs)."
         }
       },
       "required": [

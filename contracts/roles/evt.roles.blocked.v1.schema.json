@@ -1,49 +1,14 @@
 {
   "type": "object",
   "properties": {
-    "repo": {
+    "body": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-      "description": "A repository key."
-    },
-    "issue": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "reason": {
-      "type": "string",
-      "minLength": 1
-    },
-    "on": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "repo": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-            "description": "A repository key."
-          },
-          "issue": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "pr": {
-            "type": "integer",
-            "minimum": 1
-          }
-        },
-        "required": [
-          "repo"
-        ]
-      },
-      "description": "The changes or issues the task waits on."
+      "minLength": 1,
+      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     }
   },
   "required": [
-    "repo",
-    "issue",
-    "reason"
+    "body"
   ],
-  "description": "evt.roles.blocked: the task cannot go on, and why. From v2 event kind `blocked`."
+  "description": "evt.roles.blocked: the task cannot go on, and why. From v2's `blocked` note (body) and Event kind `blocked`."
 }

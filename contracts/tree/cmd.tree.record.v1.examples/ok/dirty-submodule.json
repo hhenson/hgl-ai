@@ -1,0 +1,12 @@
+{
+  "args": [
+    "work/demo-12",
+    "--build",
+    "b-1",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "submodule vendor/x is dirty"
+  }
+}

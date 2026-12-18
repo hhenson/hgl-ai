@@ -17,24 +17,17 @@
       "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
       "description": "A test run of the tester."
     },
-    "repo": {
+    "body": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-      "description": "A repository key."
-    },
-    "issue": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "text": {
-      "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     }
   },
   "required": [
-    "ask"
+    "ask",
+    "body"
   ],
-  "description": "evt.roles.asked: a role asks for a debug of one build or test run, or for tests of one build. It names no seat. New.",
+  "description": "evt.roles.asked: a role asks for a debug of one build or test run, or for tests of one build. It names no seat. No v2 source.",
   "oneOf": [
     {
       "properties": {

@@ -6,7 +6,7 @@
   "lines": [
     {
       "cap": "result",
-      "limit": "none"
+      "memory_limit": false
     }
   ]
 }

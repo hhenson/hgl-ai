@@ -1,0 +1,10 @@
+{
+  "note": "note-0007-7c1e",
+  "seq": 115923,
+  "seat": "seat-a",
+  "decision": {
+    "action": "turn",
+    "turn": "20261218T163300Z-host-a-seat-a-4242-7"
+  },
+  "decided_at": "2026-12-18T16:33:00Z"
+}

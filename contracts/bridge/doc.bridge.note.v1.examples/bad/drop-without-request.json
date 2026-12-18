@@ -1,7 +1,7 @@
 {
   "note": "note-0012-7c1e",
   "seat": "seat-c",
-  "end": {
-    "kind": "drop"
+  "decision": {
+    "action": "drop"
   }
 }

@@ -5,7 +5,7 @@
   ],
   "exit": 1,
   "result": {
-    "error": "turn request: no note",
+    "error": "turn request: no notes",
     "code": "request"
   }
 }

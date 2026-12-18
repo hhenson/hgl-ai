@@ -1,0 +1,13 @@
+{
+  "args": [
+    "--to",
+    "seat-a",
+    "--kind",
+    "report"
+  ],
+  "exit": 0,
+  "result": {
+    "duplicate": false,
+    "note": {}
+  }
+}

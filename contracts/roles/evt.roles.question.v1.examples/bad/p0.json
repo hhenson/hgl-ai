@@ -1,0 +1,33 @@
+{
+  "env": {
+    "id": "evt-0019-7c1e",
+    "kind": "evt.roles.question",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "seat": "seat-a",
+    "role": "implementor"
+  },
+  "body": {
+    "title": "Drain wording",
+    "priority": "p0",
+    "issue": "demo#12",
+    "context": "",
+    "question": "Keep the v2 drain wording?",
+    "options": [
+      {
+        "label": "a",
+        "line": "Keep it"
+      },
+      {
+        "label": "b",
+        "line": "Use the card's"
+      }
+    ],
+    "suggested": "b"
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "env": {
+    "id": "evt-0015-7c1e",
+    "kind": "evt.bridge.turn",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "host": "host-a",
+    "seat": "seat-a",
+    "role": "implementor",
+    "runtime": "claude",
+    "family": "claude",
+    "model": "opus",
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12,
+      "review": false
+    },
+    "started_at": "20261218T163300Z",
+    "phase": "failed",
+    "ended_at": "20261218T163300Z",
+    "outcome": "failed",
+    "ending": {
+      "kind": "limit"
+    }
+  }
+}

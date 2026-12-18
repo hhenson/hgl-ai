@@ -1,9 +1,9 @@
 {
   "env": {
-    "id": "note-0026-7c1e",
+    "id": "note-0025-7c1e",
     "kind": "note.said",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "owner",
     "about": {
       "repo": "demo",
@@ -12,7 +12,7 @@
     "to": "seat-ctl"
   },
   "body": {
-    "thread": "th-80",
-    "text": "Hold the bridge work until Monday."
+    "body": "[owner] Hold the bridge work until Monday.\n",
+    "by": "HPH"
   }
 }

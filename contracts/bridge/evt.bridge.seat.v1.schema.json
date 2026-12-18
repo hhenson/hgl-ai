@@ -4,41 +4,38 @@
     "host": {
       "type": "string",
       "minLength": 1,
-      "description": "The work host whose bridge serves the seat."
+      "description": "Added from v2 HostRecord.host: the host's configured label."
+    },
+    "profile": {
+      "type": "string",
+      "minLength": 1
     },
     "seat": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
       "description": "A seat."
     },
-    "state": {
-      "enum": [
-        "idle",
-        "busy",
-        "waiting",
-        "stopped",
-        "limited",
-        "off",
-        "held"
-      ]
-    },
     "role": {
       "enum": [
         "controller",
-        "triage",
         "architect",
+        "triage",
         "implementor",
         "reviewer",
         "debugger",
         "test-writer",
         "pin-updater"
       ],
-      "description": "A role that roles runs in a seat."
+      "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2)."
     },
     "runtime": {
-      "type": "string",
-      "minLength": 1,
-      "description": "The vendor CLI: claude, codex, agy, kimi."
+      "enum": [
+        "claude",
+        "codex",
+        "agy",
+        "kimi"
+      ],
+      "description": "v2 Runtime."
     },
     "family": {
       "type": "string",
@@ -53,30 +50,25 @@
       "type": "string",
       "minLength": 1
     },
-    "account": {
-      "type": "string",
-      "minLength": 1,
-      "description": "The login the seat runs under, by its fingerprint."
-    },
-    "since": {
-      "type": "string",
-      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
-      "description": "When the seat came to this state."
-    },
     "turn": {
       "type": "object",
       "properties": {
-        "turn": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-          "description": "An id: one item, never a second."
+        "notes_stream": {
+          "type": "integer",
+          "description": "v2's HGL_NOTES generation (i128)."
+        },
+        "handoff_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A stream sequence."
+        },
+        "through": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A stream sequence."
         },
         "task": {
           "type": "object",
-          "required": [
-            "repo",
-            "issue"
-          ],
           "properties": {
             "repo": {
               "type": "string",
@@ -88,114 +80,113 @@
               "minimum": 1
             }
           },
-          "description": "A task: repository and issue."
-        },
-        "note": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-          "description": "An id: one item, never a second."
-        },
-        "started": {
-          "type": "string",
-          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
-          "description": "UTC, for a person to read. It orders nothing."
-        }
-      },
-      "required": [
-        "turn"
-      ],
-      "description": "busy: the turn that runs."
-    },
-    "waiting": {
-      "type": "object",
-      "properties": {
-        "task": {
-          "type": "object",
           "required": [
             "repo",
             "issue"
           ],
+          "description": "v2 TaskKey."
+        },
+        "review": {
+          "type": "boolean"
+        },
+        "started_at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+        },
+        "runbook": {
+          "type": "object",
           "properties": {
-            "repo": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-              "description": "A repository key."
+            "key": {
+              "const": "controller.runbook"
             },
-            "issue": {
+            "revision": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 0
             }
           },
-          "description": "A task: repository and issue."
-        },
-        "on": {
-          "enum": [
-            "build",
-            "test"
-          ]
-        },
-        "id": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-          "description": "An id: one item, never a second."
+          "required": [
+            "key",
+            "revision"
+          ],
+          "description": "v2 TurnRunbook."
         }
       },
       "required": [
-        "task"
+        "started_at"
       ],
-      "description": "waiting: the build or test run the seat asked for."
+      "description": "v2 SeatTurn: the turn the seat runs now."
     },
     "held": {
       "type": "object",
       "properties": {
-        "hold": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-          "description": "The hold, as the rules document names it."
-        },
-        "rules": {
+        "id": {
           "type": "integer",
-          "minimum": 1,
-          "description": "The revision of the rules document the hold acts on."
+          "minimum": 0,
+          "description": "The hold's id; absent where it could not be read."
         },
         "reason": {
-          "type": "string",
-          "minLength": 1
+          "type": "string"
         },
         "queued": {
           "type": "integer",
           "minimum": 0,
-          "description": "Notes that wait for the clear."
+          "description": "Notes the bridge keeps for the clear."
+        },
+        "rules": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Added (card): the revision of the rules document the hold acts on."
         }
       },
       "required": [
-        "hold",
-        "rules"
+        "reason",
+        "queued"
       ],
-      "description": "held: the hold and the revision of the rules document."
+      "description": "v2 SeatHeld."
     },
-    "limited": {
+    "activity": {
       "type": "object",
       "properties": {
-        "account": {
+        "observed_since": {
           "type": "string",
-          "minLength": 1
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
         },
-        "until": {
+        "last_turn_ended_at": {
           "type": "string",
-          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
-          "description": "The reset that usage forecasts."
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
         }
       },
-      "description": "limited: the allowance that is spent."
+      "required": [
+        "observed_since"
+      ],
+      "description": "v2 SeatActivity."
+    },
+    "state": {
+      "enum": [
+        "idle",
+        "busy",
+        "waiting",
+        "stopped",
+        "limited",
+        "off",
+        "held"
+      ],
+      "description": "Added (card). v2 reads it from turn, held and activity."
     }
   },
   "required": [
     "host",
     "seat",
+    "role",
+    "runtime",
+    "family",
+    "model",
     "state"
   ],
-  "description": "evt.bridge.seat: a seat's state on its host. From v2 SeatRecord (crates/proto/src/records.rs).",
+  "description": "evt.bridge.seat: one seat's state on its host. From v2 SeatRecord, SeatTurn, SeatHeld and SeatActivity (crates/proto/src/records.rs), the seat rows of the host record.",
   "oneOf": [
     {
       "properties": {
@@ -205,7 +196,8 @@
       },
       "required": [
         "held"
-      ]
+      ],
+      "description": "held names the hold and the rules revision."
     },
     {
       "properties": {

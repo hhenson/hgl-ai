@@ -1,23 +1,26 @@
 {
   "env": {
-    "id": "evt-0002-7c1e",
+    "id": "evt-0001-7c1e",
     "kind": "evt.bridge.seat",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "bridge.host-a"
   },
   "body": {
     "host": "host-a",
     "seat": "seat-a",
+    "role": "implementor",
+    "runtime": "codex",
+    "family": "gpt",
+    "model": "test-model",
     "state": "busy",
     "turn": {
-      "turn": "t-0042",
+      "through": 3,
       "task": {
         "repo": "demo",
         "issue": 12
       },
-      "note": "note-0007-7c1e",
-      "started": "2026-12-18T16:33:00Z"
+      "started_at": "20261218T163300Z"
     }
   }
 }

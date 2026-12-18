@@ -1,38 +1,184 @@
 {
   "type": "object",
   "properties": {
-    "args": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      },
-      "description": "The arguments after the command's name."
-    },
     "request": {
       "type": "object",
       "properties": {
-        "turn": {
+        "token": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-          "description": "The turn the command runs in."
+          "pattern": "^[0-9a-f]{64}$|^[A-Za-z0-9_-]{1,64}$",
+          "description": "HGL_AI_NOTE_TOKEN of the turn."
         },
-        "seat": {
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-          "description": "A seat."
+        "draft": {
+          "type": "object",
+          "properties": {
+            "to": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat."
+            },
+            "over_cap": {
+              "type": "string",
+              "minLength": 1
+            },
+            "second_task": {
+              "type": "string",
+              "minLength": 1
+            },
+            "kind": {
+              "type": "string",
+              "description": "v2 Kind of a note."
+            },
+            "priority": {
+              "enum": [
+                "normal",
+                "high"
+              ]
+            },
+            "body": {
+              "type": "string"
+            },
+            "class": {
+              "enum": [
+                "simple",
+                "standard",
+                "complex"
+              ],
+              "description": "v2 TaskClass."
+            },
+            "branch": {
+              "type": "string",
+              "minLength": 1
+            },
+            "base": {
+              "type": "string",
+              "minLength": 1
+            },
+            "repo": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+              "description": "A repository key."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "A full commit."
+            },
+            "from": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat."
+            },
+            "review": {
+              "type": "object",
+              "description": "v2 ReviewStamp."
+            }
+          },
+          "required": [
+            "to",
+            "kind",
+            "body"
+          ],
+          "description": "v2 Draft: a note the agent asks to send."
         },
-        "command": {
-          "type": "string",
-          "minLength": 1,
-          "description": "What the agent typed, such as `build run`, for the record."
+        "resolve_thread": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+              "description": "A repository key."
+            },
+            "pr": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "thread": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "A full commit."
+            },
+            "reply": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "thread",
+            "head",
+            "reply"
+          ],
+          "description": "v2 Resolve."
+        },
+        "review_recipe": {
+          "type": "object",
+          "properties": {
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "A full commit."
+            },
+            "digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "repo": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+              "description": "A repository key."
+            }
+          },
+          "required": [
+            "head",
+            "digest"
+          ]
+        },
+        "pr_review": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+              "description": "A repository key."
+            },
+            "source_repo": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+              "description": "A repository key."
+            },
+            "pr": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "A full commit."
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "head"
+          ]
         },
         "send": {
           "type": "object",
           "properties": {
             "kind": {
               "type": "string",
-              "pattern": "^(evt\\.roles|req\\.[a-z][a-z0-9-]*|note)\\.[a-z][a-z0-9_.-]*$",
-              "description": "The hub kind: evt.roles.<name>, req.<unit>.<name> or note.<kind>."
+              "pattern": "^(evt\\.roles\\.[a-z][a-z0-9_-]*|req\\.[a-z][a-z0-9-]*\\.[a-z][a-z0-9_-]*|note\\.[a-z][a-z0-9-]*)$",
+              "description": "evt.roles.<name>, req.<unit>.<name> or note.<kind>."
             },
             "body": {
               "description": "The body, by that kind's contract."
@@ -50,15 +196,14 @@
             "kind",
             "body"
           ],
-          "description": "A message for the bridge to stamp and send."
+          "description": "Added (card): one message of any unit's contract, for the bridge to check, stamp and send."
         },
         "read": {
           "type": "object",
           "properties": {
             "doc": {
               "type": "string",
-              "pattern": "^doc\\.[a-z][a-z0-9-]*(\\.[A-Za-z0-9_=-]+)*$",
-              "description": "A document's name on the hub: doc.<unit>.<key>."
+              "pattern": "^doc\\.[a-z][a-z0-9-]*(\\.[A-Za-z0-9_=-]+)*$"
             },
             "revision": {
               "type": "integer",
@@ -69,20 +214,34 @@
           "required": [
             "doc"
           ],
-          "description": "A document to read."
-        },
-        "wait_s": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "How long the command waits for a reply."
+          "description": "Added (card): a document to read."
         }
       },
       "required": [
-        "turn",
-        "seat"
+        "token"
       ],
-      "description": "What roles hands its bridge: one message to send or one document to read.",
+      "description": "One request line: the token and exactly one command (v2 Command).",
       "oneOf": [
+        {
+          "required": [
+            "draft"
+          ]
+        },
+        {
+          "required": [
+            "resolve_thread"
+          ]
+        },
+        {
+          "required": [
+            "review_recipe"
+          ]
+        },
+        {
+          "required": [
+            "pr_review"
+          ]
+        },
         {
           "required": [
             "send"
@@ -95,97 +254,35 @@
         }
       ]
     },
-    "exit": {
-      "type": "integer",
-      "minimum": 0,
-      "maximum": 255
+    "reply": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "description": "draft: Sent. resolve_thread: v2 review_thread Outcome. review_recipe: {repo, revision}. pr_review: an integer. send: reply.v1 for a request, or {id} for an event or a note. read: {value, revision}."
+        },
+        "error": {
+          "type": "string",
+          "maxLength": 1024
+        }
+      },
+      "description": "One reply line.",
+      "oneOf": [
+        {
+          "required": [
+            "ok"
+          ]
+        },
+        {
+          "required": [
+            "error"
+          ]
+        }
+      ]
     }
   },
   "required": [
-    "args",
-    "exit"
+    "request",
+    "reply"
   ],
-  "description": "cmd.bridge.relay: how a command that an agent types reaches the hub, through its role and its bridge; one shape for every unit. The bridge checks that the seat's role may send the kind, stamps the envelope with the seat and the role, sends, and waits for the reply. Exit 1 with code `role` where the role may not, `late` where no reply came (the outcome is not known; the result names the id). From v2's note endpoint (crates/bridge/src/role_service.rs).",
-  "oneOf": [
-    {
-      "properties": {
-        "exit": {
-          "enum": [
-            0
-          ]
-        },
-        "result": {
-          "type": "object",
-          "properties": {
-            "id": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "The envelope id the bridge sent under."
-            },
-            "reply": {
-              "type": "object",
-              "description": "A request's reply, by reply.v1."
-            },
-            "value": {
-              "description": "A document's value, by its contract."
-            },
-            "revision": {
-              "type": "integer",
-              "minimum": 1,
-              "description": "A document's revision on the hub."
-            }
-          },
-          "oneOf": [
-            {
-              "required": [
-                "id"
-              ]
-            },
-            {
-              "required": [
-                "value",
-                "revision"
-              ]
-            }
-          ]
-        }
-      },
-      "required": [
-        "result"
-      ]
-    },
-    {
-      "properties": {
-        "exit": {
-          "enum": [
-            1,
-            10
-          ]
-        },
-        "result": {
-          "type": "object",
-          "properties": {
-            "error": {
-              "type": "string",
-              "minLength": 1
-            },
-            "code": {
-              "type": "string",
-              "minLength": 1,
-              "description": "A short stable reason, such as `in-use`."
-            },
-            "id": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "An id: one item, never a second."
-            }
-          },
-          "required": [
-            "error"
-          ],
-          "description": "What went wrong, for a person and a reader."
-        }
-      }
-    }
-  ]
+  "description": "cmd.bridge.relay: how a command that an agent types reaches the hub through its role and its bridge, one shape for every unit. From v2's per-turn note endpoint (crates/bridge/src/note_send.rs): loopback TCP at HGL_AI_NOTE_ENDPOINT, one JSON request line and one reply line. v2's four commands stay; `send` and `read` are added. The bridge checks that the seat's role may send the kind, and stamps the envelope."
 }

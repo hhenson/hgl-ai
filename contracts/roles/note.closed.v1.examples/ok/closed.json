@@ -3,7 +3,7 @@
     "id": "note-0014-7c1e",
     "kind": "note.closed",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "coordinator",
     "about": {
       "repo": "demo",
@@ -12,8 +12,6 @@
     "to": "seat-a"
   },
   "body": {
-    "repo": "demo",
-    "issue": 12,
-    "reason": "duplicate of #11"
+    "body": "[coord] Closed demo#12: a duplicate of #11.\n"
   }
 }

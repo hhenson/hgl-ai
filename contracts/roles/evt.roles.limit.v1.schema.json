@@ -4,55 +4,40 @@
     "turn": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "An id: one item, never a second."
+      "description": "The running turn the warning belongs to."
     },
-    "limit": {
-      "enum": [
-        "time",
-        "memory"
-      ]
-    },
-    "warning": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "1 for the first warning of the turn, then one more for each."
-    },
-    "soft_limit_s": {
-      "type": "integer",
-      "minimum": 1
+    "note": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A stream sequence."
+        },
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "from": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat."
+        }
+      },
+      "required": [
+        "seq",
+        "kind",
+        "from"
+      ],
+      "description": "v2 EventNoteRef: the note the run handled."
     },
     "progress": {
       "type": "string",
-      "minLength": 1
-    },
-    "task": {
-      "type": "object",
-      "required": [
-        "repo",
-        "issue"
-      ],
-      "properties": {
-        "repo": {
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-          "description": "A repository key."
-        },
-        "issue": {
-          "type": "integer",
-          "minimum": 1
-        }
-      },
-      "description": "A task: repository and issue."
-    },
-    "note": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "The note the turn delivers."
+      "maxLength": 4096
     }
   },
   "required": [
-    "turn",
-    "limit"
+    "turn"
   ],
-  "description": "evt.roles.limit: a run passed its soft limit and goes on. From v2 event kind `soft-limit`."
+  "description": "evt.roles.limit: a run passed its soft limit and goes on. From v2 Event kind `soft-limit` (for_soft_limit_warning, crates/proto/src/events.rs): the turn, the note, the progress. The envelope id carries the warning's sequence, as v2's does."
 }

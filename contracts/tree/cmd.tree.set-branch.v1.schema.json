@@ -18,7 +18,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.set-branch: `hgl-ai tree set-branch TREE BRANCH --json`: put the tree at a branch. Refused (code `not-clean`) on a tree that is not clean, and (code `in-use`) while it has a user. From v2 Trees::refresh_branch.",
+  "description": "cmd.tree.set-branch: `hgl-ai tree set-branch TREE BRANCH --json` (v2 SetBranchArgs): TREE is <host>.<seat>.<repo>-<issue>. Refused (code `not-clean`) on a tree that is not clean, with v2 Refresh::Blocked's reason.",
   "oneOf": [
     {
       "properties": {
@@ -30,29 +30,18 @@
         "result": {
           "type": "object",
           "properties": {
-            "tree": {
+            "key": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "A tree of tree, by its id on its host."
+              "minLength": 1
             },
             "branch": {
               "type": "string",
               "minLength": 1
-            },
-            "before": {
-              "type": "string",
-              "minLength": 1
-            },
-            "head": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{40}$",
-              "description": "A full commit."
             }
           },
           "required": [
-            "tree",
-            "branch",
-            "head"
+            "key",
+            "branch"
           ]
         }
       },

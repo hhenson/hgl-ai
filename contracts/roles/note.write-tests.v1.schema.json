@@ -1,23 +1,15 @@
 {
   "type": "object",
   "properties": {
+    "body": {
+      "type": "string",
+      "minLength": 1,
+      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+    },
     "build": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
       "description": "A build of the builder."
-    },
-    "repo": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-      "description": "A repository key."
-    },
-    "issue": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "text": {
-      "type": "string",
-      "minLength": 1
     },
     "asker": {
       "type": "string",
@@ -27,18 +19,14 @@
     "ask": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "The evt.roles.asked that asked."
-    },
-    "step": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "The decision that sent the note."
+      "description": "The evt.roles.asked it answers."
     }
   },
   "required": [
+    "body",
     "build",
     "asker",
     "ask"
   ],
-  "description": "note.write-tests: the coordinator's: a role's ask for tests of one build, sent on to a seat that can do it. Body of a note to a seat. New."
+  "description": "note.write-tests: the coordinator's: a role's ask for tests of one build, sent on to a seat that can do it. No v2 source."
 }

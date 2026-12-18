@@ -1,15 +1,15 @@
 {
   "env": {
-    "id": "req-0025-7c1e",
+    "id": "req-0027-7c1e",
     "kind": "req.bridge.release",
     "v": 1,
-    "time": "2026-12-18T16:34:00Z",
+    "time": "20261218T163400Z",
     "sender": "coordinator",
     "about": {
       "repo": "demo",
       "issue": 12
     },
-    "until": "2026-12-18T16:39:00Z",
+    "until": "20261218T163900Z",
     "reply": "_INBOX.coordinator.7c1e"
   },
   "body": {

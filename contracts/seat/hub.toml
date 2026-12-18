@@ -1,4 +1,4 @@
-# A seat adaptor is a command: it holds no hub identity and touches neither the hub nor the
-# forge. Its commands' results are read by roles.
+# A seat adaptor is a command: no hub identity, and it touches neither the hub nor the
+# forge. roles runs it and reads its lines.
 unit = "seat"
 identity = "none"

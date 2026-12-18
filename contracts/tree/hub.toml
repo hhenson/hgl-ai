@@ -1,4 +1,4 @@
-# tree is a command: it holds no hub identity. The bridge and the builder run it on their
-# host, and read its results.
+# tree is a command: no hub identity. The bridge and the builder run it on their host and
+# read its results.
 unit = "tree"
 identity = "none"

@@ -1,37 +1,52 @@
 {
   "type": "object",
   "properties": {
-    "host": {
+    "runtime": {
+      "enum": [
+        "claude",
+        "codex",
+        "agy",
+        "kimi"
+      ],
+      "description": "v2 Runtime."
+    },
+    "profile": {
       "type": "string",
       "minLength": 1
-    },
-    "runtime": {
-      "type": "string",
-      "minLength": 1,
-      "description": "The vendor CLI: claude, codex, agy, kimi."
     },
     "account": {
       "type": "string",
-      "minLength": 1,
-      "description": "The fingerprint of the vendor's account id."
+      "pattern": "^[0-9a-f]{12}$",
+      "description": "v2 check_account: the first 12 hex digits of the SHA-256 of the vendor's account id."
     },
     "label": {
       "type": "string",
-      "minLength": 1
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_., -]{0,31}$",
+      "description": "v2 check_label."
+    },
+    "host": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The reporting host's label."
     },
     "plan": {
       "type": "string",
       "minLength": 1
     },
-    "observed": {
+    "observed_at": {
       "type": "string",
-      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
       "description": "When the source's numbers were true."
     },
-    "collected": {
+    "collected_at": {
       "type": "string",
-      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
-      "description": "When the bridge read them."
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the collector ran."
+    },
+    "source_age_s": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "collected_at - observed_at, seconds."
     },
     "buckets": {
       "type": "array",
@@ -41,7 +56,7 @@
           "scope": {
             "type": "string",
             "minLength": 1,
-            "description": "`all`, a model, or a group of families."
+            "description": "`all`, a model, `gemini`, `claude+gpt`."
           },
           "window": {
             "type": "string",
@@ -51,12 +66,13 @@
           "used_pct": {
             "type": "number",
             "minimum": 0,
-            "maximum": 100
+            "maximum": 100,
+            "description": "Percent used; remaining is 100 - used."
           },
-          "resets": {
+          "resets_at": {
             "type": "string",
-            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
-            "description": "UTC, for a person to read. It orders nothing."
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "Absent where the source gives none."
           }
         },
         "required": [
@@ -64,7 +80,7 @@
           "window",
           "used_pct"
         ],
-        "description": "One limit of a login."
+        "description": "v2 UsageBucket: one limit of a login."
       }
     },
     "exhaustion": {
@@ -80,41 +96,53 @@
             "type": "string",
             "minLength": 1
           },
-          "observed": {
+          "observed_at": {
             "type": "string",
-            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
-            "description": "UTC, for a person to read. It orders nothing."
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
           },
-          "resets": {
+          "resets_at": {
             "type": "string",
-            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
-            "description": "UTC, for a person to read. It orders nothing."
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
           }
         },
         "required": [
           "scope",
           "window",
-          "resets"
+          "observed_at",
+          "resets_at"
         ]
       },
-      "description": "Spent windows that still wait for their reset."
+      "description": "v2 UsageExhaustion: reset deadlines that survive a newer observation."
     },
     "limit_reached": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "description": "The limit the source says was reached."
+    },
+    "unparsed": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 240
+      },
+      "description": "Source lines that did not parse (at most 20)."
     },
     "replaced_by": {
       "type": "string",
-      "minLength": 1,
-      "description": "The account that this host now logs in with instead."
+      "pattern": "^[0-9a-f]{12}$",
+      "description": "The account the host reported later as its current login."
     }
   },
   "required": [
-    "host",
     "runtime",
     "account",
-    "observed",
+    "host",
+    "observed_at",
+    "collected_at",
+    "source_age_s",
     "buckets"
   ],
-  "description": "evt.bridge.account: what one login on the host has left. From v2 UsageRecord (crates/proto/src/usage.rs)."
+  "description": "evt.bridge.account: what one login on the host has left. From v2 UsageRecord (crates/proto/src/usage.rs) and Event::for_usage (kind `usage`)."
 }

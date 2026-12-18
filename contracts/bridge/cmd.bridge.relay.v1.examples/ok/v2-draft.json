@@ -1,0 +1,25 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "draft": {
+      "kind": "report",
+      "to": "seat-a",
+      "body": "work"
+    }
+  },
+  "reply": {
+    "ok": {
+      "seq": 116100,
+      "duplicate": false,
+      "note": {
+        "env": {
+          "id": "note-0020-7c1e"
+        },
+        "body": {}
+      },
+      "family": "claude",
+      "model": "opus",
+      "runtime": "claude"
+    }
+  }
+}
