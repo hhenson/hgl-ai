@@ -403,11 +403,25 @@ repository.
   proves, and refuses the four from any other: a role could otherwise resolve the thread
   that keeps a marked task from landing. For the operator's command line it resolves only
   a thread that such a request opened, and the request names that thread by the key of
-  its opening. It refuses a thread that a seat's review or a person's hand opened: past
-  that one the way is the lander's `merge`, which leaves an override's record. A
-  resolving also names the head that it is for and holds for that head alone, as v2's
-  does: after a push the thread counts again. The wait needs no such limit, since taking
-  one off clears no `blocked`. v2's code has the pull request and the resolving
+  its opening. It refuses the operator any other thread. Such a thread is the owner's to
+  resolve, from a face that proved who the owner is (console, slack), and not by the
+  operator's relay: the adaptor could not tell that from the operator alone. It is a
+  request of the faces and none of these four, and page 3 gains it with the lines of
+  hgl-ai#2420. A seat resolves none: in v3 a seat opens no thread, and its finding is in
+  its receipt. Past a thread that the owner does not resolve the way is the lander's
+  `merge`, which leaves an override's record. This is narrower than v2's rule, by which
+  the controller resolves any thread (`may_resolve`, `crates/gh/src/thread_resolve.rs`).
+  The architect decided it (hgl-ai#2417, review 10906). A resolving also names the head
+  that it is for and the conversation that it covers, as the command read both from the
+  adaptor's list of the threads (below). It holds for that head and that conversation
+  alone, as v2's does: after a push, or after a comment that was added or changed, the
+  thread counts again. For the operator the conversation is the opening comment alone.
+  Where the thread has another comment, the adaptor refuses the operator's resolving:
+  somebody asked a question there, and to resolve that thread is then the owner's, as for
+  one that the operator did not open. An opening again only puts the block back, so the
+  adaptor never refuses it to the operator on a thread that the operator's command line
+  opened. The wait needs no such limit, since taking one off clears no `blocked`. v2's
+  code has the pull request and the resolving
   (`open_pull_request` and `resolve_review_thread`, `crates/forge/src/forge/write.rs`),
   and they move with the adaptor's other writes. It opens no thread, the first time or
   again, and a wait it only reads (`intake_dependencies`,
@@ -418,23 +432,76 @@ repository.
 
   **The reply is the acknowledgement of a write.** Where a step waits for a write, the
   script waits for the reply to its own request, which names that request. The adaptor
-  answers such a request with the result of the write, and only when the write is on the
-  forge and it has read it there. It does not answer "accepted" first. For a blocking
-  thread it answers only when it has also published the fact that counts the thread
-  (`evt.forge.review`), and for one resolved or opened again only when it has published
-  the fact that follows from that. The fact is not the acknowledgement. It has one count,
-  of the blocking threads of a pull request at a head, and another thread at that head
-  gives the same count. The forge's own word is none either: v2's adaptor keeps what is
-  resolved in a record of its own for each thread, since it cannot read that from the
-  forge (`crates/forge/src/forge/forgejo/findings.rs`). That record moves with the
-  adaptor. v2 opens no thread, so an opening has no record there. The adaptor writes one
-  under the request's key before it opens the thread, with a secret of its own, and binds
-  it to the thread when the thread is there. The thread's first comment has a line that
-  is made from that secret, as a reply of v2's has. So an opening that broke off half way
-  is found again and not made twice, the adaptor knows the threads that the operator's
+  answers such a request with the result of the write, and only when the write is done
+  and checked. It does not answer "accepted" first. A pull request and a thread are on
+  the forge, and the adaptor answers when it has read them there. For a blocking thread
+  it answers only when it has also published the fact that counts the thread
+  (`evt.forge.review`). The fact is not the acknowledgement. It has one count, of the
+  blocking threads of a pull request at a head, and another thread at that head gives the
+  same count.
+
+  **A resolving and an opening again change nothing on the forge.** The forge cannot be
+  asked what is resolved. So v2's adaptor keeps that in a record of its own for each
+  thread (`crates/forge/src/forge/forgejo/findings.rs`), and its resolving writes that
+  record and nothing on the forge (`resolve_review_thread`,
+  `crates/forge/src/forge/forgejo/write.rs`). The reply that v2's command posts first is
+  a write of its own, and the operator's resolving posts none. That code moves with the
+  adaptor. So for these two the adaptor has no write to read back there. It commits the
+  record and reads it again as committed. Then it checks the record against the forge as
+  the forge then is: the thread is there, the pull request stands at the head that the
+  request named, and the conversation is the one that the request named. v2's resolving
+  checks the head and the conversation on both sides of its write in the same way. Then
+  the adaptor publishes the count that follows (`evt.forge.review`), and it replies only
+  after that. Where the head or the conversation has moved, the thread counts as open, as
+  it does after any push or new comment, and the reply says so and names what moved. An
+  opening again names no head. For it the adaptor commits the record, checks that the
+  thread is there, reads the head that the pull request stands at, and publishes the
+  count at that head before it replies. A resolving that the owner asks from a face is
+  checked and published in the same way before its reply. What it leaves on the thread is
+  page 3's to say with that request.
+
+  **The adaptor's record of a thread is a document of its own, with a contract** (the
+  architect, review 10906), `doc.forge.thread.<id>`. It has the thread and its pull
+  request, and the thread's comments as the adaptor last read them, each by its number
+  and the time of its last change. It has what is resolved: the head, the last comment
+  that the resolving covers, the version of the conversation up to that comment, and a
+  disposition where the resolving left one on the thread. For a thread that the
+  operator's command line opened it has the key of the opening, and the key of each
+  resolving and opening again, in their order. The adaptor writes the document when it
+  first reads the thread, and again at each event of the forge that touches the thread or
+  moves the head. So a thread that a push or a comment opened again shows as open there.
+  A command of the adaptor's lists the documents (`hgl-ai forge threads`), as other
+  commands read a unit's documents, and no script reads a bucket for them. Where the
+  service does not serve the repository, the command reads the threads from the forge
+  itself, with v2's account, as the second way below writes. It then shows no state for
+  them: v2's is on v2's hub.
+
+  v2 opens no thread, so an opening has no record there. The adaptor writes one under the
+  request's key before it opens the thread, with a secret of its own, and binds it to the
+  thread when the thread is there. The thread's first comment has a line that is made
+  from that secret, as a reply of v2's has. So an opening that broke off half way is
+  found again and not made twice, the adaptor knows the threads that the operator's
   command line may resolve, and nobody without the record can write a text that passes
-  for one. The script forms a write's key from the step and the task. A second run of a
-  step then asks under the same key, and is answered with what was done.
+  for one.
+
+  **Each write has a key of its own.** A key names one write: the step, the operation,
+  and what the write is made on. The switch's step 7 can ask two writes for one task, a
+  pull request and the thread on it. They have two keys: one for the opening of the
+  task's pull request, and one for the opening of the thread on it. A second run of a
+  step asks under the same keys, and each request is answered with what was done under
+  its own key. In every later request the key of a thread's opening is the thread's name.
+  There it is a reference, and not that request's key. A resolving and an opening again
+  are writes of their own. The command makes a new key for each act of the operator, also
+  for a second resolving at one head. It prints the key before it asks, and a run that is
+  given the key asks again under it. So a resolving that follows an opening again is
+  done, and is not answered with the result of the first resolving. The thread's document
+  keeps these keys in their order. A request under the key of the thread's last resolving
+  or opening again is a second run of that act. The adaptor changes no record for it. It
+  checks and publishes as above, since the first run can have broken off before the
+  count, and answers with the state. Asked under a new key for what the thread already
+  is, it does the same. A request under an earlier key is refused: that act is over, and
+  another came after it. So a run that is given an old resolving's key after the thread
+  was opened again resolves nothing.
 - **Where the service does not serve it, the command writes itself, with v2's account.**
   That is every repository that is still v2's, and one that v3 only follows. Where no
   service answers, the command fails and writes nothing, unless the operator's option
@@ -463,8 +530,10 @@ repository's `labels`, `examples/hgl-github.toml`). So where this page has a lab
 first, install makes it. A push is git's.
 
 Page 3 has none of this yet. Its lines are listed on hgl-ai#2420: the sender and the four
-writes of `req.forge.write`, the one thread that it resolves, its reply, and the command
-with its second way.
+writes of `req.forge.write`, the one thread that it resolves for the operator, the
+owner's request from a face for any other thread, its keys, its reply and what the
+adaptor checks before one, the document of a thread with the command that lists it, and
+the command with its second way.
 
 ### Step 1: the pilot
 
@@ -557,8 +626,9 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
      of v2's: it is the install unit's, and code is moved and never linked (hgl-ai#2379).
      It reads v2's hub by the hub's own protocol, with a credential of v2's, and it
      writes nothing. Its task lists what it knows of v2: the streams, and the fields of a
-     note and of an owner event. That part goes when v2 does. The script adds the fixed
-     end, by the stream's sequence, and it names each note that it could not read.
+     note, of an owner event and of a review thread's record. That part goes when v2
+     does. The script adds the fixed end, by the stream's sequence, and it names each
+     note that it could not read.
    - Every tree of the two scopes has its tip on the forge (the check of the switch's
      step 3).
    - v2 has let go of the repository's landings, by v2's own hand-over of a landing
@@ -593,6 +663,11 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
    as at the switch. The forge sends the repository's webhooks to v3's forge adaptor and
    no longer to v2's. The protection of its `main` names v3's lander and no status of
    v2's, and the lander's mark is there ([page 3](3-contracts.md), lander).
+   Then v3's forge adaptor reads every open issue and pull request of the repository, as
+   in the switch's step 7. A thread from before the move has had no event, and without
+   that read it would have no document and would not count. After the read the review
+   threads on the repository's open pull requests are listed on the switch's issue, as
+   the switch's step 3 lists them: to v3 each is open.
 5. **v3's bridge starts on the host,** with v3's skills. The pilot's first task is
    assigned at the operator's go.
 
@@ -636,6 +711,18 @@ pilot is live on v3 by then, so each step covers both stacks.
    task is marked where its trees record more than one family, or a family other than its
    seat's. Its families go in a comment on its issue, and it is listed on the switch's
    issue as an exception.
+
+   **The step lists the review threads too.** Each review thread on an open pull request
+   goes on the switch's issue with what v2's record has of it: no resolving, or one, and
+   then its head and the last comment that it covers. Whether v2 would still count the
+   thread as resolved is not worked out, since v2 judges that against the live
+   conversation. The threads are read by the forge adaptor's command that lists them
+   (`hgl-ai forge threads`, [Who writes on the forge](#who-writes-on-the-forge)), and
+   v2's records from v2's hub, as the script reads the notes (the pilot's step 2). What
+   v2 resolved is not carried into v3, and no request brings it over (the architect,
+   hgl-ai#2417, review 10906). To v3 each listed thread is open, and the table below says
+   who resolves one. The count is made at the pilot's end as well, for every repository,
+   and more than a few go back to the architect before the switch.
 
    **A task with a tree of its own that is an exception has no head that was read back.**
    It is listed with none, and it goes to no seat: step 7 gives no step for it. v3 would
@@ -724,11 +811,12 @@ pilot is live on v3 by then, so each step covers both stacks.
      another of the task's families for the review. v3's lander would count that receipt.
      So the task's pull request has a blocking thread that names the families, and the
      lander lands nothing under a blocking thread ([page 3](3-contracts.md), lander). The
-     script opens the thread first and gives the task's step after it, so no pull request
-     of a marked task is ever without the thread. A marked task with no pull request gets
-     one first, opened from the branch that step 3 read back. Where that branch has no
-     commit beyond `main`, none can be opened, and step 3 has kept the task from every
-     seat. The operator settles it by hand, as it does a marked task that had no head. It
+     script opens the thread first and gives the task's step after it, so no marked task
+     has its step while its pull request is without the thread. A marked task with no
+     pull request gets one first, opened from the branch that step 3 read back. Where
+     that branch has no commit beyond `main`, none can be opened, and step 3 has kept the
+     task from every seat. The operator settles it by hand, as it does a marked task that
+     had no head. It
      gives the step when the task's work is on its branch and the pull request and its
      thread are there. Or it takes the mark off, where every tree of the task passed step
      3's check and no commit of the task is on the forge: then no family wrote a change
@@ -743,10 +831,12 @@ pilot is live on v3 by then, so each step covers both stacks.
      the same count. Where no reply comes, or the adaptor refuses, the task gets no step,
      and step 8 does not begin: by rule the coordinator would give the task to a released
      seat. The operator mends what stands in the way and runs the step again, which asks
-     under the same key. A v3 whose forge adaptor does not answer is not one to release,
-     and the way back is open. The operator resolves the thread, and opens it again, by
-     the same request, which names the key of the opening, and for a resolving the head.
-     So a task has one thread, and never two.
+     under the same keys. The pull request's and the thread's are two, so each is
+     answered with its own result. A v3 whose forge adaptor does not answer is not one to
+     release, and the way back is open. The operator resolves the thread, and opens it
+     again, by a request of its own each time, with a key of its own. Each names the
+     thread by the key of the opening, and a resolving names the head and the
+     conversation as well. So a task has one thread, and never two.
 
      No receipt resolves the thread. It stays through a receipt with findings, a sendback
      and each new head. The operator gives the review of each head by `step TASK review`,
@@ -770,6 +860,14 @@ pilot is live on v3 by then, so each step covers both stacks.
      and not before. So a head that the outside seats have not approved is never without
      the thread.
 
+     Where the thread has a comment besides its opening, the adaptor refuses the
+     operator's resolving ([Who writes on the forge](#who-writes-on-the-forge)). The
+     operator then keeps the same order, and in place of its own resolving it asks the
+     owner to resolve the thread for that head, from a face. Or the change goes by the
+     lander's `merge`. To open the thread again stays the operator's, so the block goes
+     back as above where the head has not landed. From then on this step needs the owner
+     at each head of that task.
+
      This part is by hand. The architect accepts that for a few tasks: one task had two
      families on 2026-12-18. The count is made by this page's mark at the pilot's end,
      and more than a few go back to the architect before the switch (hgl-ai#2420, comment
@@ -783,8 +881,13 @@ pilot is live on v3 by then, so each step covers both stacks.
    and of a tier that this pair can land under the rules. The rest are released when one
    task has landed so. A first task that is blocked for a reason of its own, such as
    findings that it cannot settle or a question to the owner, does not hold the release:
-   the operator picks another. No seat is released while a marked task that has a pull
-   request lacks its step (step 7).
+   the operator picks another. No seat is released while a marked task that can be given
+   out lacks its step (step 7), whatever kept the step from it: no reply, a refusal, or a
+   run that broke off. A marked task that step 3 keeps from every seat does not hold the
+   release, with a pull request or without one. Its wait was read back from the forge in
+   step 3. Before the first seat is released, the script reads from the coordinator that
+   each such task is `blocked` on the switch's issue (`hgl-ai coordinator why TASK`).
+   Where that read does not show it for one of them, no seat is released.
 
 What v3 does not have after step 7, and what is done about each:
 
@@ -794,7 +897,7 @@ What v3 does not have after step 7, and what is done about each:
 | A Ready, a receipt, a sign-off, a build result or a verdict | v3 reads none of them from the forge. A pull request is not a role's Ready, and a review there is not a receipt ([page 4](4-workflows.md), workflow 3). So each open task starts in v3 at its `assign`, whatever it had in v2: to the coordinator a task that v2 claimed and that v3 has no decision for is a ready one. A task that had a tree of its own in v2 is not left to that rule: step 7 gives it back to its seat, and one whose tip is not on the forge goes to no seat until it is (step 3). The role makes the tree from the pushed branch. The agent finds the work as it stands, with v2's findings on the pull request, and says when it is done. Then come the `ready` build, Ready, a full review, the architect's sign-off where the owner's bar asks for it, and the gate. For a change in flight that is one more turn, build, round of review and gate. So step 1 lets the changes that are Ready land first. |
 | An open question to the owner | Read after the last turn, with v2's faces stopped (step 4), and opened in v3 before a seat is released (step 7), so v3's lander finds it on its own hub. Before the release nothing can land: v3 has no evidence for any change. |
 | What each account has left | The seat adaptors read the vendors again. |
-| What v2 resolved on a review thread | Not decided, and the switch is not made before it is. v2 keeps the state of each review thread in a record on its own hub, since the forge cannot be asked for it (`crates/forge/src/forge/forgejo/findings.rs`). That code moves with the forge adaptor, and an adaptor with no record of a thread has it as open, so the lander would land nothing on a pull request with a thread that v2 resolved. [Page 3](3-contracts.md) has no line on how the adaptor comes by v2's records, nor on who resolves a seat's or a person's thread in v3. Both are the architect's, on hgl-ai#2420. The pilot meets the first one at its start, for the open pull requests of its repository. |
+| What v2 resolved on a review thread | Not carried, and no request brings it over (the architect, hgl-ai#2417, review 10906). v2 keeps the state of each review thread in a record on its own hub, since the forge cannot be asked for it (`crates/forge/src/forge/forgejo/findings.rs`). That code moves with the forge adaptor, whose own record of a thread is a document, and a thread with no resolving there is open. A carry would have the adaptor resolve a thread on the script's word about v2's hub, and it cannot check that word: v3 has no credential of v2's. So step 3 lists each review thread on an open pull request with what v2's record says of it, and to v3 each is open. The owner resolves any thread, from a face that proved who the owner is and not by the operator's relay. The operator's command line resolves one that it opened. A seat resolves none: in v3 a seat opens no thread, and its finding is in its receipt. Past a thread that the owner does not resolve the way is the lander's `merge`. This is narrower than v2's rule, by which the controller resolves any thread. On 2026-12-19 the forge had 18 open pull requests in six repositories, and none had a thread. The pilot's start makes the same list for its repository, and more than a few threads go back to the architect before the switch. |
 | A task's tree | v3 makes its own from the pushed branch, which step 3 read back. Work that step 3 pushed to a ref of its own is named on the task's issue. v2's tree stays on disk until v2 is removed. |
 
 ### The way back
@@ -1007,13 +1110,55 @@ off. The webhooks and the protection are the forge's configuration, and install'
   controller resolves it by its own command, at the pull request's head
   (`hgl-ai thread resolve`, `docs/protocol.md`). v2 cannot tell a thread that v3 resolved
   from a finding that is still open. So before v3's services stop the script lists on the
-  switch's issue what the forge adaptor's records have: each thread that is resolved,
-  with the head that it is resolved for, and each that the operator's command line
-  opened. The controller's text for the return has it resolve a listed thread whose head
-  has not moved, and treat every other as an open finding. A marked task's thread is
-  among the listed: v2 has that task's families from its own trees, and where v3 added
-  one the point above holds the pull request. How the adaptor's records are read is with
-  the line of hgl-ai#2420 on these records (the table after the switch's step 8).
+  switch's issue what the forge adaptor's documents of the threads have. It runs the
+  adaptor's command that lists them (`hgl-ai forge threads`,
+  [Who writes on the forge](#who-writes-on-the-forge)) and reads no bucket. A row is a
+  thread that is resolved, or one that the operator's command line opened. It names the
+  head, the comments that it covers, each by its number and the time of its last change,
+  the version of that conversation as the adaptor has it, and a disposition where the
+  resolving left one. For a resolved thread these are what the resolving covers. For an
+  operator's thread the row covers the opening comment alone, resolved or not: the
+  operator's resolving covers no more, and any other comment on that thread is a question
+  that nobody has judged. Each pull request with a listed thread gets `hold` before a
+  hold of v2's is cleared, as the pull request of a carried question does, and its row on
+  the list of the holds names the thread. That row is closed only when each thread that
+  it names is done, as follows.
+
+  **A row is evidence, and no instruction to resolve.** A reviewer can add a question to
+  a listed thread after the list is made and before v2 resolves the thread, with the head
+  unchanged. v2's command takes no version of a conversation from its caller
+  (`docs/protocol.md`). It reads the thread when it runs and covers what the thread then
+  holds, the new question with the rest (`crates/gh/src/thread_resolve.rs`). So the
+  controller's text for the return has it take every listed thread as an open finding, an
+  operator's thread as well. It reads the live thread first. v2's skill has no command
+  that shows a thread's comments: `hgl-ai land check` reads the threads and gives one
+  line for them. So the text names the read: the pull request's review comments on the
+  forge, each with its number and the time of its last change, taken as one thread where
+  v2 takes them as one, which is by file and line, with the replies (`Conversation`,
+  `crates/forge/src/forge/forgejo.rs`). The controller resolves on the row's word only
+  where the whole row still holds: the head has not moved, the thread has the comments
+  that the row covers and no other, none of them was changed after the time that the row
+  has for it, and a disposition that the row names is there. Any other thread it treats
+  as a finding that is still open, as it does one that is not listed.
+
+  A question can also arrive between the controller's read and its command's, and the
+  command then covers it. v2 has no command that opens a thread again. So the `hold`
+  stays through the command, and nothing of v2 lands the change meanwhile. After the
+  command the controller reads the thread once more. Where it has the comments that the
+  row covers, unchanged, and after them only the controller's own disposition, the thread
+  is done in its row of the holds. Where another comment stands before that disposition,
+  or a covered one was changed, the resolving covers a question that nobody judged. The
+  row then names that comment and stays open. v2's record has the thread as resolved by
+  then, so no command of v2's judges that question again. The controller judges it, as
+  v2's rule lets it resolve any thread (`may_resolve`), or sends the change back for it.
+  It writes what it decided in the row and closes the row only then, and the label goes
+  when the row is closed, as for every row of the holds. A thread that the controller
+  does not resolve on the row's word is done when it is resolved as any open finding of
+  v2's is. A comment or a push that comes after the command opens the thread again by
+  v2's own rule.
+
+  A marked task's thread is among the listed: v2 has that task's families from its own
+  trees, and where v3 added one the point above holds the pull request.
 
 Then v2's holds are cleared, and v2 catches up from the forge as it does after an outage
 today. What landed under v3 is on `main`, so nothing is undone.
@@ -1081,6 +1226,6 @@ any unit is done.
 | The owner's open questions and undelivered answers carried from v2 | The owner unit | The owner unit |
 | A repository that v3 follows and does not serve | The forge adaptor, the coordinator and the lander, one task for each | Those units |
 | The role names a platform where its host cannot build the unit | roles | roles |
-| `hgl-ai forge write`: `req.forge.write` from the operator's command line, with a pull request, a blocking thread, its resolving and a wait; and the command's second way, with v2's account | The forge adaptor | The forge adaptor |
-| The pilot's start, the switch and the way back, as one reviewed script: the holds, the whole read of what waits at a seat, v2's landings let go, the recipes compared, the check of every tree's tip, the console's place on the owner stream, the records of what a unit set aside, the carried tasks and questions with the list of their holds, the forge's webhooks and protection, and what v2 kept. A write on the forge's record is the forge adaptor's command, and the script calls no API for one. Of v2 it links no crate, and its task lists what it knows of v2 | The install unit | The install unit |
+| `hgl-ai forge write`: `req.forge.write` from the operator's command line, with a pull request, a blocking thread, its resolving and a wait, each write under a key of its own; the document of a thread, and `hgl-ai forge threads`, which lists them; and the second way of both commands, with v2's account | The forge adaptor | The forge adaptor |
+| The pilot's start, the switch and the way back, as one reviewed script: the holds, the whole read of what waits at a seat, v2's landings let go, the recipes compared, the check of every tree's tip, the console's place on the owner stream, the records of what a unit set aside, the carried tasks and questions with the list of their holds, the review threads listed both ways, the forge's webhooks and protection, and what v2 kept. A write on the forge's record is the forge adaptor's command, and the script calls no API for one. Of v2 it links no crate, and its task lists what it knows of v2 | The install unit | The install unit |
 | The pilot | No code of its own | Every unit, and that script |
