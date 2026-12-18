@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "null",
   "description": "note.moved: the bridge's, at a `move` override only. It names the first note in its envelope (env.about.note) and has no body. The seat's bridge reads doc.bridge.note.<id> and fetches the first note from the hub. No v2 source."
 }
