@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::clock::utc_stamp;
-use crate::hub::memory::MemoryHub;
+use crate::hub::memory::{MemoryHub, owner};
 use crate::hub::{Hub, Message, Place};
 use crate::testing::schema::Schemas;
 use crate::{Clock, ScriptedClock, Time};
@@ -89,6 +89,25 @@ impl Contracts {
             ids,
             schemas: Schemas::new(roots),
         })
+    }
+
+    /// Each `hub.toml` under the roots, in order.
+    pub fn hub_tomls(&self) -> Result<Vec<PathBuf>, String> {
+        let mut found = Vec::new();
+        let mut dirs = self.roots.clone();
+        while let Some(dir) = dirs.pop() {
+            let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            for entry in entries {
+                let path = entry.map_err(|e| e.to_string())?.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.file_name().is_some_and(|n| n == "hub.toml") {
+                    found.push(path);
+                }
+            }
+        }
+        found.sort();
+        Ok(found)
     }
 
     pub fn roots(&self) -> &[PathBuf] {
@@ -283,6 +302,26 @@ pub fn doc_contract_of(unit: &UnitToml, name: &str) -> Option<String> {
     longest_stem(unit.provides.iter().map(String::as_str), name)
 }
 
+/// One example as it was given: its id where it has one, its place, and the subject that
+/// its reply returns on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Given {
+    pub id: Option<String>,
+    pub place: Place,
+    pub reply: Option<String>,
+}
+
+/// The player's answers to what the unit asks of others; they end when it is dropped.
+pub struct Answering(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        for t in &self.0 {
+            t.abort();
+        }
+    }
+}
+
 /// The hub in memory with the contracts at hand.
 pub struct Player {
     pub hub: MemoryHub,
@@ -296,11 +335,20 @@ pub struct Player {
 impl Player {
     pub fn new(contracts: &[PathBuf]) -> Result<Self, String> {
         let (hub, clock) = MemoryHub::scripted();
-        hub.only("req.*.override", &[OPERATOR]);
+        let contracts = Contracts::open(contracts)?;
+        // The rights of every `hub.toml` under the contracts: the common rows, such as
+        // who sends `req.<unit>.override`, and each unit's.
+        for file in contracts.hub_tomls()? {
+            let text =
+                std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let rights: Value =
+                toml::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+            hub.rights(&rights);
+        }
         Ok(Self {
             hub,
             clock,
-            contracts: Contracts::open(contracts)?,
+            contracts,
             seat: "seat".into(),
             given: 0,
         })
@@ -355,17 +403,152 @@ impl Player {
         Ok((id, self.hub.inject(&subject, bytes)))
     }
 
+    /// The subject that a message of the contract `id` is given on.
+    fn subject_of(&self, id: &str) -> Result<String, String> {
+        let kind = split_version(id).map_or(id, |(stem, _)| stem);
+        match kind.split('.').next() {
+            Some("note") => Ok(format!("note.{}", self.seat)),
+            Some("req" | "evt") => Ok(kind.to_owned()),
+            _ => Err(format!("{id} is not given on the hub")),
+        }
+    }
+
     /// Give the bytes of an example as they are, on the subject of the contract `id`: a
     /// `bad` example with no envelope to stamp. Returns the place.
     pub fn give_raw(&mut self, id: &str, example: &Value) -> Result<Place, String> {
-        let kind = split_version(id).map_or(id, |(stem, _)| stem);
-        let subject = match kind.split('.').next() {
-            Some("note") => format!("note.{}", self.seat),
-            Some("req" | "evt") => kind.to_owned(),
-            _ => return Err(format!("{id} is not given on the hub")),
-        };
+        let subject = self.subject_of(id)?;
         let bytes = serde_json::to_vec(example).map_err(|e| e.to_string())?;
         Ok(self.hub.inject(&subject, bytes))
+    }
+
+    /// Give one example of the contract `id` on that contract's subject, whatever its
+    /// kind says. An `ok` one gets a fresh id; a request, an `until` ahead of the clock
+    /// and a reply to the player; a note, the seat; and the envelope gains a field that
+    /// the reader does not know, as does the body where its schema allows it. A `bad`
+    /// one keeps all it has, so the field under test stays as it is: it gains only a
+    /// reply where it has none, and with no envelope it goes as its bytes.
+    pub fn give_example(&mut self, id: &str, example: &Value, good: bool) -> Result<Given, String> {
+        let subject = self.subject_of(id)?;
+        self.given += 1;
+        let fresh = format!("played-{}", self.given);
+        let mut v = example.clone();
+        let Some(env) = v.get_mut("env").and_then(Value::as_object_mut) else {
+            if good {
+                return Err("an example message has an env".into());
+            }
+            let place = self.give_raw(id, example)?;
+            return Ok(Given {
+                id: None,
+                place,
+                reply: None,
+            });
+        };
+        let request = subject.starts_with("req.");
+        if good {
+            env.insert("id".into(), fresh.clone().into());
+            env.insert(UNKNOWN.into(), json!({ "later": true }));
+            if subject.starts_with("note.") {
+                env.insert("to".into(), self.seat.clone().into());
+            }
+            if request {
+                env.insert("until".into(), utc_stamp(self.until()).into());
+            }
+        }
+        if request && (good || !env.contains_key("reply")) {
+            env.insert("reply".into(), format!("_INBOX.{OPERATOR}.{fresh}").into());
+        }
+        let given_id = env.get("id").and_then(Value::as_str).map(str::to_owned);
+        let reply = env.get("reply").and_then(Value::as_str).map(str::to_owned);
+        if good && let Some(body) = v.get("body").filter(|b| b.is_object()) {
+            let mut more = body.clone();
+            more[UNKNOWN] = json!(1);
+            if self.contracts.check_value(id, &more).is_empty() {
+                v["body"] = more;
+            }
+        }
+        let bytes = serde_json::to_vec(&v).map_err(|e| e.to_string())?;
+        let place = self.hub.inject(&subject, bytes);
+        Ok(Given {
+            id: given_id,
+            place,
+            reply,
+        })
+    }
+
+    /// Before the unit starts: each document that it reads (`doc.` of another unit in its
+    /// `consumes`), written from that contract's `ok` examples by its owner, one key for
+    /// each, the example's file name. The findings.
+    pub async fn supply_docs(&mut self, unit: &UnitToml) -> Vec<String> {
+        let mut findings = Vec::new();
+        for id in unit.consumes.iter().filter(|id| id.starts_with("doc.")) {
+            let Some((stem, _)) = split_version(id) else {
+                continue;
+            };
+            let owner = stem.split('.').nth(1).unwrap_or_default().to_owned();
+            let ok = match self.contracts.examples(id) {
+                Ok((ok, _)) => ok,
+                Err(e) => {
+                    findings.push(e);
+                    continue;
+                }
+            };
+            let hub = self.hub.connect(&owner);
+            for ex in ok {
+                let key: String = ex
+                    .file
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("example")
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' {
+                            c
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect();
+                if let Err(e) = hub.doc_create(&format!("{stem}.{key}"), ex.value).await {
+                    findings.push(format!("{}: {e}", ex.file.display()));
+                }
+            }
+        }
+        findings
+    }
+
+    /// While the unit runs: answer each request that it sends to another unit
+    /// (`req.<other>.<name>` in its `consumes`) in that unit's name, `accepted`, so that
+    /// no wait on it hangs. Dropping the handle ends it.
+    pub async fn answer_requests(&self, unit: &UnitToml) -> Answering {
+        let mut tasks = Vec::new();
+        let others: std::collections::BTreeSet<String> = unit
+            .consumes
+            .iter()
+            .filter(|id| id.starts_with("req."))
+            .filter_map(|id| id.split('.').nth(1).map(str::to_owned))
+            .filter(|other| *other != unit.name)
+            .collect();
+        for other in others {
+            let hub = self.hub.connect(&other);
+            let Ok(mut taken) = hub.requests(&other).await else {
+                continue;
+            };
+            tasks.push(tokio::spawn(async move {
+                use futures::StreamExt as _;
+                while let Some(Ok(d)) = taken.next().await {
+                    if let Ok(m) = &d.message
+                        && m.env.reply.is_some()
+                    {
+                        drop(
+                            hub.answer(m, crate::way::Reply::accepted().body(&m.env.id))
+                                .await,
+                        );
+                    }
+                    drop(d.ack().await);
+                }
+            }));
+        }
+        Answering(tasks)
     }
 
     /// Ask `unit` a request in the operator's name: `req.<unit>.<name>` with `body`.
@@ -378,6 +561,16 @@ impl Player {
             "body": body,
         });
         self.give(&example, false).map(|(id, _)| id)
+    }
+
+    /// The last reply to the request `id`, if one was sent.
+    pub fn reply_last(&self, id: &str) -> Option<Message> {
+        self.hub
+            .replies()
+            .into_iter()
+            .rev()
+            .find(|(_, m)| m.body.get("id").and_then(Value::as_str) == Some(id))
+            .map(|(_, m)| m)
     }
 
     /// The reply to the request `id`, if one was sent.
@@ -402,8 +595,18 @@ impl Player {
             .map(|m| (m.env.id, m.env.kind))
             .collect();
         for s in &stored {
-            let Ok(m) = s.decode() else { continue };
-            if m.env.sender != unit.name {
+            let m = match s.decode() {
+                Ok(m) => m,
+                Err(bad) if s.by.as_deref().map(owner) == Some(unit.name.as_str()) => {
+                    findings.push(format!(
+                        "{} published on {} what the kit cannot read: {}",
+                        unit.name, s.subject, bad.reason
+                    ));
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            if owner(&m.env.sender) != unit.name {
                 continue;
             }
             let id = contract_of(&unit.name, &m.env.kind, m.env.v);
@@ -421,7 +624,7 @@ impl Player {
             self.check_into(&id, &m, &mut findings);
         }
         for (_, m) in self.hub.replies() {
-            if m.env.sender != unit.name {
+            if owner(&m.env.sender) != unit.name {
                 continue;
             }
             self.check_into("reply.v1", &m, &mut findings);
@@ -443,7 +646,7 @@ impl Player {
             }
         }
         for w in self.hub.writes() {
-            if w.writer != unit.name {
+            if owner(&w.writer) != unit.name {
                 continue;
             }
             let own = w.name.starts_with(&format!("doc.{}.", unit.name));

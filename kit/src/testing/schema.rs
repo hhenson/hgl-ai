@@ -114,6 +114,10 @@ impl Schemas {
                 problems.push(format!("{}: {word:?} is not an allowed word", here()));
                 continue;
             }
+            if word == "$schema" && !at.is_empty() {
+                problems.push(format!("{}: $schema is at the top only", here()));
+                continue;
+            }
             match word.as_str() {
                 "properties" => match v.as_object() {
                     Some(props) => {
@@ -151,9 +155,10 @@ impl Schemas {
                         Value::Array(a) => a.iter().collect(),
                         one => vec![one],
                     };
-                    if !names
-                        .iter()
-                        .all(|n| n.as_str().is_some_and(|n| TYPES.contains(&n)))
+                    if names.is_empty()
+                        || !names
+                            .iter()
+                            .all(|n| n.as_str().is_some_and(|n| TYPES.contains(&n)))
                     {
                         problems.push(format!("{}: type {v}", here()));
                     }
@@ -273,12 +278,12 @@ impl Schemas {
             }
         }
         if let Some(c) = map.get("const")
-            && c != v
+            && !same(c, v)
         {
             errors.push(format!("{}: not {c}", place()));
         }
         if let Some(Value::Array(all)) = map.get("enum")
-            && !all.contains(v)
+            && !all.iter().any(|e| same(e, v))
         {
             errors.push(format!(
                 "{}: not one of {}",
@@ -336,19 +341,12 @@ impl Schemas {
                 }
             }
         }
-        if let Some(n) = v.as_f64() {
-            if map
-                .get("minimum")
-                .and_then(Value::as_f64)
-                .is_some_and(|m| n < m)
-            {
+        if v.is_number() {
+            let order = |bound: &str| map.get(bound).and_then(|m| compare(v, m));
+            if order("minimum") == Some(std::cmp::Ordering::Less) {
                 errors.push(format!("{}: below minimum", place()));
             }
-            if map
-                .get("maximum")
-                .and_then(Value::as_f64)
-                .is_some_and(|m| n > m)
-            {
+            if order("maximum") == Some(std::cmp::Ordering::Greater) {
                 errors.push(format!("{}: above maximum", place()));
             }
         }
@@ -368,6 +366,33 @@ impl Schemas {
                 ));
             }
         }
+    }
+}
+
+/// Two JSON numbers in order, exactly where both are integers.
+fn compare(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    let int = |v: &Value| {
+        v.as_i64()
+            .map(i128::from)
+            .or_else(|| v.as_u64().map(i128::from))
+    };
+    match (int(a), int(b)) {
+        (Some(x), Some(y)) => Some(x.cmp(&y)),
+        _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
+    }
+}
+
+/// JSON equality, with numbers equal by value: `1` is `1.0`.
+fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(_), Value::Number(_)) => compare(a, b) == Some(std::cmp::Ordering::Equal),
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same(a, b))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, a)| y.get(k).is_some_and(|b| same(a, b)))
+        }
+        _ => a == b,
     }
 }
 
@@ -445,6 +470,21 @@ mod tests {
                 json!({ "properties": { "a": { "$ref": "../u/a.v1.schema.json#/properties" } } }),
             ),
             (
+                "u/big.v1.schema.json",
+                json!({ "properties": {
+                    "n": { "type": "integer", "maximum": 9007199254740993_u64 },
+                    "one": { "const": 1 },
+                    "e": { "enum": [1, 2] }
+                } }),
+            ),
+            (
+                "u/words.v1.schema.json",
+                json!({ "properties": {
+                    "t": { "type": [] },
+                    "s": { "$schema": "https://json-schema.org/draft/2020-12/schema" }
+                } }),
+            ),
+            (
                 "u/lost.v1.schema.json",
                 json!({ "$ref": "a.v1.schema.json#/properties/c" }),
             ),
@@ -482,6 +522,24 @@ mod tests {
             s.check_words(&root.join("u/a.v1.schema.json")),
             Vec::<String>::new()
         );
+        // Numbers by value, exactly where they are integers; words in their place.
+        let big = root.join("u/big.v1.schema.json");
+        assert_eq!(s.check_words(&big), Vec::<String>::new());
+        assert!(
+            s.validate(&big, &json!({ "n": 9007199254740993_u64 }))
+                .is_empty()
+        );
+        assert_eq!(
+            s.validate(&big, &json!({ "n": 9007199254740994_u64 }))
+                .len(),
+            1
+        );
+        assert!(
+            s.validate(&big, &json!({ "one": 1.0, "e": 2.0 }))
+                .is_empty()
+        );
+        assert_eq!(s.validate(&big, &json!({ "one": 1.5 })).len(), 1);
+        assert_eq!(s.check_words(&root.join("u/words.v1.schema.json")).len(), 2);
         let lost = s.check_words(&root.join("u/lost.v1.schema.json"));
         assert_eq!(lost.len(), 1, "{lost:?}");
         assert!(lost[0].ends_with("$ref a.v1.schema.json#/properties/c names nothing"));

@@ -8,7 +8,6 @@
 //! first whose `args` are its own, or with the example that [`CommandPlayer::answer`]
 //! chose. Every run is kept, for the test to check what the unit asked.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -189,7 +188,7 @@ exit $code
 fn launcher(dir: &Path, exe: &Path) -> Result<PathBuf, String> {
     let program = dir.join("program.cmd");
     let script = format!(
-        "@echo off\r\nsetlocal\r\nset /a i=0\r\n:args\r\nif \"%~1\"==\"\" goto run\r\n\
+        "@echo off\r\nsetlocal\r\nset /a i=0\r\n:args\r\nif [%1]==[] goto run\r\n\
          set \"{ARG_ENV}%i%=%~1\"\r\nset /a i+=1\r\nshift\r\ngoto args\r\n:run\r\n\
          set {ARGC_ENV}=%i%\r\nset \"{DIR_ENV}={dir}\"\r\n\
          set \"{OUT_ENV}={dir}\\out.%RANDOM%%RANDOM%.txt\"\r\n\
@@ -241,14 +240,18 @@ fn serve(dir: &Path) -> Result<(i32, String), String> {
     let text = std::fs::read_to_string(dir.join("examples.json")).map_err(|e| e.to_string())?;
     let examples: Vec<Value> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let forced = std::fs::read_to_string(dir.join("answer")).ok();
+    // By the arguments and the request, unless an answer was chosen.
     let chosen = examples
         .iter()
         .find(|e| match &forced {
             Some(name) => e["name"] == name.trim(),
-            None => e["example"]["args"] == json!(plain),
+            None => {
+                let ex = &e["example"];
+                ex["args"] == json!(plain) && *ex.get("request").unwrap_or(&Value::Null) == request
+            }
         })
         .map(|e| &e["example"])
-        .ok_or_else(|| format!("no example answers {plain:?}"))?;
+        .ok_or_else(|| format!("no example answers {plain:?} with {request}"))?;
     let code = chosen["exit"].as_i64().unwrap_or(0) as i32;
     let out = match chosen.get("result") {
         Some(result) => format!("{result}\n"),
@@ -257,40 +260,12 @@ fn serve(dir: &Path) -> Result<(i32, String), String> {
     Ok((code, out))
 }
 
-/// The arguments without `--json`, `--host-file FILE` and `--request FILE`, as
-/// [`crate::command::parse`] takes them out, and the request read.
+/// The arguments and the request, as [`crate::command::parse`] reads them for the
+/// command itself: `--json`, `--host-file FILE` and `--request FILE` taken out, and the
+/// request read within its limit.
 fn split(args: &[String]) -> Result<(Vec<String>, Value), String> {
-    let mut plain = Vec::new();
-    let mut request = Value::Null;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        let file = match a.as_str() {
-            "--json" => continue,
-            "--host-file" => {
-                it.next().ok_or("--host-file needs a file")?;
-                continue;
-            }
-            h if h.starts_with("--host-file=") => continue,
-            "--request" => it.next().cloned().ok_or("--request needs a file")?,
-            other => match other.strip_prefix("--request=") {
-                Some(f) => f.to_owned(),
-                None => {
-                    plain.push(a.clone());
-                    continue;
-                }
-            },
-        };
-        let mut text = String::new();
-        match file.as_str() {
-            "-" => std::io::stdin()
-                .read_to_string(&mut text)
-                .map(drop)
-                .map_err(|e| e.to_string())?,
-            f => text = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?,
-        }
-        request = serde_json::from_str(&text).map_err(|e| format!("the request: {e}"))?;
-    }
-    Ok((plain, request))
+    let ctx = crate::command::parse(args, &mut std::io::stdin()).map_err(|e| format!("{e:#}"))?;
+    Ok((ctx.args, ctx.request.unwrap_or(Value::Null)))
 }
 
 #[cfg(test)]

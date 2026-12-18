@@ -9,11 +9,11 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | Module | |
 | --- | --- |
 | `hub` | The trait, the envelope, a message with its place, a revision. |
-| `hub::memory` | The hub with no process and no real time, for the unit tier. |
+| `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
 | `hub::nats`, `hub::cred` | The hub on NATS: hgl-ai#2384. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`. |
-| `service` | `up`, `health`, `override` with `skip` and `unskip`, the aside documents; an override's claim (`doc.<unit>.override-claim.<id>`, its first write) and record. |
+| `service` | `up`, `health`, `override` with `skip` and `unskip`, the aside documents; an override's claim and record. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 3, 10. |
 | `way` | The override, its record, a message set aside, the reply, health, up. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
@@ -21,6 +21,19 @@ A package of its own: the root workspace does not see it, and it links no crate 
 
 The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
 `env` and `body`; one it cannot read is acknowledged and stops nothing.
+
+The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
+
+| Document | |
+| --- | --- |
+| `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the body and the event's id. |
+| `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once; `evt.<unit>.override` is published from it. |
+| `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`). |
+| `doc.<unit>.stuck.<id>` | The instance that holds a message it cannot get past; another leaves its `skip` to it. |
+
+The one-call harness writes the `ok` examples of each document that a unit reads, and
+answers each request that it sends to another unit `accepted`. A file that a unit
+reads is given by its own start, which knows its path and form.
 
 A unit's contract tests are one call: `testing::contract::service` or
 `testing::contract::command`, from its `unit.toml`. `tests/sample_unit` shows both

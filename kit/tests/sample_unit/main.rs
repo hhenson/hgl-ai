@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 
 use hgl_ai_kit::testing::contract;
 use hgl_ai_kit::testing::player::Player;
-use hgl_ai_kit::{Reply, Running, State};
+use hgl_ai_kit::{Clock, Reply, Running, State};
 use serde_json::{Value, json};
 
 use sample::Sample;
@@ -45,6 +45,8 @@ fn host_file(text: &str) -> HostFile {
     std::fs::write(&file, text).unwrap();
     HostFile(file)
 }
+
+const LATE_REASON: &str = "late: received after its until";
 
 const HOST: &str = "[sample]\ngreeting = \"hello\"\n\n[other]\nkey = 1\n";
 
@@ -98,7 +100,7 @@ async fn reads_its_settings_answers_health_and_publishes_up() {
         )
     );
     assert_eq!(up["pid"], std::process::id());
-    assert_eq!(up["started_at"], hgl_ai_kit::service::started_at());
+    assert_eq!(up["started_at"], "20261218T080100Z");
     let health = ask_health(&mut player, &mut running).await;
     assert_eq!(
         (&health["unit"], &health["version"]),
@@ -232,7 +234,7 @@ async fn an_override_is_answered_once_for_its_id() {
         .await;
     let reply = player.hub.take_reply("_INBOX.operator.again").unwrap();
     assert_eq!(reply_of(&reply.body), first.repeated());
-    // A late one is refused before any write, and leaves no record.
+    // A late one is refused, and spent: its claim says so, and it leaves no record.
     player.clock.advance(chrono::Duration::hours(2));
     let example = json!({
         "env": { "id": "", "kind": "req.sample.override", "v": 1, "time": "20261218T000000Z",
@@ -258,9 +260,25 @@ async fn an_override_is_answered_once_for_its_id() {
         writes,
         [
             format!("doc.sample.override-claim.{id}"),
-            format!("doc.sample.override.{id}")
+            format!("doc.sample.override.{id}"),
+            "doc.sample.override-claim.late-1".into(),
         ]
     );
+    let late = player.hub.writes().pop().unwrap().value;
+    assert_eq!(late["refusal"], LATE_REASON);
+    // Asked again in time under its id, it is still refused: a refusal is spent.
+    let again = override_request(
+        "late-1",
+        "20261218T050000Z",
+        json!({ "way": "skip", "item": { "id": "m9" }, "reason": "r" }),
+    );
+    player.hub.inject("req.sample.override", again);
+    running
+        .wait(|s| s.answered.iter().filter(|a| *a == "late-1").count() == 2)
+        .await;
+    let reply = reply_of(&player.reply_last("late-1").unwrap().body);
+    assert_eq!(reply, Reply::refused(LATE_REASON).repeated());
+    assert!(records(&player).len() == 1);
 }
 
 fn override_request(id: &str, until: &str, body: Value) -> Vec<u8> {
@@ -294,14 +312,15 @@ async fn an_override_cut_short_after_its_claim_is_finished_though_late() {
     )
     .await
     .unwrap();
-    let claim = json!({ "request": "cut-1", "by": "operator", "way": "loosen" });
+    let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+    let claim = json!({ "request": "cut-1", "by": "operator", "way": "loosen", "body": body,
+        "event": "cut-1-event" });
     player
         .connect("sample")
         .doc_create("doc.sample.override-claim.cut-1", claim)
         .await
         .unwrap();
     player.clock.advance(chrono::Duration::hours(2));
-    let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
     player.hub.inject(
         "req.sample.override",
         override_request("cut-1", "20261218T000001Z", body),
@@ -319,6 +338,14 @@ async fn an_override_cut_short_after_its_claim_is_finished_though_late() {
         .unwrap()
         .unwrap();
     assert_eq!(records(&player), [record.value]);
+    // The event has the id that the claim fixed, not the request's.
+    let event = player
+        .hub
+        .stored()
+        .into_iter()
+        .find(|s| s.subject == "evt.sample.override")
+        .unwrap();
+    assert_eq!(event.decode().unwrap().env.id, "cut-1-event");
 }
 
 /// A record whose event was cut short is published when the override is asked again.
@@ -380,7 +407,16 @@ async fn a_bad_override_or_envelope_is_refused_and_kept_nowhere() {
         assert_eq!(reply.state, State::Refused, "{n}");
         assert!(reply.reason.unwrap().starts_with("not an override"), "{n}");
     }
-    assert!(player.hub.writes().is_empty());
+    // Each is spent: a claim with its refusal, and no record.
+    let writes = player.hub.writes();
+    assert_eq!(writes.len(), 5);
+    assert!(writes.iter().all(|w| {
+        w.name.starts_with("doc.sample.override-claim.")
+            && w.value["refusal"]
+                .as_str()
+                .unwrap()
+                .starts_with("not an override")
+    }));
     assert!(records(&player).is_empty());
     // An id that is no key, and a version of 0: neither is read.
     let mut bad = override_request("a b", "20261218T010000Z", json!({}));
@@ -434,11 +470,12 @@ async fn a_skip_cut_short_before_its_record_is_done_when_asked_again() {
     hub.doc_create("doc.sample.aside.m7", aside.clone())
         .await
         .unwrap();
-    let claim = json!({ "request": "cut-2", "by": "operator", "way": "skip" });
+    let body = json!({ "way": "skip", "item": { "id": "m7" }, "reason": "jammed" });
+    let claim = json!({ "request": "cut-2", "by": "operator", "way": "skip", "body": body,
+        "event": "cut-2-event" });
     hub.doc_create("doc.sample.override-claim.cut-2", claim)
         .await
         .unwrap();
-    let body = json!({ "way": "skip", "item": { "id": "m7" }, "reason": "jammed" });
     player.hub.inject(
         "req.sample.override",
         override_request("cut-2", "20261218T010000Z", body),
@@ -453,4 +490,194 @@ async fn a_skip_cut_short_before_its_record_is_done_when_asked_again() {
     assert_eq!(records(&player)[0]["aside"], "m7");
     let kept = hub.doc_get("doc.sample.aside.m7").await.unwrap().unwrap();
     assert_eq!((kept.value, kept.revision.0), (aside, 1));
+}
+
+async fn started(player: &Player, unit: Sample) -> (Running, HostFile) {
+    let host = host_file(HOST);
+    let running = sample::start(player.connect("sample"), &host, unit)
+        .await
+        .unwrap();
+    (running, host)
+}
+
+async fn override_reply(player: &Player, running: &mut Running, id: &str, body: Value) -> Reply {
+    player.hub.inject(
+        "req.sample.override",
+        override_request(id, "20261218T010000Z", body),
+    );
+    running.wait(|s| s.answered.iter().any(|a| a == id)).await;
+    reply_of(&player.reply_last(id).unwrap().body)
+}
+
+/// An `unskip` that the unit refuses leaves the message aside: it is owed until done.
+#[tokio::test]
+async fn an_unskip_that_the_unit_refuses_keeps_it_aside() {
+    let player = Player::new(&contracts()).unwrap();
+    let (mut running, _host) = started(&player, Sample::default()).await;
+    let message = json!({
+        "env": { "id": "m8", "kind": "evt.feed.say", "v": 1, "time": "20261218T000000Z", "sender": "feed" },
+        "body": { "text": "" },
+    });
+    let aside = json!({ "message": message, "place": { "stream": "EVT", "seq": 1 }, "skip": "s0" });
+    let hub = player.connect("sample");
+    hub.doc_create("doc.sample.aside.m8", aside.clone())
+        .await
+        .unwrap();
+    let body = json!({ "way": "unskip", "item": { "id": "m8" }, "reason": "mended" });
+    let reply = override_reply(&player, &mut running, "u1", body).await;
+    assert_eq!(reply.state, State::Refused);
+    assert!(reply.reason.unwrap().contains("stays aside: no text"));
+    let kept = hub.doc_get("doc.sample.aside.m8").await.unwrap().unwrap();
+    assert_eq!(kept.value, aside);
+}
+
+/// A `skip` cut short after it wrote the aside and before `term`: the message comes
+/// again and is stuck again, and the same request finishes it.
+#[tokio::test]
+async fn a_skip_cut_short_before_term_is_finished_on_the_message_given_again() {
+    let player = Player::new(&contracts()).unwrap();
+    let unit = Sample::default();
+    unit.jammed.store(true, Ordering::SeqCst);
+    let (mut running, _host) = started(&player, unit).await;
+    let mut player = player;
+    let jam = say(&mut player, "jam");
+    running.wait(|s| s.stuck.is_some()).await;
+    let body = json!({ "way": "skip", "item": { "id": jam }, "reason": "jammed" });
+    let hub = player.connect("sample");
+    let claim = json!({ "request": "cut-3", "by": "operator", "way": "skip", "body": body,
+        "event": "cut-3-event" });
+    hub.doc_create("doc.sample.override-claim.cut-3", claim)
+        .await
+        .unwrap();
+    let message = json!({
+        "env": { "id": jam, "kind": "evt.feed.say", "v": 1, "time": "20261218T000000Z", "sender": "feed" },
+        "body": { "text": "jam" },
+    });
+    let aside =
+        json!({ "message": message, "place": { "stream": "EVT", "seq": 1 }, "skip": "cut-3" });
+    hub.doc_create(&format!("doc.sample.aside.{jam}"), aside)
+        .await
+        .unwrap();
+    let reply = override_reply(&player, &mut running, "cut-3", body).await;
+    assert_eq!(reply, Reply::done());
+    let place = player
+        .hub
+        .stored()
+        .into_iter()
+        .find(|s| s.decode().is_ok_and(|m| m.env.id == jam))
+        .unwrap()
+        .place;
+    assert!(
+        player
+            .hub
+            .events(&place)
+            .contains(&hgl_ai_kit::hub::memory::Ev::Term)
+    );
+    let kept = hub
+        .doc_get(&format!("doc.sample.aside.{jam}"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.value["skip"], "cut-3");
+    assert_eq!(records(&player)[0]["aside"], json!(jam));
+}
+
+/// The kit's own requests by their exact major version; one id names one override.
+#[tokio::test]
+async fn an_override_of_another_version_or_body_is_refused() {
+    let player = Player::new(&contracts()).unwrap();
+    let (mut running, _host) = started(&player, Sample::default()).await;
+    let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+    let text = String::from_utf8(override_request("v2-1", "20261218T010000Z", body.clone()))
+        .unwrap()
+        .replace("\"v\":1", "\"v\":2");
+    player.hub.inject("req.sample.override", text.into_bytes());
+    running
+        .wait(|s| s.answered.iter().any(|a| a == "v2-1"))
+        .await;
+    let reply = reply_of(&player.reply("v2-1").unwrap().body);
+    assert!(reply.reason.unwrap().contains("v2 is not read here"));
+    let claim = json!({ "request": "b1", "by": "operator", "way": "loosen", "body": body,
+        "event": "b1-event" });
+    player
+        .connect("sample")
+        .doc_create("doc.sample.override-claim.b1", claim)
+        .await
+        .unwrap();
+    let other = json!({ "way": "loosen", "item": { "id": "m10" }, "reason": "r" });
+    let reply = override_reply(&player, &mut running, "b1", other).await;
+    assert_eq!(reply, Reply::refused("b1 names another override"));
+    assert!(records(&player).is_empty());
+}
+
+/// A `skip` of a message that another instance holds is left to it: not answered, not
+/// claimed, and given again on the hub's clock.
+#[tokio::test]
+async fn a_skip_of_a_message_another_instance_holds_is_left_to_it() {
+    let player = Player::new(&contracts()).unwrap();
+    let (mut running, _host) = started(&player, Sample::default()).await;
+    let hub = player.connect("sample");
+    let held = json!({ "instance": "another", "why": "jammed" });
+    let revision = hub.doc_create("doc.sample.stuck.m5", held).await.unwrap();
+    let body = json!({ "way": "skip", "item": { "id": "m5" }, "reason": "jammed" });
+    player.hub.inject(
+        "req.sample.override",
+        override_request("d1", "20261218T010000Z", body),
+    );
+    running.wait(|s| s.deferred.iter().any(|d| d == "d1")).await;
+    assert!(player.reply("d1").is_none());
+    assert!(
+        hub.doc_get("doc.sample.override-claim.d1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // The other instance got past it; given again, this one refuses the skip.
+    let cleared = json!({ "instance": "another", "why": "got past it", "cleared": true });
+    hub.doc_update("doc.sample.stuck.m5", cleared, revision)
+        .await
+        .unwrap();
+    player.clock.advance(chrono::Duration::seconds(30));
+    running.wait(|s| s.answered.iter().any(|a| a == "d1")).await;
+    let reply = reply_of(&player.reply("d1").unwrap().body);
+    assert!(
+        reply
+            .reason
+            .unwrap()
+            .contains("not the message that sample cannot get past")
+    );
+}
+
+/// v2's `a_request_with_no_answer_is_asked_again`, through the service: the request
+/// waited past its `until` before the unit took it, so it is refused as late, and asked
+/// again under its id it is still refused.
+#[tokio::test]
+async fn a_request_taken_after_its_until_is_refused_and_spent() {
+    let player = Player::new(&contracts()).unwrap();
+    let operator = player.connect(hgl_ai_kit::testing::player::OPERATOR);
+    let until = player.clock.now() + chrono::Duration::seconds(30);
+    let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+    let draft = hgl_ai_kit::Draft::new("req.sample.override", body).id("r1");
+    let pass = async { player.clock.advance(chrono::Duration::seconds(31)) };
+    let (answer, ()) = tokio::join!(operator.request(draft.clone(), until), pass);
+    assert_eq!(
+        answer.unwrap(),
+        hgl_ai_kit::Answer::NoAnswer { id: "r1".into() }
+    );
+    let (_running, _host) = started(&player, Sample::default()).await;
+    // The first is still kept, so this asks it again, and has its answer.
+    let until = player.clock.now() + chrono::Duration::seconds(30);
+    let ask = |until| operator.request(draft.clone(), until);
+    let hgl_ai_kit::Answer::Reply(reply) = ask(until).await.unwrap() else {
+        panic!("no reply");
+    };
+    assert_eq!(reply_of(&reply.body), Reply::refused(LATE_REASON));
+    let hgl_ai_kit::Answer::Reply(reply) = ask(until).await.unwrap() else {
+        panic!("no reply");
+    };
+    assert_eq!(
+        reply_of(&reply.body),
+        Reply::refused(LATE_REASON).repeated()
+    );
+    assert!(records(&player).is_empty());
 }

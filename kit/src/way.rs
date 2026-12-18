@@ -11,6 +11,20 @@ use serde_json::{Map, Value, json};
 use crate::Time;
 use crate::hub::{Message, Place};
 
+/// A field that may hold JSON `null`: absent is `None`, `null` is `Some(Value::Null)`.
+mod present {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+
+    pub fn serialize<S: Serializer>(v: &Option<Value>, s: S) -> Result<S::Ok, S::Error> {
+        v.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+        Value::deserialize(d).map(Some)
+    }
+}
+
 /// The two ways that every service has.
 pub const SKIP: &str = "skip";
 pub const UNSKIP: &str = "unskip";
@@ -80,7 +94,7 @@ pub struct Override {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<String>,
     /// What a way that writes or moves takes, as the unit's contract says.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "present", skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -136,14 +150,25 @@ impl Item {
 }
 
 /// `doc.<unit>.override-claim.<id>`: the first write for an override, made before the
-/// unit acts. From it on the override is finished, also where it comes again after its
-/// `until`. The kit's own document, which no other unit reads.
+/// unit acts or as it refuses. From it on the request is finished, also where it comes
+/// again after its `until`: a refusal is spent, and one to act is acted on. The kit's
+/// own document, which no other unit reads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Claim {
     /// The id of the override request.
     pub request: String,
     pub by: String,
-    pub way: String,
+    /// The way, where the body is an override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub way: Option<String>,
+    /// The request's body: the id names this override and no other.
+    pub body: Value,
+    /// The id of `evt.<unit>.override` for this request, fixed here so that it is
+    /// published once however often it is published again.
+    pub event: String,
+    /// Refused before anything was done, as late or as no override: spent, with no record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,9 +204,9 @@ pub struct Changed {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub set_aside: Vec<String>,
     /// A rewrite: the record before and after, and its new revision.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "present", skip_serializing_if = "Option::is_none")]
     pub before: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "present", skip_serializing_if = "Option::is_none")]
     pub after: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
@@ -238,7 +263,7 @@ pub struct Reply {
     pub state: State,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "present", skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
     /// Asked again under the same id: this answers what was done the first time.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -524,6 +549,34 @@ mod tests {
         assert!(serde_json::from_value::<Item>(json!({ "at": 0 })).is_err());
     }
 
+    /// A value that the schema lets be `null` keeps it, apart from one that is absent.
+    #[test]
+    fn null_is_not_absent() {
+        let o: Override = serde_json::from_value(json!({
+            "way": "rewrite", "item": { "id": "k" }, "reason": "clear it", "value": null
+        }))
+        .unwrap();
+        assert_eq!(o.value, Some(Value::Null));
+        assert_eq!(serde_json::to_value(&o).unwrap()["value"], Value::Null);
+        assert!(serde_json::to_value(&o).unwrap().get("value").is_some());
+        let none: Override =
+            serde_json::from_value(json!({ "way": "w", "item": {}, "reason": "r" })).unwrap();
+        assert_eq!(none.value, None);
+        assert!(serde_json::to_value(&none).unwrap().get("value").is_none());
+        let r: Record = serde_json::from_value(json!({
+            "request": "r1", "by": "operator", "way": "rewrite", "item": {}, "reason": "r",
+            "outcome": "done", "before": null, "after": { "n": 1 }
+        }))
+        .unwrap();
+        assert_eq!(
+            (r.changed.before.clone(), r.changed.revision),
+            (Some(Value::Null), None)
+        );
+        assert_eq!(serde_json::to_value(&r).unwrap()["before"], Value::Null);
+        let reply = Reply::value(Value::Null);
+        assert_eq!(Reply::of(&reply.body("r1")).unwrap().1, reply);
+    }
+
     /// v2's `doctor::tests::lines`.
     #[test]
     fn lines() {
@@ -540,6 +593,8 @@ mod tests {
         assert_eq!(serde_json::to_value(&checks[0]).unwrap()["level"], "warn");
     }
 
+    /// It reads the host, so it is of the integration tier.
+    #[cfg(feature = "integration")]
     #[test]
     fn the_boot_is_read_on_the_gated_platforms() {
         if cfg!(any(target_os = "linux", target_os = "macos")) {

@@ -64,6 +64,7 @@ async fn a_unit_that_breaks_its_contracts_is_found() {
     let report = contract::service(&contracts(), &toml, |hub| {
         Service::new("careless", "v1", hub)
             .boot(chrono::DateTime::UNIX_EPOCH, None)
+            .started(chrono::DateTime::UNIX_EPOCH)
             .consume(&["evt.feed.>"])
             .start(Careless)
     })
@@ -92,10 +93,11 @@ impl Unit for Keeper {
             format!("doc.keeper.mine.{id}"),
             format!("doc.keeper.shelf.{id}"),
         ] {
-            ctx.hub
-                .doc_create(&name, json!({ "of": id }))
-                .await
-                .unwrap();
+            // An id may come twice: written once.
+            match ctx.hub.doc_create(&name, json!({ "of": id })).await {
+                Ok(_) | Err(hgl_ai_kit::HubError::Conflict { .. }) => {}
+                Err(e) => panic!("{e}"),
+            }
         }
         Handled::Done
     }
@@ -109,6 +111,7 @@ async fn a_record_of_its_own_needs_no_contract() {
     let start = |hub| {
         Service::new("keeper", "v1", hub)
             .boot(chrono::DateTime::UNIX_EPOCH, None)
+            .started(chrono::DateTime::UNIX_EPOCH)
             .consume(&["evt.feed.>"])
             .start(Keeper)
     };
@@ -136,6 +139,7 @@ async fn a_unit_that_reads_none_of_what_it_consumes_is_found() {
     let report = contract::service(&contracts(), &toml, |hub| {
         Service::new("deaf", "v1", hub)
             .boot(chrono::DateTime::UNIX_EPOCH, None)
+            .started(chrono::DateTime::UNIX_EPOCH)
             .start(Careless)
     })
     .await;
@@ -164,6 +168,7 @@ async fn a_way_of_the_unit_is_given_the_request() {
     let mut player = Player::new(&contracts()).unwrap();
     let mut running = Service::new("marker", "v1", player.connect("marker"))
         .boot(chrono::DateTime::UNIX_EPOCH, None)
+        .started(chrono::DateTime::UNIX_EPOCH)
         .ways(&["mark"])
         .start(Marker)
         .await
@@ -215,6 +220,46 @@ fn the_command_tests() {
     let report = contract::command(&contracts(), &toml, &Echo);
     report.assert_clean();
     assert_eq!(report.played.len(), 4);
+}
+
+/// Says the wrong thing, and cannot reach the hub when it should refuse its input.
+struct Wrong;
+
+impl Command for Wrong {
+    fn unit(&self) -> &str {
+        "echo"
+    }
+    fn version(&self) -> &str {
+        "v1"
+    }
+    fn run(&self, ctx: &command::Ctx) -> anyhow::Result<Done> {
+        match ctx.request.as_ref().and_then(|r| r["text"].as_str()) {
+            Some("") | None => Err(hgl_ai_kit::HubError::Unreachable {
+                url: "nats://hub".into(),
+                reason: "no route".into(),
+            }
+            .into()),
+            Some(_) => Ok(Done::new(
+                json!({ "said": "something else", "more": 1 }),
+                "",
+            )),
+        }
+    }
+}
+
+#[test]
+fn a_command_that_prints_or_exits_otherwise_is_found() {
+    let toml = unit_toml("name = \"echo\"\nprovides = [\"cmd.echo.say.v1\"]\n");
+    let report = contract::command(&contracts(), &toml, &Wrong);
+    let all = report.findings.join("\n");
+    assert!(
+        all.contains("bad/1.json: exit 10, where the example has 1"),
+        "{all}"
+    );
+    assert!(
+        all.contains(r#"ok/1.json: it printed {"more":1,"said":"something else"}, where the example has {"said":"hi"}"#),
+        "{all}"
+    );
 }
 
 /// The stand-in is a real process, so it is of the integration tier.
@@ -346,5 +391,72 @@ mod closed {
         );
         hgl_ai_kit::println!("more");
         2
+    }
+}
+
+/// Reads the keeper's shelf and asks the keeper to count, for each thing it is told; and
+/// answers its own `ping`, or, as `refuses`, refuses every one.
+struct Asker {
+    refuses: bool,
+}
+
+#[async_trait]
+impl Unit for Asker {
+    async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
+        if m.body["text"].as_str().is_none_or(str::is_empty) {
+            return Handled::Refused("no text".into());
+        }
+        let shelf = ctx.hub.doc_get("doc.keeper.shelf.1").await;
+        if !matches!(shelf, Ok(Some(_))) {
+            return Handled::Stuck(format!("no shelf: {shelf:?}"));
+        }
+        let until = ctx.hub.clock().now() + chrono::Duration::hours(1);
+        let count = Draft::new("req.keeper.count", json!({ "n": 1 })).id(&m.env.id);
+        match ctx.hub.request(count, until).await {
+            Ok(hgl_ai_kit::Answer::Reply(_)) => Handled::Done,
+            other => Handled::Stuck(format!("no count: {other:?}")),
+        }
+    }
+
+    async fn request(&self, _: &Ctx, m: &Message) -> hgl_ai_kit::Reply {
+        match m.body["n"].as_u64() {
+            Some(n) if n >= 1 && !self.refuses => hgl_ai_kit::Reply::value(json!(n)),
+            _ => hgl_ai_kit::Reply::refused("not a ping"),
+        }
+    }
+}
+
+const ASKER: &str = "name = \"asker\"\nconsumes = [\"evt.feed.say.v1\", \"doc.keeper.shelf.v1\", \"req.keeper.count.v1\"]\nprovides = [\"req.asker.ping.v1\"]\n";
+
+/// What the unit reads and asks of others is supplied and answered, and its own
+/// requests are asked: each `ok` one answered, each `bad` one refused or unread.
+#[tokio::test]
+async fn a_unit_with_dependencies_is_supplied_and_answered() {
+    for refuses in [false, true] {
+        let toml = unit_toml(ASKER);
+        let report = contract::service(&contracts(), &toml, |hub| {
+            Service::new("asker", "v1", hub)
+                .boot(chrono::DateTime::UNIX_EPOCH, None)
+                .started(chrono::DateTime::UNIX_EPOCH)
+                .consume(&["evt.feed.>"])
+                .start(Asker { refuses })
+        })
+        .await;
+        if refuses {
+            let all = report.findings.join("\n");
+            assert!(
+                all.contains("req.asker.ping.v1.examples/ok/1.json: Reply"),
+                "{all}"
+            );
+            assert_eq!(report.findings.len(), 1, "{all}");
+        } else {
+            report.assert_clean();
+            assert!(
+                report
+                    .played
+                    .iter()
+                    .any(|p| p.ends_with("ping.v1.examples/bad/2.json"))
+            );
+        }
     }
 }

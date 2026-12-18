@@ -46,6 +46,9 @@ impl Unit for Sample {
 /// The host's boot that the tests give.
 pub const BOOT: &str = "2026-12-18T08:00:12Z";
 
+/// When the binary started, as the tests give it.
+pub const STARTED: &str = "2026-12-18T08:01:00Z";
+
 /// Read `[sample]` of the host file and run on `hub`.
 pub async fn start(
     hub: Arc<dyn Hub>,
@@ -54,7 +57,8 @@ pub async fn start(
 ) -> Result<Running, HubError> {
     sample.settings =
         settings::load_from(host_file, "sample").map_err(|e| HubError::Invalid(e.to_string()))?;
-    let service =
-        Service::new("sample", env!("CARGO_PKG_VERSION"), hub).boot(BOOT.parse().unwrap(), None);
+    let service = Service::new("sample", env!("CARGO_PKG_VERSION"), hub)
+        .boot(BOOT.parse().unwrap(), None)
+        .started(STARTED.parse().unwrap());
     service.consume(&["evt.feed.>"]).start(sample).await
 }

@@ -10,9 +10,9 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::command::{self, Command};
-use crate::hub::{Hub, Place, matches};
+use crate::hub::{Hub, matches};
 use crate::service::{Handled, Running, Status};
-use crate::testing::player::{Contracts, Example, Player, UnitToml};
+use crate::testing::player::{Contracts, Player, UnitToml};
 use crate::way::{Reply, State};
 
 /// What a contract test played and found. Empty findings: it passed.
@@ -70,6 +70,9 @@ where
     let Some((unit, mut player)) = open(contracts, unit_toml, &mut r) else {
         return r;
     };
+    // What it depends on: the documents it reads, and an answer to what it asks.
+    r.findings.extend(player.supply_docs(&unit).await);
+    let answering = player.answer_requests(&unit).await;
     let mut running = match start(player.connect(&unit.name)).await {
         Ok(running) => running,
         Err(e) => {
@@ -96,6 +99,21 @@ where
                 if reply.as_ref().map(|r| r.state == State::Refused) != Some(refused) {
                     r.findings
                         .push(format!("req.{name}.{what}: the reply {reply:?}"));
+                }
+                // Health is done, with its value.
+                if what == "health" {
+                    match reply.as_ref().and_then(|r| r.value.as_ref()) {
+                        Some(v) => r.findings.extend(
+                            player
+                                .contracts
+                                .check("health.v1", v)
+                                .into_iter()
+                                .map(|e| format!("req.{name}.health: health.v1: {e}")),
+                        ),
+                        None => r
+                            .findings
+                            .push(format!("req.{name}.health: the reply has no value")),
+                    }
                 }
             }
             Err(e) => r.findings.push(e),
@@ -136,10 +154,12 @@ where
         }
         ask_examples(&mut player, &mut running, id, &mut r).await;
     }
-    r.findings.extend(player.check_published(&unit));
+    // Stopped first, so that all it does is in what is checked.
     if let Err(e) = running.stop().await {
         r.findings.push(format!("{name} stopped with {e}"));
     }
+    drop(answering);
+    r.findings.extend(player.check_published(&unit));
     r
 }
 
@@ -148,21 +168,6 @@ fn reply_to(player: &Player, id: &str) -> Option<Reply> {
         .reply(id)
         .and_then(|m| Reply::of(&m.body))
         .map(|(_, r)| r)
-}
-
-/// Give one example of `id`. A `bad` one with no envelope to stamp goes on the hub as
-/// it is. The id, where it has one, and the place.
-fn give(
-    player: &mut Player,
-    id: &str,
-    ex: &Example,
-    good: bool,
-) -> Result<(Option<String>, Place), String> {
-    match player.give(&ex.value, good) {
-        Ok((given, place)) => Ok((Some(given), place)),
-        Err(_) if !good => player.give_raw(id, &ex.value).map(|place| (None, place)),
-        Err(e) => Err(format!("{}: {e}", ex.file.display())),
-    }
 }
 
 /// Give each example of `id`; false when the unit is stuck and nothing more can be given.
@@ -176,10 +181,10 @@ async fn play(player: &mut Player, running: &mut Running, id: &str, r: &mut Repo
     };
     for (examples, good) in [(ok, true), (bad, false)] {
         for ex in examples {
-            let place = match give(player, id, &ex, good) {
-                Ok((_, place)) => place,
+            let place = match player.give_example(id, &ex.value, good) {
+                Ok(given) => given.place,
                 Err(e) => {
-                    r.findings.push(e);
+                    r.findings.push(format!("{}: {e}", ex.file.display()));
                     continue;
                 }
             };
@@ -205,8 +210,8 @@ async fn play(player: &mut Player, running: &mut Running, id: &str, r: &mut Repo
     true
 }
 
-/// Ask each example request of `id`: a reply to each `ok`, a refusal of each `bad`. A
-/// `bad` one whose envelope the kit cannot read is acknowledged with no reply.
+/// Ask each example request of `id`: each `ok` one is accepted or done, and each `bad`
+/// one refused, or, where the kit cannot read its envelope, acknowledged with no reply.
 async fn ask_examples(player: &mut Player, running: &mut Running, id: &str, r: &mut Report) {
     let Ok((ok, bad)) = player
         .contracts
@@ -217,28 +222,32 @@ async fn ask_examples(player: &mut Player, running: &mut Running, id: &str, r: &
     };
     for (examples, good) in [(ok, true), (bad, false)] {
         for ex in examples {
-            let (given, place) = match give(player, id, &ex, good) {
+            let file = ex.file.display();
+            let given = match player.give_example(id, &ex.value, good) {
                 Ok(given) => given,
                 Err(e) => {
-                    r.findings.push(e);
+                    r.findings.push(format!("{file}: {e}"));
                     continue;
                 }
             };
-            let answered = |s: &Status| given.as_ref().is_some_and(|g| s.answered.contains(g));
-            let status = running
-                .wait(|s| answered(s) || s.unread.contains(&place))
-                .await;
+            // By its place: a bad example may share its id with another.
+            let status = running.wait(|s| s.settled.contains(&given.place)).await;
             r.played.push(ex.file.display().to_string());
-            let file = ex.file.display();
-            if status.unread.contains(&place) {
+            if status.unread.contains(&given.place) {
                 if good {
                     r.findings.push(format!("{file}: the kit cannot read it"));
                 }
                 continue;
             }
-            match given.as_deref().and_then(|g| reply_to(player, g)) {
+            let reply = given
+                .reply
+                .as_deref()
+                .and_then(|subject| player.hub.take_reply(subject))
+                .and_then(|m| Reply::of(&m.body))
+                .map(|(_, reply)| reply);
+            match reply {
                 None => r.findings.push(format!("{file}: no reply")),
-                Some(reply) if !good && reply.state != State::Refused => {
+                Some(reply) if good == (reply.state == State::Refused) => {
                     r.findings.push(format!("{file}: {reply:?}"));
                 }
                 Some(_) => {}
@@ -289,6 +298,14 @@ pub fn command(contracts: &[PathBuf], unit_toml: &Path, cmd: &dyn Command) -> Re
                 let request = ex.value.get("request");
                 let (code, printed) = run(cmd, &args, request);
                 let file = ex.file.display();
+                // The example's exit, and its result's fields; what is printed may add more.
+                let exit = ex.value.get("exit").and_then(Value::as_i64);
+                let wanted = exit.unwrap_or(if good { 0 } else { 1 });
+                if i64::from(code) != wanted {
+                    r.findings.push(format!(
+                        "{file}: exit {code}, where the example has {wanted}"
+                    ));
+                }
                 match (good, printed) {
                     (true, Ok(result)) => {
                         let mut ran = json!({ "args": args, "result": result, "exit": code });
@@ -298,15 +315,32 @@ pub fn command(contracts: &[PathBuf], unit_toml: &Path, cmd: &dyn Command) -> Re
                         for e in player.contracts.check(id, &ran) {
                             r.findings.push(format!("{file}: what it printed: {e}"));
                         }
+                        if let Some(expected) = ex.value.get("result")
+                            && !within(expected, &ran["result"])
+                        {
+                            r.findings.push(format!(
+                                "{file}: it printed {}, where the example has {expected}",
+                                ran["result"]
+                            ));
+                        }
                     }
                     (true, Err(e)) => r.findings.push(format!("{file}: exit {code}: {e}")),
-                    (false, _) if code == 0 => r.findings.push(format!("{file}: exit 0")),
                     (false, _) => {}
                 }
             }
         }
     }
     r
+}
+
+/// `expected` holds of `got`: each field it names is there and the same, recursively.
+fn within(expected: &Value, got: &Value) -> bool {
+    match (expected, got) {
+        (Value::Object(e), Value::Object(g)) => e
+            .iter()
+            .all(|(k, v)| g.get(k).is_some_and(|w| within(v, w))),
+        _ => expected == got,
+    }
 }
 
 fn run(

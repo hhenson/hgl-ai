@@ -13,7 +13,9 @@ use crate::hub::memory::MemoryHub;
 use crate::hub::{Answer, Deliveries, Delivery, Draft, Hub, HubError, Revision};
 use crate::{Clock, ScriptedClock};
 
-/// A hub to run the suite on. Its identities have the rights that follow the names.
+/// A hub to run the suite on. Its identities have the rights that follow the names, and
+/// these rows: `noter` writes notes; `asker` sends `req.answerer.add` and `asker2`
+/// `req.late.x`; `per-host` is a unit on every host, which writes `evt.roles.>`.
 #[async_trait]
 pub trait Fixture: Send + Sync {
     async fn connect(&self, identity: &str) -> Arc<dyn Hub>;
@@ -30,6 +32,10 @@ pub struct Memory {
 impl Default for Memory {
     fn default() -> Self {
         let (hub, clock) = MemoryHub::scripted();
+        hub.grant("noter", "note.>");
+        hub.only("req.answerer.add", &["asker"]);
+        hub.only("req.late.x", &["asker2"]);
+        hub.grant("per-host", "evt.roles.>");
         Self { hub, clock }
     }
 }
@@ -194,6 +200,18 @@ pub async fn answers_a_request(f: &dyn Fixture) {
         assert_eq!(m.env.until, Some(until));
         assert_eq!(m.env.sender, "asker");
         let sum = m.body["a"].as_u64().unwrap() + 1;
+        // Only the unit answers, and its reply names the request.
+        let stranger = f.connect("stranger").await;
+        let named = json!({ "id": m.env.id, "state": "done" });
+        assert!(matches!(
+            stranger.answer(&m, named).await,
+            Err(HubError::Denied { .. })
+        ));
+        let other = json!({ "id": "another", "state": "done" });
+        assert!(matches!(
+            unit.answer(&m, other).await,
+            Err(HubError::Invalid(_))
+        ));
         let body = json!({ "id": m.env.id, "state": "done", "value": sum });
         unit.answer(&m, body).await.unwrap();
         got.ack().await.unwrap();
@@ -302,4 +320,38 @@ pub async fn refuses_what_the_names_do_not_grant(f: &dyn Fixture) {
         hub.publish(event("evt.rights", 1)).await,
         Err(HubError::Invalid(_))
     ));
+    // A note, and a request that no row names: no one sends them.
+    assert!(matches!(
+        hub.send_note("s1", Draft::new("note.assign", json!({})))
+            .await,
+        Err(HubError::Denied { .. })
+    ));
+    let until = f.clock().now();
+    assert!(matches!(
+        hub.request(Draft::new("req.other.x", json!({})), until)
+            .await,
+        Err(HubError::Denied { .. })
+    ));
+    // Another unit's requests are not this one's to take.
+    assert!(matches!(
+        hub.requests("other").await,
+        Err(HubError::Denied { .. })
+    ));
+    // A unit on every host has an identity for each, with the unit's rights.
+    let host = f.connect("per-host.host-a").await;
+    host.publish(event("evt.per-host.x", 1)).await.unwrap();
+    host.publish(event("evt.roles.x", 1)).await.unwrap();
+    host.doc_create("doc.per-host.a/b=c", json!(1))
+        .await
+        .unwrap();
+    drop(host.requests("per-host").await.unwrap());
+    for bad in ["evt..x", "evt.a b", "evt.>.x"] {
+        assert!(
+            matches!(
+                host.consume("bad", &[bad.into()]).await,
+                Err(HubError::Invalid(_))
+            ),
+            "{bad}"
+        );
+    }
 }

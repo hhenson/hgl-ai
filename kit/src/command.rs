@@ -409,6 +409,18 @@ mod tests {
         );
     }
 
+    /// v2's `bounded_reads`: at the limit, over it, and not UTF-8.
+    #[test]
+    fn bounded_reads() {
+        let exact = "x".repeat(8);
+        assert_eq!(read_bounded(exact.as_bytes(), "f", 8).unwrap(), exact);
+        assert_eq!(read_bounded(&b"abc"[..], "f", 8).unwrap(), "abc");
+        let over = read_bounded("x".repeat(9).as_bytes(), "f", 8).unwrap_err();
+        assert!(over.to_string().contains("over the 8 byte limit"), "{over}");
+        let bad = read_bounded(&[0xff, 0xfe][..], "f", 8).unwrap_err();
+        assert!(bad.to_string().contains("not UTF-8"), "{bad}");
+    }
+
     #[test]
     fn the_host_file_is_an_option() {
         let args = ["--host-file", "h.toml", "x"].map(String::from);
