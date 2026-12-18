@@ -1,0 +1,7 @@
+{
+  "host": "host-b",
+  "platform": "macos-arm64",
+  "updated_at": "20261218T040000Z",
+  "units": [ { "unit": "bridge", "version": "2026.12.5", "build": "b-7f3a02", "state": "idle" } ],
+  "restart": { "state": "waiting_up", "boot": "boot-41", "since": "20261218T035500Z" }
+}

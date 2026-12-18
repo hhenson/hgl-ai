@@ -1,0 +1,62 @@
+{
+  "description": "evt.release.published: a release went out at the owner's tag. It names the commit of `main`, the release build and the test runs of it, and each package with the artifacts it holds, each named by its build. From v2's release (crates/release, `release.toml`); new in v3 as an event.",
+  "type": "object",
+  "required": ["version", "tag", "commit", "build", "packages"],
+  "properties": {
+    "version": { "type": "string", "minLength": 1 },
+    "tag": { "description": "The owner's tag.", "type": "string", "minLength": 1 },
+    "commit": { "description": "The commit of `main` released.", "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "build": { "description": "The release build.", "type": "string", "minLength": 1 },
+    "runs": {
+      "description": "The test runs of the release build, one for each platform.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["platform", "run"],
+        "properties": {
+          "platform": { "type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$" },
+          "run": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "packages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "kind", "artifacts"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "kind": { "type": "string", "enum": ["github-release", "homebrew-tap"] },
+          "url": { "description": "Where the public finds it.", "type": "string" },
+          "artifacts": {
+            "description": "The complete artifacts it holds.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["unit", "platform", "build"],
+              "properties": {
+                "unit": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+                "platform": { "type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$" },
+                "build": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          "files": {
+            "description": "The files published, with their checksums, as checked against what was built.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "sha256"],
+              "properties": {
+                "name": { "type": "string", "minLength": 1 },
+                "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "override": { "description": "The id of the override (way publish) it went out under, where one.", "type": "string" },
+    "missing": { "description": "Under an override: each integration step that was missing or failed.", "type": "array", "items": { "type": "string" } }
+  }
+}

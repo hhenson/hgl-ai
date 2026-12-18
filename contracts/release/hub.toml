@@ -1,0 +1,7 @@
+# The release unit on the hub. It publishes evt.release.>.
+unit = "release"
+identity = "release"
+
+[requests]
+health = ["deploy", "operator"]
+override = ["operator"]

@@ -1,0 +1,15 @@
+{
+  "description": "override.owner: the ways of req.owner.override, the body of the request. `close THREAD` (rewrite a record): the thread is closed with no answer, marked as closed by the operator; it states no word of the owner. `skip` and `unskip` are the kit's, at every service. Command: `hgl-ai thread override WAY ITEM --reason R [--thread ID] [--id ID]`.",
+  "type": "object",
+  "required": ["way", "item", "reason"],
+  "properties": {
+    "way": { "type": "string", "enum": ["close", "skip", "unskip"] },
+    "item": { "description": "close: a thread id. skip, unskip: the id of a message.", "type": "string", "minLength": 1 },
+    "reason": { "type": "string", "minLength": 1 },
+    "thread": { "description": "The thread of the owner's direction, where there is one.", "type": "string", "pattern": "^[qc]-[0-9a-f]{8}$" }
+  },
+  "oneOf": [
+    { "properties": { "way": { "const": "close" }, "item": { "pattern": "^[qc]-[0-9a-f]{8}$" } } },
+    { "properties": { "way": { "enum": ["skip", "unskip"] } } }
+  ]
+}

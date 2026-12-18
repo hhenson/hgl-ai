@@ -1,0 +1,5 @@
+{
+  "args": ["deploy", "override", "roll", "owner@2026.12.2", "--reason", "no order allows it", "--json"],
+  "exit": 1,
+  "result": { "id": "01JFH3Q8Z5X9K2M4N6P8R0T2X2", "unit": "deploy", "way": "roll", "item": "owner@2026.12.2", "outcome": "unknown" }
+}

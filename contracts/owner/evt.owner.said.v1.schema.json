@@ -1,0 +1,25 @@
+{
+  "description": "evt.owner.said: the owner's words in a thread that are not an answer: a conversation started, a message in a thread, a conversation closed. From v2's owner `start`, `owner_message` and `close` events (crates/owner/src/event.rs).",
+  "type": "object",
+  "required": ["thread", "said", "user", "via"],
+  "properties": {
+    "thread": { "type": "string", "pattern": "^[qc]-[0-9a-f]{8}$" },
+    "said": {
+      "description": "`start`: a new conversation, with its title and first message. `message`: a message in an open thread. `close`: the owner closed a conversation.",
+      "type": "string",
+      "enum": ["start", "message", "close"]
+    },
+    "title": { "description": "For start.", "type": "string", "maxLength": 200 },
+    "issue": { "description": "For start: the issue it concerns (`repo#number`), when one.", "type": "string" },
+    "body": { "description": "The owner's words, for start and message.", "type": "string" },
+    "seat": { "description": "The seat the words go to.", "type": "string", "minLength": 1 },
+    "user": { "type": "string", "minLength": 1 },
+    "handle": { "type": "string", "minLength": 1, "maxLength": 31 },
+    "via": {
+      "description": "The face it came through. `operator`: relayed by the operator.",
+      "type": "string",
+      "enum": ["console", "slack", "operator"]
+    },
+    "request": { "description": "The id of the req.owner.answer it records.", "type": "string" }
+  }
+}

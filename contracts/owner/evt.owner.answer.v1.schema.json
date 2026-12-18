@@ -1,0 +1,21 @@
+{
+  "description": "evt.owner.answer: the owner answered a question, once, on its thread. Body of the message; the envelope's `about` names the issue the thread concerns. From v2's owner `answer` event and `Answer` (crates/owner/src/event.rs, model.rs).",
+  "type": "object",
+  "required": ["thread", "choice", "user", "via"],
+  "properties": {
+    "thread": { "type": "string", "pattern": "^q-[0-9a-f]{8}$" },
+    "choice": { "type": "string", "enum": ["accept", "option", "reject", "other"] },
+    "option": { "description": "The option taken: the suggested one for accept, the picked one for option.", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,16}$" },
+    "line": { "description": "The taken option's line, as the question gave it.", "type": "string" },
+    "text": { "description": "The owner's own answer, for other.", "type": "string" },
+    "note": { "type": "string" },
+    "user": { "description": "The signed-in user who answered.", "type": "string", "minLength": 1 },
+    "handle": { "type": "string", "minLength": 1, "maxLength": 31 },
+    "via": {
+      "description": "The face it came through. `operator`: relayed by the operator.",
+      "type": "string",
+      "enum": ["console", "slack", "operator"]
+    },
+    "request": { "description": "The id of the req.owner.answer it records.", "type": "string" }
+  }
+}

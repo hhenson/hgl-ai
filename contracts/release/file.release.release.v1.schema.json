@@ -1,0 +1,60 @@
+{
+  "description": "file.release.release: the release list, `units/release/release.toml`, read as JSON. The platforms the release publishes for, with the target and the build options of each and the units it carries on each; its own packages, each with the platform it is made on. From v2's `release.toml` (`[[release]]`: version, trigger, target).",
+  "type": "object",
+  "required": ["version", "platform", "package"],
+  "properties": {
+    "version": {
+      "type": "object",
+      "required": ["scheme", "tag"],
+      "properties": {
+        "scheme": { "type": "string", "enum": ["year.month.count"] },
+        "tag": { "description": "The tag the owner sets, with `{version}` for the version.", "type": "string", "minLength": 1 }
+      }
+    },
+    "trigger": {
+      "description": "What starts a release: the owner's tag.",
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["tag"] }
+      }
+    },
+    "platform": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "target", "units"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$" },
+          "target": { "description": "The compiler target the release builds for it.", "type": "string", "minLength": 1 },
+          "options": { "description": "The build options of the release on it.", "type": "array", "items": { "type": "string" } },
+          "units": { "description": "The units the release carries on it.", "type": "array", "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" } }
+        }
+      }
+    },
+    "package": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "kind", "made_on"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+          "kind": { "type": "string", "enum": ["github-release", "homebrew-tap"] },
+          "made_on": { "description": "The platform it is made on.", "type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$" },
+          "platforms": { "description": "The platforms whose artifacts it holds; absent, every platform of the list.", "type": "array", "items": { "type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$" } },
+          "assets": { "description": "github-release: the file of each platform, with `{version}` and `{target}`.", "type": "array", "items": { "type": "string" } },
+          "companions": { "type": "array", "items": { "type": "string" } },
+          "checksums": { "type": "string", "enum": ["sha256"] },
+          "repo": { "description": "homebrew-tap: the tap repository.", "type": "string" },
+          "formula": { "type": "string" },
+          "flow": { "type": "string", "enum": ["workflow-pr", "bottle"] },
+          "template": { "type": "string" },
+          "branch": { "type": "string" },
+          "bottle": { "description": "flow bottle: how the bottle is made, as v2 has it.", "type": "object" },
+          "checks": { "type": "array", "items": { "type": "string" } },
+          "merge": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

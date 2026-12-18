@@ -1,0 +1,48 @@
+{
+  "description": "req.owner.answer: the owner's words, from a face (console, slack) that proved who the owner is, or from the operator's command line, marked as relayed. Every owner input to a thread is this one request: an answer, a new conversation, a message, a close. The reply is accepted or refused with the reason; the owner unit then publishes evt.owner.answer or evt.owner.said. From v2's owner events (crates/owner/src/event.rs).",
+  "type": "object",
+  "required": ["thread", "said", "user"],
+  "properties": {
+    "thread": {
+      "description": "The thread. For start, a new c- id that the face makes.",
+      "type": "string",
+      "pattern": "^[qc]-[0-9a-f]{8}$"
+    },
+    "said": { "type": "string", "enum": ["answer", "start", "message", "close"] },
+    "choice": { "type": "string", "enum": ["accept", "option", "reject", "other"] },
+    "option": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,16}$" },
+    "text": { "type": "string" },
+    "note": { "type": "string" },
+    "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "issue": { "type": "string" },
+    "seat": { "description": "For start: the seat to talk to; absent, the one the rules name for a conversation.", "type": "string", "minLength": 1 },
+    "body": { "type": "string", "minLength": 1 },
+    "user": {
+      "description": "The signed-in user at a face. From the operator's command line, the owner as the operator names them.",
+      "type": "string",
+      "minLength": 1
+    },
+    "handle": { "type": "string", "minLength": 1, "maxLength": 31 },
+    "relayed": {
+      "description": "Required true from the operator's command line, and never sent by a face: the words are the owner's, relayed by the operator.",
+      "type": "boolean"
+    }
+  },
+  "oneOf": [
+    {
+      "properties": { "said": { "const": "answer" }, "thread": { "pattern": "^q-" } },
+      "required": ["choice"]
+    },
+    {
+      "properties": { "said": { "const": "start" }, "thread": { "pattern": "^c-" } },
+      "required": ["title", "body"]
+    },
+    {
+      "properties": { "said": { "const": "message" } },
+      "required": ["body"]
+    },
+    {
+      "properties": { "said": { "const": "close" }, "thread": { "pattern": "^c-" } }
+    }
+  ]
+}

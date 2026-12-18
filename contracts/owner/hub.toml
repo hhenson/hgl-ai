@@ -1,0 +1,13 @@
+# The owner unit on the hub. It publishes evt.owner.> and writes doc.owner.>.
+unit = "owner"
+identity = "owner"
+
+# Who may send each req.owner.<name> (page 3, "Who may ask what").
+[requests]
+answer = ["console", "slack", "operator"]
+health = ["deploy", "operator"]
+override = ["operator"]
+
+[[exception]]
+publish = "note.>"
+why = "The notes that carry the owner's words to a seat."

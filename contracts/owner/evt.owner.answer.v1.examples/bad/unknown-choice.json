@@ -1,0 +1,10 @@
+{
+  "env": {
+    "id": "01JFH4A0000000000000000005",
+    "kind": "evt.owner.answer",
+    "v": 1,
+    "time": "20261127T110000Z",
+    "sender": "owner"
+  },
+  "body": { "thread": "q-0123abcd", "choice": "maybe", "user": "github:owner-login", "via": "slack" }
+}

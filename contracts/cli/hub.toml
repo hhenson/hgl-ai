@@ -1,0 +1,5 @@
+# The cli is a command and holds no hub identity (page 3, "What holds for every
+# unit"). A command typed by the operator runs under the operator's identity
+# (contracts/common/hub.toml); one typed by an agent reaches the hub through its
+# role and that role's bridge. So this file names the unit and nothing else.
+unit = "cli"

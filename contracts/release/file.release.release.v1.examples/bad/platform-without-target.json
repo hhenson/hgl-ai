@@ -1,0 +1,5 @@
+{
+  "version": { "scheme": "year.month.count", "tag": "{version}" },
+  "platform": [ { "name": "linux-x86_64", "units": ["cli"] } ],
+  "package": []
+}

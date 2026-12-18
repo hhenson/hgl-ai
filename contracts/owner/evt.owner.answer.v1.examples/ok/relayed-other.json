@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "01JFH4A0000000000000000002",
+    "kind": "evt.owner.answer",
+    "v": 1,
+    "time": "20261127T120000Z",
+    "sender": "owner"
+  },
+  "body": {
+    "thread": "q-0badc0de",
+    "choice": "other",
+    "text": "Neither: wait for the spec change.",
+    "user": "operator",
+    "via": "operator",
+    "said_in": "a later field a reader ignores"
+  }
+}

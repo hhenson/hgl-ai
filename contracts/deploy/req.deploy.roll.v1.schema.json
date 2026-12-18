@@ -1,0 +1,18 @@
+{
+  "description": "req.deploy.roll: roll a version of a unit. With no host, deploy rolls it by the rules to every host that runs the unit, one at a time, once every proof is there. With a host and a build, deploy's agent on that host installs that artifact, checks health and answers with evt.deploy.rolled or evt.deploy.rolled_back; deploy sends this form itself. The reply is accepted or refused with the reason. From v2's install order (crates/proto/src/host.rs, `Order`); the hub checks the sender, so the order carries no signature.",
+  "type": "object",
+  "required": ["unit", "version"],
+  "properties": {
+    "unit": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+    "version": { "type": "string", "minLength": 1 },
+    "host": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,63}$" },
+    "build": { "description": "With a host: the build whose artifact to install.", "type": "string", "minLength": 1 },
+    "prior": {
+      "description": "With a host: what to keep and put back when health fails.",
+      "type": "object",
+      "required": ["version", "build"],
+      "properties": { "version": { "type": "string" }, "build": { "type": "string" } }
+    },
+    "override": { "description": "The id of the override (way roll) the roll is under, where one.", "type": "string" }
+  }
+}

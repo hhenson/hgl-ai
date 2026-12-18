@@ -1,0 +1,91 @@
+{
+  "description": "doc.notifier.report: the latest status report for the owner, made at a scheduler tick. From v2's digest (crates/owner/src/digest.rs) with the overrides, the messages set aside and the items not delivered that the card adds.",
+  "type": "object",
+  "required": ["at", "through", "overrides", "aside"],
+  "properties": {
+    "at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
+    "tick": { "description": "The id of the evt.scheduler.tick it was made for.", "type": "string" },
+    "since": { "description": "The place in the event stream it starts after.", "type": "integer", "minimum": 0 },
+    "through": { "description": "The last place in the event stream it covers.", "type": "integer", "minimum": 0 },
+    "body": { "description": "The report as Markdown, for a person.", "type": "string" },
+    "questions": {
+      "description": "Open questions.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "title"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^q-[0-9a-f]{8}$" },
+          "title": { "type": "string" },
+          "priority": { "type": "string", "enum": ["p1", "p2", "p3"] }
+        }
+      }
+    },
+    "decisions": {
+      "description": "The owner's answers since the last report.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["thread", "preview"],
+        "properties": {
+          "thread": { "type": "string", "pattern": "^q-[0-9a-f]{8}$" },
+          "preview": { "type": "string" }
+        }
+      }
+    },
+    "landed": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["repo", "pr"],
+        "properties": {
+          "repo": { "type": "string" },
+          "pr": { "type": "integer", "minimum": 1 },
+          "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" }
+        }
+      }
+    },
+    "overrides": {
+      "description": "The overrides in the period, counted by unit and way.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["unit", "way", "count"],
+        "properties": {
+          "unit": { "type": "string", "minLength": 1 },
+          "way": { "type": "string", "minLength": 1 },
+          "count": { "type": "integer", "minimum": 1 },
+          "refused": { "type": "integer", "minimum": 0 },
+          "ids": { "description": "The ids of the override records.", "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "aside": {
+      "description": "Each message that is set aside (skip) and not given again, by its id and its kind, at whichever unit.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["unit", "id", "kind"],
+        "properties": {
+          "unit": { "type": "string", "minLength": 1 },
+          "id": { "type": "string", "minLength": 1 },
+          "kind": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "not_delivered": {
+      "description": "The ids of the items (doc.notifier.item) not delivered yet.",
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "more": {
+      "description": "How many of each list were left out to keep the report short.",
+      "type": "object",
+      "properties": {
+        "questions": { "type": "integer", "minimum": 0 },
+        "decisions": { "type": "integer", "minimum": 0 },
+        "landed": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

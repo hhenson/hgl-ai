@@ -1,0 +1,7 @@
+# The notifier on the hub. It publishes evt.notifier.> and writes doc.notifier.>.
+unit = "notifier"
+identity = "notifier"
+
+[requests]
+health = ["deploy", "operator"]
+override = ["operator"]

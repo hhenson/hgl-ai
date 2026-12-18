@@ -1,0 +1,5 @@
+{
+  "args": ["thread", "override", "close", "q-feedf00d", "--reason", "asked again as q-feedf00e", "--json"],
+  "exit": 0,
+  "result": { "id": "01JFH3Q8Z5X9K2M4N6P8R0T2V4", "unit": "owner", "way": "close", "item": "q-feedf00d", "outcome": "done", "record": "01JFH3Q8Z5X9K2M4N6P8R0T2Z1" }
+}

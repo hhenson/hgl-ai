@@ -1,0 +1,10 @@
+{
+  "env": {
+    "id": "01JFH8000000000000000000P4",
+    "kind": "evt.release.published",
+    "v": 1,
+    "time": "20261218T120000Z",
+    "sender": "release"
+  },
+  "body": { "version": "2026.12.12", "tag": "2026.12.12", "commit": "0123456789abcdef0123456789abcdef01234567", "build": "b-r00001", "packages": [ { "name": "assets", "kind": "github-release", "artifacts": [ { "unit": "cli", "platform": "linux-x86_64" } ] } ] }
+}

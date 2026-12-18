@@ -1,0 +1,10 @@
+{
+  "id": "x-12345678",
+  "kind": "question",
+  "title": "A thread id of the wrong kind",
+  "state": "open",
+  "seat": "controller",
+  "created_at": "20261127T100000Z",
+  "updated_at": "20261127T100000Z",
+  "place": 1
+}

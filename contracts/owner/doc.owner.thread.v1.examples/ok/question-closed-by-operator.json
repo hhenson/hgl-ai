@@ -1,0 +1,18 @@
+{
+  "id": "q-feedf00d",
+  "kind": "question",
+  "title": "Asked twice",
+  "priority": "p2",
+  "state": "closed",
+  "seat": "w12",
+  "created_at": "20261210T080000Z",
+  "updated_at": "20261211T080000Z",
+  "question": "Which base?",
+  "closed": {
+    "by": "operator",
+    "reason": "asked again as q-feedf00e",
+    "override": "01JFH3Q8Z5X9K2M4N6P8R0T2V4",
+    "at": "20261211T080000Z"
+  },
+  "place": 12
+}

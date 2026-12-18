@@ -1,0 +1,28 @@
+{
+  "updated_at": "20261218T030000Z",
+  "units": [
+    {
+      "unit": "bridge",
+      "version": "2026.12.5",
+      "commit": "0123456789abcdef0123456789abcdef01234567",
+      "builds": [
+        { "platform": "linux-x86_64", "build": "b-7f3a01" },
+        { "platform": "macos-arm64", "build": "b-7f3a02" }
+      ],
+      "tests": [
+        { "platform": "linux-x86_64", "run": "t-91c001", "verdict": "pass" },
+        { "platform": "macos-arm64", "run": "t-91c002", "verdict": "pass" }
+      ],
+      "state": "proven"
+    },
+    {
+      "unit": "owner",
+      "version": "2026.12.2",
+      "builds": [ { "platform": "linux-x86_64", "build": "b-7f3a10" } ],
+      "tests": [ { "platform": "linux-x86_64", "run": "t-91c010", "verdict": "pending" } ],
+      "state": "waiting",
+      "missing": ["release tests on linux-x86_64"]
+    }
+  ],
+  "rehearsal": { "run": "t-91c100", "deploy_build": "b-7f3a20", "verdict": "pass", "at": "20261218T020000Z" }
+}

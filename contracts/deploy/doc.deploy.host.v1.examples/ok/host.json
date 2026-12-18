@@ -1,0 +1,24 @@
+{
+  "host": "host-a",
+  "platform": "linux-x86_64",
+  "boot": "3c1f0e2a-9b7d-4c55-8e21-6d4a0b9f1c22",
+  "updated_at": "20261218T031000Z",
+  "units": [
+    {
+      "unit": "bridge",
+      "version": "2026.12.5",
+      "build": "b-7f3a01",
+      "prior": { "version": "2026.12.4", "build": "b-6e2901" },
+      "state": "idle",
+      "since": "20261218T031000Z"
+    },
+    {
+      "unit": "builder",
+      "version": "2026.12.3",
+      "build": "b-6e2950",
+      "without": ["clippy"],
+      "state": "idle",
+      "failed": [ { "version": "2026.12.4", "build": "b-7f3a05", "reason": "health: hub check failed" } ]
+    }
+  ]
+}

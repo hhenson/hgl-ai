@@ -1,0 +1,9 @@
+# The deploy unit on the hub: the service and its agent on each host, under one
+# identity. It publishes evt.deploy.> and writes doc.deploy.>.
+unit = "deploy"
+identity = "deploy"
+
+[requests]
+roll = ["deploy", "console", "slack", "operator"]
+health = ["deploy", "operator"]
+override = ["operator"]

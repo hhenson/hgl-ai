@@ -1,0 +1,28 @@
+{
+  "description": "cmd.cli.run: how `hgl-ai <group> ...` finds and runs the program of the unit that owns the group. An example is one run: the arguments typed after `hgl-ai`, the unit and program found, the arguments the program is given, its exit code, and with `--json` the front's own result where the front fails. The front reads `units/*/unit.toml` under its install root (the parent of the directory that holds `hgl-ai`; `HGL_AI_ROOT` names another) and takes the unit whose `commands` line names the group. It runs `units/<unit>/bin/hgl-ai-<unit>` with every argument unchanged, the group first, with the same standard input, output and error, and exits with the program's exit code. It parses no flag of its own. The shared flags, which every unit's program takes and means the same by: `--json` (machine output on standard output), `--help`, and the flags of `override` (cmd.cli.override). A group that no installed unit names, or that two name, is refused with exit 1 and no program is run. From v2's front (crates/hgl-ai/src/main.rs), which links every group into one program.",
+  "type": "object",
+  "required": ["args", "exit"],
+  "properties": {
+    "args": { "description": "The arguments after `hgl-ai`; the first is the group.", "type": "array", "items": { "type": "string" } },
+    "group": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+    "unit": { "description": "The unit whose `unit.toml` names the group.", "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+    "program": { "description": "The program run, relative to the install root.", "type": "string", "pattern": "^units/[a-z][a-z0-9-]*/bin/hgl-ai-[a-z][a-z0-9-]*$" },
+    "argv": { "description": "The arguments the program is given: `args`, unchanged.", "type": "array", "items": { "type": "string" } },
+    "exit": {
+      "description": "The shared exit codes: 0 done, 1 failed, 3 a gate is not met, 10 the hub cannot be reached. A usage error is 1.",
+      "type": "integer",
+      "enum": [0, 1, 3, 10]
+    },
+    "result": {
+      "description": "With `--json`, where the front itself fails: on standard output.",
+      "type": "object",
+      "required": ["error"],
+      "properties": {
+        "error": { "type": "string", "enum": ["no group", "unknown group", "group of two units", "no program"] },
+        "group": { "type": "string" },
+        "units": { "description": "For a group of two units: both.", "type": "array", "items": { "type": "string" } },
+        "message": { "type": "string" }
+      }
+    }
+  }
+}

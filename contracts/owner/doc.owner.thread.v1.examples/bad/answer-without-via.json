@@ -1,0 +1,11 @@
+{
+  "id": "q-0123abcd",
+  "kind": "question",
+  "title": "An answer that does not say how it came",
+  "state": "answered",
+  "seat": "controller",
+  "created_at": "20261127T100000Z",
+  "updated_at": "20261127T110000Z",
+  "answer": { "choice": "reject", "user": "github:owner-login", "at": "20261127T110000Z" },
+  "place": 2
+}

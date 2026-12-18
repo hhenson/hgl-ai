@@ -1,0 +1,10 @@
+{
+  "env": {
+    "id": "01JFH7000000000000000000D1",
+    "kind": "evt.deploy.rolled",
+    "v": 1,
+    "time": "20261218T031000Z",
+    "sender": "deploy"
+  },
+  "body": { "host": "host-a", "unit": "bridge", "version": "2026.12.5", "build": "b-7f3a01", "platform": "linux-x86_64", "prior": { "version": "2026.12.4", "build": "b-6e2901" }, "boot": "3c1f0e2a-9b7d-4c55-8e21-6d4a0b9f1c22", "checks": [ { "name": "hub", "ok": true } ], "request": "01JFH6F00000000000000000R1" }
+}

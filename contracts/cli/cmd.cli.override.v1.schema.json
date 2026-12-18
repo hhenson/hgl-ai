@@ -1,0 +1,49 @@
+{
+  "description": "cmd.cli.override: the one command shape of a way out, the same in every group. `hgl-ai <group> override` alone lists the unit's ways (exit 0). `hgl-ai <group> override WAY ITEM --reason R [--thread ID] [--id ID] [--json]` sends req.<unit>.override under the operator's identity and waits until the request's `until` for the reply. A way's own options (such as deploy's `--build`, or `--at REVISION`) follow it, as the unit's override.<unit> contract has them. `--id ID` asks again under the id of an earlier request, and the unit answers what was done. Exit: 0 done; 1 refused, or no reply came and the outcome is not known; 10 the hub cannot be reached, and the outcome is not known. Where the outcome is not known the command says so and prints the id to ask again with.",
+  "type": "object",
+  "required": ["args", "exit"],
+  "properties": {
+    "args": { "type": "array", "items": { "type": "string" } },
+    "exit": { "type": "integer", "enum": [0, 1, 10] },
+    "result": {
+      "description": "With `--json`, on standard output.",
+      "type": "object",
+      "oneOf": [
+        {
+          "description": "The ways of the unit.",
+          "required": ["unit", "ways"],
+          "properties": {
+            "ways": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["way", "kind", "item"],
+                "properties": {
+                  "way": { "type": "string" },
+                  "kind": { "type": "string", "enum": ["override", "rewrite", "bypass"] },
+                  "item": { "description": "What ITEM names.", "type": "string" },
+                  "options": { "type": "array", "items": { "type": "string" } }
+                }
+              }
+            }
+          }
+        },
+        {
+          "description": "The outcome of one request.",
+          "required": ["id", "unit", "way", "item", "outcome"],
+          "properties": {
+            "outcome": { "type": "string", "enum": ["done", "refused", "unknown"] }
+          }
+        }
+      ],
+      "properties": {
+        "unit": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+        "id": { "description": "The request's id: ask again with `--id`.", "type": "string", "minLength": 1 },
+        "way": { "type": "string" },
+        "item": { "type": "string" },
+        "reason": { "description": "Refused: the unit's reason.", "type": "string" },
+        "record": { "description": "Done or refused: the id of the evt.<unit>.override record.", "type": "string" }
+      }
+    }
+  }
+}

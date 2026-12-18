@@ -1,0 +1,23 @@
+{
+  "description": "evt.deploy.rolled: a version of a unit was installed on a host and its health passed. From v2's install order and DeployRecord (crates/proto/src/host.rs).",
+  "type": "object",
+  "required": ["host", "unit", "version", "build", "platform"],
+  "properties": {
+    "host": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,63}$" },
+    "unit": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+    "version": { "type": "string", "minLength": 1 },
+    "build": { "description": "The build whose artifact was installed.", "type": "string", "minLength": 1 },
+    "platform": { "type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$" },
+    "without": { "description": "Steps the artifact was made without; absent for a complete artifact.", "type": "array", "items": { "type": "string" } },
+    "prior": {
+      "description": "What was installed before, kept for roll-back.",
+      "type": "object",
+      "required": ["version", "build"],
+      "properties": { "version": { "type": "string" }, "build": { "type": "string" } }
+    },
+    "boot": { "description": "The boot the unit's up was in.", "type": "string" },
+    "checks": { "description": "The health checks of the unit, as its reply to req.<unit>.health gave them.", "type": "array", "items": { "type": "object", "required": ["name", "ok"], "properties": { "name": { "type": "string" }, "ok": { "type": "boolean" }, "detail": { "type": "string" } } } },
+    "request": { "description": "The id of the req.deploy.roll it answers.", "type": "string" },
+    "override": { "description": "The id of the override (way roll) it was rolled under, where one.", "type": "string" }
+  }
+}

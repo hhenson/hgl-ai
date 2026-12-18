@@ -1,0 +1,5 @@
+{
+  "version": { "scheme": "year.month.count", "tag": "{version}" },
+  "platform": [ { "name": "linux-x86_64", "target": "x86_64-unknown-linux-musl", "units": ["cli"] } ],
+  "package": [ { "name": "assets", "kind": "github-release" } ]
+}

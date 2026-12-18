@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "01JFH4B0000000000000000001",
+    "kind": "evt.owner.said",
+    "v": 1,
+    "time": "20261201T090000Z",
+    "sender": "owner"
+  },
+  "body": {
+    "thread": "c-89ab4567",
+    "said": "start",
+    "title": "The release cadence",
+    "body": "Can we release weekly?",
+    "seat": "controller",
+    "user": "slack:U0123",
+    "via": "slack"
+  }
+}

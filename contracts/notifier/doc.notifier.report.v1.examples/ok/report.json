@@ -1,0 +1,14 @@
+{
+  "at": "20261218T090000Z",
+  "tick": "01JFH6000000000000000000T1",
+  "since": 5000,
+  "through": 5230,
+  "body": "## Since the last report\n\n2 landed, 1 open question, 1 override.",
+  "questions": [ { "id": "q-0badc0de", "title": "Pick the base", "priority": "p2" } ],
+  "decisions": [ { "thread": "q-0123abcd", "preview": "accept a: The first" } ],
+  "landed": [ { "repo": "hgl-ai", "pr": 2390, "head": "0123456789abcdef0123456789abcdef01234567" } ],
+  "overrides": [ { "unit": "lander", "way": "merge", "count": 1, "ids": ["01JFH3Q8Z5X9K2M4N6P8R0T2W1"] } ],
+  "aside": [ { "unit": "watcher", "id": "01JFH4C0000000000000000001", "kind": "evt.bridge.turn" } ],
+  "not_delivered": [],
+  "more": { "questions": 0, "decisions": 0, "landed": 0 }
+}

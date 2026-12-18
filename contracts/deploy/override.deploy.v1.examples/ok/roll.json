@@ -1,0 +1,11 @@
+{
+  "env": {
+    "id": "01JFH3Q8Z5X9K2M4N6P8R0T2X2",
+    "kind": "req.deploy.override",
+    "v": 1,
+    "time": "20261218T031000Z",
+    "sender": "operator",
+    "until": "20261218T031500Z"
+  },
+  "body": { "way": "roll", "item": "owner@2026.12.2", "reason": "no order allows two units that need each other" }
+}

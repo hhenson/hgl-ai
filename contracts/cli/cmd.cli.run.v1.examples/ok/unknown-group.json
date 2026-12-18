@@ -1,0 +1,6 @@
+{
+  "args": ["frobnicate", "--json"],
+  "group": "frobnicate",
+  "exit": 1,
+  "result": { "error": "unknown group", "group": "frobnicate", "message": "no installed unit names the group frobnicate; `hgl-ai help` lists them" }
+}

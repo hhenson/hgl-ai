@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "01JFH4A0000000000000000001",
+    "kind": "evt.owner.answer",
+    "v": 1,
+    "time": "20261127T110000Z",
+    "sender": "owner",
+    "about": { "repo": "hgl-compiler", "issue": 980 }
+  },
+  "body": {
+    "thread": "q-0123abcd",
+    "choice": "accept",
+    "option": "a",
+    "line": "The first",
+    "note": "keep it simple",
+    "user": "github:owner-login",
+    "handle": "HPH",
+    "via": "console",
+    "request": "01JFH49ZZZZZZZZZZZZZZZZZZ1"
+  }
+}

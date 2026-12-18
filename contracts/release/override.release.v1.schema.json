@@ -1,0 +1,15 @@
+{
+  "description": "override.release: the ways of req.release.override, the body of the request. `publish COMMIT` (override a constraint): that commit of `main` is published though an integration step is missing or fails; the record names each one. Only at the owner's tag, which no way out stands in for. `skip` and `unskip` are the kit's. Command: `hgl-ai release override publish COMMIT --reason R [--thread ID] [--id ID]`.",
+  "type": "object",
+  "required": ["way", "item", "reason"],
+  "properties": {
+    "way": { "type": "string", "enum": ["publish", "skip", "unskip"] },
+    "item": { "description": "publish: the commit, 40 hex digits. skip, unskip: the id of a message.", "type": "string", "minLength": 1 },
+    "reason": { "type": "string", "minLength": 1 },
+    "thread": { "description": "The thread of the owner's direction, where there is one.", "type": "string", "pattern": "^[qc]-[0-9a-f]{8}$" }
+  },
+  "oneOf": [
+    { "properties": { "way": { "const": "publish" }, "item": { "pattern": "^[0-9a-f]{40}$" } } },
+    { "properties": { "way": { "enum": ["skip", "unskip"] } } }
+  ]
+}
