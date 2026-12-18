@@ -2,7 +2,7 @@
 
 **Status: proposed, for the owner's review.** The architecture is not agreed. On
 2026-12-18 the owner decided the five choices that the proposal put; they are
-[below](#decided-by-the-owner). The same day the owner agreed eight readings of the points
+[below](#decided-by-the-owner). The same day the owner agreed twelve readings of the points
 that the owner had added, and one tree for each task on a host; they are under
 [Added by the owner](#added-by-the-owner). Migration is not planned here: it follows the owner's
 agreement of the architecture. Tracking issue: hgl-ai#2362.
@@ -123,9 +123,10 @@ On 2026-12-18 the owner added four points to the proposal. The words are on hgl-
 | 3 | Debugging and testing are skills. Debugging is a seat over a debug tree, and testing by a seat is probably the same. | The [roles](3-contracts.md#roles) card. Workflows [9](4-workflows.md#9-a-custom-test) and [10](4-workflows.md#10-a-debug). |
 | 4 | As for the landing, each component's data needs corrective tooling for what would stall the work: a way out that overrides a constraint, rewrites an envelope or bypasses a control. These belong to the operator, under the owner's direction. | [The way out](3-contracts.md#the-way-out) and the **Way out** row of each card. [Workflow 11](4-workflows.md#11-a-way-out). Rule V12. |
 
-Where the words left room, v3 reads them as follows. The owner agreed readings 1 to 8 on
-2026-12-18. They had been put as a to h, and the owner said: "a-h look good". Readings 9
-to 12 are for the owner to confirm. The architecture as a whole stays proposed.
+Where the words left room, v3 reads them as follows. The owner agreed all twelve on
+2026-12-18. They had been put as a to l. Of readings 1 to 8 the owner said: "a-h look
+good". Then, with readings 9 to 12 added: "accept a-l". The architecture as a whole stays
+proposed until the owner agrees it.
 
 Agreed by the owner:
 
@@ -148,9 +149,6 @@ Agreed by the owner:
    only in a copy of the tree, and the builder compiles it, as for every role. A fix
    reaches the branch through the implementor, as `design/` has it.
 8. **The rehearsal is release testing,** so the tester runs it.
-
-For the owner to confirm:
-
 9. **"Each component's data-set"** is every unit that owns a record or a control which
    can hold work back. Each has ways of its own, all in one shape. A unit that holds
    nothing has none.
@@ -162,13 +160,14 @@ For the owner to confirm:
     the owner.
 11. **"Under the direction of the user"** is not checked by a tool. Only the operator's
     identity can send a way out, each use is recorded with its reason and reaches the
-    owner, and the record names the thread where the direction is on one. The console and
+    owner, and the record names the thread where the direction is on one. No thread with
+    the owner is needed for each use. The console and
     Slack do not send one. The root-owned landing settings stay out of reach, and so does
     all that needs the owner's sudo.
 12. **A way out can also set aside the proof before a roll,** and at the owner's tag the
     proof before a release. So reading 3 holds for what the rules move, and
     `hgl-ai deploy override roll` is its stated exception, a second step with its own
-    record.
+    record. The owner agreed the exception with this reading.
 
 **One tree for each task on a host** is agreed by the owner as well, 2026-12-18: "One per
 host makes sense, that was really what I was getting at. When we move to a kubernetes env,
