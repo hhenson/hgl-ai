@@ -1,38 +1,61 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "type": "object",
-  "description": "evt.forge.review: v2's ForgeFact review variant. The envelope's about carries v2's Event repo, pr and commit: repo always, pr and head (v2's commit) always.",
-  "properties": {
-    "kind": {
-      "const": "review"
+  "description": "evt.forge.review: v2's ForgeFact review variant, and an added review-threads fact, internally tagged by `kind`. The envelope's about carries v2's Event repo, pr and commit: repo always, pr and head (v2's commit) always. The count of blocking threads in force for a pull request and head is the one in the latest review or review-threads fact for them, in the hub's order (forge events arrive in order for each pull request, the card). Until one for a head has arrived, a reader has no count for that head and holds it as not known.",
+  "oneOf": [
+    {
+      "type": "object",
+      "description": "A review was submitted: v2's ForgeFact::Review.",
+      "properties": {
+        "kind": {
+          "const": "review"
+        },
+        "review": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The review's id on the forge."
+        },
+        "verdict": {
+          "type": "string",
+          "enum": [
+            "approved",
+            "changes-requested",
+            "commented"
+          ],
+          "description": "v2's ReviewVerdict."
+        },
+        "owner": {
+          "type": "boolean",
+          "description": "Added (the lander reads the owner's approval): whether the owner wrote the review."
+        },
+        "blocking": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Added (the lander reads a blocking thread): threads that block the change and are open after this review, at about.head, as v2's blocking_threads counts them (crates/gh/src/gate.rs:1952). A later review or review-threads fact for the same pull request and head replaces it."
+        }
+      },
+      "required": [
+        "kind",
+        "review",
+        "verdict"
+      ]
     },
-    "review": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "The review's id on the forge."
-    },
-    "verdict": {
-      "type": "string",
-      "enum": [
-        "approved",
-        "changes-requested",
-        "commented"
-      ],
-      "description": "v2's ReviewVerdict."
-    },
-    "owner": {
-      "type": "boolean",
-      "description": "Added (the lander reads the owner's approval): whether the owner wrote the review."
-    },
-    "blocking": {
-      "type": "integer",
-      "minimum": 0,
-      "description": "Added (the lander reads a blocking thread): threads that block the change and are open after this review."
+    {
+      "type": "object",
+      "description": "Added (the card: the lander reads a blocking thread; v2 has no event, its gate reads the threads before it merges, blocking_threads, crates/gh/src/gate.rs:1952): the blocking threads changed with no new review, as a thread opened, was reopened or was resolved. The adaptor publishes one for each new head too, since the review bot's threads count by head.",
+      "properties": {
+        "kind": {
+          "const": "review-threads"
+        },
+        "blocking": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The threads that block the change and are open after the change, at about.head, as v2's blocking_threads counts them: unresolved threads of other authors, and the review bot's unresolved P0 and P1 threads at that head (unresolved_threads, crates/gh/src/gate.rs:1930). It replaces the count of any earlier review or review-threads fact for the same pull request and head."
+        }
+      },
+      "required": [
+        "kind",
+        "blocking"
+      ]
     }
-  },
-  "required": [
-    "kind",
-    "review",
-    "verdict"
   ]
 }

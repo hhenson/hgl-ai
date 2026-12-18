@@ -296,6 +296,56 @@
     "free_measured": {
       "type": "boolean"
     },
+    "trees": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "One tree, by v2 TreeRecord's names (crates/proto/src/records.rs), as evt.bridge.host has it (#2386); its `path` is left out: it is for that host's use only.",
+        "properties": {
+          "seat": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          },
+          "task": {
+            "type": "object",
+            "description": "v2's TaskKey.",
+            "properties": {
+              "repo": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+                "description": "A repository name: v2's check_repo."
+              },
+              "issue": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "An issue or pull request number."
+              }
+            },
+            "required": [
+              "repo",
+              "issue"
+            ]
+          },
+          "review": {
+            "type": "boolean",
+            "description": "v2's review: true for a reviewer's detached tree."
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "v2's TreeRecord.size_bytes, as the listing measures it."
+          }
+        },
+        "required": [
+          "seat",
+          "task",
+          "review",
+          "size_bytes"
+        ]
+      },
+      "description": "Added (#2391: state folds the tree sizes of evt.bridge.host into this document; #2399 reads them for the largest trees and the budget): the trees of the last evt.bridge.host folded, with their sizes."
+    },
     "updated_at": {
       "type": "string",
       "pattern": "^[0-9]{8}T[0-9]{6}Z$",
@@ -354,7 +404,7 @@
         "boot": {
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-          "description": "The host's boot, as up.v1 has it: when the host last started, UTC."
+          "description": "The host's boot, as up.v1 has it: when the host last started, UTC. Required, as evt.bridge.drain requires it (#2386): a reader tells an answer of the current boot from one left over from before a reboot."
         },
         "outcome": {
           "type": "string",
@@ -366,6 +416,7 @@
       },
       "required": [
         "hold",
+        "boot",
         "outcome"
       ]
     },

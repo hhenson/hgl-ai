@@ -1,21 +1,32 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "evt.lander.landed: v2's merged event, EventMerge with MergeFact (crates/proto/src/events.rs). v2's Event repo, pr, commit (the head that landed) and task are the envelope's about. The id is v2's: merged- and SHA-256 of repo, pr and merge commit.",
+  "description": "evt.lander.landed: v2's merged event, EventMerge with MergeFact (crates/proto/src/events.rs). v2's Event repo, pr, commit (the head that landed) and task are the envelope's about. The id is v2's: merged- and SHA-256 of repo, pr and merge commit. Added: merge.previous_main, units, mark and override; one branch of oneOf for each mark.",
   "properties": {
     "merge": {
       "type": "object",
-      "description": "v2's EventMerge; both are nonzero commits. Required: v2's Option is for events stored before the field existed, and v3's hub holds none.",
+      "description": "v2's EventMerge, with previous_main added. Required: v2's Option is for events stored before the field existed, and v3's hub holds none.",
       "properties": {
         "merge_commit": {
           "type": "string",
-          "pattern": "^[0-9a-f]{40}$",
-          "description": "A full 40-character commit."
+          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+          "minLength": 40,
+          "maxLength": 40,
+          "description": "A full 40-character commit, not all zeros (v2's check_merge_sha, crates/proto/src/events.rs:246)."
         },
         "resulting_main": {
           "type": "string",
-          "pattern": "^[0-9a-f]{40}$",
-          "description": "A full 40-character commit."
+          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+          "minLength": 40,
+          "maxLength": 40,
+          "description": "A full 40-character commit, not all zeros (v2's check_merge_sha, crates/proto/src/events.rs:246)."
+        },
+        "previous_main": {
+          "type": "string",
+          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+          "minLength": 40,
+          "maxLength": 40,
+          "description": "Added (workflow 5: the landed fact names main before and after; v2 has no field): the main that the head was merged onto, which the gate proved. Required for a landing by the rules or an override; for the owner's hand where the lander knows it, since evt.forge.pr names no previous main. A full 40-character commit, not all zeros, as check_merge_sha has the other two."
         }
       },
       "required": [
@@ -60,7 +71,7 @@
     },
     "override": {
       "type": "object",
-      "description": "Added (the card): for mark override.",
+      "description": "Added (the card): for mark override, and required with it.",
       "properties": {
         "request": {
           "type": "string",
@@ -139,5 +150,48 @@
   "required": [
     "merge",
     "units"
+  ],
+  "oneOf": [
+    {
+      "description": "By the landing rules: mark rules or absent.",
+      "properties": {
+        "mark": {
+          "const": "rules"
+        },
+        "merge": {
+          "required": [
+            "previous_main"
+          ]
+        }
+      }
+    },
+    {
+      "description": "By an override: the record of who asked, why and what did not hold.",
+      "properties": {
+        "mark": {
+          "const": "override"
+        },
+        "merge": {
+          "required": [
+            "previous_main"
+          ]
+        }
+      },
+      "required": [
+        "mark",
+        "override"
+      ]
+    },
+    {
+      "description": "By the owner's own hand.",
+      "properties": {
+        "mark": {
+          "const": "owner"
+        }
+      },
+      "required": [
+        "mark"
+      ]
+    }
   ]
 }

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.state.task.<repo>.<n>: one task. v2 keeps every task in one text table, state key tasks (crates/gh/src/tasks.rs NotesIndex, render); this is one row of it, with its trees, folded from events.",
+  "description": "doc.state.task.<repo>.<n>: one task. v2 keeps every task in one text table, state key tasks (crates/gh/src/tasks.rs NotesIndex, render); this is one row of it, with its trees, folded from events. Added: its row of the claimable queue, its open work and its closing (queue, pending, closed_at), which v2 keeps in the backlog and caps keys (#2391).",
   "properties": {
     "repo": {
       "type": "string",
@@ -40,9 +40,17 @@
             "note",
             "build",
             "tick",
-            "unknown"
+            "unknown",
+            "signoff",
+            "pin",
+            "debug",
+            "write-tests",
+            "moved",
+            "report",
+            "said",
+            "test"
           ],
-          "description": "v2's note Kind."
+          "description": "v2's note Kind, and added (F25; the coordinator card's Owns; #2386's note.* contracts) the v3 note kinds v2 lacks: signoff, pin, debug, write-tests, moved, report, said, test."
         },
         "sender": {
           "type": "string",
@@ -97,9 +105,17 @@
               "note",
               "build",
               "tick",
-              "unknown"
+              "unknown",
+              "signoff",
+              "pin",
+              "debug",
+              "write-tests",
+              "moved",
+              "report",
+              "said",
+              "test"
             ],
-            "description": "v2's note Kind."
+            "description": "v2's note Kind, and added (F25; the coordinator card's Owns; #2386's note.* contracts) the v3 note kinds v2 lacks: signoff, pin, debug, write-tests, moved, report, said, test."
           },
           "sender": {
             "type": "string",
@@ -179,9 +195,17 @@
                   "note",
                   "build",
                   "tick",
-                  "unknown"
+                  "unknown",
+                  "signoff",
+                  "pin",
+                  "debug",
+                  "write-tests",
+                  "moved",
+                  "report",
+                  "said",
+                  "test"
                 ],
-                "description": "v2's note Kind."
+                "description": "v2's note Kind, and added (F25; the coordinator card's Owns; #2386's note.* contracts) the v3 note kinds v2 lacks: signoff, pin, debug, write-tests, moved, report, said, test."
               },
               "sender": {
                 "type": "string",
@@ -216,6 +240,65 @@
         ]
       },
       "description": "v2's tree rows for the task."
+    },
+    "queue": {
+      "type": "object",
+      "description": "Added (#2391: the backlog fold, the queue of tasks that can be claimed, moves to state; workflow 1: an issue labelled ready reaches the coordinator through this document): v2's QueueRow (crates/forge/src/forge/backlog.rs) of this task. Present while the task can be claimed: open, with the repository's priority or ready label and none of claimed, blocked, needs-owner or PR-ready (v2's Backlog, crates/gh/src/backlog.rs); absent otherwise. A note does not change it. Left out: repo and number (the document's), created and title (no event that state folds carries them).",
+      "properties": {
+        "priority": {
+          "type": "boolean",
+          "description": "v2's QueueRow.priority: the repository's priority label is present; false, its ready label."
+        }
+      },
+      "required": [
+        "priority"
+      ]
+    },
+    "pending": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "v2's Assignment (crates/proto/src/capacity.rs). Left out: task (the document's), stream (v2's notes generation: the hub has one stream).",
+        "properties": {
+          "seat": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          },
+          "seq": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The place of the assign or sendback note."
+          },
+          "class": {
+            "type": "string",
+            "enum": [
+              "simple",
+              "standard",
+              "complex"
+            ],
+            "description": "v2's TaskClass (crates/proto/src/kinds.rs), as the note set it."
+          },
+          "branch": {
+            "type": "string",
+            "description": "v2's branch: the head branch the note names."
+          },
+          "in_flight": {
+            "type": "boolean",
+            "description": "v2's in_flight: a note not yet admitted at its seat; absent, false."
+          }
+        },
+        "required": [
+          "seat",
+          "seq"
+        ]
+      },
+      "description": "Added (#2391: the open work of each repository is folded here; the coordinator card: a cap counts the open work in the picture): v2's Snapshot.pending (crates/proto/src/capacity.rs) rows of this task, each assign or sendback to a seat that no end or closed note has ended yet (fold, crates/gh/src/routing/cap.rs). With `trees`, the task's open work, which a cap counts. A later note of another kind does not change it."
+    },
+    "closed_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+      "description": "Added (#2391: the backlog's open and closed issues move to state): the closed_at of the evt.forge.issue issue-closed folded, the forge's own time as that event has it. Absent while the task is open. A note does not change it."
     },
     "waits": {
       "type": "object",

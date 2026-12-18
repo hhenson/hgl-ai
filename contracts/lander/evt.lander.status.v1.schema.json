@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "evt.lander.status: where one land ask stands. v2's land check Report (crates/gh/src/land/check.rs), which v2 prints as the JSON output of `land check` and never publishes (kind gate has no publisher).",
+  "description": "evt.lander.status: where one land ask stands. v2's land check Report (crates/gh/src/land/check.rs), which v2 prints as the JSON output of `land check` and never publishes (kind gate has no publisher). Added: request and units.",
   "properties": {
     "repo": {
       "type": "string",
@@ -126,6 +126,11 @@
         ]
       },
       "description": "Added (the card): each unit the change touches, with its gate's platforms."
+    },
+    "request": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "Added (the ask's correlation; workflow 5 publishes a status for each req.lander.land and each req.lander.override merge): the id of the request whose standing this is."
     }
   },
   "required": [
@@ -136,6 +141,7 @@
     "outcome",
     "summary",
     "ready_too",
-    "lines"
+    "lines",
+    "request"
   ]
 }

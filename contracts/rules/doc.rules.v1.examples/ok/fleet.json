@@ -236,7 +236,9 @@
     "shutdown_requeues": "1h",
     "ready_stalled": "15m",
     "nightly": "1d",
-    "min_free_gb": 200
+    "min_free_gb": 200,
+    "scheduler_stale": "2m",
+    "target_budget_gb": 50
   },
   "urgent": [
     {

@@ -69,7 +69,8 @@
               "asked_at",
               "age_seconds",
               "overdue",
-              "revision"
+              "revision",
+              "request"
             ]
           },
           "description": "v2's `land pending --json`: an array, [] when there are none."
@@ -96,12 +97,39 @@
         1,
         10
       ],
-      "description": "0 done, 1 failed, 10 the hub cannot be reached."
+      "description": "0 done, 1 failed, 10 the hub cannot be reached. oneOf binds each to its result: 0 with the list, 1 and 10 with the error."
     }
   },
   "required": [
     "args",
     "result",
     "exit"
+  ],
+  "oneOf": [
+    {
+      "description": "Done: the list.",
+      "properties": {
+        "result": {
+          "type": "array"
+        },
+        "exit": {
+          "const": 0
+        }
+      }
+    },
+    {
+      "description": "Failed, or the hub cannot be reached: the error.",
+      "properties": {
+        "result": {
+          "type": "object"
+        },
+        "exit": {
+          "enum": [
+            1,
+            10
+          ]
+        }
+      }
+    }
   ]
 }

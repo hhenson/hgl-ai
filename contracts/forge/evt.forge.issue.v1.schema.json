@@ -113,14 +113,15 @@
           "items": {
             "type": "string"
           },
-          "description": "Added (the card: the risk tier is read from the labels): the same labels by name, in the order of `labels`."
+          "description": "Added (the card: the risk tier is read from the labels): the same labels by name, in the order of `labels`. Required, and empty where every label was removed."
         }
       },
       "required": [
         "kind",
         "number",
         "updated_at",
-        "labels"
+        "labels",
+        "names"
       ]
     }
   ]

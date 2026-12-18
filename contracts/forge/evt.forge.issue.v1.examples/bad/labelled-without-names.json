@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "issue-5d1c0a9e8b7f6a5d4c3b2a19",
+    "kind": "evt.forge.issue",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "forge",
+    "about": {
+      "repo": "hgl-ai"
+    }
+  },
+  "body": {
+    "kind": "issue-labelled",
+    "number": 2385,
+    "updated_at": "2026-12-18T16:30:00Z",
+    "labels": [
+      11,
+      14,
+      27,
+      31
+    ]
+  }
+}

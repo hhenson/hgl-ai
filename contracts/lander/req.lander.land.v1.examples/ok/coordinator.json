@@ -14,9 +14,6 @@
     "reply": "_INBOX.coordinator.land-2410-1"
   },
   "body": {
-    "repo": "hgl-ai",
-    "pr": 2410,
-    "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
     "builds": [
       "20261218-164830-8a0f32"
     ]

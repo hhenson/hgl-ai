@@ -11,8 +11,30 @@
       "description": "After `hgl-ai`: coordinator why TASK [--json]; TASK is REPO#N."
     },
     "result": {
-      "oneOf": [
-        {
+      "description": "The JSON result where exit is 0, and the error where it is not (the branches below bind them)."
+    },
+    "exit": {
+      "enum": [
+        0,
+        1,
+        10
+      ],
+      "description": "0 done, 1 failed (no such task), 10 the hub cannot be reached."
+    }
+  },
+  "required": [
+    "args",
+    "result",
+    "exit"
+  ],
+  "oneOf": [
+    {
+      "description": "Done: exit 0, with the result.",
+      "properties": {
+        "exit": {
+          "const": 0
+        },
+        "result": {
           "type": "object",
           "properties": {
             "task": {
@@ -343,8 +365,19 @@
             "decisions",
             "blocked"
           ]
+        }
+      }
+    },
+    {
+      "description": "Not done: exit 1 (no such task) or 10 (the hub cannot be reached), with the error, as contracts/README.md has a command's exit code.",
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            10
+          ]
         },
-        {
+        "result": {
           "type": "object",
           "description": "The result where the exit code is not 0.",
           "properties": {
@@ -356,21 +389,7 @@
             "error"
           ]
         }
-      ],
-      "description": "The JSON result, or the error."
-    },
-    "exit": {
-      "enum": [
-        0,
-        1,
-        10
-      ],
-      "description": "0 done, 1 failed (no such task), 10 the hub cannot be reached."
+      }
     }
-  },
-  "required": [
-    "args",
-    "result",
-    "exit"
   ]
 }

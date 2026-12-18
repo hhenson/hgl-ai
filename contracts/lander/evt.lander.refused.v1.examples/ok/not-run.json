@@ -18,6 +18,8 @@
     "retry": true,
     "missing_platforms": [
       "macos"
-    ]
+    ],
+    "main": "2e1f00112233445566778899aabbccddeeff0011",
+    "request": "land-2410-2"
   }
 }

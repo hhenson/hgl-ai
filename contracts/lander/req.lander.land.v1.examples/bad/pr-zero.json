@@ -7,16 +7,13 @@
     "sender": "coordinator",
     "about": {
       "repo": "hgl-ai",
-      "pr": 2410,
+      "pr": 0,
       "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
     },
     "until": "20261218T170500Z",
     "reply": "_INBOX.coordinator.land-2410-1"
   },
   "body": {
-    "repo": "hgl-ai",
-    "pr": 0,
-    "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
     "builds": [
       "20261218-164830-8a0f32"
     ]

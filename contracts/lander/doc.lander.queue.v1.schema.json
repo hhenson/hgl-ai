@@ -53,7 +53,8 @@
           "pr",
           "head",
           "asked_at",
-          "revision"
+          "revision",
+          "request"
         ]
       },
       "description": "v2's PendingLandAsk entries, sorted by (asked_at, repo, pr) as fold sorts them."

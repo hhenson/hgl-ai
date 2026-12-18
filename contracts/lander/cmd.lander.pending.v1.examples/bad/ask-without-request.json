@@ -1,0 +1,30 @@
+{
+  "args": [
+    "land",
+    "pending",
+    "--json"
+  ],
+  "result": [
+    {
+      "repo": "hgl-ai",
+      "pr": 2410,
+      "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+      "asked_at": "20261218T200000Z",
+      "age_seconds": 2400,
+      "overdue": true,
+      "revision": 3,
+      "request": "land-2410-1",
+      "under_way": true
+    },
+    {
+      "repo": "hgl-ai",
+      "pr": 2376,
+      "head": "2e1f00112233445566778899aabbccddeeff0011",
+      "asked_at": "20261218T200500Z",
+      "age_seconds": 2100,
+      "overdue": true,
+      "revision": 1
+    }
+  ],
+  "exit": 0
+}

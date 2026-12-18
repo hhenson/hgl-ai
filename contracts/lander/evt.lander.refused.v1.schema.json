@@ -20,18 +20,13 @@
     "kind": {
       "type": "string",
       "enum": [
-        "MERGED",
-        "PARTIAL",
-        "UPDATED",
         "WAIT",
         "BLOCKED",
         "BEHIND",
         "CONFLICT",
-        "HOLD",
-        "WOULD-MERGE",
-        "WOULD-UPDATE"
+        "HOLD"
       ],
-      "description": "v2's Kind word, which ends the line."
+      "description": "v2's Kind word, which ends the line (crates/gh/src/gate.rs Kind::word), limited to the refusals: MERGED, PARTIAL and WOULD-MERGE name a merge (Kind::satisfied, is_landed_kind), and UPDATED and WOULD-UPDATE an update of the author's branch, which the lander never pushes (the card)."
     },
     "line": {
       "type": "string",
@@ -53,18 +48,19 @@
     "main": {
       "type": "string",
       "pattern": "^[0-9a-f]{40}$",
-      "description": "Added: the main the head was gated on."
+      "description": "Added: the main the head was gated on, wherever the lander read it; absent only where main could not be read."
     },
     "request": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,160}$",
-      "description": "Added: the req.lander.land that was refused."
+      "description": "Added (the ask's correlation): the id of the req.lander.land that was refused, so a refusal after a retry names its own ask."
     }
   },
   "required": [
     "failure",
     "kind",
     "line",
-    "retry"
+    "retry",
+    "request"
   ]
 }

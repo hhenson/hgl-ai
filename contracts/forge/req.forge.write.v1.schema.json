@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "req.forge.write: one write that records no event. v2's ForgeWrite methods (crates/forge/src/forge/write.rs) create_issue (NewIssue), post_comment_unless_declined, add_label and remove_label, named by `op`. `key` is v2's NewIssue key, added to the other three (the card: each with a key). The reply carries v2's result: CreatedIssue {number, created} for create_issue, CommentOutcome (posted, with created_at, or declined) for a comment. A label that lowers a change's risk tier is written only at the owner's word.",
+  "description": "req.forge.write: one write that records no event. v2's ForgeWrite methods (crates/forge/src/forge/write.rs) create_issue (NewIssue), post_comment_unless_declined, add_label, remove_label and rename_label, named by `op`. `key` is v2's NewIssue key, added to the other four (the card: each with a key). The reply carries v2's result: CreatedIssue {number, created} for create_issue, CommentOutcome (posted, with created_at, or declined) for a comment. A label that lowers a change's risk tier is written only at the owner's word.",
   "oneOf": [
     {
       "type": "object",
@@ -166,6 +166,42 @@
         "repo",
         "number",
         "label"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's rename_label (crates/forge/src/forge/write.rs:316): renames the label object in the repository, keeping what carries it (the label migration, crates/gh/src/labels.rs:51; #2392).",
+      "properties": {
+        "op": {
+          "const": "rename_label"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker, crates/forge/src/forge/github/write.rs:74)."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "from": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The label's name now. Not empty: v2's label_segment (crates/forge/src/forge/github/write.rs:38), with no length bound (Forgejo's label_name allows 255)."
+        },
+        "to": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Its new name. Not empty: v2's label_name (crates/forge/src/forge/forgejo/write.rs:35), with no length bound (it allows 255)."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "repo",
+        "from",
+        "to"
       ]
     }
   ]

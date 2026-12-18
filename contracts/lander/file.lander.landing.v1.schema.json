@@ -13,7 +13,21 @@
             "description": "v2's RepoGate ([github.gate.<repo>], crates/config/src/github.rs). Every key is optional with v2's default.",
             "properties": {
               "review_receipt": {
-                "type": "boolean"
+                "type": "boolean",
+                "description": "v2's review_receipt (crates/config/src/github.rs:192): require the review receipt. Default true. A tier in tiers overrides it for that tier."
+              },
+              "tiers": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "properties": {
+                    "review_receipt": {
+                      "type": "boolean",
+                      "description": "Whether a landing at this tier needs a clean receipt at this head, as v2's review_receipt."
+                    }
+                  }
+                },
+                "description": "Added (the card, lander Reads and Guarantees: what each risk tier needs; v2 has one review_receipt per repository and exempts only a recorded release bump, needs_receipt in crates/gh/src/gate/policy.rs:515): by risk tier, 1 to 3 as v2's tier labels name them, the review that tier needs. A tier not listed takes review_receipt."
               },
               "reviewer_keys": {
                 "type": "object",
@@ -35,7 +49,15 @@
               },
               "owner_bar": {
                 "type": "boolean",
-                "description": "v2's owner bar: the owner's own approval at the head."
+                "description": "v2's owner_bar (crates/config/src/github.rs:207): require the architect's sign-off (under signoff_paths) and no open owner question. Default false. Which of the card's two bars it asks is bar."
+              },
+              "bar": {
+                "type": "string",
+                "enum": [
+                  "architect",
+                  "owner"
+                ],
+                "description": "Added (the card, lander Guarantees: the owner's bar is one of two): with owner_bar, architect is v2's bar, a sign-off at this head for a seat whose role is architect and a clean receipt at this head; owner is the owner's own approval at this head. Absent is architect, v2's meaning."
               },
               "signoff_paths": {
                 "type": "array",

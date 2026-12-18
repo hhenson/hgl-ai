@@ -1,0 +1,11 @@
+{
+  "args": [
+    "land",
+    "pending",
+    "--json"
+  ],
+  "result": {
+    "error": "the hub cannot be reached"
+  },
+  "exit": 0
+}

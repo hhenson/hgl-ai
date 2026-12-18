@@ -1,23 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "req.lander.land: v2's Land ask line, `Land: REPO#PR head SHA` (parse_land_ask_line, crates/proto/src/note.rs), with its citations. The reply says the ask is queued, or refuses it with the reason.",
+  "description": "req.lander.land: v2's Land ask line, `Land: REPO#PR head SHA` (parse_land_ask_line, crates/proto/src/note.rs), with its citations. The target is the envelope's about, repo, pr and head, all three, and the body does not repeat them (#2382's mapping; the designer's rule 9 on hgl-ai#2385): one place, so routing and the landing name the same change. v2's ask (crates/gh/src/land/queue.rs:97) drops a note whose envelope disagrees with its Land line; with one place there is nothing to disagree, and that check moves to the lander as a refusal, in the reply, of an ask whose about lacks repo, pr or head. The reply says the ask is queued, or refuses it with the reason.",
   "properties": {
-    "repo": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-      "description": "A repository name: v2's check_repo."
-    },
-    "pr": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "An issue or pull request number."
-    },
-    "head": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "A full 40-character commit."
-    },
     "builds": {
       "type": "array",
       "items": {
@@ -33,10 +18,5 @@
       "maxLength": 128,
       "description": "Added: from console, slack or the operator, the owner's word it rests on; 1 to 128, as common's override.v1 has a thread."
     }
-  },
-  "required": [
-    "repo",
-    "pr",
-    "head"
-  ]
+  }
 }

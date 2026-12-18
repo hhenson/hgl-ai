@@ -1,0 +1,88 @@
+{
+  "env": {
+    "id": "lander-status-2410-3",
+    "kind": "evt.lander.status",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "lander",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2410,
+      "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
+    }
+  },
+  "body": {
+    "repo": "hgl-ai",
+    "pr": 2410,
+    "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+    "main": "2e1f00112233445566778899aabbccddeeff0011",
+    "outcome": "ready",
+    "summary": "hgl-ai#2410 at 1f0d3c4b5a69: all hold; land singly",
+    "ready_too": [],
+    "lines": [
+      {
+        "item": 1,
+        "name": "pull request",
+        "status": "holds",
+        "record": "ok"
+      },
+      {
+        "item": 2,
+        "name": "receipt",
+        "status": "holds",
+        "record": "ok"
+      },
+      {
+        "item": 3,
+        "name": "sign-off",
+        "status": "holds",
+        "record": "ok"
+      },
+      {
+        "item": 4,
+        "name": "findings",
+        "status": "holds",
+        "record": "ok"
+      },
+      {
+        "item": 5,
+        "name": "gate",
+        "status": "holds",
+        "record": "on main 2e1f00112233445566778899aabbccddeeff0011: linux pass 20261218-164830-8a0f32; macos pass 20261218-165012-4b7c19"
+      },
+      {
+        "item": 6,
+        "name": "merges",
+        "status": "holds",
+        "record": "ok"
+      },
+      {
+        "item": 7,
+        "name": "holds",
+        "status": "holds",
+        "record": "ok"
+      },
+      {
+        "item": 8,
+        "name": "land ask",
+        "status": "holds",
+        "record": "ok"
+      },
+      {
+        "item": 9,
+        "name": "batch",
+        "status": "holds",
+        "record": "ok"
+      }
+    ],
+    "units": [
+      {
+        "unit": "contracts",
+        "platforms": [
+          "linux",
+          "macos"
+        ]
+      }
+    ]
+  }
+}

@@ -48,7 +48,7 @@
         "item": 5,
         "name": "gate",
         "status": "holds",
-        "record": "linux 20261218-164830-8a0f32 pass"
+        "record": "on main 2e1f00112233445566778899aabbccddeeff0011: linux pass 20261218-164830-8a0f32; macos pass 20261218-165012-4b7c19"
       },
       {
         "item": 6,
@@ -83,6 +83,7 @@
           "macos"
         ]
       }
-    ]
+    ],
+    "request": "land-2410-1"
   }
 }

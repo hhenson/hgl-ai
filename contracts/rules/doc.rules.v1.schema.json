@@ -69,6 +69,31 @@
               "reason",
               "by",
               "at"
+            ],
+            "oneOf": [
+              {
+                "description": "A restart hold (deploy's): it has no end, and stays until it is cleared.",
+                "properties": {
+                  "restart": {
+                    "const": true
+                  },
+                  "until": {
+                    "type": "null",
+                    "description": "No until (the card: a restart hold stays through the reboot until deploy clears it). With the field's string type above, no value passes: until is absent."
+                  }
+                },
+                "required": [
+                  "restart"
+                ]
+              },
+              {
+                "description": "Any other hold: restart is false or absent, and until may be set.",
+                "properties": {
+                  "restart": {
+                    "const": false
+                  }
+                }
+              }
             ]
           },
           "description": "Every hold in force, at most 64."
@@ -404,7 +429,8 @@
                         "properties": {
                           "period": {
                             "type": "integer",
-                            "minimum": 1
+                            "minimum": 10,
+                            "description": "At least v2's MIN_PERIOD, 10 s (ScheduleSpec::check, crates/proto/src/timer/wire.rs:197)."
                           },
                           "offset": {
                             "type": "integer"
@@ -1172,6 +1198,41 @@
           "type": "integer",
           "minimum": 0,
           "description": "v2's [limits] min_free_gb (Limits): decimal GB free under the work root; below it no new tree is made."
+        },
+        "scheduler_stale": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant HB_STALE (crates/proto/src/timer/wire.rs): a scheduler heartbeat older than this is stale (hgl-ai#2399 moves it to doc.rules). v2's value: 2m."
+        },
+        "target_budget_gb": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "v2's [limits] target_budget_gb (Limits, default 50): decimal GB a task tree's build directory may use before disk alerts name it (hgl-ai#2399: the budget is a row of doc.rules)."
+        },
+        "schedule_missed": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Added (the watcher card: a schedule that did not run): how long past its due time. No v2 value."
+        },
+        "restart_hold": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Added (the watcher card: a restart hold that was not cleared). No v2 value."
+        },
+        "reboot_pending": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Added (the watcher card: a host stopped for a reboot and not rebooted). No v2 value."
+        },
+        "not_run_wait": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Added (the watcher card: a seat that waits on a build or a test run that was not run). No v2 value."
+        },
+        "forge_aside": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Added (the watcher card: a record that the forge adaptor set aside and has not written). No v2 value."
         }
       }
     },
@@ -1337,6 +1398,31 @@
           "action",
           "cites",
           "expires"
+        ],
+        "oneOf": [
+          {
+            "description": "In act: act_thread is required (ScreenRule::validate, crates/proto/src/screen.rs:128: a rule in act needs the owner thread that names it).",
+            "properties": {
+              "mode": {
+                "const": "act"
+              }
+            },
+            "required": [
+              "mode",
+              "act_thread"
+            ]
+          },
+          {
+            "description": "In shadow, or mode absent (shadow): no act_thread (ScreenRule::validate, crates/proto/src/screen.rs:134: a rule in shadow has no act thread). With the field's string type above, no value passes: act_thread is absent.",
+            "properties": {
+              "mode": {
+                "const": "shadow"
+              },
+              "act_thread": {
+                "type": "null"
+              }
+            }
+          }
         ]
       }
     }

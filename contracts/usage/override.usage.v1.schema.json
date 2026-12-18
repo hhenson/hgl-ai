@@ -79,7 +79,7 @@
               "resets_at"
             ]
           },
-          "description": "v2's UsageBucket, each with its reset time, until which it holds."
+          "description": "v2's UsageBucket, each with its reset time, until which it holds: doc.usage.account's operator.windows names each with that time as its until."
         }
       },
       "required": [
