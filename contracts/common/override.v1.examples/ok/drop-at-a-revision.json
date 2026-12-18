@@ -11,9 +11,11 @@
   "body": {
     "way": "drop",
     "item": {
-      "id": "ask-demo-12",
+      "repo": "demo",
+      "pr": 12,
+      "head": "96f595fd1ab5d1bbab7a0b8d0dd8c4d9a3b5e2f0",
       "at": 7
     },
-    "reason": "the ask is for a closed pull request"
+    "reason": "the ask is for a head that is gone"
   }
 }
