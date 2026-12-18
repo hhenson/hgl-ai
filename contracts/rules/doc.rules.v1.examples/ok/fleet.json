@@ -225,7 +225,6 @@
     "operator_silent": "20m",
     "idle_intake_controller": "30m",
     "idle_intake_owner": "60m",
-    "land_ask_overdue": "30m",
     "table_stale": "15m",
     "build_request_grace": "5m",
     "backlog_max_age": "20m",
@@ -256,6 +255,17 @@
         ],
         "level": [
           "critical"
+        ]
+      }
+    },
+    {
+      "event": "evt.watcher.stall",
+      "when": {
+        "kind": [
+          "ready_stalled"
+        ],
+        "on": [
+          "landing"
         ]
       }
     }

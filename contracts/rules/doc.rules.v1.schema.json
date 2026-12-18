@@ -1092,7 +1092,7 @@
     },
     "stall_limits": {
       "type": "object",
-      "description": "The watcher's and the coordinator's limits, each a named row (the designer's read on hgl-ai#2385). A row that v2's configuration has keeps its name and its value type; a constant in v2's code is a row in the same duration form, its description naming the constant. A duration is v2's parse_duration form (crates/config/src/lib.rs): a number of s, m, h or d, bare seconds. evt.watcher.stall's limit.name is a row's name. The two idle limits of v2's fleet section stay there: fleet.idle_intake_minutes and fleet.priority_idle_minutes.",
+      "description": "The watcher's and the coordinator's limits, each a named row (the designer's read on hgl-ai#2385). A row that v2's configuration has keeps its name and its value type; a constant in v2's code is a row in the same duration form, its description naming the constant. A duration is v2's parse_duration form (crates/config/src/lib.rs): a number of s, m, h or d, bare seconds. evt.watcher.stall's limit.name is a row's name. The two idle limits of v2's fleet section stay there: fleet.idle_intake_minutes and fleet.priority_idle_minutes. v2's OVERDUE_AFTER (crates/gh/src/land/queue.rs:461) has no row: only the overdue flag of land pending reads it, which cmd.lander.pending keeps, and the lander reads no row of doc.rules.",
       "properties": {
         "stale_after": {
           "type": "string",
@@ -1133,11 +1133,6 @@
           "type": "string",
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
           "description": "v2's constant OWNER_AFTER (crates/gh/src/coord/idle.rs): spare intake this long alerts the owner. v2's value: 60m."
-        },
-        "land_ask_overdue": {
-          "type": "string",
-          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
-          "description": "v2's constant OVERDUE_AFTER (crates/gh/src/land/queue.rs): a pending Land ask older than this is overdue. v2's value: 30m."
         },
         "table_stale": {
           "type": "string",
@@ -1228,7 +1223,7 @@
     },
     "urgent": {
       "type": "array",
-      "description": "Which events are urgent for the owner: the notifier sends a matching one at once. v2's source is where the console sets NPriority::Urgent (crates/console/src/service.rs): a p1 question (on_new_question), a critical disk alert, an operator alert (an unacknowledged Land ask, OperatorAlert) and the gate-speed lift (GateSpeedAlert) (on_status_from). The first two have a v3 event; the other two have none in v0 (the pull request names them). An event that matches no row goes to the digest.",
+      "description": "Which events are urgent for the owner: the notifier sends a matching one at once. v2's source is where the console sets NPriority::Urgent (crates/console/src/service.rs): a p1 question (on_new_question), a critical disk alert, an operator alert (an unacknowledged Land ask, OperatorAlert) and the gate-speed lift (GateSpeedAlert) (on_status_from). The first three have a v3 event: the operator alert is evt.watcher.stall's ready_stalled with on landing. GateSpeedAlert has none: the notifier makes that report itself and reads no event for it (#2400). An event that matches no row goes to the digest.",
       "items": {
         "type": "object",
         "properties": {

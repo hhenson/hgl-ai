@@ -50,5 +50,8 @@
     "place": 117010,
     "id": "coordinator-20261219T120000Z-closed-2385"
   },
-  "closed_at": "2026-12-19T11:58:30Z"
+  "closed_at": "2026-12-19T11:58:30Z",
+  "landed": {
+    "place": 117002
+  }
 }

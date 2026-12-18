@@ -960,7 +960,7 @@
     },
     {
       "type": "object",
-      "description": "v2's Ready watchdog, READY_ALERT_AFTER: a pull request that waits.",
+      "description": "A pull request that waits, for a review or for a landing that was asked. Two v2 sources: the Ready watchdog (crates/gh/src/routing/watchdog.rs, READY_ALERT_AFTER), with the limit ready_stalled; and the operator alert (OperatorAlert, OperatorInbox and SILENT_AFTER in crates/gh/src/coord/operator.rs; #2399 moves it to the watcher), with the limit operator_silent.",
       "properties": {
         "kind": {
           "const": "ready_stalled"
@@ -1002,6 +1002,14 @@
           "required": [
             "name"
           ]
+        },
+        "on": {
+          "type": "string",
+          "enum": [
+            "review",
+            "landing"
+          ],
+          "description": "Added (the designer's review 10879, follow-up 1): what the pull request waits for, in the words of doc.state.pr's waits.on. Absent: review."
         }
       },
       "required": [

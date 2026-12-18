@@ -1,0 +1,56 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2385,
+  "last": {
+    "seq": 116900,
+    "kind": "approved",
+    "sender": "coordinator",
+    "recipient": "lander",
+    "at": "20261219T090000Z"
+  },
+  "seats": {
+    "impl-1": {
+      "seq": 116420,
+      "kind": "ready",
+      "sender": "impl-1",
+      "recipient": "coordinator",
+      "at": "20261218T190000Z"
+    },
+    "seat-ctl": {
+      "seq": 116068,
+      "kind": "note",
+      "sender": "impl-1",
+      "recipient": "seat-ctl",
+      "at": "20261218T171000Z"
+    },
+    "lander": {
+      "seq": 116900,
+      "kind": "approved",
+      "sender": "coordinator",
+      "recipient": "lander",
+      "at": "20261219T090000Z"
+    }
+  },
+  "trees": [
+    {
+      "host": "build-1",
+      "seat": "impl-1",
+      "review": false,
+      "created_at": "20261218T163400Z",
+      "last": {
+        "seq": 115922,
+        "kind": "assign",
+        "sender": "seat-ctl",
+        "recipient": "impl-1",
+        "at": "20261218T163359Z"
+      }
+    }
+  ],
+  "folded": {
+    "place": 117002,
+    "id": "merged-3f9a0c1e5b7d2a4c6e8f0b1d3a5c7e9f"
+  },
+  "landed": {
+    "place": 117002
+  }
+}
