@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::clock::utc_stamp;
-use crate::hub::memory::{MemoryHub, owner};
+use crate::hub::memory::MemoryHub;
 use crate::hub::{Hub, Message, Place};
 use crate::testing::schema::Schemas;
 use crate::{Clock, ScriptedClock, Time};
@@ -591,6 +591,8 @@ impl Player {
         let mut findings = Vec::new();
         let named = |id: &String| unit.provides.contains(id) || unit.consumes.contains(id);
         let stored = self.hub.stored();
+        let hub = self.hub.clone();
+        let mine = |identity: &str| hub.unit_of(identity).as_deref() == Some(&unit.name);
         let requests: BTreeMap<String, String> = stored
             .iter()
             .filter(|s| s.subject.starts_with("req."))
@@ -600,7 +602,7 @@ impl Player {
         for s in &stored {
             let m = match s.decode() {
                 Ok(m) => m,
-                Err(bad) if s.by.as_deref().map(owner) == Some(unit.name.as_str()) => {
+                Err(bad) if s.by.as_deref().is_some_and(mine) => {
                     findings.push(format!(
                         "{} published on {} what the kit cannot read: {}",
                         unit.name, s.subject, bad.reason
@@ -609,7 +611,7 @@ impl Player {
                 }
                 Err(_) => continue,
             };
-            if owner(&m.env.sender) != unit.name {
+            if !mine(&m.env.sender) {
                 continue;
             }
             let id = contract_of(&unit.name, &m.env.kind, m.env.v);
@@ -627,7 +629,7 @@ impl Player {
             self.check_into(&id, &m, &mut findings);
         }
         for (_, m) in self.hub.replies() {
-            if owner(&m.env.sender) != unit.name {
+            if !mine(&m.env.sender) {
                 continue;
             }
             self.check_into("reply.v1", &m, &mut findings);
@@ -649,7 +651,7 @@ impl Player {
             }
         }
         for w in self.hub.writes() {
-            if owner(&w.writer) != unit.name {
+            if !mine(&w.writer) {
                 continue;
             }
             let own = w.name.starts_with(&format!("doc.{}.", unit.name));

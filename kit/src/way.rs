@@ -25,11 +25,6 @@ mod present {
     }
 }
 
-/// An optional field of a type: absent is `None`; `null` is not of the type, and is refused.
-fn some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
-}
-
 /// The two ways that every service has.
 pub const SKIP: &str = "skip";
 pub const UNSKIP: &str = "unskip";
@@ -39,31 +34,31 @@ pub const UNSKIP: &str = "unskip";
 pub struct Item {
     #[serde(
         default,
-        deserialize_with = "some",
+        deserialize_with = "crate::hub::some",
         skip_serializing_if = "Option::is_none"
     )]
     pub id: Option<String>,
     #[serde(
         default,
-        deserialize_with = "some",
+        deserialize_with = "crate::hub::some",
         skip_serializing_if = "Option::is_none"
     )]
     pub repo: Option<String>,
     #[serde(
         default,
-        deserialize_with = "some",
+        deserialize_with = "crate::hub::some",
         skip_serializing_if = "Option::is_none"
     )]
     pub pr: Option<u64>,
     #[serde(
         default,
-        deserialize_with = "some",
+        deserialize_with = "crate::hub::some",
         skip_serializing_if = "Option::is_none"
     )]
     pub head: Option<String>,
     #[serde(
         default,
-        deserialize_with = "some",
+        deserialize_with = "crate::hub::some",
         skip_serializing_if = "Option::is_none"
     )]
     pub at: Option<At>,
@@ -118,7 +113,7 @@ pub struct Override {
     /// The thread of the owner's direction.
     #[serde(
         default,
-        deserialize_with = "some",
+        deserialize_with = "crate::hub::some",
         skip_serializing_if = "Option::is_none"
     )]
     pub thread: Option<String>,

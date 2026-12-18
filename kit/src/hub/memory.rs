@@ -114,7 +114,10 @@ struct State {
     docs: BTreeMap<String, (Value, Revision, Time)>,
     writes: Vec<Write>,
     grants: Vec<(String, String)>,
-    only: Vec<(String, Vec<String>)>,
+    /// A request's filter, its senders, and the roles that may ask where it names them.
+    only: Vec<(String, Vec<String>, Option<Vec<String>>)>,
+    /// Each unit that a `hub.toml` declares: its identity, and whether it is per host.
+    units: Vec<(String, String, bool)>,
 }
 
 impl State {
@@ -139,22 +142,57 @@ impl State {
         stored
     }
 
+    /// The unit of an identity: as a `hub.toml` declares it, `<identity>`, and per host
+    /// `<identity>.<host>`. Undeclared, an identity of one token that names no declared
+    /// unit is its own unit.
+    fn unit(&self, identity: &str) -> Option<String> {
+        let of = |id: &str, per_host: bool| {
+            identity == id
+                || (per_host
+                    && identity
+                        .strip_prefix(id)
+                        .and_then(|h| h.strip_prefix('.'))
+                        .is_some_and(|h| !h.is_empty() && !h.contains('.')))
+        };
+        match self
+            .units
+            .iter()
+            .find(|(_, id, per_host)| of(id, *per_host))
+        {
+            Some((unit, ..)) => Some(unit.clone()),
+            None => (!identity.contains('.') && !self.units.iter().any(|(u, ..)| u == identity))
+                .then(|| identity.to_owned()),
+        }
+    }
+
+    /// `who` in a grant or a row names `identity`: itself, or its unit.
+    fn names(&self, who: &str, identity: &str) -> bool {
+        who == identity || self.unit(identity).as_deref() == Some(who)
+    }
+
     fn may_write(&self, identity: &str, subject: &str) -> bool {
-        unit_of(subject) == Some(owner(identity))
+        (unit_of(subject).is_some() && unit_of(subject) == self.unit(identity).as_deref())
             || self
                 .grants
                 .iter()
-                .any(|(who, filter)| names(who, identity) && matches(filter, subject))
+                .any(|(who, filter)| self.names(who, identity) && matches(filter, subject))
     }
 
-    /// A request: only from the senders that a row for it names, and no row is no one.
-    fn may_ask(&self, identity: &str, subject: &str) -> bool {
+    /// A request: only from the senders that a row for it names, and of a role that it
+    /// names; no row is no one.
+    fn may_ask(&self, identity: &str, subject: &str, role: Option<&str>) -> bool {
         let mut rows = self
             .only
             .iter()
-            .filter(|(filter, _)| matches(filter, subject))
+            .filter(|(filter, ..)| matches(filter, subject))
             .peekable();
-        rows.peek().is_some() && rows.all(|(_, senders)| senders.iter().any(|s| names(s, identity)))
+        rows.peek().is_some()
+            && rows.all(|(_, senders, roles)| {
+                senders.iter().any(|s| self.names(s, identity))
+                    && roles
+                        .as_ref()
+                        .is_none_or(|r| role.is_some_and(|role| r.iter().any(|x| x == role)))
+            })
     }
 
     fn denied(identity: &str, subject: &str) -> HubError {
@@ -163,16 +201,6 @@ impl State {
             who: identity.to_owned(),
         }
     }
-}
-
-/// The unit of an identity: `bridge.host-a` is of `bridge`.
-pub fn owner(identity: &str) -> &str {
-    identity.split('.').next().unwrap_or_default()
-}
-
-/// `who` in a grant or a row names `identity`: itself, or its unit.
-fn names(who: &str, identity: &str) -> bool {
-    who == identity || who == owner(identity)
 }
 
 /// The hub in memory.
@@ -217,28 +245,37 @@ impl MemoryHub {
     /// Accept a request that `filter` matches only from `senders`, identities or units.
     /// A request that no row matches is sent by no one.
     pub fn only(&self, filter: &str, senders: &[&str]) {
-        self.lock().only.push((
-            filter.to_owned(),
-            senders.iter().map(|s| (*s).to_owned()).collect(),
-        ));
+        let senders = senders.iter().map(|s| (*s).to_owned()).collect();
+        self.lock().only.push((filter.to_owned(), senders, None));
     }
 
-    /// The rights of one `hub.toml` read as JSON (`file.hub.v1`): each `request` row, and
-    /// each `access` row that writes a subject.
+    /// Declare `unit`'s hub identity, one for each host where `per_host`.
+    pub fn unit(&self, unit: &str, identity: &str, per_host: bool) {
+        let row = (unit.to_owned(), identity.to_owned(), per_host);
+        self.lock().units.push(row);
+    }
+
+    /// The unit of `identity`, as the declared units name it.
+    pub fn unit_of(&self, identity: &str) -> Option<String> {
+        self.lock().unit(identity)
+    }
+
+    /// The rights of one `hub.toml` read as JSON (`file.hub.v1`): its unit's identity,
+    /// each `request` row, and each `access` row that writes a subject.
     pub fn rights(&self, hub_toml: &Value) {
-        let who = hub_toml
-            .get("identity")
-            .or_else(|| hub_toml.get("unit"))
-            .and_then(Value::as_str);
+        let who = hub_toml["unit"].as_str();
+        if let (Some(unit), Some(identity)) = (who, hub_toml["identity"].as_str()) {
+            self.unit(unit, identity, hub_toml["per_host"] == true);
+        }
+        let strings = |v: &Value| -> Option<Vec<String>> {
+            let v = v.as_array()?.iter().filter_map(Value::as_str);
+            Some(v.map(str::to_owned).collect())
+        };
         for row in hub_toml["request"].as_array().into_iter().flatten() {
-            let senders: Vec<&str> = row["senders"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
             if let Some(name) = row["name"].as_str() {
-                self.only(name, &senders);
+                let senders = strings(&row["senders"]).unwrap_or_default();
+                let row = (name.to_owned(), senders, strings(&row["roles"]));
+                self.lock().only.push(row);
             }
         }
         for row in hub_toml["access"].as_array().into_iter().flatten() {
@@ -315,14 +352,9 @@ impl MemoryHub {
         self.lock().replies.remove(subject)
     }
 
-    /// The reply on `subject` sent after the reply count `after`, left for other askers.
-    fn reply_after(&self, subject: &str, after: u64) -> Option<Message> {
-        let state = self.lock();
-        state
-            .replies
-            .get(subject)
-            .filter(|r| r.place.seq > after)
-            .cloned()
+    /// The reply on `subject`, left for other askers.
+    fn reply_on(&self, subject: &str) -> Option<Message> {
+        self.lock().replies.get(subject).cloned()
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -488,8 +520,14 @@ impl MemoryClient {
     }
 
     /// Store a stamped message once for its id in its stream; a request once for its
-    /// id at its subject, and asked again only by its sender with its body.
-    fn put_once(&self, subject: &str, stream: &'static str, msg: &Message) -> Result<SendReceipt> {
+    /// id at its subject while it waits, asked again only as it was first asked, and
+    /// given the inbox of the request stored: a bounded token of this identity's.
+    fn put_once(
+        &self,
+        subject: &str,
+        stream: &'static str,
+        msg: &mut Message,
+    ) -> Result<SendReceipt> {
         let id = msg.env.id.clone();
         let receipt = {
             let mut state = self.hub.lock();
@@ -506,15 +544,30 @@ impl MemoryClient {
                         .get(&request_consumer(subject))
                         .is_some_and(|c| c.acked.contains(order))
             });
-            if stream == REQUESTS
-                && let Some((_, order)) = &live
-                && let Some(first) = state.messages.iter().find(|m| m.order == *order)
-                && let Ok(first) = first.decode()
-                && (first.env.sender != msg.env.sender || first.body != msg.body)
-            {
-                return Err(HubError::Invalid(format!(
-                    "{id} names another request to {subject}, which waits"
-                )));
+            if stream == REQUESTS {
+                let first = live.as_ref().and_then(|(_, order)| {
+                    let first = state.messages.iter().find(|m| m.order == *order)?;
+                    first.decode().ok()
+                });
+                // All that the sender fixed: not its clock, wait or inbox.
+                let fixed = |m: &Message| {
+                    let mut env = serde_json::to_value(&m.env).unwrap_or_default();
+                    for field in ["time", "until", "reply"] {
+                        env.as_object_mut().map(|e| e.remove(field));
+                    }
+                    (env, m.body.clone())
+                };
+                if let Some(first) = &first
+                    && fixed(first) != fixed(msg)
+                {
+                    return Err(HubError::Invalid(format!(
+                        "{id} names another request to {subject}, which waits"
+                    )));
+                }
+                msg.env.reply = match first {
+                    Some(first) => first.env.reply,
+                    None => Some(format!("_INBOX.{}.{}", self.identity, state.order + 1)),
+                };
             }
             match live {
                 Some((place, _)) => SendReceipt {
@@ -641,8 +694,8 @@ impl Hub for MemoryClient {
         if !self.hub.lock().may_write(&self.identity, &subject) {
             return Err(State::denied(&self.identity, &subject));
         }
-        let msg = self.message(event);
-        self.put_once(&subject, EVENTS, &msg)
+        let mut msg = self.message(event);
+        self.put_once(&subject, EVENTS, &mut msg)
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
@@ -660,30 +713,32 @@ impl Hub for MemoryClient {
         }
         let mut msg = self.message(note);
         msg.env.to = Some(seat.to_owned());
-        self.put_once(&subject, NOTES, &msg)
+        self.put_once(&subject, NOTES, &mut msg)
     }
 
     async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
         check_name("req", &request.kind)?;
         let subject = request.kind.clone();
-        if !self.hub.lock().may_ask(&self.identity, &subject) {
+        let mut msg = self.message(request);
+        if !self
+            .hub
+            .lock()
+            .may_ask(&self.identity, &subject, msg.env.role.as_deref())
+        {
             return Err(State::denied(&self.identity, &subject));
         }
-        let mut msg = self.message(request);
-        // One inbox for each request: its id is the request's at its subject.
-        let reply = format!("_INBOX.{}.{subject}.{}", self.identity, msg.env.id);
         msg.env.until = Some(until);
-        msg.env.reply = Some(reply.clone());
         let id = msg.env.id.clone();
+        // Subscribed before it asks: a reply already sent to the request that it joins
+        // is seen, as is one sent later. Each asker leaves the reply for the others.
         let mut rx = self.hub.changed.subscribe();
-        // Each asker waits for a reply sent after it asked, and leaves it for the others.
-        let asked = self.hub.lock().reply_seq;
-        self.put_once(&subject, REQUESTS, &msg)?;
+        self.put_once(&subject, REQUESTS, &mut msg)?;
+        let reply = msg.env.reply.clone().unwrap_or_default();
         let late = self.hub.clock.until(until);
         tokio::pin!(late);
         loop {
             rx.borrow_and_update();
-            if let Some(reply) = self.hub.reply_after(&reply, asked) {
+            if let Some(reply) = self.hub.reply_on(&reply) {
                 return Ok(Answer::Reply(Box::new(reply)));
             }
             tokio::select! {
@@ -702,7 +757,7 @@ impl Hub for MemoryClient {
             return Err(HubError::Invalid(format!("{unit:?} is not a unit")));
         }
         check_name("req", &format!("req.{unit}.x"))?;
-        if owner(&self.identity) != unit {
+        if self.hub.unit_of(&self.identity).as_deref() != Some(unit) {
             return Err(State::denied(&self.identity, &filter));
         }
         let consumer = request_consumer(&filter);
@@ -714,13 +769,24 @@ impl Hub for MemoryClient {
             request.env.reply.clone().ok_or_else(|| {
                 HubError::NoRoute(format!("request {} has no reply", request.env.id))
             })?;
-        if unit_of(&request.env.kind) != Some(owner(&self.identity)) {
+        if unit_of(&request.env.kind) != self.hub.unit_of(&self.identity).as_deref() {
             return Err(State::denied(&self.identity, &subject));
         }
         // `reply.v1`: it names the request it answers.
         if body.get("id").and_then(Value::as_str) != Some(request.env.id.as_str()) {
             return Err(HubError::Invalid(format!(
                 "a reply to {} names another request",
+                request.env.id
+            )));
+        }
+        // To a request that the hub holds, on the inbox that it holds it with.
+        let held = self.hub.lock().messages.iter().any(|m| {
+            m.decode()
+                .is_ok_and(|r| r.env == request.env && r.body == request.body)
+        });
+        if !held {
+            return Err(HubError::Invalid(format!(
+                "{} is not a request that the hub holds",
                 request.env.id
             )));
         }
@@ -951,6 +1017,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_retry_that_joins_an_answered_request_has_its_reply() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.only("req.a.x", &["op"]);
+        let op = hub.connect("op");
+        let until = clock.now() + chrono::Duration::seconds(30);
+        let long = "x".repeat(160);
+        let ask = || Draft::new("req.a.x", json!({})).id(&long);
+        let mut a = hub.connect("a").requests("a").await.unwrap();
+        let serve = async {
+            let got = a.next().await.unwrap().unwrap();
+            let m = got.message.as_ref().unwrap().clone();
+            // The inbox is the hub's token, not the id: bounded.
+            assert!(!m.env.reply.as_ref().unwrap().contains(&long));
+            let (answerer, body) = (hub.connect("a"), json!({ "id": long, "state": "done" }));
+            let mut elsewhere = m.clone();
+            elsewhere.env.reply = Some("_INBOX.op.elsewhere".into());
+            let refused = answerer.answer(&elsewhere, body.clone()).await;
+            assert!(matches!(refused, Err(HubError::Invalid(_))));
+            answerer.answer(&m, body).await.unwrap();
+            got
+        };
+        let (first, _unacked) = tokio::join!(op.request(ask(), until), serve);
+        assert!(matches!(first, Ok(Answer::Reply(_))));
+        // Answered, not yet acknowledged: a retry joins it and has its reply.
+        assert!(matches!(
+            op.request(ask(), until).await,
+            Ok(Answer::Reply(_))
+        ));
+        // Another major version is another request.
+        let v2 = op.request(ask().v(2), until).await;
+        assert!(matches!(v2, Err(HubError::Invalid(_))));
+    }
+
+    #[tokio::test]
     async fn the_rights_of_a_hub_toml() {
         let (hub, clock) = MemoryHub::scripted();
         hub.rights(&json!({
@@ -971,6 +1071,23 @@ mod tests {
         ));
         let answer = hub.connect("coordinator").request(run, until).await;
         assert!(matches!(answer, Ok(Answer::NoAnswer { .. })));
+        hub.rights(&json!({
+            "unit": "keeper", "identity": "keeper-svc",
+            "request": [{ "name": "req.keeper.x", "senders": ["bridge"], "roles": ["reviewer"] }]
+        }));
+        // The declared identity has the unit's rights; its name, or a host's, has not.
+        let write = async |who: &str| hub.connect(who).doc_create("doc.keeper.k", json!(1)).await;
+        for other in ["keeper", "keeper-svc.host-a"] {
+            assert!(matches!(write(other).await, Err(HubError::Denied { .. })));
+        }
+        assert!(write("keeper-svc").await.is_ok());
+        // A row that names roles: a bridge asks it only for one of them.
+        let mut x = Draft::new("req.keeper.x", json!({}));
+        let denied = bridge.request(x.clone(), until).await;
+        assert!(matches!(denied, Err(HubError::Denied { .. })));
+        x.role = Some("reviewer".into());
+        let asked = bridge.request(x, until).await;
+        assert!(matches!(asked, Ok(Answer::NoAnswer { .. })));
     }
 
     #[tokio::test]

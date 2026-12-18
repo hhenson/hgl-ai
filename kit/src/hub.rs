@@ -32,6 +32,15 @@ pub mod nats;
 pub const EVENTS: &str = "EVT";
 pub const NOTES: &str = "NOTE";
 
+/// An optional field of a type: absent is `None`; `null` is not of the type, and is refused.
+pub(crate) fn some<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
 /// What every message carries (`contracts/common/envelope.v1`). A reader ignores
 /// what it does not know; `extra` keeps it, so a message set aside is kept whole.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,15 +55,31 @@ pub struct Envelope {
     pub time: Time,
     /// The hub identity that published; the hub checks it.
     pub sender: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub about: Option<About>,
     /// A note's seat.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub to: Option<String>,
     /// Stamped by the bridge on a role's message.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub seat: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub role: Option<String>,
     /// A request: the time until which its sender waits. One received later is refused.
     #[serde(
@@ -64,7 +89,11 @@ pub struct Envelope {
     )]
     pub until: Option<Time>,
     /// A request: the subject that its reply returns on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub reply: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -74,21 +103,49 @@ pub struct Envelope {
 /// `moved` note, the note that it names.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct About {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub repo: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub issue: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub pr: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub head: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub note: Option<String>,
     /// A note: the id of the ask that it answers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ask: Option<String>,
     /// A note: the id of the coordinator's decision that it carries out.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub step: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -125,7 +182,7 @@ impl Envelope {
             return bad("role", role);
         }
         if let Some(reply) = &self.reply
-            && !(1..=256).contains(&reply.len())
+            && !(1..=256).contains(&reply.chars().count())
         {
             return bad("reply", reply);
         }
@@ -285,7 +342,11 @@ impl Message {
     /// Decode the bytes of one message at its place. An envelope that `envelope.v1`
     /// refuses is not read.
     pub fn decode(bytes: &[u8], place: Place) -> Result<Self, String> {
-        let Wire { env, body } = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let value: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if !value.as_object().is_some_and(|o| o.len() == 2) {
+            return Err("a message is an object of `env` and `body`".into());
+        }
+        let Wire { env, body } = serde_json::from_value(value).map_err(|e| e.to_string())?;
         env.check()?;
         Ok(Self { env, body, place })
     }
@@ -733,6 +794,18 @@ mod tests {
             }
         }
         assert!(seen >= 2);
+        // Not an object of two keys, or a typed field's null: not read.
+        let good = serde_json::json!({ "id": "a", "kind": "evt.feed.say", "v": 1,
+            "time": "20261218T000000Z", "sender": "feed" });
+        let seq = serde_json::to_vec(&serde_json::json!([good, {}])).unwrap();
+        assert!(Message::decode(&seq, Place::new(EVENTS, 1)).is_err());
+        for field in ["reply", "about", "until", "to"] {
+            let mut env = good.clone();
+            env[field] = Value::Null;
+            let bytes = serde_json::to_vec(&serde_json::json!({ "env": env, "body": {} }));
+            let read = Message::decode(&bytes.unwrap(), Place::new(EVENTS, 1));
+            assert!(read.is_err(), "{field}: {read:?}");
+        }
         let ok = |kind: &str| is_kind(kind);
         assert!(ok("evt.builder.not_run") && ok("note.assign") && ok("reply.rules.set"));
         assert!(!ok("evt.built") && !ok("note.a.b") && !ok("evt.Builder.x") && !ok("x.y.z"));

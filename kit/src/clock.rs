@@ -129,12 +129,11 @@ pub mod compact {
         }
 
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Time>, D::Error> {
-            match Option::<String>::deserialize(d)? {
-                Some(s) => parse_stamp(&s).map(Some).ok_or_else(|| {
-                    serde::de::Error::custom(format!("{s:?} is not YYYYMMDDTHHMMSSZ"))
-                }),
-                None => Ok(None),
-            }
+            // Present, it is a stamp: `null` is refused, as absent is `None`.
+            let s = String::deserialize(d)?;
+            parse_stamp(&s)
+                .map(Some)
+                .ok_or_else(|| serde::de::Error::custom(format!("{s:?} is not YYYYMMDDTHHMMSSZ")))
         }
     }
 }

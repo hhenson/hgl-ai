@@ -36,6 +36,7 @@ impl Default for Memory {
         hub.only("req.answerer.add", &["asker"]);
         hub.only("req.late.x", &["asker2"]);
         hub.grant("per-host", "evt.roles.>");
+        hub.unit("per-host", "per-host", true);
         Self { hub, clock }
     }
 }
