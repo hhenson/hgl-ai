@@ -28,7 +28,7 @@
         ],
         "properties": {
           "target": {
-            "description": "A v2 `Target`: its variant as `kind`, and its fields.",
+            "description": "A v2 `Target`: its variant as `kind`, and its fields. A one-value variant names its value: `stream-info`, `stream` and `by-sequence` take `stream`, `subjects` takes `subject`, and `canary` takes `bucket`.",
             "type": "object",
             "required": [
               "kind"
