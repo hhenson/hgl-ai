@@ -4095,3 +4095,65 @@ async fn a_settled_reply_is_found_during_a_login_outage_and_never_posted_again()
         assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1, "{moved:?}");
     }
 }
+
+/// Review r23 round 3 (PC-10): reply A settled, a different reply B posted with its answer
+/// lost and its claim expired, kept by Forgejo at another line (so without the login it joins
+/// no thread and the retry of A reads as before). A retry of A while the login is unreadable
+/// keeps B's claim: B cannot be found, so it is neither dropped nor posted over. Once the login reads, the
+/// retry records B as the provider's own and resolves with no further POST.
+#[tokio::test]
+async fn a_login_outage_keeps_another_replys_expired_claim() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.fake.thread(
+        "bridge-host",
+        "[codex] (w5, gpt) P1: fix",
+        CAP,
+        STARTER_LINE,
+    );
+    let a = fx.request(t, HEAD);
+    // Stop after A settles, before the closure reads its hub revision.
+    fx.fake.set(|s| s.suspend_reviews_read = Some(5));
+    let mut first = Box::pin(fx.resolve_outcome(&store, &a));
+    assert!(futures::poll!(&mut first).is_pending());
+    drop(first);
+    let mut b = a.clone();
+    b.reply = "Another reply.".into();
+    fx.fake.set(|s| {
+        s.review_answer = Answer::Lost;
+        s.reply_line = Some(MOVED_LINE);
+    });
+    assert_eq!(
+        fx.resolve_outcome(&store, &b).await,
+        ResolveOutcome::Indeterminate {
+            reply_acknowledged: false
+        }
+    );
+    fx.fake.set(|s| {
+        s.review_answer = Answer::Ok;
+        s.user_fails = true;
+    });
+    fx.advance(findings::CLAIM_TTL + 1);
+    let claimed = findings::read(&store, &key(t)).await.unwrap();
+    assert!(claimed.as_ref().unwrap().0.pending.is_some());
+    let forge = fx.forge(None).with_existing_findings(&store);
+    let err = thread_resolve::resolve(&forge, &settings(), "alpha", &Asker::Owner, &a, &none())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("login is unreadable"), "{err}");
+    assert_eq!(findings::read(&store, &key(t)).await.unwrap(), claimed);
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 2);
+    fx.fake.set(|s| s.user_fails = false);
+    assert_eq!(
+        fx.resolve_outcome(&store, &a).await,
+        ResolveOutcome::Resolved
+    );
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 2);
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert!(record.pending.is_none());
+    assert_eq!(
+        record.replies.len(),
+        2,
+        "B is remembered as the provider's own"
+    );
+}

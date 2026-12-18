@@ -298,7 +298,11 @@ impl ForgejoForge<'_> {
                     return Err(Error::FindingChanged("pending reply claim"));
                 }
                 // Retire an abandoned claim by CAS. Preserve its reply if
-                // it was posted but its acknowledgement was lost.
+                // it was posted but its acknowledgement was lost. Without the
+                // login that reply cannot be found, so the claim is kept.
+                if conversation.writer_unread {
+                    return Err(login_unreadable());
+                }
                 let marker = findings::reply_marker(&record, &p.head, &p.reply);
                 if let Some(made) = unsettled_reply(conversation, &marker, &record) {
                     record.add_reply(made["id"].as_u64().expect("validated comment id"));
@@ -528,6 +532,13 @@ fn thread_id(thread: &str) -> Option<(u64, Option<u64>)> {
         .flatten()
         .filter(|n| *n != 0)
         .map(|n| (n, None))
+}
+
+fn login_unreadable() -> Error {
+    resp(
+        "thread reply",
+        "the writer's login is unreadable; nothing written",
+    )
 }
 
 /// A marker alone cannot vouch for a disposition whose text was edited. Only this
@@ -922,6 +933,11 @@ impl ForgeWrite for ForgejoForge<'_> {
         if changed(&c, &record) {
             return Err(Error::FindingChanged("conversation check"));
         }
+        // A pending claim's reply is known only by its marker on this provider's comment.
+        // Without the login it cannot be found: nothing may settle or retire the claim.
+        if c.writer_unread && record.pending.is_some() {
+            return Err(login_unreadable());
+        }
         // This very reply is on the thread already (an earlier attempt's answer was lost).
         if let Some(made) = exact_reply(&c, &text, &record)
             && id_of(made).is_some_and(|id| own.contains(&id))
@@ -931,10 +947,7 @@ impl ForgeWrite for ForgejoForge<'_> {
         // An unsettled reply is known only by its marker on this provider's comment. Without
         // the login no earlier reply can be ruled out, so nothing is posted.
         if c.writer_unread {
-            return Err(resp(
-                "thread reply",
-                "the writer's login is unreadable; nothing written",
-            ));
+            return Err(login_unreadable());
         }
         // A claim already on the record, this reply's or another's: settled when its reply is
         // on the thread; dropped when it is older than the claim's time to live (abandoned
