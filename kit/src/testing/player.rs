@@ -18,6 +18,9 @@ use crate::{Clock, ScriptedClock, Time};
 /// The identity the player sends as. The hub accepts an override from it alone.
 pub const OPERATOR: &str = "operator";
 
+/// The seat that the player gives a note to, unless the unit reads another.
+pub const PLAYED_SEAT: &str = "played-to";
+
 /// The field that the player adds to an `ok` example: one a reader does not know.
 pub const UNKNOWN: &str = "x-kit-unknown";
 
@@ -349,7 +352,7 @@ impl Player {
             hub,
             clock,
             contracts,
-            seat: "seat".into(),
+            seat: PLAYED_SEAT.into(),
             given: 0,
         })
     }

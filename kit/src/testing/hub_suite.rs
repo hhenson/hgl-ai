@@ -230,20 +230,25 @@ pub async fn a_request_with_no_answer_is_asked_again(f: &dyn Fixture) {
     let asker = f.connect("asker2").await;
     let unit = f.connect("late").await;
     let until = f.clock().now() + chrono::Duration::seconds(30);
-    let ask = asker.request(Draft::new("req.late.x", json!({})).id("r1"), until);
+    let ask = asker.request(Draft::new("req.late.x", json!({})).id("late-ask"), until);
     let pass = async { f.clock().advance(chrono::Duration::seconds(31)) };
     let (answer, ()) = tokio::join!(ask, pass);
-    assert_eq!(answer.unwrap(), Answer::NoAnswer { id: "r1".into() });
+    assert_eq!(
+        answer.unwrap(),
+        Answer::NoAnswer {
+            id: "late-ask".into()
+        }
+    );
     // The unit takes it after all, and a second ask under the id gets the reply.
     let mut taken = unit.requests("late").await.unwrap();
     let until = f.clock().now() + chrono::Duration::seconds(30);
-    let ask = asker.request(Draft::new("req.late.x", json!({})).id("r1"), until);
+    let ask = asker.request(Draft::new("req.late.x", json!({})).id("late-ask"), until);
     let serve = async {
         // The first ask still waits to be taken, so the second is the same request.
         let got = next(&mut taken).await;
         let m = got.message.as_ref().unwrap().clone();
-        assert_eq!(m.env.id, "r1");
-        unit.answer(&m, json!({ "id": "r1", "state": "accepted" }))
+        assert_eq!(m.env.id, "late-ask");
+        unit.answer(&m, json!({ "id": "late-ask", "state": "accepted" }))
             .await
             .unwrap();
         got.ack().await.unwrap();

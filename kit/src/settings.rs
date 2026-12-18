@@ -41,8 +41,8 @@ pub enum ConfigError {
 
 pub type Result<T> = std::result::Result<T, ConfigError>;
 
-/// The host file: `HGL_AI_HOST_FILE`, else `$XDG_CONFIG_HOME/hgl-ai/host.toml` where that
-/// is absolute, else `~/.config/hgl-ai/host.toml`.
+/// The host file: `HGL_AI_HOST_FILE`, else `host.toml` in the directory `hgl-ai` of
+/// `$XDG_CONFIG_HOME` where that is absolute, else of `$HOME`'s `.config`.
 pub fn default_path() -> Result<PathBuf> {
     host_file_from(|key| std::env::var_os(key))
 }
