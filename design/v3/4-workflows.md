@@ -223,7 +223,9 @@ sequenceDiagram
   `main` asked about, in seconds. The tester finds the same artifacts under the same test
   recipe and states a new verdict from the work it has. Work that a fresh attempt
   replaced, by an override, is never used so, and a result that states it counts for
-  nothing. A gate goes first to a builder
+  nothing from that override on. The record of the work says that it was replaced, and
+  the lander reads that record before it merges, since the fresh result may be stated
+  for another asker. A gate goes first to a builder
   that holds the task's tree. So on the author's platform the gate's work is usually the
   work of the `ready` build, and the gate's result is still its own.
 - A gate's build makes no checkout where it can avoid one. On a host where no seat has
@@ -371,7 +373,10 @@ sequenceDiagram
   commit. After a landing by the rules, the builder and the tester state that from the
   gate's work, in seconds. After an override it is the first proof, and a version that
   fails it is not rolled: `hgl-ai deploy status` says why, and the coordinator passes the
-  failure to the controller seat. The landing names each unit that it touched and the
+  failure to the controller seat. Before it asks for a rehearsal and before it rolls,
+  deploy reads the record of the work under each proof. Work that a fresh attempt
+  replaced is no proof, also where the fresh result was a gate's: deploy asks again and
+  is answered from the fresh work. The landing names each unit that it touched and the
   platforms of that unit's gate, and each artifact is built on each of them. By the rules
   a landing touches one unit. One by an override can touch more: each is proven so, they
   are rehearsed together, and they are rolled one at a time.
@@ -651,9 +656,9 @@ sequenceDiagram
 - One named item, once. The unit acts, by its own contract, and the operator gains no
   credential. No rule and no setting changes, so the next item is under the rules again.
   A standing change is workflow 8.
-- The item is as the operator read it: a pull request with its head, a Land ask or a
-  `blocked` state with its revision, anything else by its id. The unit checks that as it
-  writes, and refuses where it no longer holds.
+- The item is as the operator read it: a pull request with its head, a Land ask, a
+  `blocked` state or a note that waits with its revision, anything else by its id. The
+  unit checks that as it writes, and refuses where it no longer holds.
 - Where no reply comes, the outcome is not known, and that is no refusal. The operator
   asks again under the same id, and the unit, which acts at most once for an id, answers
   what was done. A request that its unit receives after the time that the command waits
@@ -667,7 +672,7 @@ What is stuck, and the step that gets past it:
 
 | What is stuck | The step | Kind |
 | --- | --- | --- |
-| A hold keeps back one note that must go. | `hgl-ai bridge override deliver NOTE` | Bypass |
+| A hold keeps back one note that must go. | `hgl-ai bridge override deliver NOTE --at REVISION` | Bypass |
 | A hold that should no longer be there. | `hgl-ai hold clear` | No override |
 | A tree that is stale, or at the wrong branch. | `hgl-ai bridge override tree remove TREE`, `tree set-branch TREE BRANCH`; `hgl-ai build override tree remove TREE` for a builder's | Rewrite |
 | A cap, a pool or a capability leaves a task with no seat. | `hgl-ai coordinator override step TASK assign --seat SEAT` | Override |
@@ -679,7 +684,7 @@ What is stuck, and the step that gets past it:
 | A build or a run will not end, or holds a tree. | `hgl-ai build override end BUILD`, `hgl-ai test override end RUN` | Rewrite |
 | A landed unit has no artifact, because a step of its recipe is at fault. | `hgl-ai build override without BUILD STEP`, then `hgl-ai deploy override roll UNIT VERSION --build BUILD` | Override |
 | A landed recipe was not taken. | `hgl-ai build override recipe UNIT` | Rewrite |
-| A note is queued for the wrong seat, or is dead. | `hgl-ai bridge override move NOTE SEAT`, or `drop NOTE`. A note of the coordinator is dropped, and `step` decides again. | Rewrite |
+| A note is queued for the wrong seat, or is dead. | `hgl-ai bridge override move NOTE SEAT --at REVISION`, or `drop NOTE --at REVISION`. A note of the coordinator is dropped, and `step` decides again. | Rewrite |
 | A message that a unit cannot get past. | `hgl-ai <group> override skip MESSAGE`, and `unskip MESSAGE` once the fault is mended | Bypass, rewrite |
 | An account shows as spent and is not. | `hgl-ai usage override rewrite ACCOUNT` | Rewrite |
 | A question that nothing will answer blocks a change. | `hgl-ai thread override close THREAD` | Rewrite |
@@ -690,7 +695,8 @@ What is stuck, and the step that gets past it:
 | A value of the rules document: a cap, an account order, a pin. | `hgl-ai rules set`, `revert` | No override |
 | A landing setting, an account on a host, a credential. | The owner's step, which the operator prepares | Out of reach |
 
-Every step takes `--reason`. The revision is the one that the listing showed.
+Every step takes `--reason`. The revision is the one that the listing showed. For a note it
+is that of the note's document, or `none` where the note was never moved.
 
 The three stalls of hgl-ai#2372, which had no way out or only a workaround on 2026-12-18
 ([page 1](1-baseline.md#stalls-and-their-ways-out-today)):
@@ -698,7 +704,7 @@ The three stalls of hgl-ai#2372, which had no way out or only a workaround on 20
 | The stall | By the rules of v3 | By a way out |
 | --- | --- | --- |
 | Trees of closed issues stay on a host whose seats are held. | The hold is unchanged: it keeps back the `closed` note. In v3 the tree goes in the turn that the note starts. Today the bridge removes it itself, with no agent turn. | `hgl-ai bridge override tree remove TREE`, from any host: the bridge of the tree's host runs it. |
-| A hold queues the clean-up notes. | Unchanged. | `hgl-ai bridge override deliver NOTE` starts that one turn under the hold. |
+| A hold queues the clean-up notes. | Unchanged. | `hgl-ai bridge override deliver NOTE --at REVISION` starts that one turn under the hold. |
 | The cap counts the trees of closed issues. | Gone: a cap counts the open work in the picture, never trees. | Where a count is wrong all the same, `hgl-ai coordinator override step TASK assign --seat SEAT`. |
 
 Whether a hold should keep back a clean-up note at all is the question of hgl-ai#2372. v3
