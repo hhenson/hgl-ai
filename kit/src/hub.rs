@@ -152,6 +152,18 @@ pub struct About {
 }
 
 impl Envelope {
+    /// All that its sender fixed: not its clock, its wait or its inbox. A request asked
+    /// again under its id is the same request only where this is the same.
+    pub fn fixed(&self) -> Value {
+        let mut env = serde_json::to_value(self).unwrap_or_default();
+        if let Some(e) = env.as_object_mut() {
+            for field in ["time", "until", "reply"] {
+                e.remove(field);
+            }
+        }
+        env
+    }
+
     /// `envelope.v1`'s rules, which serde's types do not hold: each pattern and minimum.
     pub fn check(&self) -> Result<(), String> {
         let bad = |field: &str, value: &dyn fmt::Debug| Err(format!("env.{field} {value:?}"));
@@ -342,11 +354,11 @@ impl Message {
     /// Decode the bytes of one message at its place. An envelope that `envelope.v1`
     /// refuses is not read.
     pub fn decode(bytes: &[u8], place: Place) -> Result<Self, String> {
-        let value: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        if !value.as_object().is_some_and(|o| o.len() == 2) {
+        // An object: `Wire` takes both keys, no other, and each once.
+        if bytes.trim_ascii_start().first() != Some(&b'{') {
             return Err("a message is an object of `env` and `body`".into());
         }
-        let Wire { env, body } = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        let Wire { env, body } = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         env.check()?;
         Ok(Self { env, body, place })
     }
@@ -799,6 +811,19 @@ mod tests {
             "time": "20261218T000000Z", "sender": "feed" });
         let seq = serde_json::to_vec(&serde_json::json!([good, {}])).unwrap();
         assert!(Message::decode(&seq, Place::new(EVENTS, 1)).is_err());
+        let env = good.to_string();
+        let twice = [
+            format!(r#"{{"env":{env},"env":{env},"body":{{}}}}"#),
+            format!(r#"{{"env":{env},"body":{{}},"body":1}}"#),
+            format!(
+                r#"{{"env":{},"body":{{}}}}"#,
+                env.replacen('{', r#"{"v":2,"#, 1)
+            ),
+        ];
+        for bytes in twice {
+            let read = Message::decode(bytes.as_bytes(), Place::new(EVENTS, 1));
+            assert!(read.is_err(), "{bytes}: {read:?}");
+        }
         for field in ["reply", "about", "until", "to"] {
             let mut env = good.clone();
             env[field] = Value::Null;

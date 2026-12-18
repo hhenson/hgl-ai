@@ -118,6 +118,8 @@ struct State {
     only: Vec<(String, Vec<String>, Option<Vec<String>>)>,
     /// Each unit that a `hub.toml` declares: its identity, and whether it is per host.
     units: Vec<(String, String, bool)>,
+    /// The names whose write fails, after how many more of them: as where a reader stops.
+    cuts: Vec<(String, usize)>,
 }
 
 impl State {
@@ -253,6 +255,28 @@ impl MemoryHub {
     pub fn unit(&self, unit: &str, identity: &str, per_host: bool) {
         let row = (unit.to_owned(), identity.to_owned(), per_host);
         self.lock().units.push(row);
+    }
+
+    /// The write of the document or subject `name` after `after` more of them fails, as
+    /// the hub's going away would: where a test stops a unit between two of its writes.
+    pub fn cut(&self, name: &str, after: usize) {
+        self.lock().cuts.push((name.to_owned(), after));
+    }
+
+    fn take_cut(&self, name: &str) -> Result<()> {
+        let mut state = self.lock();
+        let Some(i) = state.cuts.iter().position(|(c, _)| c == name) else {
+            return Ok(());
+        };
+        if state.cuts[i].1 > 0 {
+            state.cuts[i].1 -= 1;
+            return Ok(());
+        }
+        state.cuts.remove(i);
+        Err(HubError::Unreachable {
+            url: "memory".into(),
+            reason: format!("cut at {name}"),
+        })
     }
 
     /// The unit of `identity`, as the declared units name it.
@@ -545,28 +569,21 @@ impl MemoryClient {
                         .is_some_and(|c| c.acked.contains(order))
             });
             if stream == REQUESTS {
-                let first = live.as_ref().and_then(|(_, order)| {
+                // The id is bound to what its sender first fixed, also once it is taken.
+                let first = state.ids.get(&key).and_then(|(_, order)| {
                     let first = state.messages.iter().find(|m| m.order == *order)?;
                     first.decode().ok()
                 });
-                // All that the sender fixed: not its clock, wait or inbox.
-                let fixed = |m: &Message| {
-                    let mut env = serde_json::to_value(&m.env).unwrap_or_default();
-                    for field in ["time", "until", "reply"] {
-                        env.as_object_mut().map(|e| e.remove(field));
-                    }
-                    (env, m.body.clone())
-                };
                 if let Some(first) = &first
-                    && fixed(first) != fixed(msg)
+                    && (first.env.fixed() != msg.env.fixed() || first.body != msg.body)
                 {
                     return Err(HubError::Invalid(format!(
-                        "{id} names another request to {subject}, which waits"
+                        "{id} names another request to {subject}"
                     )));
                 }
-                msg.env.reply = match first {
-                    Some(first) => first.env.reply,
-                    None => Some(format!("_INBOX.{}.{}", self.identity, state.order + 1)),
+                msg.env.reply = match (&live, first) {
+                    (Some(_), Some(first)) => first.env.reply,
+                    _ => Some(format!("_INBOX.{}.{}", self.identity, state.order + 1)),
                 };
             }
             match live {
@@ -601,6 +618,7 @@ impl MemoryClient {
 
     fn write(&self, name: &str, value: Value, expected: Option<Revision>) -> Result<Revision> {
         let unit = check_doc(name)?.to_owned();
+        self.hub.take_cut(name)?;
         let revision = {
             let mut state = self.hub.lock();
             if !state.may_write(&self.identity, name) {
@@ -694,6 +712,7 @@ impl Hub for MemoryClient {
         if !self.hub.lock().may_write(&self.identity, &subject) {
             return Err(State::denied(&self.identity, &subject));
         }
+        self.hub.take_cut(&subject)?;
         let mut msg = self.message(event);
         self.put_once(&subject, EVENTS, &mut msg)
     }
@@ -769,9 +788,6 @@ impl Hub for MemoryClient {
             request.env.reply.clone().ok_or_else(|| {
                 HubError::NoRoute(format!("request {} has no reply", request.env.id))
             })?;
-        if unit_of(&request.env.kind) != self.hub.unit_of(&self.identity).as_deref() {
-            return Err(State::denied(&self.identity, &subject));
-        }
         // `reply.v1`: it names the request it answers.
         if body.get("id").and_then(Value::as_str) != Some(request.env.id.as_str()) {
             return Err(HubError::Invalid(format!(
@@ -779,18 +795,23 @@ impl Hub for MemoryClient {
                 request.env.id
             )));
         }
-        // To a request that the hub holds, on the inbox that it holds it with.
-        let held = self.hub.lock().messages.iter().any(|m| {
-            m.decode()
-                .is_ok_and(|r| r.env == request.env && r.body == request.body)
+        // To a request that the hub holds at its place, by the unit of its subject there.
+        let routed = self.hub.lock().messages.iter().find_map(|m| {
+            let same = m.place == request.place
+                && m.decode()
+                    .is_ok_and(|r| r.env == request.env && r.body == request.body);
+            same.then(|| m.subject.clone())
         });
-        if !held {
+        let Some(routed) = routed else {
             return Err(HubError::Invalid(format!(
                 "{} is not a request that the hub holds",
                 request.env.id
             )));
+        };
+        if unit_of(&routed) != self.hub.unit_of(&self.identity).as_deref() {
+            return Err(State::denied(&self.identity, &subject));
         }
-        let mut draft = Draft::new(reply_kind(&request.env.kind), body);
+        let mut draft = Draft::new(reply_kind(&routed), body);
         draft.about = request.env.about.clone();
         let mut reply = self.message(draft);
         {

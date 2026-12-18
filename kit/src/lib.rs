@@ -19,5 +19,6 @@ pub use hub::{
 };
 pub use service::{Ctx, Handled, Running, Service, Status, Unit};
 pub use way::{
-    Aside, Changed, Check, Claim, Item, Level, Override, Record, Reply, State, Up, WayOutcome,
+    Aside, Changed, Check, Claim, Item, Level, Override, Record, Reply, State, Taken, Up,
+    WayOutcome,
 };

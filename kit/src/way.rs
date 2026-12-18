@@ -185,14 +185,19 @@ pub struct Claim {
     /// The way, where the body is an override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub way: Option<String>,
-    /// The request's body: the id names this override and no other.
+    /// The request's envelope, all that its sender fixed (`Envelope::fixed`), and its
+    /// body: the id names this override and no other.
+    pub env: Value,
     pub body: Value,
     /// The id of `evt.<unit>.override` for this request, fixed here so that it is
     /// published once however often it is published again.
     pub event: String,
-    /// Refused before anything was done, as late or as no override: spent, with no record.
+    /// Refused before anything was done, as late or as no override: spent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
+    /// Its record is published: the outcome is committed, and not published again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub published: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,12 +272,25 @@ pub struct Aside {
     /// The `unskip` that took it to give it again, before the unit has it: a field
     /// `aside.v1` does not name, so that one `unskip` alone gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unskip: Option<String>,
-    /// The unit did the work of the message that `unskip` gave it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub given: bool,
+    pub unskip: Option<Taken>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// An `unskip` that took an aside: its request, the attempt that runs it and that
+/// attempt's lease on the hub's clock, and how it ended, before its record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Taken {
+    pub request: String,
+    pub attempt: String,
+    #[serde(with = "crate::clock::compact")]
+    pub until: Time,
+    /// The unit did the message's work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub given: bool,
+    /// The unit refused it, or could not get past it: it stays aside, once recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
 }
 
 impl Aside {

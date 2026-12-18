@@ -20,11 +20,11 @@ use tokio::sync::{oneshot, watch};
 
 use crate::clock::{Clock, UtcClock, utc_stamp};
 use crate::hub::{
-    Deliveries, Delivery, Draft, Hub, HubError, Message, Place, Result, is_id, new_id,
+    Deliveries, Delivery, Draft, Hub, HubError, Message, Place, Result, Revision, is_id, new_id,
 };
 use crate::way::{
-    self, Aside, Changed, Check, Claim, NO_REASON, Outcome, Override, Record, Reply, SKIP, UNSKIP,
-    Up, WayOutcome,
+    self, Aside, Changed, Check, Claim, NO_REASON, Outcome, Override, Record, Reply, SKIP, Taken,
+    UNSKIP, Up, WayOutcome,
 };
 
 /// Deploy builds supply the full commit. Cargo tracks this input without consulting Git.
@@ -363,17 +363,43 @@ struct Stuck {
     again: crate::Time,
 }
 
-/// `doc.<unit>.stuck.<id>`: a message that an instance cannot get past, whole with its
-/// place, so that a `skip` that any instance takes can set it aside. The kit's own
-/// document.
+/// Where the delivery of a message that the unit could not get past stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Hold {
+    /// The unit cannot get past it: a `skip` may set it aside.
+    Stuck,
+    /// An instance hands it to the unit again: no `skip` takes it meanwhile.
+    Trying,
+    /// The unit got past it: acknowledged, or acknowledged where it comes again.
+    Past,
+    /// A `skip` set it aside: the instance that has the delivery settles it.
+    Aside,
+    /// Set aside and settled: terminated, or terminated where it comes again.
+    Termed,
+}
+
+/// `doc.<unit>.stuck.<id>`: a message that the unit could not get past, whole at its
+/// place, and where its delivery stands. Each step is put-if-revision, so a try of the
+/// message and a `skip` never both take it, and each is written before the delivery is
+/// acknowledged or terminated. The kit's own document.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Held {
     message: Value,
     place: Place,
     why: String,
-    /// An instance got past it, or it is set aside.
-    #[serde(default)]
-    cleared: bool,
+    hold: Hold,
+    /// The `skip` that set it aside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skip: Option<String>,
+}
+
+/// What a delivery comes to, by where its message stands.
+enum Begin {
+    /// The unit has it; at the revision of its stuck document where it has one.
+    Hand(Option<Revision>),
+    Ack,
+    Term,
 }
 
 struct Runner<U> {
@@ -423,7 +449,7 @@ impl<U: Unit> Runner<U> {
                 () = retry => {
                     let _unit = gate.unit().await;
                     let Stuck { delivery, message, .. } = self.stuck.take().expect("stuck");
-                    self.handle(delivery, message, true).await?;
+                    self.handle(delivery, message).await?;
                 }
             }
         }
@@ -439,7 +465,7 @@ impl<U: Unit> Runner<U> {
 
     async fn message(&mut self, d: Delivery) -> Result<()> {
         match d.message.clone() {
-            Ok(m) => self.handle(d, m, false).await,
+            Ok(m) => self.handle(d, m).await,
             Err(bad) => {
                 tracing::warn!(unit = %self.ctx.unit, subject = %bad.subject, why = %bad.reason,
                     "a message the kit cannot read");
@@ -453,28 +479,35 @@ impl<U: Unit> Runner<U> {
         }
     }
 
-    /// One message; `again`, it was stuck here before and is tried again. One whose
-    /// place an aside names is set aside, whichever instance wrote the aside: it is
-    /// terminated, and the unit does not have it.
-    async fn handle(&mut self, d: Delivery, m: Message, again: bool) -> Result<()> {
-        let seen = again || d.delivered > 1;
-        if self.is_aside(&m).await? {
-            d.term().await?;
-            self.note(|s| {
-                s.stuck = None;
-                let set_aside = Handled::Refused("set aside".into());
-                s.handled
-                    .push((m.place.clone(), m.env.id.clone(), set_aside));
-            });
-            return self.past(&m.env.id).await;
-        }
+    /// One message, given or tried again. Where its stuck document is at its place, the
+    /// delivery goes by it: one past is acknowledged, one set aside is terminated, and one
+    /// stuck is taken to try, so that no `skip` takes it meanwhile.
+    async fn handle(&mut self, d: Delivery, m: Message) -> Result<()> {
+        let at = match self.begin(&m).await? {
+            Begin::Hand(at) => at,
+            settled => {
+                let handled = match settled {
+                    Begin::Term => {
+                        d.term().await?;
+                        Handled::Refused("set aside".into())
+                    }
+                    _ => {
+                        d.ack().await?;
+                        Handled::Done
+                    }
+                };
+                self.note(|s| {
+                    s.stuck = None;
+                    s.handled.push((m.place.clone(), m.env.id.clone(), handled));
+                });
+                return Ok(());
+            }
+        };
         let handled = self.unit.handle(&self.ctx, &m).await;
         if let Handled::Stuck(why) = &handled {
             tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "cannot get past a message");
             d.in_progress().await?;
-            if !again {
-                self.hold(&m, why).await?;
-            }
+            self.mark(&m, at, Hold::Stuck, why).await?;
             let stuck = (m.env.id.clone(), why.clone());
             self.note(|s| s.stuck = Some(stuck));
             self.stuck = Some(Stuck {
@@ -488,10 +521,11 @@ impl<U: Unit> Runner<U> {
         if let Handled::Refused(why) = &handled {
             tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "refused");
         }
-        d.ack().await?;
-        if seen {
-            self.past(&m.env.id).await?;
+        // Past before it is acknowledged: given again, it is acknowledged, not handed again.
+        if at.is_some() {
+            self.mark(&m, at, Hold::Past, "got past it").await?;
         }
+        d.ack().await?;
         self.note(|s| {
             s.stuck = None;
             s.handled.push((m.place, m.env.id.clone(), handled));
@@ -503,52 +537,74 @@ impl<U: Unit> Runner<U> {
         format!("doc.{}.stuck.{id}", self.ctx.unit)
     }
 
-    /// Keep the message that this instance cannot get past.
-    async fn hold(&self, m: &Message, why: &str) -> Result<()> {
-        let held = Held {
+    /// Where this delivery stands, by the stuck document at its place; one stuck is
+    /// taken to try, and one set aside is settled, termed before it is terminated.
+    async fn begin(&self, m: &Message) -> Result<Begin> {
+        let (name, hub) = (self.held_name(&m.env.id), &self.ctx.hub);
+        loop {
+            let Some(doc) = hub.doc_get(&name).await? else {
+                return Ok(Begin::Hand(None));
+            };
+            let held = match serde_json::from_value::<Held>(doc.value) {
+                Ok(held) if held.place == m.place => held,
+                _ => return Ok(Begin::Hand(None)),
+            };
+            let hold = match held.hold {
+                Hold::Past => return Ok(Begin::Ack),
+                Hold::Termed => return Ok(Begin::Term),
+                Hold::Aside => Hold::Termed,
+                Hold::Stuck | Hold::Trying => Hold::Trying,
+            };
+            let value = to_value(&Held { hold, ..held });
+            match hub.doc_update(&name, value, doc.revision).await {
+                Ok(r) if hold == Hold::Trying => return Ok(Begin::Hand(Some(r))),
+                Ok(_) => return Ok(Begin::Term),
+                Err(HubError::Conflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Write where the message stands: at the revision that this instance took it at,
+    /// or, first stuck, over any document of another place. A revision that moved on is
+    /// another instance's, which took the message given again: this one leaves it.
+    async fn mark(&self, m: &Message, at: Option<Revision>, hold: Hold, why: &str) -> Result<()> {
+        let held = to_value(&Held {
             message: m.to_json(),
             place: m.place.clone(),
             why: why.to_owned(),
-            cleared: false,
-        };
+            hold,
+            skip: None,
+        });
         let (name, hub) = (self.held_name(&m.env.id), &self.ctx.hub);
-        loop {
-            let written = match hub.doc_get(&name).await? {
-                Some(doc) => hub.doc_update(&name, to_value(&held), doc.revision).await,
-                None => hub.doc_create(&name, to_value(&held)).await,
-            };
-            match written {
-                Err(HubError::Conflict { .. }) => continue,
-                r => return r.map(drop),
-            }
+        let written = match (at, hub.doc_get(&name).await?) {
+            (Some(r), _) => hub.doc_update(&name, held, r).await,
+            (None, Some(doc)) => hub.doc_update(&name, held, doc.revision).await,
+            (None, None) => hub.doc_create(&name, held).await,
+        };
+        match written {
+            Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+            Err(e) => Err(e),
         }
     }
 
-    /// Clear `doc.<unit>.stuck.<id>`: an instance got past it, or it is set aside.
-    async fn past(&self, id: &str) -> Result<()> {
-        let (name, hub) = (self.held_name(id), &self.ctx.hub);
-        loop {
-            let Some(doc) = hub.doc_get(&name).await? else {
-                return Ok(());
-            };
-            let mut held = match serde_json::from_value::<Held>(doc.value) {
-                Ok(held) if !held.cleared => held,
-                _ => return Ok(()),
-            };
-            held.cleared = true;
-            match hub.doc_update(&name, to_value(&held), doc.revision).await {
-                Err(HubError::Conflict { .. }) => continue,
-                r => return r.map(drop),
-            }
+    /// Write `value` at `revision`; `None`, another wrote it first.
+    async fn put_at<T: serde::Serialize>(
+        &self,
+        name: &str,
+        value: &T,
+        revision: Revision,
+    ) -> Result<Option<Revision>> {
+        match self
+            .ctx
+            .hub
+            .doc_update(name, to_value(value), revision)
+            .await
+        {
+            Ok(r) => Ok(Some(r)),
+            Err(HubError::Conflict { .. }) => Ok(None),
+            Err(e) => Err(e),
         }
-    }
-
-    /// An aside names this message at its place.
-    async fn is_aside(&self, m: &Message) -> Result<bool> {
-        let doc = self.ctx.hub.doc_get(&self.aside_name(&m.env.id)).await?;
-        Ok(doc
-            .and_then(|d| serde_json::from_value::<Aside>(d.value).ok())
-            .is_some_and(|a| a.skip.is_some() && a.place == m.place))
     }
 
     async fn request(&mut self, d: Delivery) -> Result<()> {
@@ -582,7 +638,7 @@ impl<U: Unit> Runner<U> {
             "override" => match self.override_(&m, late).await? {
                 Some(reply) => reply,
                 None => {
-                    tracing::info!(unit = %self.ctx.unit, %id, "another took it first: asked again");
+                    tracing::info!(unit = %self.ctx.unit, %id, "not yet: asked again");
                     self.note(|s| s.deferred.push(id));
                     let wait = self.retry.to_std().unwrap_or_default();
                     return d.nak(wait).await;
@@ -596,11 +652,25 @@ impl<U: Unit> Runner<U> {
             _ => self.unit.request(&self.ctx, &m).await,
         }
         .with_reason();
+        let mut answered = true;
         if m.env.reply.is_some() {
-            self.ctx.hub.answer(&m, reply.body(&id)).await?;
+            match self.ctx.hub.answer(&m, reply.body(&id)).await {
+                Ok(()) => {}
+                // One that the hub does not let this unit answer: settled, unanswered.
+                Err(
+                    e @ (HubError::Denied { .. } | HubError::Invalid(_) | HubError::NoRoute(_)),
+                ) => {
+                    tracing::warn!(unit = %self.ctx.unit, %id, error = %e, "cannot answer");
+                    answered = false;
+                }
+                Err(e) => return Err(e),
+            }
         }
         self.note(|s| {
-            s.answered.push(id);
+            match answered {
+                true => s.answered.push(id),
+                false => s.unread.push(m.place.clone()),
+            }
             s.settled.push(m.place.clone());
         });
         d.ack().await
@@ -636,22 +706,16 @@ impl<U: Unit> Runner<U> {
             .map_err(|e| HubError::Invalid(format!("{name}: {e}")))
     }
 
-    /// `evt.<unit>.override`, from the record, under the id that the claim fixed:
-    /// published once however often it is published again.
-    async fn publish_record(&self, record: &Record, event: &str) -> Result<()> {
-        let draft = Draft::new(format!("evt.{}.override", self.ctx.unit), to_value(record));
-        self.ctx.hub.publish(draft.v(V).id(event)).await.map(drop)
-    }
-
     /// One override, decided once for its id. Its first write is the claim: a refusal,
     /// for one late or no override, which is spent; or the claim to act, before the way
     /// runs. The record follows, written once, also of a refusal, and the event is
-    /// published from it, so the two never differ. Asked again under its id, by its
-    /// sender with its body, it answers what was decided, and one cut short after its
-    /// claim is finished, also when it comes late. A way that is run again for the id
-    /// finds its own write: `skip` and `unskip` by the request that the aside names, a
-    /// unit's way by `req.env.id` in its own write. `None`: another instance or request
-    /// took it, or what it acts on, first; it is asked again.
+    /// published from it, so the two never differ; then the claim says it is published.
+    /// Asked again under its id, with the envelope and body that its sender fixed, it
+    /// answers what was decided, and one cut short after its claim is finished, also
+    /// when it comes late. A way that is run again for the id finds its own write:
+    /// `skip` and `unskip` by the request that their documents name, a unit's way by
+    /// `req.env.id` in its own write. `None`: not yet, as another instance or request
+    /// has what it acts on; it is asked again.
     async fn override_(&mut self, m: &Message, late: bool) -> Result<Option<Reply>> {
         // The envelope's id is checked as it is read: it is a key.
         let claim_name = self.claim_name(&m.env.id);
@@ -668,24 +732,20 @@ impl<U: Unit> Runner<U> {
             Ok(r) => r,
             Err(e) => return unread(e),
         };
-        // One id names one override from one sender: asked again, it is the one claimed.
-        let another = || {
-            let why = format!("{} names another override", m.env.id);
-            Ok(Some(Reply::refused(why)))
-        };
+        let refused = |why: String| Ok(Some(Reply::refused(why)));
+        // One id names one override: asked again, it is the one claimed.
         if claim
             .as_ref()
-            .is_some_and(|c| c.by != m.env.sender || c.body != m.body)
+            .is_some_and(|c| c.env != m.env.fixed() || c.body != m.body)
         {
-            return another();
+            return refused(format!("{} names another override", m.env.id));
         }
         if let Some(record) = record {
-            if record.by != m.env.sender {
-                return another();
-            }
-            // The kit writes the claim first; a record with none names its event by its request.
-            let event = claim.map_or_else(|| record.request.clone(), |c| c.event);
-            self.publish_record(&record, &event).await?;
+            // The kit writes the claim first: a record with none is not the kit's.
+            let Some(claim) = claim else {
+                return refused(format!("{} has a record that no claim names", m.env.id));
+            };
+            self.commit(&record, &claim).await?;
             return Ok(Some(answer_of(&record).repeated()));
         }
         let ov = serde_json::from_value::<Override>(m.body.clone())
@@ -700,6 +760,7 @@ impl<U: Unit> Runner<U> {
                     request: m.env.id.clone(),
                     by: m.env.sender.clone(),
                     way: ov.as_ref().ok().map(|ov| ov.way.clone()),
+                    env: m.env.fixed(),
                     body: m.body.clone(),
                     event: new_id(),
                     refusal: match &ov {
@@ -707,6 +768,7 @@ impl<U: Unit> Runner<U> {
                         Err(why) => Some(why.clone()),
                         Ok(_) => None,
                     },
+                    published: false,
                 };
                 let mine = fresh.event.clone();
                 let written = self.claim(&claim_name, fresh).await?;
@@ -720,7 +782,7 @@ impl<U: Unit> Runner<U> {
         let ov = match ov {
             Ok(ov) => ov,
             Err(why) => {
-                let reply = Reply::refused(claim.refusal.unwrap_or(why));
+                let reply = Reply::refused(claim.refusal.clone().unwrap_or(why));
                 return Ok(Some(if again { reply.repeated() } else { reply }));
             }
         };
@@ -740,16 +802,16 @@ impl<U: Unit> Runner<U> {
         let Some(outcome) = outcome else {
             return Ok(None);
         };
-        self.record(m, ov, outcome, &claim.event).await.map(Some)
+        self.record(m, ov, outcome, &claim).await.map(Some)
     }
 
-    /// Write the record of an override once, publish it under `event`, and answer it.
+    /// Write the record of an override once, commit it, and answer it.
     async fn record(
         &self,
         m: &Message,
         ov: Override,
         outcome: WayOutcome,
-        event: &str,
+        claim: &Claim,
     ) -> Result<Reply> {
         let (outcome, refusal, changed) = match outcome {
             WayOutcome::Done(changed) => match changed.check() {
@@ -785,11 +847,50 @@ impl<U: Unit> Runner<U> {
             },
             Err(e) => return Err(e),
         };
-        self.publish_record(&record, event).await?;
+        self.commit(&record, claim).await?;
         tracing::info!(unit = %self.ctx.unit, request = %record.request, way = %record.way,
             outcome = ?record.outcome, "override");
         let reply = answer_of(&record);
         Ok(if repeated { reply.repeated() } else { reply })
+    }
+
+    /// After its record: `evt.<unit>.override` from it, under the id that the claim
+    /// fixed, until the claim says it is published; then a refused `unskip` lets its
+    /// aside go, so that the message stays aside for another.
+    async fn commit(&self, record: &Record, claim: &Claim) -> Result<()> {
+        let hub = &self.ctx.hub;
+        if !claim.published {
+            let draft = Draft::new(format!("evt.{}.override", self.ctx.unit), to_value(record));
+            hub.publish(draft.v(V).id(&claim.event)).await?;
+            let name = self.claim_name(&record.request);
+            if let Some(doc) = hub.doc_get(&name).await? {
+                let published = Claim {
+                    published: true,
+                    ..claim.clone()
+                };
+                self.put_at(&name, &published, doc.revision).await?;
+            }
+        }
+        if record.way != UNSKIP || record.outcome != Outcome::Refused {
+            return Ok(());
+        }
+        let Some(id) = record.item.id.as_deref().filter(|id| is_id(id)) else {
+            return Ok(());
+        };
+        let name = self.aside_name(id);
+        let Some(doc) = hub.doc_get(&name).await? else {
+            return Ok(());
+        };
+        if let Ok(mut aside) = serde_json::from_value::<Aside>(doc.value)
+            && aside
+                .unskip
+                .as_ref()
+                .is_some_and(|t| t.request == record.request && t.refused.is_some())
+        {
+            aside.unskip = None;
+            self.put_at(&name, &aside, doc.revision).await?;
+        }
+        Ok(())
     }
 
     /// Write the claim, or read the one that another instance wrote first.
@@ -805,91 +906,106 @@ impl<U: Unit> Runner<U> {
         format!("doc.{}.aside.{id}", self.ctx.unit)
     }
 
-    /// `skip`: set aside the message that an instance cannot get past. The aside, written
-    /// first, sets it aside: an instance that has the message, now or given again at that
-    /// place, terminates it and does not hand it to the unit. Run again for one request,
-    /// it finds its own aside and finishes. `None`: another wrote the aside as it came.
+    /// `skip`: set aside a message that the unit cannot get past. Its first write moves
+    /// the stuck document from stuck to aside, by its revision, so that no try of the
+    /// message runs meanwhile; then the aside document. The instance that has the
+    /// delivery settles it, termed before it is terminated; the skip is done once it is
+    /// termed, and until then asked again. Run again for one request, it finds its own
+    /// writes and goes on from them.
     async fn skip(&mut self, ov: &Override, request: &str) -> Result<Option<WayOutcome>> {
+        let refused = |why: String| Ok(Some(WayOutcome::Refused(why)));
         let Some(id) = ov.item.id.clone().filter(|id| is_id(id)) else {
-            let why = "skip names the message by its id";
-            return Ok(Some(WayOutcome::Refused(why.into())));
+            return refused("skip names the message by its id".into());
         };
-        let name = self.aside_name(&id);
-        let doc = self.ctx.hub.doc_get(&name).await?;
-        let aside = doc
-            .as_ref()
-            .map(|d| serde_json::from_value::<Aside>(d.value.clone()));
-        match &aside {
-            Some(Ok(a)) if a.skip.as_deref() == Some(request) => return self.set_aside(id).await,
-            Some(Ok(a)) if a.skip.is_some() && !a.given => {
-                return Ok(Some(WayOutcome::Refused(format!("{id} is set aside"))));
-            }
-            _ => {}
-        }
-        let (message, place) = match self.stuck.as_ref().filter(|s| s.message.env.id == id) {
-            Some(s) => (s.message.to_json(), s.message.place.clone()),
-            None => match self.read::<Held>(&self.held_name(&id)).await {
-                Ok(Some(held)) if !held.cleared => (held.message, held.place),
-                Ok(_) | Err(HubError::Invalid(_)) => {
-                    return Ok(Some(WayOutcome::Refused(format!(
-                        "{id} is not a message that {} cannot get past",
-                        self.ctx.unit
-                    ))));
+        let not_stuck = format!(
+            "{id} is not a message that {} cannot get past",
+            self.ctx.unit
+        );
+        let (name, hub) = (self.held_name(&id), self.ctx.hub.clone());
+        let held = loop {
+            let Some(doc) = hub.doc_get(&name).await? else {
+                return refused(not_stuck);
+            };
+            let Ok(mut held) = serde_json::from_value::<Held>(doc.value) else {
+                return refused(not_stuck);
+            };
+            match held.hold {
+                Hold::Aside | Hold::Termed if held.skip.as_deref() == Some(request) => break held,
+                Hold::Aside | Hold::Termed => return refused(format!("{id} is set aside")),
+                // Tried again now: asked again once that try is over.
+                Hold::Trying => return Ok(None),
+                Hold::Past => return refused(not_stuck),
+                Hold::Stuck => {
+                    held.hold = Hold::Aside;
+                    held.skip = Some(request.to_owned());
+                    if self.put_at(&name, &held, doc.revision).await?.is_some() {
+                        break held;
+                    }
                 }
+            }
+        };
+        let aside = Aside {
+            message: held.message.clone(),
+            place: held.place.clone(),
+            skip: Some(request.to_owned()),
+            unskip: None,
+            extra: Default::default(),
+        };
+        let aside_name = self.aside_name(&id);
+        let written = match hub.doc_get(&aside_name).await? {
+            Some(doc) => match serde_json::from_value::<Aside>(doc.value.clone()) {
+                Ok(a) if a.skip == aside.skip && a.place == aside.place => true,
+                // Set aside before and given again: this is a second time.
+                _ => self
+                    .put_at(&aside_name, &aside, doc.revision)
+                    .await?
+                    .is_some(),
+            },
+            None => match hub.doc_create(&aside_name, to_value(&aside)).await {
+                Ok(_) => true,
+                Err(HubError::Conflict { .. }) => false,
                 Err(e) => return Err(e),
             },
         };
-        let value = to_value(&Aside {
-            message,
-            place,
-            skip: Some(request.to_owned()),
-            unskip: None,
-            given: false,
-            extra: Default::default(),
-        });
-        let written = match &doc {
-            // Set aside before and given again: this is a second time.
-            Some(doc) => self.ctx.hub.doc_update(&name, value, doc.revision).await,
-            None => self.ctx.hub.doc_create(&name, value).await,
-        };
-        match written {
-            Ok(_) => self.set_aside(id).await,
-            Err(HubError::Conflict { .. }) => Ok(None),
-            Err(e) => Err(e),
+        if !written {
+            return Ok(None);
         }
+        // Held here: settled now, as a try of it would.
+        if let Some(stuck) = self
+            .stuck
+            .take_if(|s| s.message.env.id == id && s.message.place == held.place)
+        {
+            self.handle(stuck.delivery, stuck.message).await?;
+        }
+        let settled = self.read::<Held>(&name).await.ok().flatten();
+        let termed = settled.is_some_and(|h| h.hold == Hold::Termed && h.place == held.place);
+        Ok(termed.then(|| {
+            WayOutcome::Done(Changed {
+                aside: Some(id),
+                ..Changed::default()
+            })
+        }))
     }
 
-    /// The aside of `id` is written: v2's dead letter, never given again. A delivery of
-    /// it here is terminated; its stuck document is cleared.
-    async fn set_aside(&mut self, id: String) -> Result<Option<WayOutcome>> {
-        if let Some(stuck) = self.stuck.take_if(|s| s.message.env.id == id) {
-            stuck.delivery.term().await?;
-            let place = stuck.message.place;
-            self.note(|s| {
-                s.stuck = None;
-                s.handled
-                    .push((place, id.clone(), Handled::Refused("set aside".into())));
-            });
-        }
-        self.past(&id).await?;
-        Ok(Some(WayOutcome::Done(Changed {
-            aside: Some(id),
-            ..Changed::default()
-        })))
+    /// The `skip` that set a message aside is committed: its record is published, or no
+    /// claim of the kit's names it.
+    async fn committed(&self, skip: &str) -> Result<bool> {
+        let claim = self.read::<Claim>(&self.claim_name(skip)).await;
+        Ok(claim.ok().flatten().is_none_or(|c| c.published))
     }
 
-    /// `unskip`: give the unit the message again. The request takes the aside first, by
-    /// its revision, so that one `unskip` alone gives it; then the unit has it, and the
-    /// aside says it is given. Run again for the request before that, the unit has it
-    /// again, as `handle` allows. Refused, the aside is let go: the message stays aside.
-    /// `None`: another instance wrote the aside as it ran.
+    /// `unskip`: give the unit a message set aside, once its `skip` is committed. The
+    /// request takes the aside by revision before the unit has it, under a lease of the
+    /// hub's clock for this attempt: another attempt of it waits out the lease and then
+    /// takes it over, and the one whose lease was taken over writes nothing more. How it
+    /// ended is written to the aside before its record: given; or refused, which the
+    /// record lets go. Asked again, it answers by what the aside says of it.
     async fn unskip(&mut self, ov: &Override, request: &str) -> Result<Option<WayOutcome>> {
+        let refused = |why: String| Ok(Some(WayOutcome::Refused(why)));
         let Some(id) = ov.item.id.clone().filter(|id| is_id(id)) else {
-            let why = "unskip names the message by its id";
-            return Ok(Some(WayOutcome::Refused(why.into())));
+            return refused("unskip names the message by its id".into());
         };
         let name = self.aside_name(&id);
-        let refused = |why: String| Ok(Some(WayOutcome::Refused(why)));
         let Some(doc) = self.ctx.hub.doc_get(&name).await? else {
             return refused(format!("{id} is not set aside"));
         };
@@ -900,57 +1016,63 @@ impl<U: Unit> Runner<U> {
             Ok(both) => both,
             Err(e) => return refused(format!("{name}: {e}")),
         };
-        let done = Changed {
-            aside: Some(id.clone()),
-            ..Changed::default()
-        };
-        let hub = self.ctx.hub.clone();
-        let put = async |aside: &Aside, revision| match hub
-            .doc_update(&name, to_value(aside), revision)
-            .await
+        if let Some(skip) = &aside.skip
+            && !self.committed(skip).await?
         {
-            Ok(r) => Ok(Some(r)),
-            Err(HubError::Conflict { .. }) => Ok(None),
-            Err(e) => Err(e),
-        };
-        let mut revision = doc.revision;
-        match aside.unskip.as_deref() {
-            Some(r) if r == request && aside.given => return Ok(Some(WayOutcome::Done(done))),
-            // Taken by this request and cut short: the unit has it again.
-            Some(r) if r == request => {}
-            Some(_) => return refused(format!("{id} is not set aside")),
-            None => {
-                aside.unskip = Some(request.to_owned());
-                let Some(r) = put(&aside, revision).await? else {
-                    return Ok(None);
-                };
-                revision = r;
-            }
-        }
-        let handled = self.unit.handle(&self.ctx, &message).await;
-        let refusal = match &handled {
-            Handled::Done => None,
-            Handled::Stuck(why) => {
-                Some(format!("{} still cannot get past it: {why}", self.ctx.unit))
-            }
-            Handled::Refused(why) => Some(format!(
-                "{} refuses it, so it stays aside: {why}",
-                self.ctx.unit
-            )),
-        };
-        aside.given = refusal.is_none();
-        if !aside.given {
-            aside.unskip = None;
-        }
-        if put(&aside, revision).await?.is_none() {
             return Ok(None);
         }
-        if let Some(why) = refusal {
+        let done = WayOutcome::Done(Changed {
+            aside: Some(id.clone()),
+            ..Changed::default()
+        });
+        let now = self.ctx.hub.clock().now();
+        let mut taken = match &aside.unskip {
+            Some(t) if t.request == request => match &t.refused {
+                _ if t.given => return Ok(Some(done)),
+                Some(why) => return refused(why.clone()),
+                // Another attempt of this request runs it: asked again after its lease.
+                None if t.until > now => return Ok(None),
+                None => t.clone(),
+            },
+            Some(t) if t.given => return refused(format!("{id} is not set aside")),
+            // Another request has it, until it is given or let go.
+            Some(_) => return Ok(None),
+            None => Taken {
+                request: request.to_owned(),
+                attempt: String::new(),
+                until: now,
+                given: false,
+                refused: None,
+            },
+        };
+        taken.attempt = new_id();
+        taken.until = now + self.retry;
+        aside.unskip = Some(taken.clone());
+        let Some(revision) = self.put_at(&name, &aside, doc.revision).await? else {
+            return Ok(None);
+        };
+        let handled = self.unit.handle(&self.ctx, &message).await;
+        let unit = &self.ctx.unit;
+        match &handled {
+            Handled::Done => taken.given = true,
+            Handled::Stuck(why) => {
+                taken.refused = Some(format!("{unit} still cannot get past it: {why}"));
+            }
+            Handled::Refused(why) => {
+                taken.refused = Some(format!("{unit} refuses it, so it stays aside: {why}"));
+            }
+        }
+        aside.unskip = Some(taken.clone());
+        // Taken over by a later attempt: its outcome is the one recorded.
+        if self.put_at(&name, &aside, revision).await?.is_none() {
+            return Ok(None);
+        }
+        if let Some(why) = taken.refused {
             return refused(why);
         }
         let (place, mid) = (message.place, message.env.id);
         self.note(|s| s.handled.push((place, mid, handled)));
-        Ok(Some(WayOutcome::Done(done)))
+        Ok(Some(done))
     }
 }
 
