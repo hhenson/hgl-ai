@@ -109,21 +109,21 @@ fn adoption_proof(
     .then_some(Adoption::Merged)
 }
 
-/// Of a group's creates, by the stream sequence of the note asking, whatever order they
+/// Of a group's creates, by the delivery position of the note asking, whatever order they
 /// arrived in (a naked note comes back after later ones): the review sent last (the latest
 /// head), else the latest PR verdict's branch with every verdict head to check, else
 /// the implement sent first. A new implementor tree still starts at the earliest
 /// creating note's sequence.
-pub fn choose_create(creates: Vec<(u64, Option<Create>)>) -> Option<(u64, Create)> {
-    let mut review: Option<(u64, Create)> = None;
-    let mut implement: Option<(u64, Create)> = None;
+pub fn choose_create<P: Copy + Ord>(creates: Vec<(P, Option<Create>)>) -> Option<(P, Create)> {
+    let mut review: Option<(P, Create)> = None;
+    let mut implement: Option<(P, Create)> = None;
     let mut pr = None;
     let mut verdict_heads = Vec::new();
-    let mut first = u64::MAX;
+    let first = creates
+        .iter()
+        .filter_map(|(pos, c)| c.as_ref().map(|_| *pos))
+        .min()?;
     for (seq, c) in creates {
-        if c.is_some() {
-            first = first.min(seq);
-        }
         match c {
             Some(c @ Create::Review { .. }) if review.as_ref().is_none_or(|(s, _)| seq > *s) => {
                 review = Some((seq, c))
@@ -162,8 +162,9 @@ pub fn choose_create(creates: Vec<(u64, Option<Create>)>) -> Option<(u64, Create
         .or(implement)
 }
 
-/// A task's class and the stream sequence of the note that set it (PROTO-21).
-pub type Classed = (Option<TaskClass>, Option<u64>);
+type Position = (Option<i128>, u64);
+/// A task's class and the generation and sequence that set it (PROTO-21).
+pub type Classed = (Option<TaskClass>, Option<Position>);
 
 /// The task's class after these notes (docs/roles.md §3), in stream order: an `assign`
 /// sets it (triage may reclass a task by assigning it again); a `sendback` only moves it up
@@ -171,17 +172,31 @@ pub type Classed = (Option<TaskClass>, Option<u64>);
 /// in this turn or a later one) changes nothing. The note at `made_by` made the tree of a
 /// task that moved here (a `sendback --to` this seat): its class sets the class, as an
 /// `assign` would, over the record it moved from.
-pub fn task_class(recorded: Classed, notes: &[(u64, u64, Note)], made_by: Option<u64>) -> Classed {
+pub fn task_class(
+    recorded: Classed,
+    stream: Option<i128>,
+    notes: &[(u64, u64, Note)],
+    made_by: Option<u64>,
+) -> Classed {
+    // A kept legacy checkout compares by sequence on its first stamped
+    // delivery. A fresh checkout inherits the previous seat's class but
+    // cannot bind an unstamped predecessor's cursor to the new stream.
+    let at = match recorded.1 {
+        Some((None, _)) if made_by.is_some() && stream.is_some() => None,
+        pos => pos.map(|(s, n)| (s.or(stream), n)),
+    };
+    let recorded = (recorded.0, at);
     let mut by_seq: Vec<&(u64, u64, Note)> = notes.iter().collect();
     by_seq.sort_by_key(|(seq, _, _)| *seq);
     by_seq.iter().fold(recorded, |(c, at), (seq, _, n)| {
-        if at.is_some_and(|a| *seq <= a) {
+        let pos = (stream, *seq);
+        if at.is_some_and(|a| pos <= a) {
             return (c, at);
         }
         match (n.kind, n.class) {
-            (_, Some(new)) if made_by == Some(*seq) => (Some(new), Some(*seq)),
-            (Kind::Assign, Some(new)) => (Some(new), Some(*seq)),
-            (Kind::Sendback, Some(new)) if c.is_none_or(|c| new > c) => (Some(new), Some(*seq)),
+            (_, Some(new)) if made_by == Some(*seq) => (Some(new), Some(pos)),
+            (Kind::Assign, Some(new)) => (Some(new), Some(pos)),
+            (Kind::Sendback, Some(new)) if c.is_none_or(|c| new > c) => (Some(new), Some(pos)),
             _ => (c, at),
         }
     })
@@ -192,8 +207,8 @@ pub fn task_class(recorded: Classed, notes: &[(u64, u64, Note)], made_by: Option
 pub fn newest_class(recs: &[TreeRecord], task: &TaskKey) -> Classed {
     recs.iter()
         .filter(|r| &r.task == task && !r.review && r.class.is_some())
-        .max_by_key(|r| (r.class_seq, r.created_at.clone()))
-        .map_or((None, None), |r| (r.class, r.class_seq))
+        .max_by_key(|r| (r.class_position(None), &r.created_at))
+        .map_or((None, None), |r| (r.class, r.class_position(None)))
 }
 
 /// Where a kept implementor tree's class starts from when a turn brings it newer handoffs
@@ -206,31 +221,54 @@ pub fn newest_class(recs: &[TreeRecord], task: &TaskKey) -> Classed {
 /// by sequence, as [`choose_create`] picks, and as turns one note at a time would).
 pub fn reused_start(
     own: Classed,
-    own_handoff: Option<u64>,
+    own_handoff: Option<Position>,
     own_key: &str,
     recs: &[TreeRecord],
     task: &TaskKey,
-    handoffs: &[u64],
+    handoffs: &[Position],
 ) -> (Classed, Option<u64>) {
-    let newest = newest_class(recs, task);
-    let from = if newest.1 > own.1 { newest } else { own };
+    let stream = handoffs.iter().max().and_then(|p| p.0);
+    let own = (own.0, own.1.map(|(s, n)| (s.or(stream), n)));
+    // Only this kept checkout can migrate its legacy cursor to the
+    // incoming stream. Another checkout can supply a missing class,
+    // but its unstamped sequence cannot order notes in this stream.
+    let (class, position) = newest_class(recs, task);
+    let position = position.filter(|(s, _)| s.is_some() || stream.is_none());
+    let from = if position > own.1 || own.0.is_none() {
+        (class, position)
+    } else {
+        own
+    };
     let Some(&last) = handoffs.iter().max() else {
         return (from, None);
     };
     let between = recs
         .iter()
         .filter(|r| &r.task == task && !r.review && r.key() != own_key)
-        .filter_map(|r| r.handoff_seq.or(r.seq))
+        .filter_map(|r| {
+            let (stream, seq) = r.handoff_position();
+            seq.map(|s| (stream, s))
+        })
         .filter(|h| *h < last && own_handoff.is_none_or(|o| *h > o))
         .max();
     let made_by = between.and_then(|b| handoffs.iter().copied().filter(|h| *h > b).min());
-    (from, made_by)
+    (from, made_by.map(|(_, seq)| seq))
 }
 
 /// The stream sequence of the newest `assign` or `sendback` among these notes: a handoff
 /// that moved the task to this seat (PROTO-21).
 pub fn newest_handoff(notes: &[(u64, u64, Note)]) -> Option<u64> {
     handoffs(notes).max()
+}
+
+// Like DeliveryStamp::checkout, compare an unstamped checkout by sequence
+// in the incoming stream. Only an equal or newer delivery can bind it.
+fn prior_handoff(file: &TaskFile, stream: Option<i128>) -> (Option<i128>, Option<u64>) {
+    if file.notes_stream.is_none() && stream.is_some() {
+        (stream, file.effective_seq())
+    } else {
+        (file.notes_stream, file.handoff_seq)
+    }
 }
 
 /// The stream sequences of the `assign` and `sendback` notes among these.
@@ -399,6 +437,8 @@ impl<B: BusApi> LaunchHost for Bridge<B> {
         let running = self.mark_turn(
             &job.seat,
             &job.target,
+            job.notes_stream,
+            newest_handoff(&job.notes),
             job.notes.iter().map(|n| n.0).max(),
             draft.runbook.clone(),
         );
@@ -578,7 +618,7 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
             dirs.push(dir);
         }
         let mut made = Vec::with_capacity(job.set_trees.len());
-        for ((seq, task, create), dir) in job.set_trees.iter().zip(&dirs) {
+        for ((stamp, task, create), dir) in job.set_trees.iter().zip(&dirs) {
             if dir.join(TASK_FILE).exists() {
                 clear_review(self.host, self.bus, self.trees, seat, task, dir)
                     .await
@@ -590,9 +630,13 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                     .map_err(Outcome::PrepFailed)?;
             }
             let trees = self.trees.clone();
-            let (s, t, c, seq) = (seat.clone(), task.clone(), create.clone(), *seq);
+            let (s, t, c) = (seat.clone(), task.clone(), create.clone());
+            let position = (
+                (stamp.stream_created > 0).then_some(stamp.stream_created),
+                stamp.seq,
+            );
             let created = tokio::task::spawn_blocking(move || {
-                trees.create_for_checked(&s, &t, &c, seq, &|| None, &|_| Ok(true))
+                trees.create_for_checked(&s, &t, &c, position, &|| None, &|_| Ok(true))
             })
             .await
             .map_err(|e| Outcome::PrepFailed(e.to_string()))?
@@ -655,9 +699,10 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                 let mut start: Option<(Classed, Option<u64>)> = None;
                 let mut made = false;
                 let mut file = match &job.create {
-                    Some((seq, c)) => {
+                    Some((stamp, c)) => {
                         let trees = self.trees.clone();
-                        let (s, t, c, seq) = (name.clone(), task.clone(), c.clone(), *seq);
+                        let (s, t, c, seq) = (name.clone(), task.clone(), c.clone(), stamp.seq);
+                        let stream = (stamp.stream_created > 0).then_some(stamp.stream_created);
                         // No GitHub call during a hold (ROLE-19).
                         let title = job.hold.is_none().then(|| self.deps.title.clone());
                         let lookup = job.hold.is_none().then(|| self.deps.pulls.clone());
@@ -668,7 +713,7 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                                     None => c,
                                 }
                             } else { c };
-                            trees.create_for_checked(&s, &t, &c, seq, &|| new_title(title.as_deref(), &t), &|branch| {
+                            trees.create_for_checked(&s, &t, &c, (stream, seq), &|| new_title(title.as_deref(), &t), &|branch| {
                                 let lookup = lookup.as_ref().ok_or_else(|| hgl_ai_tree::TreeError::Invalid("cannot check merged branches during a hold".into()))?;
                                 lookup.branch_merged(&t.repo, branch)
                                     .map(|merged| !merged)
@@ -709,11 +754,14 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                 // record, and its branch the commits pushed there.
                 // A tree whose first turn never finished has no handoff yet: the note that
                 // made it is one of these.
-                let newer: Vec<u64> = if made || *review {
+                let newer: Vec<Position> = if made || *review {
                     Vec::new()
                 } else {
                     handoffs(&job.notes)
-                        .filter(|n| file.handoff_seq.is_none_or(|h| *n > h))
+                        .filter(|n| {
+                            (job.notes_stream, Some(*n)) > prior_handoff(&file, job.notes_stream)
+                        })
+                        .map(|n| (job.notes_stream, n))
                         .collect()
                 };
                 // After a restart a follow-up can precede redelivery. Before
@@ -721,7 +769,8 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                 // reached the registry (#1613).
                 let check_done = !made
                     && !*review
-                    && file.assign_done_seq < file.handoff_seq.max(file.assign_seq).max(file.seq);
+                    && (file.assign_done_stream, file.assign_done_seq)
+                        < (file.notes_stream, file.effective_seq());
                 if check_done {
                     let key = hgl_ai_proto::tree_key(self.trees.host(), &name, task, false);
                     let registered = match self.bus.tree_record(&key).await {
@@ -736,8 +785,11 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                         && rec.key() == key
                         && rec.seq == file.seq
                         && rec.created_at == file.created_at
-                        && rec.assign_done_seq > file.assign_done_seq
+                        && rec.assign_done_seq.is_some()
+                        && (rec.assign_done_stream, rec.assign_done_seq)
+                            > (file.assign_done_stream, file.assign_done_seq)
                     {
+                        file.assign_done_stream = rec.assign_done_stream;
                         file.assign_done_seq = rec.assign_done_seq;
                         if let Err(e) = hgl_ai_tree::write_task(&dir, &file) {
                             return Err(Outcome::PrepFailed(format!(
@@ -750,8 +802,8 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                     let recs = self.tree_records(task).await;
                     let own = hgl_ai_proto::tree_key(self.trees.host(), &name, task, false);
                     start = Some(reused_start(
-                        (file.class, file.class_seq),
-                        file.handoff_seq,
+                        (file.class, file.class_position()),
+                        file.handoff_seq.map(|n| (file.notes_stream, n)),
                         &own,
                         &recs,
                         task,
@@ -908,9 +960,16 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                 )));
             }
         }
-        let (class, class_seq) = match (file.as_ref(), start) {
-            (Some(_), Some((from, made_by))) => task_class(from, &job.notes, made_by),
-            (Some(f), None) => task_class((f.class, f.class_seq), &job.notes, None),
+        let (class, class_position) = match (file.as_ref(), start) {
+            (Some(_), Some((from, made_by))) => {
+                task_class(from, job.notes_stream, &job.notes, made_by)
+            }
+            (Some(f), None) => task_class(
+                (f.class, f.class_position()),
+                job.notes_stream,
+                &job.notes,
+                None,
+            ),
             (None, _) => (None, None),
         };
         // The class picks the seat, not the model (PROTO-21): the seat's binding runs it.
@@ -963,8 +1022,19 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
             let handoff = implementor
                 .then(|| newest_handoff(&job.notes))
                 .flatten()
-                .filter(|n| f.handoff_seq.is_none_or(|h| *n > h));
+                .filter(|n| {
+                    let next = (job.notes_stream, Some(*n));
+                    let prior = prior_handoff(f, job.notes_stream);
+                    next > prior || (next == prior && f.notes_stream != job.notes_stream)
+                });
             if let Some(n) = handoff {
+                if f.notes_stream != job.notes_stream {
+                    f.created_stream = f.created_stream.or(f.notes_stream);
+                    // Only a legacy, unfinished assignment can precede the
+                    // first stamped Sendback. A known older stream cannot.
+                    f.assign_seq = f.unfinished_assign(job.notes_stream).filter(|a| *a < n);
+                }
+                f.notes_stream = job.notes_stream;
                 f.handoff_seq = Some(n);
             }
             let assign = implementor
@@ -976,7 +1046,9 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                         .max()
                 })
                 .flatten()
-                .filter(|n| f.assign_seq.is_none_or(|a| *n > a));
+                .filter(|n| {
+                    job.notes_stream == f.notes_stream && f.assign_seq.is_none_or(|a| *n > a)
+                });
             if let Some(n) = assign {
                 f.assign_seq = Some(n);
             }
@@ -993,11 +1065,15 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                 start.ordinal = next;
                 f.sequence_start = Some(start);
             }
-            let reclassed = (f.class, f.class_seq) != (class, class_seq);
+            let (class_stream, class_seq) = class_position.unzip();
+            let class_stream = class_stream.flatten();
+            let reclassed =
+                (f.class, f.class_stream, f.class_seq) != (class, class_stream, class_seq);
             if reclassed {
                 tracing::info!(seat = %name, target = %job.target, from = ?f.class, to = ?class, ?class_seq, "task class");
                 f.class = class;
                 f.class_seq = class_seq;
+                f.class_stream = class_stream;
             }
             if (added_author || reclassed || handoff.is_some() || assign.is_some() || admitted)
                 && let Err(e) = hgl_ai_tree::write_task(&dir, f)
@@ -2231,8 +2307,12 @@ mod tests {
             families: Vec::new(),
             class: None,
             class_seq: None,
+            class_stream: None,
+            created_stream: None,
+            notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
+            assign_done_stream: None,
             assign_done_seq: None,
             sequence_start: None,
             local_branch: None,
@@ -2308,30 +2388,35 @@ mod tests {
             families: Vec::new(),
             class,
             class_seq,
+            class_stream: None,
+            created_stream: None,
             seq: handoff_seq,
+            notes_stream: None,
             handoff_seq,
             assign_seq: None,
+            assign_done_stream: None,
             assign_done_seq: None,
             sequence_start: None,
         };
         let w1 = rec("w1", Some(Simple), Some(3), Some(3));
         let w2 = rec("w2", Some(Complex), Some(7), Some(7));
-        let own = (w1.class, w1.class_seq);
-        let start =
-            |recs: &[TreeRecord], h| reused_start(own, Some(3), &w1.key(), recs, &task, &[h]);
+        let own = (w1.class, w1.class_seq.map(|s| (None, s)));
+        let start = |recs: &[TreeRecord], h| {
+            reused_start(own, Some((None, 3)), &w1.key(), recs, &task, &[(None, h)])
+        };
         // Moved to w2 at 7, back at 9: w2's class, and the note at 9 moved it.
         let both = [w1.clone(), w2.clone()];
-        assert_eq!(start(&both, 9), ((Some(Complex), Some(7)), Some(9)));
+        assert_eq!(start(&both, 9), ((Some(Complex), Some((None, 7))), Some(9)));
         let sb = |seq, c| classed(seq, Kind::Sendback, c);
         let (from, made_by) = start(&both, 9);
         assert_eq!(
-            task_class(from, &[sb(9, None)], made_by),
-            (Some(Complex), Some(7)),
+            task_class(from, None, &[sb(9, None)], made_by),
+            (Some(Complex), Some((None, 7))),
             "no class: the interim tree's"
         );
         assert_eq!(
-            task_class(from, &[sb(9, Some(Standard))], made_by),
-            (Some(Standard), Some(9)),
+            task_class(from, None, &[sb(9, Some(Standard))], made_by),
+            (Some(Standard), Some((None, 9))),
             "the move's class sets it"
         );
         // Never moved: its own, and a lower sendback leaves it.
@@ -2340,38 +2425,71 @@ mod tests {
         // A note older than the other tree's handoff moved nothing, and the class keeps
         // the newer sequence, so the old note changes nothing.
         let (from, made_by) = start(&both, 5);
-        assert_eq!((from, made_by), ((Some(Complex), Some(7)), None));
-        assert_eq!(task_class(from, &[sb(5, Some(Standard))], made_by), from);
+        assert_eq!((from, made_by), ((Some(Complex), Some((None, 7))), None));
+        assert_eq!(
+            task_class(from, None, &[sb(5, Some(Standard))], made_by),
+            from
+        );
         // The own record newer than the other's: kept.
         let w2_old = rec("w2", Some(Complex), Some(2), Some(2));
         assert_eq!(start(&[w1.clone(), w2_old], 9), (own, None));
         // r1's batches on PR 75: the first handoff after w2's moved it back, as one note at a
         // time would, whatever came after it in the batch.
-        let batch = |hs: &[u64]| reused_start(own, Some(3), &w1.key(), &both, &task, hs);
+        let batch = |hs: &[u64]| {
+            reused_start(
+                own,
+                Some((None, 3)),
+                &w1.key(),
+                &both,
+                &task,
+                &hs.iter().map(|&s| (None, s)).collect::<Vec<_>>(),
+            )
+        };
         let (from, made_by) = batch(&[11, 9]);
         assert_eq!(made_by, Some(9));
         assert_eq!(
-            task_class(from, &[sb(9, None), sb(11, Some(Simple))], made_by),
-            (Some(Complex), Some(7)),
+            task_class(from, None, &[sb(9, None), sb(11, Some(Simple))], made_by),
+            (Some(Complex), Some((None, 7))),
             "a lower sendback after the move does not move it down"
         );
         let (from, made_by) = batch(&[9, 11]);
         assert_eq!(
-            task_class(from, &[sb(9, Some(Standard)), sb(11, None)], made_by),
-            (Some(Standard), Some(9)),
+            task_class(from, None, &[sb(9, Some(Standard)), sb(11, None)], made_by),
+            (Some(Standard), Some((None, 9))),
             "the move's own class"
         );
-        assert_eq!(batch(&[]), ((Some(Complex), Some(7)), None));
+        assert_eq!(batch(&[]), ((Some(Complex), Some((None, 7))), None));
         // r1's minor 3: a tree whose first turn never finished has no handoff yet; the note
         // that made it, delivered again, still moved the task.
         assert_eq!(
-            reused_start(own, None, &w1.key(), &both, &task, &[9]).1,
+            reused_start(own, None, &w1.key(), &both, &task, &[(None, 9)]).1,
             Some(9)
         );
         // Its own record again in the listing is not another tree.
         assert_eq!(
             start(&[rec("w1", Some(Simple), Some(3), Some(8))], 9),
             (own, None)
+        );
+        // On the first stamped handoff only the local legacy cursor
+        // migrates. A remote cursor needs its own stream evidence.
+        let stamped = |local, records: &[TreeRecord]| {
+            reused_start(
+                local,
+                Some((Some(20), 3)),
+                &w1.key(),
+                records,
+                &task,
+                &[(Some(20), 9)],
+            )
+            .0
+        };
+        assert_eq!(stamped(own, &both), (Some(Simple), Some((Some(20), 3))));
+        assert_eq!(stamped((None, None), &both), (Some(Complex), None));
+        let mut proved = w2;
+        proved.notes_stream = Some(20);
+        assert_eq!(
+            stamped(own, &[proved]),
+            (Some(Complex), Some((Some(20), 7)))
         );
     }
 
@@ -2395,7 +2513,7 @@ mod tests {
         let a = |seq, c| classed(seq, Kind::Assign, Some(c));
         let sb = |seq, c| classed(seq, Kind::Sendback, c);
         let tc = |rec: Option<TaskClass>, notes: &[(u64, u64, Note)]| {
-            task_class((rec, None), notes, None).0
+            task_class((rec, None), None, notes, None).0
         };
         assert_eq!(tc(None, &[a(1, Simple)]), Some(Simple));
         assert_eq!(tc(Some(Standard), &[sb(5, None)]), Some(Standard), "kept");
@@ -2421,39 +2539,52 @@ mod tests {
         assert_eq!(tc(Some(Simple), &[note]), Some(Simple));
         // r3's finding 2: the sequence that set it is kept, and older notes change nothing.
         assert_eq!(
-            task_class((None, None), &[a(3, Simple)], None),
-            (Some(Simple), Some(3))
+            task_class((None, None), None, &[a(3, Simple)], None),
+            (Some(Simple), Some((None, 3)))
         );
-        let up = (Some(Complex), Some(5));
+        let up = (Some(Complex), Some((None, 5)));
         assert_eq!(
-            task_class(up, &[a(3, Simple)], None),
+            task_class(
+                (Some(Simple), Some((None, 40))),
+                Some(10),
+                &[sb(39, Some(Complex))],
+                None
+            ),
+            (Some(Simple), Some((Some(10), 40))),
+            "an older delivery cannot escalate an unstamped legacy class"
+        );
+        assert_eq!(
+            task_class(up, None, &[a(3, Simple)], None),
             up,
             "an older assign again"
         );
         assert_eq!(
-            task_class(up, &[a(5, Simple)], None),
+            task_class(up, None, &[a(5, Simple)], None),
             up,
             "the same note again"
         );
         assert_eq!(
-            task_class(up, &[a(6, Simple)], None),
-            (Some(Simple), Some(6)),
+            task_class(up, None, &[a(6, Simple)], None),
+            (Some(Simple), Some((None, 6))),
             "a newer one"
         );
         assert_eq!(
-            task_class(up, &[sb(8, Some(Simple))], None),
+            task_class(up, None, &[sb(8, Some(Simple))], None),
             up,
             "a lower sendback"
         );
         // The sendback that made the tree of a task moved here sets its class.
-        let moved = (Some(Complex), Some(5));
+        let moved = (Some(Complex), Some((None, 5)));
         assert_eq!(
-            task_class(moved, &[sb(7, Some(Standard))], Some(7)),
-            (Some(Standard), Some(7))
+            task_class(moved, None, &[sb(7, Some(Standard))], Some(7)),
+            (Some(Standard), Some((None, 7)))
         );
-        assert_eq!(task_class(moved, &[sb(7, Some(Standard))], None), moved);
         assert_eq!(
-            task_class(moved, &[sb(7, None)], Some(7)),
+            task_class(moved, None, &[sb(7, Some(Standard))], None),
+            moved
+        );
+        assert_eq!(
+            task_class(moved, None, &[sb(7, None)], Some(7)),
             moved,
             "no class, no change"
         );

@@ -25,9 +25,13 @@ async fn intake_suppresses_handled_items_and_only_announces_a_later_reopen() {
         families: Vec::new(),
         class: None,
         class_seq: None,
+        class_stream: None,
+        created_stream: None,
         seq: None,
+        notes_stream: None,
         handoff_seq: None,
         assign_seq: None,
+        assign_done_stream: None,
         assign_done_seq: None,
         sequence_start: None,
     })

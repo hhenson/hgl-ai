@@ -561,8 +561,9 @@ standing Ready while it is retained.
   `<host>.<seat>.<repo>-<issue>` with its path, branch, creation time and
   last measured size. The daily report re-registers each tree by a revision
   compare-and-set merged with the record held, so a fresher record never goes
-  back: `families` only grow, `handoff_seq` and `class_seq` never fall, and of
-  two trees made at that key the later made (by `seq`, then creation time) stays.
+  back. `families` only grow. Compare each handoff and class update by its
+  own stream generation and sequence. Of two trees made at that key the later
+  made (by `created_stream`, then `seq`, then creation time) stays.
   It writes a tree only while that tree's `task.json` still names it, checked
   under a per-key lock that a removal holds across its deregistering, so a tree
   removed after the listing is not registered again.
@@ -585,8 +586,10 @@ standing Ready while it is retained.
   cannot be read, an ending note while its end cannot be recorded (PROTO-8). An ending
   note whose end `HGL_ENDED` already holds (a redelivery) is acknowledged
   without action. An ending note acts only on a tree made for a note with a
-  lower sequence than its own (`task.json` records it) and on that tree's turn;
-  a tree made for a later note is a restart of the task and is left alone. Of
+  lower position than its own (`task.json` records it) and on that tree's turn.
+  Immediate removal and the cleanup journal compare the notes stream creation
+  time first, then the sequence of the latest handoff or tree creation.
+  A tree made for a later note is a restart of the task and is left alone. Of
   the notes of a turn it stops, the later ones are naked, not acknowledged. A
   removal that fails (a salvage patch that cannot be written, a local branch git
   refuses to delete: the task directory then stays, its record set aside before the
@@ -877,6 +880,24 @@ standing Ready while it is retained.
   the seat of the task's implementor tree with the newest handoff (else `seq`) is its current
   seat, and `gh approve` and `gh sendback` without `--to` go only there (`landed` and
   `closed` still reach every seat that has a tree, PROTO-14).
+  For admission, `notes_stream` in the task file, tree and active turn records
+  the creation time of the delivery's notes stream in Unix nanoseconds.
+  Compare the stream first, then the handoff sequence. The turn's `through`
+  cursor includes ordinary follow-ups. Only an `assign` or `sendback` advances
+  `handoff_seq` and proves ownership. A later handoff leaves the creation
+  pair (`created_stream`, `seq`) intact. Only a class-setting note advances
+  (`class_stream`, `class_seq`). Bind a legacy class sequence to the
+  checkout's existing `notes_stream` before advancing the handoff. Without
+  either stamp, preserve sequence order on the first stamped delivery
+  to a kept checkout. A fresh checkout inherits the unstamped predecessor's
+  class without its cursor. Its creating Assign or Sendback can set a class.
+  Keep `assign_done_stream` and
+  `assign_done_seq` together through tree merges. A later Sendback cannot
+  change the origin of a completed assignment. Preserve the origin on
+  republication and remap host keys in `notes_streams` even when relabel
+  resumes after source removal. If a copy survives stream replacement before
+  source removal, verify the whole copy before retaining its inferred origin.
+  A relabel preserves the checkout's displacement even while both copies exist.
 - **PROTO-17 — Failover.** A seat may list fallback bindings. A quota refusal
   is known from the CLI's structured output (an error event or result and its
   status), never from text on stderr. On one, the bridge holds the notes and
@@ -1382,15 +1403,44 @@ request found merged at the head asked for with neither a record nor a `landed.l
 line has every step done then. `main` is written only whole: a failed read is tried three times, then the
 landing fails; a repository with no `main` (HTTP 404) is left out with a warning.
 
-`HGL_ENDED/<seat>.<repo>-<issue>` holds `{"seq", "ended_at"}`: the stream
-sequence of the note that ended the task for the seat. A later end replaces an
-earlier one; a record outlives the notes stream by a day.
+`HGL_ENDED/<seat>.<repo>-<issue>` holds `{"seq", "ended_at", "stream"}`.
+The stream creation time and sequence identify the delivery that ended the task.
+A later end replaces an earlier one. A record outlives the notes stream by a day.
 
-`HGL_ENDED/<seat>.<repo>-<issue>.assign` records the latest clean assignment
-sequence with the same format, retention and compare-and-set rule. It leaves the
-task open. A successor uses it to finish a pending tree registration after
+`HGL_ENDED/<seat>.<repo>-<issue>.buffer.<stream>.<seq>.<lease>` records
+a bridge buffering an Assign or Sendback. The suffix is the SHA-256 hex
+digest of the seat lease token. The bridge writes the marker before making
+the delivery runnable and verifies the exact stream, seat, task and kind.
+Capacity rechecks the marker against the current lease on every recovery.
+Renewal preserves it. Expiry or takeover ends temporary retention, even if
+an older checkpoint recorded buffering. Buffering alone cannot transfer
+ownership. Admitted work keeps its slot until landing or closure.
+
+Before planning, the bridge requires a live buffer marker and a reservation
+for the exact delivery. For work outside the capacity checkpoint, it reserves
+the retained delivery in `HGL_ENDED/_dispatch.starts` under the admission
+write fence. A missing delivery without either reservation loses its marker
+before the bridge discards it. Dispatch includes these starts in capacity
+and checks their revision at publication. The coordinator clears only the
+batch revision it reconciled, after publishing the durable checkpoint.
+
+`HGL_ENDED/<seat>.<repo>-<issue>.assign` records the latest clean Assign or
+Sendback handoff with the same format, retention and compare-and-set rule.
+The bridge first records the exact completion at the same key with suffix
+`.<stream>.<seq>.done`. A later Sendback can advance the latest handoff
+while the Assign still needs tree repair. The exact record survives until
+the bucket's retention limit. The bridge waits for both writes before
+acknowledging successful work. On replay it finishes the shared cursor
+write even when the exact receipt or checkout already proves completion.
+A later cursor stands. The task stays open. A successor uses
+the shared record to finish a pending tree registration after
 handover. Upgrade all bridges that can serve a seat before relying on this
-recovery during a registry outage.
+recovery during a registry outage. When recovering a queued assignment across
+stream replacement, match both stream and sequence. Before acknowledging an
+assignment, bind a legacy completion with the same sequence to the delivery's
+stream only if the KV write falls after stream creation and that stream still
+exists at verification. A timestamp alone cannot prove the generation once
+the stream has been replaced.
 
 ## 9. Host record
 

@@ -185,9 +185,13 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
         families: Vec::new(),
         class: None,
         class_seq: None,
+        class_stream: None,
+        created_stream: None,
         seq: None,
+        notes_stream: None,
         handoff_seq: None,
         assign_seq: None,
+        assign_done_stream: None,
         assign_done_seq: None,
         sequence_start: None,
     };
@@ -350,9 +354,13 @@ async fn concurrent_tree_merges_lose_nothing(layout: Layout) {
         families: Vec::new(),
         class: None,
         class_seq: None,
+        class_stream: None,
+        created_stream: None,
         seq: Some(1),
+        notes_stream: None,
         handoff_seq: None,
         assign_seq: None,
+        assign_done_stream: None,
         assign_done_seq: None,
         sequence_start: None,
     };
@@ -484,6 +492,78 @@ async fn bridge_host_names_the_serving_host(layout: Layout) {
     assert_eq!(bus.bridge_host(&seat("claude")).await.unwrap(), None);
 }
 
+/// An older bridge's unstamped completion proves only its own sequence on
+/// the stream it was written in, while that stream is live (PROTO §8).
+async fn a_legacy_completion_counts_only_on_its_live_stream(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let other = hub.bus().await;
+    let (worker, t) = (
+        seat("w1"),
+        TaskKey {
+            repo: "hgl-compiler".into(),
+            issue: 993,
+        },
+    );
+    let js = hub.raw().await;
+    let created = |info: &jetstream::stream::Info| info.created.unix_timestamp_nanos();
+    let mut notes = js.get_stream("HGL_NOTES").await.unwrap();
+    let first = created(notes.info().await.unwrap());
+    let at = |stream_created, seq| hgl_ai_bus::DeliveryStamp {
+        stream_created,
+        seq,
+    };
+    // An older bridge wrote the marker without its stream.
+    js.get_key_value("HGL_ENDED")
+        .await
+        .unwrap()
+        .put(
+            "w1.hgl-compiler-993.assign",
+            r#"{"seq":9,"ended_at":"20261217T000000Z"}"#.into(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        other
+            .legacy_completion(&worker, &t, at(first, 9))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !other
+            .legacy_completion(&worker, &t, at(first, 8))
+            .await
+            .unwrap()
+    );
+    let stamped = seat("w2");
+    bus.assign_done_delivery(&stamped, &t, at(first, 9))
+        .await
+        .unwrap();
+    assert!(
+        !other
+            .legacy_completion(&stamped, &t, at(first, 9))
+            .await
+            .unwrap()
+    );
+
+    // The replacement reuses sequences. The old marker proves neither.
+    let config = notes.cached_info().config.clone();
+    js.delete_stream("HGL_NOTES").await.unwrap();
+    notes = js.create_stream(config).await.unwrap();
+    let second = created(notes.cached_info());
+    assert!(second > first);
+    for stream in [first, second] {
+        assert!(
+            !other
+                .legacy_completion(&worker, &t, at(stream, 9))
+                .await
+                .unwrap()
+        );
+    }
+}
+
 async fn ended_tasks_are_shared_and_a_later_end_stands(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
         return;
@@ -501,6 +581,40 @@ async fn ended_tasks_are_shared_and_a_later_end_stands(layout: Layout) {
     );
     assert_eq!(other.assign_done_put(&seat("w1"), &t, 8).await.unwrap(), 9);
     assert_eq!(bus.assign_done_get(&seat("w2"), &t).await.unwrap(), None);
+    // A later Sendback advances the latest handoff while repair of
+    // the Assign is interrupted. Another host can still prove both.
+    let worker = seat("w2");
+    let stream = bus.notes_created().await.unwrap();
+    let stamp = |seq| hgl_ai_bus::DeliveryStamp {
+        stream_created: stream,
+        seq,
+    };
+    for seq in [1, 2, 1] {
+        bus.assign_done_delivery(&worker, &t, stamp(seq))
+            .await
+            .unwrap();
+    }
+    assert_eq!(other.assign_done_get(&worker, &t).await.unwrap(), Some(2));
+    for seq in [1, 2] {
+        assert!(
+            other
+                .completed_in_stream(&worker, &t, seq, stream)
+                .await
+                .unwrap()
+        );
+    }
+    assert!(
+        !other
+            .completed_in_stream(&worker, &t, 1, stream + 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !other
+            .completed_in_stream(&worker, &t, 3, stream)
+            .await
+            .unwrap()
+    );
     assert_eq!(bus.ended_get(&seat("w1"), &t).await.unwrap(), None);
     assert_eq!(bus.ended_put(&seat("w1"), &t, 10).await.unwrap(), 10);
     assert_eq!(
@@ -535,6 +649,39 @@ async fn ended_tasks_are_shared_and_a_later_end_stands(layout: Layout) {
         bus.ended_get(&seat("w1"), &u).await.unwrap().unwrap().seq,
         21
     );
+}
+
+async fn admission_lease_release_before_and_after_subscription(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let owner = hub.ready().await;
+    let writer = hub.bus().await;
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 2268,
+    };
+    let worker = seat("w1");
+    for (seq, target) in [(1, "admission:subscribe"), (2, "admission:waiting")] {
+        let mut lease = owner
+            .lock_acquire("lock.dispatch.commit", "owner")
+            .await
+            .unwrap();
+        let pause = writer.pause_write_fixture(target, 0);
+        let mut write = Box::pin(writer.ended_put(&worker, &task, seq));
+        tokio::select! {
+            _ = pause.wait() => {}
+            result = &mut write => panic!("missed {target}: {result:?}"),
+        }
+        lease.refresh().await.unwrap();
+        assert!(lease.release().await.unwrap());
+        let (_, result) = tokio::join!(pause.wait(), write);
+        assert_eq!(result.unwrap(), seq);
+        assert_eq!(
+            owner.ended_get(&worker, &task).await.unwrap().unwrap().seq,
+            seq
+        );
+    }
 }
 
 async fn kv_snapshots(layout: Layout) {
@@ -645,9 +792,13 @@ async fn coordination_reads_use_granted_subjects(layout: Layout) {
         families: vec![],
         class: None,
         class_seq: None,
+        class_stream: None,
+        created_stream: None,
         seq: None,
+        notes_stream: None,
         handoff_seq: None,
         assign_seq: None,
+        assign_done_stream: None,
         assign_done_seq: None,
         sequence_start: None,
     };
@@ -939,7 +1090,10 @@ async fn bridge_sightings_survive_presence_and_retire_on_relabel(layout: Layout)
     assert!(bus.bridge_sightings().await.unwrap().is_empty());
 }
 
-live_cases! { deployed_single_account: OldUsers; { coordination_reads_use_granted_subjects } }
+live_cases! { deployed_single_account: OldUsers; {
+    coordination_reads_use_granted_subjects,
+    admission_lease_release_before_and_after_subscription,
+} }
 
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     lander_retirement_expires_only_the_observed_ask_and_its_marker,
@@ -957,7 +1111,9 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     concurrent_appends_keep_every_line,
     idempotent_append_retries_a_committed_line,
     bridge_host_names_the_serving_host,
+    a_legacy_completion_counts_only_on_its_live_stream,
     ended_tasks_are_shared_and_a_later_end_stands,
+    admission_lease_release_before_and_after_subscription,
     kv_snapshots,
     coordination_reads_use_granted_subjects,
 } }

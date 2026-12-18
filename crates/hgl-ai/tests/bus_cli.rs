@@ -541,9 +541,13 @@ async fn tree_remove_deregisters_missing_and_forget_is_admin_scoped() {
             families: vec![],
             class: None,
             class_seq: None,
+            class_stream: None,
+            created_stream: None,
             seq: Some(3),
+            notes_stream: None,
             handoff_seq: Some(3),
             assign_seq: None,
+            assign_done_stream: None,
             assign_done_seq: Some(3),
             sequence_start: None,
         };
@@ -2034,6 +2038,7 @@ fn high_priority_is_restricted_to_controller_and_triage_assignments() {
         let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token()))
             .await
             .unwrap();
+        uncapped_intake(&bus, "demo").await;
         bus.host_put(&HostRecord {
             policy: Default::default(),
             power: Default::default(),
@@ -4193,6 +4198,15 @@ async fn coordinator_heartbeats_with_a_separate_main_node_client_config() {
     assert!(policy.main_node && policy.portable);
 }
 
+async fn uncapped_intake(bus: &Bus, repo: &str) {
+    let row = serde_json::json!({
+        "feature_intake":true, "observed":chrono::Utc::now().timestamp(),
+        "cadence_secs":300, "through":0, "pending":[],
+        "repos":{(repo):{"count":0, "pulls":[], "tasks":[]}}
+    });
+    bus.state_put("caps", &row.to_string()).await.unwrap();
+}
+
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end() {
@@ -4284,9 +4298,13 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
         families: vec![Family::Gpt],
         class: None,
         class_seq: None,
+        class_stream: None,
+        created_stream: None,
         seq: Some(10),
+        notes_stream: None,
         handoff_seq: Some(10),
         assign_seq: None,
+        assign_done_stream: None,
         assign_done_seq: Some(10),
         sequence_start: None,
     })
@@ -4294,6 +4312,7 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
     .unwrap();
 
     // `gh pick-worker` refuses a task with a live tree and names the holding seat.
+    uncapped_intake(&bus, "demo").await;
     let settings = hgl_ai_gh::Settings::from_config(&cfg).unwrap();
     let rec = hgl_ai_gh::routing::worker::recommend(&OpenIssue, &bus, &cfg, &settings, "demo", 467)
         .await
@@ -4303,8 +4322,12 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
     assert!(rec.reason.contains("w1"), "{}", rec.reason);
 
     // `note send --kind assign` also refuses and names the holding seat.
+    hub.install_configured_gh(
+        "#!/bin/sh\necho '{\"number\":467,\"state\":\"open\",\"labels\":[]}'\n",
+    );
+    let run = |args: &[&str]| hub.cmd(args).env("PATH", &hub.dir.0).output().unwrap();
     let send_assign = |to: &str| {
-        hub.run(&[
+        run(&[
             "note",
             "send",
             "--from",
@@ -4358,7 +4381,7 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
         "--body",
         "next",
     ];
-    let refused = hub.run(&next);
+    let refused = run(&next);
     assert_eq!(refused.status.code(), Some(3));
     assert!(
         err(&refused).contains("w2: holds demo#467"),
@@ -4366,15 +4389,20 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
         err(&refused)
     );
     let mut bypass = next.to_vec();
-    bypass.extend(["--second-task", "paired follow-up"]);
-    ok(&hub.run(&bypass));
+    bypass.extend([
+        "--second-task",
+        "landing general | gate loses receipts | restore receipt lookup",
+    ]);
+    ok(&run(&bypass));
     assert!(
         bus.state_get("decisions.log")
             .await
             .unwrap()
             .unwrap()
             .value
-            .contains("--second-task paired follow-up")
+            .contains(
+                "--second-task landing general | gate loses receipts | restore receipt lookup"
+            )
     );
 }
 
@@ -4536,8 +4564,12 @@ async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
     .await
     .unwrap();
     let settings = hgl_ai_gh::Settings::from_config(&cfg).unwrap();
+    uncapped_intake(&bus, "demo").await;
+    hub.install_configured_gh(
+        "#!/bin/sh\necho '{\"number\":467,\"state\":\"open\",\"labels\":[]}'\n",
+    );
     let send_assign = |to: &str, issue: u64| {
-        hub.run(&[
+        hub.cmd(&[
             "note",
             "send",
             "--from",
@@ -4553,6 +4585,9 @@ async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
             "--body",
             "work",
         ])
+        .env("PATH", &hub.dir.0)
+        .output()
+        .unwrap()
     };
     let pick = |issue: u64| {
         let (bus, cfg, settings) = (&bus, &cfg, &settings);
@@ -4754,6 +4789,11 @@ async fn assign_ninth_in_flight_refused_before_any_bridge_creates_a_tree() {
     cfg.save(&hub.config).unwrap();
     let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
     hub.install_configured_gh(r#"#!/bin/sh
+for arg do
+  case "$arg" in
+    */issues/[1-9]) printf '{"number":%s,"state":"open"}\n' "${arg##*/}"; exit 0 ;;
+  esac
+done
 case "$*" in
   *pulls?state=open*) echo '[{"number":101,"state":"open","head":{"ref":"work","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"owner/demo"}},"draft":true}]' ;;
   *) exit 2 ;;
@@ -4788,6 +4828,7 @@ esac
     let head = "a".repeat(40);
     let mut row = serde_json::json!({
         "observed":chrono::Utc::now().timestamp(), "cadence_secs":300, "through":0, "pending":[],
+        "feature_intake":true,
         "repos":{"demo":{"cap":8, "count":1, "main":head, "tasks":[],
             "pulls":[{"number":101, "head":head, "branch":"work", "ready":false,
                      "clean":false, "exempt":false, "reason":"draft"}]}}
@@ -4820,6 +4861,17 @@ esac
     let matched = check();
     ok(&matched);
     assert!(!err(&matched).contains("[fleet.open_prs]"));
+    let mut paused = row.clone();
+    paused["feature_intake"] = serde_json::json!(false);
+    bus.state_put("caps", &paused.to_string()).await.unwrap();
+    let stop = assign(1, &[]);
+    assert_eq!(stop.status.code(), Some(3));
+    assert!(
+        err(&stop).contains("feature intake paused"),
+        "{}",
+        err(&stop)
+    );
+    bus.state_put("caps", &row.to_string()).await.unwrap();
 
     // A coordinator-only cap must stop both entry points even below the limit.
     let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
@@ -4844,6 +4896,18 @@ esac
     let warning = check();
     assert_eq!(ok(&warning).trim(), "[]");
     assert!(err(&warning).contains(reason));
+    let mut stale = row.clone();
+    stale["observed"] = serde_json::json!(1);
+    bus.state_put("caps", &stale.to_string()).await.unwrap();
+    let expired = assign(1, &[]);
+    assert!(
+        err(&expired).contains("cap not read: demo"),
+        "{}",
+        err(&expired)
+    );
+    let pick = run(&["gh", "pick-worker", "demo", "1"]);
+    assert!(out(&pick).contains("cap not read: demo"), "{}", out(&pick));
+    bus.state_put("caps", &row.to_string()).await.unwrap();
     cfg.save(&hub.config).unwrap();
 
     let staged = hub.dir.0.join("coordinator.toml");
@@ -4881,6 +4945,8 @@ esac
     );
     assert!(line.contains("task #7 no open pull request"));
     assert!(err(&ninth).contains(line.trim()), "{}", err(&ninth));
+    // Even while paused, a resend and the logged landing fix below can proceed.
+    bus.state_put("caps", &paused.to_string()).await.unwrap();
     ok(&assign(7, &[]));
     assert!(
         !assign(8, &["--over-cap", "   ", "--second-task", "valid"])
@@ -4888,14 +4954,25 @@ esac
             .success()
     );
     assert!(bus.state_get("decisions.log").await.unwrap().is_none());
-    ok(&assign(8, &["--over-cap", "owner exception"]));
+    assert!(
+        !assign(8, &["--over-cap", "priority repair"])
+            .status
+            .success()
+    );
+    ok(&assign(
+        8,
+        &[
+            "--over-cap",
+            "landing #101 | merge queue stalls | fix queue wakeup",
+        ],
+    ));
     assert!(
         bus.state_get("decisions.log")
             .await
             .unwrap()
             .unwrap()
             .value
-            .contains("--over-cap owner exception")
+            .contains("--over-cap landing #101 | merge queue stalls | fix queue wakeup")
     );
     ok(&hub.run(&[
         "note",
@@ -5151,4 +5228,107 @@ esac
     landed.body = "Landed: alpha#7\n".into();
     bus.send(&landed).await.unwrap();
     assert_eq!(ok(&pending()).trim(), "[]");
+}
+
+#[tokio::test]
+async fn resend_assign_checks_pause_repo_and_seat_before_replaying_once() {
+    use hgl_ai_proto::{Kind, Note};
+    let Some(hub) = Hub::start("resend-assign") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.owner = "owner".into();
+    cfg.github.repos = vec!["demo".into()];
+    cfg.github.implementor_pool.max_active = 1;
+    let seat = Seat::new("w1").unwrap();
+    cfg.github.implementor_pool.seats = vec![seat.clone()];
+    let b = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+    hub.install_configured_gh(
+        r#"#!/bin/sh
+for arg do
+  case "$arg" in
+    */issues/2) echo '{"number":2,"state":"open"}'; exit 0 ;;
+  esac
+done
+case "$*" in
+  *pulls?state=open*) echo '[]' ;;
+  *) exit 2 ;;
+esac
+"#,
+    );
+    let mut inbox = b.inbox(&seat).await.unwrap();
+    let mut note = Note::new(
+        Seat::new("controller").unwrap(),
+        seat.clone(),
+        Kind::Assign,
+        "work",
+    );
+    note.repo = Some("demo".into());
+    note.issue = 1;
+    let source = b.send(&note).await.unwrap().seq;
+    inbox
+        .fetch(1, Duration::ZERO)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .ack()
+        .await
+        .unwrap();
+    let run = || {
+        hub.cmd(&[
+            "note",
+            "resend",
+            "--seat",
+            "w1",
+            "--seq",
+            &source.to_string(),
+        ])
+        .env("PATH", &hub.dir.0)
+        .output()
+        .unwrap()
+    };
+    for (cap, enabled, reason) in [
+        (1, false, "feature intake paused"),
+        (1, true, "cap reached: demo 1 of 1"),
+        (2, true, "w1: holds demo#2"),
+    ] {
+        cfg.fleet.open_prs.insert("demo".into(), cap);
+        cfg.save(&hub.config).unwrap();
+        let row = serde_json::json!({"observed":chrono::Utc::now().timestamp(),"cadence_secs":300,
+            "through":0,"pending":[],"feature_intake":enabled,
+            "repos":{"demo":{"cap":cap,"count":0,"pulls":[],"tasks":[]}}});
+        b.state_put("caps", &row.to_string()).await.unwrap();
+        if enabled && cap == 1 {
+            note.issue = 2;
+            b.send(&note).await.unwrap();
+        }
+        let before = b.notes_tail().await.unwrap();
+        let refusal = run();
+        assert!(
+            !refusal.status.success() && out(&refusal).contains(reason),
+            "{} {}",
+            out(&refusal),
+            err(&refusal)
+        );
+        assert_eq!(b.notes_tail().await.unwrap(), before);
+    }
+    b.ended_put(
+        &seat,
+        &note.task().unwrap(),
+        b.notes_tail().await.unwrap().1,
+    )
+    .await
+    .unwrap();
+    assert!(ok(&run()).contains("sent again as seq"));
+    let id = hgl_ai_proto::resend_note_id(&seat, source);
+    let sent = b
+        .retained_note(Some(&seat), source + 1, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sent.note.issue, 1);
+    assert!(ok(&run()).contains("already sent again"));
+    assert_eq!(b.notes_tail().await.unwrap().1, sent.seq);
 }

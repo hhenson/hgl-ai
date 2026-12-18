@@ -312,6 +312,8 @@ impl TurnMark {
     pub(crate) fn new(
         seat: &Arc<SeatRt>,
         target: &Target,
+        notes_stream: Option<i128>,
+        handoff_seq: Option<u64>,
         through: Option<u64>,
         runbook: Option<hgl_ai_proto::turns::TurnRunbook>,
         beat: &Arc<tokio::sync::Notify>,
@@ -322,6 +324,8 @@ impl TurnMark {
             Target::Tree { task, review } => (Some(task.clone()), *review),
         };
         let turn = SeatTurn {
+            notes_stream,
+            handoff_seq,
             through,
             task,
             review,
@@ -437,7 +441,7 @@ struct SeatState<D> {
     /// held, not settled, until the event is published (hgl-ai#1023, r14 P1).
     failed_reports: Vec<FailedReport<D>>,
     /// Published terminal failures whose ordinary-seat ACK did not confirm.
-    failed_acks: HashMap<u64, Instant>,
+    failed_acks: HashMap<hgl_ai_bus::DeliveryStamp, Instant>,
     running: Option<Running<D>>,
     /// Targets not started before the time: a turn lock held elsewhere, a tree that could
     /// not be prepared.
@@ -447,15 +451,15 @@ struct SeatState<D> {
     /// Notes whose end the hub could not answer or record, looked at again then.
     deferred: Vec<(Arc<D>, Instant)>,
     /// Clean assignments in `deferred` retry only their completion writes.
-    finishing_assigns: HashMap<TaskKey, u64>,
+    finishing_assigns: HashSet<(TaskKey, hgl_ai_bus::DeliveryStamp)>,
     /// Failed preparations in a row, per target: the retry backs off.
     prep_failures: HashMap<Target, u32>,
     /// The dispatch hold as last read (hgl-ai#1154).
     hold: dispatch_hold::HoldView,
     /// Deliveries in `deferred` for the hold, not yet looked at: later ones queue behind.
     hold_deferred: std::collections::BTreeSet<u64>,
-    /// Validated protected build receipts and coordinator recovery notices, keyed by seq.
-    resolved_receipts: HashMap<u64, hgl_ai_proto::build::ResolvedReceipt>,
+    /// Validated protected build receipts and coordinator recovery notices, keyed by delivery.
+    resolved_receipts: HashMap<hgl_ai_bus::DeliveryStamp, hgl_ai_proto::build::ResolvedReceipt>,
     /// Recently completed build completion identities handled cleanly by this seat (bounded).
     completed_completions: std::collections::VecDeque<hgl_ai_proto::build::CompletionDedupKey>,
 }
@@ -476,7 +480,7 @@ impl<D> SeatState<D> {
             busy: HashMap::new(),
             set_gather: HashMap::new(),
             deferred: Vec::new(),
-            finishing_assigns: HashMap::new(),
+            finishing_assigns: HashSet::new(),
             prep_failures: HashMap::new(),
             hold: Default::default(),
             hold_deferred: Default::default(),
@@ -509,16 +513,16 @@ struct FailedReport<D> {
 
 /// A turn in flight in a seat loop.
 struct Running<D> {
-    tick_seqs: Vec<u64>,
+    tick_batch: Vec<hgl_ai_bus::DeliveryStamp>,
     turn_id: String,
     target: Target,
     /// The highest stream sequence of this tree's work (`task.json` `effective_seq`, or
     /// this turn's creating note); `None` when unknown. Used for end-note protection.
-    start: Option<u64>,
+    start: Option<hgl_ai_bus::DeliveryStamp>,
     /// Unfinished `assign` stream sequence of this implementor turn (from `task.json`
     /// `assign_seq`/`seq` ahead of `assign_done_seq`, or the turn's own `assign` note);
     /// `None` when no assignment replay may defer on it.
-    assign: Option<u64>,
+    assign: Option<hgl_ai_bus::DeliveryStamp>,
     deliveries: Arc<Mutex<Vec<Arc<D>>>>,
     stop: watch::Sender<Stop>,
     soft_limit_replies: mpsc::UnboundedSender<hgl_ai_proto::SoftLimitAnswer>,
@@ -590,10 +594,20 @@ impl<B: BusApi> Bridge<B> {
         &self,
         seat: &Arc<SeatRt>,
         target: &Target,
+        notes_stream: Option<i128>,
+        handoff_seq: Option<u64>,
         through: Option<u64>,
         runbook: Option<hgl_ai_proto::turns::TurnRunbook>,
     ) -> TurnMark {
-        TurnMark::new(seat, target, through, runbook, &self.beat_now)
+        TurnMark::new(
+            seat,
+            target,
+            notes_stream,
+            handoff_seq,
+            through,
+            runbook,
+            &self.beat_now,
+        )
     }
 
     fn plan(&self, seat: &SeatRt, note: &Note) -> turn::Plan {
@@ -1194,7 +1208,7 @@ pub fn dead_letter_of(body: &str) -> Option<(Seat, u64)> {
 fn newest<D: DeliveryApi>(ds: Vec<Arc<D>>) -> Vec<Arc<D>> {
     let mut out: Vec<Arc<D>> = Vec::with_capacity(ds.len());
     for d in ds {
-        match out.iter_mut().find(|o| o.seq() == d.seq()) {
+        match out.iter_mut().find(|o| o.same_delivery(&d)) {
             Some(o) => *o = d,
             None => out.push(d),
         }

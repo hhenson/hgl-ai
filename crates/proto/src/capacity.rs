@@ -25,22 +25,95 @@ pub fn cap_mismatch(repo: &str, local: Option<u32>, coordinator: Option<u32>) ->
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// KV revision observed by this reader, never trusted from the payload.
+    #[serde(skip)]
+    pub revision: u64,
+    /// Only an explicit coordinator decision resumes ordinary feature intake.
+    #[serde(default)]
+    pub feature_intake: bool,
     pub observed: i64,
     pub cadence_secs: u64,
+    /// HGL_NOTES creation time from the broker. A cursor only applies to this stream.
+    #[serde(default)]
+    pub stream: String,
     /// Notes folded through this stream sequence. Dispatch adds the tail under a lease.
     pub through: u64,
     /// Reservations at the cursor, including active trees and turns. Dispatch
     /// checks for a newer end or a current tree before counting queued work.
     pub pending: Vec<Assignment>,
+    /// Notes stream for each observed tree or turn generation. A null value
+    /// remembers a matching end until the bridge removes the registration.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub registrations: Registrations,
     pub repos: BTreeMap<String, Row>,
+}
+
+pub type Registrations = BTreeMap<String, Option<String>>;
+
+/// Admission follows the checkout across a host relabel, including the
+/// interval where both copies are visible. KV origin metadata still uses
+/// the physical tree_id below.
+pub fn tree_generation(t: &crate::TreeRecord) -> String {
+    serde_json::to_string(&(
+        "checkout",
+        &t.seat,
+        &t.task,
+        &t.created_at,
+        t.created_stream,
+        t.seq,
+        t.notes_stream,
+        t.handoff_seq,
+    ))
+    .unwrap()
+}
+
+/// Stable across heartbeat, repair and size updates. A handoff is a new admission.
+pub fn tree_id(t: &crate::TreeRecord) -> String {
+    if let Some(stream) = t.notes_stream {
+        return serde_json::to_string(&(
+            "tree",
+            t.key(),
+            &t.created_at,
+            t.seq,
+            t.handoff_seq,
+            stream,
+        ))
+        .unwrap();
+    }
+    serde_json::to_string(&("tree", t.key(), &t.created_at, t.seq, t.handoff_seq)).unwrap()
+}
+
+pub fn turn_id(host: &str, seat: &Seat, turn: &crate::SeatTurn) -> String {
+    if let Some(seq) = turn.handoff_seq {
+        return serde_json::to_string(&(
+            "turn",
+            host,
+            seat,
+            &turn.task,
+            &turn.started_at,
+            turn.notes_stream,
+            seq,
+        ))
+        .unwrap();
+    }
+    if let Some(stream) = turn.notes_stream {
+        return serde_json::to_string(&("turn", host, seat, &turn.task, &turn.started_at, stream))
+            .unwrap();
+    }
+    serde_json::to_string(&("turn", host, seat, &turn.task, &turn.started_at)).unwrap()
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Assignment {
+    /// Original HGL_NOTES generation. Absent on notes from the enclosing snapshot's stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<i128>,
     pub task: TaskKey,
     pub seat: Seat,
     pub seq: u64,
     pub class: Option<TaskClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// Only unadmitted inbox notes expire on settlement. Older snapshots
     /// did not distinguish these from admitted work, so retain those until
     /// the next coordinator round or a matching end.
@@ -70,7 +143,9 @@ pub struct Pull {
     pub release: Option<Release>,
     pub ready: bool,
     pub clean: bool,
-    pub exempt: bool,
+    /// Only confirmed owner-authored PRs are reported separately.
+    #[serde(default)]
+    pub owner: bool,
     pub reason: String,
 }
 
@@ -86,7 +161,7 @@ pub struct Release {
 
 impl Row {
     pub fn total(&self) -> usize {
-        self.tasks.len() + self.pulls.iter().filter(|p| !p.clean && !p.exempt).count()
+        self.tasks.len() + self.pulls.iter().filter(|p| !p.owner).count()
     }
 
     pub fn available(&self) -> bool {

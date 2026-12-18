@@ -56,8 +56,8 @@ pub enum Ev {
     Progress,
 }
 
-/// (seq, delivery count, subject, msg_id, note)
-type Queued = (u64, u64, String, Option<String>, Note);
+/// (seq, delivery count, subject, msg_id, note, stream creation time)
+type Queued = (u64, u64, String, Option<String>, Note, i128);
 
 /// One server timeline per fake bus, driven by the test's paused Tokio clock.
 /// A cancelled pull drops its receiver. A NAK outlives the pull and the inbox.
@@ -157,6 +157,7 @@ struct Inner {
     release_updates_held: AtomicU64,
     /// Simulated consumer ack_floor per seat, when explicitly set by a test.
     settled_through: Mutex<HashMap<Seat, u64>>,
+    inbox_stream: Mutex<i128>,
     /// Fail the next `n` `inbox_settled_through` calls.
     settled_through_failures: Mutex<usize>,
     /// Held-record writes that would settle the given sequence, failed so many times.
@@ -222,6 +223,11 @@ struct Inner {
     revision: AtomicU64,
     /// `HGL_ENDED`: key -> seq
     ended: Mutex<HashMap<String, u64>>,
+    completions: Mutex<HashMap<String, BTreeSet<hgl_ai_bus::DeliveryStamp>>>,
+    completion_cursors: Mutex<HashMap<String, hgl_ai_bus::DeliveryStamp>>,
+    /// An older bridge's unstamped `.assign` marker: key -> (seq, KV write time).
+    legacy_completions: Mutex<HashMap<String, (u64, i128)>>,
+    completion_cursor_down: AtomicBool,
     /// Make the `HGL_ENDED` reads, or writes, fail.
     ended_reads_down: AtomicBool,
     ended_writes_down: AtomicBool,
@@ -721,7 +727,7 @@ impl FakeBus {
                 id.clone(),
             ));
         }
-        self.enqueue(Seat::new(to).unwrap(), (seq, 1, subject, msg_id, note));
+        self.enqueue(Seat::new(to).unwrap(), (seq, 1, subject, msg_id, note, 0));
         seq
     }
 
@@ -756,10 +762,17 @@ impl FakeBus {
     }
 
     pub fn deliver_again(&self, to: &str, seq: u64, delivered: u64, note: Note) {
+        self.deliver_in_stream(to, 0, seq, delivered, note);
+    }
+
+    pub fn deliver_in_stream(&self, to: &str, stream: i128, seq: u64, delivered: u64, note: Note) {
+        let mut current = g(&self.0.inbox_stream);
+        *current = (*current).max(stream);
+        drop(current);
         let subject = note.subject();
         self.enqueue(
             Seat::new(to).unwrap(),
-            (seq, delivered, subject, None, note),
+            (seq, delivered, subject, None, note, stream),
         );
     }
 
@@ -913,9 +926,20 @@ impl FakeBus {
     }
 
     pub fn completed_assignment(&self, seat: &Seat, task: &TaskKey) -> Option<u64> {
-        g(&self.0.ended)
-            .get(&format!("{}.assign", ended_key(seat, task)))
-            .copied()
+        g(&self.0.completion_cursors)
+            .get(&ended_key(seat, task))
+            .map(|stamp| stamp.seq)
+    }
+
+    /// Leave an older bridge's completion without a stream, written at `written`
+    /// on the scale of the inbox stream's creation time.
+    pub fn put_legacy_completion(&self, seat: &Seat, task: &TaskKey, seq: u64, written: i128) {
+        g(&self.0.legacy_completions).insert(ended_key(seat, task), (seq, written));
+    }
+
+    #[cfg(feature = "integration-tests")]
+    pub fn set_completion_cursor_down(&self, down: bool) {
+        self.0.completion_cursor_down.store(down, Ordering::SeqCst);
     }
 
     #[cfg(feature = "integration-tests")]
@@ -1099,6 +1123,7 @@ impl Registry for FakeBus {
             return Err(no_responders());
         }
         g(&self.0.trees).insert(rec.key(), rec.clone());
+        self.0.changed.notify_waiters();
         Ok(())
     }
     async fn tree_merge(&self, rec: &TreeRecord) -> Result<TreeRecord> {
@@ -1220,6 +1245,7 @@ impl InboxBus for FakeBus {
         let gate = g(&self.0.release_update_gate).clone();
         if let Some(s) = gate {
             self.0.release_updates_held.fetch_add(1, Ordering::SeqCst);
+            self.0.changed.notify_waiters();
             let _ = s.acquire().await;
             self.0.release_updates_held.fetch_sub(1, Ordering::SeqCst);
         }
@@ -1245,6 +1271,7 @@ impl InboxBus for FakeBus {
         let new_rev = self.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
         map.insert(seat.clone(), (rec.clone(), new_rev));
         drop(map);
+        self.0.changed.notify_waiters();
         g(&self.0.release_history)
             .entry(seat.clone())
             .or_default()
@@ -1385,6 +1412,13 @@ impl InboxBus for FakeBus {
         let new_rev = self.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
         map.insert((seat.clone(), slot), (None, new_rev));
         Ok(new_rev)
+    }
+    async fn inbox_progress(&self, seat: &Seat) -> Result<hgl_ai_bus::DeliveryStamp> {
+        let seq = self.inbox_settled_through(seat).await?.unwrap_or_default();
+        Ok(hgl_ai_bus::DeliveryStamp {
+            seq,
+            stream_created: *g(&self.0.inbox_stream),
+        })
     }
     async fn inbox_settled_through(&self, seat: &Seat) -> Result<Option<u64>> {
         let mut failures = g(&self.0.settled_through_failures);
@@ -1739,6 +1773,17 @@ impl CompletionBus for FakeBus {
 }
 
 impl TaskBus for FakeBus {
+    async fn completed_in_stream(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> Result<bool> {
+        self.ended_up(&self.0.ended_reads_down)?;
+        Ok(g(&self.0.completions)
+            .get(&ended_key(seat, task))
+            .is_some_and(|stamps| stamps.contains(&delivery)))
+    }
     async fn repair_tree_assignment(&self, observed: &TreeRecord, seq: u64) -> Result<()> {
         if self.0.tree_put_down.load(Ordering::SeqCst) {
             return Err(no_responders());
@@ -1746,24 +1791,46 @@ impl TaskBus for FakeBus {
         if let Some(rec) = g(&self.0.trees).get_mut(&observed.key())
             && rec.seq == observed.seq
             && rec.created_at == observed.created_at
+            && rec.notes_stream == observed.notes_stream
+            && (rec.assign_done_stream, rec.assign_done_seq) < (observed.notes_stream, Some(seq))
         {
-            rec.assign_done_seq = rec.assign_done_seq.max(Some(seq));
+            rec.assign_done_stream = observed.notes_stream;
+            rec.assign_done_seq = Some(seq);
         }
         self.0.watch.bump();
         Ok(())
     }
-    async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
+    async fn legacy_completion(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> Result<bool> {
         self.ended_up(&self.0.ended_reads_down)?;
-        Ok(self.completed_assignment(seat, task))
+        let live = *g(&self.0.inbox_stream) == delivery.stream_created;
+        Ok(live
+            && g(&self.0.legacy_completions)
+                .get(&ended_key(seat, task))
+                .is_some_and(|&(seq, written)| {
+                    seq == delivery.seq && written >= delivery.stream_created
+                }))
     }
-    async fn assign_done_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
+    async fn assign_done_put(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> Result<()> {
         self.ended_up(&self.0.ended_writes_down)?;
-        let mut e = g(&self.0.ended);
-        let v = e
-            .entry(format!("{}.assign", ended_key(seat, task)))
-            .or_insert(seq);
-        *v = (*v).max(seq);
-        drop(e);
+        g(&self.0.completions)
+            .entry(ended_key(seat, task))
+            .or_default()
+            .insert(delivery);
+        self.ended_up(&self.0.completion_cursor_down)?;
+        g(&self.0.completion_cursors)
+            .entry(ended_key(seat, task))
+            .and_modify(|cursor| *cursor = (*cursor).max(delivery))
+            .or_insert(delivery);
         self.0.watch.bump();
         Ok(())
     }
@@ -1992,17 +2059,21 @@ impl InboxApi for FakeInbox {
                 let q = q.entry(self.seat.clone()).or_default();
                 if !q.is_empty() {
                     let n = q.len().min(max);
+                    self.bus.0.changed.notify_waiters();
                     return Ok(q
                         .drain(..n)
-                        .map(|(seq, delivered, subject, msg_id, note)| FakeDelivery {
-                            bus: self.bus.clone(),
-                            seat: self.seat.clone(),
-                            seq,
-                            delivered,
-                            subject,
-                            msg_id,
-                            note,
-                        })
+                        .map(
+                            |(seq, delivered, subject, msg_id, note, stream)| FakeDelivery {
+                                stream,
+                                bus: self.bus.clone(),
+                                seat: self.seat.clone(),
+                                seq,
+                                delivered,
+                                subject,
+                                msg_id,
+                                note,
+                            },
+                        )
                         .collect());
                 }
             }
@@ -2019,6 +2090,7 @@ impl InboxApi for FakeInbox {
 }
 
 pub struct FakeDelivery {
+    stream: i128,
     bus: FakeBus,
     seat: Seat,
     seq: u64,
@@ -2038,6 +2110,12 @@ impl FakeDelivery {
 }
 
 impl DeliveryApi for FakeDelivery {
+    fn stamp(&self) -> hgl_ai_bus::DeliveryStamp {
+        hgl_ai_bus::DeliveryStamp {
+            seq: self.seq,
+            stream_created: self.stream,
+        }
+    }
     fn note(&self) -> &Note {
         &self.note
     }
@@ -2082,6 +2160,7 @@ impl DeliveryApi for FakeDelivery {
                         self.subject.clone(),
                         self.msg_id.clone(),
                         self.note.clone(),
+                        self.stream,
                     )),
                 ),
             );

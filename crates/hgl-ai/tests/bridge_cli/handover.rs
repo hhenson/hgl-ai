@@ -757,6 +757,7 @@ fn late_wake_stops_the_bridge_and_salvages_the_running_tree_before_restart() {
     .unwrap();
     let logs = || log(&a);
     let mut daemon = start_bridge(&d.0, &a, &cfg);
+    hub.enable_demo_intake();
     send_w1(&cfg, "assign", "17", "[codex] Assign: demo#17 Sleep");
     let task = conf.work_root().unwrap().join("w1/demo-17");
     until("old turn made a private edit", 30, &logs, || {

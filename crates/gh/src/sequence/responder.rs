@@ -631,10 +631,8 @@ impl<F: Forge> TaskSequence<'_, F> {
             let recheck = Box::pin(self.check_claim(settings, &sequence, revision, now));
             let hub_gates =
                 Box::pin(self.check_hub_gates(settings, &started.recipient, revision, now));
-            let publish = async {
-                // Only reserve the broker position after both guards pass.
-                // The CAS fences edits and lets a transfer close this position.
-                let position = self.bus.reserve_note_position().await?;
+            let mut publish = async |position: hgl_ai_bus::NotePosition| {
+                // Dispatch supplied the exact position authorized under its guard.
                 let mut publishing = sequence.clone();
                 publishing.intent.as_mut().expect("claimed intent").delivery =
                     Delivery::Publishing {
@@ -688,7 +686,7 @@ impl<F: Forge> TaskSequence<'_, F> {
             } else if let Some(stop) = hub_gates.await? {
                 Admission::Refused(stop)
             } else {
-                publish.await?
+                publish(self.bus.reserve_note_position().await?).await?
             };
             let seq = match attempt {
                 Admission::Sent(receipt) => receipt.seq,

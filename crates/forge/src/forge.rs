@@ -781,6 +781,8 @@ pub struct CheckSummary {
 /// One open pull request with the evidence a round or the train judges it on (FORGE-2, 2b).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OpenPullEvidence {
+    /// Forge login of the PR author, when known.
+    pub author: Option<String>,
     pub number: u64,
     pub draft: bool,
     pub head: String,
@@ -895,6 +897,8 @@ pub struct MergedPull {
 /// An open pull request as a listing reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenPull {
+    /// Forge login of the PR author, when known.
+    pub author: Option<String>,
     pub number: u64,
     pub head: String,
     pub branch: String,

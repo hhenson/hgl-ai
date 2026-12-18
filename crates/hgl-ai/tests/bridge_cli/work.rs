@@ -100,6 +100,7 @@ fn killed_in_the_push_finishes_once(hold: &str, expected: &[&str]) {
 
     std::fs::write(dir.join(hold), "").unwrap();
     let mut bridge = start_bridge(&d.0, &dir, &p);
+    hub.enable_demo_intake();
     send_w1(&p, "assign", "5", "[claude] Assign: demo#5 Five");
     until(
         "the turn-end push waits at its stop point",
