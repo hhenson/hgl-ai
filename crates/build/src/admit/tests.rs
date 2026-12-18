@@ -29,6 +29,10 @@ struct World {
     moved: BTreeMap<String, (String, u64)>,
     /// What the next attachments publish; then [`Renewal::Unbounded`].
     renewals: std::collections::VecDeque<Renewal>,
+    /// How much virtual time each attachment's publication takes.
+    renewal_takes: Duration,
+    /// Liveness reads never answer (a partitioned hub).
+    stall_live: bool,
 }
 
 #[derive(Clone)]
@@ -79,6 +83,16 @@ impl Fake {
     /// The next attachments publish these, in order (a gate's `running` bound).
     pub(crate) fn renew(&self, renewals: impl IntoIterator<Item = Renewal>) {
         self.world.borrow_mut().renewals.extend(renewals);
+    }
+
+    /// Each attachment's publication takes `d` of virtual time.
+    pub(crate) fn renewals_take(&self, d: Duration) {
+        self.world.borrow_mut().renewal_takes = d;
+    }
+
+    /// Liveness reads never answer from now on.
+    pub(crate) fn stall_live(&self) {
+        self.world.borrow_mut().stall_live = true;
     }
 
     /// The leaders attached to, in order.
@@ -146,6 +160,9 @@ impl Hub for Fake {
     }
 
     async fn live(&mut self, label: &str) -> Result<bool, StoreError> {
+        if self.world.borrow().stall_live {
+            std::future::pending::<()>().await;
+        }
         Ok(self.world.borrow().live.contains(label))
     }
 
@@ -164,7 +181,13 @@ impl Hub for Fake {
     async fn following(&mut self, leader: &Admission) -> Renewal {
         self.followed.borrow_mut().push(leader.leader.clone());
         self.attached.notify_one();
-        let next = self.world.borrow_mut().renewals.pop_front();
+        let (next, takes) = {
+            let mut w = self.world.borrow_mut();
+            (w.renewals.pop_front(), w.renewal_takes)
+        };
+        if !takes.is_zero() {
+            tokio::time::advance(takes).await;
+        }
         next.unwrap_or(Renewal::Unbounded)
     }
 
@@ -222,6 +245,8 @@ fn me(id: &str, label: &str) -> Me {
         has_slot: true,
         gate: false,
         delivery: None,
+        fresh: false,
+        bound: None,
         id: id.into(),
         label: label.into(),
         budget: Duration::from_secs(3600),

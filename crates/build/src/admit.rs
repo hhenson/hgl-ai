@@ -345,6 +345,13 @@ pub struct Me {
     /// Its builder delivery: recorded when it leads, so only this delivery, unfenced by
     /// a handoff, ends the record (hgl-ai#2354).
     pub delivery: Option<u64>,
+    /// A gate BUILD-15 vetoed (hgl-ai#2354): a failure of its tree is recorded, so it
+    /// neither follows nor takes an answer. It leads, taking the record over by its
+    /// revision, so its own result replaces whatever evidence the record held.
+    pub fresh: bool,
+    /// The `running` bound a gate last confirmed publishing before admission: it leaves
+    /// before that lapses unless a later attachment confirms a new one (hgl-ai#2354).
+    pub bound: Option<DateTime<Utc>>,
     pub(crate) handover: Option<HandoverCheck>,
 }
 
@@ -584,7 +591,7 @@ pub async fn admit<H: Hub>(
     // The leader and bound of the record last shown with a confirmed publication, and
     // the last bound a gate confirmed publishing.
     let mut shown: Option<(String, String)> = None;
-    let mut bound: Option<DateTime<Utc>> = None;
+    let mut bound: Option<DateTime<Utc>> = me.bound;
     let mut absent = 0;
     loop {
         // Following a leader consumes the intake observation, including
@@ -655,6 +662,9 @@ pub async fn admit<H: Hub>(
             );
             step = Step::Lead;
         }
+        if me.fresh {
+            step = Step::Lead;
+        }
         match step {
             Step::Lead if !me.has_slot => return Ok(None),
             Step::Lead => {
@@ -690,13 +700,19 @@ pub async fn admit<H: Hub>(
                 }
                 // A gate leaves before the bound it last confirmed could lapse unseen:
                 // the next read comes a poll later (hgl-ai#2354). It then runs itself.
+                // Read the time anew: the renewal may have waited.
                 if let Some(b) = bound
-                    && now + chrono::Duration::from_std(FOLLOW_POLL * 2).unwrap_or_default() >= b
+                    && hub.now() + chrono::Duration::from_std(FOLLOW_POLL * 2).unwrap_or_default()
+                        >= b
                 {
                     tracing::warn!(
                         "admission record {key}: its running bound would lapse; leaving"
                     );
                     return Ok(Some(Outcome::Run(None)));
+                }
+                // A stopped job starts no further hub read (hgl-ai#1699).
+                if cancelled() {
+                    return Ok(None);
                 }
                 absent = if hub.live(&a.label).await.unwrap_or(true) {
                     0

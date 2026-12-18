@@ -65,6 +65,8 @@ fn me(id: &str, gate: bool) -> Me {
         has_slot: true,
         gate,
         delivery: None,
+        fresh: false,
+        bound: None,
         id: id.into(),
         label: "lab1".into(),
         budget: Duration::from_secs(3600),
@@ -1353,4 +1355,137 @@ async fn a_base_build_that_is_no_head_keeps_its_own_kind() {
         matches!(&out, Some(Outcome::Answer(s, _)) if s.status == BuildStatus::Pass),
         "{out:?}"
     );
+}
+
+/// r5 round 2: the bound the gate confirmed before admission holds while every renewal
+/// fails, across a change of leader too: it leaves before that bound lapses. Were the
+/// bound dropped, it would follow until the leader's own bound expired, then lead.
+#[tokio::test(start_paused = true)]
+async fn a_gate_keeps_its_first_confirmed_bound_while_renewals_fail() {
+    let hub = Fake::new();
+    let a = author_identity(&author("a"));
+    let short = Me {
+        budget: Duration::from_secs(120),
+        ..me("a", false)
+    };
+    admit(&mut hub.clone(), &short, &a, &POLICY, None, || false)
+        .await
+        .unwrap();
+    let bound = hub.now() + chrono::Duration::seconds(40);
+    hub.renew(std::iter::repeat_n(Renewal::Failed, 64));
+    let gm = Me {
+        bound: Some(bound),
+        ..me("g", true)
+    };
+    let follower = {
+        let mut hub = hub.clone();
+        let g = gate_identity(&gate("g"));
+        async move {
+            let out = admit(&mut hub, &gm, &g, &POLICY, None, || false).await;
+            (out.unwrap(), hub.now())
+        }
+    };
+    // Another job re-leads the record under a new leader while the gate follows.
+    let releads = {
+        let hub = hub.clone();
+        let key = a.key();
+        async move {
+            hub.a_job_follows().await;
+            let mut b = hub.record(&key).unwrap();
+            b.leader = "b".into();
+            hub.put_record(&key, b);
+            std::future::pending::<()>().await
+        }
+    };
+    let ((out, left), _) = race(follower, releads).await;
+    assert_eq!(out, Some(Outcome::Run(None)));
+    assert!(left < bound);
+    assert!(hub.attachments().contains(&"b".to_string()));
+}
+
+/// r5 round 2: the bound is checked against the time after the renewal returns, not
+/// before it: a slow publication that fails cannot carry the gate past its bound.
+#[tokio::test(start_paused = true)]
+async fn a_slow_failed_renewal_is_judged_at_its_end() {
+    let hub = Fake::new();
+    let a = author_identity(&author("a"));
+    let short = Me {
+        budget: Duration::from_secs(600),
+        ..me("a", false)
+    };
+    admit(&mut hub.clone(), &short, &a, &POLICY, None, || false)
+        .await
+        .unwrap();
+    let bound = hub.now() + chrono::Duration::seconds(30);
+    hub.renew(std::iter::repeat_n(Renewal::Failed, 64));
+    hub.renewals_take(Duration::from_secs(25));
+    let gm = Me {
+        bound: Some(bound),
+        ..me("g", true)
+    };
+    let mut h = hub.clone();
+    let g = gate_identity(&gate("g"));
+    let out = admit(&mut h, &gm, &g, &POLICY, None, || false)
+        .await
+        .unwrap();
+    assert_eq!(out, Some(Outcome::Run(None)));
+    assert!(hub.now() < bound);
+}
+
+/// r5 round 2: a gate BUILD-15 vetoed neither takes the record's pass nor follows its
+/// running leader: it leads the record by its revision, so its own failure replaces the
+/// pass, and no other job of the head is answered by that pass afterwards.
+#[tokio::test(start_paused = true)]
+async fn a_vetoed_gate_supersedes_the_records_pass() {
+    let a = author_identity(&author("a"));
+    let key = a.key();
+    let g = gate_identity(&gate("g"));
+    let vetoed = Me {
+        fresh: true,
+        ..me("g", true)
+    };
+
+    // An ended pass: taken over, and the gate's failure ends the record.
+    let mut hub = Fake::new();
+    admit(&mut hub, &me("a", false), &a, &POLICY, None, || false)
+        .await
+        .unwrap();
+    let pass = author_pass("a", hub.now());
+    conclude(&mut hub, &key, &pass).await.unwrap();
+    assert!(matches!(
+        admit(&mut hub, &me("g", true), &g, &POLICY, None, || false)
+            .await
+            .unwrap(),
+        Some(Outcome::Answer(..))
+    ));
+    assert_eq!(
+        admit(&mut hub, &vetoed, &g, &POLICY, None, || false)
+            .await
+            .unwrap(),
+        Some(Outcome::Run(Some(key.clone())))
+    );
+    assert_eq!(hub.record(&key).unwrap().leader, "g");
+    let mut failed = gate_result("g", hub.now(), StepSelection::Matched);
+    failed.status = BuildStatus::Fail;
+    conclude(&mut hub, &key, &failed).await.unwrap();
+    assert_eq!(
+        admit(&mut hub, &me("c", false), &a, &POLICY, None, || false)
+            .await
+            .unwrap(),
+        Some(Outcome::Run(Some(key.clone())))
+    );
+
+    // A running leader: not followed; taken over.
+    let mut hub = Fake::new();
+    admit(&mut hub, &me("a", false), &a, &POLICY, None, || false)
+        .await
+        .unwrap();
+    assert_eq!(
+        admit(&mut hub, &vetoed, &g, &POLICY, None, || false)
+            .await
+            .unwrap(),
+        Some(Outcome::Run(Some(key.clone())))
+    );
+    assert_eq!(hub.follows(), 0);
+    assert_eq!(hub.record(&key).unwrap().leader, "g");
 }

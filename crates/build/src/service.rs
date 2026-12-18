@@ -2070,9 +2070,12 @@ async fn execute_job(
             }),
             ..meta.clone()
         };
-        if job.verdict.is_some() {
-            write_running(bus, lane, job, &s0, &ws, &stored, seq, cancel, budget).await;
-        }
+        // The `running` bound the gate confirmed: one its head admission keeps.
+        let confirmed = if job.verdict.is_some() {
+            write_running(bus, lane, job, &s0, &ws, &stored, seq, cancel, budget).await
+        } else {
+            None
+        };
         // hgl-ai#2354: a gate whose prepared checkout is its head shares that head's
         // execution with its author jobs, after the proof and before any step.
         // A retry checkout of a gate leading its head's record proves the head again.
@@ -2101,6 +2104,7 @@ async fn execute_job(
                 cancel,
                 budget,
                 seq,
+                confirmed,
                 submission.observed.as_ref(),
             ))
             .await;
@@ -2109,7 +2113,9 @@ async fn execute_job(
                     led_head = led;
                     // The wait spent part of the bound the running verdict gave.
                     if followed {
-                        write_running(bus, lane, job, &s0, &ws, &stored, seq, cancel, budget).await;
+                        let _ =
+                            write_running(bus, lane, job, &s0, &ws, &stored, seq, cancel, budget)
+                                .await;
                     }
                     None
                 }
@@ -2364,21 +2370,28 @@ async fn write_running(
     seq: u64,
     cancel: &Cancel,
     budget: &StopBudget,
-) {
+) -> Option<chrono::DateTime<chrono::Utc>> {
     if !budget.holds(lane.await_wake(bus, cancel)).await {
-        return;
+        return None;
     }
     let mut s = s0.clone();
     s.base_sha = ws.base_sha.clone();
     // Bounded: every step's two attempts and a margin. A builder not done by then
     // is presumed gone, and the gate asks another (BUILD-15).
-    let until = running_until(&stored.recipe, lane.exec.platform(), chrono::Utc::now());
+    let now = chrono::Utc::now();
+    let until = running_until(&stored.recipe, lane.exec.platform(), now);
     // Under the stop budget, as the job's other writes.
     match budget
-        .run(store::verdict_put_claimed(bus, job, &s, Some(until), seq))
+        .run(store::verdict_put_claimed(
+            bus,
+            job,
+            &s,
+            Some(until.clone()),
+            seq,
+        ))
         .await
     {
-        Some(Ok(true)) => {}
+        Some(Ok(true)) => return hgl_ai_proto::parse_stamp(&until),
         Some(Ok(false)) => {
             tracing::info!(builder = %lane.label, "{}: a later gate build holds the verdict", job.id)
         }
@@ -2389,6 +2402,7 @@ async fn write_running(
             tracing::warn!(builder = %lane.label, "writing the verdict of {}: no answer in time", job.id)
         }
     }
+    None
 }
 
 /// What a gate job's head admission (hgl-ai#2354) made of it.
@@ -2412,6 +2426,8 @@ enum Shared {
 #[derive(Debug, PartialEq, Eq)]
 enum Settle {
     Run,
+    /// Run, leading the head's record: BUILD-15 vetoed the answer.
+    Lead,
     Answer,
     Stopped,
     Retry,
@@ -2486,32 +2502,55 @@ fn ahead_queue_stops(value: &str, id: &str) -> Option<bool> {
         .map(|q| q.stopping.contains(id))
 }
 
-/// BUILD-15's same-tree veto for a gate about to attach or take a pass (hgl-ai#2354):
-/// a `fail` of `tree` under the recipe for this pull request and verdict name, in any
-/// key. An unreadable answer vetoes too: the gate then builds, as BUILD-15 would.
-async fn same_tree_vetoed(
+/// BUILD-15's same-tree veto, read for a gate about to attach or take a pass
+/// (hgl-ai#2354).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Veto {
+    /// No failure of its tree: it may attach or take a pass.
+    Clear,
+    /// A failure of its tree, or an answer that cannot be trusted: it builds, leading its
+    /// head's record, so its own result replaces the evidence the record holds.
+    Failed,
+    /// The hub did not answer, or the job stopped: it is retried, never run beside the
+    /// record unrecorded.
+    Retry,
+}
+
+/// The veto a read of the pull request's verdicts gives; `None`: the stop budget ran out.
+fn veto_of(read: Option<Result<bool, store::StoreError>>) -> Veto {
+    match read {
+        Some(Ok(false)) => Veto::Clear,
+        Some(Ok(true)) => Veto::Failed,
+        Some(Err(e)) if transient(&e) => Veto::Retry,
+        Some(Err(_)) => Veto::Failed,
+        None => Veto::Retry,
+    }
+}
+
+/// BUILD-15's same-tree veto for `job` ([`store::SameTree`]), read now under the stop
+/// budget.
+async fn same_tree_veto(
     bus: &Bus,
     job: &BuildJob,
     recipe: u64,
     tree: &str,
     budget: &StopBudget,
-) -> bool {
+) -> Veto {
     let Some(name) = job.verdict.as_deref() else {
-        return true;
+        return Veto::Failed;
     };
-    let read = budget
-        .run(store::same_tree_failed(
-            bus, &job.repo, job.issue, name, recipe, tree,
-        ))
-        .await;
-    match read {
-        Some(Ok(failed)) => failed,
-        Some(Err(e)) => {
-            tracing::warn!("{}: reading the same-tree verdicts: {e}; building", job.id);
-            true
-        }
-        None => true,
+    let same = store::SameTree {
+        repo: &job.repo,
+        pr: job.issue,
+        name,
+        recipe,
+        tree,
+    };
+    let read = budget.run(same.failed(bus)).await;
+    if let Some(Err(e)) = &read {
+        tracing::warn!("{}: reading the same-tree verdicts: {e}", job.id);
     }
+    veto_of(read)
 }
 
 /// A gate's head admission that failed. As an author job's claim, a hub that does not
@@ -2529,30 +2568,66 @@ fn gate_admission_failed(e: &store::StoreError, followed: bool) -> Shared {
 }
 
 /// The leader a gate's attempt starts attached to: the one an earlier attempt attached
-/// to, else the one its delivery saw running at intake under the same record
-/// (hgl-ai#2354). Either is only an observation: admission checks it against the
-/// record after the gate's own proof.
+/// to, else the one its delivery observed under the same record (hgl-ai#2354), as named
+/// now. Either is only an observation: admission checks it against the record after the
+/// gate's own proof.
 fn first_attachment(
     restored: Option<String>,
-    observed: Option<&(String, String)>,
+    observed: Option<&Observed>,
     key: &str,
 ) -> Option<String> {
-    restored.or_else(|| {
-        observed
-            .filter(|(k, _)| k == key)
-            .map(|(_, leader)| leader.clone())
-    })
+    restored.or_else(|| observed.filter(|o| o.key == key).map(Observed::leader))
+}
+
+/// A gate's head record and the leader its delivery saw there (hgl-ai#2354): one running
+/// at intake, or an author job of the head dispatched on this lane and not yet admitted.
+/// That one's claim names the leader it ends up with, before the gate's claim reads it.
+struct Observed {
+    key: String,
+    leader: watch::Receiver<String>,
+}
+
+impl Observed {
+    fn running(key: String, leader: String) -> Observed {
+        Observed {
+            key,
+            leader: watch::channel(leader).1,
+        }
+    }
+
+    fn leader(&self) -> String {
+        self.leader.borrow().clone()
+    }
+}
+
+/// An author job of the head under `key` was dispatched and is not yet admitted
+/// (`leader` names it, then the leader its claim follows): every held gate of that head
+/// observes it, so it waits for its result rather than running the recipe again
+/// (hgl-ai#2354).
+fn observe_starting<'a>(
+    held: impl Iterator<Item = &'a mut Submission>,
+    key: &str,
+    leader: &watch::Receiver<String>,
+) {
+    for sub in held.filter(|sub| sub.head.as_deref() == Some(key)) {
+        sub.observed = Some(Observed {
+            key: key.to_string(),
+            leader: leader.clone(),
+        });
+    }
 }
 
 /// Admit a gate job whose checkout is prepared under its head's identity
 /// (hgl-ai#2354). The proof comes first: the prepared checkout must be the head
-/// itself, `base` its ancestor, clean, submodules present, and no failure of that tree
-/// for this pull request and verdict name (BUILD-15's veto). Only then may it join an
-/// author job of the head, or another gate whose pass ran every step, on this lane.
-/// Each attachment renews its `running` verdict under the job's stop budget. An answer
-/// takes the leader's steps and the merged base and tree the gate itself prepared,
-/// after the veto again, the gate's own offline Cargo preflight and a final read of an
-/// ahead job's stop. Any doubt runs it; a hub that does not answer retries it.
+/// itself, `base` its ancestor, clean, submodules present. BUILD-15's veto follows: a
+/// failure of that tree for this pull request and verdict name makes it lead the head's
+/// record and build. Only then may it join an author job of the head, or another gate
+/// whose pass ran every step, on this lane. Each attachment renews its `running`
+/// verdict; `bound` is the one it confirmed before. An answer takes the leader's steps
+/// and the merged base and tree the gate itself prepared, after its own offline Cargo
+/// preflight, the veto read anew and a final read of an ahead job's stop. Admission,
+/// its writes and every read after a stop run in the job's stop budget (hgl-ai#1699).
+/// Any doubt runs it; a hub that does not answer retries it.
 #[allow(clippy::too_many_arguments)]
 async fn share_head(
     bus: &Arc<Bus>,
@@ -2565,7 +2640,8 @@ async fn share_head(
     cancel: &Cancel,
     budget: &StopBudget,
     seq: u64,
-    observed: Option<&(String, String)>,
+    bound: Option<chrono::DateTime<chrono::Utc>>,
+    observed: Option<&Observed>,
 ) -> Shared {
     use crate::admit::{self, Outcome, Renewal};
     let run = Shared::Run {
@@ -2576,11 +2652,14 @@ async fn share_head(
         return run;
     };
     me.delivery = Some(seq);
+    me.bound = bound;
     let Some(tree) = prove_head(lane, job, ws).await else {
         return run;
     };
-    if same_tree_vetoed(bus, job, stored.revision, &tree, budget).await {
-        return run;
+    match same_tree_veto(bus, job, stored.revision, &tree, budget).await {
+        Veto::Clear => {}
+        Veto::Failed => me.fresh = true,
+        Veto::Retry => return Shared::Retry,
     }
     let dir = lane.logs.join(&job.id);
     let key = identity.key();
@@ -2641,58 +2720,51 @@ async fn share_head(
             }
         },
     };
-    let admitted = admit::admit(&mut hub, &me, &identity, &lane.admission, attached, || {
-        cancel.is_cancelled() || closed.load(Ordering::SeqCst)
-    })
+    let admitted = Box::pin(admit_within(
+        budget,
+        &mut hub,
+        &me,
+        &identity,
+        &lane.admission,
+        attached,
+        || cancel.is_cancelled() || closed.load(Ordering::SeqCst),
+    ))
     .await;
     if let Some(w) = watch {
         w.abort();
     }
     let followed = followed.load(Ordering::SeqCst);
     let answer = match admitted {
-        Ok(Some(Outcome::Run(Some(led)))) => {
-            if let Err(e) = admit::save_lead(&dir, &led, stored.revision) {
-                tracing::warn!("{}: recording its admission: {e}", job.id);
-            }
-            return Shared::Run {
-                followed,
-                led: Some(led),
-            };
-        }
-        Ok(Some(Outcome::Run(None))) => {
-            return Shared::Run {
-                followed,
-                led: None,
-            };
-        }
-        Err(e) => {
-            tracing::warn!(builder = %lane.label, "admitting gate {} by its head: {e}", job.id);
-            return gate_admission_failed(&e, followed);
-        }
-        Ok(Some(Outcome::Answer(leader, how))) => {
+        // The stop budget ran out on the hub.
+        None => return Shared::Retry,
+        Some(Ok(Some(Outcome::Answer(leader, how)))) => {
             let now = chrono::Utc::now();
-            let s = admit::gate_answer(s0.clone(), &leader, how, now, ws.base_sha.clone(), &tree);
-            Some(s)
+            Some(admit::gate_answer(
+                s0.clone(),
+                &leader,
+                how,
+                now,
+                ws.base_sha.clone(),
+                &tree,
+            ))
         }
-        Ok(None) => None,
+        Some(Ok(None)) => None,
+        Some(other) => return gate_ran(lane, job, &dir, stored.revision, other, followed),
     };
-    // A failure of the tree recorded while it followed still vetoes the pass.
-    let answer = match answer {
-        Some(Some(s)) if same_tree_vetoed(bus, job, stored.revision, &tree, budget).await => {
-            tracing::info!(
-                "{}: a failure of its tree vetoes build {}",
-                job.id,
-                s.reused.as_ref().map_or("", |r| r.from.as_str())
-            );
-            Some(None)
-        }
-        other => other,
-    };
-    // The gate's own prerequisite before any answer: the reused pass never checked the
-    // offline Cargo cache this gate needs (BUILD-15). It runs before the stop is read,
-    // so a stop recorded while it runs still wins.
-    let preflight = match &answer {
-        Some(Some(_)) if !cancel.is_cancelled() => {
+    // `Some(true)`: an answer verified against the gate's checkout.
+    let answered = answer.as_ref().map(Option::is_some);
+    // What an answer meets in order: the gate's own prerequisite (the reused pass never
+    // checked the offline Cargo cache this gate needs, BUILD-15), then the veto read
+    // anew, so a failure of its tree recorded while it followed or while the preflight
+    // ran still refuses the pass, then the stop as recorded now. A stop recorded while
+    // either ran still wins. A watch still subscribing, a cached pass returned at once
+    // or a long preflight never lets a pass past it. A queue that cannot be read or
+    // decoded, in the stop budget, authorises nothing.
+    let (preflight, veto, stopping) = Box::pin(check_answer(
+        async {
+            if answered != Some(true) || cancel.is_cancelled() {
+                return None;
+            }
             let (ex, w, log, c) = (
                 lane.exec.clone(),
                 ws.clone(),
@@ -2700,32 +2772,60 @@ async fn share_head(
                 cancel.clone(),
             );
             blocking(move || ex.gate_preflight(&w, &log, &c)).await
-        }
-        _ => None,
-    };
-    // The stop as recorded now, after admission and the preflight ended: a watch still
-    // subscribing, a cached pass returned at once or a long preflight never lets a pass
-    // past it. A queue that cannot be read or decoded, in the stop budget, authorises
-    // nothing.
-    let stopping = if !job.at_ready {
-        Some(false)
-    } else if closed.load(Ordering::SeqCst) {
-        Some(true)
-    } else {
-        budget
-            .run(ahead_stopping(bus, job))
-            .await
-            .and_then(Result::ok)
-            .flatten()
-    };
-    let answered = answer.as_ref().map(Option::is_some);
-    match settle_head(answered, stopping, cancel.is_cancelled()) {
+        },
+        async {
+            if answered == Some(true) {
+                same_tree_veto(bus, job, stored.revision, &tree, budget).await
+            } else {
+                Veto::Clear
+            }
+        },
+        async {
+            if !job.at_ready {
+                Some(false)
+            } else if closed.load(Ordering::SeqCst) {
+                Some(true)
+            } else {
+                budget
+                    .run(ahead_stopping(bus, job))
+                    .await
+                    .and_then(Result::ok)
+                    .flatten()
+            }
+        },
+    ))
+    .await;
+    match settle_checked(answered, veto, stopping, cancel.is_cancelled()) {
         Settle::Run => Shared::Run {
             followed,
             led: None,
         },
         Settle::Retry => Shared::Retry,
         Settle::Stopped => Shared::Answer(Box::new(stopped_after_closure(s0.clone()))),
+        Settle::Lead => {
+            // The vetoed pass still answers from the record: lead it, so this build's
+            // result replaces it.
+            tracing::info!(builder = %lane.label, "{}: a failure of its tree vetoes the pass it was answered with", job.id);
+            me.fresh = true;
+            let mut hub = admit::BusHub {
+                bus,
+                show: |_| async {},
+            };
+            let led = admit_within(
+                budget,
+                &mut hub,
+                &me,
+                &identity,
+                &lane.admission,
+                None,
+                || cancel.is_cancelled(),
+            )
+            .await;
+            match led {
+                None | Some(Ok(None)) => Shared::Retry,
+                Some(other) => gate_ran(lane, job, &dir, stored.revision, other, followed),
+            }
+        }
         Settle::Answer => {
             if let Some(why) = preflight {
                 let mut own = s0.clone();
@@ -2738,6 +2838,89 @@ async fn share_head(
             }
             Shared::Answer(Box::new(s))
         }
+    }
+}
+
+/// A gate's head admission in the job's stop budget (hgl-ai#1699): `None` once the
+/// budget since its stop is spent, whatever hub read or write was pending.
+async fn admit_within<H: crate::admit::Hub>(
+    budget: &StopBudget,
+    hub: &mut H,
+    me: &crate::admit::Me,
+    identity: &crate::admit::Identity,
+    policy: &crate::admit::Policy,
+    attached: Option<String>,
+    cancelled: impl Fn() -> bool,
+) -> Option<Result<Option<crate::admit::Outcome>, store::StoreError>> {
+    budget
+        .run(crate::admit::admit(
+            hub, me, identity, policy, attached, cancelled,
+        ))
+        .await
+}
+
+/// A gate admitted to run: leading its head's record (kept for its retry), unrecorded,
+/// or after an admission error.
+fn gate_ran(
+    lane: &Lane,
+    job: &BuildJob,
+    dir: &Path,
+    revision: u64,
+    admitted: Result<Option<crate::admit::Outcome>, store::StoreError>,
+    followed: bool,
+) -> Shared {
+    use crate::admit::Outcome;
+    match admitted {
+        Ok(Some(Outcome::Run(Some(led)))) => {
+            if let Err(e) = crate::admit::save_lead(dir, &led, revision) {
+                tracing::warn!("{}: recording its admission: {e}", job.id);
+            }
+            Shared::Run {
+                followed,
+                led: Some(led),
+            }
+        }
+        Err(e) => {
+            tracing::warn!(builder = %lane.label, "admitting gate {} by its head: {e}", job.id);
+            gate_admission_failed(&e, followed)
+        }
+        Ok(_) => Shared::Run {
+            followed,
+            led: None,
+        },
+    }
+}
+
+/// The checks a gate's answer meets after admission, in this order (hgl-ai#2354): its
+/// own preflight, BUILD-15's veto read once the preflight ended, then the stop.
+async fn check_answer<T>(
+    preflight: impl std::future::Future<Output = T>,
+    veto: impl std::future::Future<Output = Veto>,
+    stop: impl std::future::Future<Output = Option<bool>>,
+) -> (T, Veto, Option<bool>) {
+    let preflight = preflight.await;
+    let veto = veto.await;
+    (preflight, veto, stop.await)
+}
+
+/// [`settle_head`] with the veto read after the preflight: a failure of its tree turns
+/// an answer into a build that leads the head's record; a veto that could not be read
+/// gives no answer.
+fn settle_checked(
+    answered: Option<bool>,
+    veto: Veto,
+    stopping: Option<bool>,
+    cancelled: bool,
+) -> Settle {
+    let vetoed = answered == Some(true) && veto == Veto::Failed;
+    let answered = match (answered, veto) {
+        (Some(true), Veto::Failed) => Some(false),
+        (Some(true), Veto::Retry) => None,
+        (a, _) => a,
+    };
+    match settle_head(answered, stopping, cancelled) {
+        Settle::Run if vetoed => Settle::Lead,
+        other => other,
     }
 }
 
@@ -2897,6 +3080,8 @@ fn admission_identity(
         has_slot: true,
         gate: false,
         delivery: None,
+        fresh: false,
+        bound: None,
         id: job.id.clone(),
         label: lane.label.clone(),
         budget: running_budget(&plan),
@@ -3232,10 +3417,12 @@ struct Submission {
     share: Option<Share>,
     starting: Option<watch::Sender<String>>,
     handover: Option<crate::admit::HandoverCheck>,
-    /// A gate's head record (key) and the leader running under it that its delivery saw
-    /// at intake (hgl-ai#2354): checked against the record after the gate's own proof,
-    /// so the leader's result answers it even with no pass window.
-    observed: Option<(String, String)>,
+    /// A gate's head record (hgl-ai#2354): its key, kept from intake.
+    head: Option<String>,
+    /// The leader a gate's delivery observed under its head's record: checked against the
+    /// record after the gate's own proof, so its result answers it even with no pass
+    /// window ([`observe_starting`]).
+    observed: Option<Observed>,
     /// Remaining loop-pass retries after a retryable hub read timeout at intake;
     /// once zero, queue publication and dispatch proceed normally.
     retries_left: u8,
@@ -3295,29 +3482,48 @@ async fn recheck_handover(bus: &Bus, held: &mut std::collections::BTreeMap<u64, 
     }
 }
 
-/// A gate's intake (hgl-ai#2354): the leader running under its head's record now, if
-/// any. Only an observation: a gate still takes no place among the lane's admissions,
-/// and its claim admits it afresh against the record after its own proof.
+/// A gate's intake (hgl-ai#2354): its head's record, and the leader observed under it:
+/// an author job of the head dispatched on this lane and not yet admitted, else one
+/// running now. Only an observation: a gate still takes no place among the lane's
+/// admissions, and its claim admits it afresh against the record after its own proof.
 async fn observe_head(
     bus: &Bus,
     lane: &Lane,
     settings: &Settings,
     job: &BuildJob,
-) -> Option<(String, String)> {
+    starting: &Starting,
+) -> (Option<String>, Option<Observed>) {
     use crate::admit;
     if !admit::shares_head(job) {
-        return None;
+        return (None, None);
     }
-    let stored = store::recipe_get(bus, &job.repo, None).await.ok()??;
-    let (identity, me) = gate_identity(lane, settings, job, &stored)?;
+    let Some(stored) = store::recipe_get(bus, &job.repo, None).await.ok().flatten() else {
+        return (None, None);
+    };
+    let Some((identity, me)) = gate_identity(lane, settings, job, &stored) else {
+        return (None, None);
+    };
+    let key = identity.key();
+    if let Some(o) = starting_leader(starting, &key) {
+        return (Some(key), Some(o));
+    }
     let mut hub = admit::BusHub {
         bus,
         show: |_| async {},
     };
-    observed_leader(
-        admit::matching(&mut hub, &me, &identity, &lane.admission).await,
-        identity.key(),
-    )
+    let seen = admit::matching(&mut hub, &me, &identity, &lane.admission).await;
+    (Some(key.clone()), observed_leader(seen, key))
+}
+
+/// An author job under `key` dispatched on this lane whose claim has not ended.
+fn starting_leader(starting: &Starting, key: &str) -> Option<Observed> {
+    starting
+        .get(key)
+        .filter(|rx| rx.has_changed().is_ok())
+        .map(|rx| Observed {
+            key: key.to_string(),
+            leader: rx.clone(),
+        })
 }
 
 /// The leader an intake read saw running: attachment, never a pass window's answer
@@ -3325,10 +3531,10 @@ async fn observe_head(
 fn observed_leader(
     seen: Result<crate::admit::Match, store::StoreError>,
     key: String,
-) -> Option<(String, String)> {
+) -> Option<Observed> {
     match seen {
         Ok(crate::admit::Match::Hit(leader, hgl_ai_proto::build::ReuseKind::Attached)) => {
-            Some((key, leader))
+            Some(Observed::running(key, leader))
         }
         _ => None,
     }
@@ -3351,8 +3557,10 @@ async fn submit(
         return Submission::default();
     }
     if job.verdict.is_some() {
+        let (head, observed) = Box::pin(observe_head(bus, lane, settings, job, starting)).await;
         return Submission {
-            observed: Box::pin(observe_head(bus, lane, settings, job)).await,
+            head,
+            observed,
             ..Submission::default()
         };
     }
@@ -3423,6 +3631,7 @@ async fn submit(
         handover,
         share,
         starting: None,
+        head: None,
         observed: None,
         retries_left: retry,
     }
@@ -5477,23 +5686,21 @@ mod head_share_tests {
         ));
     }
 
-    /// r5 round 1: a gate queued behind a running author build on a one-slot lane
-    /// remembers that leader at intake and starts its claim attached to it, so the
-    /// leader's pass answers it with no pass window. Only under the same record;
-    /// an earlier attempt's attachment comes first; a pass window's hit or an error
-    /// is no observation.
+    /// r5 round 1: an intake read keeps only a running leader: a pass window's hit or an
+    /// error is no observation. Only under the same record; an earlier attempt's
+    /// attachment comes first.
     #[test]
     fn a_gate_keeps_the_leader_it_saw_at_intake() {
         use crate::admit::Match;
         use hgl_ai_proto::build::ReuseKind;
         let seen = observed_leader(Ok(Match::Hit("a".into(), ReuseKind::Attached)), "k".into());
-        assert_eq!(seen, Some(("k".into(), "a".into())));
+        assert_eq!(seen.as_ref().map(Observed::leader).as_deref(), Some("a"));
         for other in [
             Ok(Match::Hit("a".into(), ReuseKind::Pass)),
             Ok(Match::Miss(Some("a".into()))),
             Err(store::StoreError::Other("x".into())),
         ] {
-            assert_eq!(observed_leader(other, "k".into()), None);
+            assert!(observed_leader(other, "k".into()).is_none());
         }
         assert_eq!(
             first_attachment(None, seen.as_ref(), "k").as_deref(),
@@ -5504,6 +5711,304 @@ mod head_share_tests {
             first_attachment(Some("b".into()), seen.as_ref(), "k").as_deref(),
             Some("b")
         );
+    }
+
+    /// The author job and the gate of one head, on a lane with one slot and no pass
+    /// window (`reuse_pass_hours = 0`).
+    fn one_head() -> (
+        crate::admit::Identity,
+        crate::admit::Identity,
+        crate::admit::Policy,
+    ) {
+        use crate::admit::{Identity, LaneFacts, tests::job};
+        let facts = LaneFacts {
+            label: "lab1".into(),
+            sdks: Default::default(),
+            sdk_commits: Default::default(),
+            platform: "linux".into(),
+            arch: "x86_64".into(),
+            executor: "local".into(),
+            image_digest: None,
+            toolchains: [("rustc".to_string(), "1.92.0".to_string())].into(),
+        };
+        let gate = BuildJob {
+            verdict: Some("linux".into()),
+            base: Some("2".repeat(40)),
+            issue: 70,
+            requester: "hub, ahead".into(),
+            ..job("g")
+        };
+        let plan = ["fmt", "test"];
+        let author = Identity::of(&job("a"), 5, &plan, &facts).unwrap();
+        let gate = Identity::gate(&gate, 5, &plan, &facts).unwrap();
+        assert_eq!(author.key(), gate.key());
+        let policy = crate::admit::Policy {
+            dedupe: true,
+            reuse_pass: None,
+        };
+        (author, gate, policy)
+    }
+
+    fn one_head_me(id: &str, gate: bool) -> crate::admit::Me {
+        crate::admit::Me {
+            id: id.into(),
+            label: "lab1".into(),
+            budget: Duration::from_secs(3600),
+            has_slot: true,
+            gate,
+            delivery: None,
+            fresh: false,
+            bound: None,
+            handover: None,
+        }
+    }
+
+    /// The author's full-plan pass.
+    fn one_head_pass(at: chrono::DateTime<chrono::Utc>) -> Summary {
+        use hgl_ai_proto::build::StepSummary;
+        let mut s = crate::admit::tests::summary("a", "lab1", BuildStatus::Pass, at);
+        s.steps = vec![
+            StepSummary::new("fmt", StepStatus::Pass),
+            StepSummary::new("test", StepStatus::Pass),
+        ];
+        s
+    }
+
+    /// r5 round 2: on a one-slot lane with no pass window, a gate held while an author
+    /// job of its head is dispatched, before that author's admission CAS, observes the
+    /// starting author, as does a gate arriving then. At the gate's claim, once the
+    /// author's claim and run have ended, the leader that claim named answers it: the
+    /// recipe runs once. The claim's name is read at the gate's claim, so an author
+    /// that followed another leader passes that leader on.
+    #[tokio::test(start_paused = true)]
+    async fn a_gate_waits_for_an_author_starting_on_its_one_slot() {
+        use crate::admit::{Hub, Outcome, admit, conclude, tests::Fake};
+        use hgl_ai_proto::build::ReuseKind;
+        let (author, gate, policy) = one_head();
+        let key = author.key();
+        // Intake: the gate is held; nothing runs yet.
+        let mut held = [
+            Submission {
+                head: Some(key.clone()),
+                ..Submission::default()
+            },
+            Submission {
+                head: Some("another head".into()),
+                ..Submission::default()
+            },
+        ];
+        let mut starting = Starting::new();
+        assert!(starting_leader(&starting, &key).is_none());
+        // The author takes the one slot, as the queue dispatches it.
+        let (claim, rx) = watch::channel("a".to_string());
+        observe_starting(held.iter_mut(), &key, &rx);
+        starting.insert(key.clone(), rx);
+        assert!(held[1].observed.is_none());
+        // A gate arriving before the author's claim ends sees it too.
+        let late = starting_leader(&starting, &key).expect("a starting author");
+
+        // The author's claim leads, runs and passes; its slot frees.
+        let mut hub = Fake::new();
+        assert_eq!(
+            admit(
+                &mut hub,
+                &one_head_me("a", false),
+                &author,
+                &policy,
+                None,
+                || false
+            )
+            .await
+            .unwrap(),
+            Some(Outcome::Run(Some(key.clone())))
+        );
+        drop(claim);
+        assert!(starting_leader(&starting, &key).is_none());
+        let pass = one_head_pass(hub.now());
+        conclude(&mut hub, &key, &pass).await.unwrap();
+
+        // The gate's claim, after its checkout.
+        for observed in [held[0].observed.as_ref(), Some(&late)] {
+            let attached = first_attachment(None, observed, &key);
+            assert_eq!(attached.as_deref(), Some("a"));
+            let out = admit(
+                &mut hub.clone(),
+                &one_head_me("g", true),
+                &gate,
+                &policy,
+                attached,
+                || false,
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(&out, Some(Outcome::Answer(s, ReuseKind::Attached)) if s.id == "a"),
+                "{out:?}"
+            );
+        }
+        // Without the observation it would lead and run the recipe again.
+        assert_eq!(
+            admit(
+                &mut hub,
+                &one_head_me("g", true),
+                &gate,
+                &policy,
+                None,
+                || false
+            )
+            .await
+            .unwrap(),
+            Some(Outcome::Run(Some(key.clone())))
+        );
+
+        // An author whose claim follows another leader names that one.
+        let (claim, rx) = watch::channel("b".to_string());
+        let mut gate_sub = Submission {
+            head: Some(key.clone()),
+            ..Submission::default()
+        };
+        observe_starting(std::iter::once(&mut gate_sub), &key, &rx);
+        claim.send_replace("x".into());
+        drop(claim);
+        assert_eq!(
+            first_attachment(None, gate_sub.observed.as_ref(), &key).as_deref(),
+            Some("x")
+        );
+    }
+
+    /// r5 round 2: BUILD-15's veto is read after the preflight ends: a failure of the
+    /// tree recorded while the preflight runs (the barrier) refuses the pass, and the
+    /// gate leads its head's record instead of answering.
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_recorded_during_the_preflight_vetoes_the_answer() {
+        let failed = std::cell::Cell::new(false);
+        let (preflight_started, started) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let checks = check_answer(
+            async {
+                preflight_started.send(()).unwrap();
+                released.await.unwrap();
+                None::<String>
+            },
+            async {
+                if failed.get() {
+                    Veto::Failed
+                } else {
+                    Veto::Clear
+                }
+            },
+            async { Some(false) },
+        );
+        let another_gate = async {
+            started.await.unwrap();
+            failed.set(true);
+            release.send(()).unwrap();
+        };
+        let ((preflight, veto, stopping), ()) = tokio::join!(checks, another_gate);
+        assert_eq!(
+            (preflight, veto, stopping),
+            (None, Veto::Failed, Some(false))
+        );
+        assert_eq!(
+            settle_checked(Some(true), veto, stopping, false),
+            Settle::Lead
+        );
+    }
+
+    /// r5 round 2: a veto read the hub did not answer retries the gate, never running it
+    /// unrecorded beside the record; a failure, or an answer that cannot be trusted,
+    /// makes it lead the record so its result supersedes the pass. A stop still wins.
+    #[test]
+    fn a_veto_retries_or_supersedes() {
+        let down = || {
+            store::StoreError::Bus(hgl_ai_bus::BusError::Unreachable {
+                url: "nats://hub".into(),
+                reason: "no answer".into(),
+            })
+        };
+        assert_eq!(veto_of(Some(Ok(false))), Veto::Clear);
+        assert_eq!(veto_of(Some(Ok(true))), Veto::Failed);
+        assert_eq!(veto_of(Some(Err(down()))), Veto::Retry);
+        assert_eq!(veto_of(None), Veto::Retry);
+        assert_eq!(
+            veto_of(Some(Err(store::StoreError::Other("malformed".into())))),
+            Veto::Failed
+        );
+        let answered = Some(true);
+        assert_eq!(
+            settle_checked(answered, Veto::Clear, Some(false), false),
+            Settle::Answer
+        );
+        assert_eq!(
+            settle_checked(answered, Veto::Failed, Some(false), false),
+            Settle::Lead
+        );
+        assert_eq!(
+            settle_checked(answered, Veto::Retry, Some(false), false),
+            Settle::Retry
+        );
+        for veto in [Veto::Failed, Veto::Retry] {
+            assert_eq!(
+                settle_checked(answered, veto, Some(true), false),
+                Settle::Stopped
+            );
+            assert_eq!(
+                settle_checked(answered, veto, Some(false), true),
+                Settle::Retry
+            );
+        }
+        // A run is no answer: the veto does not touch it.
+        assert_eq!(
+            settle_checked(Some(false), Veto::Failed, Some(false), false),
+            Settle::Run
+        );
+    }
+
+    /// r5 round 2: a gate's head admission runs in the job's stop budget (hgl-ai#1699): a
+    /// liveness read pending on a partitioned hub when the job stops ends with the budget,
+    /// and the admission returns nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_gates_admission_ends_with_its_budget() {
+        use crate::admit::{admit, tests::Fake};
+        let (author, gate, policy) = one_head();
+        let hub = Fake::new();
+        admit(
+            &mut hub.clone(),
+            &one_head_me("a", false),
+            &author,
+            &policy,
+            None,
+            || false,
+        )
+        .await
+        .unwrap();
+        hub.stall_live();
+        let cancel = Cancel::default();
+        let budget = StopBudget::new(&cancel);
+        let follower = {
+            let mut hub = hub.clone();
+            let (budget, cancel) = (&budget, &cancel);
+            async move {
+                admit_within(
+                    budget,
+                    &mut hub,
+                    &one_head_me("g", true),
+                    &gate,
+                    &policy,
+                    None,
+                    || cancel.is_cancelled(),
+                )
+                .await
+            }
+        };
+        let stops = async {
+            hub.a_job_follows().await;
+            cancel.cancel();
+            tokio::time::Instant::now()
+        };
+        let (out, stopped) = tokio::join!(follower, stops);
+        assert!(out.is_none());
+        assert_eq!(tokio::time::Instant::now(), stopped + HUB_SIGNALS);
     }
 
     #[test]

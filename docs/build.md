@@ -1287,35 +1287,45 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   admits only after its own checkout. The builder proves the checkout is the head
   itself, with `base` an ancestor, a clean status, an index on the head's tree and
   every submodule present at its commit. A merge commit, or any doubt, runs the gate
-  as before. The gate also takes nothing BUILD-15 would refuse: a failure of the same
-  tree, recipe and verdict name under another key of the pull request (or an unreadable
-  verdict) runs the gate. A transient hub error at its admission retries it, as for an
-  author job. A gate queued behind a running author build keeps the leader it saw at
-  intake. At its claim, that leader's result decides it as if it had followed, even
-  with `reuse_pass_hours = 0`. A leading gate's retry checkout proves the head again. If it cannot,
+  as before. BUILD-15's same-tree veto is read next. It counts a `fail` of the same
+  tree, recipe and verdict name in an ordinary pair key of the pull request, unless a
+  verified rerun replaced it. A cold or full key's failure does not count. If a failure
+  counts, or the read gives an untrusted answer, the gate leads the head's record,
+  taking it over by revision. It then builds, so its result replaces the record's
+  evidence. A transient hub error at the veto read or at admission retries the gate,
+  as for an author job. A gate keeps the leader it observed at intake. That is an
+  author job of its head that the lane dispatched and has not yet admitted, or a
+  leader running then. A gate already held when such an author is dispatched observes
+  it too. At the gate's claim, the leader that author's claim named decides it as if
+  the gate had followed, even with `reuse_pass_hours = 0`. A leading gate's retry
+  checkout proves the head again. If it cannot,
   the record ends unjudged or the run's binding is cleared; if neither can be done,
   the retry ends `not-run`. A gate holds its slot while it follows. Its `running`
   verdict is renewed at each attachment, with the leader's budget and 5 minutes, and
   again if it then runs. A renewal that failed is retried each poll, and a leader that
-  re-leads its record under the same ID is shown again. A gate whose confirmed bound
-  is within two polls of lapsing leaves the admission and runs. These writes, the
-  same-tree check and the final stop read are bounded by the job's stop budget
-  (hgl-ai#1699). An answered gate runs its own offline Cargo preflight. An
-  ahead gate then reads its stop once more: a recorded stop wins, and an unreadable
-  or undecodable queue gives no answer. The record names the leader's delivery (PC-11): only that
+  re-leads its record under the same ID is shown again. The gate keeps the last bound
+  it confirmed, starting with the one written before admission. When that bound is
+  within two polls of lapsing, read after the renewal returns, the gate leaves the
+  admission and runs. Admission, these writes, the veto reads and the final stop read
+  run in the job's stop budget (hgl-ai#1699). A stopped job starts no further liveness
+  read. An answered gate then runs its own offline Cargo preflight. After it, the veto
+  is read again: a failure recorded while the gate followed or ran its preflight
+  refuses the pass, and the gate leads and builds. An ahead gate then reads its stop
+  once more: a recorded stop wins, and an unreadable or undecodable queue gives no
+  answer. The record names the leader's delivery (PC-11): only that
   delivery ends it, and only while no handoff has fenced it. A result from a fenced
   delivery answers no job, and nobody follows a fenced delivery still running: the
   record is taken over by its revision. Between kinds, and
-  between gates, only a pass that ran every step answers. These rules apply to the
-  head's shared record only. A `build run --base` that is not the head (a merge) keeps
-  the one-kind rules: its failure answers its followers, its pass chosen by path answers
-  within the window. That means: checkout at the
+  between gates, only a pass that ran every step answers. That means: checkout at the
   head, every planned step passed, except those the trigger leaves out, and none
   left out or narrowed by path. An author pass (no base, so no path selection) answers
   a gate. A gate's pass answers an author only where its path selection kept every
   step. A fail, a stop, a not-run or a partial plan answers no job of another kind,
   attached or not. A gate answered so writes its own verdict: its id, the leader's
-  steps, `reused`, and the `base_sha` and `tree` of its own checkout.
+  steps, `reused`, and the `base_sha` and `tree` of its own checkout. These rules
+  apply to the head's shared record only. A `build run --base` that is not the head
+  (a merge) keeps the one-kind rules: its failure answers its followers, and its pass
+  chosen by path answers within the window.
 
   Guarantees:
   1. **Same work.** A job that did not run reports the result of an execution on its own
