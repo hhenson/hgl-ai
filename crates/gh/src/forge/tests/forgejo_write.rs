@@ -4270,43 +4270,62 @@ async fn a_shared_login_quote_of_the_claims_marker_is_never_its_reply() {
 
 /// r5 P1: Forgejo keeps the reply under a review on another commit while the pull request
 /// stays at the head asked for. The exact text is not settled, nothing closes, and no
-/// second reply is posted (its authorship at the head is indeterminate).
+/// second reply is posted (its authorship at the head is indeterminate). r5 round 2 P1: the
+/// same holds for an earlier provider's state, the reply's ID settled in the record with
+/// no claim left: a retry at the head neither closes on it nor posts again.
 #[tokio::test]
 async fn a_reply_under_a_review_on_another_commit_never_settles_or_closes() {
-    let fx = Fx::new();
-    let store = Memory::default();
-    let t = fx.fake.thread(
-        "bridge-host",
-        "[codex] (w5, gpt) P1: fix",
-        CAP,
-        STARTER_LINE,
-    );
-    let request = fx.request(t, HEAD);
-    fx.fake
-        .set(|s| s.review_elsewhere = Some(OTHER_HEAD.into()));
-    assert_eq!(
-        fx.resolve_as_controller(&store, &request).await,
-        ResolveOutcome::Indeterminate {
-            reply_acknowledged: true
-        }
-    );
-    fx.fake.set(|s| s.review_elsewhere = None);
-    assert_eq!(fx.fake.state.lock().unwrap().head, HEAD);
-    for _ in 0..2 {
+    for settled in [false, true] {
+        let fx = Fx::new();
+        let store = Memory::default();
+        let t = fx.fake.thread(
+            "bridge-host",
+            "[codex] (w5, gpt) P1: fix",
+            CAP,
+            STARTER_LINE,
+        );
+        let request = fx.request(t, HEAD);
+        fx.fake
+            .set(|s| s.review_elsewhere = Some(OTHER_HEAD.into()));
         assert_eq!(
             fx.resolve_as_controller(&store, &request).await,
-            ResolveOutcome::FindingChanged {
-                during: "pending reply claim".into(),
-                reply_acknowledged: false,
+            ResolveOutcome::Indeterminate {
+                reply_acknowledged: true
             }
         );
-        fx.advance(findings::CLAIM_TTL + 1);
+        fx.fake.set(|s| s.review_elsewhere = None);
+        assert_eq!(fx.fake.state.lock().unwrap().head, HEAD);
+        let during = if settled {
+            let (reply, _) = fx.last_reply();
+            let (mut record, rev) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+            record.pending = None;
+            record.add_reply(reply);
+            findings::replace(&store, &key(t), &record, rev)
+                .await
+                .unwrap()
+                .unwrap();
+            "reply commit"
+        } else {
+            "pending reply claim"
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                fx.resolve_as_controller(&store, &request).await,
+                ResolveOutcome::FindingChanged {
+                    during: during.into(),
+                    reply_acknowledged: false,
+                },
+                "settled: {settled}"
+            );
+            fx.advance(findings::CLAIM_TTL + 1);
+        }
+        assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1, "settled: {settled}");
+        let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+        assert_eq!(record.pending.is_some(), !settled);
+        assert_eq!(record.replies.len(), usize::from(settled));
+        assert!(record.resolved.is_none());
+        assert_eq!(fx.state(&store).await, vec![(tid(t), false)]);
     }
-    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
-    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
-    assert!(record.pending.is_some() && record.replies.is_empty());
-    assert!(record.resolved.is_none());
-    assert_eq!(fx.state(&store).await, vec![(tid(t), false)]);
 }
 
 /// r5 P2: starter B is moved onto starter A's line while B's reply is claimed and kept at

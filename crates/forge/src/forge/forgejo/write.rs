@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use super::findings::{self, Coverage, Disposition, Read, Resolved};
 use super::{
     Claimed, Conversation, DRAFT_PREFIX, ForgejoForge, MAX_JSON, check_sha, parse_review, resp,
-    sha_at, str_at,
+    reviewed_at, sha_at, str_at,
 };
 use crate::forge::Fence;
 use crate::forge::http::{Method, Reply, Request};
@@ -547,16 +547,30 @@ fn login_unreadable() -> Error {
 }
 
 /// A marker alone cannot vouch for a disposition whose text was edited. Only one of this
-/// provider's own replies (settled, or its pending claim's verified reply) is this reply.
+/// provider's own replies (settled, or its pending claim's verified reply) is this reply,
+/// and only under a review made on `head`. One of them with this text under a review on
+/// another commit is refused: it neither settles nor closes at `head`, and nothing is
+/// posted over it (hgl-ai#1017).
 fn exact_reply<'a>(
     c: &'a Conversation,
     text: &str,
     record: &findings::FindingRecord,
-) -> Option<&'a Value> {
+    head: &str,
+) -> Result<Option<&'a Value>> {
     let own = c.own_replies(Some(record));
-    c.comments.iter().skip(1).find(|m| {
-        m["body"].as_str() == Some(text) && m["id"].as_u64().is_some_and(|id| own.contains(&id))
-    })
+    let same: Vec<&Value> = c
+        .comments
+        .iter()
+        .skip(1)
+        .filter(|m| {
+            m["body"].as_str() == Some(text) && m["id"].as_u64().is_some_and(|id| own.contains(&id))
+        })
+        .collect();
+    match same.iter().find(|m| reviewed_at(m, head)) {
+        Some(made) => Ok(Some(made)),
+        None if !same.is_empty() => Err(Error::FindingChanged("reply commit")),
+        None => Ok(None),
+    }
 }
 
 impl ForgeWrite for ForgejoForge<'_> {
@@ -926,7 +940,7 @@ impl ForgeWrite for ForgejoForge<'_> {
             return Err(login_unreadable());
         }
         // This very reply is on the thread already (an earlier attempt's answer was lost).
-        if let Some(made) = exact_reply(&c, &text, &record)
+        if let Some(made) = exact_reply(&c, &text, &record, &expected_head)?
             && id_of(made).is_some_and(|id| own.contains(&id))
         {
             return posted(&c, made).await.map_err(Error::after_thread_reply);
@@ -1011,8 +1025,13 @@ impl ForgeWrite for ForgejoForge<'_> {
             release(record).await;
             return Err(Error::FindingChanged("conversation check"));
         }
-        if let Some(made) = exact_reply(&c, &text, &record) {
-            return posted(&c, made).await.map_err(Error::after_thread_reply);
+        match exact_reply(&c, &text, &record, &expected_head) {
+            Ok(Some(made)) => return posted(&c, made).await.map_err(Error::after_thread_reply),
+            Ok(None) => {}
+            Err(e) => {
+                release(record).await;
+                return Err(e);
+            }
         }
         // Fresh identity status: without the login, or with a comment carrying this claim's
         // marker that is not verified as its reply, nothing is posted and the claim is kept.

@@ -767,6 +767,27 @@ type Footers = BTreeMap<String, Vec<(u64, Value)>>;
 /// Where [`ForgejoForge::code_comments`] keeps the commit of a comment's enclosing review.
 const REVIEW_COMMIT: &str = "hgl_ai_review_commit";
 
+/// The comments after `g`'s starter in the other conversations on its file, by ID.
+fn later_elsewhere<'a>(
+    all: &'a [Conversation],
+    g: &'a Conversation,
+) -> impl Iterator<Item = (u64, &'a Value)> + 'a {
+    all.iter()
+        .filter(move |h| h.id != g.id && h.path == g.path)
+        .flat_map(|h| &h.comments)
+        .filter_map(move |m| {
+            m.get("id")
+                .and_then(Value::as_u64)
+                .filter(|id| *id > g.id)
+                .map(|id| (id, m))
+        })
+}
+
+/// Whether comment `m`'s enclosing review was made on commit `head`.
+fn reviewed_at(m: &Value, head: &str) -> bool {
+    str_at(m, &format!("/{REVIEW_COMMIT}")).is_some_and(|c| c.eq_ignore_ascii_case(head))
+}
+
 /// The text and marker of a comment whose last paragraph is a reply marker.
 fn reply_footer(m: &Value) -> Option<(String, String)> {
     let body = str_at(m, "/body")?;
@@ -829,8 +850,7 @@ impl Conversation {
         if !text {
             return Check::Other;
         }
-        let head = str_at(m, &format!("/{REVIEW_COMMIT}"))
-            .is_some_and(|c| c.eq_ignore_ascii_case(&p.head));
+        let head = reviewed_at(m, &p.head);
         let login = p
             .login
             .as_deref()
@@ -2389,13 +2409,6 @@ impl<'a> ForgejoForge<'a> {
             }
         }
         let record_of = |id: u64| records.get(&id).and_then(Option::as_ref);
-        let elsewhere = |all: &[Conversation], g: &Conversation| -> Vec<(u64, Value)> {
-            all.iter()
-                .filter(|h| h.id != g.id && h.path == g.path)
-                .flat_map(|h| &h.comments)
-                .filter_map(|m| id_of(m).filter(|id| *id > g.id).map(|id| (id, m.clone())))
-                .collect()
-        };
         // First the replies a record lists, then a pending claim's reply verified against
         // its thread as joined so far.
         let mut owner: BTreeMap<u64, u64> = BTreeMap::new();
@@ -2403,7 +2416,7 @@ impl<'a> ForgejoForge<'a> {
             let Some(record) = record_of(g.id) else {
                 continue;
             };
-            for (id, _) in elsewhere(&split, g) {
+            for (id, _) in later_elsewhere(&split, g) {
                 if record.replies.contains(&id) {
                     owner.entry(id).or_insert(g.id);
                 }
@@ -2418,10 +2431,10 @@ impl<'a> ForgejoForge<'a> {
                 continue;
             };
             let marker = findings::reply_marker(record, &p.head, &p.reply);
-            for (id, m) in elsewhere(&convs, g) {
+            for (id, m) in later_elsewhere(&convs, g) {
                 if !record.replies.contains(&id)
-                    && reply_footer(&m).is_some_and(|(_, last)| last == marker)
-                    && g.check(&m, record, p) == Check::Reply
+                    && reply_footer(m).is_some_and(|(_, last)| last == marker)
+                    && g.check(m, record, p) == Check::Reply
                 {
                     claimed.entry(id).or_insert(g.id);
                 }
