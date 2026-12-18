@@ -1,0 +1,32 @@
+{
+  "id": "20261218-170511-b07e42",
+  "repo": "hgl-ai",
+  "head": "081758b904176822cd468d609fe391b124fd07d3",
+  "host": "lab2",
+  "platform": "macos-arm64",
+  "executor": "ssh",
+  "proxy": "lab1",
+  "status": "running",
+  "started_at": "20261218T170511Z",
+  "log_dir": "",
+  "steps": [{"name": "fmt", "status": "running"}],
+  "purpose": "gate",
+  "unit": "builder",
+  "handoff": {
+    "through": 88230,
+    "job": {
+      "v": 7,
+      "id": "20261218-170511-b07e42",
+      "repo": "hgl-ai",
+      "head": "081758b904176822cd468d609fe391b124fd07d3",
+      "base": "dd89230b3cad6c215c3fa63ace259db25906413a",
+      "issue": 2420,
+      "reply_to": "r-20261218-170511-b07e42",
+      "requester": "lander",
+      "purpose": "gate",
+      "unit": "builder"
+    },
+    "to": "lab2",
+    "from": "lab1"
+  }
+}

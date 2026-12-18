@@ -1,1 +1,0 @@
-{"unit": "builder", "step": [{"name": "compile", "run": "cargo build --locked"}]}

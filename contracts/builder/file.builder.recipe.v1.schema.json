@@ -1,70 +1,52 @@
 {
-  "description": "`units/<unit>/recipe.toml`, the unit's build recipe, read as JSON (builder card; page 5). Its steps are checks, format, lint, compile and pack; \"it built\" means that each that was not skipped passed. It records each platform, release target and package that the unit leaves out, with who decided, when and why. The builder takes it from `main` when the unit lands. From v2's `Recipe` (`crates/build-client/src/recipe.rs`), less what selects steps by path or trigger: a unit is built whole.",
+  "description": "`units/<unit>/recipe.toml`, read as JSON: the unit's build recipe (builder card). Extracted from v2's `Recipe` and `Step` (`crates/build-client/src/recipe.rs`); v2's recipes (`recipes/*.toml`) read as it. The build steps of v2's one file per repository come here; its test steps go to `tests.toml`.",
   "type": "object",
   "properties": {
-    "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
-    "env": {"description": "Environment of every step.", "type": "object"},
+    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$"},
+    "unit": {
+      "description": "Added: the unit (its directory names it too).",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,39}$"
+    },
+    "flakes": {
+      "description": "v2 `FlakePolicy`.",
+      "type": "object",
+      "properties": {
+        "percent": {"type": "integer", "minimum": 0, "maximum": 100},
+        "min_runs": {"type": "integer", "minimum": 1}
+      }
+    },
+    "env": {"type": "object", "additionalProperties": {"type": "string"}},
+    "inert": {"type": "array", "items": {"type": "string"}},
     "step": {
-      "description": "The steps, in the order they are run.",
       "type": "array",
       "items": {
         "type": "object",
         "properties": {
           "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
-          "stage": {
-            "description": "Which of the five kinds of step it is.",
-            "enum": ["checks", "format", "lint", "compile", "pack"]
-          },
           "run": {
-            "description": "The command: one for every platform, or a table of platform to command, with `default` for the others.",
-            "oneOf": [{"type": "string", "minLength": 1}, {"type": "object"}]
+            "description": "v2 `Run`: one command, or a table of platform (or `default`) to command.",
+            "oneOf": [
+              {"type": "string", "minLength": 1},
+              {"type": "object", "additionalProperties": {"type": "string", "minLength": 1}}
+            ]
           },
           "cwd": {
-            "description": "Relative to the unit's directory; `.` where absent.",
-            "type": "string",
-            "minLength": 1
+            "description": "Relative to the unit (build) or the artifact (tests); `.` where absent.",
+            "type": "string"
           },
-          "env": {"type": "object"},
+          "env": {"type": "object", "additionalProperties": {"type": "string"}},
           "platforms": {
-            "description": "The platforms it runs on; all of the recipe's where absent.",
+            "description": "v2's operating systems (`linux`, `macos`, `windows`), each of its processors, or one platform (`linux-x86_64`).",
             "type": "array",
-            "items": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"}
+            "items": {"type": "string", "pattern": "^(linux|macos|windows)(-[a-z0-9_]+)?$"}
           },
-          "target": {
-            "description": "The compiler target it builds, where it is not the host's: a release target (`x86_64-unknown-linux-musl`).",
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_.-]{1,80}$"
-          },
-          "package": {
-            "description": "A pack step of the release unit: the package of the release list that it makes.",
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
-          },
-          "time": {
-            "description": "The hard time limit; `60m` where absent.",
-            "type": "string",
-            "pattern": "^([0-9]+[hms])+$"
-          },
-          "memcap_gb": {
-            "description": "The memory cap; 32 where absent.",
-            "type": "integer",
-            "minimum": 1
-          },
-          "memory_per_job_mib": {"type": "integer", "minimum": 1},
-          "job_budget_mib": {"type": "integer", "minimum": 1},
+          "memcap_gb": {"type": "integer", "minimum": 1},
           "parallel_safe": {"type": "boolean"},
-          "cargo_group": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"},
-          "cxx_cache": {
-            "type": "object",
-            "properties": {
-              "source": {"type": "string"},
-              "mode": {"type": "string"},
-              "direct": {"type": "boolean"}
-            },
-            "required": ["source", "mode"]
-          },
+          "memory_per_job_mib": {"type": "integer", "minimum": 1},
           "address_limit": {"type": "boolean"},
           "macos_debug": {"type": "boolean"},
+          "time": {"type": "string", "pattern": "^([0-9]+[hms])+$"},
           "parser": {
             "enum": [
               "cargo",
@@ -78,6 +60,14 @@
               "lines"
             ]
           },
+          "needs": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^((sdk|tool|step|source|git):)?[A-Za-z0-9_.+-]+$"
+            }
+          },
+          "artifacts": {"type": "array", "items": {"type": "string", "minLength": 1}},
           "patterns": {
             "type": "object",
             "properties": {
@@ -85,35 +75,37 @@
               "warning": {"type": "array", "items": {"type": "string"}}
             }
           },
-          "needs": {
-            "description": "What it needs before it starts: `sdk:`, `tool:`, `step:` (or a bare name), `source:` or `git:`.",
+          "on": {
             "type": "array",
-            "items": {
-              "type": "string",
-              "pattern": "^((sdk|tool|step|source|git):)?[A-Za-z0-9_.+-]+$"
-            }
+            "items": {"enum": ["main", "release", "pull-request", "workflow-dispatch", "nightly"]}
           },
-          "artifacts": {
-            "description": "A pack step: what goes into the build's artifact. `path` is relative to `cwd` (or `$HGL_AI_BUILD_DIR/...`); `to` is its place in the artifact ([file.builder.artifact.v1](file.builder.artifact.v1.schema.json)).",
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "path": {"type": "string", "minLength": 1, "maxLength": 1024},
-                "to": {
-                  "type": "string",
-                  "pattern": "^[A-Za-z0-9_+-][A-Za-z0-9._+-]*(/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)*/?$"
-                }
-              },
-              "required": ["path", "to"]
-            }
+          "paths": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "job_budget_mib": {"type": "integer", "minimum": 1},
+          "cargo_group": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"},
+          "cxx_cache": {
+            "type": "object",
+            "properties": {
+              "source": {"type": "string"},
+              "mode": {"type": "string"},
+              "direct": {"type": "boolean"}
+            },
+            "required": ["source", "mode"]
+          },
+          "target": {
+            "description": "Added (card, `checks units`): the compiler target the step builds, where a release target.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+          },
+          "package": {
+            "description": "Added (card): a pack step of the release unit, the package of the release list that it makes.",
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
           }
         },
-        "required": ["name", "stage", "run"]
+        "required": ["name", "run"]
       }
     },
     "source": {
-      "description": "Pinned archives that steps read offline (v2 `[[source]]`).",
       "type": "array",
       "items": {
         "type": "object",
@@ -126,7 +118,6 @@
       }
     },
     "git": {
-      "description": "Pinned fleet repositories (v2 `[[git]]`).",
       "type": "array",
       "items": {
         "type": "object",
@@ -139,19 +130,30 @@
         "required": ["name", "repo", "rev"]
       }
     },
+    "generated": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "step": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+          "paths": {"type": "array", "items": {"type": "string", "minLength": 1}}
+        },
+        "required": ["step", "paths"]
+      }
+    },
     "left_out": {
-      "description": "What the unit leaves out, each with who decided, when and why. It counts only where the recipe on current `main` has it too, and, for a platform of the gate, the root-owned landing settings leave it out.",
+      "description": "Added (card; page 5): each platform, release target or package left out, with who decided, when and why. It counts only where the recipe on current `main` has it too.",
       "type": "array",
       "items": {
         "type": "object",
         "properties": {
           "what": {"enum": ["platform", "target", "package"]},
-          "platform": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"},
+          "platform": {"type": "string", "pattern": "^(linux|macos|windows)-[a-z0-9_]+$"},
           "target": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,80}$"},
           "package": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
           "by": {"description": "Who decided.", "type": "string", "minLength": 1, "maxLength": 200},
           "on": {
-            "description": "When: a date, `YYYY-MM-DD`.",
+            "description": "When.",
             "type": "string",
             "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
           },
@@ -166,5 +168,5 @@
       }
     }
   },
-  "required": ["unit", "step"]
+  "required": ["repo", "step"]
 }

@@ -1,44 +1,215 @@
 {
-  "description": "evt.builder.not_run: a build that was asked for and could not run, or that `end` or a restart ended as not run (builder card, builder 8). No result and no note follow; `req.builder.again` runs it for the same commit or tree, purpose and asker. The body; the envelope's `about` names the change. From v2's `not-run` event and `NotRunCause`.",
+  "description": "evt.builder.not_run: a build that could not run, or that `end` or a restart ended as not run (builder card, builder 8). No result and no note follow. Extracted from v2's `Summary` as the `not-run` event carries it (`NotRunCause`, `not_run` in `crates/build-client/src/summary.rs`).",
   "type": "object",
   "properties": {
-    "build": {
-      "description": "The build that was not run: the key of `doc.builder.build.<id>`.",
+    "id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$"},
+    "head": {
+      "description": "What was built: a gate's head, the commit of `main` of a release or an artifact, a `ready` build's pushed head; for a build of a role's tree as it stood (`worktree`), the commit that **tree** recorded of it.",
       "type": "string",
-      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+      "pattern": "^[0-9a-f]{40}$"
     },
+    "source_head": {
+      "description": "A `worktree` build: the commit the tree stood at.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "checkout_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "tree": {
+      "description": "v2: the root tree of the prepared checkout.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "base": {"type": "string"},
+    "base_sha": {
+      "description": "The commit of `main` that `head` was merged onto: the card's \"the `main` it was merged onto\".",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "dirty": {"type": "boolean"},
+    "host": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
+    "platform": {
+      "description": "An operating system and a processor (card; page 5): `linux-x86_64`, `macos-arm64`. v2 sends the operating system alone (`Platform`).",
+      "type": "string",
+      "pattern": "^(linux|macos|windows)-[a-z0-9_]+$"
+    },
+    "executor": {"type": "string"},
+    "proxy": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
+    "requester": {"type": "string"},
+    "issue": {"type": "integer", "minimum": 0},
+    "builder_job": {"type": "boolean"},
+    "slot": {"enum": ["warm", "cold"]},
+    "worktree": {
+      "description": "A build of a role's tree as it stood. It counts for no change.",
+      "type": "boolean"
+    },
+    "reused": {
+      "description": "v2 `Reused`: the build (or run) whose work this result states. The card's \"names the build whose work it states\". Absent where it did the work itself.",
+      "type": "object",
+      "properties": {
+        "from": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+        "host": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
+        "how": {"enum": ["attached", "pass"]}
+      },
+      "required": ["from", "host", "how"]
+    },
+    "reoffered_from": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
+    "queued_ms": {"type": "integer", "minimum": 0},
+    "queue_position": {"type": "integer", "minimum": 1},
     "reason": {
-      "description": "Why, for a person: one line.",
+      "description": "Why, one line (v2 `reason`).",
       "type": "string",
       "minLength": 1,
       "maxLength": 512
     },
-    "cause": {
-      "description": "Why, for a rule. Known values: `ended` (the `end` way), `restart` (the builder restarted under it), `tree-taken` (a turn has the role's tree), `no-builder` (no builder of the platform or host asked), `no-artifact` (an artifact that a custom or release build needs is not held), `merge` (the head does not merge onto `main`), `invalid-request`, `late`, `host` (a tool or a resource of the host is missing). A reader treats a value it does not know as `host`.",
+    "not_run_cause": {"enum": ["invalid-request"]},
+    "recipe_rev": {"type": "integer", "minimum": 0},
+    "started_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
+    "ended_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
+    "wall_ms": {"type": "integer", "minimum": 0},
+    "log_dir": {
+      "description": "On `host`. Logs are read by `req.*.log`, not by path.",
+      "type": "string"
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "description": "v2 `StepSummary`: one step, as its last attempt ended.",
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+          "status": {"enum": ["running", "pass", "fail", "not-run", "skipped", "stopped"]},
+          "time_limit_secs": {"type": "integer", "minimum": 0},
+          "first_attempt": {
+            "description": "v2 `FailedAttempt`: the failed execution before a retry. Its log is `STEP@first`.",
+            "type": "object",
+            "properties": {
+              "exit": {"type": "integer"},
+              "reason": {"type": "string"},
+              "wall_ms": {"type": "integer", "minimum": 0},
+              "log_bytes": {"type": "integer", "minimum": 0},
+              "errors": {"type": "integer", "minimum": 0},
+              "warnings": {"type": "integer", "minimum": 0},
+              "artifacts": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["wall_ms", "log_bytes", "errors", "warnings", "artifacts"]
+          },
+          "flaky": {"type": "boolean"},
+          "index": {"type": "integer", "minimum": 0},
+          "exit": {"type": "integer"},
+          "wall_ms": {"type": "integer", "minimum": 0},
+          "start_offset_ms": {"type": "integer", "minimum": 0},
+          "admission_wait_ms": {"type": "integer", "minimum": 0},
+          "jobs": {"type": "integer", "minimum": 0},
+          "cmake_jobs": {"type": "integer", "minimum": 0},
+          "cpu_ms": {"type": "integer", "minimum": 0},
+          "peak_bytes": {"type": "integer", "minimum": 0},
+          "cap_bytes": {"type": "integer", "minimum": 0},
+          "cache": {"type": "string"},
+          "cxx_cache": {
+            "description": "v2 `CxxStats`.",
+            "type": "object",
+            "properties": {
+              "seed": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+              "hits": {"type": "integer", "minimum": 0},
+              "misses": {"type": "integer", "minimum": 0},
+              "uncacheable": {"type": "integer", "minimum": 0},
+              "breakdown": {
+                "type": "object",
+                "properties": {
+                  "explicit_pch": {"type": "integer", "minimum": 0},
+                  "implicit_pch": {"type": "integer", "minimum": 0},
+                  "other_bypass": {"type": "integer", "minimum": 0},
+                  "ccache": {"type": "integer", "minimum": 0}
+                },
+                "required": ["explicit_pch", "implicit_pch", "other_bypass", "ccache"]
+              }
+            },
+            "required": ["hits", "misses", "uncacheable"]
+          },
+          "limit": {"type": "string"},
+          "reason": {"type": "string"},
+          "selection": {
+            "enum": [
+              "unrelated",
+              "matched",
+              "unnamed",
+              "unavailable",
+              "required",
+              "full",
+              "release-tag",
+              "workflow-dispatch",
+              "nightly"
+            ]
+          },
+          "trigger_skip": {
+            "enum": ["main-only", "release-only", "main-release-only", "trigger-mismatch"]
+          },
+          "changed_paths": {"type": "integer", "minimum": 0},
+          "log": {"type": "string"},
+          "log_bytes": {"type": "integer", "minimum": 0},
+          "errors": {"type": "integer", "minimum": 0},
+          "warnings": {"type": "integer", "minimum": 0},
+          "artifacts": {
+            "description": "Files the step left, relative to the run's `artifacts/<step>/` ([file.builder.artifact.v1](../builder/file.builder.artifact.v1.schema.json)).",
+            "type": "array",
+            "items": {"type": "string"}
+          }
+        },
+        "required": ["name", "status"]
+      }
+    },
+    "total_steps": {"type": "integer", "minimum": 0},
+    "errors": {
+      "type": "array",
+      "items": {
+        "description": "v2 `Diag`. `start` and `end` are byte offsets in the step's log.",
+        "type": "object",
+        "properties": {
+          "step": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+          "file": {"type": "string"},
+          "line": {"type": "integer", "minimum": 0},
+          "col": {"type": "integer", "minimum": 0},
+          "code": {"type": "string"},
+          "message": {"type": "string"},
+          "count": {"type": "integer", "minimum": 1},
+          "start": {"type": "integer", "minimum": 0},
+          "end": {"type": "integer", "minimum": 0},
+          "source": {"type": "string"}
+        },
+        "required": ["step", "message", "start", "end"]
+      }
+    },
+    "errors_total": {"type": "integer", "minimum": 0},
+    "warnings_total": {"type": "integer", "minimum": 0},
+    "warnings": {
+      "description": "v2 `warnings`: warnings counted by kind. A map.",
+      "type": "object",
+      "additionalProperties": {"type": "integer", "minimum": 0}
+    },
+    "purpose": {
+      "description": "Added (card): what the build is for. It stands in for v2's `Trigger` and the job flags `verdict`, `at_ready` and `worktree_trigger`.",
+      "enum": ["iterate", "ready", "gate", "custom", "release", "artifact"]
+    },
+    "unit": {
+      "description": "Added (card): the unit built.",
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]{0,39}$"
     },
-    "purpose": {"enum": ["iterate", "ready", "gate", "custom", "release", "artifact"]},
-    "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
-    "platform": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"},
-    "host": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
-    "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
-    "main": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
-    "tree": {"type": "string", "minLength": 1, "maxLength": 200},
+    "notify": {
+      "description": "v2 `BuildJob.notify`, carried here (added): the seat that gets the `build` or `test` note.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+    },
+    "status": {
+      "description": "v2 `BuildStatus`: `not-run`, or `stopped` (ended under it).",
+      "enum": ["not-run", "stopped"]
+    },
     "replaces": {
-      "description": "Set where the build not run was a `fresh` one: the build whose work it was to replace.",
+      "description": "Added: the build whose work a fresh build that was not run was to replace.",
       "type": "string",
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
-    },
-    "asker": {
-      "type": "object",
-      "properties": {
-        "message": {"type": "string", "minLength": 1, "maxLength": 160},
-        "sender": {"type": "string", "minLength": 1, "maxLength": 63},
-        "seat": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"}
-      },
-      "required": ["message", "sender"]
     }
   },
-  "required": ["build", "reason", "purpose", "unit"]
+  "required": ["id", "repo", "platform", "status", "reason", "purpose", "unit"]
 }

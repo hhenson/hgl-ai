@@ -1,0 +1,48 @@
+{
+  "repo": "hgl-ai",
+  "unit": "builder",
+  "env": {"CARGO_TERM_COLOR": "never"},
+  "step": [
+    {"name": "fmt", "run": "cargo fmt --check", "needs": ["tool:cargo"]},
+    {
+      "name": "clippy",
+      "run": "cargo clippy --all-targets --locked -- -D warnings",
+      "parser": "cargo",
+      "time": "30m"
+    },
+    {
+      "name": "compile",
+      "run": "cargo build --release --locked --tests --message-format=json",
+      "parser": "cargo",
+      "memcap_gb": 48,
+      "needs": ["step:clippy"]
+    },
+    {
+      "name": "compile-musl",
+      "platforms": ["linux-x86_64"],
+      "target": "x86_64-unknown-linux-musl",
+      "run": "cargo build --release --locked --target x86_64-unknown-linux-musl"
+    },
+    {
+      "name": "pack",
+      "run": {"default": "sh pack.sh", "windows": "pwsh pack.ps1"},
+      "artifacts": ["$HGL_AI_BUILD_DIR/artifact/**"]
+    }
+  ],
+  "left_out": [
+    {
+      "what": "platform",
+      "platform": "linux-arm64",
+      "by": "owner",
+      "on": "2026-12-18",
+      "why": "no builder of linux-arm64 yet"
+    },
+    {
+      "what": "package",
+      "package": "windows-zip",
+      "by": "owner",
+      "on": "2026-12-18",
+      "why": "no Windows release yet"
+    }
+  ]
+}

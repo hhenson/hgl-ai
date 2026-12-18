@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000014",
+    "kind": "evt.builder.not_run",
+    "v": 1,
+    "time": "2026-12-18T16:41:07Z",
+    "sender": "builder",
+    "about": {"repo": "hgl-ai", "pr": 2420, "head": "081758b904176822cd468d609fe391b124fd07d3"}
+  },
+  "body": {
+    "id": "20261218-172959-0c1d2e",
+    "repo": "hgl-ai",
+    "head": "081758b904176822cd468d609fe391b124fd07d3",
+    "base": "main",
+    "host": "lab1",
+    "platform": "linux-arm64",
+    "executor": "local",
+    "status": "not-run",
+    "reason": "no builder of linux-arm64",
+    "started_at": "20261218T172959Z",
+    "log_dir": "",
+    "steps": [],
+    "purpose": "gate",
+    "unit": "builder",
+    "requester": "lander",
+    "not_run_cause": "no-builder"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000018",
+    "kind": "req.builder.run",
+    "v": 1,
+    "time": "2026-12-18T16:41:07Z",
+    "sender": "operator",
+    "until": "2026-12-18T16:46:07Z",
+    "reply": "reply.operator.01JFH000000000000000000018"
+  },
+  "body": {
+    "id": "20261218-171920-5d1a08",
+    "repo": "hgl-ai",
+    "head": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+    "cold": true,
+    "measurement": false,
+    "purpose": "artifact",
+    "unit": "tester"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000019",
+    "kind": "req.builder.run",
+    "v": 1,
+    "time": "2026-12-18T16:41:07Z",
+    "sender": "lander",
+    "about": {"repo": "hgl-ai", "pr": 2420, "head": "081758b904176822cd468d609fe391b124fd07d3"},
+    "until": "2026-12-18T16:46:07Z",
+    "reply": "reply.lander.01JFH000000000000000000019"
+  },
+  "body": {
+    "id": "20261127-083000-3fa9c1",
+    "repo": "hgl-ai",
+    "head": "081758b904176822cd468d609fe391b124fd07d3",
+    "base": "main",
+    "purpose": "gate",
+    "unit": "builder"
+  }
+}

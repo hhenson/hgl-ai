@@ -1,9 +1,12 @@
 {
-  "description": "req.tester.again: run again a run that was not run, or one whose work a `fresh` run replaced (tester card). It runs for the same build, tests and asker. The reply is accepted with the value `{\"run\": \"<id>\"}`, the run that now answers, or refused with the reason.",
+  "description": "req.tester.again: run again a run that was not run, or one whose work a `fresh` run replaced (tester card). Same build, tests and asker. v2 has no message (as `req.builder.again`). The reply is accepted with `{\"id\"}` or refused.",
   "type": "object",
   "properties": {
-    "run": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
-    "reason": {"type": "string", "maxLength": 512}
+    "id": {
+      "description": "The run to run again.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    }
   },
-  "required": ["run"]
+  "required": ["id"]
 }

@@ -1,15 +1,16 @@
 {
   "env": {
-    "id": "01JFHE0A1S2D3F4G5H6J7K8L9Y",
+    "id": "01JFH000000000000000000052",
     "kind": "evt.tester.not_run",
     "v": 1,
-    "time": "2026-12-18T18:40:00Z",
+    "time": "2026-12-18T16:41:07Z",
     "sender": "tester"
   },
   "body": {
-    "run": "20261218-181500-6e7f80",
+    "id": "20261218-181500-6e7f80",
+    "status": "stopped",
     "reason": "ended by the operator's override",
-    "cause": "ended",
-    "kind": "custom"
+    "kind": "custom",
+    "notify": "seat-a"
   }
 }

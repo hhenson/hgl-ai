@@ -1,13 +1,12 @@
 {
-  "description": "req.builder.again: run again a build that was not run, or one whose work a `fresh` build replaced (builder card). It runs for the same commit or tree, the same purpose and the same asker as the first, and ends as any build does. The reply is accepted with the value `{\"build\": \"<id>\"}`, the build that now answers, or refused with the reason (the build has a result whose work stands).",
+  "description": "req.builder.again: run again a build that was not run, or one whose work a `fresh` build replaced (builder card). Same commit or tree, purpose and asker. v2 has no message: `reroute` (`crates/build-client/src/request.rs`) retries once on another builder for a missing SDK, and the rerun index (`crates/build-client/src/store/rerun.rs`) names a failed build by its id. The reply is accepted with `{\"id\"}`, the build that now answers, or refused.",
   "type": "object",
   "properties": {
-    "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
-    "reason": {
-      "description": "Why it is asked again, for the record.",
+    "id": {
+      "description": "The build to run again.",
       "type": "string",
-      "maxLength": 512
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     }
   },
-  "required": ["build"]
+  "required": ["id"]
 }

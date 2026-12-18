@@ -1,0 +1,47 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000002",
+    "kind": "evt.builder.built",
+    "v": 1,
+    "time": "2026-12-18T16:41:07Z",
+    "sender": "builder",
+    "about": {"repo": "hgl-ai", "pr": 2420, "head": "081758b904176822cd468d609fe391b124fd07d3"}
+  },
+  "body": {
+    "id": "20261127-083000-3fa9c1",
+    "repo": "hgl-ai",
+    "head": "081758b904176822cd468d609fe391b124fd07d3",
+    "host": "lab1",
+    "platform": "linux-x86_64",
+    "executor": "local",
+    "status": "pass",
+    "steps": [
+      {"name": "fmt", "status": "pass", "wall_ms": 900},
+      {"name": "clippy", "status": "pass", "wall_ms": 61000},
+      {"name": "compile", "status": "pass", "wall_ms": 142000},
+      {
+        "name": "pack",
+        "status": "pass",
+        "wall_ms": 4000,
+        "artifacts": ["bin/hgl-ai-builder", "tests/contract"]
+      }
+    ],
+    "errors": [],
+    "errors_total": 0,
+    "warnings_total": 0,
+    "warnings": {},
+    "log_dir": "",
+    "base": "main",
+    "base_sha": "dd89230b3cad6c215c3fa63ace259db25906413a",
+    "purpose": "gate",
+    "unit": "builder",
+    "builder_job": true,
+    "slot": "warm",
+    "recipe_rev": 41,
+    "started_at": "20261218T163737Z",
+    "ended_at": "20261218T164107Z",
+    "wall_ms": 210000,
+    "test": {"release": true},
+    "requester": "lander"
+  }
+}

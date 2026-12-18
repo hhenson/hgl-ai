@@ -1,17 +1,16 @@
 {
-  "build": "20261218-171920-5d1a08",
+  "id": "20261218-171920-5d1a08",
   "unit": "tester",
   "platform": "linux-x86_64",
-  "target": "x86_64-unknown-linux-musl",
-  "commit": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
   "version": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
   "without": "clippy",
-  "files": [
-    {
-      "path": "bin/hgl-ai-tester",
-      "size": 15728640,
-      "sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
-      "exec": true
-    }
-  ]
+  "artifacts": {
+    "pack": [
+      {
+        "path": "bin/hgl-ai-tester",
+        "size": 15728640,
+        "sha256": "cec2f15bc8c9311de6681a7819c315f7d0c3e33508f9a0305ce40331366a9514"
+      }
+    ]
+  }
 }

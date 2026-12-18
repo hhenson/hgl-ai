@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000022",
+    "kind": "req.builder.run",
+    "v": 1,
+    "time": "2026-12-18T16:41:07Z",
+    "sender": "bridge.host-a",
+    "until": "2026-12-18T16:46:07Z",
+    "reply": "reply.bridge.host-a.01JFH000000000000000000022"
+  },
+  "body": {
+    "repo": "hgl-ai",
+    "head": "081758b904176822cd468d609fe391b124fd07d3",
+    "purpose": "ready",
+    "unit": "builder"
+  }
+}

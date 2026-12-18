@@ -1,24 +1,32 @@
-# The builder on the hub (contracts/README.md, "Rights follow the names"; page 3,
-# "Who may ask what"). It publishes evt.builder.> and writes doc.builder.>.
-# `bridge` is every bridge's identity: the hub cannot tell one role from another,
-# so the bridge checks that the role of its seat may send the request.
-
+# The builder's rights on the hub (contracts/README.md, "Rights follow the names").
+# It publishes evt.builder.> and writes doc.builder.>. Senders are hub identities;
+# `bridge.<host>` is each work host's bridge, which checks the role of its seat.
 unit = "builder"
 identity = "builder"
 
-[requests]
-run = ["bridge", "lander", "release", "operator"]
-again = ["coordinator", "deploy", "bridge", "operator"]
-log = ["bridge", "operator"]
-health = ["deploy", "operator"]
-override = ["operator"]
-
-# Exceptions to the rights that follow the names.
-[exceptions]
-# The `build` note: the summary of a build, to the seat that asked.
+# Exceptions: the `build` note, the summary of a build to the seat that asked.
 notes = ["build"]
 
-# A build's artifacts, kept by build (file.builder.artifact.v1): object
-# `<build>/<path>` of this object store. The builder writes it; these read it.
-[exceptions.objects.obj_builder]
+# Who may send each req.builder.<name> (page 3, "Who may ask what").
+[requests."req.builder.run"]
+senders = ["bridge.<host>", "lander", "release", "operator"]
+note = "a bridge for its roles"
+
+[requests."req.builder.again"]
+senders = ["coordinator", "deploy", "bridge.<host>", "operator"]
+note = "coordinator by rule; deploy for a build it waits for; a bridge for its controller role only"
+
+[requests."req.builder.log"]
+senders = ["bridge.<host>", "operator"]
+note = "a bridge for its roles"
+
+[requests."req.builder.health"]
+senders = ["deploy", "operator"]
+
+[requests."req.builder.override"]
+senders = ["operator"]
+
+# Exception: a build's artifacts, kept by build in this object store
+# (file.builder.artifact.v1). The builder writes it; these read it.
+[exceptions."obj_builder"]
 readers = ["tester", "deploy", "release"]

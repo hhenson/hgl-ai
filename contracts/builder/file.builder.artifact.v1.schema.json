@@ -1,57 +1,43 @@
 {
-  "description": "A build's artifact and how it is fetched (builder card: \"a build's artifacts, to fetch by build\"). An artifact is the files that a build which built packed, kept by the builder under its build id in the hub's object store `obj_builder`, which only the builder writes and the tester, deploy and the release unit read. Object `<build>/manifest.json` is this file; each file it lists is object `<build>/<path>`. The layout under the build: `manifest.json`; `unit.toml` and `tests.toml`, the unit's own; `bin/`, the unit's programs; `tests/`, its test programs and test scripts; `share/`, data a program or a test reads; `package/`, the release unit's packages; for deploy, `rehearsal.toml` and what it runs with. The tester needs nothing else: it does not need the source. A reader checks each file against its `sha256`.",
+  "description": "How a build's artifact is laid out and fetched (builder card). v2 copies a step's `artifacts` to `<log dir>/artifacts/<step>/` (`finish` in `crates/build/src/driver/step.rs`) and names them in its `StepSummary`; they stay on the builder. Here the same layout is kept by build in the hub's object store `obj_builder`, which the builder writes and the tester, deploy and the release unit read: `<id>/manifest.json` is this file, `<id>/artifacts/<step>/<path>` each file. A reader checks each file's `sha256`.",
   "type": "object",
   "properties": {
-    "build": {
+    "id": {
       "description": "The build that made it.",
       "type": "string",
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
+    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$"},
     "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
-    "platform": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"},
-    "target": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,80}$"},
-    "commit": {
-      "description": "What was built, as `evt.builder.built` names it.",
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$"
-    },
-    "main": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
-    "version": {
-      "description": "A landed unit's artifact: its version.",
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$"
-    },
-    "recipe": {
-      "type": "object",
-      "properties": {
-        "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
-        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
-      },
-      "required": ["commit"]
-    },
+    "platform": {"type": "string", "pattern": "^(linux|macos|windows)-[a-z0-9_]+$"},
+    "head": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "base_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "recipe_rev": {"type": "integer", "minimum": 0},
     "without": {
-      "description": "Set on an artifact that the `without` way made: the step it left out. Such an artifact is marked, is no proof, and is given only to an ask that names its build.",
+      "description": "A marked artifact (`without`): the step left out. Given only to an ask that names its build.",
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
     },
-    "files": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "path": {
-            "description": "Relative to the build; no part begins with a dot.",
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_+-][A-Za-z0-9._+-]*(/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)*$",
-            "maxLength": 1024
+    "artifacts": {
+      "description": "v2 `StepSummary.artifacts` of each step, by step: a map of step name to its files. File `<path>` of step `<step>` is object `<id>/artifacts/<step>/<path>`.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_+-][A-Za-z0-9._+-]*(/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)*$"
+            },
+            "size": {"type": "integer", "minimum": 0},
+            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
           },
-          "size": {"type": "integer", "minimum": 0},
-          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-          "exec": {"description": "The file is run: a program or a script.", "type": "boolean"}
-        },
-        "required": ["path", "size", "sha256"]
+          "required": ["path", "size", "sha256"]
+        }
       }
     }
   },
-  "required": ["build", "unit", "platform", "files"]
+  "required": ["id", "unit", "platform", "artifacts"]
 }

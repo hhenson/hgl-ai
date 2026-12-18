@@ -1,57 +1,73 @@
 {
-  "description": "The builder's ways out: the body of `req.builder.override`, sent by the operator alone, and the ways that `hgl-ai build override` lists (builder card, 'The way out'). `skip` and `unskip` are every service's, served by the kit. `item` names the item exactly, as the operator read it. The answer and the record are the common `reply.v1` and `override-record.v1`.",
+  "description": "The builder's ways out: the body of `req.builder.override`, from the operator alone (card, 'The way out'). The answer and the record are the common `reply.v1` and `override-record.v1`.",
   "type": "object",
   "properties": {
     "way": {"enum": ["end", "fresh", "without", "recipe", "tree-remove", "skip", "unskip"]},
-    "item": {"type": "string", "minLength": 1, "maxLength": 200},
+    "item": {"description": "The item, named exactly as the operator read it."},
     "reason": {"type": "string", "minLength": 1, "maxLength": 2048},
-    "thread": {
-      "description": "The thread of the owner's direction, where there is one.",
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 160
-    },
-    "step": {
-      "description": "`without`: the step of the recipe to leave out.",
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
+    "thread": {"type": "string", "minLength": 1, "maxLength": 160},
+    "options": {
+      "description": "A way's own values.",
+      "type": "object",
+      "properties": {"step": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}}
     }
   },
   "required": ["way", "item", "reason"],
   "oneOf": [
     {
-      "description": "`end BUILD` (rewrite a record): the builder that runs the build stops it and ends it as not run, and its tree is free. Answered done where the build ended as not run, by this request or by a restart; refused where it ended with a result.",
+      "description": "`end BUILD` (rewrite a record). v2 `cancel`, `cancel_queued`: the build is ended as not run. Done where it ended so; refused where it ended with a result.",
       "properties": {
         "way": {"const": "end"},
-        "item": {"pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+        "item": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
       }
     },
     {
-      "description": "`fresh BUILD` (bypass a control): build again what that build's result states, though work for the same inputs is held. Refused where that work was already replaced.",
+      "description": "`fresh BUILD` (bypass a control). v2 `cold` on a new job; here the record of the earlier work is marked `replaced`. Refused where that work was already replaced.",
       "properties": {
         "way": {"const": "fresh"},
-        "item": {"pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+        "item": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
       }
     },
     {
-      "description": "`without BUILD STEP` (override a constraint), for an artifact build only: build that landed unit's artifact again without the one named step. The artifact is marked, and is given only to an ask that names its build.",
+      "description": "`without BUILD STEP` (override a constraint), an artifact build only. v2 selects steps (`StepSelection`, a job's `steps`); here the result is marked and kept apart.",
       "properties": {
         "way": {"const": "without"},
-        "item": {"pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+        "item": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+        "options": {
+          "type": "object",
+          "properties": {"step": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}},
+          "required": ["step"]
+        }
       },
-      "required": ["step"]
+      "required": ["options"]
     },
     {
-      "description": "`recipe UNIT` (rewrite a record): take the unit's recipe from current `main` now.",
-      "properties": {"way": {"const": "recipe"}, "item": {"pattern": "^[a-z][a-z0-9-]{0,39}$"}}
+      "description": "`recipe UNIT` (rewrite a record): take the unit's recipe from current `main` now. v2 `recipe_import` (`ImportedRecipe`).",
+      "properties": {
+        "way": {"const": "recipe"},
+        "item": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"}
+      }
     },
     {
-      "description": "`tree remove TREE` (rewrite a record), for a tree that the builder made. **tree** first saves work that is not on the forge, and the record says where.",
-      "properties": {"way": {"const": "tree-remove"}}
+      "description": "`tree remove TREE` (rewrite a record), a tree the builder made. v2 names a builder's checkout as a `ChangeSlot` (`repo`, `change`: `pr/<n>` or `head/<sha>`).",
+      "properties": {
+        "way": {"const": "tree-remove"},
+        "item": {
+          "type": "object",
+          "properties": {
+            "repo": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$"},
+            "change": {"type": "string", "pattern": "^(pr/[0-9]+|head/[0-9a-f]{40})$"}
+          },
+          "required": ["repo", "change"]
+        }
+      }
     },
     {
       "description": "`skip MESSAGE`, `unskip MESSAGE`: every service's, served by the kit. The item is a message's id.",
-      "properties": {"way": {"enum": ["skip", "unskip"]}}
+      "properties": {
+        "way": {"enum": ["skip", "unskip"]},
+        "item": {"type": "string", "minLength": 1, "maxLength": 160}
+      }
     }
   ]
 }

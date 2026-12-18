@@ -1,12 +1,12 @@
 {
   "env": {
-    "id": "01JFH9C0X1Z2A3S4D5F6G7H8J9",
+    "id": "01JFH000000000000000000023",
     "kind": "req.builder.again",
     "v": 1,
-    "time": "2026-12-18T18:20:00Z",
+    "time": "2026-12-18T16:41:07Z",
     "sender": "coordinator",
-    "until": "2026-12-18T18:21:00Z",
-    "reply": "reply.coordinator.01JFH9C0X1Z2A3S4D5F6G7H8J9"
+    "until": "2026-12-18T16:46:07Z",
+    "reply": "reply.coordinator.01JFH000000000000000000023"
   },
-  "body": {"build": "20261218-172959-0c1d2e", "reason": "watcher stall: not run for 30m"}
+  "body": {"id": "20261218-172959-0c1d2e"}
 }

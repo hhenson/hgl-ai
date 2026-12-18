@@ -1,31 +1,34 @@
 {
-  "description": "The tester's ways out: the body of `req.tester.override`, sent by the operator alone, and the ways that `hgl-ai test override` lists (tester card, 'The way out'). `skip` and `unskip` are every service's, served by the kit. No way turns a verdict. The answer and the record are the common `reply.v1` and `override-record.v1`.",
+  "description": "The tester's ways out: the body of `req.tester.override`, from the operator alone (card, 'The way out'). The answer and the record are the common `reply.v1` and `override-record.v1`.",
   "type": "object",
   "properties": {
     "way": {"enum": ["end", "fresh", "skip", "unskip"]},
-    "item": {"type": "string", "minLength": 1, "maxLength": 200},
+    "item": {"description": "The item, named exactly as the operator read it."},
     "reason": {"type": "string", "minLength": 1, "maxLength": 2048},
     "thread": {"type": "string", "minLength": 1, "maxLength": 160}
   },
   "required": ["way", "item", "reason"],
   "oneOf": [
     {
-      "description": "`end RUN` (rewrite a record): the tester that runs it stops it and ends it as not run. Answered with what became of the run where it has ended.",
+      "description": "`end RUN` (rewrite a record). v2 `cancel`: the run is ended as not run.",
       "properties": {
         "way": {"const": "end"},
-        "item": {"pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+        "item": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
       }
     },
     {
-      "description": "`fresh RUN` (bypass a control): run again what that run's verdict states, though a verdict for the same artifacts and recipe is held. Refused where that work was already replaced.",
+      "description": "`fresh RUN` (bypass a control): run again though a verdict for the same artifacts and recipe is held; the earlier run's record is marked `replaced`. v2 `cold` on a new job.",
       "properties": {
         "way": {"const": "fresh"},
-        "item": {"pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+        "item": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
       }
     },
     {
-      "description": "`skip MESSAGE`, `unskip MESSAGE`: every service's, served by the kit.",
-      "properties": {"way": {"enum": ["skip", "unskip"]}}
+      "description": "`skip MESSAGE`, `unskip MESSAGE`: every service's, served by the kit. The item is a message's id.",
+      "properties": {
+        "way": {"enum": ["skip", "unskip"]},
+        "item": {"type": "string", "minLength": 1, "maxLength": 160}
+      }
     }
   ]
 }

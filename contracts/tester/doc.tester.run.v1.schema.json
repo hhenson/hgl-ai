@@ -1,20 +1,186 @@
 {
-  "description": "doc.tester.run.<id>: the record of one test run, keyed by its id, written only by the tester. The lander, deploy and the release unit read it in the step in which they act: where `replaced` is set, every verdict that states this run's work counts for nothing. From v2's `RunRecord` and the test parts of `Summary` (`Tests`, `TestFailure`).",
+  "description": "doc.tester.run.<id>: the record of one run, written only by the tester. Extracted from v2's `RunRecord` (its test part: `Tests`, `TestFailure`, the test steps) and `CompletionProvenance`.",
   "type": "object",
   "properties": {
-    "id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
-    "status": {
-      "description": "`passed`, `failed` and `not_run` are final. A custom run's `passed` or `failed` is a summary, not a verdict.",
-      "enum": ["queued", "running", "passed", "failed", "not_run"]
-    },
-    "kind": {"enum": ["release", "rehearsal", "custom"]},
-    "build": {
-      "description": "A release or custom run: the build whose artifacts it runs on.",
+    "id": {
+      "description": "The run.",
       "type": "string",
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
+    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$"},
+    "head": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "platform": {
+      "description": "An operating system and a processor (card; page 5): `linux-x86_64`, `macos-arm64`. v2 sends the operating system alone (`Platform`).",
+      "type": "string",
+      "pattern": "^(linux|macos|windows)-[a-z0-9_]+$"
+    },
+    "host": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
+    "recipe_rev": {
+      "description": "The build recipe revision of the build tested (v2 `VerdictValue.recipe`).",
+      "type": "integer",
+      "minimum": 0
+    },
+    "started_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
+    "ended_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
+    "wall_ms": {"type": "integer", "minimum": 0},
+    "main": {
+      "description": "v2 `VerdictValue.main`: the `main` the build tested was merged onto.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "build": {
+      "description": "v2 `VerdictValue.id`, renamed because `id` names the run: the build whose artifacts were tested.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "builder": {
+      "description": "v2 `VerdictValue.builder`: the builder that made that build.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+    },
+    "delivery": {"type": "integer", "minimum": 0},
+    "tree": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "full": {"type": "boolean"},
+    "tests": {
+      "description": "v2 `Tests`.",
+      "type": "object",
+      "properties": {
+        "passed": {"type": "integer", "minimum": 0},
+        "failed": {"type": "integer", "minimum": 0},
+        "skipped": {"type": "integer", "minimum": 0},
+        "failures": {
+          "type": "array",
+          "items": {
+            "description": "v2 `TestFailure`.",
+            "type": "object",
+            "properties": {
+              "step": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+              "name": {"type": "string"},
+              "message": {"type": "string"},
+              "start": {"type": "integer", "minimum": 0},
+              "end": {"type": "integer", "minimum": 0},
+              "source": {"type": "string"}
+            },
+            "required": ["step", "name", "message", "start", "end"]
+          }
+        }
+      },
+      "required": ["passed", "failed", "skipped"]
+    },
+    "steps": {
+      "description": "The rows of the test steps (v2 `StepSummary`).",
+      "type": "array",
+      "items": {
+        "description": "v2 `StepSummary`: one step, as its last attempt ended.",
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+          "status": {"enum": ["running", "pass", "fail", "not-run", "skipped", "stopped"]},
+          "time_limit_secs": {"type": "integer", "minimum": 0},
+          "first_attempt": {
+            "description": "v2 `FailedAttempt`: the failed execution before a retry. Its log is `STEP@first`.",
+            "type": "object",
+            "properties": {
+              "exit": {"type": "integer"},
+              "reason": {"type": "string"},
+              "wall_ms": {"type": "integer", "minimum": 0},
+              "log_bytes": {"type": "integer", "minimum": 0},
+              "errors": {"type": "integer", "minimum": 0},
+              "warnings": {"type": "integer", "minimum": 0},
+              "artifacts": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["wall_ms", "log_bytes", "errors", "warnings", "artifacts"]
+          },
+          "flaky": {"type": "boolean"},
+          "index": {"type": "integer", "minimum": 0},
+          "exit": {"type": "integer"},
+          "wall_ms": {"type": "integer", "minimum": 0},
+          "start_offset_ms": {"type": "integer", "minimum": 0},
+          "admission_wait_ms": {"type": "integer", "minimum": 0},
+          "jobs": {"type": "integer", "minimum": 0},
+          "cmake_jobs": {"type": "integer", "minimum": 0},
+          "cpu_ms": {"type": "integer", "minimum": 0},
+          "peak_bytes": {"type": "integer", "minimum": 0},
+          "cap_bytes": {"type": "integer", "minimum": 0},
+          "cache": {"type": "string"},
+          "cxx_cache": {
+            "description": "v2 `CxxStats`.",
+            "type": "object",
+            "properties": {
+              "seed": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+              "hits": {"type": "integer", "minimum": 0},
+              "misses": {"type": "integer", "minimum": 0},
+              "uncacheable": {"type": "integer", "minimum": 0},
+              "breakdown": {
+                "type": "object",
+                "properties": {
+                  "explicit_pch": {"type": "integer", "minimum": 0},
+                  "implicit_pch": {"type": "integer", "minimum": 0},
+                  "other_bypass": {"type": "integer", "minimum": 0},
+                  "ccache": {"type": "integer", "minimum": 0}
+                },
+                "required": ["explicit_pch", "implicit_pch", "other_bypass", "ccache"]
+              }
+            },
+            "required": ["hits", "misses", "uncacheable"]
+          },
+          "limit": {"type": "string"},
+          "reason": {"type": "string"},
+          "selection": {
+            "enum": [
+              "unrelated",
+              "matched",
+              "unnamed",
+              "unavailable",
+              "required",
+              "full",
+              "release-tag",
+              "workflow-dispatch",
+              "nightly"
+            ]
+          },
+          "trigger_skip": {
+            "enum": ["main-only", "release-only", "main-release-only", "trigger-mismatch"]
+          },
+          "changed_paths": {"type": "integer", "minimum": 0},
+          "log": {"type": "string"},
+          "log_bytes": {"type": "integer", "minimum": 0},
+          "errors": {"type": "integer", "minimum": 0},
+          "warnings": {"type": "integer", "minimum": 0},
+          "artifacts": {
+            "description": "Files the step left, relative to the run's `artifacts/<step>/` ([file.builder.artifact.v1](../builder/file.builder.artifact.v1.schema.json)).",
+            "type": "array",
+            "items": {"type": "string"}
+          }
+        },
+        "required": ["name", "status"]
+      }
+    },
+    "reused": {
+      "description": "v2 `Reused`: the build (or run) whose work this result states. The card's \"names the build whose work it states\". Absent where it did the work itself.",
+      "type": "object",
+      "properties": {
+        "from": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+        "host": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
+        "how": {"enum": ["attached", "pass"]}
+      },
+      "required": ["from", "host", "how"]
+    },
+    "kind": {
+      "description": "Added (card): `release`, a unit's `tests.toml` whole; `rehearsal`, deploy's recipe on a release set; `custom`, a role's run (no verdict).",
+      "enum": ["release", "rehearsal", "custom"]
+    },
+    "purpose": {
+      "description": "Added: the purpose of the build tested.",
+      "enum": ["iterate", "ready", "gate", "custom", "release", "artifact"]
+    },
+    "unit": {
+      "description": "Added (card): the unit built.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,39}$"
+    },
     "set": {
-      "description": "A rehearsal: the release set, each unit at its version by the builds that made its artifacts, one for each platform, and the build of deploy whose artifact carried the rehearsal's recipe.",
+      "description": "No v2 source (v2 tests one repository's build): a release set, each unit at its version by the builds of its artifacts, one per platform.",
       "type": "object",
       "properties": {
         "units": {
@@ -29,7 +195,7 @@
                 "items": {
                   "type": "object",
                   "properties": {
-                    "platform": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"},
+                    "platform": {"type": "string", "pattern": "^(linux|macos|windows)-[a-z0-9_]+$"},
                     "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
                   },
                   "required": ["platform", "build"]
@@ -40,136 +206,54 @@
           }
         },
         "deploy": {
-          "description": "The build of deploy that carried `rehearsal.toml`.",
+          "description": "The build of deploy whose artifact carries `rehearsal.toml`.",
           "type": "string",
           "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
         }
       },
       "required": ["units", "deploy"]
     },
-    "tests": {
-      "description": "A custom run: the tests named.",
-      "type": "array",
-      "items": {"type": "string", "minLength": 1, "maxLength": 200}
-    },
-    "times": {"type": "integer", "minimum": 1, "maximum": 1000},
-    "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
-    "platform": {"type": "string", "pattern": "^[a-z0-9]+-[a-z0-9_]+$"},
-    "host": {
-      "description": "The tester instance that has the run.",
+    "notify": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
+    "replaces": {
+      "description": "Added (card, `fresh`): the run whose work this replaces.",
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
-    "recipe": {
-      "type": "object",
-      "properties": {"sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
-      "required": ["sha256"]
+    "times": {
+      "description": "Added (card): how many times each test was run.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
     },
-    "asker": {
+    "status": {
+      "description": "v2 `BuildStatus`. A custom run's `pass` or `fail` is a summary, not a verdict.",
+      "enum": ["queued", "paused", "running", "pass", "fail", "not-run", "stopped"]
+    },
+    "reason": {"type": "string"},
+    "not_run_cause": {"enum": ["invalid-request"]},
+    "completion": {
+      "description": "v2 `CompletionProvenance`.",
       "type": "object",
       "properties": {
-        "message": {"type": "string", "minLength": 1, "maxLength": 160},
-        "sender": {"type": "string", "minLength": 1, "maxLength": 63},
-        "seat": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"}
+        "delivery": {"type": "integer", "minimum": 0},
+        "completion_rev": {"type": "integer", "minimum": 0},
+        "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
       },
-      "required": ["message", "sender"]
-    },
-    "work": {
-      "description": "Where this run states the work of another, the run that did it.",
-      "type": "string",
-      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
-    },
-    "replaces": {
-      "description": "A `fresh` run: the run whose work it replaces.",
-      "type": "string",
-      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+      "required": ["delivery", "completion_rev", "digest"]
     },
     "replaced": {
-      "description": "Set by the tester's first write for a `fresh` override, on the record of the run that did the earlier work. Never cleared.",
+      "description": "Added (card, `fresh`): the work of this record is replaced, by `by`, from the override on. Written first by the override; never cleared. Every result that states this work counts for nothing.",
       "type": "object",
       "properties": {
         "by": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
-        "override": {"type": "string", "minLength": 1, "maxLength": 160},
-        "time": {
-          "type": "string",
-          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
-        }
-      },
-      "required": ["by"]
-    },
-    "ended": {
-      "description": "Set when the `end` way, or a restart of the tester, ended the run as not run.",
-      "type": "object",
-      "properties": {
-        "by": {"enum": ["override", "restart"]},
         "override": {"type": "string", "minLength": 1, "maxLength": 160}
       },
       "required": ["by"]
     },
+    "log_dir": {"description": "On `host`. Logs are read by `req.tester.log`.", "type": "string"},
     "kept": {
-      "description": "A failed run whose artifacts and log are kept while a debug of it is asked.",
+      "description": "Added (card): a failed run whose artifacts and log are kept while a debug of it is asked.",
       "type": "boolean"
-    },
-    "reason": {"type": "string", "maxLength": 512},
-    "cause": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
-    "queued_at": {
-      "type": "string",
-      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
-    },
-    "started_at": {
-      "type": "string",
-      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
-    },
-    "ended_at": {
-      "type": "string",
-      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
-    },
-    "wall_ms": {"type": "integer", "minimum": 0},
-    "log_bytes": {"type": "integer", "minimum": 0},
-    "steps": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
-          "tier": {"enum": ["unit", "contract", "integration", "rehearsal", "custom"]},
-          "status": {"enum": ["running", "pass", "fail", "skipped", "not_run", "stopped"]},
-          "attempt": {
-            "description": "A custom run asked for more than once: which time this is.",
-            "type": "integer",
-            "minimum": 1
-          },
-          "exit": {"type": "integer"},
-          "reason": {"type": "string", "maxLength": 512},
-          "wall_ms": {"type": "integer", "minimum": 0},
-          "peak_bytes": {"type": "integer", "minimum": 0},
-          "cap_bytes": {"type": "integer", "minimum": 0},
-          "limit": {"enum": ["time", "memory"]},
-          "log_bytes": {"type": "integer", "minimum": 0},
-          "tests": {
-            "type": "object",
-            "properties": {
-              "passed": {"type": "integer", "minimum": 0},
-              "failed": {"type": "integer", "minimum": 0},
-              "skipped": {"type": "integer", "minimum": 0},
-              "failures": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "properties": {
-                    "name": {"type": "string", "minLength": 1, "maxLength": 500},
-                    "message": {"type": "string", "maxLength": 2048},
-                    "start": {"type": "integer", "minimum": 0},
-                    "end": {"type": "integer", "minimum": 0}
-                  },
-                  "required": ["name"]
-                }
-              }
-            }
-          }
-        },
-        "required": ["name", "status"]
-      }
     }
   },
   "required": ["id", "status", "kind"]

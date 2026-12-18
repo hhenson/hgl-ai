@@ -1,10 +1,21 @@
 {
   "env": {
-    "id": "01JFHE0A1S2D3F4G5H6J7K8L9W",
+    "id": "01JFH000000000000000000054",
     "kind": "evt.tester.not_run",
     "v": 1,
-    "time": "2026-12-18T18:40:00Z",
+    "time": "2026-12-18T16:41:07Z",
     "sender": "tester"
   },
-  "body": {"run": "20261218-181500-6e7f80", "reason": "", "kind": "custom"}
+  "body": {
+    "id": "20261218-172240-4b5c6d",
+    "status": "not-run",
+    "reason": "",
+    "kind": "release",
+    "build": "20261127-083000-3fa9c1",
+    "purpose": "gate",
+    "unit": "builder",
+    "platform": "linux-x86_64",
+    "repo": "hgl-ai",
+    "head": "081758b904176822cd468d609fe391b124fd07d3"
+  }
 }

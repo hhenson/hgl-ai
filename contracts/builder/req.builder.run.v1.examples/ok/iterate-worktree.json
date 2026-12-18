@@ -1,0 +1,25 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000016",
+    "kind": "req.builder.run",
+    "v": 1,
+    "time": "2026-12-18T16:41:07Z",
+    "sender": "bridge.host-a",
+    "seat": "seat-a",
+    "about": {"repo": "hgl-ai", "issue": 2406},
+    "until": "2026-12-18T16:46:07Z",
+    "reply": "reply.bridge.host-a.01JFH000000000000000000016"
+  },
+  "body": {
+    "id": "20261218-170511-b07e42",
+    "repo": "hgl-ai",
+    "issue": 2406,
+    "worktree": true,
+    "steps": ["clippy"],
+    "keep_going": true,
+    "notify": "seat-a",
+    "purpose": "iterate",
+    "unit": "builder",
+    "test": {"steps": ["unit"], "times": 3}
+  }
+}

@@ -1,12 +1,12 @@
 {
   "env": {
-    "id": "01JFHC00000000000000000096",
+    "id": "01JFH000000000000000000041",
     "kind": "req.builder.override",
     "v": 1,
-    "time": "2026-12-18T18:20:00Z",
+    "time": "2026-12-18T16:41:07Z",
     "sender": "operator",
-    "until": "2026-12-18T18:21:00Z",
-    "reply": "reply.operator.01JFHC00000000000000000096"
+    "until": "2026-12-18T16:46:07Z",
+    "reply": "reply.operator.01JFH000000000000000000041"
   },
   "body": {"way": "fresh", "item": "builder", "reason": "names a unit, not a build"}
 }

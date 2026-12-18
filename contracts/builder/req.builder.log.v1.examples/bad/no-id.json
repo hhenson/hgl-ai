@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000031",
+    "kind": "req.builder.log",
+    "v": 1,
+    "time": "2026-12-18T16:41:07Z",
+    "sender": "operator",
+    "until": "2026-12-18T16:46:07Z",
+    "reply": "reply.operator.01JFH000000000000000000031"
+  },
+  "body": {"step": "clippy"}
+}

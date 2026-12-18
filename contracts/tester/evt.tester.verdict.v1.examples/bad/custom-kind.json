@@ -1,17 +1,40 @@
 {
   "env": {
-    "id": "01JFHD0A1S2D3F4G5H6J7K8L9U",
+    "id": "01JFH000000000000000000049",
     "kind": "evt.tester.verdict",
     "v": 1,
-    "time": "2026-12-18T18:40:00Z",
+    "time": "2026-12-18T16:41:07Z",
     "sender": "tester",
     "about": {"repo": "hgl-ai", "pr": 2420, "head": "081758b904176822cd468d609fe391b124fd07d3"}
   },
   "body": {
-    "run": "20261218-172233-9c04ee",
-    "verdict": "passed",
+    "id": "20261218-172233-9c04ee",
+    "repo": "hgl-ai",
+    "head": "081758b904176822cd468d609fe391b124fd07d3",
+    "main": "dd89230b3cad6c215c3fa63ace259db25906413a",
+    "word": "pass",
+    "build": "20261127-083000-3fa9c1",
+    "builder": "lab1",
+    "recipe_rev": 41,
+    "delivery": 88231,
     "kind": "custom",
-    "work": "20261218-172233-9c04ee",
-    "build": "20261218-163402-3fa9c1"
+    "purpose": "gate",
+    "unit": "builder",
+    "platform": "linux-x86_64",
+    "host": "test-a",
+    "tests": {"passed": 496, "failed": 0, "skipped": 0},
+    "steps": [
+      {"name": "unit", "status": "pass", "wall_ms": 8000},
+      {"name": "contract", "status": "pass", "wall_ms": 3000},
+      {
+        "name": "integration",
+        "status": "pass",
+        "wall_ms": 95000,
+        "peak_bytes": 1073741824,
+        "cap_bytes": 8589934592
+      }
+    ],
+    "started_at": "20261218T172233Z",
+    "ended_at": "20261218T172419Z"
   }
 }

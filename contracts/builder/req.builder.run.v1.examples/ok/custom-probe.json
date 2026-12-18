@@ -1,21 +1,22 @@
 {
   "env": {
-    "id": "01JFH8B1N2M3K4J5H6G7F8D9S0",
+    "id": "01JFH000000000000000000017",
     "kind": "req.builder.run",
     "v": 1,
-    "time": "2026-12-18T18:10:00Z",
-    "sender": "bridge-host1",
-    "seat": "r2",
-    "role": "reviewer",
-    "about": {"repo": "hgl-ai", "issue": 2406, "pr": 2421},
-    "until": "2026-12-18T18:11:00Z",
-    "reply": "reply.bridge-host1.01JFH8B1N2M3K4J5H6G7F8D9S0"
+    "time": "2026-12-18T16:41:07Z",
+    "sender": "bridge.host-b",
+    "seat": "seat-b",
+    "about": {"repo": "hgl-ai", "pr": 2420, "head": "081758b904176822cd468d609fe391b124fd07d3"},
+    "until": "2026-12-18T16:46:07Z",
+    "reply": "reply.bridge.host-b.01JFH000000000000000000017"
   },
   "body": {
+    "id": "20261218-181000-77ab10",
+    "repo": "hgl-ai",
+    "head": "ccbf88defa6735783eca30df2ca7b5c14d2f6401",
     "purpose": "custom",
     "unit": "builder",
-    "for": "20261218-163402-3fa9c1",
-    "commit": "ccbf88defa6735783eca30df2ca7b5c14d2f6401",
-    "test": {"what": "named", "tests": ["tests/probe-recipe.sh"], "times": 5}
+    "for": "20261127-083000-3fa9c1",
+    "test": {"steps": ["probe-recipe"], "times": 5}
   }
 }
