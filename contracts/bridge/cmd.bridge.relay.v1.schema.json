@@ -759,7 +759,7 @@
           }
         }
       },
-      "description": "send of req.builder.run: the builder's reply.v1, accepted with the build id or refused. The body's `tree` names the copy a build is of (cmd.tree.record): the bridge refuses one that is not a key of the seat's own trees for the task, and fills none in."
+      "description": "send of req.builder.run: the builder's reply.v1, accepted with the build id or refused. The body's `tree` names the copy a build is of (cmd.tree.record): the bridge refuses one that is not in the seat's doc.bridge.task `copies` (or the copy roles made in this turn), records it in `asks[].tree`, and fills none in. How a copy's key reaches its builds (workflows 9 and 10). The turn that a debug or write-tests note starts has no `target.tree`: roles runs `tree copy` in it and uses the key that copy returns, in the body `tree` of each req.builder.run it sends and in the result's `copies`. The bridge records each copy in doc.bridge.task `copies` (with the note it serves) and each build ask's key in `asks[].tree`. A follow-up turn, started by the test or build note that answers such an ask, gets that ask's `tree` as `target.tree`; a later note of the same debug or write-tests (an answer, a said) gets the copy that doc.bridge.task `copies` names for it. The builder runs `tree record TREE --build ID` with the request's `tree`. Absent everywhere: the task's tree, `<host>=<repo>=<issue>`."
     },
     {
       "properties": {

@@ -215,6 +215,20 @@
                 "properties": {
                   "kind": {
                     "const": "task"
+                  },
+                  "key": {
+                    "type": "string",
+                    "oneOf": [
+                      {
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}$",
+                        "description": "v3's task tree."
+                      },
+                      {
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                        "description": "v2's tree_key, of a tree v2 made: also v2's review tree."
+                      }
+                    ],
+                    "description": "A task's tree's key, where the row has one."
                   }
                 },
                 "required": [
@@ -232,6 +246,11 @@
                 "properties": {
                   "kind": {
                     "const": "copy"
+                  },
+                  "key": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
+                    "description": "A copy's key; its purpose is the row's `purpose` (reader check)."
                   }
                 },
                 "required": [
@@ -250,6 +269,11 @@
                 "properties": {
                   "kind": {
                     "const": "main"
+                  },
+                  "key": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                    "description": "A main tree's key."
                   }
                 },
                 "required": [

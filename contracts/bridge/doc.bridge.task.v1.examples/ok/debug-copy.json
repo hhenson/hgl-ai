@@ -1,0 +1,31 @@
+{
+  "seat": "seat-d",
+  "repo": "demo",
+  "issue": 12,
+  "turn": {
+    "id": "20261218T170000Z-host-a-seat-d-5151-1",
+    "started_at": "20261218T170000Z",
+    "ended_at": "20261218T170600Z",
+    "outcome": "clean",
+    "notes": [
+      "note-0019-7c1e"
+    ]
+  },
+  "asks": [
+    {
+      "id": "req-0100-7c1e",
+      "kind": "build",
+      "ref": "20261218-170511-b07e42",
+      "turn": "20261218T170000Z-host-a-seat-d-5151-1",
+      "tree": "host-a=demo=12=debug-1"
+    }
+  ],
+  "copies": [
+    {
+      "key": "host-a=demo=12=debug-1",
+      "purpose": "debug",
+      "note": "note-0019-7c1e",
+      "turn": "20261218T170000Z-host-a-seat-d-5151-1"
+    }
+  ]
+}

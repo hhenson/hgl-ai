@@ -1,0 +1,105 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261218T171500Z-host-a-seat-d-5151-2",
+    "seat": "seat-d",
+    "role": "debugger",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "opus"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12,
+      "tree": "host-a=demo=12=debug-1"
+    },
+    "notes": [
+      {
+        "seq": 116020,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "note-0028-7c1e",
+            "kind": "note.build",
+            "v": 1,
+            "time": "20261218T163400Z",
+            "sender": "builder.host-a",
+            "about": {
+              "repo": "demo",
+              "issue": 12,
+              "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+              "ask": "req-0100-7c1e"
+            },
+            "to": "seat-d"
+          },
+          "body": {
+            "v": 1,
+            "id": "20261218-170511-b07e42",
+            "repo": "demo",
+            "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+            "host": "lab1",
+            "platform": "linux",
+            "executor": "local",
+            "status": "fail",
+            "started_at": "20261127T083000Z",
+            "log_dir": "",
+            "steps": [
+              {
+                "name": "test",
+                "status": "fail",
+                "exit": 101,
+                "wall_ms": 81000,
+                "cpu_ms": 302000,
+                "peak_bytes": 3650000000,
+                "cap_bytes": 34359738368
+              }
+            ],
+            "errors": [
+              {
+                "step": "test",
+                "file": "src/lib.rs",
+                "line": 10,
+                "col": 5,
+                "code": "E0308",
+                "message": "mismatched types",
+                "count": 1,
+                "start": 1234,
+                "end": 2345
+              }
+            ],
+            "errors_total": 1,
+            "tests": {
+              "passed": 120,
+              "failed": 2,
+              "skipped": 3
+            },
+            "warnings_total": 4,
+            "warnings": {
+              "unused_variables": 3,
+              "dead_code": 1
+            }
+          }
+        }
+      }
+    ]
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": [],
+    "copies": [
+      {
+        "key": "host-a=demo=12=debug-1",
+        "purpose": "debug",
+        "removed": true
+      }
+    ]
+  }
+}

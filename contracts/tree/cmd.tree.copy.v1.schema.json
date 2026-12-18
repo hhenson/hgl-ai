@@ -170,8 +170,8 @@
           "properties": {
             "key": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
-              "description": "Added (#2386): the key, which remove, set-branch and record take for this one checkout. A tree's key names one checkout on one host, in fields that `=` parts (no host, repository or seat holds `=`), so the three forms never meet: a task's tree `<host>=<repo>=<issue>`, one per task and host, whoever its user (a seat, or the builder), so a handoff keeps it; a copy `<host>=<repo>=<issue>=<purpose>-<n>`, purpose review, debug, test or gate and n assigned by tree; a main tree `<host>=<repo>`."
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
+              "description": "The copy's key, `<host>=<repo>=<issue>=<purpose>-<n>`, n assigned by tree: remove, set-branch and record take it for this copy alone; its purpose is the request's (the schema checks it). Reader check: its repo and issue are the request's task's."
             },
             "dir": {
               "type": "string",
@@ -384,6 +384,84 @@
       "required": [
         "request",
         "result"
+      ],
+      "oneOf": [
+        {
+          "properties": {
+            "request": {
+              "properties": {
+                "purpose": {
+                  "const": "review"
+                }
+              }
+            },
+            "result": {
+              "properties": {
+                "key": {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review)-[1-9][0-9]{0,5}$"
+                }
+              }
+            }
+          },
+          "description": "A review copy: its key's purpose is review."
+        },
+        {
+          "properties": {
+            "request": {
+              "properties": {
+                "purpose": {
+                  "const": "debug"
+                }
+              }
+            },
+            "result": {
+              "properties": {
+                "key": {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(debug)-[1-9][0-9]{0,5}$"
+                }
+              }
+            }
+          },
+          "description": "A debug copy: its key's purpose is debug."
+        },
+        {
+          "properties": {
+            "request": {
+              "properties": {
+                "purpose": {
+                  "const": "test"
+                }
+              }
+            },
+            "result": {
+              "properties": {
+                "key": {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test)-[1-9][0-9]{0,5}$"
+                }
+              }
+            }
+          },
+          "description": "A test copy: its key's purpose is test."
+        },
+        {
+          "properties": {
+            "request": {
+              "properties": {
+                "purpose": {
+                  "const": "gate"
+                }
+              }
+            },
+            "result": {
+              "properties": {
+                "key": {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(gate)-[1-9][0-9]{0,5}$"
+                }
+              }
+            }
+          },
+          "description": "A gate copy: its key's purpose is gate."
+        }
       ]
     },
     {

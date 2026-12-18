@@ -98,7 +98,7 @@
             "tree": {
               "type": "string",
               "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
-              "description": "Added (card): the key of the checkout the turn runs in (cmd.tree.make, cmd.tree.copy), a copy's for a debugger or a reviewer; absent, the task's tree. A role's build of a copy: the turn's `target.tree` (cmd.roles.turn) is the copy's key; the role's req.builder.run names it in its body's `tree`; the bridge refuses a `tree` that is not one of the seat's own trees for that task; the builder runs `tree record TREE --build ID` with it. Absent: the task's tree, `<host>=<repo>=<issue>`."
+              "description": "Added (card): the key of the copy the turn runs in, which the bridge sets for a follow-up turn of a debug or write-tests (doc.bridge.task asks[].tree or copies). Absent: the task's tree, or, in the first turn of a debug or write-tests, the copy that roles makes with `tree copy`. How a copy's key reaches its builds (workflows 9 and 10). The turn that a debug or write-tests note starts has no `target.tree`: roles runs `tree copy` in it and uses the key that copy returns, in the body `tree` of each req.builder.run it sends and in the result's `copies`. The bridge records each copy in doc.bridge.task `copies` (with the note it serves) and each build ask's key in `asks[].tree`. A follow-up turn, started by the test or build note that answers such an ask, gets that ask's `tree` as `target.tree`; a later note of the same debug or write-tests (an answer, a said) gets the copy that doc.bridge.task `copies` names for it. The builder runs `tree record TREE --build ID` with the request's `tree`. Absent everywhere: the task's tree, `<host>=<repo>=<issue>`."
             }
           },
           "required": [
@@ -748,6 +748,36 @@
             "record": {
               "$ref": "../bridge/evt.bridge.turn.v1.schema.json",
               "description": "The turn record, as evt.bridge.turn has it (v2 TurnRecord, which roles writes in crates/roles/src/record.rs)."
+            },
+            "copies": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
+                    "description": "The copy's key, as `tree copy` returned it."
+                  },
+                  "purpose": {
+                    "enum": [
+                      "review",
+                      "debug",
+                      "test",
+                      "gate"
+                    ]
+                  },
+                  "removed": {
+                    "type": "boolean",
+                    "description": "The turn removed it (`tree remove KEY`), as the debugger does when it reports."
+                  }
+                },
+                "required": [
+                  "key",
+                  "purpose"
+                ]
+              },
+              "description": "Added (card): each copy the turn made or removed, for the bridge to record in doc.bridge.task `copies`. How a copy's key reaches its builds (workflows 9 and 10). The turn that a debug or write-tests note starts has no `target.tree`: roles runs `tree copy` in it and uses the key that copy returns, in the body `tree` of each req.builder.run it sends and in the result's `copies`. The bridge records each copy in doc.bridge.task `copies` (with the note it serves) and each build ask's key in `asks[].tree`. A follow-up turn, started by the test or build note that answers such an ask, gets that ask's `tree` as `target.tree`; a later note of the same debug or write-tests (an answer, a said) gets the copy that doc.bridge.task `copies` names for it. The builder runs `tree record TREE --build ID` with the request's `tree`. Absent everywhere: the task's tree, `<host>=<repo>=<issue>`."
             }
           },
           "required": [

@@ -175,6 +175,11 @@
             "type": "string",
             "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
             "description": "v2 turn id: <UTC>-<host>-<seat>-<instance>-<n> (turns.rs check_id)."
+          },
+          "tree": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
+            "description": "Added (card): a build ask of a copy, the request body's `tree`: the follow-up turn's target.tree."
           }
         },
         "required": [
@@ -274,6 +279,43 @@
         "note"
       ],
       "description": "Added (card): a later note of the coordinator gave the seat a step again."
+    },
+    "copies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
+            "description": "The copy's key."
+          },
+          "purpose": {
+            "enum": [
+              "review",
+              "debug",
+              "test",
+              "gate"
+            ]
+          },
+          "note": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The debug or write-tests note whose turns use it."
+          },
+          "turn": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+            "description": "v2 turn id: <UTC>-<host>-<seat>-<instance>-<n> (turns.rs check_id)."
+          }
+        },
+        "required": [
+          "key",
+          "purpose",
+          "note"
+        ]
+      },
+      "description": "Added (card): the copies this seat's turns made for the task, from cmd.roles.turn's result `copies`; one is taken off when a turn removed it. How a copy's key reaches its builds (workflows 9 and 10). The turn that a debug or write-tests note starts has no `target.tree`: roles runs `tree copy` in it and uses the key that copy returns, in the body `tree` of each req.builder.run it sends and in the result's `copies`. The bridge records each copy in doc.bridge.task `copies` (with the note it serves) and each build ask's key in `asks[].tree`. A follow-up turn, started by the test or build note that answers such an ask, gets that ask's `tree` as `target.tree`; a later note of the same debug or write-tests (an answer, a said) gets the copy that doc.bridge.task `copies` names for it. The builder runs `tree record TREE --build ID` with the request's `tree`. Absent everywhere: the task's tree, `<host>=<repo>=<issue>`."
     }
   },
   "required": [

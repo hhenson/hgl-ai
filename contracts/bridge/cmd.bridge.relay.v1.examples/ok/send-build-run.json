@@ -12,7 +12,7 @@
         "steps": [
           "clippy"
         ],
-        "notify": "seat-a",
+        "notify": "seat-d",
         "purpose": "iterate",
         "unit": "demo",
         "test": {
