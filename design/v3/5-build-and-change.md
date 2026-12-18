@@ -161,10 +161,12 @@ release tests on that host's platform, or by its own way out, on the record.
 A package goes with its platform. The release unit's recipe makes each package on the
 platform it is for. It builds no unit: it packs the artifact of each unit at the version
 that the candidate tree holds, which is the commit of `main` that last changed the unit
-as that tree has it. The builder keeps those artifacts by version. Where it does not yet
-hold one, the build is not run and says so, as any build that cannot run. Those versions
-are inputs of the build. Its result names each of them and the steps that were skipped,
-and the work is used again only when all of them are the same. When another unit lands
+as that tree has it. The builder keeps those artifacts by version and by the build that
+made each. A package takes the complete artifact of a version, and never one that an
+override made without a step. Where the builder does not yet hold one, the build is not
+run and says so, as any build that cannot run. The builds of those artifacts are inputs
+of the build. Its result names each of them and the steps that were skipped, and the
+work is used again only when all of them are the same. When another unit lands
 while a change to the release unit waits, the package is made again from the new artifact
 and is never restated from the old one.
 
@@ -249,7 +251,7 @@ line, and a change to `proto` alone selects 47 of the 74 gate steps on Linux.
 | Versioning | A unit's version is a commit of `main` that changed it. Nothing is bumped by hand. The kit is named by commit. A contract's major version is in its name. |
 | Contracts | Every boundary has a schema and examples. A contract only grows. Two major versions are served side by side while readers move, and the old one is served until no installed or kept version reads it. |
 | The gate | Finds the unit from the changed paths. Builds it by its build recipe and tests it by its release test recipe, on each platform of its gate. States each result for the head and `main` in hand; uses the work of an earlier build or test run only when all that it reads is the same. |
-| The builder | Builds in the task's tree, which keeps its build output. A compile cache for third-party packages, shared across units and keyed by a build fingerprint. Artifacts for each build, and for each unit by version. |
+| The builder | Builds in the task's tree, which keeps its build output. A compile cache for third-party packages, shared across units and keyed by a build fingerprint. Artifacts for each build. A landed unit's are kept by version and by build. |
 | The tester | Runs on a build's artifacts and does not need the source. It has resources of its own. Release testing by the unit's recipe. Custom testing on request. |
 | The task's tree | One for a task on a host, for work and for the role's builds. A copy for a review, a debug, a test that changes code or a gate's merge. |
 | Tests | No test of one unit starts another unit. Fakes come from the contract examples, not from another unit's code. |

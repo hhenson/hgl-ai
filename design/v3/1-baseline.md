@@ -193,7 +193,7 @@ stalls of that day, read against the code at this branch's base.
 
 | Stall | Why it stays | Way out today |
 | --- | --- | --- |
-| Six trees of closed issues stayed on a macOS host (hgl-ai#2372). | The bridge removes a tree in the turn of its `landed` or `closed` note. A dispatch hold is looked at before a note is handled (`crates/bridge/src/dispatch.rs`), so the note waits. `hgl-ai tree remove` acts on the host it is run on, and `tree forget` refuses a host with a live bridge (`crates/hgl-ai/src/cmd/tree.rs`). | None from another host. |
+| Six trees of closed issues stayed on a macOS host (hgl-ai#2372). | The bridge removes a tree itself when it handles the task's `landed` or `closed` note, with no agent turn. A dispatch hold is looked at before a note is handled (`crates/bridge/src/dispatch.rs`), so the note waits. `hgl-ai tree remove` acts on the host it is run on, and `tree forget` refuses a host with a live bridge (`crates/hgl-ai/src/cmd/tree.rs`). | None from another host. |
 | A hold keeps back clean-up notes. | `hgl-ai hold clear` delivers all that the hold kept. | None for one note. |
 | The cap counted those trees: 10 of 8 for hgl-ai with 4 tasks live (hgl-ai#2372). | The cap counts registered implementor trees that have no end recorded (`crates/gh/src/routing/cap.rs`). | A workaround: the controller assigns with `--over-cap` and a reason, each time. Nothing corrects the count. |
 | A gate's stored fail. | "`pass` and `fail` are final" for a key (`docs/build.md`). | A rerun that passes supersedes it, and the fail stays in its key. Nothing sets a fail aside for one pull request. |

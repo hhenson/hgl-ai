@@ -107,6 +107,7 @@ flowchart TB
     Seats -- "runs" --> CLIs
     Bridge -- "runs, for a login's usage" --> Seats
     Roles -- "runs" --> Tree
+    Bridge -- "runs, for an override" --> Tree
     Roles -- "runs" --> Cap
     Builder -- "runs" --> Tree
     Builder -- "runs" --> Cap
@@ -154,7 +155,7 @@ That is the whole build-time graph. Its depth is two, for every unit.
 | **rules** | Holds what the owner adjusts, and changes it in one step. | The rules document. | Hub host. |
 | **state** | Builds the shared picture from events. | The picture: tasks, pull requests, seats, hosts. | Hub host. |
 | **coordinator** | Decides the next step of each task, by rule, with no model. | Assignments, review requests, send-backs, land requests. | Hub host. |
-| **lander** | Moves `main`, one change at a time, by the landing rules. | `main`. The landing record. | Hub host. |
+| **lander** | Moves `main`, one change at a time, by the landing rules. | `main` and the lander's mark beside it. The landing record. | Hub host. |
 | **forge adaptor** | Translates between the hub and the forge. | Everything written through the forge API. Forge events on the hub. | Hub host. |
 | **scheduler** | Says when each timed job is due, by a tick. It does none of the work. | Ticks. | Hub host. |
 | **watcher** | Looks for what is stuck and says so. | Stalls. | Hub host. |
@@ -199,7 +200,8 @@ who reviews what.
 ## Dependencies
 
 **Build time.** A unit depends on the contracts and the kit and nothing else of ours (V4).
-The kit depends on the contracts for one thing, the envelope every message carries.
+The kit depends on the contracts for two things: the envelope every message carries, and
+the shapes that the way out has for every unit.
 
 **Run time.** A unit depends on the units whose contracts it reads. The chains are:
 
