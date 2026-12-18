@@ -531,12 +531,19 @@ fn thread_id(thread: &str) -> Option<(u64, Option<u64>)> {
 }
 
 /// A marker alone cannot vouch for a disposition whose text was edited. Only this
-/// provider's login makes its reply.
-fn exact_reply<'a>(c: &'a Conversation, text: &str) -> Option<&'a Value> {
-    c.comments
-        .iter()
-        .skip(1)
-        .find(|m| m["body"].as_str() == Some(text) && c.by_writer(m))
+/// provider's login makes its reply; one the record settled is its own without the login.
+fn exact_reply<'a>(
+    c: &'a Conversation,
+    text: &str,
+    record: &findings::FindingRecord,
+) -> Option<&'a Value> {
+    c.comments.iter().skip(1).find(|m| {
+        m["body"].as_str() == Some(text)
+            && (c.by_writer(m)
+                || m["id"]
+                    .as_u64()
+                    .is_some_and(|id| record.replies.contains(&id)))
+    })
 }
 
 /// A previously settled reply can still carry this marker after an edit.
@@ -843,14 +850,6 @@ impl ForgeWrite for ForgejoForge<'_> {
         };
         let key = self.thread_key(repo, number, c.id);
         let (mut record, mut revision) = findings::ensure_open(store, &key).await?;
-        // A claim's reply is known by its marker on this provider's comment. Without the
-        // login it cannot be found, and an expired claim must not be posted over.
-        if c.writer_unread && record.pending.is_some() {
-            return Err(resp(
-                "thread reply",
-                "the writer's login is unreadable while a reply is claimed; nothing written",
-            ));
-        }
         let authorized = reply.seen.map(Read::decode).transpose()?;
         let changed = |c: &Conversation, r: &findings::FindingRecord| {
             authorized.as_ref().is_some_and(|v| {
@@ -924,10 +923,18 @@ impl ForgeWrite for ForgejoForge<'_> {
             return Err(Error::FindingChanged("conversation check"));
         }
         // This very reply is on the thread already (an earlier attempt's answer was lost).
-        if let Some(made) = exact_reply(&c, &text)
+        if let Some(made) = exact_reply(&c, &text, &record)
             && id_of(made).is_some_and(|id| own.contains(&id))
         {
             return posted(&c, made).await.map_err(Error::after_thread_reply);
+        }
+        // An unsettled reply is known only by its marker on this provider's comment. Without
+        // the login no earlier reply can be ruled out, so nothing is posted.
+        if c.writer_unread {
+            return Err(resp(
+                "thread reply",
+                "the writer's login is unreadable; nothing written",
+            ));
         }
         // A claim already on the record, this reply's or another's: settled when its reply is
         // on the thread; dropped when it is older than the claim's time to live (abandoned
@@ -988,7 +995,7 @@ impl ForgeWrite for ForgejoForge<'_> {
             release(record).await;
             return Err(Error::FindingChanged("conversation check"));
         }
-        if let Some(made) = exact_reply(&c, &text) {
+        if let Some(made) = exact_reply(&c, &text, &record) {
             return posted(&c, made).await.map_err(Error::after_thread_reply);
         }
         if let Err(e) = fence.check("replying on the review thread").await {

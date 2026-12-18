@@ -4046,3 +4046,52 @@ async fn an_unreadable_login_after_claim_expiry_posts_nothing() {
     );
     assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
 }
+
+/// Review r23 round 2 (PC-10): a reply settled before the thread closed is the record's own,
+/// so a retry during an account (`/user`) outage finds it by its recorded ID and posts no
+/// second reply, at the starter's line or a moved one. A new reply is refused unposted.
+#[tokio::test]
+async fn a_settled_reply_is_found_during_a_login_outage_and_never_posted_again() {
+    for moved in [None, Some(MOVED_LINE)] {
+        let fx = Fx::new();
+        let store = Memory::default();
+        fx.fake.set(|s| s.reply_line = moved);
+        let t = fx.fake.thread(
+            "bridge-host",
+            "[codex] (w5, gpt) P1: fix",
+            CAP,
+            STARTER_LINE,
+        );
+        let request = fx.request(t, HEAD);
+        // Stop after settlement, before the closure reads its hub revision.
+        fx.fake.set(|s| s.suspend_reviews_read = Some(5));
+        let mut first = Box::pin(fx.resolve_outcome(&store, &request));
+        assert!(futures::poll!(&mut first).is_pending());
+        drop(first);
+        let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+        assert_eq!(record.replies.len(), 1, "{moved:?}");
+        assert!(record.pending.is_none() && record.resolved.is_none());
+        fx.fake.set(|s| s.user_fails = true);
+        assert_eq!(
+            fx.resolve_outcome(&store, &request).await,
+            ResolveOutcome::Resolved,
+            "{moved:?}"
+        );
+        assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1, "{moved:?}");
+        let forge = fx.forge(None).with_existing_findings(&store);
+        let threads = forge.review_threads("alpha", 7).await.unwrap();
+        assert_eq!(threads.len(), 1, "{moved:?}");
+        assert!(threads[0].resolved, "{moved:?}");
+        // Another reply during the outage: nothing posted.
+        fx.fake
+            .thread("owner-login", "One more thing.", CAP, STARTER_LINE);
+        let mut other = request.clone();
+        other.reply = "Answered.".into();
+        let err =
+            thread_resolve::resolve(&forge, &settings(), "alpha", &Asker::Owner, &other, &none())
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("login is unreadable"), "{err}");
+        assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1, "{moved:?}");
+    }
+}
