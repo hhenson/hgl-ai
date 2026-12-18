@@ -589,13 +589,11 @@ fn selected(path: &str) -> bool {
     {
         return false;
     }
-    // `contracts/<unit>/<name>.v1.examples/` holds a contract's example messages
-    // (design/v3/5-build-and-change.md), so a `.examples` suffix scopes out too.
     if path.split('/').any(|part| {
         matches!(
             part,
             "tests" | "test" | "fixtures" | "fixture" | "examples" | "example"
-        ) || part.ends_with(".examples")
+        )
     }) {
         return false;
     }
@@ -696,21 +694,7 @@ fn file_findings(root: &Path, path: &str, generated: bool) -> Result<Vec<Finding
     } else {
         normalize(&text)
     };
-    let text = if path.ends_with(".json") {
-        mask_meta_schema(&text)
-    } else {
-        text
-    };
     Ok(findings(path, &text, generated))
-}
-
-/// A JSON Schema's `"$schema"` names the public meta-schema it is written
-/// against, a standard identifier rather than a deployment value. Blank only
-/// that value, keeping the line breaks the diagnostics count.
-fn mask_meta_schema(text: &str) -> String {
-    re!(r###""\$schema"\s*:\s*"https?://json-schema\.org/[^"\s]*""###)
-        .replace_all(text, "\"$$schema\": \"\"")
-        .into_owned()
 }
 
 fn scan(root: &Path, entries: &[Entry<'_>]) -> Result<Vec<String>> {

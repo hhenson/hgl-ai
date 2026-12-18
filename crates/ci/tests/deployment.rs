@@ -170,38 +170,6 @@ const WINDOWS: &str = "C:\\Users\\actual\\project";
 }
 
 #[test]
-fn scopes_out_contract_examples_and_the_json_schema_meta_schema() {
-    let repo = Fixture::new();
-    repo.init();
-    repo.write(
-        "contracts/demo/doc.demo.v1.examples/ok/seat.json",
-        "{\"seat\": \"w3\", \"owner\": \"new-owner\"}\n",
-    );
-    repo.write(
-        "contracts/demo/doc.demo.v1.schema.json",
-        r#"{
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://json-schema.org/draft/2020-12/demo",
-  "examples": "https://runtime.corp.net/new-owner/x"
-}
-"#,
-    );
-    repo.stage();
-    let (_, stderr) = assert_output(
-        repo.check(COMMAND, &[]),
-        1,
-        &[
-            "contracts/demo/doc.demo.v1.schema.json:3: new authority literal 'json-schema.org' (1 occurrence(s))",
-            "contracts/demo/doc.demo.v1.schema.json:4: new authority literal 'runtime.corp.net'",
-            "new owner literal 'new-owner'",
-        ],
-    );
-    assert!(!stderr.contains(":2:"), "{stderr}");
-    assert!(!stderr.contains("examples/ok"), "{stderr}");
-    assert!(!stderr.contains("'w3'"), "{stderr}");
-}
-
-#[test]
 fn production_scripts_and_retired_audit_literals_are_still_selected() {
     let repo = Fixture::new();
     repo.init();
