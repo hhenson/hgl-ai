@@ -89,7 +89,7 @@ chmod 0640 etc/hgl-ai/landing.toml
 cp etc/hgl-ai/landing.toml before.toml
 echo 'hand-made helper' > usr/local/sbin/hgl-ai-deploy
 echo 'mirror.test ssh-ed25519 fixture-host-key' > root/.ssh/known_hosts
-echo 'listen: 4222' > srvdata/nats.conf
+echo '# fixture nats.conf' > srvdata/nats.conf
 : > srvdata/pending
 chown "$server" srvdata/nats.conf srvdata/pending
 cat > tables.toml <<'EOF'
