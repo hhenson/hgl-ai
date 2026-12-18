@@ -17,7 +17,7 @@
           "required": ["env", "body"]
         },
         "event": {
-          "description": "The event by kind and envelope id, with the test plan it resolved to, frozen at the first write, so `again` and `fresh` need nothing else. `notify` is the seat that the `test` note goes to and `ask` the envelope id of that seat's ask, which the note's `about.ask` carries again so that a replayed note ends the seat's wait (#2416); both from the build's result, absent where no seat asked.",
+          "description": "The event by kind and envelope id, with the test plan it resolved to, frozen at the first write, so `again` and `fresh` need nothing else. `notify` is the seat that the `test` note goes to (the build's `notify`) and `ask` the envelope id of that seat's ask, taken from the build event's `env.about.ask`, which the `test` note's `about.ask` carries again so that a replayed note ends the seat's wait (#2416). Both are required for a Ready or custom plan and absent for a gate, release, artifact or night plan.",
           "type": "object",
           "properties": {
             "kind": {"type": "string", "pattern": "^evt(\\.[a-z][a-z0-9_-]*){2,}$"},
@@ -43,25 +43,28 @@
           "required": ["kind", "id", "build", "purpose", "unit"],
           "oneOf": [
             {
-              "description": "Release tests that `evt.builder.built` handed on after a gate, Ready, release or artifact build: `tests.toml` whole.",
+              "description": "Release tests that `evt.builder.built` handed on after a Ready build: `tests.toml` whole. Only a role asks for Ready, so the seat and its ask are both required.",
               "properties": {
                 "kind": {"const": "evt.builder.built"},
-                "purpose": {"enum": ["ready", "gate", "release", "artifact"]},
+                "purpose": {"const": "ready"},
                 "worktree_trigger": {"const": "full"},
                 "steps": {"type": "null"},
                 "times": {"type": "null"}
               },
-              "required": ["worktree_trigger"],
-              "oneOf": [
-                {
-                  "description": "No seat asked (a gate, a release, an artifact).",
-                  "properties": {"notify": {"type": "null"}, "ask": {"type": "null"}}
-                },
-                {
-                  "description": "A seat asked (a role's Ready build): the seat and its ask, together.",
-                  "required": ["notify", "ask"]
-                }
-              ]
+              "required": ["worktree_trigger", "notify", "ask"]
+            },
+            {
+              "description": "Release tests that `evt.builder.built` handed on after a gate, a release or an artifact build: `tests.toml` whole. No seat asked, so no `notify` and no `ask`.",
+              "properties": {
+                "kind": {"const": "evt.builder.built"},
+                "purpose": {"enum": ["gate", "release", "artifact"]},
+                "worktree_trigger": {"const": "full"},
+                "steps": {"type": "null"},
+                "times": {"type": "null"},
+                "notify": {"type": "null"},
+                "ask": {"type": "null"}
+              },
+              "required": ["worktree_trigger"]
             },
             {
               "description": "Custom tests that `evt.builder.built` handed on after an `iterate` or `custom` build: the named tests, each run `times`, for the seat that asked.",
