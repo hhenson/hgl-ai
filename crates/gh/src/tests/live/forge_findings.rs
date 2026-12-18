@@ -36,6 +36,8 @@ async fn finding_records_open_once_and_close_once_in_a_live_hub() {
         head: HEAD.into(),
         reply: findings::reply_digest("fixed"),
         at: 0,
+        login: None,
+        text: None,
     });
     let rev2 = findings::replace(&a, &t, &claimed, rev)
         .await
