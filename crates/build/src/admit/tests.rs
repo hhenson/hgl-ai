@@ -25,6 +25,8 @@ struct World {
     fail_reads: u32,
     writes: u32,
     lose_result_reply: bool,
+    /// Handoffs: a moved build's new owner label and the last delivery it fenced.
+    moved: BTreeMap<String, (String, u64)>,
 }
 
 #[derive(Clone)]
@@ -62,6 +64,14 @@ impl Fake {
     /// How many times jobs started to follow a leader.
     pub(crate) fn follows(&self) -> usize {
         self.followed.borrow().len()
+    }
+
+    /// A handoff moves build `id` to `to`, fencing its deliveries through `through`.
+    pub(crate) fn move_build(&self, id: &str, to: &str, through: u64) {
+        self.world
+            .borrow_mut()
+            .moved
+            .insert(id.to_string(), (to.to_string(), through));
     }
 
     pub(crate) fn record(&self, key: &str) -> Option<Admission> {
@@ -112,6 +122,18 @@ impl Hub for Fake {
 
     async fn live(&mut self, label: &str) -> Result<bool, StoreError> {
         Ok(self.world.borrow().live.contains(label))
+    }
+
+    async fn owns(
+        &mut self,
+        leader: &str,
+        label: &str,
+        delivery: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        Ok(match self.world.borrow().moved.get(leader) {
+            None => true,
+            Some((to, through)) => delivery.is_some_and(|seq| *through < seq && to == label),
+        })
     }
 
     async fn following(&mut self, leader: &Admission) {
@@ -172,6 +194,7 @@ fn me(id: &str, label: &str) -> Me {
         handover: None,
         has_slot: true,
         gate: false,
+        delivery: None,
         id: id.into(),
         label: label.into(),
         budget: Duration::from_secs(3600),
@@ -1032,6 +1055,14 @@ impl Hub for Saving<'_> {
     }
     async fn live(&mut self, label: &str) -> Result<bool, StoreError> {
         self.hub.live(label).await
+    }
+    async fn owns(
+        &mut self,
+        leader: &str,
+        label: &str,
+        delivery: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        self.hub.owns(leader, label, delivery).await
     }
     async fn following(&mut self, leader: &Admission) {
         save_attached(self.dir, &self.key, &leader.leader).unwrap();

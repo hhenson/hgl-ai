@@ -1960,6 +1960,8 @@ async fn execute_job(
         worktree: job.worktree.then(|| job.source.clone()).flatten(),
     };
     let mut retried = false;
+    // The head's record this gate leads (hgl-ai#2354).
+    let mut led_head: Option<String> = None;
     // The first attempt's steps, while a retry waits for the remote.
     let mut started: Option<Summary> = None;
     loop {
@@ -2064,13 +2066,22 @@ async fn execute_job(
         }
         // hgl-ai#2354: a gate whose prepared checkout is its head shares that head's
         // execution with its author jobs, after the proof and before any step.
+        // A retry checkout of a gate leading its head's record proves the head again.
+        if retried
+            && let Some(key) = &led_head
+            && prove_head(lane, job, &ws).await.is_none()
+        {
+            unbind_head(bus, job, &s0, key, seq, &log_dir).await;
+            led_head = None;
+        }
         if job.verdict.is_some() && !gate_rerun && !retried && crate::admit::shares_head(job) {
             let shared = Box::pin(share_head(
                 bus, lane, settings, job, &stored, &s0, &ws, cancel, seq,
             ))
             .await;
             let answered = match shared {
-                Shared::Run { followed } => {
+                Shared::Run { followed, led } => {
+                    led_head = led;
                     // The wait spent part of the bound the running verdict gave.
                     if followed {
                         write_running(bus, lane, job, &s0, &ws, &stored, seq, cancel, budget).await;
@@ -2357,21 +2368,108 @@ async fn write_running(
 
 /// What a gate job's head admission (hgl-ai#2354) made of it.
 enum Shared {
-    /// Run its steps: it leads the head's record, or nothing could be shared. `followed`:
-    /// it waited for a leader first.
-    Run { followed: bool },
-    /// The head's pass, verified against its own prepared checkout.
+    /// Run its steps. `led`: the head's record it leads (its retry checkout must prove
+    /// the head again). `followed`: it waited for a leader first.
+    Run { followed: bool, led: Option<String> },
+    /// The head's pass, verified against its own prepared checkout, or the stop of a
+    /// landed or closed ahead pull request.
     Answer(Box<Summary>),
     /// Stopped or cancelled while waiting: back to the caller, as a claim's retry.
     Retry,
 }
 
+/// What admission's outcome becomes for a gate (hgl-ai#2354). `answered`: an answer
+/// verified against the gate's checkout (`Some(true)`), a run (`Some(false)`), or an
+/// admission that ended on a stop or cancellation (`None`). `stopping`, for an ahead
+/// job, is the ahead queue read after admission ended (`None`: unreadable). A stop
+/// recorded before then wins over any answer, a cached pass included; an answer that
+/// cannot be checked against it is not given.
+#[derive(Debug, PartialEq, Eq)]
+enum Settle {
+    Run,
+    Answer,
+    Stopped,
+    Retry,
+}
+
+fn settle_head(answered: Option<bool>, stopping: Option<bool>, cancelled: bool) -> Settle {
+    if cancelled {
+        return Settle::Retry;
+    }
+    match (answered, stopping) {
+        (_, Some(true)) => Settle::Stopped,
+        (Some(true), Some(false)) => Settle::Answer,
+        (Some(false), _) => Settle::Run,
+        (Some(true) | None, None) | (None, Some(false)) => Settle::Retry,
+    }
+}
+
+/// The proof that a gate's prepared checkout `ws` is its head
+/// ([`crate::admit::fast_forward_tree`]): the head's tree, or `None`.
+async fn prove_head(lane: &Lane, job: &BuildJob, ws: &Workspace) -> Option<String> {
+    let base = job.base.clone()?;
+    let (ex, w, head, prepared) = (
+        lane.exec.clone(),
+        ws.clone(),
+        job.head.clone(),
+        ws.base_sha.clone(),
+    );
+    blocking(move || {
+        crate::admit::fast_forward_tree(&head, &base, prepared.as_deref(), |args| {
+            let out = ex.git(&w.src, args).ok()?;
+            // Exit 1 answers `merge-base --is-ancestor` (not an ancestor); any other
+            // failure, or a diagnostic, shows nothing.
+            matches!(out.code, Some(0 | 1))
+                .then_some(())
+                .filter(|()| out.stderr.trim().is_empty())
+                .map(|()| (out.ok, out.stdout))
+        })
+    })
+    .await
+}
+
+/// A gate leading its head's record whose retry checkout no longer proves the head:
+/// the record ends unjudged, so its followers run, and this execution is bound to no
+/// record (hgl-ai#2354).
+async fn unbind_head(bus: &Bus, job: &BuildJob, s0: &Summary, key: &str, seq: u64, dir: &Path) {
+    if let Err(e) = crate::admit::begin_attempt(dir) {
+        tracing::warn!("{}: clearing its admission: {e}", job.id);
+    }
+    let ended = driver::not_run(s0.clone(), "retry checkout not proved as the head");
+    let mut hub = crate::admit::BusHub {
+        bus,
+        show: |_| async {},
+    };
+    if let Err(e) = crate::admit::conclude_as(&mut hub, key, &ended, Some(seq)).await {
+        tracing::warn!("{}: ending its head admission: {e}", job.id);
+    }
+}
+
+/// `coord.ahead.<repo>` names `job` as stopping: one read.
+async fn ahead_stopping(bus: &Bus, job: &BuildJob) -> hgl_ai_bus::Result<bool> {
+    let key = format!("coord.ahead.{}", job.repo);
+    Ok(bus
+        .state_get(&key)
+        .await?
+        .is_some_and(|entry| ahead_queue_stops(&entry.value, &job.id)))
+}
+
+fn ahead_queue_stops(value: &str, id: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Queue {
+        #[serde(default)]
+        stopping: BTreeSet<String>,
+    }
+    serde_json::from_str::<Queue>(value).is_ok_and(|q| q.stopping.contains(id))
+}
+
 /// Admit a gate job whose checkout is prepared under its head's identity
 /// (hgl-ai#2354). The proof comes first: the prepared checkout must be the head
-/// itself, `base` its ancestor, clean. Only then may it join an author job of the
-/// head, or another gate whose pass ran every step, on this lane. An answer takes
-/// the leader's steps and the merged base and tree the gate itself prepared. Any
-/// doubt runs it.
+/// itself, `base` its ancestor, clean, submodules present. Only then may it join an
+/// author job of the head, or another gate whose pass ran every step, on this lane.
+/// Each attachment renews its `running` verdict. An answer takes the leader's steps and
+/// the merged base and tree the gate itself prepared, after a final read of an ahead
+/// job's stop and the gate's own offline Cargo preflight. Any doubt runs it.
 #[allow(clippy::too_many_arguments)]
 async fn share_head(
     bus: &Arc<Bus>,
@@ -2385,32 +2483,15 @@ async fn share_head(
     seq: u64,
 ) -> Shared {
     use crate::admit::{self, Outcome};
-    let run = Shared::Run { followed: false };
-    let Some(base) = job.base.clone() else {
+    let run = Shared::Run {
+        followed: false,
+        led: None,
+    };
+    let Some((identity, mut me)) = gate_identity(lane, settings, job, stored) else {
         return run;
     };
-    let Some((identity, me)) = gate_identity(lane, settings, job, stored) else {
-        return run;
-    };
-    let (ex, w, head, prepared) = (
-        lane.exec.clone(),
-        ws.clone(),
-        job.head.clone(),
-        ws.base_sha.clone(),
-    );
-    let proof = blocking(move || {
-        admit::fast_forward_tree(&head, &base, prepared.as_deref(), |args| {
-            let out = ex.git(&w.src, args).ok()?;
-            // Exit 1 answers `merge-base --is-ancestor` (not an ancestor); any other
-            // failure, or a diagnostic, shows nothing.
-            matches!(out.code, Some(0 | 1))
-                .then_some(())
-                .filter(|()| out.stderr.trim().is_empty())
-                .map(|()| (out.ok, out.stdout))
-        })
-    })
-    .await;
-    let Some(tree) = proof else {
+    me.delivery = Some(seq);
+    let Some(tree) = prove_head(lane, job, ws).await else {
         return run;
     };
     let dir = lane.logs.join(&job.id);
@@ -2427,6 +2508,7 @@ async fn share_head(
         })
     });
     let followed = AtomicBool::new(false);
+    let platform = lane.exec.platform();
     let mut hub = admit::BusHub {
         bus,
         show: |a: hgl_ai_proto::build::Admission| {
@@ -2434,12 +2516,21 @@ async fn share_head(
             if let Err(e) = admit::save_attached(&dir, &key, &a.leader) {
                 tracing::warn!("{}: recording its attachment: {e}", job.id);
             }
-            let mut s = s0.clone();
-            s.base_sha = ws.base_sha.clone();
+            let mut running = s0.clone();
+            running.base_sha = ws.base_sha.clone();
+            // Another leader may outlast the bound the verdict holds: renew it from now
+            // at each attachment (BUILD-15).
+            let until = running_until(&stored.recipe, platform, chrono::Utc::now());
+            let mut s = running.clone();
             s.reason = Some(format!("attached to build {} on {}", a.leader, a.label));
             async move {
                 if let Err(e) = store::run_put_claimed(bus, &s, job, seq).await {
                     tracing::warn!("writing run {}: {e}", s.id);
+                }
+                if let Err(e) =
+                    store::verdict_put_claimed(bus, job, &running, Some(until), seq).await
+                {
+                    tracing::warn!("writing the verdict of {}: {e}", job.id);
                 }
             }
         },
@@ -2452,31 +2543,72 @@ async fn share_head(
         w.abort();
     }
     let followed = followed.load(Ordering::SeqCst);
-    match admitted {
+    let answer = match admitted {
         Ok(Some(Outcome::Run(Some(led)))) => {
             if let Err(e) = admit::save_lead(&dir, &led, stored.revision) {
                 tracing::warn!("{}: recording its admission: {e}", job.id);
             }
-            Shared::Run { followed }
+            return Shared::Run {
+                followed,
+                led: Some(led),
+            };
+        }
+        Ok(Some(Outcome::Run(None))) => {
+            return Shared::Run {
+                followed,
+                led: None,
+            };
+        }
+        Err(e) => {
+            tracing::warn!(builder = %lane.label, "admitting gate {} by its head: {e}; running it", job.id);
+            return Shared::Run {
+                followed,
+                led: None,
+            };
         }
         Ok(Some(Outcome::Answer(leader, how))) => {
             let now = chrono::Utc::now();
-            match admit::gate_answer(s0.clone(), &leader, how, now, ws.base_sha.clone(), &tree) {
-                Some(s) => {
-                    tracing::info!(builder = %lane.label, "{}: {} build {} of its head", job.id, how.as_str(), leader.id);
-                    Shared::Answer(Box::new(s))
-                }
-                None => Shared::Run { followed },
+            let s = admit::gate_answer(s0.clone(), &leader, how, now, ws.base_sha.clone(), &tree);
+            Some(s)
+        }
+        Ok(None) => None,
+    };
+    // The stop as recorded now, after admission ended: a watch still subscribing, or a
+    // cached pass returned at once, never lets a pass past it.
+    let stopping = if !job.at_ready {
+        Some(false)
+    } else if closed.load(Ordering::SeqCst) {
+        Some(true)
+    } else {
+        ahead_stopping(bus, job).await.ok()
+    };
+    let answered = answer.as_ref().map(Option::is_some);
+    match settle_head(answered, stopping, cancel.is_cancelled()) {
+        Settle::Run => Shared::Run {
+            followed,
+            led: None,
+        },
+        Settle::Retry => Shared::Retry,
+        Settle::Stopped => Shared::Answer(Box::new(stopped_after_closure(s0.clone()))),
+        Settle::Answer => {
+            let s = answer.flatten().expect("a verified answer");
+            // The gate's own prerequisite before any step: the reused pass never checked
+            // the offline Cargo cache this gate needs (BUILD-15).
+            let (ex, w, log, c) = (
+                lane.exec.clone(),
+                ws.clone(),
+                dir.join("cargo-preflight.log"),
+                cancel.clone(),
+            );
+            if let Some(why) = blocking(move || ex.gate_preflight(&w, &log, &c)).await {
+                let mut own = s0.clone();
+                own.base_sha = ws.base_sha.clone();
+                return Shared::Answer(Box::new(driver::not_run(own, why)));
             }
-        }
-        Ok(Some(Outcome::Run(None))) => Shared::Run { followed },
-        Ok(None) if closed.load(Ordering::SeqCst) && !cancel.is_cancelled() => {
-            Shared::Answer(Box::new(stopped_after_closure(s0.clone())))
-        }
-        Ok(None) => Shared::Retry,
-        Err(e) => {
-            tracing::warn!(builder = %lane.label, "admitting gate {} by its head: {e}; running it", job.id);
-            Shared::Run { followed }
+            if let Some(r) = &s.reused {
+                tracing::info!(builder = %lane.label, "{}: {} build {} of its head", job.id, r.how.as_str(), r.from);
+            }
+            Shared::Answer(Box::new(s))
         }
     }
 }
@@ -2513,18 +2645,10 @@ fn stopped_after_closure(mut s: Summary) -> Summary {
 
 /// Subscribe before reading so a closure during checkout is also observed.
 async fn ahead_stop(bus: &Bus, job: &BuildJob) -> hgl_ai_bus::Result<bool> {
-    #[derive(serde::Deserialize)]
-    struct Queue {
-        #[serde(default)]
-        stopping: BTreeSet<String>,
-    }
     let key = format!("coord.ahead.{}", job.repo);
     let mut changes = bus.state_watch(&[&key]).await?;
     loop {
-        if let Some(entry) = bus.state_get(&key).await?
-            && let Ok(queue) = serde_json::from_str::<Queue>(&entry.value)
-            && queue.stopping.contains(&job.id)
-        {
+        if ahead_stopping(bus, job).await? {
             return Ok(true);
         }
         if changes.next().await.transpose()?.is_none() {
@@ -2644,6 +2768,7 @@ fn admission_identity(
         handover: None,
         has_slot: true,
         gate: false,
+        delivery: None,
         id: job.id.clone(),
         label: lane.label.clone(),
         budget: running_budget(&plan),
@@ -2680,6 +2805,7 @@ async fn admit(
         return Admitted::Run;
     };
     let key = identity.key();
+    me.delivery = Some(seq);
     me.has_slot = submission.share.is_none();
     if submission.key.as_deref() == Some(key.as_str()) {
         me.handover.clone_from(&submission.handover);
@@ -5128,5 +5254,41 @@ time = "2m"
             s.retries_left -= 1;
         }
         assert!(!s.pending());
+    }
+}
+
+#[cfg(test)]
+mod head_share_tests {
+    use super::*;
+
+    /// hgl-ai#2354 r23 round 1: a cached pass returned at once, before the stop watch
+    /// subscribed, still meets the stop recorded for an ahead gate. A stop read after
+    /// admission wins over any answer; an answer the read cannot check is not given.
+    #[test]
+    fn a_recorded_stop_wins_over_a_cached_pass() {
+        // A cache hit while the pull request is already stopping.
+        assert_eq!(settle_head(Some(true), Some(true), false), Settle::Stopped);
+        // The stop could not be read: no pass is given past it.
+        assert_eq!(settle_head(Some(true), None, false), Settle::Retry);
+        assert_eq!(settle_head(Some(true), Some(false), false), Settle::Answer);
+        // An answer the gate's own checkout refuses runs, unless stopping.
+        assert_eq!(settle_head(Some(false), Some(false), false), Settle::Run);
+        assert_eq!(settle_head(Some(false), None, false), Settle::Run);
+        assert_eq!(settle_head(Some(false), Some(true), false), Settle::Stopped);
+        // Admission ended by the stop, or by a cancellation.
+        assert_eq!(settle_head(None, Some(true), false), Settle::Stopped);
+        assert_eq!(settle_head(None, Some(false), false), Settle::Retry);
+        for answered in [Some(true), Some(false), None] {
+            assert_eq!(settle_head(answered, Some(true), true), Settle::Retry);
+        }
+    }
+
+    #[test]
+    fn the_ahead_queue_names_the_stopping_job() {
+        let queue = r#"{"stopping":["g","h"],"other":1}"#;
+        assert!(ahead_queue_stops(queue, "g"));
+        assert!(!ahead_queue_stops(queue, "a"));
+        assert!(!ahead_queue_stops("{}", "g"));
+        assert!(!ahead_queue_stops("not json", "g"));
     }
 }

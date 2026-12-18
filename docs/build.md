@@ -1285,9 +1285,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   recipe) share one record. Its identity is the head's: repository, head, recipe revision,
   step plan, `cold` and the lane, with no base, pull request or verdict name. The gate
   admits only after its own checkout. The builder proves the checkout is the head
-  itself, with `base` an ancestor, a clean status and an index on the head's tree. A
-  merge commit, or any doubt, runs the gate as before. A gate holds its slot while it
-  follows; its `running` verdict is rewritten if it then runs. Between kinds, and
+  itself, with `base` an ancestor, a clean status, an index on the head's tree and
+  every submodule present at its commit. A merge commit, or any doubt, runs the gate
+  as before. A leading gate's retry checkout proves the head again; if it cannot,
+  the record ends unjudged and that run binds no record. A gate holds its slot while
+  it follows. Its `running` verdict is renewed at each attachment and again if it
+  then runs. Before it publishes an answer, an ahead gate reads its stop once more
+  (a recorded stop wins; an unreadable one gives no answer). It also runs its own
+  offline Cargo preflight. The record names the leader's delivery (PC-11): only that
+  delivery ends it, and only while no handoff has fenced it. A result from a fenced
+  delivery answers no job. Between kinds, and
   between gates, only a pass that ran every step answers. That means: checkout at the
   head, every planned step passed, except those the trigger leaves out, and none
   left out or narrowed by path. An author pass (no base, so no path selection) answers

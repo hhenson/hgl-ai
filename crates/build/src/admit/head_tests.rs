@@ -64,6 +64,7 @@ fn me(id: &str, gate: bool) -> Me {
         handover: None,
         has_slot: true,
         gate,
+        delivery: None,
         id: id.into(),
         label: "lab1".into(),
         budget: Duration::from_secs(3600),
@@ -125,6 +126,8 @@ struct Checkout {
     ancestor: bool,
     status: &'static str,
     index: &'static str,
+    /// `git submodule status --recursive`.
+    modules: &'static str,
 }
 
 impl Checkout {
@@ -134,6 +137,7 @@ impl Checkout {
             ancestor: true,
             status: "",
             index: TREE,
+            modules: " 4444444444444444444444444444444444444444 vendor/lib (heads/main)\n",
         }
     }
 
@@ -145,6 +149,7 @@ impl Checkout {
                     assert_eq!((*b, *h), (BASE, HEAD));
                     (self.ancestor, String::new())
                 }
+                [.., "submodule", "status", "--recursive"] => (true, self.modules.to_string()),
                 [.., "status", _, _, _] => (true, self.status.to_string()),
                 [.., "write-tree"] => (true, format!("{}\n", self.index)),
                 other => panic!("unexpected git {other:?}"),
@@ -309,6 +314,17 @@ fn only_a_fast_forward_checkout_of_the_head_proves_the_gates_tree() {
         ..Checkout::fast_forward()
     };
     assert_eq!(index.tree(Some(BASE)), None);
+    // A submodule the checkout skipped (update=none) or left at another commit.
+    for modules in [
+        "-4444444444444444444444444444444444444444 vendor/lib\n",
+        "+5555555555555555555555555555555555555555 vendor/lib (heads/main)\n",
+    ] {
+        let skipped = Checkout {
+            modules,
+            ..Checkout::fast_forward()
+        };
+        assert_eq!(skipped.tree(Some(BASE)), None, "{modules}");
+    }
     // Prepared on another base, or on none.
     let f = Checkout::fast_forward();
     assert_eq!(f.tree(Some(&"9".repeat(40))), None);
@@ -712,9 +728,9 @@ fn a_gate_answer_needs_its_own_tree_and_base() {
     assert_eq!(answer(&other, Some(BASE), TREE), None);
 }
 
-/// hgl-ai#2351 at 24ff4038 (2026-12-18): author builds 20261218-054113-91363c (linux192)
-/// and 20261218-054112-6cacfb (mac192) ran beside the ahead gates 20261218-054810-2d91cd
-/// and 20261218-054810-dfa528 on the same lanes, same head, tree and recipe 474958.
+/// hgl-ai#2351 at 24ff4038 (2026-12-18): author builds 20261218-054113-91363c (Linux)
+/// and 20261218-054112-6cacfb (macOS) ran beside the ahead gates 20261218-054810-2d91cd
+/// and 20261218-054810-dfa528, each pair on one lane, same head, tree and recipe 474958.
 /// Now each gate attaches to its lane's author build. The Linux author build failed in
 /// `credential-isolation-integration`, a step the gate's path selection leaves out, so
 /// that gate runs its own plan; the macOS pass answers its gate.
@@ -734,14 +750,14 @@ async fn the_observed_ready_race_pairs_share_one_execution() {
         (
             "20261218-054113-91363c",
             "20261218-054810-2d91cd",
-            "linux192",
+            "lane-linux",
             "linux",
             BuildStatus::Fail,
         ),
         (
             "20261218-054112-6cacfb",
             "20261218-054810-dfa528",
-            "mac192",
+            "lane-macos",
             "macos",
             BuildStatus::Pass,
         ),
@@ -749,15 +765,14 @@ async fn the_observed_ready_race_pairs_share_one_execution() {
         let facts = lane(label, platform);
         let a = BuildJob {
             id: author_id.into(),
-            repo: "hgl-ai".into(),
+            repo: "demo".into(),
             head: HEAD.into(),
             issue: 1017,
-            requester: "w72".into(),
             ..author(author_id)
         };
         let g = BuildJob {
             id: gate_id.into(),
-            repo: "hgl-ai".into(),
+            repo: "demo".into(),
             head: HEAD.into(),
             base: Some(MAIN.into()),
             issue: 2351,
@@ -797,7 +812,7 @@ async fn the_observed_ready_race_pairs_share_one_execution() {
             async move {
                 hub.a_job_follows().await;
                 let mut s = summary(author_id, label, author_ends, hub.now());
-                s.repo = "hgl-ai".into();
+                s.repo = "demo".into();
                 s.head = Some(HEAD.into());
                 s.checkout_sha = Some(HEAD.into());
                 s.tree = Some(TREE.into());
@@ -836,7 +851,7 @@ async fn the_observed_ready_race_pairs_share_one_execution() {
                     leader.as_ref().map(crate::summary::bounded)
                 );
                 let mut own = gate_own(&g, hub.now());
-                own.repo = "hgl-ai".into();
+                own.repo = "demo".into();
                 own.head = Some(HEAD.into());
                 own.issue = Some(2351);
                 let v = gate_answer(
@@ -865,4 +880,109 @@ async fn the_observed_ready_race_pairs_share_one_execution() {
         }
         assert_eq!(hub.follows(), 1);
     }
+}
+
+/// PC-11: a handoff fences the leader's delivery. Its late result ends no record, and a
+/// pass it recorded before the fence answers no job of either kind; the leader's new
+/// delivery leads the record again and only it may end it.
+#[tokio::test(start_paused = true)]
+async fn a_fenced_leaders_late_pass_answers_nothing() {
+    let leader = |delivery| Me {
+        delivery: Some(delivery),
+        ..me("a", false)
+    };
+    let a = author_identity(&author("a"));
+    let key = a.key();
+
+    // The pass arrives after the handoff: the record stays the moved build's.
+    let mut hub = Fake::new();
+    admit(&mut hub, &leader(7), &a, &POLICY, None, || false)
+        .await
+        .unwrap();
+    hub.move_build("a", "lab2", 7);
+    let late = author_pass("a", hub.now());
+    conclude_as(&mut hub, &key, &late, Some(7)).await.unwrap();
+    assert!(hub.record(&key).unwrap().ended.is_none());
+    // Its new delivery on the incoming lane leads; the old writer still ends nothing.
+    let moved = Me {
+        label: "lab2".into(),
+        ..leader(9)
+    };
+    assert_eq!(
+        admit(&mut hub, &moved, &a, &POLICY, None, || false)
+            .await
+            .unwrap(),
+        Some(Outcome::Run(Some(key.clone())))
+    );
+    conclude_as(&mut hub, &key, &late, Some(7)).await.unwrap();
+    assert!(hub.record(&key).unwrap().ended.is_none());
+    let mut own = late.clone();
+    own.host = "lab2".into();
+    conclude_as(&mut hub, &key, &own, Some(9)).await.unwrap();
+    assert!(hub.record(&key).unwrap().ended.is_some());
+
+    // A pass recorded just before the fence: neither a gate nor an author takes it.
+    let mut hub = Fake::new();
+    admit(&mut hub, &leader(7), &a, &POLICY, None, || false)
+        .await
+        .unwrap();
+    conclude_as(&mut hub, &key, &late, Some(7)).await.unwrap();
+    hub.move_build("a", "lab2", 7);
+    let g = gate_identity(&gate("g"));
+    assert_eq!(
+        matching(&mut hub, &me("g", true), &g, &POLICY)
+            .await
+            .unwrap(),
+        Match::Miss(Some("a".into()))
+    );
+    assert_eq!(
+        admit(&mut hub, &me("g", true), &g, &POLICY, None, || false)
+            .await
+            .unwrap(),
+        Some(Outcome::Run(Some(key.clone())))
+    );
+    assert_eq!(hub.record(&key).unwrap().leader, "g");
+
+    // An author attached to a moved leader takes nothing from its kept result either:
+    // it follows the record's next leader and runs once that one's bound ends.
+    let mut hub = Fake::new();
+    admit(&mut hub, &leader(7), &a, &POLICY, None, || false)
+        .await
+        .unwrap();
+    let mut failed = author_pass("a", hub.now());
+    failed.status = BuildStatus::Fail;
+    conclude_as(&mut hub, &key, &failed, Some(7)).await.unwrap();
+    hub.move_build("a", "lab2", 7);
+    admit(&mut hub, &me("b", false), &a, &POLICY, None, || false)
+        .await
+        .unwrap();
+    assert_eq!(
+        admit(
+            &mut hub,
+            &me("c", false),
+            &a,
+            &POLICY,
+            Some("a".into()),
+            || false
+        )
+        .await
+        .unwrap(),
+        Some(Outcome::Run(Some(key.clone())))
+    );
+    assert_eq!(hub.record(&key).unwrap().leader, "c");
+}
+
+/// An author job answered by a gate keeps its own base metadata: it asked for no base,
+/// and `reused.from` names the gate that supplied the pass.
+#[test]
+fn an_author_answered_by_a_gate_keeps_no_base() {
+    let at = DateTime::parse_from_rfc3339("2026-12-18T05:48:10Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let full = gate_result("g", at, StepSelection::Matched);
+    let own = summary("a", "lab1", BuildStatus::Running, at);
+    let s = answer(own, &full, ReuseKind::Pass, at);
+    assert_eq!((s.base.as_deref(), s.base_sha.as_deref()), (None, None));
+    assert_eq!(s.reused.as_ref().unwrap().from, "g");
+    assert_eq!(s.status, BuildStatus::Pass);
 }

@@ -162,9 +162,10 @@ fn tools(lane: &LaneFacts) -> Vec<String> {
 }
 
 /// The prepared checkout of a gate job is its head itself, so it tests the head's tree:
-/// `HEAD` (read as `<commit> <tree>`) is `head`, `base` is its ancestor and the checkout
-/// is clean. `git` runs one Git command in the checkout; `None` when it could not run.
-/// The tree, or `None` when any of that cannot be shown.
+/// `HEAD` (read as `<commit> <tree>`) is `head`, `base` is its ancestor, the checkout
+/// is clean, its index is that tree and every submodule is present at its commit. `git`
+/// runs one Git command in the checkout; `None` when it could not run. The tree, or
+/// `None` when any of that cannot be shown.
 pub fn fast_forward_tree(
     head: &str,
     base: &str,
@@ -207,7 +208,21 @@ pub fn fast_forward_tree(
         "--ignore-submodules=none",
     ])?;
     let (written, index) = git(&["--no-replace-objects", "write-tree"])?;
-    (ancestor && listed && status.trim().is_empty() && written && index.trim() == tree)
+    // A clean superproject may have skipped a submodule (update=none), as the
+    // driver's input check knows: each must be present at its index commit.
+    let (initialised, modules) =
+        git(&["--no-replace-objects", "submodule", "status", "--recursive"])?;
+    let modules_present = initialised
+        && modules
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .all(|line| line.starts_with(' '));
+    (ancestor
+        && listed
+        && status.trim().is_empty()
+        && written
+        && index.trim() == tree
+        && modules_present)
         .then(|| tree.to_owned())
 }
 
@@ -312,6 +327,9 @@ pub struct Me {
     pub has_slot: bool,
     /// A gate job (hgl-ai#2354): only a pass that ran every step answers it.
     pub gate: bool,
+    /// Its builder delivery: recorded when it leads, so only this delivery, unfenced by
+    /// a handoff, ends the record (hgl-ai#2354).
+    pub delivery: Option<u64>,
     pub(crate) handover: Option<HandoverCheck>,
 }
 
@@ -335,6 +353,15 @@ pub trait Hub {
     async fn put_result(&mut self, key: &str, s: &Summary) -> Result<(), StoreError>;
     /// The builder `label` is on the hub and serving.
     async fn live(&mut self, label: &str) -> Result<bool, StoreError>;
+    /// No handoff has fenced build `leader`'s `delivery` on `label` (PC-11): the build
+    /// was never moved, or moved to this very delivery. With no delivery known, only a
+    /// build never moved.
+    async fn owns(
+        &mut self,
+        leader: &str,
+        label: &str,
+        delivery: Option<u64>,
+    ) -> Result<bool, StoreError>;
     /// The job now follows `leader`: keep that across its attempts ([`save_attached`])
     /// and show it.
     async fn following(&mut self, leader: &Admission);
@@ -471,7 +498,13 @@ pub(crate) async fn matching<H: Hub>(
     Ok(match decide(&a, me, policy, hub.now(), false, false) {
         Step::Lead => Match::Miss(Some(a.leader)),
         Step::Follow => Match::Hit(a.leader, ReuseKind::Attached),
-        Step::Answer(how) => Match::Hit(a.leader, how),
+        Step::Answer(how) => {
+            if hub.owns(&a.leader, &a.label, a.delivery).await? {
+                Match::Hit(a.leader, how)
+            } else {
+                Match::Miss(Some(a.leader))
+            }
+        }
     })
 }
 
@@ -485,6 +518,7 @@ fn lead(identity: &Identity, me: &Me, now: DateTime<Utc>) -> Admission {
         admitted_at: hgl_ai_proto::utc_stamp(now),
         until: hgl_ai_proto::utc_stamp(until),
         ended: None,
+        delivery: me.delivery,
     }
 }
 
@@ -530,13 +564,14 @@ pub async fn admit<H: Hub>(
                 && s.status == BuildStatus::Fail
                 && !me.gate
                 && !gate_result(&s)
+                && hub.owns(&leader, &s.host, None).await?
             {
                 return Ok(Some(Outcome::Answer(Box::new(s), ReuseKind::Attached)));
             }
             followed = None;
         }
         let now = hub.now();
-        let (step, revision) = match &read {
+        let (mut step, revision) = match &read {
             None => (Step::Lead, 0),
             Some((a, _)) if a.identity != identity.as_str() || a.v != ADMISSION_VERSION => {
                 tracing::warn!("admission record {key} holds another identity; not recorded");
@@ -557,6 +592,16 @@ pub async fn admit<H: Hub>(
                 )
             }
         };
+        // A result from a delivery a handoff fenced is no evidence (PC-11): run.
+        if let (Step::Answer(_), Some((a, _))) = (&step, &read)
+            && !hub.owns(&a.leader, &a.label, a.delivery).await?
+        {
+            tracing::warn!(
+                "admission record {key}: leader {} was moved; not reused",
+                a.leader
+            );
+            step = Step::Lead;
+        }
         match step {
             Step::Lead if !me.has_slot => return Ok(None),
             Step::Lead => {
@@ -601,11 +646,26 @@ pub async fn admit<H: Hub>(
 /// Record the leader's final summary in the record it leads (`key`). Nothing when
 /// another job has taken the record over. `Err`: try again.
 pub async fn conclude<H: Hub>(hub: &mut H, key: &str, s: &Summary) -> Result<(), StoreError> {
+    conclude_as(hub, key, s, None).await
+}
+
+/// [`conclude`] by builder delivery `delivery`: only the delivery the record names,
+/// while no handoff has fenced it (PC-11). A fenced writer's result ends nothing.
+pub async fn conclude_as<H: Hub>(
+    hub: &mut H,
+    key: &str,
+    s: &Summary,
+    delivery: Option<u64>,
+) -> Result<(), StoreError> {
     for _ in 0..CONFLICTS {
         let Some((mut a, revision)) = hub.read(key).await? else {
             return Ok(());
         };
-        if a.leader != s.id || a.ended.is_some() {
+        if a.leader != s.id || a.ended.is_some() || a.delivery != delivery {
+            return Ok(());
+        }
+        if !hub.owns(&a.leader, &a.label, delivery).await? {
+            tracing::warn!("admission record {key}: {} was moved; not concluded", s.id);
             return Ok(());
         }
         let bounded = crate::summary::bounded(s);
@@ -630,7 +690,11 @@ pub fn answer(mut own: Summary, leader: &Summary, how: ReuseKind, now: DateTime<
     own.checkout_sha = leader.checkout_sha.clone();
     own.tree = leader.tree.clone();
     own.source_head = leader.source_head.clone();
-    own.base_sha = leader.base_sha.clone();
+    // The base this job asked for is its own: a gate's merge base never describes an
+    // author job with none (`reused.from` names the gate).
+    if own.base == leader.base {
+        own.base_sha = leader.base_sha.clone();
+    }
     own.slot = leader.slot;
     own.log_dir = leader.log_dir.clone();
     own.steps = leader.steps.clone();
@@ -791,6 +855,17 @@ where
         let v = serde_json::to_vec(s).map_err(|e| StoreError::Other(e.to_string()))?;
         self.bus.build_put(key, &v).await?;
         Ok(())
+    }
+
+    async fn owns(
+        &mut self,
+        leader: &str,
+        label: &str,
+        delivery: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        Ok(crate::request::movement(self.bus, leader)
+            .await?
+            .is_none_or(|m| delivery.is_some_and(|seq| m.owns_generation(label, seq))))
     }
 
     async fn live(&mut self, label: &str) -> Result<bool, StoreError> {

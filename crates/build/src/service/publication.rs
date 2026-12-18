@@ -260,7 +260,8 @@ impl Publisher for Hub<'_> {
             bus: self.bus,
             show: |_| async {},
         };
-        crate::admit::conclude(&mut hub, key, s).await
+        // Only this delivery, unless a handoff fenced it (PC-11, hgl-ai#2354).
+        crate::admit::conclude_as(&mut hub, key, s, Some(self.seq)).await
     }
     async fn verdict(&self, s: &Summary) -> Result<bool, store::StoreError> {
         store::verdict_put_claimed(self.bus, self.job, s, None, self.seq).await

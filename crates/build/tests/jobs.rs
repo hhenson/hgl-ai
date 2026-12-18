@@ -4041,6 +4041,7 @@ async fn a_requeued_gate_rerun_cannot_conclude_an_old_toolchains_admission() {
         admitted_at: "20261214T120000Z".into(),
         until: "20261214T130000Z".into(),
         ended: None,
+        delivery: None,
     };
     let key = admission_key(&old.identity);
     let bytes = serde_json::to_vec(&old).unwrap();
