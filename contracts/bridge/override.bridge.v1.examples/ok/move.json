@@ -15,9 +15,9 @@
       "at": 3
     },
     "options": {
-      "seat": "w4"
+      "seat": "seat-d"
     },
-    "reason": "w3 is gone",
+    "reason": "seat-c is gone",
     "thread": "th-77"
   }
 }

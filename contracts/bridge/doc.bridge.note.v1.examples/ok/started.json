@@ -1,10 +1,10 @@
 {
   "note": "note-0007-7c1e",
-  "seat": "w1",
+  "seat": "seat-a",
   "end": {
     "kind": "turn",
     "turn": "t-0042",
-    "seat": "w1",
+    "seat": "seat-a",
     "host": "host-a",
     "at": "2026-12-18T16:33:00Z"
   }

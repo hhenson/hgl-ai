@@ -13,7 +13,7 @@
     "reply": "_INBOX.coordinator.7c1e"
   },
   "body": {
-    "seat": "w1",
+    "seat": "seat-a",
     "repo": "demo",
     "issue": 12,
     "step": "dec-312",

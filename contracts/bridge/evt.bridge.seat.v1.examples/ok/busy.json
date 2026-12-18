@@ -8,7 +8,7 @@
   },
   "body": {
     "host": "host-a",
-    "seat": "w1",
+    "seat": "seat-a",
     "state": "busy",
     "turn": {
       "turn": "t-0042",

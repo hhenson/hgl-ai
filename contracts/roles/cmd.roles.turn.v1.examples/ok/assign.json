@@ -7,7 +7,7 @@
   "exit": 0,
   "request": {
     "turn": "t-0042",
-    "seat": "w1",
+    "seat": "seat-a",
     "role": "implementor",
     "host": "host-a",
     "note": {
@@ -17,7 +17,7 @@
         "v": 1,
         "time": "2026-12-18T16:30:00Z",
         "sender": "coordinator",
-        "to": "w1",
+        "to": "seat-a",
         "about": {
           "repo": "demo",
           "issue": 12

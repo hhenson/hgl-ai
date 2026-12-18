@@ -9,7 +9,7 @@
       "repo": "demo",
       "issue": 12
     },
-    "to": "controller"
+    "to": "seat-ctl"
   },
   "body": {
     "thread": "th-80",

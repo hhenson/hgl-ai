@@ -8,7 +8,7 @@
   },
   "body": {
     "host": "host-a",
-    "seat": "w1",
+    "seat": "seat-a",
     "state": "idle",
     "role": "implementor",
     "runtime": "claude",

@@ -9,7 +9,7 @@
       "repo": "demo",
       "issue": 12
     },
-    "to": "dbg1"
+    "to": "seat-dbg"
   },
   "body": {
     "run": "r-881",

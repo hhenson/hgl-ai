@@ -11,7 +11,7 @@
         "kind": "task",
         "repo": "demo",
         "issue": 12,
-        "user": "w1",
+        "user": "seat-a",
         "branch": "q12-fix",
         "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
         "clean": true,

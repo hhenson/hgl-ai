@@ -9,11 +9,11 @@
       "repo": "demo",
       "issue": 12
     },
-    "to": "dbg1"
+    "to": "seat-dbg"
   },
   "body": {
     "run": "r-881",
-    "asker": "w1",
+    "asker": "seat-a",
     "ask": "evt-0021-7c1e",
     "text": "drain test fails one time in five"
   }

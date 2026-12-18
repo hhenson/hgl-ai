@@ -8,7 +8,7 @@
   },
   "body": {
     "host": "host-a",
-    "seat": "w2",
+    "seat": "seat-b",
     "state": "held",
     "held": {
       "hold": "restart-host-a",

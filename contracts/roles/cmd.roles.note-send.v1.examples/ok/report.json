@@ -1,7 +1,7 @@
 {
   "args": [
     "--to",
-    "w1",
+    "seat-a",
     "--kind",
     "report",
     "--body-file",
@@ -12,6 +12,6 @@
   "result": {
     "id": "note-0020-7c1e",
     "kind": "note.report",
-    "to": "w1"
+    "to": "seat-a"
   }
 }

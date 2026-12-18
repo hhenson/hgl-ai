@@ -10,7 +10,7 @@
     "turn": "t-0042",
     "phase": "ended",
     "host": "host-a",
-    "seat": "w1",
+    "seat": "seat-a",
     "note": {
       "id": "note-0007-7c1e"
     },

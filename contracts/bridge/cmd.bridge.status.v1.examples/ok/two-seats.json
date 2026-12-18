@@ -6,14 +6,14 @@
   "result": {
     "seats": [
       {
-        "seat": "w1",
+        "seat": "seat-a",
         "host": "host-a",
         "state": "waiting",
         "role": "implementor",
         "bridge": "up"
       },
       {
-        "seat": "w3",
+        "seat": "seat-c",
         "host": "host-b",
         "state": "off",
         "bridge": "away"
@@ -24,7 +24,7 @@
         "note": "note-0011-7c1e",
         "kind": "note.report",
         "sender": "bridge.host-b",
-        "seat": "w3",
+        "seat": "seat-c",
         "task": {
           "repo": "demo",
           "issue": 12
@@ -37,9 +37,9 @@
         "note": "note-0014-7c1e",
         "kind": "note.review",
         "sender": "coordinator",
-        "seat": "w1",
+        "seat": "seat-a",
         "revision": 2,
-        "waits": "w1 waits on build b-5521"
+        "waits": "seat-a waits on build b-5521"
       }
     ]
   }

@@ -9,14 +9,14 @@
       "repo": "demo",
       "issue": 12
     },
-    "seat": "w1",
+    "seat": "seat-a",
     "role": "implementor"
   },
   "body": {
     "turn": "t-0042",
     "phase": "started",
     "host": "host-a",
-    "seat": "w1",
+    "seat": "seat-a",
     "role": "implementor",
     "runtime": "claude",
     "family": "claude",

@@ -9,10 +9,10 @@
       "repo": "demo",
       "issue": 12
     },
-    "to": "dbg1"
+    "to": "seat-dbg"
   },
   "body": {
-    "asker": "w1",
+    "asker": "seat-a",
     "ask": "evt-0021-7c1e"
   }
 }

@@ -1,7 +1,7 @@
 {
   "args": [
     "--to",
-    "w1",
+    "seat-a",
     "--kind",
     "assign",
     "--body-file",

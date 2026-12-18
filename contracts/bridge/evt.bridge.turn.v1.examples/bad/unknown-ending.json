@@ -10,7 +10,7 @@
     "turn": "t-0043",
     "phase": "ended",
     "host": "host-a",
-    "seat": "w2",
+    "seat": "seat-b",
     "ending": {
       "kind": "vanished"
     }

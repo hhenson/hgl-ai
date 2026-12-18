@@ -3,7 +3,7 @@
   "exit": 0,
   "request": {
     "turn": "t-1",
-    "seat": "w1",
+    "seat": "seat-a",
     "role": "implementor",
     "note": {
       "env": {},

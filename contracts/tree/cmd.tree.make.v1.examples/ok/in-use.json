@@ -10,7 +10,7 @@
   ],
   "exit": 1,
   "result": {
-    "error": "w1 has the tree",
+    "error": "seat-a has the tree",
     "code": "in-use"
   }
 }

@@ -7,7 +7,7 @@
   "exit": 0,
   "request": {
     "turn": "t-0042",
-    "seat": "w1",
+    "seat": "seat-a",
     "command": "status",
     "read": {
       "doc": "doc.state.task.demo.12"

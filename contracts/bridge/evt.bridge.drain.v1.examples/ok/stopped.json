@@ -13,8 +13,8 @@
     "boot": "b7e0c2d4",
     "outcome": "stopped",
     "seats": [
-      "w1",
-      "w2"
+      "seat-a",
+      "seat-b"
     ]
   }
 }
