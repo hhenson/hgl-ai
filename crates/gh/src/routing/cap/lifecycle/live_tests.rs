@@ -5,6 +5,20 @@ use crate::testutil::forgejo::Fixture;
 use hgl_ai_proto::STREAM_NOTES;
 use serde_json::json;
 
+/// A watchdog, not a delay: each read returns as soon as its note arrives.
+const ARRIVAL: Duration = Duration::from_secs(30);
+
+/// The next `n` notes the hub already stored for this inbox. A no-wait pull
+/// can run before the inbox's consumer has seen a just-acknowledged publish,
+/// and it then returns nothing under load. Wait for each arrival instead.
+async fn arrived(inbox: &mut hgl_ai_bus::Inbox, n: usize) -> Vec<hgl_ai_bus::Delivery> {
+    let mut out = Vec::new();
+    for _ in 0..n {
+        out.extend(inbox.fetch(1, ARRIVAL).await.unwrap());
+    }
+    out
+}
+
 fn assignment_note(issue: u64) -> Note {
     let mut note = Note::new(
         Seat::new("controller").unwrap(),
@@ -58,7 +72,7 @@ async fn settled_after_checkpoint_recovers_only_matching_completion() {
     let seq = b.send(&note).await.unwrap().seq;
     let first = publish(&b, &mut History::default()).await;
     assert!(first.pending[0].in_flight);
-    let delivery = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let delivery = arrived(&mut inbox, 1).await.pop().unwrap();
     let tree = tree(&note, seq);
     b.tree_put(&tree).await.unwrap();
     b.assign_done_put(&tree.seat, &tree.task, seq)
@@ -110,7 +124,7 @@ async fn replay_after_exact_write_keeps_the_last_slot_without_a_tree() {
     let seq = b.send(&note).await.unwrap().seq;
     let first = publish(&b, &mut History::default()).await;
     assert!(first.pending[0].in_flight);
-    let delivery = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let delivery = arrived(&mut inbox, 1).await.pop().unwrap();
     let t = tree(&note, seq);
     b.tree_put(&t).await.unwrap();
 
@@ -137,7 +151,7 @@ async fn replay_after_exact_write_keeps_the_last_slot_without_a_tree() {
         None
     );
     let mut inbox = successor.inbox(seat).await.unwrap();
-    let replay = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let replay = arrived(&mut inbox, 1).await.pop().unwrap();
     assert_eq!(replay.stamp(), delivery.stamp());
     assert!(
         successor
@@ -167,7 +181,7 @@ async fn buffered_assignment_holds_last_slot_across_expiry_and_replacement() {
         let task = note.task().unwrap();
         let mut inbox = b.inbox(&note.recipient).await.unwrap();
         let seq = b.send(&note).await.unwrap().seq;
-        let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+        let d = arrived(&mut inbox, 1).await.pop().unwrap();
         assert_eq!(d.seq, seq);
         let mut history = History::default();
         let before = publish(&b, &mut history).await;
@@ -239,7 +253,7 @@ async fn unobserved_buffer_cannot_start_after_replacement_reuses_its_sequence() 
     let task = note.task().unwrap();
     let mut inbox = b.inbox(seat).await.unwrap();
     b.send(&note).await.unwrap();
-    let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let d = arrived(&mut inbox, 1).await.pop().unwrap();
     let lease = b
         .lock_acquire(&hgl_ai_proto::seat_lock_key(seat), "bridge")
         .await
@@ -284,7 +298,7 @@ async fn selective_deletion_requires_a_checkpoint_to_keep_the_last_slot() {
         let seq = b.send(&note).await.unwrap().seq;
         let last = b.send_with_id(&side, "after").await.unwrap().seq;
         assert!(first < seq && seq < last);
-        let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+        let d = arrived(&mut inbox, 1).await.pop().unwrap();
         assert_eq!(d.seq, seq);
         let handoff = || vec![(task.clone(), d.stamp())];
         assert!(
@@ -364,7 +378,7 @@ async fn race_handoff_start(lose_fence: bool) {
     let token = &lease.record().token;
     let mut inbox = b.inbox(seat).await.unwrap();
     b.send(&note).await.unwrap();
-    let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let d = arrived(&mut inbox, 1).await.pop().unwrap();
     let handoff = || vec![(task.clone(), d.stamp())];
     assert!(
         b.buffer_handoff(seat, &task, d.stamp(), token)
@@ -427,7 +441,7 @@ async fn race_handoff_start(lose_fence: bool) {
     // both claims. Only the checkpoint that read them both can retire them.
     let second = assignment_note(3);
     b.send(&second).await.unwrap();
-    let next = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let next = arrived(&mut inbox, 1).await.pop().unwrap();
     let other = second.task().unwrap();
     assert!(
         b.buffer_handoff(seat, &other, next.stamp(), token)
@@ -471,7 +485,7 @@ async fn discarding_a_missing_handoff_retires_evidence_for_a_scan_in_progress() 
     let token = &lease.record().token;
     let mut inbox = b.inbox(seat).await.unwrap();
     b.send(&note).await.unwrap();
-    let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let d = arrived(&mut inbox, 1).await.pop().unwrap();
     assert!(
         b.buffer_handoff(seat, &task, d.stamp(), token)
             .await
@@ -522,7 +536,7 @@ async fn a_dead_bridge_cannot_pin_a_buffer_in_the_checkpoint() {
     let lease = b.lock_acquire(&key, "bridge").await.unwrap();
     let mut inbox = b.inbox(seat).await.unwrap();
     b.send(&note).await.unwrap();
-    let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let d = arrived(&mut inbox, 1).await.pop().unwrap();
     assert!(
         b.buffer_handoff(seat, &task, d.stamp(), &lease.record().token)
             .await
@@ -610,7 +624,7 @@ async fn later_unadmitted_delivery_never_extends_the_admitted_generation() {
     let queued = publish(&b, &mut history).await;
     assert_eq!(queued.pending.len(), 1);
     assert!(queued.pending[0].in_flight);
-    let deliveries = inbox.fetch(3, Duration::ZERO).await.unwrap();
+    let deliveries = arrived(&mut inbox, 3).await;
     assert_eq!(deliveries.len(), 3);
     for d in deliveries {
         d.ack().await.unwrap();
@@ -860,7 +874,7 @@ async fn taskless_controller_stamp_and_ack_floor_follow_stream_replacement() {
         let mut inbox = b.inbox(&seat).await.unwrap();
         inbox.bind_release_decisions();
         b.send(&note).await.unwrap();
-        let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+        let d = arrived(&mut inbox, 1).await.pop().unwrap();
         let floor = b.inbox_progress(&seat).await.unwrap();
         assert_eq!(floor.seq, 0);
         assert_eq!(floor.stream_created, d.stamp().stream_created);
@@ -884,7 +898,7 @@ async fn old_marker_retries_neither_end_nor_admit_a_reused_sequence() {
     for id in ["one", "two", "three", "four"] {
         b.send_with_id(&note, id).await.unwrap();
     }
-    let deliveries = inbox.fetch(4, Duration::ZERO).await.unwrap();
+    let deliveries = arrived(&mut inbox, 4).await;
     let stamp = hgl_ai_bus::Delivery::stamp;
     let first = stamp(&deliveries[0]);
     let last = stamp(&deliveries[3]);
@@ -893,7 +907,7 @@ async fn old_marker_retries_neither_end_nor_admit_a_reused_sequence() {
     recreate(&h.url).await;
     let mut inbox = b.inbox(seat).await.unwrap();
     assert_eq!(b.send(&note).await.unwrap().seq, 1);
-    let fresh = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let fresh = arrived(&mut inbox, 1).await.pop().unwrap();
     let mut history = History::default();
     assert!(publish(&b, &mut history).await.pending[0].in_flight);
     b.ended_put(seat, &task, last.seq).await.unwrap();
@@ -954,7 +968,7 @@ async fn a_queued_sendback_cannot_rename_the_admitted_branch() {
     let left = publish(&b, &mut history).await;
     assert_eq!(left.pending.len(), 1);
     assert_eq!(left.pending[0].seq, next);
-    for d in inbox.fetch(2, Duration::ZERO).await.unwrap() {
+    for d in arrived(&mut inbox, 2).await {
         d.ack().await.unwrap();
     }
     assert!(publish(&b, &mut history).await.pending.is_empty());
@@ -1101,10 +1115,8 @@ async fn a_settled_reroute_cannot_release_the_admission_but_a_takeover_can() {
     let both = publish(&b, &mut History::default()).await;
     assert_eq!(both.pending.len(), 2);
     assert_eq!(both.repos["demo"].count, 1);
-    inbox
-        .fetch(1, Duration::ZERO)
+    arrived(&mut inbox, 1)
         .await
-        .unwrap()
         .pop()
         .unwrap()
         .ack()
@@ -1146,7 +1158,7 @@ async fn completed_sendback_survives_settlement_and_tree_removal_until_its_end()
     let seq = b.send(&note).await.unwrap().seq;
     let both = publish(&b, &mut History::default()).await;
     assert_eq!(both.pending.len(), 2);
-    let d = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let d = arrived(&mut inbox, 1).await.pop().unwrap();
     let successor = tree(&note, seq);
     b.tree_put(&successor).await.unwrap();
     b.assign_done_delivery(&successor.seat, &successor.task, d.stamp())
@@ -1353,13 +1365,7 @@ async fn first_end_after_recreation_is_durable_and_only_ends_the_original_delive
     let mut end = note.clone();
     end.kind = Kind::Closed;
     b.send(&end).await.unwrap();
-    let stamp = inbox
-        .fetch(2, Duration::ZERO)
-        .await
-        .unwrap()
-        .pop()
-        .unwrap()
-        .stamp();
+    let stamp = arrived(&mut inbox, 2).await.pop().unwrap().stamp();
     b.tree_del_of(&t).await.unwrap();
     recreate(&h.url).await;
     b.ended_delivery(&t.seat, &t.task, stamp).await.unwrap();
@@ -1628,13 +1634,7 @@ async fn first_registration_after_replacement_keeps_the_delivered_generation() {
         for id in ["a", "b", "c", "d"] {
             b.send_with_id(&note, id).await.unwrap();
         }
-        let stamp = inbox
-            .fetch(4, Duration::ZERO)
-            .await
-            .unwrap()
-            .pop()
-            .unwrap()
-            .stamp();
+        let stamp = arrived(&mut inbox, 4).await.pop().unwrap().stamp();
         assert_eq!(stamp.seq, 4);
         let mut t = tree(&note, stamp.seq);
         t.notes_stream = Some(stamp.stream_created);
@@ -1687,7 +1687,7 @@ async fn a_legacy_completion_in_the_checkpoint_stream_survives_replacement() {
     let seq = b.send(&note).await.unwrap().seq;
     let old = publish(&b, &mut History::default()).await;
     assert!(old.pending[0].in_flight);
-    let delivery = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let delivery = arrived(&mut inbox, 1).await.pop().unwrap();
     let t = tree(&note, seq);
     b.tree_put(&t).await.unwrap();
     let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
