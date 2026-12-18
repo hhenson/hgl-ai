@@ -98,7 +98,7 @@ pub struct Options {
 
 impl Options {
     fn tracks_profiles(&self) -> bool {
-        self.admission.as_ref().is_some_and(|a| a.host.profiling())
+        self.admission.as_ref().is_some_and(|a| a.profiling())
     }
 }
 

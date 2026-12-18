@@ -890,6 +890,10 @@ pub struct BuilderRecord {
     /// (hgl-ai#1712). Not [`Self::ready`], though reachable: a job sent to it waits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub takeover_pending: bool,
+    /// How a local lane runs a build's steps: in parallel, or serial and why
+    /// (hgl-ai#2364). Absent for remote lanes and older builders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

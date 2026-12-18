@@ -137,28 +137,27 @@ impl StepTree {
     /// seen during that census, replaced, or lost before classification
     /// invalidates it. Only a process already dead before the census can
     /// be skipped without checking its profile (it can no longer fork).
+    /// Fork churn in the builder's other builds keeps adding PIDs, so the
+    /// census is the first listing whose every PID was bound before it
+    /// was taken ([`settle`], hgl-ai#2364).
     fn sweep(&self, leader: u32, gate: Option<(u32, u64)>) -> io::Result<Sample> {
         self.check_files()?;
-        let mut pinned = BTreeMap::new();
-        let mut zombies = BTreeMap::new();
-        let mut unpinned = std::collections::BTreeSet::new();
-        for pid in user_pids()? {
-            if pid != leader {
-                if let Some(birth) = super::imp::zombie_birth(pid) {
-                    zombies.insert(pid, birth);
-                } else if let Ok(process) = Process::open(pid) {
-                    pinned.insert(pid, process);
-                } else {
-                    unpinned.insert(pid);
-                }
+        let (census, mut bound) = settle(leader, user_pids, |pid| {
+            if let Some(birth) = super::imp::zombie_birth(pid) {
+                Bound::Zombie(birth)
+            } else if let Ok(process) = Process::open(pid) {
+                Bound::Pinned(process)
+            } else {
+                Bound::Unbound
             }
-        }
+        })?;
         let mut sample = Sample::new();
-        for pid in user_pids()? {
+        for pid in census {
             if pid == leader {
                 continue;
             }
-            if let Some(p) = pinned.remove(&pid) {
+            let binding = bound.remove(&pid);
+            if let Some(Bound::Pinned(p)) = binding {
                 // Recovery includes the recorded shell even if it had not
                 // yet exec'd sandbox-exec when its supervisor died.
                 let matched = match gate {
@@ -182,15 +181,14 @@ impl StepTree {
                     // pinned signal target even when we cannot measure it.
                     sample.add_rss(rss.map(|info| info.rss), Gap::WorkerRss);
                 }
-            } else if !zombies
-                .get(&pid)
-                .is_some_and(|birth| super::imp::zombie_birth(pid) == Some(*birth))
-            {
-                sample.gap = Some(if unpinned.contains(&pid) || zombies.contains_key(&pid) {
-                    Gap::Unpinned
-                } else {
-                    Gap::NewProcess
-                });
+            } else {
+                sample.gap = match binding {
+                    Some(Bound::Zombie(birth)) if super::imp::zombie_birth(pid) == Some(birth) => {
+                        continue;
+                    }
+                    Some(_) => Some(Gap::Unpinned),
+                    None => Some(Gap::NewProcess),
+                };
             }
         }
         // Missing inputs could hide a worker or misclassify the supervisor.
@@ -341,6 +339,46 @@ impl Sample {
             let _ = p.signal(signal);
         }
     }
+}
+
+/// How a listed PID was bound before the listing that classifies it.
+enum Bound<P> {
+    Pinned(P),
+    /// Already exited: its birth, so a reused PID is not skipped.
+    Zombie((u64, u64)),
+    /// Gone before it could be pinned; the next round tries again.
+    Unbound,
+}
+
+/// Bind every listed PID except the leader, then list again, until a listing
+/// holds only PIDs bound before it was taken: that listing is the census, and
+/// every identity it classifies was pinned before it, as with a single pin
+/// pass. A process forked between two listings is pinned in the next round
+/// instead of invalidating the census, so the race window is one listing
+/// rather than a whole classification pass. After [`MAX_INCOMPLETE`] rounds
+/// the last listing is returned; its unbound PIDs are the caller's gaps.
+fn settle<P>(
+    leader: u32,
+    mut list: impl FnMut() -> io::Result<Vec<u32>>,
+    mut bind: impl FnMut(u32) -> Bound<P>,
+) -> io::Result<(Vec<u32>, BTreeMap<u32, Bound<P>>)> {
+    let mut bound = BTreeMap::new();
+    let ready = |bound: &BTreeMap<u32, Bound<P>>, pid: &u32| {
+        *pid == leader || matches!(bound.get(pid), Some(Bound::Pinned(_) | Bound::Zombie(_)))
+    };
+    let mut listed = list()?;
+    for _ in 0..MAX_INCOMPLETE {
+        for &pid in &listed {
+            if !ready(&bound, &pid) {
+                bound.insert(pid, bind(pid));
+            }
+        }
+        listed = list()?;
+        if listed.iter().all(|pid| ready(&bound, pid)) {
+            break;
+        }
+    }
+    Ok((listed, bound))
 }
 
 /// Only this service account's processes. A short, truncated or failed
@@ -505,6 +543,74 @@ mod tests {
             .unwrap_err();
         assert!(error.get_ref().unwrap().is::<IncompleteCensus>());
         assert_eq!(attempts, 2);
+    }
+
+    fn bind_all(pid: u32) -> Bound<u32> {
+        Bound::Pinned(pid)
+    }
+
+    #[test]
+    fn churn_between_listings_is_pinned_before_the_census() {
+        // Each listing adds a fork from another build until it goes quiet.
+        let listings = [
+            vec![1, 2, 9],
+            vec![1, 2, 3, 9],
+            vec![2, 3, 4],
+            vec![2, 3, 4],
+        ];
+        let mut calls = 0;
+        let (census, bound) = settle(
+            9,
+            || {
+                calls += 1;
+                Ok(listings[calls - 1].clone())
+            },
+            bind_all,
+        )
+        .unwrap();
+        assert_eq!(calls, 4);
+        assert_eq!(census, vec![2, 3, 4]);
+        assert!(
+            census
+                .iter()
+                .all(|pid| matches!(bound.get(pid), Some(Bound::Pinned(_))))
+        );
+        assert!(!bound.contains_key(&9));
+    }
+
+    #[test]
+    fn persistent_churn_or_an_unpinnable_pid_stays_a_gap() {
+        let mut next = 10;
+        let (census, bound) = settle(
+            0,
+            || {
+                next += 1;
+                Ok(vec![1, next])
+            },
+            bind_all,
+        )
+        .unwrap();
+        assert_eq!(next, 11 + MAX_INCOMPLETE as u32);
+        assert!(bound.get(&census[1]).is_none());
+
+        let mut binds = 0;
+        let (census, bound) = settle(
+            0,
+            || Ok(vec![1, 2]),
+            |pid| {
+                binds += 1;
+                if pid == 2 {
+                    Bound::Unbound
+                } else {
+                    Bound::Pinned(pid)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(census, vec![1, 2]);
+        assert!(matches!(bound.get(&2), Some(Bound::Unbound)));
+        // The unpinnable PID is retried each round, the pinned one only once.
+        assert_eq!(binds, 1 + MAX_INCOMPLETE);
     }
 
     #[test]

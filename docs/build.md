@@ -788,11 +788,18 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     On Linux each recorded slice covers nested scopes and stays charged
     until its subtree is empty. A pooled macOS daemon with `--require-seatbelt`
     first checks that two live profiles expose distinct process trees and
-    readable RSS. Without this capability the lane stays serial. `doctor`
+    readable RSS. If that probe fails the lane is serial and says why; each
+    heartbeat with no profile cleanup pending probes again, after one
+    heartbeat and then a doubling backoff up to 32 (hgl-ai#2364). When it
+    passes, builds that start afterwards run profiled, parallel steps; a build
+    that ran a serial step stays serial to its end. `builder list` shows each
+    local lane's step mode and reason from its record, without root. `doctor`
     reads the running daemon's current mode by PID and start token.
     With an older daemon it still verifies Seatbelt and reports that
     the serving mode is unavailable.
-    Serial sessions retain a fixed CPU share. If an estimated step's limit
+    A serial step on a lane that can profile takes its jobs from idle cores,
+    bounded by its job estimate and budget; without profiles, a session keeps
+    a fixed CPU share. If an estimated step's limit
     exceeds the serial pool and one job fits, it runs alone with its limit
     lowered to the pool size.
 
@@ -810,9 +817,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     Admission checks every such record against live
     reservations under the pool gate. If a live peer's usage file is torn,
     a missing profile mapping pauses admission until repair. The sweep
-    covers the builder UID, so a fork or exit in another build can
-    invalidate it. Eight consecutive incomplete process or RSS samples
-    stop the step and switch the lane to serial dispatch until restart.
+    covers the builder UID. It pins every listed process and lists again
+    until a listing holds only processes pinned before it, so a fork in
+    another build is pinned in the next round rather than invalidating the
+    census; an exit or PID reuse still can. Eight consecutive incomplete
+    process or RSS samples stop the step and switch the lane to serial
+    dispatch until a probe passes, as after a failed startup probe.
     The affected build retries in a fresh checkout. Other builds finish
     their admitted steps under the original watchdogs. Until cleanup
     finishes, the lane reserves the rest of the pool against new grants,

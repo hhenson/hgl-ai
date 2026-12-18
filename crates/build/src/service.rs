@@ -277,26 +277,25 @@ impl Lane {
         self.step_pool.as_ref().unwrap().blocked.notified().await;
     }
 
-    #[cfg(target_os = "macos")]
-    const SERIAL_STEPS: &str = "serial steps (cannot distinguish process trees)";
-
-    #[cfg(target_os = "macos")]
-    pub fn step_mode(&self) -> &'static str {
+    /// How this lane runs a build's steps, and why when serial (hgl-ai#2364).
+    pub fn step_mode(&self) -> String {
         match self.step_pool.as_deref() {
-            None => "serial steps (no memory pool)",
-            Some(pool) if pool.profiling() => "distinct step trees verified",
-            Some(_) => Self::SERIAL_STEPS,
+            None => "serial steps (no memory pool)".into(),
+            Some(pool) => pool.mode(),
         }
     }
 
     #[cfg(target_os = "macos")]
     pub fn report_step_mode(&self, report: impl Fn(&str) + Send + Sync + 'static) {
         // Installed at startup before any build can reach the watchdog.
-        report(self.step_mode());
+        report(&self.step_mode());
         if let Some(pool) = &self.step_pool {
-            let _ = pool
-                .on_serial
-                .set(Arc::new(move || report(Self::SERIAL_STEPS)));
+            let weak = Arc::downgrade(pool);
+            let _ = pool.on_mode.set(Arc::new(move || {
+                if let Some(pool) = weak.upgrade() {
+                    report(&pool.mode())
+                }
+            }));
         }
     }
 
@@ -554,7 +553,7 @@ impl Lane {
         if let Some(reason) = pool.cleanup_pending() {
             return Some(reason);
         }
-        if !pool.profiles {
+        if !pool.profiling() {
             return None;
         }
         // The cached outgoing count can be empty after a failed first scan.
@@ -759,6 +758,7 @@ impl Lane {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
             takeover_pending: promoting,
+            step_mode: self.conn.is_none().then(|| self.step_mode()),
         }
     }
 }
@@ -3496,15 +3496,7 @@ where
         .with_admission(crate::admit::Policy::from_config(&cfg.builder));
         if let Some(gib) = cfg.builder.step_memory_gib {
             #[cfg(target_os = "macos")]
-            let profiles = require_seatbelt
-                && cfg.builder.image_digest.is_none()
-                && match crate::exec::launch::profiles::probe(cfg.egress.proxy_port.get()) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        tracing::warn!("serial build steps: cannot verify process isolation: {e}");
-                        false
-                    }
-                };
+            let profiles = require_seatbelt && cfg.builder.image_digest.is_none();
             #[cfg(not(target_os = "macos"))]
             let profiles = false;
             let pool = driver::admission::Host::native(
@@ -3517,6 +3509,22 @@ where
                 &lane.logs,
             )
             .map_err(|e| err(&e))?;
+            // A failed probe leaves the pool serial, saying why; the heartbeat
+            // probes again rather than keeping it serial until restart (hgl-ai#2364).
+            #[cfg(target_os = "macos")]
+            let pool = {
+                let mut pool = pool;
+                if profiles {
+                    let port = cfg.egress.proxy_port.get();
+                    let probe = move || crate::exec::launch::profiles::probe(port);
+                    if let Err(e) = probe() {
+                        tracing::warn!("serial build steps: cannot verify process isolation: {e}");
+                        pool.fall_back(&format!("startup probe failed: {e}"));
+                    }
+                    Arc::get_mut(&mut pool).expect("new pool").probe = Some(Box::new(probe));
+                }
+                pool
+            };
             lane.step_pool = Some(pool);
         }
         out.push(Arc::new(lane));
@@ -4588,11 +4596,15 @@ time = "2m"
             assert!(!pending.reachable);
             assert_eq!(pending.reason, lane.step_pause());
             assert!(pending.reason.unwrap().contains("launch records"));
-            pool.fall_back();
+            pool.fall_back("test");
             drop(permit);
             assert!(lane.record().reachable);
             assert_eq!(rx.try_recv().unwrap(), "distinct step trees verified");
-            assert_eq!(rx.try_recv().unwrap(), Lane::SERIAL_STEPS);
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                "serial steps (cannot distinguish process trees: census abort: \
+                 incomplete step process or RSS census ([]); 1 census abort since start)"
+            );
             assert!(rx.try_recv().is_err());
             assert!(lane.step_pause().is_none());
         }

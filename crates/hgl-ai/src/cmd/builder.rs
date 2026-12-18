@@ -670,8 +670,14 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                             .join("; ")
                     )
                 };
+                // Serial or parallel steps, and why, without root (hgl-ai#2364).
+                let steps = b
+                    .step_mode
+                    .as_deref()
+                    .map(|m| format!("; steps: {m}"))
+                    .unwrap_or_default();
                 println!(
-                    "{} {} {}{via} {}{power} {health} busy {}/{}{waiting}{free}{queue}{handover}{restart}{boot}; hgl-ai {}{}{missing}",
+                    "{} {} {}{via} {}{power} {health} busy {}/{}{waiting}{free}{queue}{handover}{restart}{boot}{steps}; hgl-ai {}{}{missing}",
                     b.label,
                     b.platform,
                     b.executor,
