@@ -397,31 +397,57 @@ repository.
   bridge and the release unit as senders, and it opens an issue, comments and labels. It
   gains the operator's command line as a sender, and four writes: a pull request opened
   from a pushed branch, a blocking thread opened on a pull request, that thread
-  resolved, and a wait of one issue on another, put or taken off. The adaptor does the
-  four for the operator's command line alone. The hub lets a bridge send the same
-  request, so the adaptor reads the sender from the envelope, which the hub proves, and
-  refuses the four from any other: a role could otherwise resolve the thread that keeps
-  a marked task from landing. v2's code has the pull request and the resolving
+  resolved or opened again, and a wait of one issue on another, put or taken off. The
+  adaptor does the four for the operator's command line alone. The hub lets a bridge send
+  the same request, so the adaptor reads the sender from the envelope, which the hub
+  proves, and refuses the four from any other: a role could otherwise resolve the thread
+  that keeps a marked task from landing. For the operator's command line it resolves only
+  a thread that such a request opened, and the request names that thread by the key of
+  its opening. It refuses a thread that a seat's review or a person's hand opened: past
+  that one the way is the lander's `merge`, which leaves an override's record. A
+  resolving also names the head that it is for and holds for that head alone, as v2's
+  does: after a push the thread counts again. The wait needs no such limit, since taking
+  one off clears no `blocked`. v2's code has the pull request and the resolving
   (`open_pull_request` and `resolve_review_thread`, `crates/forge/src/forge/write.rs`),
-  and they move with the adaptor's other writes. It opens no thread, and a wait it only
-  reads (`intake_dependencies`, `crates/forge/src/forge/forgejo.rs`), so those two are
-  written. The adaptor makes each write once, by its key, with its own account, and its
-  card holds for each: a label that lowers a risk tier is written only at the owner's
-  word. So the operator gains no account on the forge, and its surface stays the one
-  command. Where a step reads a write back, the script reads what the adaptor publishes
-  (`evt.forge.*`).
+  and they move with the adaptor's other writes. It opens no thread, the first time or
+  again, and a wait it only reads (`intake_dependencies`,
+  `crates/forge/src/forge/forgejo.rs`), so those are written. The adaptor makes each
+  write once, by its key, with its own account, and its card holds for each: a label that
+  lowers a risk tier is written only at the owner's word. So the operator gains no
+  account on the forge, and its surface stays the one command.
+
+  **The reply is the acknowledgement of a write.** Where a step waits for a write, the
+  script waits for the reply to its own request, which names that request. The adaptor
+  answers such a request with the result of the write, and only when the write is on the
+  forge and it has read it there. It does not answer "accepted" first. For a blocking
+  thread it answers only when it has also published the fact that counts the thread
+  (`evt.forge.review`), and for one resolved or opened again only when it has published
+  the fact that follows from that. The fact is not the acknowledgement. It has one count,
+  of the blocking threads of a pull request at a head, and another thread at that head
+  gives the same count. The forge's own word is none either: v2's adaptor keeps what is
+  resolved in a record of its own for each thread, since it cannot read that from the
+  forge (`crates/forge/src/forge/forgejo/findings.rs`). That record moves with the
+  adaptor. v2 opens no thread, so an opening has no record there. The adaptor writes one
+  under the request's key before it opens the thread, with a secret of its own, and binds
+  it to the thread when the thread is there. The thread's first comment has a line that
+  is made from that secret, as a reply of v2's has. So an opening that broke off half way
+  is found again and not made twice, the adaptor knows the threads that the operator's
+  command line may resolve, and nobody without the record can write a text that passes
+  for one. The script forms a write's key from the step and the task. A second run of a
+  step then asks under the same key, and is answered with what was done.
 - **Where the service does not serve it, the command writes itself, with v2's account.**
   That is every repository that is still v2's, and one that v3 only follows. Where no
   service answers, the command fails and writes nothing, unless the operator's option
-  says that v3 is stopped: then it takes this way as well. v2 has no unit that owns the
-  API: its seats write on the forge with one account (`skill/SKILL.md`). The operator
-  gives the command that account for the run. The command makes the write with the
-  adaptor's own code for the forge and reads it back. It asks no service, so it works
-  while v2's services or v3's are stopped. It keeps nothing of the account, and v3 has
-  no credential of v2's. This way of the command is what the forge adaptor knows of v2,
-  as the rules unit has a command that reads v2's settings, and it goes when v2 does.
-  What is written so reaches v3 when its forge adaptor reads every open issue and pull
-  request (the switch's step 7).
+  says that v3 is stopped: then it takes this way as well. It asks first with that option
+  too: a service that answers decides, and the option counts only where none answers. v2
+  has no unit that owns the API: its seats write on the forge with one account
+  (`skill/SKILL.md`). The operator gives the command that account for the run. The
+  command makes the write with the adaptor's own code for the forge and reads it back.
+  That way asks no service, so it works while v2's services or v3's are stopped. It keeps
+  nothing of the account, and v3 has no credential of v2's. This way of the command is
+  what the forge adaptor knows of v2, as the rules unit has a command that reads v2's
+  settings, and it goes when v2 does. What is written so reaches v3 when its forge
+  adaptor reads every open issue and pull request (the switch's step 7).
 
 **No step reads a comment to decide.** On the forge a comment that the adaptor writes for
 the operator looks like one that a role asked for, and one that is written with v2's
@@ -437,7 +463,8 @@ repository's `labels`, `examples/hgl-github.toml`). So where this page has a lab
 first, install makes it. A push is git's.
 
 Page 3 has none of this yet. Its lines are listed on hgl-ai#2420: the sender and the four
-writes of `req.forge.write`, and the command with its second way.
+writes of `req.forge.write`, the one thread that it resolves, its reply, and the command
+with its second way.
 
 ### Step 1: the pilot
 
@@ -710,8 +737,16 @@ pilot is live on v3 by then, so each step covers both stacks.
      v3 serves every repository by now. So the forge adaptor opens the pull request and
      the thread, asked by `req.forge.write` from the operator's command line
      ([Who writes on the forge](#who-writes-on-the-forge)), and the script gives the step
-     only when the adaptor has published the thread (`evt.forge.review`). The operator
-     resolves a thread, and opens it again, by the same request.
+     only at the adaptor's reply to the opening. That reply comes when the adaptor has
+     read the thread on the pull request and has published the fact that counts it. A
+     count in `evt.forge.review` is not that reply: another thread at the same head gives
+     the same count. Where no reply comes, or the adaptor refuses, the task gets no step,
+     and step 8 does not begin: by rule the coordinator would give the task to a released
+     seat. The operator mends what stands in the way and runs the step again, which asks
+     under the same key. A v3 whose forge adaptor does not answer is not one to release,
+     and the way back is open. The operator resolves the thread, and opens it again, by
+     the same request, which names the key of the opening, and for a resolving the head.
+     So a task has one thread, and never two.
 
      No receipt resolves the thread. It stays through a receipt with findings, a sendback
      and each new head. The operator gives the review of each head by `step TASK review`,
@@ -748,7 +783,8 @@ pilot is live on v3 by then, so each step covers both stacks.
    and of a tier that this pair can land under the rules. The rest are released when one
    task has landed so. A first task that is blocked for a reason of its own, such as
    findings that it cannot settle or a question to the owner, does not hold the release:
-   the operator picks another.
+   the operator picks another. No seat is released while a marked task that has a pull
+   request lacks its step (step 7).
 
 What v3 does not have after step 7, and what is done about each:
 
@@ -758,6 +794,7 @@ What v3 does not have after step 7, and what is done about each:
 | A Ready, a receipt, a sign-off, a build result or a verdict | v3 reads none of them from the forge. A pull request is not a role's Ready, and a review there is not a receipt ([page 4](4-workflows.md), workflow 3). So each open task starts in v3 at its `assign`, whatever it had in v2: to the coordinator a task that v2 claimed and that v3 has no decision for is a ready one. A task that had a tree of its own in v2 is not left to that rule: step 7 gives it back to its seat, and one whose tip is not on the forge goes to no seat until it is (step 3). The role makes the tree from the pushed branch. The agent finds the work as it stands, with v2's findings on the pull request, and says when it is done. Then come the `ready` build, Ready, a full review, the architect's sign-off where the owner's bar asks for it, and the gate. For a change in flight that is one more turn, build, round of review and gate. So step 1 lets the changes that are Ready land first. |
 | An open question to the owner | Read after the last turn, with v2's faces stopped (step 4), and opened in v3 before a seat is released (step 7), so v3's lander finds it on its own hub. Before the release nothing can land: v3 has no evidence for any change. |
 | What each account has left | The seat adaptors read the vendors again. |
+| What v2 resolved on a review thread | Not decided, and the switch is not made before it is. v2 keeps the state of each review thread in a record on its own hub, since the forge cannot be asked for it (`crates/forge/src/forge/forgejo/findings.rs`). That code moves with the forge adaptor, and an adaptor with no record of a thread has it as open, so the lander would land nothing on a pull request with a thread that v2 resolved. [Page 3](3-contracts.md) has no line on how the adaptor comes by v2's records, nor on who resolves a seat's or a person's thread in v3. Both are the architect's, on hgl-ai#2420. The pilot meets the first one at its start, for the open pull requests of its repository. |
 | A task's tree | v3 makes its own from the pushed branch, which step 3 read back. Work that step 3 pushed to a ref of its own is named on the task's issue. v2's tree stays on disk until v2 is removed. |
 
 ### The way back
@@ -865,15 +902,19 @@ off. The webhooks and the protection are the forge's configuration, and install'
   one row for each such pull request and every carried question on its change, and it
   writes the row in a comment on the pull request. The script takes no label off, and no
   label goes at the first answer: v2 would then land the change with the second question
-  open. A row is closed when every question of it is answered and each answer is passed
-  on: it is on the task's issue, and where a seat of v2 has the task it was sent to that
-  seat. Where none has, the row waits for no seat. Clearing a `hold` is v2's
+  open. The questions of a row are settled when every one is answered and each answer is
+  passed on: it is on the task's issue, and where a seat of v2 has the task it was sent
+  to that seat. Where none has, the row waits for no seat. A row is closed when its
+  questions are settled. One that names families is closed only when a head is also
+  reviewed outside them (the last point below). So a task can be given out when its
+  questions are settled, while its pull request is still held. Clearing a `hold` is v2's
   controller's, which clears one that it finds stale once a thread is answered (the same
   runbook). So its text for the return says two things. The `hold` of a listed pull
-  request is not stale while its row is open. And the controller marks a row closed in
-  that comment when it has passed the last answer on. A label with another reason then
-  stays for that reason, as the runbook has it. Each label is read back from the forge
-  before a hold of v2's is cleared.
+  request is not stale while its row is open. And the controller writes in that comment
+  when the row's questions are settled, which is when it has passed the last answer on,
+  and when the row is closed. A label with another reason then stays for that reason, as
+  the runbook has it. Each label is read back from the forge before a hold of v2's is
+  cleared.
 
   **Where nothing is pushed there is no pull request to hold,** and one that came later
   would be open with no label. So the task itself waits. Its question is asked again as
@@ -889,10 +930,10 @@ off. The webhooks and the protection are the forge's configuration, and install'
   label, so this holds as v2's own assignment holds, and no more. The controller's text
   for the return adds a second net, which is no lock: at each tick it looks for a pull
   request of a listed task and puts `hold` on one that it finds. The issue's label is
-  read back as well. When the row is closed, the controller sets the issue's label back
-  to the one in the row. Where no seat of v2 has the task, the row is closed when the
-  last answer is on the issue, and the label that goes back is the one that the next
-  point gives: under the row's own the task could wait for ever.
+  read back as well. When the row's questions are settled, the controller sets the
+  issue's label back to the one in the row. Where no seat of v2 has the task, they are
+  settled when the last answer is on the issue, and the label that goes back is the one
+  that the next point gives: under the row's own the task could wait for ever.
 - **A task that only v3 had is given back to v2's rule.** v3 puts the label `claimed` on
   a task that it gives out ([page 4](4-workflows.md), workflow 1), and v2 picks no seat
   for an issue with that label (`queue_class`, `crates/config/src/work_labels.rs`;
@@ -900,34 +941,79 @@ off. The webhooks and the protection are the forge's configuration, and install'
   seat in v2. So under that label nothing of v2 would take it, with a question or with
   none, pushed or not. The script lists these tasks with the questions, before v3's
   services stop: each open task that has a decision of v3's coordinator
-  (`evt.coordinator.decision`) and no tree of its own in v2, with the families of its
-  turns in v3 (`evt.bridge.turn`) and with what the tip check said of its tree in v3.
-  After the stop it takes `claimed` off each and puts v2's label for a ready task on
-  where the issue has none that v2 can claim, with a comment that names the task's
-  branch and its pull request where it has them. v2 then picks a seat as for any ready
-  task, and the seat goes on from the issue. A task with a tree of its own in v2 keeps
-  its label and its seat. Three kinds are apart.
-  - A task that waits for an answer (the point above) gets this from the controller when
-    its row is closed, and not before.
-  - A task whose tree in v3 failed the tip check keeps `claimed`, and is listed on the
-    switch's issue. Its work has one copy, in a tree of v3's, which stays on disk. It
-    gets this when the work is pushed and read back, or when the operator gives the tree
-    up by name.
-  - A task with a commit on the forge was written by families that v2 does not know. v2
-    has no turn of v3's, and its review must be outside every family that wrote
-    (`skill/controller-runbook.md`). So the pull request of such a task gets `hold`, and
-    its row on the list names those families. One is opened for it where it has none, as
-    for a question. The controller's text for the return says three things of a row
-    that names families. The review goes to a seat outside them. The row is closed, and
-    the label cleared, only at a head that has a clean receipt of such a seat, and when
-    every question of the row is answered. And at each tick `hold` goes back on a
-    listed pull request whose head has moved since: a net and no lock, as above. This
-    part is by hand, as the marked tasks of the switch's step 7 are. One thing more is
-    the controller's. At a full cap `hgl-ai gh pick-worker` refuses before it reads a
-    label, and the open pull request is among what fills the cap
-    (`crates/gh/src/routing/cap.rs`). The controller then assigns by its own note with
-    the reason recorded (`--over-cap`), as its runbook has it for an item in flight that
-    cannot land otherwise.
+  (`evt.coordinator.decision`) and no tree of its own in v2, with what the tip check said
+  of its tree in v3. After the stop it takes `claimed` off each and puts v2's label for a
+  ready task on where the issue has none that v2 can claim, with a comment that names the
+  task's branch and its pull request where it has them. v2 then picks a seat as for any
+  ready task, and the seat goes on from the issue. A task with a tree of its own in v2
+  keeps its label and its seat. Two kinds wait first, and a task of both kinds waits for
+  both.
+  - A task with an open question gets this from the controller when the questions of its
+    row are settled, and not before: until then a seat would start on it without the
+    answer. Meanwhile it has a label that v2 does not claim: `blocked` where nothing is
+    pushed (the point above), and `claimed` where a change is. It does not wait for its
+    row to close. A row that names families (the next point) closes only at a reviewed
+    head, and the task must be given out and worked to reach one. Its pull request keeps
+    `hold` through that.
+  - A task whose tree in v3 failed the tip check keeps a label that v2 does not claim, as
+    the kind above does, and is listed on the switch's issue. Its work has one copy, in a
+    tree of v3's, which stays on disk. It gets this when the work is pushed and read
+    back, or when the operator gives the tree up by name. Where it has a question too,
+    its row names the tree. When its questions are settled, the controller then sets
+    `claimed` and no label of a ready task, until the tree is off the switch's list. A
+    task that v3 moved to another host has a tree on each, and this holds for each.
+- **A change that a family of v3's wrote is reviewed outside that family.** v2's review
+  rule goes by the families that its own bridges recorded for a task's trees (ROLE-11,
+  `docs/roles.md`; `author_families`, `crates/gh/src/state.rs`), and its land check adds
+  a ledger for each pull request (`crates/gh/src/authors.rs`). Neither has a turn of
+  v3's. So the script reads the families when v3's last turn has ended and before its
+  services stop, for every open task that has a decision of v3's coordinator, whether it
+  has a tree of its own in v2 or none. They are the families of the turns that started in
+  the task's own tree in v3 (`evt.bridge.turn`; a review's turn is not one), set against
+  those that v2's trees record for the task. A turn of a seat that the coordinator gave
+  the task to, whose event names no family or no `target`, counts as a family that is not
+  known. A task that crossed both ways is among these. v3 moves a task to another seat
+  when an allowance is spent ([page 4](4-workflows.md), workflow 2), which can be a seat
+  of another family, and v2's tree still names the first family alone. Where v3's turns
+  have a family that v2's trees lack, the task has a row on the list, which names every
+  family of both, and its pull request gets `hold`. Where the task's branch has a commit
+  beyond `main` and no pull request, one is opened for it, as for a question. Where a
+  pull request comes later, from work that was pushed late or to a ref of its own, the
+  net below puts `hold` on it. For a task that only v3 had and whose work is pushed late,
+  the pull request is opened and gets `hold` before the task gets a label that v2 can
+  claim. The `hold` is on the pull request and not on the task. A task with a tree in v2
+  keeps its seat, which goes on with the work, and one without gets its label as the
+  point above has it. The controller's text for the return says three things of a row
+  that names families. The review goes to a seat outside them. The row is closed, and the
+  label cleared, only at a head that has a clean receipt of such a seat, and when the
+  row's questions are settled. And at each tick `hold` goes on a pull request of a listed
+  task that has none, and back on a listed one whose head has moved since: a net and no
+  lock, as above. A row can leave v2 no seat for the review: v2 has code reviewed by two
+  families only (`docs/roles.md`, "Reviewer families"), so a row that names both leaves
+  none, and so does one with a family that is not known. Such a row is as a change of two
+  families is in v2 today. The controller stops at it, as its runbook has it where its
+  rules do not fit, and asks the owner, whose rule it is which families review code
+  (`hgl-ai ask`). The `hold` stays until the review that the owner then allows is clean
+  at a head. This part is by hand, as the marked tasks of the switch's step 7 are. One
+  thing more is the controller's. At a full cap `hgl-ai gh pick-worker` refuses before it
+  reads a label, and the open pull request is among what fills the cap
+  (`crates/gh/src/routing/cap.rs`). The controller then assigns by its own note with the
+  reason recorded (`--over-cap`), as its runbook has it for an item in flight that cannot
+  land otherwise.
+- **A thread that v3 resolved is open again in v2.** v2 reads a thread that has no record
+  on its own hub as open (`crates/forge/src/forge/forgejo/findings.rs`), and v3's records
+  are v3's. So after the return each review thread that was opened or resolved under v3
+  blocks its pull request in v2's land check, which errs to the safe side, until v2's
+  controller resolves it by its own command, at the pull request's head
+  (`hgl-ai thread resolve`, `docs/protocol.md`). v2 cannot tell a thread that v3 resolved
+  from a finding that is still open. So before v3's services stop the script lists on the
+  switch's issue what the forge adaptor's records have: each thread that is resolved,
+  with the head that it is resolved for, and each that the operator's command line
+  opened. The controller's text for the return has it resolve a listed thread whose head
+  has not moved, and treat every other as an open finding. A marked task's thread is
+  among the listed: v2 has that task's families from its own trees, and where v3 added
+  one the point above holds the pull request. How the adaptor's records are read is with
+  the line of hgl-ai#2420 on these records (the table after the switch's step 8).
 
 Then v2's holds are cleared, and v2 catches up from the forge as it does after an outage
 today. What landed under v3 is on `main`, so nothing is undone.
