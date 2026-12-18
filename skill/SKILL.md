@@ -343,14 +343,23 @@ head on current forge `main`.
    Land ask from receipts and build evidence alone while any other prerequisite is
    unverified or failing.
 
-After the merge, reconcile it (docs/roles.md ROLE-2):
-1. Check on the forge that it merged at the asked head and that `land pending` no longer
-   lists the ask.
-2. Check that `landed.log` has its line (the operator's lander appends it); if not, ask the
-   operator.
-3. Send `landed` or `closed` to the task's seat.
-4. Raise any configured pins after an `hgl_spec`, `hgl_core` or `hgl-compiler` merge. A `failed` event in the batch
-names a run's task, note, ending and progress: answer it (run the task again,
+After the merge, reconcile it (docs/roles.md ROLE-2, `skill/controller-runbook.md`):
+- On a `lander_serves` repository the service owns recovery and notification.
+  Resolve refusals, withdraw stale asks, and verify the merged head, one ledger
+  entry, matching forge/hub/mirror `main`, applicable pins and the service's
+  notification. Never repeat the service's `landed` notification or run a
+  competing landing.
+- Elsewhere the operator merges:
+  1. Check on the forge that it merged at the asked head and that `land pending` no
+     longer lists the ask.
+  2. Check that `landed.log` has its line (the operator's lander appends it); if not,
+     ask the operator.
+  3. Send `landed` to the task's seat.
+- Send `closed` only after verifying unmerged closure or supersession. It needs no
+  merge or ledger evidence.
+- Raise any configured pins after an `hgl_spec`, `hgl_core` or `hgl-compiler` merge.
+
+A `failed` event in the batch names a run's task, note, ending and progress: answer it (run the task again,
 move it to another seat, or block it). Only a passing cause written in
 `[[bridge.retry]]` is retried; nothing else is. A note dropped because its turn
 can never start is named in the controller's notice.
