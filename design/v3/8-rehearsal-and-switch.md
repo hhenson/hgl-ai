@@ -1,10 +1,10 @@
 # 8. The rehearsal, v3's hub and the switch
 
 Status: the designer's design, 2026-12-18 (hgl-ai#2413), with the architect's read of it
-(hgl-ai#2417, review 10819) and the answers to the reviewer's (review 10827). It rests on
-three decisions of the owner of the same day: v3 is built as a stack beside v2, it is
-built as fast as the fleet can, and its code is moved from v2 and not written again
-(hgl-ai#2379). Four choices on this page were the owner's.
+(hgl-ai#2417, reviews 10819 and 10843) and the answers to the reviewer's (reviews 10827
+and 10847). It rests on three decisions of the owner of the same day: v3 is built as a
+stack beside v2, it is built as fast as the fleet can, and its code is moved from v2 and
+not written again (hgl-ai#2379). Four choices on this page were the owner's.
 The owner decided them on 2026-12-18 (hgl-ai#2413, comment 85220), and they are
 [at the end](#the-owners-decisions).
 
@@ -156,8 +156,8 @@ builder makes the artifact; deploy rolls the demo unit on the run's own host.
 Three more stories follow, each a file beside the first: a review that sends the change
 back once; a question to the owner that is answered through the owner unit; a stall that
 the watcher reports and an override ends. A build that an agent asks for before it is done
-(`iterate`) is an act of a later story. `rehearsal.toml` lists the stories that a pass
-needs.
+(`iterate`) is a move of a later story's script. `rehearsal.toml` lists the stories that
+a pass needs.
 
 **Inside a story the runner answers the rehearsal that deploy asks for.** Deploy asks
 for a rehearsal before it rolls, inside a run as well. The run's caller starts deploy
@@ -167,13 +167,19 @@ build of deploy that carries the recipe. One of the tester's instances takes eac
 one that has what the tests ask for, and what a test step may use, such as a real hub,
 is the tester's settings ([page 3](3-contracts.md), tester). A rehearsal's steps use a
 real hub and the forge. The settings of a run's tester name two instances: the real one,
-which may use neither, and a second, which may. The runner plays the second. So the real
-tester runs the release tests of every build, as in the fleet, and by its ordinary
-placing the rehearsal's request is the second instance's. One instance can take it, so
-the tester does not say that it was not run. The runner answers once, with a played
-verdict that names the set and the build of deploy of that request. This is the one line
-of a real unit that the runner plays. Nothing in the request marks a run, and a
-rehearsal never starts another, also with deploy and the tester both real.
+which may use neither, and a second, which may, and which the settings give to rehearsals
+only. The runner plays the second. A release test of the demo unit needs neither a hub
+nor the forge, so without that word the second could be given one, and the runner runs no
+test. So the real tester runs the release tests of every build, as in the fleet, and the
+rehearsal's request is the second instance's. One instance can take it, so the tester
+does not say that it was not run. The runner answers once, as the tester would. It first
+puts the record of the run, `doc.tester.run.<id>`, under the tester's identity. Then it
+publishes a played verdict that names that run, the set and the build of deploy of that
+request. Deploy reads the record of the run under each proof before it rolls
+([page 3](3-contracts.md), deploy), and a verdict with no record would be no proof. These
+are the one document and the one line of a real unit that the runner plays. Nothing in
+the request marks a run, and a rehearsal never starts another, also with deploy and the
+tester both real.
 
 ### The fake seat
 
@@ -190,25 +196,26 @@ prompt, which is the role's own text and may change.
 | Role and note | What the fake seat does |
 | --- | --- |
 | implementor, `assign` | Writes one file in the task's tree, commits, and says that the work is done. The role then pushes and asks for the `ready` build, and no turn waits on it ([page 4](4-workflows.md), workflow 2). |
-| reviewer, `review` | Sends a receipt that approves. In the second story the pair has two acts: a receipt with one finding, then a receipt that approves. |
+| reviewer, `review` | Sends a receipt that approves. In the second story the pair has two moves: a receipt with one finding, then a receipt that approves. |
 | implementor, `sendback` | Commits a fix and says that the work is done. |
 | architect, `signoff` | Signs off at the head. |
 | triage, a new issue | Labels it ready. |
 
-The script is data, and it belongs to the story: each story has its acts in a file
-beside it, and the run puts that file where the fake seat reads its script. The file is
-deploy's and the fake seat reads it, so it has a contract, `file.seat-fake.acts.v1`. An
-act can also be "the allowance is spent", "the vendor refused" or "the program crashed",
-so the stories of failure need no new code.
+The script is data, and it belongs to the story: each story has its script for the fake
+seat in a file beside it, and the run puts that file where the fake seat reads it. The
+file is deploy's and the fake seat reads it, so it has a contract,
+`file.seat-fake.script.v1`. Its entries are moves. `act` stays the runner's word, for
+what it does outside the hub. A move can also be "the allowance is spent", "the vendor
+refused" or "the program crashed", so the stories of failure need no new code.
 
-A pair can have several acts, in order. The adaptor is started anew for each turn, so
+A pair can have several moves, in order. The adaptor is started anew for each turn, so
 the fake seat keeps its place on disk, in its own state: for each seat, task, role and
-note kind, the acts that it has finished. An act is finished when its last step is done,
-and the fake seat writes that down before it ends. A call takes the first act that is
-not finished, and after the last act that one repeats. So a call that was cut short
-gives the same act again. A failure that the script asks for is finished as any act is,
-so the call after it goes on. A turn that fails by a fault after its act was finished
-takes the next act when it is run again. The run had a fault, and it fails and names its
+note kind, the moves that it has finished. A move is finished when its last step is done,
+and the fake seat writes that down before it ends. A call takes the first move that is
+not finished, and after the last move that one repeats. So a call that was cut short
+gives the same move again. A failure that the script asks for is finished as any move is,
+so the call after it goes on. A turn that fails by a fault after its move was finished
+takes the next move when it is run again. The run had a fault, and it fails and names its
 line.
 
 The fake seat reaches the hub only as a real agent does: through the commands that the role
@@ -325,20 +332,42 @@ Three facts shape it.
   repository that has no recipe on v2's hub they are written by hand. The task lists
   every served repository with the revision that its files came from. They are landed in
   each repository through v2, which ignores them.
+- **The list is compared with v2's hub when a repository leaves v2.** v2 lands for days
+  after the files are made, and its lander activates a recipe that a landing changed. A
+  step that v2 gained since would be a test that v3 does not run. So at the pilot's step
+  2 for the pilot repository, and before the switch's step 1 for every other, each
+  revision in force is read again (`hgl-ai build recipe export`) and compared with the
+  list. Where one has moved, the repository's files are converted again and landed, and
+  the move does not start before that. From the comparison on, a pull request that
+  changes that repository's recipe in v2 gets the label `hold`, and it waits for v3. v2's
+  land check refuses that label in every repository, whatever its settings
+  (`BLOCK_LABELS`, `crates/gh/src/land/check.rs`). The label is made first in a
+  repository that lacks it. The comparison is made once more when the last landing of v2
+  is over. Where a revision has moved all the same, by a hand, the files are converted
+  again and merged by the owner's hand before v2 stops.
 - **A step that the tester cannot run from the artifacts is settled by hand first.** The
   converter sorts whole steps (hgl-ai#2427). In v3 the builder packs all that a test
   needs, and the tester runs it from the artifacts, without the source and on a host that
-  need not be the builder's ([page 5](5-build-and-change.md)). The pilot repository has
-  two steps that do not fit (`recipes/hgl_jetbrains_plugin.toml`). `gradle` compiles,
-  tests and packs in one command, and finds its compiler by a path in the build's
-  directory. It becomes a build step, which packs the test programs and the compiler
-  that they need, and a test step, which reads both from the artifacts.
-  `documentation-fixture` runs that compiler and compares the result with files of the
-  source. It becomes a test step, and the builder packs the compiler, the script and
-  those files for it. The task of each repository lists every step that reads the source
-  or the build's directory, and says what the builder packs for it. For the pilot
-  repository it is proven before the pilot: a `ready` build on v3's builder, and its
-  release tests on a tester that does not have the build's directory.
+  need not be the builder's ([page 5](5-build-and-change.md)). The task of each
+  repository places every step of its recipe, and for each step that reads the source or
+  the build's directory it says what the builder packs. The pilot repository's recipe in
+  force has five steps, the same today as `recipes/hgl_jetbrains_plugin.toml`. `compiler`
+  builds. `parser-fixtures` makes the parser's test data again by a script of the source
+  and asks git whether it changed. `verifier-integration` asks the checkout's Gradle
+  wrapper about the build's own settings. It is written as a Python unit test of the
+  build's scripts, and it runs no program of the unit. Both read the source and run
+  nothing that the build made. [Page 5](5-build-and-change.md) makes build steps of the
+  checks, which "read the source and run nothing", and the builder "runs no test"
+  ([page 3](3-contracts.md), builder). This page reads both as nothing that was built. So
+  both are build steps as they stand, run in the builder's tree, which is a checkout. The
+  other two do not fit. `gradle` compiles, tests and packs in one command, and finds its
+  compiler by a path in the build's directory. It becomes a build step, which packs the
+  test programs and the compiler that they need, and a test step, which reads both from
+  the artifacts. `documentation-fixture` runs that compiler and compares the result with
+  files of the source. It becomes a test step, and the builder packs the compiler, the
+  script and those files for it. For the pilot repository this is proven before the
+  pilot: a `ready` build on v3's builder, and its release tests on a tester that does not
+  have the build's directory.
 - **The rules document is filled from v2:** holds, capabilities, the account order, the
   schedules, the controller's text, and the seats and caps of the host files. One command
   of the rules unit reads them from v2 and writes one revision, which the owner can read as
@@ -373,11 +402,11 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
   of its own host unless the role names another platform
   ([page 5](5-build-and-change.md)). No agreed page says who names it where the seat's
   host cannot build the unit. Here the role does: it reads the platforms of the unit's
-  recipe, and where its host is none of them it names one, for every build that it asks
-  for. The builder there builds the pushed head in a tree of its own. The rehearsal's
-  stories run on Linux too. So the pilot is the first time that v3's bridge, roles and
-  seat adaptors run together on a Mac, and deploy's roll on the pilot's host is its
-  first on one.
+  recipe, and where its host is none of them it names the first that the recipe lists,
+  for every build that it asks for. So the same tree gives the same build. The builder
+  there builds the pushed head in a tree of its own. The rehearsal's stories run on Linux
+  too. So the pilot is the first time that v3's bridge, roles and seat adaptors run
+  together on a Mac, and deploy's roll on the pilot's host is its first on one.
 - **v3 serves them end to end,** with real models: its own bridge, roles, builder, tester,
   lander and deploy.
 - **The pilot is over when five tasks have landed with no override and no step by hand.**
@@ -387,18 +416,23 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
 - **A fault found in the pilot is fixed in its unit,** by v2's fleet, as every v3 change
   is. So the fix lands in hgl-ai through v2's lander, which publishes nothing on v3's
   hub. For the pilot's days v3 follows hgl-ai and does not serve it. That is one line of
-  the root-owned landing settings, which the lander and the coordinator both read, and
-  which only the owner changes. v3's forge adaptor takes that repository's webhooks as
-  well. The coordinator assigns nothing there. The lander has no right on that `main`,
-  and records each merge to it as `evt.lander.landed`, marked as v2's, as it records a
-  merge by the owner's own hand ([page 4](4-workflows.md), workflow 5). The forge adaptor
-  writes nothing for a landing that is marked so: v2 has closed the issue and removed the
-  branch. From that event workflow 6 runs with no hand: the builder builds the artifact
-  of each unit that the merge touched, the tester runs its release tests, and deploy
-  rehearses the set and rolls. That build and those tests are the first proof in v3, as
-  they are after an override. By their cards the lander owns `main` of every repository
-  and the forge adaptor records each event. A followed repository is the one case apart
-  for both, for the pilot's days, and the owner takes the line out at the switch.
+  the root-owned landing settings, which says that the repository is followed. The lander
+  and the coordinator both read it, and only the owner changes it. v3's forge adaptor
+  takes that repository's webhooks as well. The coordinator assigns nothing there. The
+  lander has no right on that `main`, and records each merge to it as
+  `evt.lander.landed`, marked as another lander's on a followed repository, as it records
+  a merge by the owner's own hand ([page 4](4-workflows.md), workflow 5). No contract of
+  v3 names v2. In a followed repository the forge adaptor writes no event's record: no
+  landing, no build result and no verdict. What it writes there is text that the other
+  fleet reads, and that fleet has closed the issue and removed the branch. One write
+  stays: a `req.forge.write` that opens an issue, which is how a fault that v3 finds in
+  one of its own units reaches the fleet that serves the repository. From the lander's
+  event workflow 6 runs with no hand: the builder builds the artifact of each unit that
+  the merge touched, the tester runs its release tests, and deploy rehearses the set and
+  rolls. That build and those tests are the first proof in v3, as they are after an
+  override. By their cards the lander owns `main` of every repository and the forge
+  adaptor records each event. A followed repository is the one case apart for both, for
+  the pilot's days, and the owner takes the line out at the switch.
 
 **The pilot starts in this order.** Each step is checked before the next.
 
@@ -411,26 +445,58 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
    repository's work on other hosts nor the other work of the host. So from this step v2
    assigns no task of the pilot repository, on any host, and no task to a seat of the
    pilot's host. A task of the repository that is in flight lands in v2, or its work is
-   pushed and v3 takes it up as an open task, as at the switch. A task of another
+   pushed and v3 takes it up as an open task, as at the switch. The pilot has one
+   reviewer. So a task whose trees record a turn of that reviewer's family is not taken
+   up: it lands in v2, and this step is not over before it has. A task of another
    repository whose seat is on the pilot's host is finished, or moved to a seat on
    another host: under the hold its sendback would wait for the pilot's days. The step is
-   over when four things hold. No turn runs on the host, and no turn of a task of the
-   repository runs on any host. No note of such a task waits at any seat
-   (`hgl-ai note peek` shows what waits at a seat). Every tree of the two scopes has its
-   tip on the forge (the check of the switch's step 3), and no land ask names the
-   repository. And, read last, no question to the owner is open on a task of the
-   repository: v3's lander reads the questions of its own hub, so one that is open is
-   answered in v2 first.
+   over when six things hold. Each is read whole, and no read changes anything.
+   - No turn runs on the host, and no turn of a task of the repository runs on any host.
+     No build of the two scopes is queued or runs: its end would send one more note.
+   - No note of such a task waits at any seat. The read is whole and to a fixed end: for
+     each seat, the notes stream from the seat's acknowledged place
+     (`hgl-ai note inbox-info SEAT`) to the last note that the hub had when the check
+     began. `hgl-ai note peek` reads the same way and spends no delivery
+     (`docs/protocol.md`), but it is not this check. It refuses a seat that a bridge
+     serves unless it is forced, it prints ten notes unless it is told a number, it
+     counts a note that it cannot read and does not print it, and it gives up after a
+     second (`crates/hgl-ai/src/cmd/note.rs`, `crates/bus/src/lib.rs`). The script reads
+     as `note peek` does (`Bus::peek`, `crates/bus/src/notes.rs`). It adds the fixed end,
+     by the stream's sequence, and it names each note that it could not read.
+   - Every tree of the two scopes has its tip on the forge (the check of the switch's
+     step 3).
+   - v2 has let go of the repository's landings, by v2's own hand-over of a landing
+     (`docs/install-profiles.md`, the lander service). An empty `hgl-ai land pending`
+     does not show it: it leaves out an ask whose head has moved or whose pull request is
+     closed, and a landing that was cut short (`recovery_pending`,
+     `crates/gh/src/land/service.rs`). So each ask for the repository is finished or
+     withdrawn. Its landing is off in every copy of v2's settings (`lander_serves`,
+     `train`, `coordinator_lands`). Every program of v2 that lands is stopped while the
+     check runs: the lander's service, the train, the coordinator's landing, and the
+     operator's landing script, which takes no lease. They are started again after it for
+     the other repositories. Then `hgl-ai doctor --landing-released REPO` must pass: no
+     lease, no ask kept and no landing to recover. It refuses a repository that v2 does
+     not list, so it is run before step 3. A note that comes during its read fails it,
+     and it is run again.
+   - The revision of the repository's recipe on v2's hub is the one that its two files
+     came from ("What must be true first").
+   - Read last: no question to the owner is open on a task of the repository, with v2's
+     console at the end of the owner stream (the switch's step 4). v3's lander reads the
+     questions of its own hub, so one that is open is answered in v2 first.
 3. **The repository and the host leave v2.** The repository leaves v2's list, v2 holds
    the host, and v2's bridge there is stopped. This step also runs what the way back
-   rests on. Before the bridge stops, one note is left to wait at a held seat of the
-   host. With the bridge stopped it is taken off with `hgl-ai note wait`.
+   rests on, in its two cases. Before the bridge stops, one note is left to wait at a
+   held seat of the host, and the inbox of a second seat is left empty. With the bridge
+   stopped, `hgl-ai note wait` is run at both with a time-out, as
+   [the way back](#the-way-back) has it. At the empty seat it must end at its time-out.
+   At the other it must give the note, also where the stopping bridge gave the note back
+   with a delay, and the read of step 2 must then find no note at either.
 4. **The routing is checked before v3 starts.** Nothing of v2 still acts for the
-   repository: the checks of step 2 are made once more. A tree of v2's for a task that
-   v3 takes up stays on disk, as at the switch. The forge sends the repository's webhooks
-   to v3's forge adaptor and no longer to v2's. The protection of its `main` names v3's
-   lander and no status of v2's, and the lander's mark is there
-   ([page 3](3-contracts.md), lander).
+   repository: the checks of step 2 are made once more, all but the doctor's, which needs
+   the repository on v2's list. A tree of v2's for a task that v3 takes up stays on disk,
+   as at the switch. The forge sends the repository's webhooks to v3's forge adaptor and
+   no longer to v2's. The protection of its `main` names v3's lander and no status of
+   v2's, and the lander's mark is there ([page 3](3-contracts.md), lander).
 5. **v3's bridge starts on the host,** with v3's skills. The pilot's first task is
    assigned at the operator's go.
 
@@ -450,6 +516,12 @@ pilot is live on v3 by then, so each step covers both stacks.
    turn runs on any host, no ask is open, and deploy waits for nothing: no artifact
    build, no test, no rehearsal and no roll is under way or still to come for a version
    that landed.
+   For v2, "no ask is open" is checked by v2's hand-over of a landing, as at the pilot's
+   step 2, for each repository and while v2 still lists it: every ask is finished or
+   withdrawn, its landing is off in every copy of the settings, every program of v2 that
+   lands is stopped, and `hgl-ai doctor --landing-released REPO` passes. Those programs
+   stay stopped. The forge's protection moves in step 7 only after that. Then the recipes
+   are compared once more ("What must be true first").
 3. **Every tip is on the forge.** For each tree of both stacks, the commit that it stands
    at is read back from a ref on the forge, and the tree has no change that is not
    committed. A tree that fails is pushed: to its branch, or where the branch cannot take
@@ -459,13 +531,28 @@ pilot is live on v3 by then, so each step covers both stacks.
    it. A tree that still fails is an exception, listed on the switch's issue by host and
    path. The switch does not wait for it, since v2's trees stay on disk. v2's removal
    does.
+
+   The step also makes the list that step 7 works from: each open task that has a tree of
+   its own in v2 and no decision in v3, with the seat of its newest hand-off and the head
+   that was read back. A task that the pilot took up has a decision in v3 and is not
+   listed. A review tree is not a task's own. A task with two trees of its own is listed
+   once, and where two seats tie the operator names one. A closed task is not listed. A
+   task is marked where its trees record more than one family, or a family other than its
+   seat's. Its families go in a comment on its issue, and it is listed on the switch's
+   issue as an exception.
 4. **The owner's words are read now,** after the last turn has ended and not before the
-   hold: a turn that still ran could ask a question. v2's console and its other faces
-   are stopped first, so the owner answers nothing more there. Then two lists are made
-   from v2's hub. One has each question that is open, with its change. The other has
-   each answer that still waits for its seat. Such an answer must be on its task's issue,
-   and it is written there where it is not: the seat that takes the task up in v3 reads
-   the issue and may not be the seat that asked.
+   hold: a turn that still ran could ask a question. A question is on v2's list only when
+   v2's console has folded its event into the thread's record: `hgl-ai ask` returns when
+   the event is published, and the list reads the records (`crates/owner/src/lib.rs`). So
+   a console that is stopped too soon leaves the last question on no list. v2's faces are
+   stopped, so the owner answers nothing more there. Then the owner stream's end and the
+   console's place on it are read from v2's hub, since v2 has no command for that. Where
+   the console stopped short of the end, it is started, left until its place is the end,
+   and stopped again, and both are read again. The lists are made only after a stop that
+   left nothing to fold. One has each question that is open, with its change. The other
+   has each answer that still waits for its seat. Such an answer must be on its task's
+   issue, and it is written there where it is not: the seat that takes the task up in v3
+   reads the issue and may not be the seat that asked.
 5. **One set.** Deploy's set is the one that the pilot ended on, and the rehearsal
    passed on it. Step 2 left deploy with nothing to do, and nothing lands under the hold,
    so the set does not move. The install unit brings every stopped host to it. So every
@@ -498,21 +585,43 @@ pilot is live on v3 by then, so each step covers both stacks.
      Its answer goes there, and the controller seat passes it to the seat that then has
      the task. It is on the issue too, as every answer is. No seat is released before
      the threads are there.
+   - A carried task goes back to the seat that had it in v2, so that the family which
+     wrote a change under v2 does not review it in v3. The coordinator is given one
+     `step TASK assign` for each task of step 3's list, with that seat and that head. A
+     hold stops the start of a turn and not a decision, so each note waits at its bridge
+     until the seat is released. By rule the coordinator gives a held seat no new task.
+     So each step is the task's first decision in v3: it replaces none, and no release or
+     drop comes first. Where the seat is not in v3's rules document, the operator names a
+     seat of the same family. v3 has no turn of v2's, so for a marked task its
+     coordinator knows one family only, and by rule it can ask a seat of another of the
+     task's families for the review. v3's lander would count that receipt. Two things
+     stand against it. The task's pull request has a blocking thread that names the
+     families, and the lander lands nothing under a blocking thread
+     ([page 3](3-contracts.md), lander). The script opens the thread in this step where
+     the pull request exists, and the operator opens it with a pull request that comes
+     later. And the operator gives the review of each head by `step TASK review`, to a
+     seat outside all of the families, once the note of the coordinator's own choice is
+     over or dropped. It resolves the thread when that seat's receipt is in. This part is
+     by hand. The architect accepts that for a few tasks: one task had two families on
+     2026-12-18. The count is made by this page's mark at the pilot's end, and more than
+     a few go back to the architect before the switch (hgl-ai#2420, comment 85606).
    - Deploy's picture must show every host at the one set.
 8. **Release.** The hold of step 7 is on seats, so the release is by seat. The operator
    clears it first for the controller, triage and architect seats, and for one
-   implementor and one reviewer of another family. It picks their first task: one that
-   is ready, and of a tier that this pair can land under the rules. The rest are released
-   when one task has landed so. A first task that is blocked for a reason of its own,
-   such as findings that it cannot settle or a question to the owner, does not hold the
-   release: the operator picks another.
+   implementor and one reviewer of another family. A seat's carried tasks start as it is
+   released, since their notes wait at its bridge (step 7). So the operator picks the
+   implementor by its first task: a carried one, or where it has none one that is ready,
+   and of a tier that this pair can land under the rules. The rest are released when one
+   task has landed so. A first task that is blocked for a reason of its own, such as
+   findings that it cannot settle or a question to the owner, does not hold the release:
+   the operator picks another.
 
 What v3 does not have after step 7, and what is done about each:
 
 | Only v2's hub held it | After the switch |
 | --- | --- |
 | A note that was not delivered | The coordinator decides again from the forge. An answer of the owner among them is on its task's issue (step 4), where the seat that takes the task up reads it. |
-| A Ready, a receipt, a sign-off, a build result or a verdict | v3 reads none of them from the forge. A pull request is not a role's Ready, and a review there is not a receipt ([page 4](4-workflows.md), workflow 3). So each open task starts in v3 at its `assign`, whatever it had in v2: to the coordinator a task that v2 claimed and that v3 has no decision for is a ready one. The role makes the tree from the pushed branch. The agent finds the work as it stands, with v2's findings on the pull request, and says when it is done. Then come the `ready` build, Ready, a full review, the architect's sign-off where the owner's bar asks for it, and the gate. For a change in flight that is one more turn, build, round of review and gate. So step 1 lets the changes that are Ready land first. |
+| A Ready, a receipt, a sign-off, a build result or a verdict | v3 reads none of them from the forge. A pull request is not a role's Ready, and a review there is not a receipt ([page 4](4-workflows.md), workflow 3). So each open task starts in v3 at its `assign`, whatever it had in v2: to the coordinator a task that v2 claimed and that v3 has no decision for is a ready one. A task that had a tree of its own in v2 is not left to that rule: step 7 gives it back to its seat. The role makes the tree from the pushed branch. The agent finds the work as it stands, with v2's findings on the pull request, and says when it is done. Then come the `ready` build, Ready, a full review, the architect's sign-off where the owner's bar asks for it, and the gate. For a change in flight that is one more turn, build, round of review and gate. So step 1 lets the changes that are Ready land first. |
 | An open question to the owner | Read after the last turn, with v2's faces stopped (step 4), and opened in v3 before a seat is released (step 7), so v3's lander finds it on its own hub. Before the release nothing can land: v3 has no evidence for any change. |
 | What each account has left | The seat adaptors read the vendors again. |
 | A task's tree | v3 makes its own from the pushed branch, which step 3 read back. Work that step 3 pushed to a ref of its own is named on the task's issue. v2's tree stays on disk until v2 is removed. |
@@ -520,9 +629,14 @@ What v3 does not have after step 7, and what is done about each:
 ### The way back
 
 The same steps the other way. v3 stops intake and holds, every tip is read back from the
-forge, the owner's open questions are read after the last turn with v3's faces stopped,
-and v3's services stop. An answer that v3 gave needs no list: v3's forge adaptor
-recorded it on its issue.
+forge, and the owner's open questions are read after the last turn with v3's faces
+stopped. The owner unit makes a thread from a role's question, and the forge adaptor
+writes an answer on its issue. Either can be behind, and either can have set a message
+aside ([page 3](3-contracts.md)). So the questions are read only when neither has
+anything set aside (`hgl-ai status` lists that) and both have read to the end of what
+they consume. No agreed page gives a unit's place there, so the script reads it from v3's
+hub, as it reads the console's from v2's. Then an answer that v3 gave needs no list: it
+is on its issue. Then v3's services stop.
 
 v2's hub is then as it was at its stop, and that is not yet what must run. Its list lacks
 the pilot repository. Its holds cover the pilot's host and every seat. And it has kept
@@ -530,8 +644,11 @@ each delivery that waited under a hold (`crates/bridge/src/dispatch_hold.rs`). S
 a hold is cleared, in this order:
 
 - **The settings go back.** The pilot repository is put on v2's list again. Each
-  repository's webhook and the protection of its `main` go back to v2's. The shared
-  command name and the skills go back to v2.
+  repository's webhook and the protection of its `main` go back to v2's. Each
+  repository's landing is set in v2's settings as it was before it left v2: before the
+  pilot's step 2 for the pilot repository, and before the switch's step 2 for the others.
+  v2's programs that land are started with its other services. The shared command name
+  and the skills go back to v2.
 - **The recipes are activated.** v2 builds by the revision on its hub, and v2's lander
   activates a changed recipe when it lands it (`docs/build.md`). Nothing did so while v2
   was stopped. So each merge since the stop that changed a recipe file of v2's is
@@ -541,16 +658,38 @@ a hold is cleared, in this order:
   same for each recipe that was activated.
 - **What v2 kept is taken off.** A delivery for a task that landed or closed under v3,
   or for a head that has moved since, must start no turn. v2 has no command that gives
-  up one delivery. So all of them go, while v2's bridges are still stopped:
-  `hgl-ai note wait` takes what waits at a seat and prints it, and it is run for each
-  seat until it finds no more. The lists are kept on the switch's issue. v2's controller
-  then decides again from the forge, as v3's coordinator does after the switch. That
-  `note wait` takes a delivery which a bridge kept under a hold is read from its help
-  and not from a run. The pilot's step 3 runs it.
+  up one delivery. So all of them go, while v2's services are still stopped, so that
+  nothing sends a note. `hgl-ai note wait SEAT --timeout T --max N` takes what waits at a
+  seat and prints it. It does not show that a seat is empty. With no time-out it waits
+  without end at an empty inbox. And a note that a stopping bridge gave back comes again
+  only after a delay (`nak_delay`, `crates/bridge/src/lib.rs`), so a wait that found
+  nothing can have been too short. The test is the read of the pilot's step 2: no note is
+  left between the seat's acknowledged place and the end of the stream, whatever the
+  delay. So for each seat the wait is run again until that read finds none. The lists are
+  kept on the switch's issue. v2's controller then decides again from the forge, as v3's
+  coordinator does after the switch. That `note wait` takes a delivery which a bridge
+  kept under a hold is read from its help and not from a run. The pilot's step 3 runs it,
+  for an empty seat and for a note given back with a delay.
 - **The owner's questions are carried,** after that, so that an answer given now waits
-  for its seat and is not taken off. v2's gate reads the open questions of v2's own hub.
-  So each question that is open in v3 is asked again in v2 before a hold is cleared. One
-  that v2 still shows open and that v3 answered is answered in v2 with the same words.
+  for its seat and is not taken off. Each question that is open in v3 on a change that is
+  pushed is asked again in v2 before a hold is cleared, so the owner finds it in v2's
+  console. One that v2 still shows open and that v3 answered is answered in v2 with the
+  same words. Asking does not hold the change. v2's land check reads the questions of
+  v2's hub only for a repository whose settings set the owner's bar (`owner_bar`;
+  `read_question`, `crates/gh/src/land/check.rs`), and v2's example sets it for two. What
+  the check refuses in every repository, whatever its settings, is a pull request that
+  has the label `hold` (`BLOCK_LABELS`, `holds_status`, the same file). `needs-owner` is
+  refused only where the repository's settings name it. The coordinator's landing leaves
+  such a pull request alone too, by default (`auto_land_block_labels`,
+  `crates/config/src/github.rs`). So the pull request of each carried question's change
+  gets `hold`, and the label is made first in a repository that lacks it. Where the
+  change is pushed and has no pull request, one is opened from its branch for the label,
+  by the account that v2's roles open theirs with: v2's land check refuses a pull request
+  that the owner's account wrote. Each label is read back from the forge before a hold is
+  cleared, and it goes when the answer is passed on. Where nothing is pushed there is no
+  change to hold, and the question is not carried. It is written on the task's issue with
+  its options. The seat that takes the task up in v2 asks it again where it still needs
+  it, and then waits for the answer as any asker in v2 does.
 
 Then v2's holds are cleared, and v2 catches up from the forge as it does after an outage
 today. What landed under v3 is on `main`, so nothing is undone.
@@ -604,7 +743,7 @@ any unit is done.
 
 | Task | Where | Waits for |
 | --- | --- | --- |
-| hgl-ai#2421: the contracts of a story and of its acts, and a `story` example for each contract the first story names | `contracts/` | The four contract tasks |
+| hgl-ai#2421: the contracts of a story and of the fake seat's script, and a `story` example for each contract the first story names | `contracts/` | The four contract tasks |
 | hgl-ai#2422: the runner, a story played and expected on a hub | `kit/` | The kit's two tasks |
 | hgl-ai#2423: the fake seat | `units/seat-fake/` | The work hosts' contracts, the kit |
 | hgl-ai#2424: the first story and the demo repository | `units/deploy/` | The three above |
@@ -612,11 +751,11 @@ any unit is done.
 | hgl-ai#2426: v3's hub and v3 beside v2 on a host | The install unit | The install unit |
 | hgl-ai#2427: the converter of a v2 recipe | The builder unit | The contracts of the two files, and how the builder packs a unit's test programs |
 | The two files in each served repository, from the revision in force on v2's hub | Each repository, through v2 | The converter |
-| The pilot repository's steps that a tester cannot run from the artifacts (`gradle`, `documentation-fixture`), settled and proven | The pilot repository | The builder and the tester |
+| The pilot repository's five steps placed, and the two that a tester cannot run from the artifacts (`gradle`, `documentation-fixture`) settled and proven | The pilot repository | The builder and the tester |
 | The other three stories | `units/deploy/` | The first story |
 | The rules document filled from v2, and again at the switch | The rules unit | The rules unit |
 | The owner's open questions and undelivered answers carried from v2 | The owner unit | The owner unit |
 | A repository that v3 follows and does not serve | The forge adaptor, the coordinator and the lander, one task for each | Those units |
 | The role names a platform where its host cannot build the unit | roles | roles |
-| The pilot | No code | Every unit |
-| The switch and the way back, as one reviewed script: the holds, the check of every tree's tip, the forge's webhooks and protection, and what v2 kept | The install unit | The pilot |
+| The pilot's start, the switch and the way back, as one reviewed script: the holds, the whole read of what waits at a seat, v2's landings let go, the recipes compared, the check of every tree's tip, the console's place on the owner stream, the carried tasks and questions, the forge's webhooks and protection, and what v2 kept | The install unit | The install unit |
+| The pilot | No code of its own | Every unit, and that script |
