@@ -1,14 +1,14 @@
 {
   "type": "object",
   "properties": {
-    "body": {
+    "text": {
       "type": "string",
       "minLength": 1,
-      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+      "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     }
   },
   "required": [
-    "body"
+    "text"
   ],
   "description": "evt.roles.done: a role finished its part of a task with no Ready. From v2's `done` note (body)."
 }

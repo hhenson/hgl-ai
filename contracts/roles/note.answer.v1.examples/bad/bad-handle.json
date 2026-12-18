@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "note-0024-7c1e",
+    "id": "note-0025-7c1e",
     "kind": "note.answer",
     "v": 1,
     "time": "20261218T163400Z",
@@ -12,7 +12,7 @@
     "to": "seat-a"
   },
   "body": {
-    "body": "x",
+    "text": "x",
     "by": " lead space"
   }
 }

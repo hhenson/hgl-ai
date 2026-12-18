@@ -2,56 +2,67 @@
   "type": "object",
   "properties": {
     "id": {
+      "description": "The run.",
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "The build that was tested (Summary.id)."
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
-    "run": {
+    "build": {
+      "description": "v2 `VerdictValue.id`, renamed because `id` names the run: the build whose artifacts were tested.",
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "Added (card): the test run."
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
     "repo": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-      "description": "A repository key."
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
     },
     "head": {
       "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "A full commit."
-    },
-    "host": {
-      "type": "string",
-      "minLength": 1
+      "pattern": "^[0-9a-f]{40}$"
     },
     "platform": {
+      "description": "v2 `Platform`: the operating system. With `arch` it is the card's platform.",
       "enum": [
         "linux",
         "macos",
         "windows"
       ]
     },
-    "status": {
-      "enum": [
-        "queued",
-        "paused",
-        "running",
-        "pass",
-        "fail",
-        "not-run",
-        "stopped"
-      ],
-      "description": "v2 BuildStatus."
+    "arch": {
+      "description": "Added (card: a platform is an operating system and a processor): v2 `BuilderRecord.arch`, `std::env::consts::ARCH` (`x86_64`, `aarch64`).",
+      "type": "string",
+      "pattern": "^[a-z0-9_]+$"
+    },
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9_-]{1,24}$"
+    },
+    "started_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "ended_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "wall_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "main": {
+      "description": "v2 `VerdictValue.main`: the `main` the build tested was merged onto.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
     },
     "steps": {
+      "description": "The rows of the test steps (v2 `StepSummary`).",
       "type": "array",
       "items": {
+        "description": "v2 `StepSummary`: one step, as its last attempt ended.",
         "type": "object",
         "properties": {
           "name": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
           },
           "status": {
             "enum": [
@@ -63,64 +74,12 @@
               "stopped"
             ]
           },
-          "index": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "exit": {
-            "type": "integer"
-          },
-          "wall_ms": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "cpu_ms": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "peak_bytes": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "cap_bytes": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "log_bytes": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "errors": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "warnings": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "limit": {
-            "enum": [
-              "memory",
-              "time"
-            ]
-          },
-          "reason": {
-            "type": "string"
-          },
-          "flaky": {
-            "type": "boolean"
-          },
-          "artifacts": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
           "time_limit_secs": {
             "type": "integer",
             "minimum": 0
           },
           "first_attempt": {
+            "description": "v2 `FailedAttempt`: the failed execution before a retry. Its log is `STEP@first`.",
             "type": "object",
             "properties": {
               "exit": {
@@ -158,7 +117,27 @@
                 }
               }
             },
-            "description": "v2 FailedAttempt."
+            "required": [
+              "wall_ms",
+              "log_bytes",
+              "errors",
+              "warnings",
+              "artifacts"
+            ]
+          },
+          "flaky": {
+            "type": "boolean"
+          },
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "exit": {
+            "type": "integer"
+          },
+          "wall_ms": {
+            "type": "integer",
+            "minimum": 0
           },
           "start_offset_ms": {
             "type": "integer",
@@ -176,6 +155,18 @@
             "type": "integer",
             "minimum": 0
           },
+          "cpu_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "peak_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cap_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
           "cache": {
             "enum": [
               "hit",
@@ -184,10 +175,12 @@
             ]
           },
           "cxx_cache": {
+            "description": "v2 `CxxStats`.",
             "type": "object",
             "properties": {
               "seed": {
-                "type": "string"
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$"
               },
               "hits": {
                 "type": "integer",
@@ -202,10 +195,47 @@
                 "minimum": 0
               },
               "breakdown": {
-                "type": "object"
+                "type": "object",
+                "properties": {
+                  "explicit_pch": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "implicit_pch": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "other_bypass": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "ccache": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "explicit_pch",
+                  "implicit_pch",
+                  "other_bypass",
+                  "ccache"
+                ]
               }
             },
-            "description": "v2 CxxStats."
+            "required": [
+              "hits",
+              "misses",
+              "uncacheable"
+            ]
+          },
+          "limit": {
+            "enum": [
+              "memory",
+              "time"
+            ]
+          },
+          "reason": {
+            "type": "string"
           },
           "selection": {
             "enum": [
@@ -234,16 +264,35 @@
           },
           "log": {
             "type": "string"
+          },
+          "log_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "errors": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "artifacts": {
+            "description": "Files the step left, relative to the run's `artifacts/<step>/` ([file.builder.artifact.v1](../builder/file.builder.artifact.v1.schema.json)).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         },
         "required": [
           "name",
           "status"
-        ],
-        "description": "v2 StepSummary."
+        ]
       }
     },
     "tests": {
+      "description": "v2 `Tests`.",
       "type": "object",
       "properties": {
         "passed": {
@@ -261,15 +310,15 @@
         "failures": {
           "type": "array",
           "items": {
+            "description": "v2 `TestFailure`.",
             "type": "object",
             "properties": {
               "step": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
               },
               "name": {
-                "type": "string",
-                "minLength": 1
+                "type": "string"
               },
               "message": {
                 "type": "string"
@@ -292,8 +341,7 @@
               "message",
               "start",
               "end"
-            ],
-            "description": "v2 TestFailure."
+            ]
           }
         }
       },
@@ -301,15 +349,51 @@
         "passed",
         "failed",
         "skipped"
+      ]
+    },
+    "reused": {
+      "description": "v2 `Reused`: the build (or run) whose work this result states. The card's \"names the build whose work it states\". Absent where it did the work itself.",
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,24}$"
+        },
+        "how": {
+          "enum": [
+            "attached",
+            "pass"
+          ]
+        }
+      },
+      "required": [
+        "from",
+        "host",
+        "how"
+      ]
+    },
+    "status": {
+      "enum": [
+        "queued",
+        "paused",
+        "running",
+        "pass",
+        "fail",
+        "not-run",
+        "stopped"
       ],
-      "description": "v2 Tests."
+      "description": "v2 BuildStatus, whole: a summary may end in any of them."
     }
   },
   "required": [
     "id",
-    "run",
+    "build",
     "status",
     "tests"
   ],
-  "description": "note.test: the tester's: the summary of a test run the seat asked for, or that followed a build it asked for. From the tests part of v2 Summary (Tests, TestFailure, and the steps that ran them): v2 has no kind `test`. `run` is added: the tester's run."
+  "description": "note.test: the tester's: the summary of a test run the seat asked for, or that followed a build it asked for. From the tests part of v2 Summary (Tests, TestFailure, StepSummary of the steps that ran them, status): v2 has no kind `test`. `id` is the run and `build` the build tested, as #2387's evt.tester.verdict has them (v2 VerdictValue); its fields and patterns are #2387's, one definition, and whichever of #2386 and #2387 lands second takes the other's by $ref. env.about.ask names the request. Added: `build`, `main`, `arch`."
 }

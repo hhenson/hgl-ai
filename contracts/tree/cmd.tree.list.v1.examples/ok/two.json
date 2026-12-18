@@ -18,7 +18,9 @@
       "branch": "q12-fix",
       "created_at": "20261218T163300Z",
       "size_bytes": 912000000,
-      "age_secs": 3600
+      "age_secs": 3600,
+      "kind": "task",
+      "user": "seat-a"
     },
     {
       "host": "host-a",
@@ -32,7 +34,9 @@
       "branch": null,
       "created_at": "20261218T163300Z",
       "age_secs": null,
-      "stale": "closed"
+      "stale": "closed",
+      "kind": "copy",
+      "purpose": "review"
     }
   ]
 }

@@ -1,10 +1,10 @@
 {
   "type": "object",
   "properties": {
-    "body": {
+    "text": {
       "type": "string",
       "minLength": 1,
-      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+      "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     },
     "class": {
       "enum": [
@@ -28,7 +28,7 @@
     }
   },
   "required": [
-    "body"
+    "text"
   ],
-  "description": "note.assign: the coordinator's: a task for a seat. From v2 kind `assign`. Body of a v2 Note (crates/proto/src/note.rs), less the envelope: created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about."
+  "description": "note.assign: the coordinator's: a task for a seat. From v2 kind `assign`. Body of a v2 Note (crates/proto/src/note.rs), less the envelope: created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about; Note.body is `text`. Left out: kind (the envelope's kind), id and v (the envelope's)."
 }

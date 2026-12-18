@@ -15,7 +15,8 @@
     },
     {
       "line": "limit",
-      "quota": true
+      "quota": true,
+      "resets": "20261218T190000Z"
     },
     {
       "line": "result",

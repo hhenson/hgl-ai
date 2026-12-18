@@ -13,7 +13,7 @@
     "to": "seat-a"
   },
   "body": {
-    "body": "x",
+    "text": "x",
     "sendback_class": "precheck",
     "class": "nonsense"
   }

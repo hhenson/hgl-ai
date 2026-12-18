@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "note-0020-7c1e",
+    "id": "note-0021-7c1e",
     "kind": "note.debug",
     "v": 1,
     "time": "20261218T163400Z",
@@ -12,7 +12,7 @@
     "to": "seat-dbg"
   },
   "body": {
-    "body": "x",
+    "text": "x",
     "asker": "seat-a",
     "ask": "evt-0021-7c1e"
   }

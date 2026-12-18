@@ -14,15 +14,22 @@
         "seat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-          "description": "The tree's one user (v2 Trees::create's seat)."
+          "description": "v2 Trees::create's seat: the user, where it is a seat."
+        },
+        "user": {
+          "enum": [
+            "seat",
+            "builder"
+          ],
+          "description": "Added (card): the tree's one user: the seat (its turns and the builds it asked for), or the builder, on a host where no seat has the task. Absent: the seat."
         },
         "task": {
           "type": "object",
           "properties": {
             "repo": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-              "description": "A repository key."
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
             },
             "issue": {
               "type": "integer",
@@ -108,11 +115,32 @@
         }
       },
       "required": [
-        "seat",
         "task",
         "create"
       ],
-      "description": "What to make: v2 Trees::create(seat, task, what)."
+      "description": "What to make: v2 Trees::create(seat, task, what); `user` is added.",
+      "oneOf": [
+        {
+          "properties": {
+            "user": {
+              "const": "builder"
+            }
+          },
+          "required": [
+            "user"
+          ]
+        },
+        {
+          "properties": {
+            "user": {
+              "const": "seat"
+            }
+          },
+          "required": [
+            "seat"
+          ]
+        }
+      ]
     },
     "exit": {
       "type": "integer",
@@ -124,7 +152,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.make: `hgl-ai tree make --request FILE --json`: take the task's tree for one user, making it where there is none; an existing implementor tree is kept. From v2 Trees::create (crates/tree/src/lib.rs), a library call today. Refused (code `in-use`) while another user has it.",
+  "description": "cmd.tree.make: `hgl-ai tree make --request FILE --json`: take the task's tree for one user (a seat, or the builder), making it where there is none; an existing implementor tree is kept. From v2 Trees::create (crates/tree/src/lib.rs), a library call today. Refused (code `in-use`) while another user has it.",
   "oneOf": [
     {
       "properties": {
@@ -155,8 +183,8 @@
                 },
                 "repo": {
                   "type": "string",
-                  "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-                  "description": "A repository key."
+                  "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                  "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
                 },
                 "issue": {
                   "type": "integer",
@@ -323,7 +351,7 @@
                 "start",
                 "created_at"
               ],
-              "description": "v2 TaskFile, task.json (crates/proto/src/task_tree.rs)."
+              "description": "v2 TaskFile, task.json (crates/proto/src/task_tree.rs). Left out: none."
             },
             "reused": {
               "type": "boolean",
@@ -370,8 +398,8 @@
             },
             "id": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "An id: one item, never a second."
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
             }
           },
           "required": [

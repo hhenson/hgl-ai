@@ -2,55 +2,63 @@
   "type": "object",
   "properties": {
     "v": {
+      "description": "v2 `Summary.v` (`BUILD_VERSION`).",
       "const": 1
     },
     "id": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "The build."
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
     "repo": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-      "description": "A repository key."
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
     },
     "head": {
+      "description": "What was built: a gate's head, the commit of `main` of a release or an artifact, a `ready` build's pushed head; for a build of a role's tree as it stood (`worktree`), the commit that **tree** recorded of it.",
       "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "A full commit."
+      "pattern": "^[0-9a-f]{40}$"
     },
     "source_head": {
+      "description": "A `worktree` build: the commit the tree stood at.",
       "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "A full commit."
+      "pattern": "^[0-9a-f]{40}$"
     },
     "checkout_sha": {
       "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "A full commit."
+      "pattern": "^[0-9a-f]{40}$"
     },
     "tree": {
-      "type": "string"
+      "description": "v2: the root tree of the prepared checkout.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
     },
     "base": {
-      "type": "string",
-      "minLength": 1
+      "type": "string"
     },
     "base_sha": {
+      "description": "The commit of `main` that `head` was merged onto: the card's \"the `main` it was merged onto\".",
       "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "A full commit."
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "dirty": {
+      "type": "boolean"
     },
     "host": {
       "type": "string",
-      "minLength": 1
+      "pattern": "^[a-z0-9_-]{1,24}$"
     },
     "platform": {
+      "description": "v2 `Platform`: the operating system. With `arch` it is the card's platform.",
       "enum": [
         "linux",
         "macos",
         "windows"
       ]
+    },
+    "arch": {
+      "description": "Added (card: a platform is an operating system and a processor): v2 `BuilderRecord.arch`, `std::env::consts::ARCH` (`x86_64`, `aarch64`).",
+      "type": "string",
+      "pattern": "^[a-z0-9_]+$"
     },
     "executor": {
       "enum": [
@@ -60,7 +68,7 @@
     },
     "proxy": {
       "type": "string",
-      "minLength": 1
+      "pattern": "^[a-z0-9_-]{1,24}$"
     },
     "requester": {
       "type": "string",
@@ -70,46 +78,85 @@
       "type": "integer",
       "minimum": 1
     },
-    "status": {
-      "enum": [
-        "queued",
-        "paused",
-        "running",
-        "pass",
-        "fail",
-        "not-run",
-        "stopped"
-      ],
-      "description": "v2 BuildStatus."
+    "builder_job": {
+      "type": "boolean"
     },
-    "reason": {
-      "type": "string"
+    "slot": {
+      "enum": [
+        "warm",
+        "cold"
+      ]
+    },
+    "worktree": {
+      "description": "A build of a role's tree as it stood. It counts for no change.",
+      "type": "boolean"
+    },
+    "reused": {
+      "description": "v2 `Reused`: the build (or run) whose work this result states. The card's \"names the build whose work it states\". Absent where it did the work itself.",
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,24}$"
+        },
+        "how": {
+          "enum": [
+            "attached",
+            "pass"
+          ]
+        }
+      },
+      "required": [
+        "from",
+        "host",
+        "how"
+      ]
+    },
+    "reoffered_from": {
+      "type": "string",
+      "pattern": "^[a-z0-9_-]{1,24}$"
+    },
+    "queued_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "queue_position": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "recipe_rev": {
+      "type": "integer",
+      "minimum": 0
     },
     "started_at": {
       "type": "string",
-      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-      "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
     },
     "ended_at": {
       "type": "string",
-      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-      "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
     },
     "wall_ms": {
       "type": "integer",
       "minimum": 0
     },
     "log_dir": {
+      "description": "On `host`. Logs are read by `req.*.log`, not by path.",
       "type": "string"
     },
     "steps": {
       "type": "array",
       "items": {
+        "description": "v2 `StepSummary`: one step, as its last attempt ended.",
         "type": "object",
         "properties": {
           "name": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
           },
           "status": {
             "enum": [
@@ -121,64 +168,12 @@
               "stopped"
             ]
           },
-          "index": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "exit": {
-            "type": "integer"
-          },
-          "wall_ms": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "cpu_ms": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "peak_bytes": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "cap_bytes": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "log_bytes": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "errors": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "warnings": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "limit": {
-            "enum": [
-              "memory",
-              "time"
-            ]
-          },
-          "reason": {
-            "type": "string"
-          },
-          "flaky": {
-            "type": "boolean"
-          },
-          "artifacts": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
           "time_limit_secs": {
             "type": "integer",
             "minimum": 0
           },
           "first_attempt": {
+            "description": "v2 `FailedAttempt`: the failed execution before a retry. Its log is `STEP@first`.",
             "type": "object",
             "properties": {
               "exit": {
@@ -216,7 +211,27 @@
                 }
               }
             },
-            "description": "v2 FailedAttempt."
+            "required": [
+              "wall_ms",
+              "log_bytes",
+              "errors",
+              "warnings",
+              "artifacts"
+            ]
+          },
+          "flaky": {
+            "type": "boolean"
+          },
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "exit": {
+            "type": "integer"
+          },
+          "wall_ms": {
+            "type": "integer",
+            "minimum": 0
           },
           "start_offset_ms": {
             "type": "integer",
@@ -234,6 +249,18 @@
             "type": "integer",
             "minimum": 0
           },
+          "cpu_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "peak_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cap_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
           "cache": {
             "enum": [
               "hit",
@@ -242,10 +269,12 @@
             ]
           },
           "cxx_cache": {
+            "description": "v2 `CxxStats`.",
             "type": "object",
             "properties": {
               "seed": {
-                "type": "string"
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$"
               },
               "hits": {
                 "type": "integer",
@@ -260,10 +289,47 @@
                 "minimum": 0
               },
               "breakdown": {
-                "type": "object"
+                "type": "object",
+                "properties": {
+                  "explicit_pch": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "implicit_pch": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "other_bypass": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "ccache": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "explicit_pch",
+                  "implicit_pch",
+                  "other_bypass",
+                  "ccache"
+                ]
               }
             },
-            "description": "v2 CxxStats."
+            "required": [
+              "hits",
+              "misses",
+              "uncacheable"
+            ]
+          },
+          "limit": {
+            "enum": [
+              "memory",
+              "time"
+            ]
+          },
+          "reason": {
+            "type": "string"
           },
           "selection": {
             "enum": [
@@ -292,38 +358,46 @@
           },
           "log": {
             "type": "string"
+          },
+          "log_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "errors": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "artifacts": {
+            "description": "Files the step left, relative to the run's `artifacts/<step>/` ([file.builder.artifact.v1](../builder/file.builder.artifact.v1.schema.json)).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         },
         "required": [
           "name",
           "status"
-        ],
-        "description": "v2 StepSummary."
+        ]
       }
     },
-    "errors_total": {
+    "total_steps": {
       "type": "integer",
       "minimum": 0
     },
     "errors": {
       "type": "array",
       "items": {
+        "description": "v2 `Diag`. `start` and `end` are byte offsets in the step's log.",
         "type": "object",
         "properties": {
           "step": {
             "type": "string",
-            "minLength": 1
-          },
-          "message": {
-            "type": "string"
-          },
-          "start": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "end": {
-            "type": "integer",
-            "minimum": 0
+            "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
           },
           "file": {
             "type": "string"
@@ -339,12 +413,23 @@
           "code": {
             "type": "string"
           },
-          "source": {
+          "message": {
             "type": "string"
           },
           "count": {
             "type": "integer",
+            "minimum": 1
+          },
+          "start": {
+            "type": "integer",
             "minimum": 0
+          },
+          "end": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "source": {
+            "type": "string"
           }
         },
         "required": [
@@ -352,23 +437,49 @@
           "message",
           "start",
           "end"
-        ],
-        "description": "v2 Diag."
+        ]
       }
+    },
+    "errors_total": {
+      "type": "integer",
+      "minimum": 0
     },
     "warnings_total": {
       "type": "integer",
       "minimum": 0
     },
     "warnings": {
+      "description": "v2 `warnings`: warnings counted by kind. A map.",
       "type": "object",
       "additionalProperties": {
         "type": "integer",
         "minimum": 0
-      },
-      "description": "Warning name to count."
+      }
+    },
+    "status": {
+      "enum": [
+        "queued",
+        "paused",
+        "running",
+        "pass",
+        "fail",
+        "not-run",
+        "stopped"
+      ],
+      "description": "v2 BuildStatus, whole: a summary may end in any of them."
+    },
+    "reason": {
+      "type": "string",
+      "description": "v2 Summary.reason."
+    },
+    "not_run_cause": {
+      "enum": [
+        "invalid-request"
+      ],
+      "description": "v2 NotRunCause."
     },
     "tests": {
+      "description": "v2 `Tests`.",
       "type": "object",
       "properties": {
         "passed": {
@@ -386,15 +497,15 @@
         "failures": {
           "type": "array",
           "items": {
+            "description": "v2 `TestFailure`.",
             "type": "object",
             "properties": {
               "step": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
               },
               "name": {
-                "type": "string",
-                "minLength": 1
+                "type": "string"
               },
               "message": {
                 "type": "string"
@@ -417,8 +528,7 @@
               "message",
               "start",
               "end"
-            ],
-            "description": "v2 TestFailure."
+            ]
           }
         }
       },
@@ -426,72 +536,6 @@
         "passed",
         "failed",
         "skipped"
-      ],
-      "description": "v2 Tests."
-    },
-    "recipe_rev": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "total_steps": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "dirty": {
-      "type": "boolean"
-    },
-    "worktree": {
-      "type": "boolean"
-    },
-    "builder_job": {
-      "type": "boolean"
-    },
-    "slot": {
-      "enum": [
-        "warm",
-        "cold"
-      ]
-    },
-    "reused": {
-      "type": "object",
-      "properties": {
-        "from": {
-          "type": "string",
-          "minLength": 1
-        },
-        "host": {
-          "type": "string",
-          "minLength": 1
-        },
-        "how": {
-          "enum": [
-            "attached",
-            "pass"
-          ]
-        }
-      },
-      "required": [
-        "from",
-        "host",
-        "how"
-      ],
-      "description": "v2 Reused: the work came from another build."
-    },
-    "reoffered_from": {
-      "type": "string",
-      "minLength": 1
-    },
-    "queued_ms": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "queue_position": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "not_run_cause": {
-      "enum": [
-        "invalid-request"
       ]
     }
   },
@@ -507,5 +551,5 @@
     "log_dir",
     "steps"
   ],
-  "description": "note.build: the builder's: the summary of a build the seat asked for. From v2 Summary as receipt_body writes it (crates/build-client/src/store.rs, crates/proto/src/build.rs): in v2 the summary comes back as a `receipt` note from `builder-<label>`. The request is req.builder.run (#2387)."
+  "description": "note.build: the builder's: the summary of a build the seat asked for. From v2 Summary as receipt_body writes it (crates/build-client/src/store.rs, crates/proto/src/build.rs): in v2 the summary comes back as a `receipt` note from `builder-<label>`. The request is req.builder.run (#2387); env.about.ask names it, and `id` stays the build's. Its fields and patterns are those of #2387's evt.builder.built, which is the same Summary: one definition, and whichever of #2386 and #2387 lands second takes the other's by $ref. Left out: none of Summary. Added: `arch` (#2387, card)."
 }

@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "note-0026-7c1e",
+    "id": "note-0027-7c1e",
     "kind": "note.said",
     "v": 1,
     "time": "20261218T163400Z",
@@ -12,6 +12,6 @@
     "to": "seat-ctl"
   },
   "body": {
-    "body": ""
+    "text": ""
   }
 }

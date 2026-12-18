@@ -10,8 +10,8 @@
     },
     "repo": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-      "description": "A repository key."
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+      "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
     },
     "pr": {
       "type": "integer",
@@ -168,7 +168,7 @@
       "description": "v2 ReviewCheckout: the checkout the review ran in."
     }
   },
-  "description": "evt.roles.receipt: a reviewer's receipt (PROTO-19), one head, or a batch. From v2 ReviewReceipt or BatchReviewReceipt (crates/proto/src/records.rs) with the note's receipt_identity, receipt_effort and receipt_checkout.",
+  "description": "evt.roles.receipt: a reviewer's receipt (PROTO-19), one head, or a batch. From v2 ReviewReceipt or BatchReviewReceipt (crates/proto/src/records.rs) with the note's receipt_identity, receipt_effort and receipt_checkout. Left out: none of ReviewReceipt. The receipt of docs/protocol.md is the `protocol-md` example. `approved`: v2's note of that kind is the controller's verdict; here the verdict `clean` of a receipt is a reviewer's, as its sender (env.seat, env.role) says, and the architect's is evt.roles.signoff.",
   "oneOf": [
     {
       "required": [

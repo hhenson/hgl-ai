@@ -23,7 +23,7 @@
       },
       "body": {
         "of": "debug",
-        "body": "the clear is read late"
+        "text": "the clear is read late"
       }
     },
     "family": "claude",

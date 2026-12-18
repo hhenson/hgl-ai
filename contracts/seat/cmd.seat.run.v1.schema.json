@@ -61,21 +61,25 @@
             "type": "integer",
             "minimum": 0
           },
+          "refused": {
+            "type": "boolean",
+            "description": "Added (card): the vendor refused the run, told apart from a spent allowance (quota) and a crash (ended)."
+          },
+          "resets": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "Added (card): when the spent allowance or the rate limit resets, where the vendor says."
+          },
           "ended": {
             "type": "object",
             "properties": {
               "kind": {
                 "enum": [
                   "exited",
-                  "timed-out",
-                  "memory-cap",
-                  "stopped",
-                  "controller-ended",
-                  "shutdown-killed",
                   "spawn-failed",
                   "cannot-start"
                 ],
-                "description": "v2 Ended, by variant: exited by itself; the time or memory cap; stopped as its task ended; ended after the controller's answer; killed at shutdown; not started (a retry may start it); cannot start (a retry fails the same way)."
+                "description": "v2 Ended, by variant: exited by itself; not started (a retry may start it); cannot start (a retry fails the same way)."
               },
               "status": {
                 "type": "integer",
@@ -84,19 +88,44 @@
               "why": {
                 "type": "string",
                 "minLength": 1,
-                "description": "controller-ended, spawn-failed, cannot-start: the reason."
+                "description": "spawn-failed, cannot-start: the reason."
               }
             },
             "required": [
               "kind"
             ],
-            "description": "v2 Ended (crates/seats/src/proc.rs), as {kind, status | why}."
+            "description": "v2 Ended (crates/seats/src/proc.rs), as {kind, status | why}. Left out: TimedOut, MemoryCap, Stopped, ControllerEnded and ShutdownKilled, which the adaptor cannot see: cap, the bridge and roles end the run from outside, and roles writes that ending (evt.bridge.turn ending).",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "exited"
+                  }
+                },
+                "required": [
+                  "status"
+                ]
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "spawn-failed",
+                      "cannot-start"
+                    ]
+                  }
+                },
+                "required": [
+                  "why"
+                ]
+              }
+            ]
           }
         },
         "required": [
           "line"
         ],
-        "description": "One line on stdout, one JSON object. The fields are v2 Parsed's and Ended's.",
+        "description": "One line on stdout, one JSON object. The fields are v2 Parsed's (crates/seats/src/adapter.rs), under their names, and Ended's; `refused` and `resets` are added. Left out of Parsed: none.",
         "oneOf": [
           {
             "properties": {

@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "note-0013-7c1e",
+    "id": "note-0014-7c1e",
     "kind": "note.landed",
     "v": 1,
     "time": "20261218T163400Z",
@@ -14,6 +14,7 @@
     "to": "seat-a"
   },
   "body": {
-    "body": "[claude] Landed on demo main: #40 at cccccccc (drain answer). Closes #12. Heads are in state/main.\n"
+    "text": "[claude] Landed on demo main: #40 at cccccccc (drain answer). Closes #12. Heads are in state/main.\n",
+    "base": "cccccccc"
   }
 }

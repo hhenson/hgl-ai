@@ -50,8 +50,8 @@
                 "properties": {
                   "repo": {
                     "type": "string",
-                    "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-                    "description": "A repository key."
+                    "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                    "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
                   },
                   "issue": {
                     "type": "integer",
@@ -174,6 +174,28 @@
                   "closed",
                   "old, closed"
                 ]
+              },
+              "kind": {
+                "enum": [
+                  "task",
+                  "copy",
+                  "main"
+                ],
+                "description": "Added (card): the task's tree, a copy of it, or a repository's tree for builds of main. v2 tells only `review` apart."
+              },
+              "purpose": {
+                "enum": [
+                  "review",
+                  "debug",
+                  "test",
+                  "gate"
+                ],
+                "description": "Added (card): a copy's purpose."
+              },
+              "user": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                "description": "Added (card): who has the tree now, a seat or `builder`; absent where none has it."
               }
             },
             "required": [
@@ -185,7 +207,7 @@
               "branch",
               "created_at"
             ],
-            "description": "v2 TreeRecord (crates/proto/src/records.rs), with list's age_secs and stale."
+            "description": "v2 TreeRecord (crates/proto/src/records.rs), with list's age_secs and stale. Left out of TreeRecord: none. Added: kind, purpose, user (card)."
           }
         }
       },
@@ -214,8 +236,8 @@
             },
             "id": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "An id: one item, never a second."
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
             }
           },
           "required": [

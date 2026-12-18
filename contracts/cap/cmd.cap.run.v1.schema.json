@@ -95,7 +95,7 @@
         "required": [
           "cap"
         ],
-        "description": "One line on stderr, one JSON object.",
+        "description": "One line on stderr, one JSON object. A `result` line is v2 CapOutcome (crates/cap/src/lib.rs), every field under its name; left out of it: none. Added: `cap`, `text` (v2's printed line), `mem_bytes` (CapSpec), and the soft line's `limit` and `soft`.",
         "oneOf": [
           {
             "properties": {
@@ -136,7 +136,7 @@
     "exit",
     "lines"
   ],
-  "description": "cmd.cap.run: `hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit] [--soft SIZE] [--soft-time DUR] -- CMD...` (v2 Args, crates/hgl-ai/src/cmd/cap.rs; the two soft flags are new). SIZE is a number and a unit (B, K, M, G, T, P, powers of 1024); DUR is an integer and s, m, h or d. One `soft` line each time a soft limit passes, and the run goes on; one `result` line with v2 CapOutcome: the limit hit and the peak. Exit, as v2 final_status: the memory limit gives the command's 137 or 143, else 137; the time limit or a stop gives 137 where KILL was needed, else 143; otherwise the command's own status. 127: the command was not found; 126: it could not be started.",
+  "description": "cmd.cap.run: `hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit] [--profile NAME] [--soft SIZE] [--soft-time DUR] -- CMD...` (v2 Args, crates/hgl-ai/src/cmd/cap.rs). Added: the two soft flags (card) and `--profile NAME`, the sandbox profile the command runs in (#2404). SIZE is a number and a unit (B, K, M, G, T, P, powers of 1024); DUR is an integer and s, m, h or d. One `soft` line each time a soft limit passes, and the run goes on; one `result` line with v2 CapOutcome: the limit hit and the peak. Exit, as v2 final_status: the memory limit gives the command's 137 or 143, else 137; the time limit or a stop gives 137 where KILL was needed, else 143; otherwise the command's own status. 127: the command was not found; 126: it could not be started.",
   "oneOf": [
     {
       "properties": {

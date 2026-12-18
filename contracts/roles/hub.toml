@@ -1,9 +1,3 @@
 # roles is a command and holds no hub identity (page 3, "What holds for every contract" 4).
+# evt.roles.> and a role's notes are published by the bridges: contracts/bridge/hub.toml.
 unit = "roles"
-identity = "none"
-
-# Exceptions: evt.roles.> is published by the bridges and by nothing else; a role's notes
-# (`report`) go out through its bridge in the same way.
-[exceptions]
-"evt.roles.>" = ["bridge.<host>"]
-"note.>" = ["bridge.<host>"]

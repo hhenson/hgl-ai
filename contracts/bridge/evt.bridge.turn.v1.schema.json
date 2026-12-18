@@ -33,9 +33,10 @@
         "reviewer",
         "debugger",
         "test-writer",
-        "pin-updater"
+        "pin-updater",
+        "screen"
       ],
-      "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2)."
+      "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408)."
     },
     "runtime": {
       "enum": [
@@ -70,8 +71,8 @@
         },
         "repo": {
           "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-          "description": "A repository key."
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+          "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
         },
         "issue": {
           "type": "integer",
@@ -166,8 +167,8 @@
           },
           "repo": {
             "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-            "description": "A repository key."
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+            "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
           },
           "issue": {
             "type": "integer",
@@ -226,8 +227,8 @@
           },
           "repo": {
             "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-            "description": "A repository key."
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+            "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
           },
           "issue": {
             "type": "integer",
@@ -349,7 +350,7 @@
     },
     "override": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
       "description": "Added (card): a turn that the bridge's `ready` override started."
     },
     "ending": {
@@ -475,7 +476,7 @@
     "seat",
     "started_at"
   ],
-  "description": "evt.bridge.turn: a turn started, ended or failed, with its note and its ending. From v2 TurnRecord (crates/proto/src/turns.rs) and the `failed` Event: ending, note, progress, retry (crates/proto/src/events.rs).",
+  "description": "evt.bridge.turn: a turn started, ended or failed, with its note and its ending. From v2 TurnRecord (crates/proto/src/turns.rs) and the `failed` Event: ending, note, progress, retry (crates/proto/src/events.rs). Left out of TurnRecord: v (the envelope's). Added: phase and override (card); ending, note, progress and retry (v2 Event).",
   "oneOf": [
     {
       "properties": {

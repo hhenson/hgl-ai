@@ -56,8 +56,8 @@
             },
             "repo": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-              "description": "A repository key."
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
             },
             "issue": {
               "type": "integer",
@@ -90,8 +90,8 @@
           "properties": {
             "repo": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-              "description": "A repository key."
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
             },
             "pr": {
               "type": "integer",
@@ -134,8 +134,8 @@
             },
             "repo": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-              "description": "A repository key."
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
             }
           },
           "required": [
@@ -148,13 +148,13 @@
           "properties": {
             "repo": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-              "description": "A repository key."
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
             },
             "source_repo": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-              "description": "A repository key."
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
             },
             "pr": {
               "type": "integer",

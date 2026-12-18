@@ -1,10 +1,10 @@
 {
   "type": "object",
   "properties": {
-    "body": {
+    "text": {
       "type": "string",
       "minLength": 1,
-      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+      "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     },
     "ready_authors": {
       "type": "object",
@@ -14,8 +14,8 @@
           "properties": {
             "repo": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-              "description": "A repository key."
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
             },
             "issue": {
               "type": "integer",
@@ -45,12 +45,12 @@
     },
     "override": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
       "description": "Added (card, roles Way out): `hgl-ai bridge override ready`, the request. The tester's pass was set aside, and nothing states it."
     }
   },
   "required": [
-    "body"
+    "text"
   ],
   "description": "evt.roles.ready: the role's Ready at one pushed head (env.about.head). From v2's `ready` note (crates/proto/src/note.rs Note: body, ready_authors) and Event kind `ready`."
 }

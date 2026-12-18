@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "note-0017-7c1e",
+    "id": "note-0018-7c1e",
     "kind": "note.pin",
     "v": 1,
     "time": "20261218T163400Z",
@@ -11,6 +11,6 @@
     "to": "seat-pin"
   },
   "body": {
-    "body": "x"
+    "text": "x"
   }
 }

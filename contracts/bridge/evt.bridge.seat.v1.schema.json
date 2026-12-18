@@ -24,9 +24,10 @@
         "reviewer",
         "debugger",
         "test-writer",
-        "pin-updater"
+        "pin-updater",
+        "screen"
       ],
-      "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2)."
+      "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408)."
     },
     "runtime": {
       "enum": [
@@ -72,8 +73,8 @@
           "properties": {
             "repo": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-              "description": "A repository key."
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
             },
             "issue": {
               "type": "integer",
@@ -174,7 +175,7 @@
         "off",
         "held"
       ],
-      "description": "Added (card). v2 reads it from turn, held and activity."
+      "description": "Added (card). v2 reads it from turn, held and activity. limited: the seat's account is spent; when it resets is the account's fact (evt.bridge.account, UsageRecord resets_at), not this event's, so the event gives no time."
     }
   },
   "required": [
@@ -186,7 +187,7 @@
     "model",
     "state"
   ],
-  "description": "evt.bridge.seat: one seat's state on its host. From v2 SeatRecord, SeatTurn, SeatHeld and SeatActivity (crates/proto/src/records.rs), the seat rows of the host record.",
+  "description": "evt.bridge.seat: one seat's state on its host. From v2 SeatRecord, SeatTurn, SeatHeld and SeatActivity (crates/proto/src/records.rs), the seat rows of the host record. Left out of SeatRecord and SeatTurn: none. Added: host, state, held.rules.",
   "oneOf": [
     {
       "properties": {

@@ -9,23 +9,23 @@
     },
     "build": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "A build of the builder."
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+      "description": "A build of the builder (v2 check_build_id)."
     },
     "run": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "A test run of the tester."
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+      "description": "A test run of the tester (v2 check_build_id, as #2387 has it)."
     },
-    "body": {
+    "text": {
       "type": "string",
       "minLength": 1,
-      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+      "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     }
   },
   "required": [
     "ask",
-    "body"
+    "text"
   ],
   "description": "evt.roles.asked: a role asks for a debug of one build or test run, or for tests of one build. It names no seat. No v2 source.",
   "oneOf": [

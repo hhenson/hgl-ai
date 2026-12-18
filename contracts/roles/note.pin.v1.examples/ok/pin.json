@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "note-0016-7c1e",
+    "id": "note-0017-7c1e",
     "kind": "note.pin",
     "v": 1,
     "time": "20261218T163400Z",
@@ -11,7 +11,7 @@
     "to": "seat-pin"
   },
   "body": {
-    "body": "[coord] Pin demo at 0e9d8c7b in app.\n",
+    "text": "[coord] Pin demo at 0e9d8c7b in app.\n",
     "want": [
       {
         "path": "vendor/demo",

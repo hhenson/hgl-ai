@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "evt-0032-7c1e",
+    "id": "evt-0037-7c1e",
     "kind": "evt.roles.asked",
     "v": 1,
     "time": "20261218T163400Z",
@@ -14,6 +14,6 @@
   },
   "body": {
     "ask": "debug",
-    "body": "x"
+    "text": "x"
   }
 }

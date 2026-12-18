@@ -8,8 +8,8 @@
     },
     "repo": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-      "description": "A repository key."
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+      "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
     },
     "issue": {
       "type": "integer",
@@ -41,8 +41,8 @@
           "properties": {
             "repo": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-              "description": "A repository key."
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
             },
             "issue": {
               "type": "integer",
@@ -87,13 +87,13 @@
         },
         "note": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
           "description": "Added: the note the turn delivers."
         },
         "override": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-          "description": "An id: one item, never a second."
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
         },
         "ended_at": {
           "type": "string",
@@ -148,8 +148,8 @@
         "properties": {
           "id": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-            "description": "An id: one item, never a second."
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
           },
           "kind": {
             "enum": [
@@ -162,8 +162,8 @@
           },
           "ref": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-            "description": "An id: one item, never a second."
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
           },
           "turn": {
             "type": "string",
@@ -183,13 +183,13 @@
       "properties": {
         "step": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
           "description": "The id of a decision of the coordinator."
         },
         "request": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-          "description": "An id: one item, never a second."
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
         },
         "over": {
           "type": "string",
@@ -200,8 +200,8 @@
           "type": "array",
           "items": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-            "description": "An id: one item, never a second."
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
           },
           "description": "The asks listed at the release."
         },
@@ -222,12 +222,12 @@
       "properties": {
         "note": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-          "description": "An id: one item, never a second."
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
         },
         "step": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
           "description": "The id of a decision of the coordinator."
         }
       },
@@ -242,5 +242,5 @@
     "repo",
     "issue"
   ],
-  "description": "doc.bridge.task.<seat>.<repo>.<n>: what a seat has of a task. From v2 TaskFile (seat, repo, issue, review), SeatTurn and EndedRecord (crates/proto/src/records.rs, task_tree.rs); the asks and the release are added."
+  "description": "doc.bridge.task.<seat>.<repo>.<n>: what a seat has of a task. From v2 TaskFile (seat, repo, issue, review), SeatTurn and EndedRecord (crates/proto/src/records.rs, task_tree.rs); the asks and the release are added. Left out of TaskFile: the rest of task.json (notes_stream, head, branch, base, main, start, created_at, conflicts, stamp, earlier_fetched, set, sessions, seq, families, class, class_seq, class_stream, created_stream, handoff_seq, assign_seq, assign_done_stream, assign_done_seq, sequence_start, local_branch): tree keeps it on the host and cmd.tree.make returns it whole; the bridge reads none of it from the hub. Added to SeatTurn: id, note, override, ended_at, outcome."
 }

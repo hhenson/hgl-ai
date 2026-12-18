@@ -3,6 +3,10 @@
     "8G",
     "--time",
     "30m",
+    "--kill-after",
+    "30s",
+    "--profile",
+    "build",
     "--",
     "make"
   ],

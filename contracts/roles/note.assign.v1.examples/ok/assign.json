@@ -12,7 +12,7 @@
     "to": "seat-a"
   },
   "body": {
-    "body": "[coord] Assign demo#12: fix the drain answer.\n",
+    "text": "[coord] Assign demo#12: fix the drain answer.\n",
     "class": "complex"
   }
 }

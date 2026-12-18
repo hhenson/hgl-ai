@@ -1,10 +1,10 @@
 {
   "type": "object",
   "properties": {
-    "body": {
+    "text": {
       "type": "string",
       "minLength": 1,
-      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+      "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     },
     "want": {
       "type": "array",
@@ -56,7 +56,7 @@
     }
   },
   "required": [
-    "body",
+    "text",
     "want"
   ],
   "description": "note.pin: the coordinator's: another repository pins the landed one; the role that takes it runs no model. From v2 pins Plan (crates/gh/src/pins.rs), which v2's tool acts on itself and sends to no seat: `want` is its (path, wanted sha, source) and `have` its (path, sha)."

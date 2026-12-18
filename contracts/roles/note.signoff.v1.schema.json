@@ -1,14 +1,14 @@
 {
   "type": "object",
   "properties": {
-    "body": {
+    "text": {
       "type": "string",
       "minLength": 1,
-      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+      "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     }
   },
   "required": [
-    "body"
+    "text"
   ],
   "description": "note.signoff: the coordinator's: ask the architect seat for a sign-off at one head (env.about), where the owner's bar is the architect's. No v2 source: v2 Kind has no such kind. The body is v2's Note.body."
 }

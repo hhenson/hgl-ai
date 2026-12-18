@@ -100,9 +100,10 @@
                             "reviewer",
                             "debugger",
                             "test-writer",
-                            "pin-updater"
+                            "pin-updater",
+                            "screen"
                           ],
-                          "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2)."
+                          "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408)."
                         },
                         "runtime": {
                           "enum": [
@@ -148,8 +149,8 @@
                               "properties": {
                                 "repo": {
                                   "type": "string",
-                                  "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-                                  "description": "A repository key."
+                                  "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                                  "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
                                 },
                                 "issue": {
                                   "type": "integer",
@@ -333,7 +334,7 @@
                 "properties": {
                   "note": {
                     "type": "string",
-                    "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+                    "pattern": "^[A-Za-z0-9_-]{1,160}$",
                     "description": "The note's envelope id."
                   },
                   "seq": {
@@ -409,8 +410,8 @@
             },
             "id": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "An id: one item, never a second."
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
             }
           },
           "required": [

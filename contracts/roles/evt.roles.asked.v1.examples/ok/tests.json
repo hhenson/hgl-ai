@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "evt-0030-7c1e",
+    "id": "evt-0035-7c1e",
     "kind": "evt.roles.asked",
     "v": 1,
     "time": "20261218T163400Z",
@@ -15,6 +15,6 @@
   "body": {
     "ask": "tests",
     "build": "20261218-164657-83181b",
-    "body": "tests for the drain answer"
+    "text": "tests for the drain answer"
   }
 }

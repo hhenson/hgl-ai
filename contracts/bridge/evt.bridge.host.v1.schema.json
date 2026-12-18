@@ -1,0 +1,161 @@
+{
+  "type": "object",
+  "properties": {
+    "host": {
+      "type": "string",
+      "minLength": 1
+    },
+    "bridge": {
+      "type": "object",
+      "properties": {
+        "running_version": {
+          "type": "string"
+        },
+        "running_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full commit."
+        },
+        "started_at": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "upgrading": {
+          "type": "boolean"
+        },
+        "draining_since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+        }
+      },
+      "required": [
+        "id",
+        "pid",
+        "upgrading"
+      ],
+      "description": "v2 BridgeInstance."
+    },
+    "memcap_gb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "work_root_free_gb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "min_free_gb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "free_measured": {
+      "type": "boolean"
+    },
+    "accounts_capable": {
+      "type": "boolean"
+    },
+    "seat_builds": {
+      "enum": [
+        "builder",
+        "foreground"
+      ]
+    },
+    "main_node": {
+      "type": "boolean"
+    },
+    "can_sleep": {
+      "type": "boolean"
+    },
+    "portable": {
+      "type": "boolean"
+    },
+    "power": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "enum": [
+            "awake",
+            "sleeping",
+            "presumed-asleep"
+          ]
+        },
+        "since": {
+          "type": "integer"
+        },
+        "grace_until": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "state"
+      ]
+    },
+    "trees": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "seat": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat."
+          },
+          "task": {
+            "type": "object",
+            "properties": {
+              "repo": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+              },
+              "issue": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "repo",
+              "issue"
+            ],
+            "description": "v2 TaskKey."
+          },
+          "review": {
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Where the tree is on the host; for that host's use only."
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "v2 TreeRecord.size_bytes, as the listing measures it."
+          }
+        },
+        "required": [
+          "seat",
+          "task",
+          "review",
+          "size_bytes"
+        ],
+        "description": "One tree, by v2 TreeRecord's names."
+      },
+      "description": "Added (#2391): each tree on the host and its size."
+    }
+  },
+  "required": [
+    "host",
+    "memcap_gb",
+    "work_root_free_gb",
+    "trees"
+  ],
+  "description": "evt.bridge.host: the host's room, for the watcher's disk check (#2391). From v2 HostRecord (crates/proto/src/records.rs), the heartbeat less its seats. Left out: seats (evt.bridge.seat has each), updated_at (env.time), down_since (the monitor's, not the bridge's). Added: trees, from TreeRecord."
+}

@@ -6,8 +6,8 @@
     },
     "repo": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-      "description": "A repository key."
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+      "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
     },
     "pr": {
       "type": "integer",
@@ -88,5 +88,5 @@
     "verdict",
     "evidence"
   ],
-  "description": "evt.roles.signoff: the architect's sign-off at one head. From v2 fn signoff (crates/gh/src/verdict.rs): a ReviewReceipt of kind `signoff`, verdict clean, which v2 sends as a receipt note and posts on the pull request."
+  "description": "evt.roles.signoff: the architect's sign-off at one head. From v2 fn signoff (crates/gh/src/verdict.rs): a ReviewReceipt of kind `signoff`, verdict clean, which v2 sends as a receipt note and posts on the pull request. `approved`: the sign-off is the architect's, by its sender (env.role architect); a reviewer's clean verdict is evt.roles.receipt."
 }

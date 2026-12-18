@@ -1,17 +1,27 @@
-# The bridge on the hub: one identity for each work host, so the hub proves which bridge
-# published. It publishes evt.bridge.> and writes doc.bridge.>.
+# The bridge on the hub. It publishes evt.bridge.> and writes doc.bridge.>. Each work host's
+# bridge is to hold an identity of its own, bridge.<host>, so the hub proves which bridge
+# published; file.hub.v1 admits no such form yet (asked on #2419), so this is the unit's.
+# The senders of req.bridge.health and req.bridge.override are contracts/common/hub.toml's.
 unit = "bridge"
-identity = "bridge.<host>"
+identity = "bridge"
 
-# Exceptions: it publishes evt.roles.> for the roles it runs (contracts/roles/hub.toml), and it
-# writes notes: its roles' (`report`) and its own `moved`.
-publishes = ["evt.roles.>"]
-notes = true
+# Exceptions: it publishes evt.roles.> for the roles it runs, and it writes notes: its
+# roles' (`report`) and its own `moved`.
+[[access]]
+target = { kind = "subjects", subject = "evt.roles.>" }
+access = "w"
 
-# Who may send each req.bridge.<name> (page 3, "Who may ask what"). A bridge sends
-# req.bridge.run for its controller role only.
-[requests]
-run = ["coordinator", "bridge.<host>", "operator"]
-release = ["coordinator"]
-health = ["deploy", "operator"]
-override = ["operator"]
+[[access]]
+target = { kind = "subjects", subject = "note.>" }
+access = "w"
+
+# Who may send each req.bridge.<name> (page 3, "Who may ask what").
+[[request]]
+name = "req.bridge.run"
+senders = ["coordinator", "bridge", "operator"]
+roles = ["controller"]
+note = "A bridge sends it for its controller role only."
+
+[[request]]
+name = "req.bridge.release"
+senders = ["coordinator"]

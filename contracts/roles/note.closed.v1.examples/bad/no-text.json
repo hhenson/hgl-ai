@@ -1,16 +1,15 @@
 {
   "env": {
-    "id": "evt-0017-7c1e",
-    "kind": "evt.roles.done",
+    "id": "note-0016-7c1e",
+    "kind": "note.closed",
     "v": 1,
     "time": "20261218T163400Z",
-    "sender": "bridge.host-a",
+    "sender": "coordinator",
     "about": {
       "repo": "demo",
       "issue": 12
     },
-    "seat": "seat-t",
-    "role": "triage"
+    "to": "seat-a"
   },
   "body": {}
 }

@@ -1,14 +1,14 @@
 {
   "type": "object",
   "properties": {
-    "body": {
+    "text": {
       "type": "string",
       "minLength": 1,
-      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+      "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     }
   },
   "required": [
-    "body"
+    "text"
   ],
-  "description": "note.closed: the coordinator's: the task is over with no landing; the turn clears the tree. From v2 kind `closed`. Body of a v2 Note (crates/proto/src/note.rs), less the envelope: created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about."
+  "description": "note.closed: the coordinator's: the task is over with no landing; the turn clears the tree. From v2 kind `closed`. Body of a v2 Note (crates/proto/src/note.rs), less the envelope: created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about; Note.body is `text`. Left out: kind (the envelope's kind), id and v (the envelope's)."
 }

@@ -14,15 +14,22 @@
         "seat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-          "description": "The copy's one user."
+          "description": "The copy's one user, where it is a seat."
+        },
+        "user": {
+          "enum": [
+            "seat",
+            "builder"
+          ],
+          "description": "Added (card): the tree's one user: the seat (its turns and the builds it asked for), or the builder, on a host where no seat has the task. Absent: the seat."
         },
         "task": {
           "type": "object",
           "properties": {
             "repo": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-              "description": "A repository key."
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
             },
             "issue": {
               "type": "integer",
@@ -105,17 +112,38 @@
         },
         "from_build": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
           "description": "Added (card): start from this finished build's output."
         }
       },
       "required": [
-        "seat",
         "task",
         "create",
         "purpose"
       ],
-      "description": "v2 Create::Review, the variant a copy is."
+      "description": "v2 Create::Review, the variant a copy is; `user`, `purpose` and `from_build` are added.",
+      "oneOf": [
+        {
+          "properties": {
+            "user": {
+              "const": "builder"
+            }
+          },
+          "required": [
+            "user"
+          ]
+        },
+        {
+          "properties": {
+            "user": {
+              "const": "seat"
+            }
+          },
+          "required": [
+            "seat"
+          ]
+        }
+      ]
     },
     "exit": {
       "type": "integer",
@@ -158,8 +186,8 @@
                 },
                 "repo": {
                   "type": "string",
-                  "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
-                  "description": "A repository key."
+                  "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                  "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
                 },
                 "issue": {
                   "type": "integer",
@@ -326,7 +354,7 @@
                 "start",
                 "created_at"
               ],
-              "description": "v2 TaskFile, task.json (crates/proto/src/task_tree.rs)."
+              "description": "v2 TaskFile, task.json (crates/proto/src/task_tree.rs). Left out: none."
             },
             "reused": {
               "type": "boolean",
@@ -373,8 +401,8 @@
             },
             "id": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-              "description": "An id: one item, never a second."
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
             }
           },
           "required": [

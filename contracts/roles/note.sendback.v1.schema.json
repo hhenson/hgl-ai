@@ -1,10 +1,10 @@
 {
   "type": "object",
   "properties": {
-    "body": {
+    "text": {
       "type": "string",
       "minLength": 1,
-      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+      "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     },
     "branch": {
       "type": "string",
@@ -34,7 +34,7 @@
     }
   },
   "required": [
-    "body"
+    "text"
   ],
-  "description": "note.sendback: the coordinator's: findings go back to the author. From v2 kind `sendback`. Body of a v2 Note (crates/proto/src/note.rs), less the envelope: created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about."
+  "description": "note.sendback: the coordinator's: findings go back to the author. From v2 kind `sendback`. Body of a v2 Note (crates/proto/src/note.rs), less the envelope: created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about; Note.body is `text`. Left out: kind (the envelope's kind), id and v (the envelope's). v2's other verdict, `approved` (gh approve, crates/gh/src/verdict.rs, the controller's to the author), has no contract: it is the verdict `clean` of evt.roles.receipt where a reviewer sends it, or evt.roles.signoff where the architect does; the pull request says which."
 }

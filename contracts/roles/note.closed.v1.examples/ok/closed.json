@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "note-0014-7c1e",
+    "id": "note-0015-7c1e",
     "kind": "note.closed",
     "v": 1,
     "time": "20261218T163400Z",
@@ -12,6 +12,6 @@
     "to": "seat-a"
   },
   "body": {
-    "body": "[coord] Closed demo#12: a duplicate of #11.\n"
+    "text": "[coord] Closed demo#12: a duplicate of #11.\n"
   }
 }

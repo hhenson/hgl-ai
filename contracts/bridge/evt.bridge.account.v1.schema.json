@@ -144,5 +144,5 @@
     "source_age_s",
     "buckets"
   ],
-  "description": "evt.bridge.account: what one login on the host has left. From v2 UsageRecord (crates/proto/src/usage.rs) and Event::for_usage (kind `usage`)."
+  "description": "evt.bridge.account: what one login on the host has left. From v2 UsageRecord (crates/proto/src/usage.rs) and Event::for_usage (kind `usage`). Left out of UsageRecord: none."
 }

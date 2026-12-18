@@ -3,7 +3,7 @@
   "properties": {
     "note": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
       "description": "Added: the note's envelope id, which is the key."
     },
     "seq": {
@@ -40,12 +40,12 @@
         },
         "request": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
           "description": "drop: the override's request."
         },
         "aside": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
           "description": "drop: the message kept whole in doc.bridge.aside.<id>."
         }
       },
@@ -118,8 +118,8 @@
           },
           "request": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-            "description": "An id: one item, never a second."
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
           },
           "at": {
             "type": "string",
@@ -141,8 +141,8 @@
         "properties": {
           "request": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-            "description": "An id: one item, never a second."
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
           },
           "way": {
             "enum": [

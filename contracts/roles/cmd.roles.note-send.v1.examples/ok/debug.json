@@ -3,7 +3,7 @@
     "--kind",
     "debug",
     "--run",
-    "r-881",
+    "20261218-170500-9c2e41",
     "--body-file",
     "why.md",
     "--json"
@@ -18,8 +18,8 @@
       },
       "body": {
         "ask": "debug",
-        "run": "r-881",
-        "body": "fails one time in five"
+        "run": "20261218-170500-9c2e41",
+        "text": "fails one time in five"
       }
     }
   }

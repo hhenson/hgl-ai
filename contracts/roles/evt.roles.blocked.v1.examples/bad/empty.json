@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "evt-0015-7c1e",
+    "id": "evt-0016-7c1e",
     "kind": "evt.roles.blocked",
     "v": 1,
     "time": "20261218T163400Z",
@@ -13,6 +13,6 @@
     "role": "implementor"
   },
   "body": {
-    "body": ""
+    "text": ""
   }
 }

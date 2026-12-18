@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "note-0022-7c1e",
+    "id": "note-0023-7c1e",
     "kind": "note.write-tests",
     "v": 1,
     "time": "20261218T163400Z",
@@ -12,7 +12,7 @@
     "to": "seat-tw"
   },
   "body": {
-    "body": "x",
+    "text": "x",
     "asker": "seat-a",
     "ask": "evt-0023-7c1e"
   }

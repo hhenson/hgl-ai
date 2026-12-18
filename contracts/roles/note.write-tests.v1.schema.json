@@ -1,15 +1,15 @@
 {
   "type": "object",
   "properties": {
-    "body": {
+    "text": {
       "type": "string",
       "minLength": 1,
-      "description": "v2 Note.body: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+      "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
     },
     "build": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-      "description": "A build of the builder."
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+      "description": "A build of the builder (v2 check_build_id)."
     },
     "asker": {
       "type": "string",
@@ -18,15 +18,15 @@
     },
     "ask": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
       "description": "The evt.roles.asked it answers."
     }
   },
   "required": [
-    "body",
+    "text",
     "build",
     "asker",
     "ask"
   ],
-  "description": "note.write-tests: the coordinator's: a role's ask for tests of one build, sent on to a seat that can do it. No v2 source."
+  "description": "note.write-tests: the coordinator's: a role's ask for tests of one build, sent on to a seat that can do it. No v2 source. env.about.ask is the ask, env.about.step the coordinator's decision; the body keeps its own `ask`."
 }
