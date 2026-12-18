@@ -1,0 +1,20 @@
+{
+  "args": [
+    "--request",
+    "relay.json",
+    "--json"
+  ],
+  "exit": 1,
+  "request": {
+    "turn": "t-0042",
+    "seat": "w1",
+    "send": {
+      "kind": "req.rules.set",
+      "body": {}
+    }
+  },
+  "result": {
+    "error": "an implementor may not send req.rules.set",
+    "code": "role"
+  }
+}

@@ -1,0 +1,191 @@
+{
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "request": {
+      "type": "object",
+      "properties": {
+        "turn": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "The turn the command runs in."
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat."
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What the agent typed, such as `build run`, for the record."
+        },
+        "send": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "pattern": "^(evt\\.roles|req\\.[a-z][a-z0-9-]*|note)\\.[a-z][a-z0-9_.-]*$",
+              "description": "The hub kind: evt.roles.<name>, req.<unit>.<name> or note.<kind>."
+            },
+            "body": {
+              "description": "The body, by that kind's contract."
+            },
+            "about": {
+              "type": "object"
+            },
+            "to": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat."
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "description": "A message for the bridge to stamp and send."
+        },
+        "read": {
+          "type": "object",
+          "properties": {
+            "doc": {
+              "type": "string",
+              "pattern": "^doc\\.[a-z][a-z0-9-]*(\\.[A-Za-z0-9_=-]+)*$",
+              "description": "A document's name on the hub: doc.<unit>.<key>."
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "A document's revision on the hub."
+            }
+          },
+          "required": [
+            "doc"
+          ],
+          "description": "A document to read."
+        },
+        "wait_s": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How long the command waits for a reply."
+        }
+      },
+      "required": [
+        "turn",
+        "seat"
+      ],
+      "description": "What roles hands its bridge: one message to send or one document to read.",
+      "oneOf": [
+        {
+          "required": [
+            "send"
+          ]
+        },
+        {
+          "required": [
+            "read"
+          ]
+        }
+      ]
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "description": "cmd.bridge.relay: how a command that an agent types reaches the hub, through its role and its bridge; one shape for every unit. The bridge checks that the seat's role may send the kind, stamps the envelope with the seat and the role, sends, and waits for the reply. Exit 1 with code `role` where the role may not, `late` where no reply came (the outcome is not known; the result names the id). From v2's note endpoint (crates/bridge/src/role_service.rs).",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+              "description": "The envelope id the bridge sent under."
+            },
+            "reply": {
+              "type": "object",
+              "description": "A request's reply, by reply.v1."
+            },
+            "value": {
+              "description": "A document's value, by its contract."
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "A document's revision on the hub."
+            }
+          },
+          "oneOf": [
+            {
+              "required": [
+                "id"
+              ]
+            },
+            {
+              "required": [
+                "value",
+                "revision"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            10
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A short stable reason, such as `in-use`."
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+              "description": "An id: one item, never a second."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader."
+        }
+      }
+    }
+  ]
+}

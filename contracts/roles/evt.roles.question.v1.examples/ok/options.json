@@ -1,0 +1,31 @@
+{
+  "env": {
+    "id": "evt-0018-7c1e",
+    "kind": "evt.roles.question",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "seat": "w1",
+    "role": "implementor"
+  },
+  "body": {
+    "question": "Keep the v2 drain wording?",
+    "options": [
+      {
+        "key": "a",
+        "text": "Keep it"
+      },
+      {
+        "key": "b",
+        "text": "Use the card's"
+      }
+    ],
+    "suggestion": "b",
+    "repo": "demo",
+    "issue": 12
+  }
+}

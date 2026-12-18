@@ -1,0 +1,58 @@
+{
+  "type": "object",
+  "properties": {
+    "turn": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "An id: one item, never a second."
+    },
+    "limit": {
+      "enum": [
+        "time",
+        "memory"
+      ]
+    },
+    "warning": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "1 for the first warning of the turn, then one more for each."
+    },
+    "soft_limit_s": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "progress": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task": {
+      "type": "object",
+      "required": [
+        "repo",
+        "issue"
+      ],
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+          "description": "A repository key."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "description": "A task: repository and issue."
+    },
+    "note": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "The note the turn delivers."
+    }
+  },
+  "required": [
+    "turn",
+    "limit"
+  ],
+  "description": "evt.roles.limit: a run passed its soft limit and goes on. From v2 event kind `soft-limit`."
+}

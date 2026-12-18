@@ -1,0 +1,14 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "trees": [
+      {
+        "tree": "demo-12",
+        "repo": "demo"
+      }
+    ]
+  }
+}

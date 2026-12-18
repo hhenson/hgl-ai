@@ -1,0 +1,12 @@
+# roles is a command and holds no hub identity (page 3, "What holds for every contract" 4).
+unit = "roles"
+identity = "none"
+
+# Exception: evt.roles.> is published by the bridges, and by nothing else. The bridge that
+# ran the turn publishes what roles checked, and checks the seat's role itself.
+[exceptions."evt.roles.>"]
+published_by = ["bridge.<host>"]
+
+# The notes a role writes (`report`) go out the same way.
+[exceptions."note.>"]
+published_by = ["bridge.<host>"]

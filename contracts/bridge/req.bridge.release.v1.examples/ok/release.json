@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "req-0025-7c1e",
+    "kind": "req.bridge.release",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "until": "2026-12-18T16:39:00Z",
+    "reply": "_INBOX.coordinator.7c1e"
+  },
+  "body": {
+    "seat": "w1",
+    "repo": "demo",
+    "issue": 12,
+    "step": "dec-311"
+  }
+}

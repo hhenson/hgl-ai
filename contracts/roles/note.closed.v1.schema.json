@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "A repository key."
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "step": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "The decision that sent the note."
+    }
+  },
+  "required": [
+    "repo",
+    "issue"
+  ],
+  "description": "note.closed: the coordinator's: the task is over with no landing; the turn clears the tree. Body of a note to a seat. From v2 Note kind `closed`."
+}

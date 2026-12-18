@@ -1,0 +1,33 @@
+{
+  "type": "object",
+  "properties": {
+    "thread": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "An id: one item, never a second."
+    },
+    "answer": {
+      "type": "string",
+      "minLength": 1
+    },
+    "option": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The key of the option chosen."
+    },
+    "by": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The owner's handle."
+    },
+    "relayed": {
+      "type": "boolean",
+      "description": "Relayed by the operator."
+    }
+  },
+  "required": [
+    "thread",
+    "answer"
+  ],
+  "description": "note.answer: the owner's: an answer on a thread, to the seat that asked. Body of a note to a seat. From v2 Note kind `answer` from the owner."
+}

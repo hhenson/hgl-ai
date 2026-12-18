@@ -1,0 +1,9 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 10,
+  "result": {
+    "seats": []
+  }
+}

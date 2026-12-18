@@ -1,0 +1,13 @@
+{
+  "args": [
+    "8G"
+  ],
+  "exit": 0,
+  "lines": [
+    {
+      "cap": "soft",
+      "limit": "none",
+      "soft": "6G"
+    }
+  ]
+}

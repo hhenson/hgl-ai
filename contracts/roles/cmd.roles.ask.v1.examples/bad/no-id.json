@@ -1,0 +1,8 @@
+{
+  "args": [
+    "--question-file",
+    "q.md"
+  ],
+  "exit": 0,
+  "result": {}
+}

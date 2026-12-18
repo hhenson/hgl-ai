@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "note-0034-7c1e",
+    "kind": "note.report",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "bridge.host-b",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "to": "w1"
+  },
+  "body": {
+    "of": "debug",
+    "ask": "evt-0021-7c1e",
+    "run": "r-881",
+    "cause": "the clear is read after the answer",
+    "text": "See the branch.",
+    "branch": "probe/q12-drain",
+    "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+  }
+}

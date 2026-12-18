@@ -1,0 +1,82 @@
+{
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "description": "cmd.roles.ask: `hgl-ai ask --question-file FILE [--option KEY=TEXT]... [--suggest KEY] [--json]`: a question for the owner. From v2 `hgl-ai ask`.",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+              "description": "The evt.roles.question it was sent as; the owner unit keys the thread by it."
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            10
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A short stable reason, such as `in-use`."
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+              "description": "An id: one item, never a second."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader."
+        }
+      }
+    }
+  ]
+}

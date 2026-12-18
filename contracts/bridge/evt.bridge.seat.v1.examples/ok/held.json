@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "evt-0003-7c1e",
+    "kind": "evt.bridge.seat",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "host": "host-a",
+    "seat": "w2",
+    "state": "held",
+    "held": {
+      "hold": "restart-host-a",
+      "rules": 81,
+      "reason": "restart",
+      "queued": 2
+    }
+  }
+}

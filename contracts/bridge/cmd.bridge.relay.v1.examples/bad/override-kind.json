@@ -1,0 +1,15 @@
+{
+  "args": [],
+  "exit": 0,
+  "request": {
+    "turn": "t-0042",
+    "seat": "w1",
+    "send": {
+      "kind": "override.lander",
+      "body": {}
+    }
+  },
+  "result": {
+    "id": "evt-1"
+  }
+}

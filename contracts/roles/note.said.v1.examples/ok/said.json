@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "note-0026-7c1e",
+    "kind": "note.said",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "owner",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "to": "controller"
+  },
+  "body": {
+    "thread": "th-80",
+    "text": "Hold the bridge work until Monday."
+  }
+}

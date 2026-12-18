@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "note-0018-7c1e",
+    "kind": "note.debug",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "to": "dbg1"
+  },
+  "body": {
+    "run": "r-881",
+    "asker": "w1",
+    "ask": "evt-0021-7c1e",
+    "text": "drain test fails one time in five"
+  }
+}

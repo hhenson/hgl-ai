@@ -1,0 +1,18 @@
+{
+  "args": [],
+  "exit": 0,
+  "request": {
+    "turn": "t-0042",
+    "seat": "w1",
+    "send": {
+      "kind": "evt.roles.done",
+      "body": {}
+    },
+    "read": {
+      "doc": "doc.rules"
+    }
+  },
+  "result": {
+    "id": "evt-1"
+  }
+}

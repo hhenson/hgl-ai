@@ -1,0 +1,184 @@
+{
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "description": "cmd.tree.make: `hgl-ai tree make --repo R [--issue N] --user U [--branch B] [--base REF] --json`: take the task's tree, or the repository's main tree, for one user; make it where there is none. Refused (exit 1, code `in-use`) while another user has it. From v2 Trees::create (crates/tree/src/lib.rs).",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "tree": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+              "description": "A tree of tree, by its id on its host."
+            },
+            "kind": {
+              "enum": [
+                "task",
+                "copy",
+                "main"
+              ],
+              "description": "task: the one tree of a task on the host. copy: a second tree made at a commit for one purpose. main: the tree of a repository's main on a build host."
+            },
+            "repo": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+              "description": "A repository key."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "of": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+              "description": "copy: the task's tree."
+            },
+            "purpose": {
+              "enum": [
+                "review",
+                "debug",
+                "test",
+                "gate"
+              ]
+            },
+            "user": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Who has the tree: a seat, `builder`, or the id of a copy's maker."
+            },
+            "branch": {
+              "type": "string",
+              "minLength": 1
+            },
+            "base": {
+              "type": "string",
+              "minLength": 1
+            },
+            "main": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The commit `base` named at creation."
+            },
+            "start": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "HEAD right after creation."
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "A full commit."
+            },
+            "clean": {
+              "type": "boolean"
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Where it is on this host; for this host's use only."
+            },
+            "size_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "records": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "build": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+                    "description": "A build of the builder."
+                  },
+                  "commit": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$",
+                    "description": "A full commit."
+                  }
+                },
+                "required": [
+                  "build",
+                  "commit"
+                ]
+              },
+              "description": "The commits recorded of the tree, by build."
+            },
+            "reused": {
+              "type": "boolean",
+              "description": "It existed and was kept."
+            }
+          },
+          "required": [
+            "tree",
+            "kind",
+            "repo",
+            "user",
+            "path"
+          ]
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            3,
+            10
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A short stable reason, such as `in-use`."
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+              "description": "An id: one item, never a second."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader."
+        }
+      }
+    }
+  ]
+}

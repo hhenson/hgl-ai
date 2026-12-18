@@ -1,0 +1,203 @@
+{
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "description": "cmd.bridge.status: `hgl-ai bridge status --json`. Reads the hub, so it lists seats whose own bridge is away. New.",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "seats": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "seat": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                    "description": "A seat."
+                  },
+                  "host": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "state": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "role": {
+                    "enum": [
+                      "controller",
+                      "triage",
+                      "architect",
+                      "implementor",
+                      "reviewer",
+                      "debugger",
+                      "test-writer",
+                      "pin-updater"
+                    ],
+                    "description": "A role that roles runs in a seat."
+                  },
+                  "since": {
+                    "type": "string",
+                    "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+                    "description": "UTC, for a person to read. It orders nothing."
+                  },
+                  "bridge": {
+                    "enum": [
+                      "up",
+                      "away"
+                    ],
+                    "description": "Whether the seat's own bridge answers."
+                  }
+                },
+                "required": [
+                  "seat",
+                  "host",
+                  "state"
+                ]
+              }
+            },
+            "notes": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "note": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+                    "description": "The note's envelope id."
+                  },
+                  "kind": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "sender": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "seat": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                    "description": "The seat it waits at."
+                  },
+                  "task": {
+                    "type": "object",
+                    "required": [
+                      "repo",
+                      "issue"
+                    ],
+                    "properties": {
+                      "repo": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+                        "description": "A repository key."
+                      },
+                      "issue": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    },
+                    "description": "A task: repository and issue."
+                  },
+                  "head": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$",
+                    "description": "A full commit."
+                  },
+                  "place": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The place the hub gave a message in its stream."
+                  },
+                  "revision": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "description": "Its document's revision; null where it has none."
+                  },
+                  "waits": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Why it starts no turn: held, limited, a wait, a release."
+                  }
+                },
+                "required": [
+                  "note",
+                  "seat",
+                  "revision"
+                ]
+              },
+              "description": "Each note that waits."
+            }
+          },
+          "required": [
+            "seats",
+            "notes"
+          ]
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            10
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A short stable reason, such as `in-use`."
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+              "description": "An id: one item, never a second."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader."
+        }
+      }
+    }
+  ]
+}

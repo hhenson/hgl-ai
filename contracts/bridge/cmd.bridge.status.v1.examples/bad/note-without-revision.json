@@ -1,0 +1,15 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "seats": [],
+    "notes": [
+      {
+        "note": "note-0011-7c1e",
+        "seat": "w3"
+      }
+    ]
+  }
+}

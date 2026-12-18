@@ -1,0 +1,65 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn": "t-0042",
+    "seat": "w1",
+    "role": "implementor",
+    "host": "host-a",
+    "note": {
+      "env": {
+        "id": "note-0007-7c1e",
+        "kind": "note.assign",
+        "v": 1,
+        "time": "2026-12-18T16:30:00Z",
+        "sender": "coordinator",
+        "to": "w1",
+        "about": {
+          "repo": "demo",
+          "issue": 12
+        }
+      },
+      "body": {
+        "repo": "demo",
+        "issue": 12,
+        "text": "Fix drain."
+      },
+      "place": 115923
+    },
+    "seat_binding": {
+      "runtime": "claude",
+      "family": "claude",
+      "model": "opus"
+    },
+    "limits": {
+      "soft_s": 3600,
+      "hard_s": 7200,
+      "memory": "8G"
+    }
+  },
+  "result": {
+    "outcome": "done",
+    "session": "s-9a1",
+    "messages": [
+      {
+        "kind": "req.builder.run",
+        "body": {
+          "purpose": "ready",
+          "tree": "demo-12"
+        },
+        "about": {
+          "repo": "demo",
+          "issue": 12
+        }
+      }
+    ],
+    "usage": {
+      "input_tokens": 182000,
+      "output_tokens": 9100
+    }
+  }
+}

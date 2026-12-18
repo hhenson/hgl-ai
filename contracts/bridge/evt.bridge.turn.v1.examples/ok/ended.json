@@ -1,0 +1,29 @@
+{
+  "env": {
+    "id": "evt-0012-7c1e",
+    "kind": "evt.bridge.turn",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "turn": "t-0042",
+    "phase": "ended",
+    "host": "host-a",
+    "seat": "w1",
+    "note": {
+      "id": "note-0007-7c1e"
+    },
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "started": "2026-12-18T16:33:00Z",
+    "ended": "2026-12-18T17:10:00Z",
+    "duration_ms": 2220000,
+    "ending": {
+      "kind": "done"
+    },
+    "files_changed": 14
+  }
+}

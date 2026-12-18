@@ -1,0 +1,13 @@
+{
+  "seat": "w1",
+  "repo": "demo",
+  "issue": 12,
+  "taken": {
+    "step": "dec-311",
+    "request": "req-0120-7c1e",
+    "barred": [
+      "req-0100-7c1e"
+    ],
+    "at": "2026-12-18T18:00:00Z"
+  }
+}

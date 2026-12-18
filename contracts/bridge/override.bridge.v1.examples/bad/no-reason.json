@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "req-0036-7c1e",
+    "kind": "req.bridge.override",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "operator",
+    "until": "2026-12-18T16:39:00Z",
+    "reply": "_INBOX.operator.7c1e"
+  },
+  "body": {
+    "way": "deliver",
+    "item": {
+      "note": "note-0013-7c1e",
+      "at": null
+    }
+  }
+}

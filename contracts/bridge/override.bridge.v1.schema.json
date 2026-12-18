@@ -1,0 +1,259 @@
+{
+  "type": "object",
+  "properties": {
+    "way": {
+      "enum": [
+        "deliver",
+        "ready",
+        "drop",
+        "move",
+        "tree-remove",
+        "tree-set-branch"
+      ]
+    },
+    "item": {
+      "type": "object",
+      "description": "The item, named exactly, as the operator read it."
+    },
+    "options": {
+      "type": "object",
+      "description": "The way's own options."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "thread": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "The thread of the owner's direction."
+    }
+  },
+  "required": [
+    "way",
+    "item",
+    "reason"
+  ],
+  "description": "override.bridge: the ways of req.bridge.override, and what each names. The rest of the shape is override.v1 of contracts/common.",
+  "oneOf": [
+    {
+      "properties": {
+        "way": {
+          "const": "deliver"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "note": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+              "description": "The note's envelope id."
+            },
+            "at": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "description": "The revision of doc.bridge.note.<id> as `hgl-ai bridge status` showed it; null for `--at none`, a note with no document yet."
+            }
+          },
+          "required": [
+            "note",
+            "at"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "description": "deliver: bypass a control: the note's turn starts though the seat is held or limited."
+    },
+    {
+      "properties": {
+        "way": {
+          "const": "ready"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+              "description": "A repository key."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "A full commit."
+            }
+          },
+          "required": [
+            "repo",
+            "issue",
+            "head"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "description": "ready: bypass a control: a turn in which the role publishes Ready for that head though no `test` note said pass."
+    },
+    {
+      "properties": {
+        "way": {
+          "const": "drop"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "note": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+              "description": "The note's envelope id."
+            },
+            "at": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "description": "The revision of doc.bridge.note.<id> as `hgl-ai bridge status` showed it; null for `--at none`, a note with no document yet."
+            }
+          },
+          "required": [
+            "note",
+            "at"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "description": "drop: rewrite a record: a note that waits is given up."
+    },
+    {
+      "properties": {
+        "way": {
+          "const": "move"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "note": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+              "description": "The note's envelope id."
+            },
+            "at": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "description": "The revision of doc.bridge.note.<id> as `hgl-ai bridge status` showed it; null for `--at none`, a note with no document yet."
+            }
+          },
+          "required": [
+            "note",
+            "at"
+          ]
+        },
+        "options": {
+          "type": "object",
+          "properties": {
+            "seat": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat."
+            }
+          },
+          "required": [
+            "seat"
+          ]
+        }
+      },
+      "required": [
+        "item",
+        "options"
+      ],
+      "description": "move: rewrite an envelope: a note that waits goes to another seat."
+    },
+    {
+      "properties": {
+        "way": {
+          "const": "tree-remove"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "tree": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+              "description": "A tree of tree, by its id on its host."
+            },
+            "host": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "tree",
+            "host"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "description": "tree-remove: rewrite a record: the bridge runs `tree remove` on its host."
+    },
+    {
+      "properties": {
+        "way": {
+          "const": "tree-set-branch"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "tree": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+              "description": "A tree of tree, by its id on its host."
+            },
+            "host": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "tree",
+            "host"
+          ]
+        },
+        "options": {
+          "type": "object",
+          "properties": {
+            "branch": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "branch"
+          ]
+        }
+      },
+      "required": [
+        "item",
+        "options"
+      ],
+      "description": "tree-set-branch: rewrite a record: the bridge runs `tree set-branch` on its host."
+    }
+  ]
+}

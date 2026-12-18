@@ -1,0 +1,12 @@
+{
+  "args": [
+    "demo-12",
+    "--build",
+    "b-5521"
+  ],
+  "exit": 0,
+  "result": {
+    "tree": "demo-12",
+    "build": "b-5521"
+  }
+}

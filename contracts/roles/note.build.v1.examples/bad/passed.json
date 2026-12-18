@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "note-0029-7c1e",
+    "kind": "note.build",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "builder.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "to": "w1"
+  },
+  "body": {
+    "build": "b-5521",
+    "result": "passed",
+    "summary": []
+  }
+}

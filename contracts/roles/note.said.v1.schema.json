@@ -1,0 +1,28 @@
+{
+  "type": "object",
+  "properties": {
+    "thread": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "An id: one item, never a second."
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1
+    },
+    "by": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The owner's handle."
+    },
+    "relayed": {
+      "type": "boolean",
+      "description": "Relayed by the operator."
+    }
+  },
+  "required": [
+    "thread",
+    "text"
+  ],
+  "description": "note.said: the owner's: the owner's words to a seat, on a thread of their own. Body of a note to a seat. From v2 Note kind `note` from the owner."
+}

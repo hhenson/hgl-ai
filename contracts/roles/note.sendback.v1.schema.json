@@ -1,0 +1,80 @@
+{
+  "type": "object",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "A repository key."
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "The head the findings are at."
+    },
+    "branch": {
+      "type": "string",
+      "minLength": 1
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "receipt": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+            "description": "The receipt event that holds the finding."
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          },
+          "link": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "text"
+        ]
+      }
+    },
+    "class": {
+      "enum": [
+        "simple",
+        "standard",
+        "complex"
+      ],
+      "description": "A class moved up."
+    },
+    "sendback_class": {
+      "enum": [
+        "precheck"
+      ]
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1
+    },
+    "step": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "The decision that sent the note."
+    }
+  },
+  "required": [
+    "repo",
+    "issue",
+    "head",
+    "text"
+  ],
+  "description": "note.sendback: the coordinator's: findings go back to the author. Body of a note to a seat. From v2 Note kind `sendback` with its class and sendback class."
+}

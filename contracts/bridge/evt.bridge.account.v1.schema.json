@@ -1,0 +1,120 @@
+{
+  "type": "object",
+  "properties": {
+    "host": {
+      "type": "string",
+      "minLength": 1
+    },
+    "runtime": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The vendor CLI: claude, codex, agy, kimi."
+    },
+    "account": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The fingerprint of the vendor's account id."
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1
+    },
+    "plan": {
+      "type": "string",
+      "minLength": 1
+    },
+    "observed": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+      "description": "When the source's numbers were true."
+    },
+    "collected": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+      "description": "When the bridge read them."
+    },
+    "buckets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "minLength": 1,
+            "description": "`all`, a model, or a group of families."
+          },
+          "window": {
+            "type": "string",
+            "minLength": 1,
+            "description": "`5h`, `week`, or `<minutes>m`."
+          },
+          "used_pct": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "resets": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+            "description": "UTC, for a person to read. It orders nothing."
+          }
+        },
+        "required": [
+          "scope",
+          "window",
+          "used_pct"
+        ],
+        "description": "One limit of a login."
+      }
+    },
+    "exhaustion": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "minLength": 1
+          },
+          "window": {
+            "type": "string",
+            "minLength": 1
+          },
+          "observed": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+            "description": "UTC, for a person to read. It orders nothing."
+          },
+          "resets": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+            "description": "UTC, for a person to read. It orders nothing."
+          }
+        },
+        "required": [
+          "scope",
+          "window",
+          "resets"
+        ]
+      },
+      "description": "Spent windows that still wait for their reset."
+    },
+    "limit_reached": {
+      "type": "string",
+      "minLength": 1
+    },
+    "replaced_by": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The account that this host now logs in with instead."
+    }
+  },
+  "required": [
+    "host",
+    "runtime",
+    "account",
+    "observed",
+    "buckets"
+  ],
+  "description": "evt.bridge.account: what one login on the host has left. From v2 UsageRecord (crates/proto/src/usage.rs)."
+}

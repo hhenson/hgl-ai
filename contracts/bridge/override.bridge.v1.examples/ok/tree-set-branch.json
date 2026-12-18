@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "req-0032-7c1e",
+    "kind": "req.bridge.override",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "operator",
+    "until": "2026-12-18T16:39:00Z",
+    "reply": "_INBOX.operator.7c1e"
+  },
+  "body": {
+    "way": "tree-set-branch",
+    "item": {
+      "tree": "demo-12",
+      "host": "host-a"
+    },
+    "options": {
+      "branch": "q12-fix"
+    },
+    "reason": "the tree stands at the wrong branch"
+  }
+}

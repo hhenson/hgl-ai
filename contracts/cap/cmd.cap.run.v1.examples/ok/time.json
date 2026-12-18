@@ -1,0 +1,20 @@
+{
+  "args": [
+    "8G",
+    "--time",
+    "30m",
+    "--",
+    "sleep-forever"
+  ],
+  "exit": 143,
+  "lines": [
+    {
+      "cap": "result",
+      "limit": "time",
+      "hard": "30m",
+      "status": 143,
+      "command_status": 143,
+      "killed": false
+    }
+  ]
+}

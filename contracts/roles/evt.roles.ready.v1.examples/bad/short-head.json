@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "evt-0004-7c1e",
+    "kind": "evt.roles.ready",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "seat": "w1",
+    "role": "implementor"
+  },
+  "body": {
+    "repo": "demo",
+    "issue": 12,
+    "branch": "q12-fix",
+    "head": "4f1c0b9",
+    "build": "b-5530",
+    "run": "r-881"
+  }
+}

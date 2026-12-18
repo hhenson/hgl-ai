@@ -1,0 +1,17 @@
+{
+  "args": [
+    "--to",
+    "w1",
+    "--kind",
+    "report",
+    "--body-file",
+    "report.md",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "id": "note-0020-7c1e",
+    "kind": "note.report",
+    "to": "w1"
+  }
+}

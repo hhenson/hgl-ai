@@ -1,0 +1,47 @@
+{
+  "type": "object",
+  "properties": {
+    "host": {
+      "type": "string",
+      "minLength": 1
+    },
+    "hold": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "The restart hold answered."
+    },
+    "rules": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The revision of the rules document that carried the hold."
+    },
+    "boot": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The host's boot that the answer protects."
+    },
+    "outcome": {
+      "enum": [
+        "stopped",
+        "not-stopped"
+      ],
+      "description": "stopped: every seat of the host was held, and no turn starts in this boot. not-stopped: the clear of the hold was read first."
+    },
+    "seats": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+        "description": "A seat."
+      },
+      "description": "The seats of the host."
+    }
+  },
+  "required": [
+    "host",
+    "hold",
+    "boot",
+    "outcome"
+  ],
+  "description": "evt.bridge.drain: the one answer to one restart hold on a host. New: v2 has no drain answer."
+}

@@ -1,0 +1,102 @@
+{
+  "type": "object",
+  "properties": {
+    "action": {
+      "enum": [
+        "end",
+        "go-on"
+      ],
+      "description": "end: end a run or a wait. go-on: let a run go on to a new soft limit."
+    },
+    "turn": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "The running turn."
+    },
+    "wait": {
+      "type": "object",
+      "properties": {
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat."
+        },
+        "task": {
+          "type": "object",
+          "required": [
+            "repo",
+            "issue"
+          ],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+              "description": "A repository key."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "description": "A task: repository and issue."
+        },
+        "on": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "The build or run waited for."
+        }
+      },
+      "required": [
+        "seat",
+        "task"
+      ],
+      "description": "A seat's wait on a build or a test run."
+    },
+    "soft_limit_s": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "go-on: the new soft limit, in seconds from now."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "action"
+  ],
+  "description": "req.bridge.run: end a run or a wait, or let a run go on to a new soft limit. From v2's soft-limit answer (crates/roles/src/soft_limit.rs). The reply is reply.v1.",
+  "oneOf": [
+    {
+      "properties": {
+        "action": {
+          "const": "end"
+        }
+      },
+      "required": [
+        "turn"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "end"
+        }
+      },
+      "required": [
+        "wait"
+      ]
+    },
+    {
+      "properties": {
+        "action": {
+          "const": "go-on"
+        }
+      },
+      "required": [
+        "turn",
+        "soft_limit_s"
+      ]
+    }
+  ]
+}

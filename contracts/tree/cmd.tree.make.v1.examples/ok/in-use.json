@@ -1,0 +1,16 @@
+{
+  "args": [
+    "--repo",
+    "demo",
+    "--issue",
+    "12",
+    "--user",
+    "builder",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "w1 has the tree",
+    "code": "in-use"
+  }
+}

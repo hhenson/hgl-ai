@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "evt-0013-7c1e",
+    "kind": "evt.bridge.turn",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "turn": "t-0043",
+    "phase": "failed",
+    "host": "host-a",
+    "seat": "w2",
+    "note": {
+      "id": "note-0009-7c1e"
+    },
+    "ending": {
+      "kind": "restart"
+    }
+  }
+}

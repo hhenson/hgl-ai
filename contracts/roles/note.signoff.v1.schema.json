@@ -1,0 +1,39 @@
+{
+  "type": "object",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "A repository key."
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A full commit."
+    },
+    "main": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A full commit."
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1
+    },
+    "step": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "The decision that sent the note."
+    }
+  },
+  "required": [
+    "repo",
+    "pr",
+    "head"
+  ],
+  "description": "note.signoff: the coordinator's: ask the architect seat for a sign-off at one head, where the owner's bar is the architect's. Body of a note to a seat. New."
+}

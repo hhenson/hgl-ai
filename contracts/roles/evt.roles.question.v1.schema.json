@@ -1,0 +1,51 @@
+{
+  "type": "object",
+  "properties": {
+    "question": {
+      "type": "string",
+      "minLength": 1
+    },
+    "options": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 1
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "key",
+          "text"
+        ]
+      }
+    },
+    "suggestion": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The key of the option the role suggests."
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "A repository key."
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "required": [
+    "question"
+  ],
+  "description": "evt.roles.question: a question for the owner; the owner unit makes it one thread. From v2 event kind `question`."
+}

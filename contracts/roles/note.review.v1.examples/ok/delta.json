@@ -1,0 +1,31 @@
+{
+  "env": {
+    "id": "note-0005-7c1e",
+    "kind": "note.review",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "pr": 40,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+    },
+    "to": "w5"
+  },
+  "body": {
+    "repo": "demo",
+    "pr": 40,
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "scope": "delta",
+    "round": 2,
+    "earlier": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+    "review_base": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+    "findings": [
+      {
+        "receipt": "evt-0030-7c1e",
+        "text": "drain answers early"
+      }
+    ]
+  }
+}

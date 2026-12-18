@@ -1,0 +1,22 @@
+{
+  "args": [
+    "--request",
+    "relay.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn": "t-0042",
+    "seat": "w1",
+    "command": "status",
+    "read": {
+      "doc": "doc.state.task.demo.12"
+    }
+  },
+  "result": {
+    "value": {
+      "step": "review"
+    },
+    "revision": 40
+  }
+}

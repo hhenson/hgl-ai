@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "evt-0007-7c1e",
+    "kind": "evt.bridge.drain",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "host": "host-a",
+    "hold": "restart-host-a",
+    "rules": 81,
+    "boot": "b7e0c2d4",
+    "outcome": "stopped",
+    "seats": [
+      "w1",
+      "w2"
+    ]
+  }
+}

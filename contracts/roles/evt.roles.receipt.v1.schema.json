@@ -1,0 +1,123 @@
+{
+  "type": "object",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "A repository key."
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A full commit."
+    },
+    "main": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "The main the head was reviewed merged onto."
+    },
+    "review_base": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A delta review: the predecessor it left out."
+    },
+    "family": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "A model family."
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "effort": {
+      "type": "string",
+      "minLength": 1
+    },
+    "verdict": {
+      "enum": [
+        "clean",
+        "findings"
+      ]
+    },
+    "evidence": {
+      "type": "string",
+      "minLength": 1
+    },
+    "limitations": {
+      "type": "string"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "rule": {
+            "type": "string",
+            "minLength": 1
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "severity": {
+            "enum": [
+              "p0",
+              "p1",
+              "p2",
+              "p3"
+            ]
+          }
+        },
+        "required": [
+          "text"
+        ]
+      }
+    },
+    "disputes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "finding": {
+            "type": "string",
+            "minLength": 1
+          },
+          "outcome": {
+            "enum": [
+              "upheld",
+              "false-positive"
+            ]
+          }
+        },
+        "required": [
+          "finding",
+          "outcome"
+        ]
+      },
+      "description": "Earlier findings the author disputed."
+    }
+  },
+  "required": [
+    "repo",
+    "pr",
+    "head",
+    "main",
+    "family",
+    "model",
+    "verdict"
+  ],
+  "description": "evt.roles.receipt: a reviewer's receipt at one head. The reviewer is the envelope's seat. From v2 ReviewReceipt (crates/proto/src/records.rs)."
+}

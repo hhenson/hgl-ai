@@ -1,0 +1,56 @@
+{
+  "type": "object",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "A repository key."
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "class": {
+      "enum": [
+        "simple",
+        "standard",
+        "complex"
+      ]
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "base": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The ref to start from, where not main."
+    },
+    "branch": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The task's branch, where it has one already."
+    },
+    "priority": {
+      "enum": [
+        "normal",
+        "high"
+      ]
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1
+    },
+    "step": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "The decision that sent the note."
+    }
+  },
+  "required": [
+    "repo",
+    "issue",
+    "text"
+  ],
+  "description": "note.assign: the coordinator's: a task for a seat. Body of a note to a seat. From v2 Note kind `assign` (crates/proto/src/note.rs)."
+}

@@ -1,0 +1,318 @@
+{
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "request": {
+      "type": "object",
+      "properties": {
+        "turn": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "An id: one item, never a second."
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat."
+        },
+        "role": {
+          "enum": [
+            "controller",
+            "triage",
+            "architect",
+            "implementor",
+            "reviewer",
+            "debugger",
+            "test-writer",
+            "pin-updater"
+          ],
+          "description": "A role that roles runs in a seat."
+        },
+        "host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "note": {
+          "type": "object",
+          "properties": {
+            "env": {
+              "type": "object"
+            },
+            "body": {},
+            "place": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The place the hub gave a message in its stream."
+            }
+          },
+          "required": [
+            "env",
+            "place"
+          ],
+          "description": "The note itself, as the hub holds it, with its place."
+        },
+        "override": {
+          "type": "object",
+          "properties": {
+            "request": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+              "description": "An id: one item, never a second."
+            },
+            "way": {
+              "const": "ready"
+            },
+            "repo": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+              "description": "A repository key."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "A full commit."
+            }
+          },
+          "required": [
+            "request",
+            "way",
+            "repo",
+            "issue",
+            "head"
+          ],
+          "description": "A turn that the bridge's `ready` override starts: no model runs."
+        },
+        "rules": {
+          "type": "object",
+          "properties": {
+            "revision": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "A document's revision on the hub."
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "revision",
+            "text"
+          ],
+          "description": "The controller role only: the controller's text rules at the current revision."
+        },
+        "seat_binding": {
+          "type": "object",
+          "properties": {
+            "runtime": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The vendor CLI: claude, codex, agy, kimi."
+            },
+            "family": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,22}$",
+              "description": "A model family."
+            },
+            "model": {
+              "type": "string",
+              "minLength": 1
+            },
+            "effort": {
+              "type": "string",
+              "minLength": 1
+            },
+            "account": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "runtime",
+            "model"
+          ],
+          "description": "What the seat runs."
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "soft_s": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "hard_s": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "memory": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "description": "The turn's caps."
+        },
+        "session": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The vendor session to continue."
+        }
+      },
+      "required": [
+        "turn",
+        "seat",
+        "role"
+      ],
+      "description": "The turn request: what the bridge gives roles.",
+      "oneOf": [
+        {
+          "required": [
+            "note"
+          ]
+        },
+        {
+          "required": [
+            "override"
+          ]
+        }
+      ]
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "description": "cmd.roles.turn: `roles turn --request FILE --json`: one turn. Turn request in; the checked messages and the turn result out. Exit 0 where the turn ran, whatever its outcome. From v2 crates/roles/src/turn.rs and the bridge's role service.",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "enum": [
+                "done",
+                "crashed",
+                "limit",
+                "spent",
+                "refused"
+              ]
+            },
+            "messages": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "pattern": "^(evt\\.roles\\.[a-z][a-z0-9_-]*|req\\.[a-z][a-z0-9-]*\\.[a-z][a-z0-9_-]*|note\\.[a-z][a-z0-9-]*)$"
+                  },
+                  "body": {
+                    "description": "The body, by that kind's contract."
+                  },
+                  "about": {
+                    "type": "object"
+                  },
+                  "to": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                    "description": "A seat."
+                  }
+                },
+                "required": [
+                  "kind",
+                  "body"
+                ],
+                "description": "A checked message for the bridge to stamp and send."
+              },
+              "description": "The checked messages, in order. The bridge publishes each."
+            },
+            "session": {
+              "type": "string",
+              "minLength": 1
+            },
+            "summary": {
+              "type": "string",
+              "minLength": 1
+            },
+            "usage": {
+              "type": "object",
+              "properties": {
+                "input_tokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "output_tokens": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "error": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "outcome",
+            "messages"
+          ],
+          "description": "The turn result."
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A short stable reason, such as `in-use`."
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+              "description": "An id: one item, never a second."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader."
+        }
+      }
+    }
+  ]
+}

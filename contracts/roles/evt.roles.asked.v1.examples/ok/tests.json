@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "evt-0027-7c1e",
+    "kind": "evt.roles.asked",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "seat": "w1",
+    "role": "implementor"
+  },
+  "body": {
+    "ask": "tests",
+    "build": "b-5530",
+    "repo": "demo",
+    "issue": 12
+  }
+}

@@ -1,0 +1,145 @@
+{
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "lines": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "line": {
+            "enum": [
+              "started",
+              "usage",
+              "limit",
+              "result"
+            ]
+          },
+          "session": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The vendor session, new or continued."
+          },
+          "input_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "output_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "limit": {
+            "enum": [
+              "spent",
+              "rate"
+            ],
+            "description": "spent: the account's allowance. rate: a rate limit that passes."
+          },
+          "resets": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+            "description": "UTC, for a person to read. It orders nothing."
+          },
+          "ending": {
+            "enum": [
+              "done",
+              "spent",
+              "rate",
+              "refused",
+              "crashed",
+              "network",
+              "start-failed"
+            ],
+            "description": "done: the model finished. spent: the allowance is spent. refused: the vendor refused the run. crashed: the CLI failed. From v2 Parsed (quota, rate_limit, network, result_ok)."
+          },
+          "exit": {
+            "type": "integer",
+            "description": "The vendor CLI's exit status."
+          },
+          "error": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "line"
+        ],
+        "description": "One line.",
+        "oneOf": [
+          {
+            "properties": {
+              "line": {
+                "const": "started"
+              }
+            }
+          },
+          {
+            "properties": {
+              "line": {
+                "const": "usage"
+              }
+            }
+          },
+          {
+            "properties": {
+              "line": {
+                "const": "limit"
+              }
+            },
+            "required": [
+              "limit"
+            ]
+          },
+          {
+            "properties": {
+              "line": {
+                "const": "result"
+              }
+            },
+            "required": [
+              "ending"
+            ]
+          }
+        ]
+      },
+      "description": "The lines the command writes, one JSON object each, in order."
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit",
+    "lines"
+  ],
+  "description": "cmd.seat.run: `<adaptor> run --worktree DIR --model MODEL [--effort E] [--session ID] --prompt-file FILE`: a prompt in a worktree, in a new or a continued session. Lines out: started, usage, limit, and last the result with its session. Exit 0 where the result is done, else 1. Every vendor gives the same shapes. From v2 crates/seats/src/adapter.rs.",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        }
+      }
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "args": [
+    "demo-12",
+    "--build",
+    "b-5521",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "tree": "demo-12",
+    "build": "b-5521",
+    "commit": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+    "ref": "refs/hgl/build/b-5521"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "runtime": "codex",
+    "account": "acct-77c0",
+    "buckets": []
+  }
+}

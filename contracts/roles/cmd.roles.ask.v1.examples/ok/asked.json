@@ -1,0 +1,17 @@
+{
+  "args": [
+    "--question-file",
+    "q.md",
+    "--option",
+    "a=Keep it",
+    "--option",
+    "b=Use the card's",
+    "--suggest",
+    "b",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "id": "evt-0022-7c1e"
+  }
+}

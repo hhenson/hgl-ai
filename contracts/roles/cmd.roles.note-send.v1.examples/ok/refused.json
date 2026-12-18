@@ -1,0 +1,16 @@
+{
+  "args": [
+    "--to",
+    "w1",
+    "--kind",
+    "assign",
+    "--body-file",
+    "a.md",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "a role sends no `assign` note",
+    "code": "kind"
+  }
+}

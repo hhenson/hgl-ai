@@ -1,0 +1,80 @@
+{
+  "type": "object",
+  "properties": {
+    "turn": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "An id: one item, never a second."
+    },
+    "runtime": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The vendor CLI: claude, codex, agy, kimi."
+    },
+    "account": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The fingerprint of the vendor's account id."
+    },
+    "provider": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "The family whose service served the run."
+    },
+    "family": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "A model family."
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "effort": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task": {
+      "type": "object",
+      "required": [
+        "repo",
+        "issue"
+      ],
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+          "description": "A repository key."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "description": "A task: repository and issue."
+    },
+    "input_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "output_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "session": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "turn",
+    "runtime",
+    "account",
+    "model"
+  ],
+  "description": "evt.roles.run: a run's usage. From v2 ProviderTurnUsage (crates/proto/src/usage.rs) and event kind `run`."
+}

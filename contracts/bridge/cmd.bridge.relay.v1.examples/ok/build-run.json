@@ -1,0 +1,34 @@
+{
+  "args": [
+    "--request",
+    "relay.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn": "t-0042",
+    "seat": "w1",
+    "command": "build run",
+    "send": {
+      "kind": "req.builder.run",
+      "body": {
+        "purpose": "iterate",
+        "tree": "demo-12"
+      },
+      "about": {
+        "repo": "demo",
+        "issue": 12
+      }
+    }
+  },
+  "result": {
+    "id": "req-0100-7c1e",
+    "reply": {
+      "id": "req-0100-7c1e",
+      "outcome": "accepted",
+      "value": {
+        "build": "b-5521"
+      }
+    }
+  }
+}

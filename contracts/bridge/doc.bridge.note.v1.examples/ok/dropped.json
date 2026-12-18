@@ -1,0 +1,16 @@
+{
+  "note": "note-0012-7c1e",
+  "seat": "w3",
+  "end": {
+    "kind": "drop",
+    "request": "req-0091-7c1e",
+    "aside": "note-0012-7c1e"
+  },
+  "overrides": [
+    {
+      "request": "req-0091-7c1e",
+      "way": "drop",
+      "outcome": "done"
+    }
+  ]
+}

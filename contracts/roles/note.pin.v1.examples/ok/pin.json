@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "note-0016-7c1e",
+    "kind": "note.pin",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "app"
+    },
+    "to": "pin1"
+  },
+  "body": {
+    "repo": "app",
+    "landed": {
+      "repo": "demo",
+      "pr": 40,
+      "merge": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+    }
+  }
+}

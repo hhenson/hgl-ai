@@ -1,0 +1,11 @@
+{
+  "seat": "w1",
+  "repo": "demo",
+  "issue": 12,
+  "turn": {
+    "turn": "t-0042",
+    "note": "note-0007-7c1e",
+    "host": "host-a",
+    "started": "2026-12-18T16:33:00Z"
+  }
+}

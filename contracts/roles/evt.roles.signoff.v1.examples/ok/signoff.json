@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "evt-0013-7c1e",
+    "kind": "evt.roles.signoff",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "seat": "arch",
+    "role": "architect"
+  },
+  "body": {
+    "repo": "demo",
+    "pr": 40,
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "family": "claude",
+    "model": "opus",
+    "evidence": "Read against page 3."
+  }
+}

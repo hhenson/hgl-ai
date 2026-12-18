@@ -1,0 +1,14 @@
+{
+  "env": {
+    "id": "evt-0005-7c1e",
+    "kind": "evt.bridge.seat",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "host": "host-a",
+    "seat": "w2",
+    "state": "asleep"
+  }
+}

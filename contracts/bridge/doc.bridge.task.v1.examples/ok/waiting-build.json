@@ -1,0 +1,20 @@
+{
+  "seat": "w1",
+  "repo": "demo",
+  "issue": 12,
+  "turn": {
+    "turn": "t-0042",
+    "note": "note-0007-7c1e",
+    "started": "2026-12-18T16:33:00Z",
+    "ended": "2026-12-18T17:10:00Z",
+    "ending": "done"
+  },
+  "asks": [
+    {
+      "id": "req-0100-7c1e",
+      "kind": "build",
+      "ref": "b-5521",
+      "turn": "t-0042"
+    }
+  ]
+}

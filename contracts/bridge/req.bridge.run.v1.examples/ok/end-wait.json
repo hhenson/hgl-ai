@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "req-0020-7c1e",
+    "kind": "req.bridge.run",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "operator",
+    "until": "2026-12-18T16:39:00Z",
+    "reply": "_INBOX.coordinator.7c1e"
+  },
+  "body": {
+    "action": "end",
+    "wait": {
+      "seat": "w1",
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "on": "b-5521"
+    }
+  }
+}

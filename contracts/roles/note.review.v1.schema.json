@@ -1,0 +1,125 @@
+{
+  "type": "object",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "A repository key."
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A full commit."
+    },
+    "main": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "The main to review it merged onto."
+    },
+    "scope": {
+      "enum": [
+        "full",
+        "delta"
+      ]
+    },
+    "round": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "1 where the reviewer has no receipt on the pull request."
+    },
+    "earlier": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "From round 2: the head of the reviewer's latest receipt."
+    },
+    "review_base": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A delta: the predecessor it leaves out."
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "receipt": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+            "description": "The receipt event that holds the finding."
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          },
+          "link": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "text"
+        ]
+      },
+      "description": "The findings at `earlier`, to check."
+    },
+    "set": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "An id: one item, never a second."
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "pr": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "head": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$",
+                "description": "A full commit."
+              }
+            },
+            "required": [
+              "pr",
+              "head"
+            ]
+          }
+        }
+      },
+      "required": [
+        "id",
+        "members"
+      ],
+      "description": "Requests sent one reviewer together."
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1
+    },
+    "step": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "The decision that sent the note."
+    }
+  },
+  "required": [
+    "repo",
+    "pr",
+    "head"
+  ],
+  "description": "note.review: the coordinator's: review one pull request at one head, full or as a delta with the findings to check. Body of a note to a seat. From v2 Note kind `review` and ReviewStamp (crates/proto/src/review_stamp.rs)."
+}

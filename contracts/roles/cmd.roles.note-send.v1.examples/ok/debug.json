@@ -1,0 +1,16 @@
+{
+  "args": [
+    "--kind",
+    "debug",
+    "--run",
+    "r-881",
+    "--body-file",
+    "why.md",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "id": "evt-0021-7c1e",
+    "kind": "evt.roles.asked"
+  }
+}

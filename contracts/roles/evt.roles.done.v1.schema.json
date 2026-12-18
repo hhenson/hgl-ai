@@ -1,0 +1,28 @@
+{
+  "type": "object",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "A repository key."
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1
+    },
+    "outcome": {
+      "type": "string",
+      "minLength": 1,
+      "description": "What the turn left, such as `triaged` or `answered`."
+    }
+  },
+  "required": [
+    "repo",
+    "issue"
+  ],
+  "description": "evt.roles.done: a role finished its part of a task with no Ready. From v2 note kind `done`."
+}

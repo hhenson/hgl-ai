@@ -1,0 +1,25 @@
+{
+  "env": {
+    "id": "evt-0024-7c1e",
+    "kind": "evt.roles.escaped",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "seat": "t1",
+    "role": "triage"
+  },
+  "body": {
+    "repo": "demo",
+    "issue": 50,
+    "landed": {
+      "repo": "demo",
+      "pr": 40,
+      "merge": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+    },
+    "defect": "drain answers stopped before the seats are held"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "seat": "w1",
+  "repo": "demo",
+  "issue": 12,
+  "asks": [
+    {
+      "id": "req-0100-7c1e",
+      "kind": "coffee"
+    }
+  ]
+}

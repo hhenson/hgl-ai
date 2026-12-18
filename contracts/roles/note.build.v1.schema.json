@@ -1,0 +1,56 @@
+{
+  "type": "object",
+  "properties": {
+    "build": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "A build of the builder."
+    },
+    "purpose": {
+      "enum": [
+        "iterate",
+        "ready",
+        "gate",
+        "custom",
+        "release",
+        "artifact"
+      ]
+    },
+    "result": {
+      "enum": [
+        "built",
+        "failed"
+      ]
+    },
+    "platform": {
+      "type": "string",
+      "minLength": 1
+    },
+    "host": {
+      "type": "string",
+      "minLength": 1
+    },
+    "commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "What was built: the head, or the commit recorded of the tree."
+    },
+    "summary": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "A few lines."
+    },
+    "cold": {
+      "type": "boolean",
+      "description": "A custom build that fetched the artifacts."
+    }
+  },
+  "required": [
+    "build",
+    "result",
+    "summary"
+  ],
+  "description": "note.build: the builder's: the summary of a build the seat asked for, where it failed or nothing is to be tested. Body of a note to a seat. From v2 Note kind `build` (crates/proto/src/build.rs)."
+}

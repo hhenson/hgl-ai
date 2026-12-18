@@ -1,0 +1,87 @@
+{
+  "type": "object",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "A repository key."
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "branch": {
+      "type": "string",
+      "minLength": 1
+    },
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "The pushed head that Ready is for."
+    },
+    "base": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The ref the task started from."
+    },
+    "class": {
+      "enum": [
+        "simple",
+        "standard",
+        "complex"
+      ]
+    },
+    "authors": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{0,22}$",
+        "description": "A model family."
+      },
+      "description": "Model families whose turns ran in the task's tree."
+    },
+    "build": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "The `ready` build at the head."
+    },
+    "run": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "The tester's run whose `test` note said pass."
+    },
+    "override": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "`hgl-ai bridge override ready`: the request. The tester's pass was set aside, and nothing states it."
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "repo",
+    "issue",
+    "branch",
+    "head"
+  ],
+  "description": "evt.roles.ready: the role's statement that the work is done, at one pushed head. Only on the tester's pass of a `ready` build at that head, or by the bridge's `ready` override. From v2 Note kind `ready` and ReadyAuthors (crates/proto/src/records.rs).",
+  "oneOf": [
+    {
+      "required": [
+        "build",
+        "run"
+      ]
+    },
+    {
+      "required": [
+        "override"
+      ]
+    }
+  ]
+}

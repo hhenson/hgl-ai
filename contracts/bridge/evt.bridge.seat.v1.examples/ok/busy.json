@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "evt-0002-7c1e",
+    "kind": "evt.bridge.seat",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "host": "host-a",
+    "seat": "w1",
+    "state": "busy",
+    "turn": {
+      "turn": "t-0042",
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "note": "note-0007-7c1e",
+      "started": "2026-12-18T16:33:00Z"
+    }
+  }
+}

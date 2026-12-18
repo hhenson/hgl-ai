@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "req-0021-7c1e",
+    "kind": "req.bridge.run",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "bridge.host-a",
+    "seat": "controller",
+    "role": "controller",
+    "until": "2026-12-18T16:39:00Z",
+    "reply": "_INBOX.coordinator.7c1e"
+  },
+  "body": {
+    "action": "go-on",
+    "turn": "t-0042",
+    "soft_limit_s": 1800
+  }
+}

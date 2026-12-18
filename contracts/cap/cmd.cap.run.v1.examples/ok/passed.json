@@ -1,0 +1,28 @@
+{
+  "args": [
+    "8G",
+    "--time",
+    "2h",
+    "--soft",
+    "6G",
+    "--",
+    "cargo",
+    "test"
+  ],
+  "exit": 0,
+  "lines": [
+    {
+      "cap": "soft",
+      "limit": "memory",
+      "soft": "6G"
+    },
+    {
+      "cap": "result",
+      "limit": "none",
+      "peak_bytes": 6900000000,
+      "status": 0,
+      "command_status": 0,
+      "method": "scope"
+    }
+  ]
+}

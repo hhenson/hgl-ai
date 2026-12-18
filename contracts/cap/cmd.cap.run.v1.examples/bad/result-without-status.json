@@ -1,0 +1,12 @@
+{
+  "args": [
+    "8G"
+  ],
+  "exit": 0,
+  "lines": [
+    {
+      "cap": "result",
+      "limit": "none"
+    }
+  ]
+}

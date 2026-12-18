@@ -1,0 +1,70 @@
+{
+  "type": "object",
+  "properties": {
+    "run": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "A test run of the tester."
+    },
+    "build": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "A build of the builder."
+    },
+    "kind": {
+      "enum": [
+        "release",
+        "custom"
+      ]
+    },
+    "result": {
+      "enum": [
+        "passed",
+        "failed"
+      ]
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "result": {
+            "enum": [
+              "passed",
+              "failed",
+              "not-run"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "result"
+        ]
+      }
+    },
+    "failing": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "The failing tests."
+    },
+    "summary": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "run",
+    "build",
+    "result"
+  ],
+  "description": "note.test: the tester's: the summary of a test run the seat asked for, or that followed a build it asked for. Body of a note to a seat. New: the test half of v2's `build` note."
+}

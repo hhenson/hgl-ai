@@ -1,0 +1,173 @@
+{
+  "type": "object",
+  "properties": {
+    "seat": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "A seat."
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "A repository key."
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "turn": {
+      "type": "object",
+      "properties": {
+        "turn": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "An id: one item, never a second."
+        },
+        "note": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "An id: one item, never a second."
+        },
+        "override": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "An id: one item, never a second."
+        },
+        "host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "started": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+          "description": "UTC, for a person to read. It orders nothing."
+        },
+        "ended": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+          "description": "Written after the end is published."
+        },
+        "ending": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The kind of the ending, as evt.bridge.turn has it."
+        }
+      },
+      "required": [
+        "turn"
+      ],
+      "description": "The last turn of the task at this seat. It runs while `ended` is absent."
+    },
+    "asks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+            "description": "The ask: the request or event id it was sent as."
+          },
+          "kind": {
+            "enum": [
+              "build",
+              "test",
+              "debug",
+              "tests",
+              "question"
+            ]
+          },
+          "ref": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+            "description": "The build, run or thread, once known."
+          },
+          "turn": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+            "description": "An id: one item, never a second."
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+            "description": "UTC, for a person to read. It orders nothing."
+          }
+        },
+        "required": [
+          "id",
+          "kind"
+        ]
+      },
+      "description": "What the seat's turns asked for and have no answer to."
+    },
+    "taken": {
+      "type": "object",
+      "properties": {
+        "step": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "The id of a decision of the coordinator."
+        },
+        "request": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "The req.bridge.release."
+        },
+        "over": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "The turn the release was written over (`--over`)."
+        },
+        "barred": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+            "description": "An id: one item, never a second."
+          },
+          "description": "The asks listed at the release: no answer to one starts a turn here."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+          "description": "UTC, for a person to read. It orders nothing."
+        }
+      },
+      "required": [
+        "step",
+        "request"
+      ],
+      "description": "The task was taken from the seat."
+    },
+    "given": {
+      "type": "object",
+      "properties": {
+        "note": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "An id: one item, never a second."
+        },
+        "step": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "The id of a decision of the coordinator."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+          "description": "UTC, for a person to read. It orders nothing."
+        }
+      },
+      "required": [
+        "note"
+      ],
+      "description": "A later note of the coordinator gave the seat a step of the task again."
+    }
+  },
+  "required": [
+    "seat",
+    "repo",
+    "issue"
+  ],
+  "description": "doc.bridge.task.<seat>.<repo>.<n>: what a seat has of a task. Written by the kit's put-if-revision. From v2 TaskFile (crates/proto/src/task_tree.rs): the seat and task; the rest is new."
+}

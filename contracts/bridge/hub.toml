@@ -1,0 +1,25 @@
+# The bridge's rights on the hub (contracts/README.md, "Rights follow the names").
+unit = "bridge"
+# One identity for each work host; the hub proves which bridge published.
+identity = "bridge.<host>"
+
+# Exceptions to evt.bridge.> and doc.bridge.>:
+# evt.roles.> is roles', published by the bridge that ran the turn (contracts/roles/hub.toml).
+publishes = ["evt.roles.>"]
+# The notes of its roles, and its own `moved` note.
+notes = true
+
+# Who may send each req.bridge.<name> (page 3, "Who may ask what").
+[requests."req.bridge.run"]
+senders = ["coordinator", "bridge.<host>", "operator"]
+note = "a bridge for its controller role only"
+
+[requests."req.bridge.release"]
+senders = ["coordinator"]
+note = "for a `step` override that takes a task from a seat"
+
+[requests."req.bridge.override"]
+senders = ["operator"]
+
+[requests."req.bridge.health"]
+senders = ["deploy", "operator"]

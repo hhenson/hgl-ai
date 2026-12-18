@@ -1,0 +1,12 @@
+{
+  "args": [
+    "demo-12",
+    "q12-fix",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "3 files changed",
+    "code": "not-clean"
+  }
+}

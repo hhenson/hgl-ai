@@ -1,0 +1,19 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "runtime": "codex",
+    "account": "acct-77c0",
+    "plan": "pro",
+    "observed": "2026-12-18T16:00:00Z",
+    "buckets": [
+      {
+        "scope": "all",
+        "window": "5h",
+        "used_pct": 12
+      }
+    ]
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "note-0037-7c1e",
+    "kind": "note.moved",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "note": "note-0011-7c1e"
+    },
+    "to": "w4"
+  },
+  "body": {
+    "text": "please do this instead"
+  }
+}

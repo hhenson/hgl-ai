@@ -1,0 +1,10 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "not logged in",
+    "code": "login"
+  }
+}

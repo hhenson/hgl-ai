@@ -1,0 +1,155 @@
+{
+  "type": "object",
+  "properties": {
+    "note": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "The note's envelope id, which is the key."
+    },
+    "seat": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "The seat the note waits at, or went to."
+    },
+    "moves": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat."
+          },
+          "to": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat."
+          },
+          "request": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+            "description": "An id: one item, never a second."
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+            "description": "UTC, for a person to read. It orders nothing."
+          }
+        },
+        "required": [
+          "to",
+          "request"
+        ]
+      },
+      "description": "Each move, oldest first."
+    },
+    "end": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "turn",
+            "drop"
+          ]
+        },
+        "turn": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "An id: one item, never a second."
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat."
+        },
+        "host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "request": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "drop: the override that dropped it."
+        },
+        "aside": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "description": "drop: the message kept whole in doc.bridge.aside.<id>, where the hub still held the note."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+          "description": "UTC, for a person to read. It orders nothing."
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "description": "The note's one end: a turn or a drop.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "turn"
+            }
+          },
+          "required": [
+            "turn"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "drop"
+            }
+          },
+          "required": [
+            "request"
+          ]
+        }
+      ]
+    },
+    "overrides": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "request": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+            "description": "An id: one item, never a second."
+          },
+          "way": {
+            "enum": [
+              "deliver",
+              "drop",
+              "move"
+            ]
+          },
+          "outcome": {
+            "enum": [
+              "done",
+              "refused"
+            ]
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+            "description": "UTC, for a person to read. It orders nothing."
+          }
+        },
+        "required": [
+          "request",
+          "way"
+        ]
+      },
+      "description": "Every override that wrote this document, so one asked again finds its own write."
+    }
+  },
+  "required": [
+    "note",
+    "seat"
+  ],
+  "description": "doc.bridge.note.<id>: what became of one note: the seat it was moved to, and its end. Written by the kit's put-if-revision. New: v2 keeps this in the inbox record."
+}

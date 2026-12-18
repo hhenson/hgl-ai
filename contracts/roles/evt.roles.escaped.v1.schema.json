@@ -1,0 +1,49 @@
+{
+  "type": "object",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "A repository key."
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The issue triage traced."
+    },
+    "landed": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+          "description": "A repository key."
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "merge": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full commit."
+        }
+      },
+      "required": [
+        "repo",
+        "pr"
+      ],
+      "description": "The landed change the defect came from."
+    },
+    "defect": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "repo",
+    "issue",
+    "landed"
+  ],
+  "description": "evt.roles.escaped: triage traced a defect to a landed change. From v2 event kind `escaped`."
+}

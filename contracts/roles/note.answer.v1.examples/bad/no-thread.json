@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "note-0025-7c1e",
+    "kind": "note.answer",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "owner",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "to": "w1"
+  },
+  "body": {
+    "answer": "Yes."
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "env": {
+    "id": "evt-0011-7c1e",
+    "kind": "evt.bridge.turn",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "seat": "w1",
+    "role": "implementor"
+  },
+  "body": {
+    "turn": "t-0042",
+    "phase": "started",
+    "host": "host-a",
+    "seat": "w1",
+    "role": "implementor",
+    "runtime": "claude",
+    "family": "claude",
+    "model": "opus",
+    "note": {
+      "id": "note-0007-7c1e",
+      "kind": "note.assign",
+      "place": 115923,
+      "sender": "coordinator"
+    },
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "started": "2026-12-18T16:33:00Z"
+  }
+}

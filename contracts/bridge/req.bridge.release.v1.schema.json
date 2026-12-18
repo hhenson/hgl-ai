@@ -1,0 +1,35 @@
+{
+  "type": "object",
+  "properties": {
+    "seat": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "A seat."
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "A repository key."
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "step": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "description": "The `step` decision that takes the task from the seat."
+    },
+    "over": {
+      "type": "boolean",
+      "description": "Write over a turn that the document shows (`--over`): only where the seat's own bridge does not answer."
+    }
+  },
+  "required": [
+    "seat",
+    "repo",
+    "issue",
+    "step"
+  ],
+  "description": "req.bridge.release: take a task from a seat; the bridge starts no further turn of it there. New. The reply is reply.v1; a refusal names the turn that runs."
+}

@@ -1,0 +1,29 @@
+{
+  "env": {
+    "id": "note-0010-7c1e",
+    "kind": "note.sendback",
+    "v": 1,
+    "time": "2026-12-18T16:34:00Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "pr": 40,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+    },
+    "to": "w1"
+  },
+  "body": {
+    "repo": "demo",
+    "issue": 12,
+    "pr": 40,
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "branch": "q12-fix",
+    "findings": [
+      {
+        "text": "drain answers early"
+      }
+    ],
+    "text": "One P1 from w5."
+  }
+}
