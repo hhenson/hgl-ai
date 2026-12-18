@@ -1,21 +1,98 @@
 //! Runs a unit that is a service: connect, `evt.<unit>.up`, `req.<unit>.health` and
 //! `req.<unit>.override` with the unit's own ways and the two that every service has
 //! (`skip`, `unskip`). Keeps `doc.<unit>.aside.<id>`, publishes `evt.<unit>.override`
-//! and acts once for a request id.
+//! and records each override once for its id in `doc.<unit>.override.<id>`.
 //!
 //! A message that the unit cannot get past stays where it is and is tried again on the
-//! hub's clock, so nothing behind it is lost; `skip` sets it aside and the unit goes on.
+//! hub's clock, so nothing behind it is lost; `skip` sets it aside (v2's dead-letter
+//! `term` with the message kept, `crates/bus/src/inbox_release.rs`) and the unit goes
+//! on. The build stamp, the start time and the stop between units of work are v2's
+//! (`crates/bus/src/upgrade.rs`).
 
+use std::future::Future;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use serde_json::{Value, json};
-use tokio::sync::watch;
+use serde_json::Value;
+use tokio::sync::{oneshot, watch};
 
-use crate::hub::{Deliveries, Delivery, Draft, Hub, HubError, Message, Place, Result};
-use crate::log::Log;
-use crate::way::{self, Aside, Check, Outcome, Override, Record, Reply, SKIP, UNSKIP, WayOutcome};
+use crate::clock::{Clock, UtcClock, utc_stamp};
+use crate::hub::{Deliveries, Delivery, Draft, Hub, HubError, Message, Place, Result, new_id};
+use crate::way::{
+    self, Aside, Changed, Check, Outcome, Override, Record, Reply, SKIP, UNSKIP, Up, WayOutcome,
+};
+
+/// Deploy builds supply the full commit. Cargo tracks this input without consulting Git.
+pub const BUILD_COMMIT: Option<&str> = {
+    let commit = option_env!("HGL_AI_BUILD_COMMIT");
+    if let Some(sha) = commit {
+        assert!(is_head(sha), "HGL_AI_BUILD_COMMIT must be 40 hex digits");
+    }
+    commit
+};
+
+const fn is_head(sha: &str) -> bool {
+    let b = sha.as_bytes();
+    if b.len() != 40 {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if !matches!(b[i], b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A unit's version: its package's, with the stamped build's commit abbreviated.
+pub fn version(package: &str, commit: Option<&str>) -> String {
+    match commit {
+        Some(sha) => format!("{package} ({})", &sha[..12]),
+        None => package.into(),
+    }
+}
+
+/// Captured on entry to the binary, shared by all its lanes and heartbeats.
+pub fn started_at() -> &'static str {
+    static START: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    START.get_or_init(|| utc_stamp(UtcClock.now()))
+}
+
+/// The units of work a daemon finishes before it stops: a delivery and its
+/// acknowledgement. Each holds [`Quiesce::unit`] while it runs and lets it go before it
+/// waits for the next; [`until_stopped`] waits for the running ones and keeps new ones
+/// from starting.
+#[derive(Debug, Default)]
+pub struct Quiesce(tokio::sync::RwLock<()>);
+
+impl Quiesce {
+    /// Held while one unit of work runs; waits while the daemon is stopping.
+    pub async fn unit(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.0.read().await
+    }
+}
+
+/// Run `work` until `stop`; then until no unit of `gate` runs, and drop `work` there,
+/// between its units. `None`: stopped; `Some`: `work` ended on its own first.
+pub async fn until_stopped<T>(
+    gate: &Quiesce,
+    work: impl Future<Output = T>,
+    stop: impl Future<Output = ()>,
+) -> Option<T> {
+    let idle = async {
+        stop.await;
+        tracing::info!("stopping once the running work is done");
+        // Fair: once queued, no new unit starts before the running ones end.
+        gate.0.write().await
+    };
+    tokio::select! {
+        out = work => Some(out),
+        _idle = idle => None,
+    }
+}
 
 /// What a unit did with one message it consumed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +110,6 @@ pub enum Handled {
 pub struct Ctx {
     pub unit: String,
     pub hub: Arc<dyn Hub>,
-    pub log: Log,
 }
 
 /// A unit's own part of a service. The kit does the rest.
@@ -80,8 +156,8 @@ pub struct Service {
     filters: Vec<String>,
     ways: Vec<String>,
     boot: Option<String>,
+    host: Option<String>,
     retry: chrono::Duration,
-    log: Option<Log>,
 }
 
 impl Service {
@@ -93,8 +169,8 @@ impl Service {
             filters: Vec::new(),
             ways: Vec::new(),
             boot: None,
+            host: way::host(),
             retry: chrono::Duration::seconds(30),
-            log: None,
         }
     }
 
@@ -110,9 +186,10 @@ impl Service {
         self
     }
 
-    /// The host's boot, in place of reading it.
-    pub fn boot(mut self, boot: &str) -> Self {
+    /// The host's boot and name, in place of reading them.
+    pub fn boot(mut self, boot: &str, host: Option<&str>) -> Self {
         self.boot = Some(boot.to_owned());
+        self.host = host.map(str::to_owned);
         self
     }
 
@@ -122,37 +199,35 @@ impl Service {
         self
     }
 
-    pub fn log(mut self, log: Log) -> Self {
-        self.log = Some(log);
-        self
-    }
-
-    /// Take the requests, publish `up` and run until the hub's streams end.
+    /// Take the requests, publish `up` and run until stopped or the hub's streams end.
     pub async fn start<U: Unit>(self, unit: U) -> Result<Running> {
-        let log = self
-            .log
-            .clone()
-            .unwrap_or_else(|| Log::new(&self.unit, self.hub.clock()));
         let ctx = Ctx {
             unit: self.unit.clone(),
             hub: self.hub.clone(),
-            log,
         };
         let requests = self.hub.requests(&self.unit).await?;
         let messages = match self.filters.is_empty() {
             true => futures::stream::pending().boxed(),
             false => self.hub.consume(&self.unit, &self.filters).await?,
         };
-        let boot = self.boot.clone().unwrap_or_else(way::boot);
+        let up = Up {
+            version: self.version.clone(),
+            boot: self.boot.clone().unwrap_or_else(way::boot),
+            host: self.host.clone(),
+            running_commit: BUILD_COMMIT.map(str::to_owned),
+            started_at: started_at().to_owned(),
+            id: new_id(),
+            pid: std::process::id(),
+        };
+        let body = serde_json::to_value(&up).expect("up is JSON");
         self.hub
-            .publish(Draft::new(
-                format!("evt.{}.up", self.unit),
-                way::up(&self.version, &boot),
-            ))
+            .publish(Draft::new(format!("evt.{}.up", self.unit), body))
             .await?;
-        ctx.log.info("up", &[("version", json!(self.version))]);
+        tracing::info!(unit = %self.unit, version = %self.version, "up");
         let (status, rx) = watch::channel(Status::default());
+        let (stop, stopped) = oneshot::channel::<()>();
         let filters = self.filters.clone();
+        let gate = Arc::new(Quiesce::default());
         let runner = Runner {
             ctx,
             unit: Arc::new(unit),
@@ -161,11 +236,23 @@ impl Service {
             retry: self.retry,
             stuck: None,
             status,
+            gate: gate.clone(),
         };
-        let task = tokio::spawn(runner.run(requests, messages));
+        let task = tokio::spawn(async move {
+            let stop = async {
+                // A dropped sender is no stop.
+                if stopped.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            until_stopped(&gate, runner.run(requests, messages), stop)
+                .await
+                .unwrap_or(Ok(()))
+        });
         Ok(Running {
             filters,
             status: rx,
+            stop: Some(stop),
             task,
         })
     }
@@ -175,6 +262,7 @@ impl Service {
 pub struct Running {
     filters: Vec<String>,
     status: watch::Receiver<Status>,
+    stop: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<Result<()>>,
 }
 
@@ -197,11 +285,15 @@ impl Running {
             .unwrap_or_else(|_| self.status.borrow().clone())
     }
 
-    pub fn stop(self) {
-        self.task.abort();
+    /// Stop between units of work: the running one finishes, no other starts.
+    pub async fn stop(mut self) -> Result<()> {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.join().await
     }
 
-    /// Run until the service ends: a hub error, or the hub's streams closing.
+    /// Run until the service ends: a hub error, a stop, or the hub's streams closing.
     pub async fn join(self) -> Result<()> {
         self.task
             .await
@@ -225,11 +317,15 @@ struct Runner<U> {
     retry: chrono::Duration,
     stuck: Option<Stuck>,
     status: watch::Sender<Status>,
+    gate: Arc<Quiesce>,
 }
+
+const LATE: &str = "late: received after its until";
 
 impl<U: Unit> Runner<U> {
     async fn run(mut self, mut requests: Deliveries, mut messages: Deliveries) -> Result<()> {
         let clock = self.ctx.hub.clock();
+        let gate = self.gate.clone();
         loop {
             let again = self.stuck.as_ref().map(|s| s.again);
             let retry = async {
@@ -240,14 +336,21 @@ impl<U: Unit> Runner<U> {
             };
             tokio::select! {
                 r = requests.next() => match r {
-                    Some(d) => self.request(d?).await?,
+                    Some(d) => {
+                        let _unit = gate.unit().await;
+                        self.request(d?).await?;
+                    }
                     None => return Ok(()),
                 },
                 m = messages.next(), if self.stuck.is_none() => match m {
-                    Some(d) => self.message(d?).await?,
+                    Some(d) => {
+                        let _unit = gate.unit().await;
+                        self.message(d?).await?;
+                    }
                     None => return Ok(()),
                 },
                 () = retry => {
+                    let _unit = gate.unit().await;
                     let Stuck { delivery, message, .. } = self.stuck.take().expect("stuck");
                     self.handle(delivery, message).await?;
                 }
@@ -259,10 +362,8 @@ impl<U: Unit> Runner<U> {
         match d.message.clone() {
             Ok(m) => self.handle(d, m).await,
             Err(bad) => {
-                self.ctx.log.warn(
-                    "a message the kit cannot read",
-                    &[("subject", json!(bad.subject)), ("why", json!(bad.reason))],
-                );
+                tracing::warn!(unit = %self.ctx.unit, subject = %bad.subject, why = %bad.reason,
+                    "a message the kit cannot read");
                 let why = format!("its envelope: {}", bad.reason);
                 self.status.send_modify(|s| {
                     s.handled
@@ -276,10 +377,8 @@ impl<U: Unit> Runner<U> {
     async fn handle(&mut self, d: Delivery, m: Message) -> Result<()> {
         let handled = self.unit.handle(&self.ctx, &m).await;
         if let Handled::Stuck(why) = &handled {
-            self.ctx.log.warn(
-                "cannot get past a message",
-                &[("id", json!(m.env.id)), ("why", json!(why))],
-            );
+            tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "cannot get past a message");
+            d.in_progress().await?;
             let stuck = (m.env.id.clone(), why.clone());
             self.status.send_modify(|s| s.stuck = Some(stuck));
             self.stuck = Some(Stuck {
@@ -291,9 +390,7 @@ impl<U: Unit> Runner<U> {
             return Ok(());
         }
         if let Handled::Refused(why) = &handled {
-            self.ctx
-                .log
-                .warn("refused", &[("id", json!(m.env.id)), ("why", json!(why))]);
+            tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "refused");
         }
         d.ack().await?;
         self.status.send_modify(|s| {
@@ -305,7 +402,7 @@ impl<U: Unit> Runner<U> {
 
     async fn request(&mut self, d: Delivery) -> Result<()> {
         let Ok(m) = d.message.clone() else {
-            self.ctx.log.warn("a request the kit cannot read", &[]);
+            tracing::warn!(unit = %self.ctx.unit, "a request the kit cannot read");
             return d.ack().await;
         };
         let id = m.env.id.clone();
@@ -314,30 +411,27 @@ impl<U: Unit> Runner<U> {
         let reply = if name == "override" {
             self.override_(&m, late).await?
         } else if late {
-            Some(Reply::refused("late: received after its until"))
+            Reply::refused(LATE)
         } else if name == "health" {
-            Some(Reply::Value(way::health(
-                &self.version,
-                &self.checks().await,
-            )))
+            let checks = self.checks().await;
+            Reply::value(way::health(&self.ctx.unit, &self.version, &checks))
         } else {
-            Some(self.unit.request(&self.ctx, &m).await)
+            self.unit.request(&self.ctx, &m).await
         };
-        if let Some(reply) = reply {
-            if m.env.reply.is_some() {
-                self.ctx.hub.answer(&m, reply.body(&id)).await?;
-            }
-            self.status.send_modify(|s| s.answered.push(id));
+        if m.env.reply.is_some() {
+            self.ctx.hub.answer(&m, reply.body(&id)).await?;
         }
+        self.status.send_modify(|s| s.answered.push(id));
         d.ack().await
     }
 
     async fn checks(&self) -> Vec<Check> {
         let mut checks = vec![match &self.stuck {
-            None => Check::ok("messages"),
-            Some(s) => Check::failed(
+            None => Check::ok("messages", "none stuck"),
+            Some(s) => Check::fail(
                 "messages",
                 format!("cannot get past {}: {}", s.message.env.id, s.why),
+                format!("mend it, or set it aside: override {} skip", self.ctx.unit),
             ),
         }];
         checks.extend(self.unit.checks(&self.ctx).await);
@@ -348,46 +442,27 @@ impl<U: Unit> Runner<U> {
         format!("doc.{}.override.{id}", self.ctx.unit)
     }
 
-    /// One override, acted on once for its id. `None`: another instance has it.
-    async fn override_(&mut self, m: &Message, late: bool) -> Result<Option<Reply>> {
-        let hub = self.ctx.hub.clone();
+    async fn recorded(&self, name: &str) -> Result<Option<Reply>> {
+        let Some(doc) = self.ctx.hub.doc_get(name).await? else {
+            return Ok(None);
+        };
+        let record: Record = serde_json::from_value(doc.value)
+            .map_err(|e| HubError::Invalid(format!("{name}: {e}")))?;
+        Ok(Some(answer_of(&record).repeated()))
+    }
+
+    /// One override. Asked again under its id, it answers what was done.
+    async fn override_(&mut self, m: &Message, late: bool) -> Result<Reply> {
         let name = self.record_name(&m.env.id);
-        // Asked again: answer what was done.
-        let existing = hub.doc_get(&name).await?;
-        if let Some(doc) = &existing {
-            let record: Record = serde_json::from_value(doc.value.clone())
-                .map_err(|e| HubError::Invalid(format!("{name}: {e}")))?;
-            if record.outcome != Outcome::Working {
-                return Ok(Some(answer_of(&record)));
-            }
-        } else if late {
-            // Judged before the first write: one whose first write is made is finished.
-            return Ok(Some(Reply::refused("late: received after its until")));
+        if let Some(reply) = self.recorded(&name).await? {
+            return Ok(reply);
+        }
+        if late {
+            return Ok(Reply::refused(LATE));
         }
         let ov: Override = match serde_json::from_value(m.body.clone()) {
             Ok(ov) => ov,
-            Err(e) => return Ok(Some(Reply::refused(format!("not an override: {e}")))),
-        };
-        let mut record = Record {
-            request: m.env.id.clone(),
-            by: m.env.sender.clone(),
-            way: ov.way.clone(),
-            item: ov.item.clone(),
-            reason: ov.reason.clone(),
-            thread: ov.thread.clone(),
-            outcome: Outcome::Working,
-            why: None,
-            changed: Value::Null,
-            extra: Default::default(),
-        };
-        // The first write names the request, so two instances cannot both make it.
-        let revision = match existing {
-            Some(doc) => doc.revision,
-            None => match hub.doc_create(&name, to_value(&record)).await {
-                Ok(r) => r,
-                Err(HubError::Conflict { .. }) => return Ok(None),
-                Err(e) => return Err(e),
-            },
+            Err(e) => return Ok(Reply::refused(format!("not an override: {e}"))),
         };
         let outcome = match ov.way.as_str() {
             SKIP => self.skip(&ov, &m.env.id).await?,
@@ -395,32 +470,38 @@ impl<U: Unit> Runner<U> {
             w if self.ways.iter().any(|own| own == w) => self.unit.way(&self.ctx, &ov).await,
             w => WayOutcome::Refused(format!("{w} is not a way of {}", self.ctx.unit)),
         };
-        match outcome {
-            WayOutcome::Done { changed } => {
-                record.outcome = Outcome::Done;
-                record.changed = changed;
+        let (outcome, refusal, changed) = match outcome {
+            WayOutcome::Done(changed) => (Outcome::Done, None, changed),
+            WayOutcome::Refused(why) => (Outcome::Refused, Some(why), Changed::default()),
+        };
+        let record = Record {
+            request: m.env.id.clone(),
+            by: m.env.sender.clone(),
+            way: ov.way,
+            item: ov.item,
+            reason: ov.reason,
+            thread: ov.thread,
+            outcome,
+            refusal,
+            changed,
+        };
+        let hub = &self.ctx.hub;
+        let event = Draft::new(format!("evt.{}.override", self.ctx.unit), to_value(&record));
+        hub.publish(event.id(m.env.id.clone())).await?;
+        match hub.doc_create(&name, to_value(&record)).await {
+            Ok(_) => {}
+            // Another instance recorded it first: answer what it did.
+            Err(HubError::Conflict { .. }) => {
+                return Ok(self
+                    .recorded(&name)
+                    .await?
+                    .unwrap_or_else(|| answer_of(&record)));
             }
-            WayOutcome::Refused(why) => {
-                record.outcome = Outcome::Refused;
-                record.why = Some(why);
-            }
+            Err(e) => return Err(e),
         }
-        hub.publish(
-            Draft::new(format!("evt.{}.override", self.ctx.unit), to_value(&record))
-                .id(m.env.id.clone()),
-        )
-        .await?;
-        hub.doc_put(&name, to_value(&record), revision).await?;
-        self.ctx.log.info(
-            "override",
-            &[
-                ("request", json!(record.request)),
-                ("way", json!(record.way)),
-                ("item", json!(record.item)),
-                ("outcome", json!(record.outcome)),
-            ],
-        );
-        Ok(Some(answer_of(&record)))
+        tracing::info!(unit = %self.ctx.unit, request = %record.request, way = %record.way,
+            outcome = ?record.outcome, "override");
+        Ok(answer_of(&record))
     }
 
     fn aside_name(&self, id: &str) -> String {
@@ -428,67 +509,62 @@ impl<U: Unit> Runner<U> {
     }
 
     async fn skip(&mut self, ov: &Override, request: &str) -> Result<WayOutcome> {
-        let name = self.aside_name(&ov.item);
-        if self.stuck.as_ref().map(|s| s.message.env.id.as_str()) != Some(ov.item.as_str()) {
-            // Run twice for one request: the message is already aside.
-            if let Some(doc) = self.ctx.hub.doc_get(&name).await?
-                && doc.value.get("skip").and_then(Value::as_str) == Some(request)
-            {
-                return Ok(WayOutcome::Done {
-                    changed: json!({ "aside": name }),
-                });
-            }
+        let Some(id) = ov.item.id.clone() else {
+            return Ok(WayOutcome::Refused(
+                "skip names the message by its id".into(),
+            ));
+        };
+        let name = self.aside_name(&id);
+        if self.stuck.as_ref().map(|s| s.message.env.id.as_str()) != Some(id.as_str()) {
             return Ok(WayOutcome::Refused(format!(
-                "{} is not the message that {} cannot get past",
-                ov.item, self.ctx.unit
+                "{id} is not the message that {} cannot get past",
+                self.ctx.unit
             )));
         }
         let stuck = self.stuck.take().expect("stuck");
         let aside = Aside {
             message: stuck.message.to_json(),
-            subject: stuck.delivery.subject.clone(),
-            place: stuck.message.place,
-            stuck: stuck.why.clone(),
-            skip: request.to_owned(),
+            place: stuck.message.place.clone(),
+            skip: Some(request.to_owned()),
             unskip: None,
             extra: Default::default(),
         };
         let value = to_value(&aside);
         match self.ctx.hub.doc_get(&name).await? {
             // Set aside before and given again: this is a second time.
-            Some(doc) => self.ctx.hub.doc_put(&name, value, doc.revision).await?,
+            Some(doc) => self.ctx.hub.doc_update(&name, value, doc.revision).await?,
             None => self.ctx.hub.doc_create(&name, value).await?,
         };
-        stuck.delivery.ack().await?;
+        // v2's dead letter: never given again, kept whole in the aside doc.
+        stuck.delivery.term().await?;
         let place = stuck.message.place;
-        let id = stuck.message.env.id.clone();
         self.status.send_modify(|s| {
             s.stuck = None;
             s.handled
-                .push((place, id, Handled::Refused("set aside".into())));
+                .push((place, id.clone(), Handled::Refused("set aside".into())));
         });
-        Ok(WayOutcome::Done {
-            changed: json!({ "aside": name, "control": "the message stopped the unit" }),
-        })
+        Ok(WayOutcome::Done(Changed {
+            aside: Some(id),
+            ..Changed::default()
+        }))
     }
 
     async fn unskip(&mut self, ov: &Override, request: &str) -> Result<WayOutcome> {
-        let name = self.aside_name(&ov.item);
+        let Some(id) = ov.item.id.clone() else {
+            return Ok(WayOutcome::Refused(
+                "unskip names the message by its id".into(),
+            ));
+        };
+        let name = self.aside_name(&id);
         let Some(doc) = self.ctx.hub.doc_get(&name).await? else {
-            return Ok(WayOutcome::Refused(format!("{} is not set aside", ov.item)));
+            return Ok(WayOutcome::Refused(format!("{id} is not set aside")));
         };
         let mut aside: Aside = match serde_json::from_value(doc.value.clone()) {
             Ok(a) => a,
             Err(e) => return Ok(WayOutcome::Refused(format!("{name}: {e}"))),
         };
-        match aside.unskip.as_deref() {
-            Some(r) if r == request => {
-                return Ok(WayOutcome::Done {
-                    changed: json!({ "given": name }),
-                });
-            }
-            Some(_) => return Ok(WayOutcome::Refused(format!("{} is not set aside", ov.item))),
-            None => {}
+        if aside.unskip.is_some() {
+            return Ok(WayOutcome::Refused(format!("{id} is not set aside")));
         }
         let message = match aside.message() {
             Ok(m) => m,
@@ -503,14 +579,15 @@ impl<U: Unit> Runner<U> {
                 aside.unskip = Some(request.to_owned());
                 self.ctx
                     .hub
-                    .doc_put(&name, to_value(&aside), doc.revision)
+                    .doc_update(&name, to_value(&aside), doc.revision)
                     .await?;
-                let (place, id) = (message.place, message.env.id.clone());
+                let (place, mid) = (message.place, message.env.id);
                 self.status
-                    .send_modify(|s| s.handled.push((place, id, handled)));
-                Ok(WayOutcome::Done {
-                    changed: json!({ "given": name, "place": place }),
-                })
+                    .send_modify(|s| s.handled.push((place, mid, handled)));
+                Ok(WayOutcome::Done(Changed {
+                    aside: Some(id),
+                    ..Changed::default()
+                }))
             }
         }
     }
@@ -518,11 +595,72 @@ impl<U: Unit> Runner<U> {
 
 fn answer_of(record: &Record) -> Reply {
     match record.outcome {
-        Outcome::Refused => Reply::Refused(record.why.clone().unwrap_or_default()),
-        _ => Reply::Value(to_value(record)),
+        Outcome::Refused => Reply::refused(record.refusal.clone().unwrap_or_default()),
+        Outcome::Done => Reply::done(),
     }
 }
 
 fn to_value<T: serde::Serialize>(v: &T) -> Value {
     serde_json::to_value(v).expect("a shape of the kit is JSON")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// v2's `main.rs::version_only_abbreviates_a_stamped_build`.
+    #[test]
+    fn version_only_abbreviates_a_stamped_build() {
+        assert_eq!(version("3.0.0", None), "3.0.0");
+        assert_eq!(
+            version("3.0.0", Some("0123456789abcdef0123456789abcdef01234567")),
+            "3.0.0 (0123456789ab)"
+        );
+        assert!(is_head("0123456789abcdef0123456789abcdef01234567"));
+        assert!(!is_head("0123456789ABCDEF0123456789abcdef01234567"));
+    }
+
+    /// v2's `upgrade.rs::a_stop_lets_the_running_unit_finish_and_starts_no_other`, on
+    /// events in place of paused time.
+    #[tokio::test]
+    async fn a_stop_lets_the_running_unit_finish_and_starts_no_other() {
+        let gate = Quiesce::default();
+        let done = std::sync::Mutex::new(Vec::new());
+        let (in_second, second_runs) = oneshot::channel::<()>();
+        let (finish, finish_rx) = oneshot::channel::<()>();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let mut in_second = Some(in_second);
+        let mut finish_rx = Some(finish_rx);
+        let work = async {
+            for n in 0..10 {
+                let _unit = gate.unit().await;
+                if n == 1 {
+                    // The stop comes while the second unit runs.
+                    in_second.take().unwrap().send(()).unwrap();
+                    finish_rx.take().unwrap().await.unwrap();
+                }
+                done.lock().unwrap().push(n);
+            }
+        };
+        let (seen_tx, seen) = oneshot::channel::<()>();
+        // The stop queues for the gate in the same poll as it is seen.
+        let stop = async {
+            stop_rx.await.unwrap();
+            seen_tx.send(()).unwrap();
+        };
+        let drive = async {
+            second_runs.await.unwrap();
+            stop_tx.send(()).unwrap();
+            seen.await.unwrap();
+            finish.send(()).unwrap();
+        };
+        let (out, ()) = tokio::join!(until_stopped(&gate, work, stop), drive);
+        assert_eq!(out, None);
+        assert_eq!(*done.lock().unwrap(), vec![0, 1]);
+        // Work that ends on its own is returned.
+        assert_eq!(
+            until_stopped(&gate, async { 7 }, std::future::pending()).await,
+            Some(7)
+        );
+    }
 }

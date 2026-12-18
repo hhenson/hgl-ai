@@ -1,9 +1,10 @@
 //! Checks a JSON value against a schema in the words that `contracts/README.md` allows:
 //! `type`, `properties`, `required`, `items`, `enum`, `const`, `pattern`, `minimum`,
 //! `maximum`, `minLength`, `maxLength`, `oneOf`, `$ref` to a file under `contracts/`,
-//! and `description`. `$schema`, `$id` and `title` are read as notes. Nothing else is
-//! a word: a schema that uses one is refused, `additionalProperties` among them, since a
-//! reader ignores what it does not know. No third-party validator.
+//! `description`, and `additionalProperties` with a schema, for a map. `$schema` is a
+//! note. Nothing else is a word: a schema that uses one is refused, and so is
+//! `additionalProperties: false`, since a reader ignores what it does not know. No
+//! third-party validator.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,9 +27,8 @@ pub const WORDS: &[&str] = &[
     "oneOf",
     "$ref",
     "description",
+    "additionalProperties",
     "$schema",
-    "$id",
-    "title",
 ];
 
 const TYPES: &[&str] = &[
@@ -125,6 +125,14 @@ impl Schemas {
                     None => problems.push(format!("{}: properties is an object", here())),
                 },
                 "items" => self.words(v, file, &format!("{at}/items"), problems, seen),
+                "additionalProperties" if v.is_object() => {
+                    let at = format!("{at}/additionalProperties");
+                    self.words(v, file, &at, problems, seen);
+                }
+                "additionalProperties" => problems.push(format!(
+                    "{}: additionalProperties takes a schema, never {v}",
+                    here()
+                )),
                 "oneOf" => match v.as_array() {
                     Some(all) => {
                         for (i, sub) in all.iter().enumerate() {
@@ -273,12 +281,17 @@ impl Schemas {
                     }
                 }
             }
-            if let Some(Value::Object(props)) = map.get("properties") {
-                for (name, sub) in props {
-                    if let Some(field) = obj.get(name) {
-                        self.check(sub, file, field, &format!("{at}/{name}"), errors, depth);
-                    }
-                }
+            let props = map.get("properties").and_then(Value::as_object);
+            for (name, field) in obj {
+                let sub = match props.and_then(|p| p.get(name)) {
+                    Some(sub) => sub,
+                    // A map: each value of a key that `properties` does not name.
+                    None => match map.get("additionalProperties") {
+                        Some(sub) if sub.is_object() => sub,
+                        _ => continue,
+                    },
+                };
+                self.check(sub, file, field, &format!("{at}/{name}"), errors, depth);
             }
         }
         if let (Value::Array(items), Some(sub)) = (v, map.get("items")) {
@@ -400,6 +413,11 @@ mod tests {
                 json!({ "additionalProperties": false }),
             ),
             (
+                "u/map.v1.schema.json",
+                json!({ "type": "object", "properties": { "n": { "type": "string" } },
+                    "additionalProperties": { "type": "integer" } }),
+            ),
+            (
                 "u/out.v1.schema.json",
                 json!({ "$ref": "../../outside.json" }),
             ),
@@ -424,6 +442,14 @@ mod tests {
             assert!(!s.validate(&thing, &bad).is_empty(), "{bad}");
         }
         assert_eq!(s.check_words(&root.join("u/loose.v1.schema.json")).len(), 1);
+        let map = root.join("u/map.v1.schema.json");
+        assert_eq!(s.check_words(&map), Vec::<String>::new());
+        assert!(
+            s.validate(&map, &json!({ "n": "x", "a": 1, "b": 2 }))
+                .is_empty()
+        );
+        assert_eq!(s.validate(&map, &json!({ "n": "x", "a": "1" })).len(), 1);
+        assert_eq!(s.validate(&map, &json!({ "n": 1 })).len(), 1);
         assert_eq!(s.check_words(&root.join("u/out.v1.schema.json")).len(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -13,7 +13,7 @@ use crate::command::{self, Command};
 use crate::hub::{Hub, matches};
 use crate::service::{Handled, Running, Status};
 use crate::testing::player::{Contracts, Player, UnitToml};
-use crate::way::Reply;
+use crate::way::{Reply, State};
 
 /// What a contract test played and found. Empty findings: it passed.
 #[derive(Debug, Default)]
@@ -84,7 +84,7 @@ where
         ("health", json!({}), false),
         (
             "override",
-            json!({ "way": "skip", "item": "x-kit-none", "reason": "the contract test" }),
+            json!({ "way": "skip", "item": { "id": "x-kit-none" }, "reason": "the contract test" }),
             true,
         ),
     ] {
@@ -92,8 +92,8 @@ where
             Ok(id) => {
                 running.wait(|s| s.answered.contains(&id)).await;
                 r.played.push(format!("req.{name}.{what}"));
-                let reply = player.reply(&id).and_then(|m| Reply::of(&m.body));
-                if matches!(reply, Some(Reply::Refused(_))) != refused {
+                let reply = reply_to(&player, &id);
+                if reply.as_ref().map(|r| r.state == State::Refused) != Some(refused) {
                     r.findings
                         .push(format!("req.{name}.{what}: the reply {reply:?}"));
                 }
@@ -137,8 +137,17 @@ where
         ask_examples(&mut player, &mut running, id, &mut r).await;
     }
     r.findings.extend(player.check_published(&unit));
-    running.stop();
+    if let Err(e) = running.stop().await {
+        r.findings.push(format!("{name} stopped with {e}"));
+    }
     r
+}
+
+fn reply_to(player: &Player, id: &str) -> Option<Reply> {
+    player
+        .reply(id)
+        .and_then(|m| Reply::of(&m.body))
+        .map(|(_, r)| r)
 }
 
 /// Give each example of `id`; false when the unit is stuck and nothing more can be given.
@@ -197,9 +206,9 @@ async fn ask_examples(player: &mut Player, running: &mut Running, id: &str, r: &
             };
             running.wait(|s| s.answered.contains(&given)).await;
             r.played.push(ex.file.display().to_string());
-            match player.reply(&given).and_then(|m| Reply::of(&m.body)) {
+            match reply_to(player, &given) {
                 None => r.findings.push(format!("{}: no reply", ex.file.display())),
-                Some(Reply::Refused(_)) if !good => {}
+                Some(reply) if !good && reply.state == State::Refused => {}
                 Some(reply) if !good => {
                     r.findings.push(format!("{}: {reply:?}", ex.file.display()));
                 }

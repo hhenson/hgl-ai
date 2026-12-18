@@ -3,6 +3,7 @@
 //! hub's own events; none waits on real time.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -10,25 +11,25 @@ use serde_json::json;
 
 use crate::hub::memory::MemoryHub;
 use crate::hub::{Answer, Deliveries, Delivery, Draft, Hub, HubError, Revision};
-use crate::{Clock, ManualClock};
+use crate::{Clock, ScriptedClock};
 
 /// A hub to run the suite on. Its identities have the rights that follow the names.
 #[async_trait]
 pub trait Fixture: Send + Sync {
     async fn connect(&self, identity: &str) -> Arc<dyn Hub>;
     /// The clock that the hub's connections wait on.
-    fn clock(&self) -> &ManualClock;
+    fn clock(&self) -> &ScriptedClock;
 }
 
 /// The suite on the hub in memory.
 pub struct Memory {
     hub: MemoryHub,
-    clock: ManualClock,
+    clock: ScriptedClock,
 }
 
 impl Default for Memory {
     fn default() -> Self {
-        let (hub, clock) = MemoryHub::manual();
+        let (hub, clock) = MemoryHub::scripted();
         Self { hub, clock }
     }
 }
@@ -39,7 +40,7 @@ impl Fixture for Memory {
         Arc::new(self.hub.connect(identity))
     }
 
-    fn clock(&self) -> &ManualClock {
+    fn clock(&self) -> &ScriptedClock {
         &self.clock
     }
 }
@@ -111,7 +112,7 @@ pub async fn gives_each_message_its_place(f: &dyn Fixture) {
     let mut d = hub.consume("c", &["evt.order.>".into()]).await.unwrap();
     for place in places {
         let got = next(&mut d).await;
-        assert_eq!(got.place(), place);
+        assert_eq!(got.place(), &place);
         got.ack().await.unwrap();
     }
 }
@@ -120,9 +121,9 @@ pub async fn gives_again_what_is_not_acknowledged(f: &dyn Fixture) {
     let hub = f.connect("again").await;
     let p = hub.publish(event("evt.again.x", 1)).await.unwrap();
     let mut d = hub.consume("c", &["evt.again.>".into()]).await.unwrap();
-    next(&mut d).await.nak().await.unwrap();
+    next(&mut d).await.nak(Duration::ZERO).await.unwrap();
     let got = next(&mut d).await;
-    assert_eq!(got.place(), p.place);
+    assert_eq!(got.place(), &p.place);
     got.ack().await.unwrap();
 }
 
@@ -136,14 +137,14 @@ pub async fn keeps_what_a_durable_acknowledged(f: &dyn Fixture) {
     }
     let mut d = hub.consume("c", &["evt.durable.>".into()]).await.unwrap();
     let got = next(&mut d).await;
-    assert_eq!(got.place(), second.place);
+    assert_eq!(got.place(), &second.place);
     got.ack().await.unwrap();
     // Another name reads from the start.
     let mut other = hub
         .consume("other", &["evt.durable.>".into()])
         .await
         .unwrap();
-    assert!(next(&mut other).await.place() < second.place);
+    assert!(next(&mut other).await.place() < &second.place);
 }
 
 pub async fn delivers_a_note_to_its_seat(f: &dyn Fixture) {
@@ -174,7 +175,8 @@ pub async fn answers_a_request(f: &dyn Fixture) {
         let m = got.message.as_ref().unwrap().clone();
         assert_eq!(m.env.until, Some(until));
         assert_eq!(m.env.sender, "asker");
-        let body = json!({ "id": m.env.id, "value": m.body["a"].as_u64().unwrap() + 1 });
+        let sum = m.body["a"].as_u64().unwrap() + 1;
+        let body = json!({ "request": m.env.id, "outcome": "value", "value": sum });
         unit.answer(&m, body).await.unwrap();
         got.ack().await.unwrap();
         m.env.id
@@ -183,7 +185,11 @@ pub async fn answers_a_request(f: &dyn Fixture) {
     let Answer::Reply(reply) = answer.unwrap() else {
         panic!("no reply")
     };
-    assert_eq!(reply.body, json!({ "id": id, "value": 3 }));
+    assert_eq!(reply.env.kind, "reply.answerer.add");
+    assert_eq!(
+        reply.body,
+        json!({ "request": id, "outcome": "value", "value": 3 })
+    );
     assert_eq!(reply.env.sender, "answerer");
 }
 
@@ -204,13 +210,13 @@ pub async fn a_request_with_no_answer_is_asked_again(f: &dyn Fixture) {
         let got = next(&mut taken).await;
         let m = got.message.as_ref().unwrap().clone();
         assert_eq!(m.env.id, "r1");
-        unit.answer(&m, json!({ "id": "r1", "accepted": true }))
+        unit.answer(&m, json!({ "request": "r1", "outcome": "accepted" }))
             .await
             .unwrap();
         got.ack().await.unwrap();
     };
     let (answer, ()) = tokio::join!(ask, serve);
-    assert!(matches!(answer.unwrap(), Answer::Reply(r) if r.body["accepted"] == true));
+    assert!(matches!(answer.unwrap(), Answer::Reply(r) if r.body["outcome"] == "accepted"));
 }
 
 pub async fn fetches_a_message_by_id(f: &dyn Fixture) {
@@ -229,13 +235,13 @@ pub async fn keeps_documents_at_revisions(f: &dyn Fixture) {
     let r1 = hub.doc_create(name, json!({ "n": 1 })).await.unwrap();
     assert!(matches!(
         hub.doc_create(name, json!({ "n": 9 })).await,
-        Err(HubError::Conflict { expected: None, .. })
+        Err(HubError::Conflict { expected: 0, .. })
     ));
-    let r2 = hub.doc_put(name, json!({ "n": 2 }), r1).await.unwrap();
+    let r2 = hub.doc_update(name, json!({ "n": 2 }), r1).await.unwrap();
     assert!(r2 > r1);
     assert!(matches!(
-        hub.doc_put(name, json!({ "n": 3 }), r1).await,
-        Err(HubError::Conflict { expected: Some(r), .. }) if r == r1
+        hub.doc_update(name, json!({ "n": 3 }), r1).await,
+        Err(HubError::Conflict { expected, .. }) if expected == r1.0
     ));
     let now = hub.doc_get(name).await.unwrap().unwrap();
     assert_eq!((now.value, now.revision), (json!({ "n": 2 }), r2));
@@ -260,7 +266,7 @@ pub async fn watches_a_document(f: &dyn Fixture) {
     let r1 = hub.doc_create(name, json!(1)).await.unwrap();
     let mut w = hub.doc_watch(name).await.unwrap();
     assert_eq!(w.next().await.unwrap().unwrap().revision, r1);
-    let r2 = hub.doc_put(name, json!(2), r1).await.unwrap();
+    let r2 = hub.doc_update(name, json!(2), r1).await.unwrap();
     let got = w.next().await.unwrap().unwrap();
     assert_eq!((got.value, got.revision), (json!(2), r2));
     let rw = hub.doc_create("doc.watch.w", json!("w")).await.unwrap();

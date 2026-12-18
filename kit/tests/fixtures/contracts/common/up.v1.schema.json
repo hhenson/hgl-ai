@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.<unit>.up.",
+  "description": "up.v1: the body of `evt.<unit>.up`, which a service publishes when it starts. The kit publishes it. It ports v2's `BridgeInstance` (crates/proto/src/records.rs): `version` is `running_version`; `running_commit`, `started_at`, `id` and `pid` are v2's; `boot` and `host` are added.",
   "type": "object",
   "required": [
     "version",
@@ -8,12 +8,42 @@
   ],
   "properties": {
     "version": {
+      "description": "The unit's version.",
       "type": "string",
       "minLength": 1
     },
     "boot": {
+      "description": "The boot of its host: an id that changes each time the host starts.",
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "host": {
+      "description": "The host it runs on.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "running_commit": {
+      "description": "The full commit of a stamped build.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "started_at": {
+      "description": "When the process started, UTC.",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "id": {
+      "description": "The process's instance id.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "pid": {
+      "description": "The process id.",
+      "type": "integer",
+      "minimum": 1
     }
   }
 }

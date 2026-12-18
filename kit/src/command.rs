@@ -1,68 +1,61 @@
 //! A unit that is a command: `--json`, the exit codes 0, 1, 3 and 10, `health`, a request
-//! file in and JSON out. Standard output keeps v2's policy (`crates/output`): a reader
-//! that closed it ends the command with success.
+//! file in and JSON out. v2's command part (`crates/hgl-ai/src/cmd/mod.rs`: `Ctx`,
+//! `NotReady`, `exit_code_for`; `crates/hgl-ai/src/cmd/note.rs`: a body file read as
+//! `--body-file` is) and its standard output policy (`crates/output`): a reader that
+//! closed it ends the command with success.
 
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::PathBuf;
 
+use anyhow::{Context as _, bail};
 use serde_json::Value;
 
 use crate::hub::HubError;
+use crate::settings;
 use crate::way::{self, Check};
 
-/// The exit codes that every unit's commands use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Exit {
-    Done = 0,
-    Failed = 1,
-    /// A gate is not met.
-    Gate = 3,
-    /// The hub cannot be reached.
-    Unreachable = 10,
-}
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_FAIL: i32 = 1;
+pub const EXIT_NOT_READY: i32 = 3;
+pub const EXIT_UNREACHABLE: i32 = 10;
 
-impl Exit {
-    pub fn code(self) -> i32 {
-        self as i32
+/// The most a request file may hold: v2's `MAX_NOTE_BYTES`.
+pub const MAX_REQUEST_BYTES: usize = 1 << 20;
+
+/// A gate that is not satisfied; maps to exit status 3.
+#[derive(Debug, thiserror::Error)]
+#[error("not ready: {0}")]
+pub struct NotReady(pub String);
+
+pub fn exit_code_for(e: &anyhow::Error) -> i32 {
+    if let Some(w) = e.downcast_ref::<WithValue>() {
+        return exit_code_for(&w.error);
     }
-}
-
-/// A command that did not finish: its exit code, why, and any JSON it has.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Failure {
-    pub exit: Exit,
-    pub why: String,
-    pub value: Option<Value>,
-}
-
-impl Failure {
-    pub fn failed(why: impl Into<String>) -> Self {
-        Self {
-            exit: Exit::Failed,
-            why: why.into(),
-            value: None,
-        }
+    if e.downcast_ref::<NotReady>().is_some() {
+        return EXIT_NOT_READY;
     }
-
-    pub fn gate(why: impl Into<String>, value: Value) -> Self {
-        Self {
-            exit: Exit::Gate,
-            why: why.into(),
-            value: Some(value),
-        }
+    if let Some(HubError::Unreachable { .. }) = e.downcast_ref::<HubError>() {
+        return EXIT_UNREACHABLE;
     }
+    EXIT_FAIL
 }
 
-impl From<HubError> for Failure {
-    fn from(e: HubError) -> Self {
-        let exit = match e {
-            HubError::Unreachable(_) => Exit::Unreachable,
-            _ => Exit::Failed,
-        };
-        Self {
-            exit,
-            why: e.to_string(),
-            value: None,
+/// Global options every command sees.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Ctx {
+    pub host_file: Option<PathBuf>,
+    pub json: bool,
+    /// The rest of the arguments, in order.
+    pub args: Vec<String>,
+    /// The request file's JSON (`--request FILE`, `-` for standard input).
+    pub request: Option<Value>,
+}
+
+impl Ctx {
+    pub fn host_file(&self) -> anyhow::Result<PathBuf> {
+        match &self.host_file {
+            Some(p) => Ok(p.clone()),
+            None => Ok(settings::default_path()?),
         }
     }
 }
@@ -83,13 +76,12 @@ impl Done {
     }
 }
 
-/// One run's arguments: `--json` and `--request FILE` (`-` for standard input) taken
-/// out, the rest in order.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Invocation {
-    pub json: bool,
-    pub args: Vec<String>,
-    pub request: Option<Value>,
+/// A command that did not finish with JSON to print: a gate's findings, a failed health.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct WithValue {
+    pub error: anyhow::Error,
+    pub value: Value,
 }
 
 /// A unit's command.
@@ -97,42 +89,61 @@ pub trait Command {
     fn unit(&self) -> &str;
     fn version(&self) -> &str;
     /// The checks of `<command> health`.
-    fn checks(&self) -> Vec<Check> {
+    fn checks(&self, _ctx: &Ctx) -> Vec<Check> {
         Vec::new()
     }
-    fn run(&self, inv: &Invocation) -> Result<Done, Failure>;
+    fn run(&self, ctx: &Ctx) -> anyhow::Result<Done>;
 }
 
-/// Parse the arguments after the program's name.
-pub fn parse(args: &[String], stdin: &mut dyn Read) -> Result<Invocation, Failure> {
-    let mut inv = Invocation::default();
+/// Read up to `limit` bytes of UTF-8: v2's `read_bounded`.
+pub fn read_bounded(r: impl Read, what: &str, limit: usize) -> anyhow::Result<String> {
+    let mut buf = Vec::new();
+    r.take(limit as u64 + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading {what}"))?;
+    if buf.len() > limit {
+        bail!("{what} is over the {limit} byte limit");
+    }
+    String::from_utf8(buf).with_context(|| format!("{what} is not UTF-8"))
+}
+
+/// Parse the arguments after the program's name: `--json`, `--host-file FILE` and
+/// `--request FILE` taken out, the rest in order.
+pub fn parse(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
+    let mut ctx = Ctx::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        match a.as_str() {
-            "--json" => inv.json = true,
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_owned())),
+            _ => (a.as_str(), None),
+        };
+        let mut value = |name: &str| match inline.clone() {
+            Some(v) => Ok(v),
+            None => it
+                .next()
+                .cloned()
+                .with_context(|| format!("{name} needs a file")),
+        };
+        match flag {
+            "--json" if inline.is_none() => ctx.json = true,
+            "--host-file" => ctx.host_file = Some(value("--host-file")?.into()),
             "--request" => {
-                let file = it
-                    .next()
-                    .ok_or_else(|| Failure::failed("--request needs a file"))?;
-                inv.request = Some(read_request(file, stdin)?);
+                let file = value("--request")?;
+                let text = match file.as_str() {
+                    "-" => read_bounded(&mut *stdin, "standard input", MAX_REQUEST_BYTES)?,
+                    f => {
+                        let r = std::fs::File::open(f).with_context(|| format!("opening {f}"))?;
+                        read_bounded(r, f, MAX_REQUEST_BYTES)?
+                    }
+                };
+                let json =
+                    serde_json::from_str(&text).with_context(|| format!("the request {file}"))?;
+                ctx.request = Some(json);
             }
-            _ => match a.strip_prefix("--request=") {
-                Some(file) => inv.request = Some(read_request(file, stdin)?),
-                None => inv.args.push(a.clone()),
-            },
+            _ => ctx.args.push(a.clone()),
         }
     }
-    Ok(inv)
-}
-
-fn read_request(file: &str, stdin: &mut dyn Read) -> Result<Value, Failure> {
-    let mut text = String::new();
-    let read = match file {
-        "-" => stdin.read_to_string(&mut text).map(drop),
-        f => std::fs::read_to_string(Path::new(f)).map(|t| text = t),
-    };
-    read.map_err(|e| Failure::failed(format!("reading the request {file}: {e}")))?;
-    serde_json::from_str(&text).map_err(|e| Failure::failed(format!("the request {file}: {e}")))
+    Ok(ctx)
 }
 
 /// Run one command and print its result; returns the exit code.
@@ -144,19 +155,24 @@ pub fn run(
     err: &mut dyn Write,
 ) -> i32 {
     let json = args.iter().any(|a| a == "--json");
-    let result = parse(args, stdin).and_then(|inv| match inv.args.first().map(String::as_str) {
-        Some("health") => health(cmd),
-        _ => cmd.run(&inv),
+    let result = parse(args, stdin).and_then(|ctx| match ctx.args.first().map(String::as_str) {
+        Some("health") => health(cmd, &ctx),
+        _ => cmd.run(&ctx),
     });
-    let (exit, value, text) = match result {
-        Ok(done) => (Exit::Done, done.value, done.text),
-        Err(f) => {
-            let mut value = f.value.unwrap_or_else(|| serde_json::json!({}));
+    let (code, value, text) = match result {
+        Ok(done) => (EXIT_OK, done.value, done.text),
+        Err(e) => {
+            let code = exit_code_for(&e);
+            let mut value = match e.downcast_ref::<WithValue>() {
+                Some(w) => w.value.clone(),
+                None => serde_json::json!({}),
+            };
             if let Value::Object(map) = &mut value {
-                map.entry("error").or_insert_with(|| f.why.clone().into());
+                map.entry("error")
+                    .or_insert_with(|| format!("{e:#}").into());
             }
-            drop(writeln!(err, "{}: {}", cmd.unit(), f.why));
-            (f.exit, value, String::new())
+            drop(writeln!(err, "{}: {e:#}", cmd.unit()));
+            (code, value, String::new())
         }
     };
     let printed = if json {
@@ -168,48 +184,112 @@ pub fn run(
     };
     match printed {
         // A reader that closed standard output: the command still did its work.
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => 0,
-        Err(_) => Exit::Failed.code(),
-        Ok(()) => exit.code(),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => EXIT_OK,
+        Err(_) => EXIT_FAIL,
+        Ok(()) => code,
     }
 }
 
-fn health(cmd: &dyn Command) -> Result<Done, Failure> {
-    let checks = cmd.checks();
-    let value = way::health(cmd.version(), &checks);
-    let text = checks
-        .iter()
-        .map(|c| match &c.detail {
-            Some(d) => format!("{} {}: {d}", if c.ok { "ok" } else { "FAILED" }, c.name),
-            None => format!("{} {}", if c.ok { "ok" } else { "FAILED" }, c.name),
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if checks.iter().all(|c| c.ok) {
-        Ok(Done::new(
+fn health(cmd: &dyn Command, ctx: &Ctx) -> anyhow::Result<Done> {
+    let checks = cmd.checks(ctx);
+    let value = way::health(cmd.unit(), cmd.version(), &checks);
+    let lines: Vec<String> = checks.iter().map(Check::line).collect();
+    if way::any_fail(&checks) {
+        return Err(WithValue {
+            error: anyhow::anyhow!("a check failed"),
             value,
-            format!("{} {}\n{text}", cmd.unit(), cmd.version()),
-        ))
-    } else {
-        Err(Failure {
-            exit: Exit::Failed,
-            why: "a check failed".into(),
-            value: Some(value),
-        })
+        }
+        .into());
     }
+    let text = format!("{} {}\n{}", cmd.unit(), cmd.version(), lines.join("\n"));
+    Ok(Done::new(value, text))
 }
 
-/// The program's `main`: the process's arguments, standard input and output.
+/// The program's `main`: the log set-up, the process's arguments, standard input and
+/// output.
 pub fn main(cmd: &dyn Command) -> std::process::ExitCode {
+    crate::log::init("warn");
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = run(
         cmd,
         &args,
         &mut io::stdin().lock(),
-        &mut io::stdout().lock(),
+        &mut stdout().lock(),
         &mut io::stderr().lock(),
     );
     std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
+}
+
+#[macro_export]
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        $crate::command::print_result(write!($crate::command::stdout(), $($arg)*));
+    }};
+}
+
+#[macro_export]
+macro_rules! println {
+    () => {{
+        use std::io::Write as _;
+        $crate::command::print_result(writeln!($crate::command::stdout()));
+    }};
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        $crate::command::print_result(writeln!($crate::command::stdout(), $($arg)*));
+    }};
+}
+
+/// Standard output, which exits the process with success when its reader has closed it.
+pub struct Stdout(io::Stdout);
+
+impl Stdout {
+    pub fn lock(&self) -> StdoutLock {
+        StdoutLock(self.0.lock())
+    }
+}
+
+impl Write for Stdout {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        stdout_result(self.0.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        stdout_result(self.0.flush())
+    }
+}
+
+pub struct StdoutLock(io::StdoutLock<'static>);
+
+impl Write for StdoutLock {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        stdout_result(self.0.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        stdout_result(self.0.flush())
+    }
+}
+
+pub fn stdout() -> Stdout {
+    Stdout(io::stdout())
+}
+
+/// Stdout without the quiet-exit adapter, for callers that must clean up before exiting.
+pub fn raw_stdout() -> io::Stdout {
+    io::stdout()
+}
+
+fn stdout_result<T>(result: io::Result<T>) -> io::Result<T> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => std::process::exit(0),
+        result => result,
+    }
+}
+
+#[doc(hidden)]
+pub fn print_result(result: io::Result<()>) {
+    result.unwrap_or_else(|e| panic!("failed printing to stdout: {e}"));
 }
 
 #[cfg(test)]
@@ -226,15 +306,26 @@ mod tests {
         fn version(&self) -> &str {
             "v1"
         }
-        fn checks(&self) -> Vec<Check> {
-            vec![Check::ok("store")]
+        fn checks(&self, ctx: &Ctx) -> Vec<Check> {
+            match ctx.args.get(1).map(String::as_str) {
+                Some("broken") => vec![Check::fail("store", "gone", "make it")],
+                _ => vec![Check::ok("store", "here")],
+            }
         }
-        fn run(&self, inv: &Invocation) -> Result<Done, Failure> {
-            match inv.args.first().map(String::as_str) {
-                Some("say") => Ok(Done::new(json!({ "said": inv.request.clone() }), "said it")),
-                Some("gate") => Err(Failure::gate("not met", json!({ "missing": ["linux"] }))),
-                Some("hub") => Err(HubError::Unreachable("no route".into()).into()),
-                _ => Err(Failure::failed("no such verb")),
+        fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
+            match ctx.args.first().map(String::as_str) {
+                Some("say") => Ok(Done::new(json!({ "said": ctx.request.clone() }), "said it")),
+                Some("gate") => Err(WithValue {
+                    error: NotReady("not met".into()).into(),
+                    value: json!({ "missing": ["linux"] }),
+                }
+                .into()),
+                Some("hub") => Err(HubError::Unreachable {
+                    url: "nats://hub".into(),
+                    reason: "no route".into(),
+                }
+                .into()),
+                _ => bail!("no such verb"),
             }
         }
     }
@@ -256,20 +347,28 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(out.trim(), r#"{"said":{"n":1}}"#);
         assert_eq!(call(&["say"], "").1, "said it\n");
+        let big = "x".repeat(MAX_REQUEST_BYTES + 1);
+        let (code, _, err) = call(&["say", "--request=-"], &big);
+        assert_eq!(code, 1);
+        assert!(err.contains("over the"), "{err}");
     }
 
+    /// With v2's `bus_cli::unreachable_hub_is_status_10`, at the mapping: the hub's half
+    /// is hgl-ai#2384's.
     #[test]
     fn the_exit_codes() {
         let (code, out, err) = call(&["gate", "--json"], "");
-        assert_eq!(code, 3);
+        assert_eq!(code, EXIT_NOT_READY);
         assert_eq!(
             serde_json::from_str::<Value>(&out).unwrap(),
-            json!({ "missing": ["linux"], "error": "not met" })
+            json!({ "missing": ["linux"], "error": "not ready: not met" })
         );
-        assert_eq!(err, "echo: not met\n");
-        assert_eq!(call(&["hub"], "").0, 10);
-        assert_eq!(call(&["nothing"], "").0, 1);
-        assert_eq!(call(&["say", "--request", "-"], "not json").0, 1);
+        assert_eq!(err, "echo: not ready: not met\n");
+        let (code, _, err) = call(&["hub"], "");
+        assert_eq!(code, EXIT_UNREACHABLE);
+        assert!(err.contains("hub unreachable"), "{err}");
+        assert_eq!(call(&["nothing"], "").0, EXIT_FAIL);
+        assert_eq!(call(&["say", "--request", "-"], "not json").0, EXIT_FAIL);
     }
 
     #[test]
@@ -278,7 +377,23 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(
             serde_json::from_str::<Value>(&out).unwrap(),
-            json!({ "version": "v1", "checks": [{ "name": "store", "ok": true }] })
+            json!({ "unit": "echo", "version": "v1",
+                "checks": [{ "name": "store", "level": "ok", "detail": "here" }] })
         );
+        assert_eq!(call(&["health"], "").1, "echo v1\nok   store: here\n");
+        let (code, out, _) = call(&["health", "broken", "--json"], "");
+        assert_eq!(code, EXIT_FAIL);
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap()["checks"][0]["level"],
+            "fail"
+        );
+    }
+
+    #[test]
+    fn the_host_file_is_an_option() {
+        let args = ["--host-file", "h.toml", "x"].map(String::from);
+        let ctx = parse(&args, &mut io::empty()).unwrap();
+        assert_eq!(ctx.host_file().unwrap(), PathBuf::from("h.toml"));
+        assert_eq!(ctx.args, ["x"]);
     }
 }

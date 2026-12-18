@@ -9,10 +9,11 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::clock::utc_stamp;
 use crate::hub::memory::MemoryHub;
 use crate::hub::{Hub, Message, Place};
 use crate::testing::schema::Schemas;
-use crate::{Clock, ManualClock, Time};
+use crate::{Clock, ScriptedClock, Time};
 
 /// The identity the player sends as. The hub accepts an override from it alone.
 pub const OPERATOR: &str = "operator";
@@ -195,7 +196,7 @@ pub fn doc_contract_of(unit: &UnitToml, name: &str) -> Option<String> {
 /// The hub in memory with the contracts at hand.
 pub struct Player {
     pub hub: MemoryHub,
-    pub clock: ManualClock,
+    pub clock: ScriptedClock,
     pub contracts: Contracts,
     /// The seat a note is given to.
     pub seat: String,
@@ -204,7 +205,7 @@ pub struct Player {
 
 impl Player {
     pub fn new(contracts: &[PathBuf]) -> Result<Self, String> {
-        let (hub, clock) = MemoryHub::manual();
+        let (hub, clock) = MemoryHub::scripted();
         hub.only("req.*.override", &[OPERATOR]);
         Ok(Self {
             hub,
@@ -247,8 +248,8 @@ impl Player {
                 format!("note.{}", self.seat)
             }
             Some("req") => {
-                env.insert("until".into(), json!(self.until()));
-                env.insert("reply".into(), format!("reply.{OPERATOR}.{id}").into());
+                env.insert("until".into(), utc_stamp(self.until()).into());
+                env.insert("reply".into(), format!("_INBOX.{OPERATOR}.{id}").into());
                 kind.clone()
             }
             Some("evt") => kind.clone(),
@@ -269,7 +270,7 @@ impl Player {
         let example = json!({
             "env": {
                 "id": "", "kind": format!("req.{unit}.{name}"), "v": 1,
-                "time": self.clock.now(), "sender": OPERATOR,
+                "time": utc_stamp(self.clock.now()), "sender": OPERATOR,
             },
             "body": body,
         });

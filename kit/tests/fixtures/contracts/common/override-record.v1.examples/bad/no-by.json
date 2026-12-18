@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
+    "kind": "evt.state.override",
+    "v": 1,
+    "time": "20261218T163356Z",
+    "sender": "state"
+  },
+  "body": {
+    "request": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
+    "way": "skip",
+    "item": {
+      "id": "m1"
+    },
+    "reason": "stuck",
+    "outcome": "done"
+  }
+}

@@ -85,9 +85,80 @@ impl CommandPlayer {
     }
 }
 
+/// One command line: v2's `Cmd` (`crates/install/src/sys.rs`), its words only. A run of
+/// the stand-in is one, kept as [`CommandPlayer::runs`] gives it, as v2's `Fake` keeps
+/// `cmds`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cmd {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+impl Cmd {
+    pub fn new(program: impl Into<String>) -> Self {
+        Cmd {
+            program: program.into(),
+            ..Cmd::default()
+        }
+    }
+    pub fn arg(mut self, a: impl Into<String>) -> Self {
+        self.args.push(a.into());
+        self
+    }
+    pub fn args<I, S>(mut self, it: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args.extend(it.into_iter().map(Into::into));
+        self
+    }
+    pub fn env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+        self.env.push((k.into(), v.into()));
+        self
+    }
+    /// Program and arguments.
+    pub fn argv(&self) -> Vec<String> {
+        std::iter::once(self.program.clone())
+            .chain(self.args.iter().cloned())
+            .collect()
+    }
+    /// The program and arguments joined with single spaces (test matching).
+    pub fn line(&self) -> String {
+        self.argv().join(" ")
+    }
+}
+
+/// Quote one word for a POSIX shell when it needs it.
+pub fn shell_quote(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%^".contains(c));
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+impl std::fmt::Display for Cmd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let words: Vec<String> = self.argv().iter().map(|w| shell_quote(w)).collect();
+        f.write_str(&words.join(" "))
+    }
+}
+
+/// The test program, run into the stand-in's test.
 #[cfg(unix)]
-fn quote(p: &Path) -> String {
-    format!("'{}'", p.display().to_string().replace('\'', r"'\''"))
+fn serving(exe: &Path) -> Cmd {
+    Cmd::new(exe.display().to_string()).args([
+        TEST,
+        "--quiet",
+        "--nocapture",
+        "--test-threads",
+        "1",
+    ])
 }
 
 #[cfg(unix)]
@@ -99,13 +170,13 @@ fn launcher(dir: &Path, exe: &Path) -> Result<PathBuf, String> {
 i=0
 for a in "$@"; do export "{ARG_ENV}$i=$a"; i=$((i+1)); done
 export {ARGC_ENV}=$i {DIR_ENV}={dir} {OUT_ENV}={dir}/out.$$
-{exe} {TEST} --quiet --nocapture --test-threads 1 >/dev/null
+{serve} >/dev/null
 code=$?
 if [ -f "${OUT_ENV}" ]; then cat "${OUT_ENV}"; rm -f "${OUT_ENV}"; fi
 exit $code
 "#,
-        dir = quote(dir),
-        exe = quote(exe),
+        dir = shell_quote(&dir.display().to_string()),
+        serve = serving(exe),
     );
     std::fs::write(&program, script).map_err(|e| e.to_string())?;
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
@@ -211,4 +282,23 @@ fn split(args: &[String]) -> Result<(Vec<String>, Value), String> {
         request = serde_json::from_str(&text).map_err(|e| format!("the request: {e}"))?;
     }
     Ok((plain, request))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// v2's `sys::tests::quoting`.
+    #[test]
+    fn quoting() {
+        assert_eq!(shell_quote("abc-1.2/x"), "abc-1.2/x");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        assert_eq!(shell_quote(""), "''");
+        let c = Cmd::new("tmux")
+            .args(["new-session", "-s", "hgl-w1"])
+            .arg("a b");
+        assert_eq!(c.to_string(), "tmux new-session -s hgl-w1 'a b'");
+        assert_eq!(c.line(), "tmux new-session -s hgl-w1 a b");
+    }
 }

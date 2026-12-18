@@ -1,5 +1,7 @@
 //! The clock: the envelope's time and every wait on a time. A unit gets it from its hub,
-//! so a test drives it by hand and no unit test reads or waits on real time.
+//! so a test drives it by hand and no unit test reads or waits on real time. v2's
+//! `TickClock` (`crates/bus/src/tick.rs`), with its `UtcClock` and `ScriptedClock`,
+//! and the compact stamp of `crates/proto/src/note.rs`.
 
 use std::sync::Arc;
 
@@ -17,12 +19,12 @@ pub trait Clock: Send + Sync {
     async fn until(&self, time: Time);
 }
 
-/// The host's clock.
+/// Production wall clock backed by `chrono::Utc::now()`.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct SystemClock;
+pub struct UtcClock;
 
 #[async_trait]
-impl Clock for SystemClock {
+impl Clock for UtcClock {
     fn now(&self) -> Time {
         Utc::now()
     }
@@ -37,13 +39,14 @@ impl Clock for SystemClock {
     }
 }
 
-/// A clock that moves only when it is told to.
+/// Deterministic scripted clock for unit and integration tests: it moves only when it is
+/// told to.
 #[derive(Debug, Clone)]
-pub struct ManualClock {
+pub struct ScriptedClock {
     now: Arc<watch::Sender<Time>>,
 }
 
-impl ManualClock {
+impl ScriptedClock {
     pub fn new(start: Time) -> Self {
         Self {
             now: Arc::new(watch::Sender::new(start)),
@@ -65,7 +68,7 @@ impl ManualClock {
 }
 
 #[async_trait]
-impl Clock for ManualClock {
+impl Clock for ScriptedClock {
     fn now(&self) -> Time {
         *self.now.borrow()
     }
@@ -77,13 +80,87 @@ impl Clock for ManualClock {
     }
 }
 
+/// UTC timestamp in the protocol's compact form, `YYYYMMDDTHHMMSSZ`.
+pub fn utc_stamp(t: Time) -> String {
+    t.format("%Y%m%dT%H%M%SZ").to_string()
+}
+
+/// A compact stamp read back: exactly `YYYYMMDDTHHMMSSZ`, ASCII digits, a real time.
+pub fn parse_stamp(s: &str) -> Option<Time> {
+    let b = s.as_bytes();
+    let shape = b.len() == 16
+        && b[8] == b'T'
+        && b[15] == b'Z'
+        && b[..8].iter().chain(&b[9..15]).all(u8::is_ascii_digit);
+    if !shape {
+        return None;
+    }
+    chrono::NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%SZ")
+        .ok()
+        .map(|n| n.and_utc())
+}
+
+/// Serde for a [`Time`] as a compact stamp.
+pub mod compact {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::{Time, parse_stamp, utc_stamp};
+
+    pub fn serialize<S: Serializer>(t: &Time, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&utc_stamp(*t))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Time, D::Error> {
+        let s = String::deserialize(d)?;
+        parse_stamp(&s)
+            .ok_or_else(|| serde::de::Error::custom(format!("{s:?} is not YYYYMMDDTHHMMSSZ")))
+    }
+
+    pub mod option {
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        use super::super::{Time, parse_stamp, utc_stamp};
+
+        pub fn serialize<S: Serializer>(t: &Option<Time>, s: S) -> Result<S::Ok, S::Error> {
+            match t {
+                Some(t) => s.serialize_str(&utc_stamp(*t)),
+                None => s.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Time>, D::Error> {
+            match Option::<String>::deserialize(d)? {
+                Some(s) => parse_stamp(&s).map(Some).ok_or_else(|| {
+                    serde::de::Error::custom(format!("{s:?} is not YYYYMMDDTHHMMSSZ"))
+                }),
+                None => Ok(None),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn compact_stamps() {
+        let t = ScriptedClock::at_epoch().now();
+        assert_eq!(utc_stamp(t), "20261218T000000Z");
+        assert_eq!(parse_stamp("20261218T000000Z"), Some(t));
+        for bad in [
+            "2026-12-18T00:00:00Z",
+            "20261318T000000Z",
+            "20261218T000000",
+            "",
+        ] {
+            assert_eq!(parse_stamp(bad), None, "{bad}");
+        }
+    }
+
     #[tokio::test]
     async fn a_manual_clock_waits_for_its_time() {
-        let clock = ManualClock::at_epoch();
+        let clock = ScriptedClock::at_epoch();
         let then = clock.now() + chrono::Duration::seconds(30);
         let waiting = tokio::spawn({
             let clock = clock.clone();

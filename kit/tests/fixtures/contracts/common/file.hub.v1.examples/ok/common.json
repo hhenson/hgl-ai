@@ -1,0 +1,17 @@
+{
+  "operator": "operator",
+  "stream": [
+    {
+      "name": "EVT",
+      "subjects": [
+        "evt.>"
+      ]
+    },
+    {
+      "name": "NOTE",
+      "subjects": [
+        "note.>"
+      ]
+    }
+  ]
+}

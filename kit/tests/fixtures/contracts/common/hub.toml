@@ -1,0 +1,12 @@
+# The hub's common layout (contracts/README.md, "The hub"), read as file.hub.v1.
+# Each unit's rights are in contracts/<unit>/hub.toml. How requests are kept on
+# NATS is hgl-ai#2384's to add here.
+operator = "operator"
+
+[[stream]]
+name = "EVT"
+subjects = ["evt.>"]
+
+[[stream]]
+name = "NOTE"
+subjects = ["note.>"]

@@ -3,7 +3,7 @@
     "id": "e1",
     "kind": "evt.feed.say",
     "v": 1,
-    "time": "2026-12-18T00:00:00Z",
+    "time": "20261218T000000Z",
     "sender": "feed"
   },
   "body": {

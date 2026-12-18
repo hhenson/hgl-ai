@@ -25,8 +25,8 @@ pub struct Sample {
 impl Unit for Sample {
     async fn checks(&self, _: &Ctx) -> Vec<Check> {
         match self.settings.greeting.is_empty() {
-            true => vec![Check::failed("greeting", "[sample] greeting is not set")],
-            false => vec![Check::ok("greeting")],
+            true => vec![Check::fail("greeting", "not set", "set [sample] greeting")],
+            false => vec![Check::ok("greeting", "set")],
         }
     }
 
@@ -51,6 +51,6 @@ pub async fn start(
 ) -> Result<Running, HubError> {
     sample.settings =
         settings::load_from(host_file, "sample").map_err(|e| HubError::Invalid(e.to_string()))?;
-    let service = Service::new("sample", env!("CARGO_PKG_VERSION"), hub).boot("test-boot");
+    let service = Service::new("sample", env!("CARGO_PKG_VERSION"), hub).boot("test-boot", None);
     service.consume(&["evt.feed.>"]).start(sample).await
 }

@@ -1,40 +1,57 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "The answer to a request.",
+  "description": "reply.v1: the body of a reply to a request, on the subject that the request's `reply` names; its kind is the request's with `reply.` for `req.`. It ports v2's `Outcome` (crates/install/src/host/agent.rs), kept by order id: `state` and `repeated` are v2's; `reason` and `value` are added. A request is answered once, under its id: accepted; done, for an override, which is answered once the unit acted; or refused, with the reason. A done reply may carry the value asked for.",
   "type": "object",
   "required": [
-    "id"
+    "id",
+    "state"
   ],
   "properties": {
     "id": {
+      "description": "The request's id: its envelope `id`.",
       "type": "string",
-      "minLength": 1
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
     },
-    "accepted": {
-      "const": true
+    "state": {
+      "type": "string",
+      "enum": [
+        "accepted",
+        "done",
+        "refused"
+      ]
     },
-    "refused": {
+    "reason": {
+      "description": "Why it was refused: for a person, and for the asker to act on.",
       "type": "string",
       "minLength": 1
     },
     "value": {
-      "description": "The value asked for."
+      "description": "The value asked for, as the request's contract says."
+    },
+    "repeated": {
+      "description": "The request was asked again under the same id: this answers what was done the first time.",
+      "type": "boolean"
     }
   },
   "oneOf": [
     {
-      "required": [
-        "accepted"
-      ]
+      "properties": {
+        "state": {
+          "enum": [
+            "accepted",
+            "done"
+          ]
+        }
+      }
     },
     {
+      "properties": {
+        "state": {
+          "const": "refused"
+        }
+      },
       "required": [
-        "refused"
-      ]
-    },
-    {
-      "required": [
-        "value"
+        "reason"
       ]
     }
   ]

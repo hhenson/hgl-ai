@@ -15,9 +15,10 @@ pub struct NatsHub {
 impl NatsHub {
     /// Connect to `url` as the identity whose NKey seed is in `seed_file`.
     pub async fn connect(url: &str, seed_file: &Path, clock: Arc<dyn Clock>) -> Result<Self> {
-        let _ = (url, seed_file, clock);
-        Err(HubError::Unreachable(
-            "the hub on NATS is hgl-ai#2384".into(),
-        ))
+        let _ = (seed_file, clock);
+        Err(HubError::Unreachable {
+            url: url.to_owned(),
+            reason: "the hub on NATS is hgl-ai#2384".into(),
+        })
     }
 }

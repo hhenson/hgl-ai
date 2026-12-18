@@ -38,7 +38,7 @@ fn a_bad_contract_is_found() {
     };
     put(
         "u/doc.u.v1.schema.json",
-        r#"{"type":"object","additionalProperties":false}"#,
+        r#"{"type":"object","additionalProperties":false,"title":"t"}"#,
     );
     put("u/doc.u.v1.examples/ok/1.json", r#"[]"#);
     put(
@@ -48,8 +48,9 @@ fn a_bad_contract_is_found() {
     put("u/doc.u.v2.examples/bad/1.json", r#"{"n":1}"#);
     let report = contract::examples(std::slice::from_ref(&dir));
     let all = report.findings.join("\n");
+    assert!(all.contains("\"title\" is not an allowed word"), "{all}");
     assert!(
-        all.contains("\"additionalProperties\" is not an allowed word"),
+        all.contains("additionalProperties takes a schema, never false"),
         "{all}"
     );
     assert!(

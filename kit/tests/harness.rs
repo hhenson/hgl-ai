@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use hgl_ai_kit::command::{Command, Done, Failure, Invocation};
+use hgl_ai_kit::command::{self, Command, Done};
 use hgl_ai_kit::testing::contract;
 use hgl_ai_kit::{Ctx, Draft, Handled, Message, Service, Unit};
 use serde_json::json;
@@ -44,7 +44,7 @@ async fn a_unit_that_breaks_its_contracts_is_found() {
         unit_toml("name = \"careless\"\nconsumes = [\"evt.feed.say.v1\", \"evt.nothing.v1\"]\n");
     let report = contract::service(&contracts(), &toml, |hub| {
         Service::new("careless", "v1", hub)
-            .boot("b")
+            .boot("b", None)
             .consume(&["evt.feed.>"])
             .start(Careless)
     })
@@ -66,7 +66,9 @@ async fn a_unit_that_breaks_its_contracts_is_found() {
 async fn a_unit_that_reads_none_of_what_it_consumes_is_found() {
     let toml = unit_toml("name = \"deaf\"\nconsumes = [\"evt.feed.say.v1\"]\n");
     let report = contract::service(&contracts(), &toml, |hub| {
-        Service::new("deaf", "v1", hub).boot("b").start(Careless)
+        Service::new("deaf", "v1", hub)
+            .boot("b", None)
+            .start(Careless)
     })
     .await;
     assert_eq!(
@@ -84,15 +86,15 @@ impl Command for Echo {
     fn version(&self) -> &str {
         "v1"
     }
-    fn run(&self, inv: &Invocation) -> Result<Done, Failure> {
-        let text = inv.request.as_ref().and_then(|r| r["text"].as_str());
+    fn run(&self, ctx: &command::Ctx) -> anyhow::Result<Done> {
+        let text = ctx.request.as_ref().and_then(|r| r["text"].as_str());
         match text.filter(|t| !t.is_empty()) {
-            Some(t) if inv.args.iter().any(|a| a == "--loud") => Ok(Done::new(
+            Some(t) if ctx.args.iter().any(|a| a == "--loud") => Ok(Done::new(
                 json!({ "said": t.to_uppercase() }),
                 t.to_uppercase(),
             )),
             Some(t) => Ok(Done::new(json!({ "said": t }), t)),
-            None => Err(Failure::failed("nothing to say")),
+            None => anyhow::bail!("nothing to say"),
         }
     }
 }
@@ -145,4 +147,94 @@ fn the_command_player_answers_from_its_examples() {
     );
     assert_eq!(runs.len(), 3);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The child of the closed-stdout tests: with `KIT_CLOSED` set, it is that probe.
+#[test]
+fn kit_closed_probe() {
+    #[cfg(unix)]
+    if let Some(mode) = std::env::var_os("KIT_CLOSED") {
+        std::process::exit(closed::probe(mode.to_str().unwrap_or_default()));
+    }
+}
+
+/// v2's `crates/hgl-ai/tests/closed_stdout.rs`, on a unit's command: a closed reader is
+/// a normal end of a pipeline (hgl-ai#1318). The probe runs in a process of its own, so
+/// no concurrent fork holds the read end open (hgl-ai#1772).
+#[cfg(all(unix, feature = "integration"))]
+mod closed_stdout {
+    use std::process::Command;
+
+    fn probe(mode: &str) -> std::process::Output {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "kit_closed_probe",
+                "--exact",
+                "--quiet",
+                "--test-threads",
+                "1",
+            ])
+            .env("KIT_CLOSED", mode)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_command_exits_successfully_without_a_panic() {
+        let output = probe("stdout");
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+
+    #[test]
+    fn a_closed_non_stdout_writer_returns_broken_pipe() {
+        let output = probe("writer");
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+}
+
+#[cfg(unix)]
+mod closed {
+    use std::io::{self, Write};
+    use std::os::fd::FromRawFd as _;
+
+    /// A pipe whose read end is closed: its write end.
+    fn closed_pipe() -> std::fs::File {
+        let mut pipe = [0; 2];
+        // SAFETY: pipe initializes two new file descriptors on success.
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        // SAFETY: pipe[0] is an open read descriptor owned by this process.
+        assert_eq!(unsafe { libc::close(pipe[0]) }, 0);
+        // SAFETY: pipe[1] is an open write descriptor owned by this process.
+        unsafe { std::fs::File::from_raw_fd(pipe[1]) }
+    }
+
+    pub fn probe(mode: &str) -> i32 {
+        let mut writer = closed_pipe();
+        if mode == "writer" {
+            return match writer.write_all(b"probe") {
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => 0,
+                other => {
+                    eprintln!("closed writer probe: {other:?}");
+                    1
+                }
+            };
+        }
+        // The command's standard output is the closed pipe from here on.
+        let _ = std::io::stdout().flush();
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: both descriptors are open; 1 is this process's standard output.
+        assert_eq!(unsafe { libc::dup2(writer.as_raw_fd(), 1) }, 1);
+        let args = ["say", "--json", "--request", "-"].map(String::from);
+        hgl_ai_kit::command::run(
+            &super::Echo,
+            &args,
+            &mut &br#"{"text":"hi"}"#[..],
+            &mut hgl_ai_kit::command::stdout().lock(),
+            &mut io::stderr(),
+        );
+        hgl_ai_kit::println!("more");
+        2
+    }
 }

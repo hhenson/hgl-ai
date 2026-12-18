@@ -1,0 +1,13 @@
+{
+  "id": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
+  "kind": "note.moved",
+  "v": 1,
+  "time": "20261218T163356Z",
+  "sender": "bridge-host-a",
+  "to": "w2",
+  "about": {
+    "repo": "demo",
+    "issue": 7,
+    "note": "01JFK9ZX4M2N3B5V6C7X8Z9A0S"
+  }
+}

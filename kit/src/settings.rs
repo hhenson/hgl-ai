@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 pub const HOST_FILE_ENV: &str = "HGL_AI_HOST_FILE";
 
 #[derive(Debug, thiserror::Error)]
-pub enum SettingsError {
+pub enum ConfigError {
     #[error("reading {path}: {source}")]
     Read {
         path: PathBuf,
@@ -39,11 +39,11 @@ pub enum SettingsError {
     NoHome,
 }
 
-pub type Result<T> = std::result::Result<T, SettingsError>;
+pub type Result<T> = std::result::Result<T, ConfigError>;
 
 /// The host file: `HGL_AI_HOST_FILE`, else `$XDG_CONFIG_HOME/hgl-ai/host.toml` where that
 /// is absolute, else `~/.config/hgl-ai/host.toml`.
-pub fn host_file() -> Result<PathBuf> {
+pub fn default_path() -> Result<PathBuf> {
     host_file_from(|key| std::env::var_os(key))
 }
 
@@ -54,7 +54,7 @@ pub fn host_file_from(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf>
     }
     let config = match set("XDG_CONFIG_HOME").filter(|p| p.is_absolute()) {
         Some(p) => p,
-        None => set("HOME").ok_or(SettingsError::NoHome)?.join(".config"),
+        None => set("HOME").ok_or(ConfigError::NoHome)?.join(".config"),
     };
     Ok(config.join("hgl-ai").join("host.toml"))
 }
@@ -62,34 +62,34 @@ pub fn host_file_from(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf>
 /// Read `[<unit>]` of the host file. A missing table is an empty one: the unit's own
 /// defaults decide.
 pub fn load<T: DeserializeOwned>(unit: &str) -> Result<T> {
-    load_from(&host_file()?, unit)
+    load_from(&default_path()?, unit)
 }
 
 pub fn load_from<T: DeserializeOwned>(path: &Path, unit: &str) -> Result<T> {
-    let text = std::fs::read_to_string(path).map_err(|source| SettingsError::Read {
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
         path: path.into(),
         source,
     })?;
-    parse(&text, path, unit)
+    parse_at(&text, path, unit)
 }
 
 /// Parse the host file's text and take `[<unit>]` alone.
-pub fn parse<T: DeserializeOwned>(text: &str, path: &Path, unit: &str) -> Result<T> {
-    let mut table: toml::Table = toml::from_str(text).map_err(|source| SettingsError::Parse {
+pub fn parse_at<T: DeserializeOwned>(text: &str, path: &Path, unit: &str) -> Result<T> {
+    let mut table: toml::Table = toml::from_str(text).map_err(|source| ConfigError::Parse {
         path: path.into(),
         source: Box::new(source),
     })?;
     let own = match table.remove(unit) {
         Some(toml::Value::Table(t)) => t,
         Some(_) => {
-            return Err(SettingsError::Invalid(format!(
+            return Err(ConfigError::Invalid(format!(
                 "[{unit}] of {} is not a table",
                 path.display()
             )));
         }
         None => toml::Table::new(),
     };
-    own.try_into().map_err(|source| SettingsError::Table {
+    own.try_into().map_err(|source| ConfigError::Table {
         unit: unit.to_owned(),
         path: path.into(),
         source: Box::new(source),
@@ -115,7 +115,7 @@ fn home() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
-        .ok_or(SettingsError::NoHome)
+        .ok_or(ConfigError::NoHome)
 }
 
 /// Expand a leading `~/` (or a lone `~`) to `$HOME`.
@@ -129,7 +129,7 @@ pub fn expand(p: &str) -> Result<PathBuf> {
     }
 }
 
-/// `30s`, `90m`, `2h`, `3d`; a bare number is seconds.
+/// `30s`, `90m`, `2h`, `3d`; a bare number is seconds. v2's, with its `durations` test.
 pub fn parse_duration(s: &str) -> Option<Duration> {
     let s = s.trim();
     let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
@@ -167,21 +167,21 @@ anything = ["is", "not", "read"]
 
     #[test]
     fn reads_its_own_table_and_no_other() {
-        let s: Sample = parse(FILE, Path::new("host.toml"), "sample").unwrap();
+        let s: Sample = parse_at(FILE, Path::new("host.toml"), "sample").unwrap();
         assert_eq!(s.greeting, "hello");
         assert_eq!(s.hub.unwrap().url, "nats://hub:4222");
-        let none: Sample = parse(FILE, Path::new("host.toml"), "absent").unwrap();
+        let none: Sample = parse_at(FILE, Path::new("host.toml"), "absent").unwrap();
         assert_eq!(none, Sample::default());
     }
 
     #[test]
     fn an_unknown_key_in_its_table_names_the_file() {
-        let e = parse::<Sample>("[sample]\ngreting = 1\n", Path::new("h.toml"), "sample")
+        let e = parse_at::<Sample>("[sample]\ngreting = 1\n", Path::new("h.toml"), "sample")
             .unwrap_err()
             .to_string();
         assert!(e.starts_with("[sample] of h.toml"), "{e}");
-        assert!(parse::<Sample>("sample = 1", Path::new("h.toml"), "sample").is_err());
-        assert!(parse::<Sample>("[x", Path::new("h.toml"), "sample").is_err());
+        assert!(parse_at::<Sample>("sample = 1", Path::new("h.toml"), "sample").is_err());
+        assert!(parse_at::<Sample>("[x", Path::new("h.toml"), "sample").is_err());
     }
 
     #[test]
@@ -213,8 +213,10 @@ anything = ["is", "not", "read"]
 
     #[test]
     fn durations() {
+        assert_eq!(parse_duration("3d"), Some(Duration::from_secs(259200)));
         assert_eq!(parse_duration("90m"), Some(Duration::from_secs(5400)));
-        assert_eq!(parse_duration("15"), Some(Duration::from_secs(15)));
+        assert_eq!(parse_duration("45"), Some(Duration::from_secs(45)));
         assert_eq!(parse_duration("2w"), None);
+        assert_eq!(parse_duration(""), None);
     }
 }
