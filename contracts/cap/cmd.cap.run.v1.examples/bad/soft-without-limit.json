@@ -8,5 +8,12 @@
       "cap": "soft",
       "soft": "6G"
     }
-  ]
+  ],
+  "result": {
+    "cap": "result",
+    "status": 0,
+    "command_status": 0,
+    "memory_limit": false,
+    "time_limit": false
+  }
 }

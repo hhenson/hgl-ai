@@ -1,0 +1,23 @@
+{
+  "args": [
+    "1.5g",
+    "--",
+    "cargo",
+    "test"
+  ],
+  "exit": 137,
+  "lines": [],
+  "result": {
+    "cap": "result",
+    "status": 137,
+    "command_status": 137,
+    "method": "scope",
+    "memory_limit": true,
+    "time_limit": false,
+    "oom_kills": 1,
+    "peak_bytes": 1610612736,
+    "mem_bytes": 1610612736,
+    "started": true,
+    "text": "hgl-ai cap: the 1.5G memory limit was reached; the kernel killed 1 process(es) of this command (exit status 137)"
+  }
+}

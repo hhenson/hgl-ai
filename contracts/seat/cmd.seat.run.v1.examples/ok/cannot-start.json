@@ -5,15 +5,20 @@
     "--model",
     "opus"
   ],
+  "env": {
+    "HGL_AI_SEAT": "seat-r",
+    "HGL_AI_ROLE": "reviewer",
+    "HGL_AI_TASK_DIR": "work/demo-40.review",
+    "HGL_AI_NOTE_KIND": "note.review"
+  },
   "exit": 1,
-  "lines": [
-    {
-      "line": "result",
-      "result_ok": null,
-      "ended": {
-        "kind": "cannot-start",
-        "why": "no such program"
-      }
+  "lines": [],
+  "result": {
+    "line": "result",
+    "result_ok": null,
+    "ended": {
+      "kind": "cannot-start",
+      "why": "no such program"
     }
-  ]
+  }
 }

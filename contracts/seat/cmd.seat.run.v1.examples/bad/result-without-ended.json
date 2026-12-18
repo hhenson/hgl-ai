@@ -1,10 +1,15 @@
 {
   "args": [],
+  "env": {
+    "HGL_AI_SEAT": "seat-a",
+    "HGL_AI_ROLE": "implementor",
+    "HGL_AI_TASK_DIR": "work/demo-12",
+    "HGL_AI_NOTE_KIND": "note.assign"
+  },
   "exit": 1,
-  "lines": [
-    {
-      "line": "result",
-      "result_ok": false
-    }
-  ]
+  "lines": [],
+  "result": {
+    "line": "result",
+    "result_ok": false
+  }
 }

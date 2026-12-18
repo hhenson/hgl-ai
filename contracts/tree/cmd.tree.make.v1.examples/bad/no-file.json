@@ -1,7 +1,19 @@
 {
   "args": [],
   "exit": 0,
+  "request": {
+    "seat": "seat-a",
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "create": {
+      "kind": "implement",
+      "title": "Fix the drain answer"
+    }
+  },
   "result": {
+    "key": "host-a.seat-a.demo-12",
     "dir": "work/demo-12",
     "reused": true
   }

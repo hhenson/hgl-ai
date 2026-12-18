@@ -20,6 +20,7 @@
     }
   },
   "result": {
+    "key": "host-b.builder.demo-12",
     "dir": "build/demo-12",
     "file": {
       "seat": "seat-a",

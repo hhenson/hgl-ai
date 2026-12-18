@@ -9,6 +9,41 @@
       },
       "description": "The arguments after the command's name."
     },
+    "env": {
+      "type": "object",
+      "properties": {
+        "HGL_AI_SEAT": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "The seat whose turn it is."
+        },
+        "HGL_AI_ROLE": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "description": "The seat's role (v2 Role::as_str)."
+        },
+        "HGL_AI_TASK_DIR": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The turn's directory: the task's tree, or the seat's inbox directory; for this host's use only."
+        },
+        "HGL_AI_NOTE_KIND": {
+          "type": "string",
+          "pattern": "^note\\.[a-z][a-z0-9_-]*$",
+          "description": "Added (#2386): the kind of the note the turn answers, as envelope.v1 kind; of a turn of several notes, the first's."
+        }
+      },
+      "required": [
+        "HGL_AI_SEAT",
+        "HGL_AI_ROLE",
+        "HGL_AI_TASK_DIR",
+        "HGL_AI_NOTE_KIND"
+      ],
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "The environment roles gives the run, a map; v2 sets HGL_AI_SEAT, HGL_AI_ROLE and HGL_AI_TASK_DIR (Turn::new's env, crates/roles/src/turn.rs). The adaptor passes it to the vendor's program unchanged and reads none of it; a fake seat reads the role and the note kind here, never from the prompt. Left out (passed on, read by no reader of this contract): TMPDIR, CARGO_TARGET_DIR, the PID namespace, HGL_AI_RUNBOOK_REVISION."
+    },
     "lines": {
       "type": "array",
       "items": {
@@ -18,8 +53,7 @@
             "enum": [
               "started",
               "usage",
-              "limit",
-              "result"
+              "limit"
             ]
           },
           "session_id": {
@@ -70,63 +104,12 @@
             "type": "string",
             "pattern": "^[0-9]{8}T[0-9]{6}Z$",
             "description": "Added (card): when the spent allowance or the rate limit resets, where the vendor says."
-          },
-          "ended": {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "enum": [
-                  "exited",
-                  "spawn-failed",
-                  "cannot-start"
-                ],
-                "description": "v2 Ended, by variant: exited by itself; not started (a retry may start it); cannot start (a retry fails the same way)."
-              },
-              "status": {
-                "type": "integer",
-                "description": "exited: the status, 128 + N for signal N."
-              },
-              "why": {
-                "type": "string",
-                "minLength": 1,
-                "description": "spawn-failed, cannot-start: the reason."
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "description": "v2 Ended (crates/seats/src/proc.rs), as {kind, status | why}. Left out: TimedOut, MemoryCap, Stopped, ControllerEnded and ShutdownKilled, which the adaptor cannot see: cap, the bridge and roles end the run from outside, and roles writes that ending (evt.bridge.turn ending).",
-            "oneOf": [
-              {
-                "properties": {
-                  "kind": {
-                    "const": "exited"
-                  }
-                },
-                "required": [
-                  "status"
-                ]
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "enum": [
-                      "spawn-failed",
-                      "cannot-start"
-                    ]
-                  }
-                },
-                "required": [
-                  "why"
-                ]
-              }
-            ]
           }
         },
         "required": [
           "line"
         ],
-        "description": "One line on stdout, one JSON object. The fields are v2 Parsed's (crates/seats/src/adapter.rs), under their names, and Ended's; `refused` and `resets` are added. Left out of Parsed: none.",
+        "description": "One line on stdout before the result, one JSON object. The fields are v2 Parsed's (crates/seats/src/adapter.rs), under their names; `refused` and `resets` are added. Left out of Parsed: none.",
         "oneOf": [
           {
             "properties": {
@@ -152,21 +135,124 @@
               }
             },
             "description": "quota or rate_limit is true."
-          },
-          {
-            "properties": {
-              "line": {
-                "const": "result"
-              }
-            },
-            "required": [
-              "ended",
-              "result_ok"
-            ]
           }
         ]
       },
-      "description": "The lines the command writes, one JSON object each, in order."
+      "description": "The lines before the result, one JSON object each, in order."
+    },
+    "result": {
+      "type": "object",
+      "properties": {
+        "line": {
+          "const": "result"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The session, thread or conversation id."
+        },
+        "result_ok": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "true success, false an error result, null none seen."
+        },
+        "quota": {
+          "type": "boolean",
+          "description": "Refused for quota: the allowance is spent."
+        },
+        "rate_limit": {
+          "type": "boolean",
+          "description": "A vendor rate limit; a retry may pass."
+        },
+        "network": {
+          "type": "boolean",
+          "description": "A network error; a retry may pass."
+        },
+        "activity": {
+          "type": "boolean",
+          "description": "Output beyond the vendor's refusal protocol."
+        },
+        "error": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "input_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "refused": {
+          "type": "boolean",
+          "description": "Added (card): the vendor refused the run, told apart from a spent allowance (quota) and a crash (ended)."
+        },
+        "resets": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (card): when the spent allowance or the rate limit resets, where the vendor says."
+        },
+        "ended": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "exited",
+                "spawn-failed",
+                "cannot-start"
+              ],
+              "description": "v2 Ended, by variant: exited by itself; not started (a retry may start it); cannot start (a retry fails the same way)."
+            },
+            "status": {
+              "type": "integer",
+              "description": "exited: the status, 128 + N for signal N."
+            },
+            "why": {
+              "type": "string",
+              "minLength": 1,
+              "description": "spawn-failed, cannot-start: the reason."
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "description": "v2 Ended (crates/seats/src/proc.rs), as {kind, status | why}. Left out: TimedOut, MemoryCap, Stopped, ControllerEnded and ShutdownKilled, which the adaptor cannot see: cap, the bridge and roles end the run from outside, and roles writes that ending (evt.bridge.turn ending).",
+          "oneOf": [
+            {
+              "properties": {
+                "kind": {
+                  "const": "exited"
+                }
+              },
+              "required": [
+                "status"
+              ]
+            },
+            {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "spawn-failed",
+                    "cannot-start"
+                  ]
+                }
+              },
+              "required": [
+                "why"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "line",
+        "ended",
+        "result_ok"
+      ],
+      "description": "The last line on stdout, written once: Parsed as the run ended, with v2 Ended. Reader check (beyond the schema): stdout holds exactly one `result` line and nothing after it; a stream with none, two, or a line after it is a failed run, whatever the exit."
     },
     "exit": {
       "type": "integer",
@@ -176,10 +262,12 @@
   },
   "required": [
     "args",
+    "env",
     "exit",
-    "lines"
+    "lines",
+    "result"
   ],
-  "description": "cmd.seat.run: `<adaptor> run --cwd DIR --model MODEL [--effort E] [--resume SESSION] [--writable DIR]... [--capture] < PROMPT`: one vendor run (v2 TurnInput, crates/seats/src/adapter.rs). Lines out: started, usage, limit, and last the result with its session. A spent allowance (quota), a refusal (result_ok false) and a crash (ended exited non-zero) are told apart. Exit 0 where v2's success holds (exited 0 and result_ok true), else 1.",
+  "description": "cmd.seat.run: `<adaptor> run --cwd DIR --model MODEL [--effort E] [--resume SESSION] [--writable DIR]... [--capture] < PROMPT`, in the environment `env`: one vendor run (v2 TurnInput, crates/seats/src/adapter.rs). Lines out: started, usage, limit, and last, once, the result with its session. A spent allowance (quota), a refusal (result_ok false) and a crash (ended exited non-zero) are told apart. Exit 0 exactly where v2's success holds (result_ok true and ended exited 0), else 1; the schema ties the exit to the result. Every run writes its result, also one that cannot start.",
   "oneOf": [
     {
       "properties": {
@@ -187,8 +275,26 @@
           "enum": [
             0
           ]
+        },
+        "result": {
+          "properties": {
+            "result_ok": {
+              "const": true
+            },
+            "ended": {
+              "properties": {
+                "kind": {
+                  "const": "exited"
+                },
+                "status": {
+                  "const": 0
+                }
+              }
+            }
+          }
         }
-      }
+      },
+      "description": "Success: result_ok true and exited 0."
     },
     {
       "properties": {
@@ -196,8 +302,54 @@
           "enum": [
             1
           ]
+        },
+        "result": {
+          "oneOf": [
+            {
+              "properties": {
+                "result_ok": {
+                  "enum": [
+                    false,
+                    null
+                  ]
+                }
+              }
+            },
+            {
+              "properties": {
+                "result_ok": {
+                  "const": true
+                },
+                "ended": {
+                  "oneOf": [
+                    {
+                      "properties": {
+                        "kind": {
+                          "const": "exited"
+                        },
+                        "status": {
+                          "minimum": 1
+                        }
+                      }
+                    },
+                    {
+                      "properties": {
+                        "kind": {
+                          "enum": [
+                            "spawn-failed",
+                            "cannot-start"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          ]
         }
-      }
+      },
+      "description": "Anything else: result_ok false or null, or a run that did not exit 0."
     }
   ]
 }

@@ -13,6 +13,7 @@
     }
   },
   "result": {
+    "key": "host-a.seat-r.demo-40-review",
     "dir": "d",
     "file": {
       "seat": "seat-a",

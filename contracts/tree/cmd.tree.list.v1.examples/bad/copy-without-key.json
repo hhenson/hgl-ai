@@ -1,0 +1,22 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": [
+    {
+      "host": "host-a",
+      "seat": "seat-d",
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "review": true,
+      "path": "work/demo-12.debug-1",
+      "branch": null,
+      "created_at": "20261218T170100Z",
+      "kind": "copy",
+      "purpose": "debug"
+    }
+  ]
+}

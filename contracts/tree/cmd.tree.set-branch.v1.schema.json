@@ -19,7 +19,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.set-branch: `hgl-ai tree set-branch TREE BRANCH --json` (v2 SetBranchArgs): TREE is <host>.<seat>.<repo>-<issue>. Refused (code `not-clean`) on a tree that is not clean, with v2 Refresh::Blocked's reason.",
+  "description": "cmd.tree.set-branch: `hgl-ai tree set-branch TREE BRANCH --json` (v2 SetBranchArgs): TREE is a tree's key as make and list print it (v2 `<host>.<seat>.<repo>-<issue>`). Refused (code `not-clean`) on a tree that is not clean, with v2 Refresh::Blocked's reason.",
   "oneOf": [
     {
       "properties": {
@@ -33,7 +33,8 @@
           "properties": {
             "key": {
               "type": "string",
-              "minLength": 1
+              "pattern": "^[A-Za-z0-9._-]{1,256}$",
+              "description": "The tree's key."
             },
             "branch": {
               "type": "string",

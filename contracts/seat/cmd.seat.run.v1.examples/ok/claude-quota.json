@@ -7,6 +7,12 @@
     "--resume",
     "s-9a1"
   ],
+  "env": {
+    "HGL_AI_SEAT": "seat-a",
+    "HGL_AI_ROLE": "implementor",
+    "HGL_AI_TASK_DIR": "work/demo-12",
+    "HGL_AI_NOTE_KIND": "note.assign"
+  },
   "exit": 1,
   "lines": [
     {
@@ -17,18 +23,18 @@
       "line": "limit",
       "quota": true,
       "resets": "20261218T190000Z"
-    },
-    {
-      "line": "result",
-      "session_id": "s-9a1",
-      "result_ok": false,
-      "quota": true,
-      "activity": false,
-      "error": "usage limit reached",
-      "ended": {
-        "kind": "exited",
-        "status": 1
-      }
     }
-  ]
+  ],
+  "result": {
+    "line": "result",
+    "session_id": "s-9a1",
+    "result_ok": false,
+    "quota": true,
+    "activity": false,
+    "error": "usage limit reached",
+    "ended": {
+      "kind": "exited",
+      "status": 1
+    }
+  }
 }

@@ -12,6 +12,18 @@
     "request": {
       "type": "object",
       "properties": {
+        "kind": {
+          "enum": [
+            "task",
+            "main"
+          ],
+          "description": "Added (card): `task` (absent: task) a task's tree; `main` a repository's tree on a build host for builds of main, an artifact or a release, one per repository, with no seat and no task, used by the builder."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+          "description": "main: the repository (v2 check_repo, as envelope.v1 about.repo)."
+        },
         "seat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
@@ -115,31 +127,54 @@
           ]
         }
       },
-      "required": [
-        "task",
-        "create"
-      ],
-      "description": "What to make: v2 Trees::create(seat, task, what); `user` is added.",
+      "description": "What to make: v2 Trees::create(seat, task, what); `kind`, `repo` and `user` are added. A task's tree names its task and what to create; a main tree names its repository only, and seat, task and create are not read.",
       "oneOf": [
         {
           "properties": {
+            "kind": {
+              "const": "task"
+            },
             "user": {
               "const": "builder"
             }
           },
           "required": [
-            "user"
-          ]
+            "user",
+            "task",
+            "create"
+          ],
+          "description": "A task's tree, for the builder."
         },
         {
           "properties": {
+            "kind": {
+              "const": "task"
+            },
             "user": {
               "const": "seat"
             }
           },
           "required": [
-            "seat"
-          ]
+            "seat",
+            "task",
+            "create"
+          ],
+          "description": "A task's tree, for a seat."
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "main"
+            },
+            "user": {
+              "const": "builder"
+            }
+          },
+          "required": [
+            "kind",
+            "repo"
+          ],
+          "description": "A repository's main tree."
         }
       ]
     },
@@ -153,7 +188,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.make: `hgl-ai tree make --request FILE --json`: take the task's tree for one user (a seat, or the builder), making it where there is none; an existing implementor tree is kept. From v2 Trees::create (crates/tree/src/lib.rs), a library call today. Refused (code `in-use`) while another user has it.",
+  "description": "cmd.tree.make: `hgl-ai tree make --request FILE --json`: take a tree for one user (a seat, or the builder), making it where there is none; an existing implementor tree is kept. A task's tree (v2 Trees::create, crates/tree/src/lib.rs, a library call today), or a repository's main tree on a build host (card). Refused (code `in-use`) while another user has it. Exit 0 needs the request and the result; an error (exit 1, 3, 10) may lack the request, where FILE is missing or bad.",
   "oneOf": [
     {
       "properties": {
@@ -162,9 +197,21 @@
             0
           ]
         },
+        "request": {
+          "properties": {
+            "kind": {
+              "const": "task"
+            }
+          }
+        },
         "result": {
           "type": "object",
           "properties": {
+            "key": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]{1,256}$",
+              "description": "Added (#2386): the tree's key, the name every tree command takes for this one checkout: a task's tree v2 tree_key `<host>.<seat>.<repo>-<issue>` (`builder` in the seat's place for the builder's), v2's review tree `<host>.<seat>.<repo>-<issue>-review`; any other copy `<host>.<seat-or-builder>.<repo>-<issue>-<purpose>-<n>`, n assigned by tree; a repository's main tree `<host>.main.<repo>`."
+            },
             "dir": {
               "type": "string",
               "minLength": 1,
@@ -365,16 +412,68 @@
             }
           },
           "required": [
+            "key",
             "dir",
             "file",
             "reused"
           ],
-          "description": "v2 Created (crates/tree/src/lib.rs), less its TreeRecord."
+          "description": "v2 Created (crates/tree/src/lib.rs), less its TreeRecord; `key` is added."
         }
       },
       "required": [
+        "request",
         "result"
-      ]
+      ],
+      "description": "A task's tree: made or kept."
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        },
+        "request": {
+          "properties": {
+            "kind": {
+              "const": "main"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]{1,256}$",
+              "description": "Added (#2386): the tree's key, the name every tree command takes for this one checkout: a task's tree v2 tree_key `<host>.<seat>.<repo>-<issue>` (`builder` in the seat's place for the builder's), v2's review tree `<host>.<seat>.<repo>-<issue>-review`; any other copy `<host>.<seat-or-builder>.<repo>-<issue>-<purpose>-<n>`, n assigned by tree; a repository's main tree `<host>.main.<repo>`."
+            },
+            "dir": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Where the tree is on this host; for this host's use only."
+            },
+            "reused": {
+              "type": "boolean",
+              "description": "The tree existed and was kept."
+            }
+          },
+          "required": [
+            "key",
+            "dir",
+            "reused"
+          ],
+          "description": "Added (card): a main tree has no task file; the builder checks out the commit it builds."
+        }
+      },
+      "required": [
+        "request",
+        "result"
+      ],
+      "description": "A repository's main tree: made or kept."
     },
     {
       "properties": {

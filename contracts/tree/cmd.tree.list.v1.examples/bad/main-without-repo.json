@@ -1,0 +1,16 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": [
+    {
+      "host": "host-b",
+      "key": "host-b.main.demo",
+      "path": "main/demo",
+      "branch": "main",
+      "created_at": "20261201T080000Z",
+      "kind": "main"
+    }
+  ]
+}

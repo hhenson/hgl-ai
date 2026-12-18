@@ -15,10 +15,7 @@
         "type": "object",
         "properties": {
           "cap": {
-            "enum": [
-              "soft",
-              "result"
-            ]
+            "const": "soft"
           },
           "text": {
             "type": "string",
@@ -36,95 +33,188 @@
             "type": "string",
             "minLength": 1,
             "description": "soft: the soft limit as given (`6G`, `20m`). New."
-          },
-          "status": {
-            "type": "integer",
-            "description": "The status cap exits with."
-          },
-          "command_status": {
-            "type": "integer",
-            "description": "The command's own status, 128 + signal."
-          },
-          "method": {
-            "enum": [
-              "scope",
-              "rlimit"
-            ]
-          },
-          "memory_limit": {
-            "type": "boolean"
-          },
-          "time_limit": {
-            "type": "boolean"
-          },
-          "stopped": {
-            "type": "boolean",
-            "description": "Ended by a stop from outside."
-          },
-          "killed": {
-            "type": "boolean",
-            "description": "KILL was needed after TERM and the grace."
-          },
-          "oom_kills": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "local_oom": {
-            "type": "boolean"
-          },
-          "scope_kills_reported": {
-            "type": "boolean"
-          },
-          "peak_bytes": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "mem_bytes": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "The memory limit (CapSpec)."
-          },
-          "started": {
-            "type": "boolean",
-            "description": "false: systemd-run did not start it."
-          },
-          "forwarded": {
-            "type": "boolean",
-            "description": "A TERM, INT or HUP was forwarded."
           }
         },
         "required": [
-          "cap"
+          "cap",
+          "limit",
+          "soft"
         ],
-        "description": "One line on stderr, one JSON object. A `result` line is v2 CapOutcome (crates/cap/src/lib.rs), every field under its name; left out of it: none. Added: `cap`, `text` (v2's printed line), `mem_bytes` (CapSpec), and the soft line's `limit` and `soft`.",
+        "description": "One soft line on stderr, one JSON object, each time a soft limit passes; the run goes on. New (card): v2 has no soft line.",
         "oneOf": [
           {
             "properties": {
-              "cap": {
-                "const": "soft"
+              "limit": {
+                "const": "memory"
+              },
+              "soft": {
+                "pattern": "^\\s*([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([Bb]|[KkMmGgTtPp]([Ii]?[Bb])?)\\s*$"
               }
             },
-            "required": [
-              "limit",
-              "soft"
-            ]
+            "description": "soft is a SIZE."
           },
           {
             "properties": {
-              "cap": {
-                "const": "result"
+              "limit": {
+                "const": "time"
+              },
+              "soft": {
+                "pattern": "^\\s*[0-9]+[smhd]?\\s*$"
               }
             },
-            "required": [
-              "status",
-              "command_status",
-              "memory_limit",
-              "time_limit"
-            ]
+            "description": "soft is a DUR."
           }
         ]
       },
-      "description": "The lines the command writes, one JSON object each, in order."
+      "description": "The soft lines, one JSON object each, in order, before the result."
+    },
+    "result": {
+      "type": "object",
+      "properties": {
+        "cap": {
+          "const": "result"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The line as v2 prints it on stderr, with the prefix `hgl-ai cap:` (CapOutcome::report, peak_line)."
+        },
+        "status": {
+          "type": "integer",
+          "description": "The status cap exits with."
+        },
+        "command_status": {
+          "type": "integer",
+          "description": "The command's own status, 128 + signal."
+        },
+        "method": {
+          "enum": [
+            "scope",
+            "rlimit"
+          ]
+        },
+        "memory_limit": {
+          "type": "boolean"
+        },
+        "time_limit": {
+          "type": "boolean"
+        },
+        "stopped": {
+          "type": "boolean",
+          "description": "Ended by a stop from outside."
+        },
+        "killed": {
+          "type": "boolean",
+          "description": "KILL was needed after TERM and the grace."
+        },
+        "oom_kills": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "local_oom": {
+          "type": "boolean"
+        },
+        "scope_kills_reported": {
+          "type": "boolean"
+        },
+        "peak_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mem_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The memory limit (CapSpec)."
+        },
+        "started": {
+          "type": "boolean",
+          "description": "false: systemd-run did not start it."
+        },
+        "forwarded": {
+          "type": "boolean",
+          "description": "A TERM, INT or HUP was forwarded."
+        }
+      },
+      "required": [
+        "cap",
+        "status",
+        "command_status",
+        "memory_limit",
+        "time_limit"
+      ],
+      "description": "The result line on stderr, last and once, where the command ran: v2 CapOutcome (crates/cap/src/lib.rs), every field under its name; left out of it: none. Added: `cap`, `text` (v2's printed line), `mem_bytes` (CapSpec). It tells the command's own exit from a hard limit: memory_limit, else time_limit, else stopped, with status 137 or 143; otherwise none of them, and status is command_status (reader check). Reader check (beyond the schema): stderr holds at most one result line; two are a failed run.",
+      "oneOf": [
+        {
+          "properties": {
+            "memory_limit": {
+              "const": true
+            },
+            "status": {
+              "enum": [
+                137,
+                143
+              ]
+            }
+          },
+          "description": "The memory limit ended it."
+        },
+        {
+          "properties": {
+            "memory_limit": {
+              "const": false
+            },
+            "time_limit": {
+              "const": true
+            },
+            "status": {
+              "enum": [
+                137,
+                143
+              ]
+            }
+          },
+          "description": "The time limit ended it."
+        },
+        {
+          "properties": {
+            "memory_limit": {
+              "const": false
+            },
+            "time_limit": {
+              "const": false
+            },
+            "stopped": {
+              "const": true
+            },
+            "status": {
+              "enum": [
+                137,
+                143
+              ]
+            }
+          },
+          "description": "A stop from outside ended it."
+        },
+        {
+          "properties": {
+            "memory_limit": {
+              "const": false
+            },
+            "time_limit": {
+              "const": false
+            },
+            "stopped": {
+              "const": false
+            }
+          },
+          "description": "The command ended by itself: its own status."
+        }
+      ]
+    },
+    "error": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Added: cap's own error line on stderr where no result is written: v2's `hgl-ai cap: PROGRAM: command not found` (127) or `permission denied` (126), cap's own failure (1), a usage error (2)."
     },
     "exit": {
       "type": "integer",
@@ -137,7 +227,7 @@
     "exit",
     "lines"
   ],
-  "description": "cmd.cap.run: `hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit] [--profile NAME] [--soft SIZE] [--soft-time DUR] -- CMD...` (v2 Args, crates/hgl-ai/src/cmd/cap.rs). Added: the two soft flags (card) and `--profile NAME`, the sandbox profile the command runs in (#2404). SIZE is a number and a unit (B, K, M, G, T, P, powers of 1024); DUR is an integer and s, m, h or d. One `soft` line each time a soft limit passes, and the run goes on; one `result` line with v2 CapOutcome: the limit hit and the peak. Exit, as v2 final_status: the memory limit gives the command's 137 or 143, else 137; the time limit or a stop gives 137 where KILL was needed, else 143; otherwise the command's own status. 127: the command was not found; 126: it could not be started.",
+  "description": "cmd.cap.run: `hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit] [--profile NAME] [--soft SIZE] [--soft-time DUR] -- CMD...` (v2 Args, crates/hgl-ai/src/cmd/cap.rs). Added: the two soft flags (card) and `--profile NAME`, the sandbox profile the command runs in (#2404). SIZE, as v2 parse_size: a number (digits, a fraction allowed, `1.5`, `.5`) and a unit, any case: B, K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB, P/PB/PiB, all powers of 1024 (`16G`, `64GiB`, `512mb`); surrounding blanks are trimmed; pattern ^\\s*([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([Bb]|[KkMmGgTtPp]([Ii]?[Bb])?)\\s*$; reader check: not zero, not over u64. DUR, as v2 parse_duration: an integer and s, m, h or d, lower case, or a bare integer of seconds (`240`); pattern ^\\s*[0-9]+[smhd]?\\s*$. One `soft` line each time a soft limit passes, and the run goes on; once the command ran, one `result` line with v2 CapOutcome: the limit hit and the peak. Exit, as v2 final_status, and equal to result.status (reader check): the memory limit gives the command's 137 or 143, else 137; the time limit or a stop gives 137 where KILL was needed, else 143; otherwise the command's own status. No result, an `error` instead: 127, the command was not found; 126, it could not be started; 1, cap itself failed; 2, a usage error. The schema ties the exit to the result: exit 0 only with a result of status 0 and no limit hit, and a result or an error on every exit; both is refused.",
   "oneOf": [
     {
       "properties": {
@@ -145,8 +235,46 @@
           "enum": [
             0
           ]
+        },
+        "result": {
+          "properties": {
+            "status": {
+              "const": 0
+            },
+            "command_status": {
+              "const": 0
+            }
+          }
         }
-      }
+      },
+      "required": [
+        "result"
+      ],
+      "description": "The command ran and passed."
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            137,
+            143
+          ]
+        },
+        "result": {
+          "properties": {
+            "status": {
+              "enum": [
+                137,
+                143
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "description": "A limit or a stop ended it, or the command's own 137 or 143: the result tells which."
     },
     {
       "properties": {
@@ -288,13 +416,11 @@
             134,
             135,
             136,
-            137,
             138,
             139,
             140,
             141,
             142,
-            143,
             144,
             145,
             146,
@@ -408,8 +534,289 @@
             254,
             255
           ]
+        },
+        "result": {
+          "properties": {
+            "status": {
+              "enum": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+                32,
+                33,
+                34,
+                35,
+                36,
+                37,
+                38,
+                39,
+                40,
+                41,
+                42,
+                43,
+                44,
+                45,
+                46,
+                47,
+                48,
+                49,
+                50,
+                51,
+                52,
+                53,
+                54,
+                55,
+                56,
+                57,
+                58,
+                59,
+                60,
+                61,
+                62,
+                63,
+                64,
+                65,
+                66,
+                67,
+                68,
+                69,
+                70,
+                71,
+                72,
+                73,
+                74,
+                75,
+                76,
+                77,
+                78,
+                79,
+                80,
+                81,
+                82,
+                83,
+                84,
+                85,
+                86,
+                87,
+                88,
+                89,
+                90,
+                91,
+                92,
+                93,
+                94,
+                95,
+                96,
+                97,
+                98,
+                99,
+                100,
+                101,
+                102,
+                103,
+                104,
+                105,
+                106,
+                107,
+                108,
+                109,
+                110,
+                111,
+                112,
+                113,
+                114,
+                115,
+                116,
+                117,
+                118,
+                119,
+                120,
+                121,
+                122,
+                123,
+                124,
+                125,
+                126,
+                127,
+                128,
+                129,
+                130,
+                131,
+                132,
+                133,
+                134,
+                135,
+                136,
+                138,
+                139,
+                140,
+                141,
+                142,
+                144,
+                145,
+                146,
+                147,
+                148,
+                149,
+                150,
+                151,
+                152,
+                153,
+                154,
+                155,
+                156,
+                157,
+                158,
+                159,
+                160,
+                161,
+                162,
+                163,
+                164,
+                165,
+                166,
+                167,
+                168,
+                169,
+                170,
+                171,
+                172,
+                173,
+                174,
+                175,
+                176,
+                177,
+                178,
+                179,
+                180,
+                181,
+                182,
+                183,
+                184,
+                185,
+                186,
+                187,
+                188,
+                189,
+                190,
+                191,
+                192,
+                193,
+                194,
+                195,
+                196,
+                197,
+                198,
+                199,
+                200,
+                201,
+                202,
+                203,
+                204,
+                205,
+                206,
+                207,
+                208,
+                209,
+                210,
+                211,
+                212,
+                213,
+                214,
+                215,
+                216,
+                217,
+                218,
+                219,
+                220,
+                221,
+                222,
+                223,
+                224,
+                225,
+                226,
+                227,
+                228,
+                229,
+                230,
+                231,
+                232,
+                233,
+                234,
+                235,
+                236,
+                237,
+                238,
+                239,
+                240,
+                241,
+                242,
+                243,
+                244,
+                245,
+                246,
+                247,
+                248,
+                249,
+                250,
+                251,
+                252,
+                253,
+                254,
+                255
+              ]
+            }
+          }
         }
-      }
+      },
+      "required": [
+        "result"
+      ],
+      "description": "The command ran and failed by itself."
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            2,
+            126,
+            127
+          ]
+        }
+      },
+      "required": [
+        "error"
+      ],
+      "description": "No result: the command did not run, or cap failed."
     }
   ]
 }

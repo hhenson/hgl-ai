@@ -19,6 +19,7 @@
     "purpose": "review"
   },
   "result": {
+    "key": "host-a.seat-r.demo-40-review",
     "dir": "work/demo-40.review",
     "reused": false,
     "file": {

@@ -7,6 +7,12 @@
     "--effort",
     "high"
   ],
+  "env": {
+    "HGL_AI_SEAT": "seat-a",
+    "HGL_AI_ROLE": "implementor",
+    "HGL_AI_TASK_DIR": "work/demo-12",
+    "HGL_AI_NOTE_KIND": "note.build"
+  },
   "exit": 0,
   "lines": [
     {
@@ -17,21 +23,21 @@
       "line": "usage",
       "input_tokens": 15954,
       "output_tokens": 5
-    },
-    {
-      "line": "result",
-      "session_id": "00000000-0000-4000-8000-000000000002",
-      "result_ok": true,
-      "quota": false,
-      "rate_limit": false,
-      "network": false,
-      "activity": true,
-      "input_tokens": 15954,
-      "output_tokens": 5,
-      "ended": {
-        "kind": "exited",
-        "status": 0
-      }
     }
-  ]
+  ],
+  "result": {
+    "line": "result",
+    "session_id": "00000000-0000-4000-8000-000000000002",
+    "result_ok": true,
+    "quota": false,
+    "rate_limit": false,
+    "network": false,
+    "activity": true,
+    "input_tokens": 15954,
+    "output_tokens": 5,
+    "ended": {
+      "kind": "exited",
+      "status": 0
+    }
+  }
 }

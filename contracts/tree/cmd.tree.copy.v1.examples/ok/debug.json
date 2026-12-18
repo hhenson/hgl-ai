@@ -1,0 +1,39 @@
+{
+  "args": [
+    "--request",
+    "copy.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "seat": "seat-d",
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "create": {
+      "kind": "review",
+      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+      "base": "main"
+    },
+    "purpose": "debug",
+    "from_build": "20261218-164657-83181b"
+  },
+  "result": {
+    "key": "host-a.seat-d.demo-12-debug-1",
+    "dir": "work/demo-12.debug-1",
+    "reused": false,
+    "file": {
+      "seat": "seat-d",
+      "repo": "demo",
+      "issue": 12,
+      "review": true,
+      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+      "base": "main",
+      "main": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344",
+      "start": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+      "created_at": "20261218T170100Z",
+      "sessions": {}
+    }
+  }
+}

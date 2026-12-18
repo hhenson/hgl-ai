@@ -11,16 +11,15 @@
     "make"
   ],
   "exit": 143,
-  "lines": [
-    {
-      "cap": "result",
-      "status": 143,
-      "command_status": 143,
-      "method": "rlimit",
-      "memory_limit": false,
-      "time_limit": true,
-      "killed": false,
-      "text": "hgl-ai cap: the 30m time limit was reached; sent TERM to the command (exit status 143)"
-    }
-  ]
+  "lines": [],
+  "result": {
+    "cap": "result",
+    "status": 143,
+    "command_status": 143,
+    "method": "rlimit",
+    "memory_limit": false,
+    "time_limit": true,
+    "killed": false,
+    "text": "hgl-ai cap: the 30m time limit was reached; sent TERM to the command (exit status 143)"
+  }
 }

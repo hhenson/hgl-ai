@@ -1,0 +1,19 @@
+{
+  "args": [],
+  "env": {
+    "HGL_AI_SEAT": "seat-a",
+    "HGL_AI_ROLE": "implementor",
+    "HGL_AI_TASK_DIR": "work/demo-12"
+  },
+  "exit": 0,
+  "lines": [],
+  "result": {
+    "line": "result",
+    "session_id": "s-1",
+    "result_ok": true,
+    "ended": {
+      "kind": "exited",
+      "status": 0
+    }
+  }
+}

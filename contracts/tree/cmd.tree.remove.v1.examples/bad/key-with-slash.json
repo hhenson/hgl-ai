@@ -1,0 +1,13 @@
+{
+  "args": [
+    "host-a.seat-d.demo-12-debug-1",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "key": "work/demo-12.debug-1",
+    "dir": "work/demo-12.debug-1",
+    "freed_bytes": 0,
+    "deregistered": true
+  }
+}

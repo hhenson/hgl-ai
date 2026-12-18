@@ -13,6 +13,7 @@
     }
   },
   "result": {
+    "key": "host-a.seat-a.demo-12",
     "dir": "d",
     "file": {
       "seat": "seat-a",

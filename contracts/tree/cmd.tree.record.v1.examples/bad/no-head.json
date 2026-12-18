@@ -1,6 +1,6 @@
 {
   "args": [
-    "work/demo-12",
+    "host-a.seat-a.demo-12",
     "--build",
     "20261218-164657-83181b"
   ],

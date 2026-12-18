@@ -1,0 +1,19 @@
+{
+  "args": [
+    "seat-r",
+    "demo",
+    "40",
+    "--review",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "key": "host-a.seat-r.demo-40-review",
+    "dir": "work/demo-40.review",
+    "branch": null,
+    "local_branch": null,
+    "freed_bytes": 30000000,
+    "salvage": null,
+    "deregistered": true
+  }
+}

@@ -3,10 +3,11 @@
     "8G"
   ],
   "exit": 0,
-  "lines": [
-    {
-      "cap": "result",
-      "memory_limit": false
-    }
-  ]
+  "lines": [],
+  "result": {
+    "cap": "result",
+    "command_status": 0,
+    "memory_limit": false,
+    "time_limit": false
+  }
 }

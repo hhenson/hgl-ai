@@ -24,6 +24,7 @@
     },
     {
       "host": "host-a",
+      "key": "host-a.seat-r.demo-40-review",
       "seat": "seat-r",
       "task": {
         "repo": "demo",

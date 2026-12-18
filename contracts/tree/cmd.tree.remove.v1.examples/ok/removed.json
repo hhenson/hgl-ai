@@ -13,6 +13,9 @@
     "local_branch": "q12-fix",
     "freed_bytes": 912000000,
     "salvage": "salvage/demo-12.patch",
-    "deregistered": true
+    "deregistered": true,
+    "copies": [
+      "host-a.builder.demo-12-gate-1"
+    ]
   }
 }

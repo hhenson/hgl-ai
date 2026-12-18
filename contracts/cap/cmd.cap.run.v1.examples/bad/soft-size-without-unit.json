@@ -1,0 +1,24 @@
+{
+  "args": [
+    "8G",
+    "--soft",
+    "6",
+    "--",
+    "make"
+  ],
+  "exit": 0,
+  "lines": [
+    {
+      "cap": "soft",
+      "limit": "memory",
+      "soft": "6"
+    }
+  ],
+  "result": {
+    "cap": "result",
+    "status": 0,
+    "command_status": 0,
+    "memory_limit": false,
+    "time_limit": false
+  }
+}

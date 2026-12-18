@@ -156,7 +156,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.copy: `hgl-ai tree copy --request FILE --json`: a second tree of the task at a commit, sharing its git objects. From v2 Trees::create with Create::Review.",
+  "description": "cmd.tree.copy: `hgl-ai tree copy --request FILE --json`: a second tree of the task at a commit, sharing its git objects, for one purpose and one user. From v2 Trees::create with Create::Review. The copy is named by its own key: `tree remove KEY` removes it alone, and the task's tree and other copies stay. Exit 0 needs the request and the result; an error (exit 1, 3, 10) may lack the request, where FILE is missing or bad.",
   "oneOf": [
     {
       "properties": {
@@ -168,6 +168,11 @@
         "result": {
           "type": "object",
           "properties": {
+            "key": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]{1,256}$",
+              "description": "Added (#2386): the copy's key, which remove, set-branch and record take for this copy alone: `<host>.<seat-or-builder>.<repo>-<issue>-<purpose>-<n>`, n assigned by tree; v2's review tree `<host>.<seat>.<repo>-<issue>-review` stays valid for a review copy."
+            },
             "dir": {
               "type": "string",
               "minLength": 1,
@@ -368,14 +373,16 @@
             }
           },
           "required": [
+            "key",
             "dir",
             "file",
             "reused"
           ],
-          "description": "v2 Created (crates/tree/src/lib.rs), less its TreeRecord."
+          "description": "v2 Created (crates/tree/src/lib.rs), less its TreeRecord; `key` is added."
         }
       },
       "required": [
+        "request",
         "result"
       ]
     },

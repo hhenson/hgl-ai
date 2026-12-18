@@ -19,7 +19,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.list: `hgl-ai tree list [--stale] [--local] --json` (v2 ListArgs, crates/hgl-ai/src/cmd/tree.rs): the trees, one array.",
+  "description": "cmd.tree.list: `hgl-ai tree list [--stale] [--local] --json` (v2 ListArgs, crates/hgl-ai/src/cmd/tree.rs): the trees, one array, each row with the key the other tree commands take.",
   "oneOf": [
     {
       "properties": {
@@ -41,10 +41,20 @@
                 "type": "string",
                 "minLength": 1
               },
+              "key": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._-]{1,256}$",
+                "description": "Added (#2386): the tree's key (cmd.tree.make, cmd.tree.copy). Absent from v2's rows of a task's tree, where it is v2 tree_key(host, seat, task, review); required of a copy and a main tree."
+              },
               "seat": {
                 "type": "string",
                 "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
                 "description": "A seat."
+              },
+              "repo": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                "description": "Added (card): a main tree's repository (v2 check_repo, as envelope.v1 about.repo)."
               },
               "task": {
                 "type": "object",
@@ -182,7 +192,7 @@
                   "copy",
                   "main"
                 ],
-                "description": "Added (card): the task's tree, a copy of it, or a repository's tree for builds of main. v2 tells only `review` apart."
+                "description": "Added (card): the task's tree (absent: task), a copy of it, or a repository's tree for builds of main, which has no seat and no task. v2 tells only `review` apart."
               },
               "purpose": {
                 "enum": [
@@ -199,16 +209,60 @@
                 "description": "Added (card): who has the tree now, a seat or `builder`; absent where none has it."
               }
             },
-            "required": [
-              "host",
-              "seat",
-              "task",
-              "review",
-              "path",
-              "branch",
-              "created_at"
-            ],
-            "description": "v2 TreeRecord (crates/proto/src/records.rs), with list's age_secs and stale. Left out of TreeRecord: none. Added: kind, purpose, user (card)."
+            "description": "v2 TreeRecord (crates/proto/src/records.rs), with list's age_secs and stale. Left out of TreeRecord: none. Added: key (#2386), repo, kind, purpose, user (card).",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "task"
+                  }
+                },
+                "required": [
+                  "host",
+                  "seat",
+                  "task",
+                  "review",
+                  "path",
+                  "branch",
+                  "created_at"
+                ],
+                "description": "A task's tree, and v2's review tree: v2 TreeRecord whole."
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "copy"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "key",
+                  "host",
+                  "seat",
+                  "task",
+                  "path",
+                  "created_at",
+                  "purpose"
+                ],
+                "description": "A copy, by its own key."
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "main"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "key",
+                  "host",
+                  "repo",
+                  "path",
+                  "created_at"
+                ],
+                "description": "A repository's main tree on a build host: no seat, no task."
+              }
+            ]
           }
         }
       },
