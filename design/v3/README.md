@@ -42,7 +42,7 @@ The owner asked for this on 2026-12-18:
 1. [The current structure, measured](1-baseline.md). The baseline.
 2. [The target architecture](2-architecture.md). The rules of v3, the diagram, the units.
 3. [The boundary contracts](3-contracts.md). One card for each unit.
-4. [The key workflows](4-workflows.md). Ten sequence diagrams.
+4. [The key workflows](4-workflows.md). Eleven sequence diagrams.
 5. [The build and change unit](5-build-and-change.md). How a unit builds alone and how a
    feature is split.
 6. [The implementation language](6-language.md). Rust, decided.
@@ -55,9 +55,9 @@ From hgl-ai#2356, 2026-12-18.
 
 | Priority | How v3 answers | What it costs |
 | --- | --- | --- |
-| The operator only interacts; everything else is automated. | The operator's whole surface is the `hgl-ai` command: ask, answer, adjust a rule, look. Dispatch, review, gate, landing, deploy, recovery and unblocking are workflows with no person in them. | One owner step is left: the root-owned landing settings, by the owner's ruling. With it goes the owner's approval of a record that leaves out a platform no builder can build. |
+| The operator only interacts; everything else is automated. | The operator's whole surface is the `hgl-ai` command: ask, answer, adjust a rule, look. Dispatch, review, gate, landing, deploy, recovery and unblocking are workflows with no person in them. | One owner step is left in the flow: the root-owned landing settings, by the owner's ruling. With it goes the owner's approval of a record that leaves out a platform no builder can build. A host's set-up is the owner's as well: [where a way out stops](3-contracts.md#where-a-way-out-stops) lists what is. |
 | Pragmatic, never so complicated that the system is hard to use. | One command. One status table. One rules document. Every unit is started, stopped and checked the same way. Each unit is small enough to read. | More services: 14 on the hub host, against seven running today and three more built and switched off. A tester beside the builders. More, smaller changes for one feature. |
-| Flexible, so an adjustment is one easy step. | Every fleet rule is data in one document. One command changes it, with the reason. No code change, host file, restart or deploy. An exception is one step as well: the operator's override lands one change that the rules have not cleared, on the record. | A new kind of typed rule needs a contract change first. A text rule needs nothing. An override lands without the proof, so each one is marked and can be looked at again. |
+| Flexible, so an adjustment is one easy step. | Every fleet rule is data in one document. One command changes it, with the reason. No code change, host file, restart or deploy. An exception is one step as well: a way out gets one named item past a stall that no rule foresaw, on the record. The landing override is the first of them. | A new kind of typed rule needs a contract change first. A text rule needs nothing. A way out sets a rule aside for one item, so each one is marked, reaches the owner and can be looked at again. |
 
 ## v3 and `design/`
 
@@ -79,7 +79,7 @@ From hgl-ai#2356, 2026-12-18.
 | The forge merges. The lander runs a train and builds ahead. | The lander merges with git, one change at a time. No train. The forge still enforces who may push `main`; it no longer checks the statuses at the merge. | One owner of `main`. The order approved on hgl-ai#2356 has this as step 8, and its forge-merge slices (hgl-ai#1045, hgl-ai#1047) are closed. A unit's gate is short. When a landing in another unit moves `main`, a waiting change needs a new gate on the new `main`, and the builder and the tester answer it from the work they have. That is what the train was for. |
 | The changed paths choose a recipe's steps. One recipe for each repository. | The changed unit chooses. One short recipe for each unit of hgl-ai. | Path lists miss tests and select most steps anyway (page 1). |
 | The builder builds and tests, and removes its output after each build. | The builder builds, in the task's own tree, which keeps its build output. The tester tests what was built. | The owner, 2026-12-18: building and testing are two responsibilities, and a task's builds use the compiler's own cache. |
-| The operator lands what the rules have cleared and deploys at the owner's word. | The coordinator asks the lander; deploy rolls. The operator relays the owner's words, and asks for a landing at the owner's word through the same gate. It may also override: one named head lands though the rules have not cleared it, on the record. | The owner's priority of 2026-12-18: the operator only interacts. The override is the owner's word of the same day, for faults and exceptional cases. |
+| The operator lands what the rules have cleared and deploys at the owner's word. | The coordinator asks the lander; deploy rolls. The operator relays the owner's words, and asks for a landing at the owner's word through the same gate. It may also override: one named head lands though the rules have not cleared it, on the record. Every unit that can hold work back has such a way out, in one shape. | The owner's priority of 2026-12-18: the operator only interacts. The override and the way out are the owner's words of the same day, for faults and cases that no rule foresaw. |
 | On a spent allowance the controller moves the work. | The bridge and the coordinator move it by the account order in the rules document. | No model turn for a rule. The owner approved cutting hgl-ai#1028 on 2026-12-18. |
 | A release is a landing: the version change goes through the gate. | A release publishes a landed commit, once every unit's whole recipe has passed there. No version is bumped by hand. | A unit's version is its commit. |
 | An owner's decision is not a rule until it is recorded on the forge. | A change to the rules document takes effect at once and is recorded on the forge just after. A record that fails is tried again and reported. | A hold must work in one step, also when the forge is slow or down. |
@@ -112,13 +112,14 @@ makes the compiler cost less important."
 
 ## Added by the owner
 
-On 2026-12-18 the owner added three points to the proposal. The words are on hgl-ai#2362.
+On 2026-12-18 the owner added four points to the proposal. The words are on hgl-ai#2362.
 
 | | The owner's point | Where it is drawn |
 | --- | --- | --- |
 | 1 | The landing rules include the operator's override: when the operator says a change is good to land, the lander lands it. | The lander's [card](3-contracts.md#lander). [Workflow 5](4-workflows.md#5-landing). |
 | 2 | An implementor never builds directly. It works through a builder, on its own host unless it says otherwise. A task's tree is also its build tree and keeps its build cache. A builder builds, and then its job is over. Testing is its own job, on the built artifacts, with its own resources: release testing by the required recipes, and custom testing that an implementor or a reviewer asks for. | The [builder](3-contracts.md#builder), [tester](3-contracts.md#tester) and [tree](3-contracts.md#tree) cards. Workflows [2](4-workflows.md#2-a-turn), [4](4-workflows.md#4-build-test-and-gate) and [9](4-workflows.md#9-a-custom-test). [Page 5](5-build-and-change.md#where-a-unit-is-built-and-tested). |
 | 3 | Debugging and testing are skills. Debugging is a seat over a debug tree, and testing by a seat is probably the same. | The [roles](3-contracts.md#roles) card. Workflows [9](4-workflows.md#9-a-custom-test) and [10](4-workflows.md#10-a-debug). |
+| 4 | As for the landing, each component's data needs corrective tooling for what would stall the work: a way out that overrides a constraint, rewrites an envelope or bypasses a control. These belong to the operator, under the owner's direction. | [The way out](3-contracts.md#the-way-out) and the **Way out** row of each card. [Workflow 11](4-workflows.md#11-a-way-out). Rule V12. |
 
 Where the words left room, v3 reads them as follows. Each is for the owner to confirm.
 
@@ -141,6 +142,24 @@ Where the words left room, v3 reads them as follows. Each is for the owner to co
    only in a copy of the tree, and the builder compiles it, as for every role. A fix
    reaches the branch through the implementor, as `design/` has it.
 8. **The rehearsal is release testing,** so the tester runs it.
+9. **"Each component's data-set"** is every unit that owns a record or a control which
+   can hold work back. Each has ways of its own, all in one shape. A unit that holds
+   nothing has none.
+10. **"Re-write an envelope"** is read as two things: a record that a unit owns is
+    corrected or removed, and a note that waits is moved to another seat. The seat is the
+    one part of an envelope that is corrected: the task and the head are what a note
+    states.
+    A result is never rewritten: not a receipt, a build's result, a verdict or a word of
+    the owner.
+11. **"Under the direction of the user"** is not checked by a tool. Only the operator's
+    identity can send a way out, each use is recorded with its reason and reaches the
+    owner, and the record names the thread where the direction is on one. The console and
+    Slack do not send one. The root-owned landing settings stay out of reach, and so does
+    all that needs the owner's sudo.
+12. **A way out can also set aside the proof before a roll,** and at the owner's tag the
+    proof before a release. So reading 3 holds for what the rules move, and
+    `hgl-ai deploy override roll` is its stated exception, a second step with its own
+    record.
 
 ## Not in this proposal
 

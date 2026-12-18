@@ -264,7 +264,7 @@ sequenceDiagram
         end
         L->>F: git merge to main, only if the head and main are still the two proven
     else by the operator's override
-        O->>L: req.lander.override (pull request, head, the reason)
+        O->>L: req.lander.override (merge, pull request, head, the reason)
         L->>L: checks that the landing settings name this sender, and that the head is the one named
         L->>A: evt.lander.status (each prerequisite as it stands, set aside by the override)
         L->>F: git merge to main, only if the head is still the one named
@@ -280,8 +280,9 @@ sequenceDiagram
 - The lander is the only unit with the right to push `main`. It lands one change at a time
   for each repository.
 - **The landing rules include the operator's override** (the owner, 2026-12-18). It is
-  one command, `hgl-ai land override PR HEAD --reason "..."`, and one typed record: this
-  pull request, at this head, with who asked and why. The lander then lands that head
+  one command, `hgl-ai land override merge PR HEAD --reason "..."`, and one typed record:
+  this pull request, at this head, with who asked and why. It is the first of the ways
+  out, which every unit has in the same shape (workflow 11). The lander then lands that head
   though a prerequisite is missing or fails. It is the one step for a fault in the flow
   itself or an exceptional case: a gate that cannot run, a reviewer family that is away,
   a defect in a check.
@@ -293,8 +294,9 @@ sequenceDiagram
   `main`. A refused override is spent. An override changes no rule.
 - What landed by an override is proven before it is installed. Every landed unit is built
   and tested for its artifact at the landed commit, and deploy rolls only a version that
-  passed (workflow 6). A change to **contracts** or the **kit** has no artifact: it meets
-  its proof in the next build of a unit that uses it.
+  passed (workflow 6). Only deploy's own way out sets that aside, as a second step with a
+  record of its own (workflow 11). A change to **contracts** or the **kit** has no
+  artifact: it meets its proof in the next build of a unit that uses it.
 - How it sits with the root-owned landing settings (hgl-ai#2356, conflict 14). Those
   settings are root-owned so that no agent can grant itself a merge, and that holds. The
   settings name who may override, which is the operator, and only the owner changes them,
@@ -571,6 +573,97 @@ sequenceDiagram
   that needs it.
 - The debugger's role has the copy removed when the report is sent. A copy that a dead
   turn left behind goes with the task's tree.
+
+## 11. A way out
+
+```mermaid
+sequenceDiagram
+    participant Ow as Owner
+    participant O as Operator
+    participant U as the unit that owns the item
+    participant A as forge adaptor
+    participant N as notifier
+    Ow->>O: direction, in plain words
+    O->>O: reads what is stuck (hgl-ai status) and the unit's ways (hgl-ai GROUP override)
+    alt a way of the unit
+        O->>U: req.UNIT.override (way, the item, with its head for a pull request, the reason, the thread)
+        U->>U: the hub has checked the sender, and the unit checks that the item is as named
+        alt done
+            U->>U: acts itself, for that one item
+            U->>A: evt.UNIT.override (done, who, why, the way, the item, what was set aside or the record before and after)
+        else refused
+            U->>A: evt.UNIT.override (refused, the reason)
+        end
+        A->>A: records it on the forge
+        U->>N: evt.UNIT.override, for the owner's digest and report
+    else the owner's alone
+        O->>Ow: one checked command to run with sudo, and why
+        Ow->>Ow: runs it
+        O->>O: reads back the result
+    end
+```
+
+- Crosses: the operator, the unit that owns the item, forge adaptor, notifier. **state**
+  folds the record.
+- The owner, 2026-12-18: where an unexpected case stalls the work there must be a way out,
+  "either to override a constraint or re-write an envelope, or bypass a control", and it
+  belongs "to the remit of the operator under the direction of the user". The pattern is
+  on [page 3](3-contracts.md#the-way-out): one request, one command shape, one record.
+- The operator finds the stall as anyone does. `hgl-ai status` says what each waiting item
+  waits for, and the watcher has reported it. `hgl-ai <group> override` lists the ways of
+  the unit that holds it.
+- The direction is the owner's. The operator asks when it is unclear, and the record
+  names the thread where the direction is on one. Nothing checks the direction itself:
+  only the operator's identity can send the request, and every use reaches the owner in
+  the digest and the report.
+- One named item, once. The unit acts, by its own contract, and the operator gains no
+  credential. No rule and no setting changes, so the next item is under the rules again.
+  A standing change is workflow 8.
+- No result is made or turned: no receipt, no build's result, no verdict, no word of the
+  owner. A way out sets the need for one aside and says so.
+- A way out that is used again for the same cause shows a fault in a rule or in a unit.
+  The report counts the overrides by unit and way.
+
+What is stuck, and the step that gets past it:
+
+| What is stuck | The step | Kind |
+| --- | --- | --- |
+| A hold keeps back one note that must go. | `hgl-ai bridge override deliver NOTE` | Bypass |
+| A hold that should no longer be there. | `hgl-ai hold clear` | No override |
+| A tree that is stale, or at the wrong branch. | `hgl-ai bridge override tree remove TREE`, `tree set-branch TREE BRANCH`; `hgl-ai build override tree remove TREE` for a builder's | Rewrite |
+| A cap, a pool or a capability leaves a task with no seat. | `hgl-ai coordinator override step TASK assign --seat SEAT` | Override |
+| A task is blocked on a change that will not land. | `hgl-ai coordinator override unblock TASK` | Rewrite |
+| A Land ask is stuck in the queue. | `hgl-ai land override drop PR HEAD` | Rewrite |
+| A review, a sign-off or a gate cannot be had. | `hgl-ai land override merge PR HEAD` | Override |
+| A Ready is held back by a test or a check that is at fault. | `hgl-ai bridge override ready TASK HEAD` | Bypass |
+| A failure came from the host and would be given back. | `hgl-ai build override fresh BUILD`, `hgl-ai test override fresh RUN` | Bypass |
+| A build or a run will not end, or holds a tree. | `hgl-ai build override end BUILD`, `hgl-ai test override end RUN` | Rewrite |
+| A landed unit has no artifact, because a step of its recipe is at fault. | `hgl-ai build override without BUILD STEP`, then `hgl-ai deploy override roll UNIT VERSION` | Override |
+| A landed recipe was not taken. | `hgl-ai build override recipe UNIT` | Rewrite |
+| A note is queued for the wrong seat, or is dead. | `hgl-ai bridge override move NOTE SEAT`, or `skip NOTE` to drop it | Rewrite, bypass |
+| A message that a unit cannot get past. | `hgl-ai <group> override skip MESSAGE` | Bypass |
+| An account shows as spent and is not. | `hgl-ai usage override rewrite ACCOUNT` | Rewrite |
+| A question that nothing will answer blocks a change. | `hgl-ai thread override close THREAD` | Rewrite |
+| A roll waits for a proof that cannot be given. | `hgl-ai deploy override roll UNIT VERSION` | Override |
+| A release waits for a step that cannot pass. | `hgl-ai release override publish COMMIT`, at the owner's tag | Override |
+| The picture is behind, or wrong. | `hgl-ai state override rebuild KEY` | Rewrite |
+| The hub lacks a fact of the forge. | `hgl-ai forge override read REPO N` | Rewrite |
+| A value of the rules document: a cap, an account order, a pin. | `hgl-ai rules set`, `revert` | No override |
+| A landing setting, an account on a host, a credential. | The owner's step, which the operator prepares | Out of reach |
+
+Every step takes `--reason`.
+
+The three stalls of hgl-ai#2372, which had no way out or only a workaround on 2026-12-18
+([page 1](1-baseline.md#stalls-and-their-ways-out-today)):
+
+| The stall | By the rules of v3 | By a way out |
+| --- | --- | --- |
+| Trees of closed issues stay on a host whose seats are held. | Unchanged: a tree goes in the turn of its `closed` note, and a hold starts no turn. | `hgl-ai bridge override tree remove TREE`, from any host: the bridge of the tree's host runs it. |
+| A hold queues the clean-up notes. | Unchanged. | `hgl-ai bridge override deliver NOTE` starts that one turn under the hold. |
+| The cap counts the trees of closed issues. | Gone: a cap counts the open work in the picture, never trees. | Where a count is wrong all the same, `hgl-ai coordinator override step TASK assign --seat SEAT`. |
+
+Whether a hold should keep back a clean-up note at all is the question of hgl-ai#2372. v3
+leaves the rule as it is and gives the step.
 
 ## What a feature looks like across these workflows
 

@@ -27,6 +27,7 @@ Every other page follows from these. Each is short enough to check by looking.
 | **V9. Fleet rules are data.** | What the owner adjusts lives in one rules document on the hub and changes by one command. No unit keeps a fleet rule in its code or in a host file. |
 | **V10. Every unit is operated the same way.** | One way to start, stop, see the health and the version of any unit. The owner and the operator use one command, `hgl-ai`, and one status table. |
 | **V11. The whole is proven at the rehearsal.** | The units run together, at the versions about to be deployed, before a deploy and every night. Not on every change. |
+| **V12. A unit that can stall work offers a way out.** | A unit that owns a record or a control which can hold work back offers one step past it: for one named item, by the operator under the owner's direction, on the record. All of them have one shape. |
 
 ## The system
 
@@ -185,6 +186,10 @@ to debug. No role compiles or tests in its own turn. A build goes through the **
 and a test through the **tester**. A debugger and a test writer are seats that work over a
 copy of a built tree.
 
+A way out is a contract, not a unit. Every unit that can hold work back offers the same
+request, `req.<unit>.override`, and states the same record
+([page 3](3-contracts.md#the-way-out)). Only the operator may send it.
+
 Review is a workflow, not a unit. The coordinator chooses the reviewer. The reviewer role
 in **roles** makes the receipt. The lander decides which receipt counts, from the
 root-owned landing settings. The rules document holds what the owner adjusts in one step:
@@ -201,10 +206,10 @@ The kit depends on the contracts for one thing, the envelope every message carri
 | --- | --- |
 | Every unit needs the hub. | It is the only transport. |
 | coordinator and watcher read **state** and **rules**. | A decision needs the picture and the rules. Each reads documents; neither calls the other. |
-| lander needs the builder's result, the tester's verdict and, where the risk tier asks for one, a reviewer's receipt. | `main` moves only on proof, or on the operator's override. |
+| lander needs the builder's result, the tester's verdict and, where the risk tier asks for one, a reviewer's receipt. | `main` moves only on proof, or on the operator's override, which is the lander's way out. |
 | tester needs the builder's artifacts. | A test runs what was built. It does not need the source. |
 | bridge runs roles, roles runs a seat adaptor, the adaptor runs a vendor CLI. | A turn is three jobs: deliver, do the role's work, run the model. Each is a command contract, so each can change alone. |
-| deploy needs the builder's artifact and the tester's verdicts on it and on the rehearsal. | Only a version that built, passed its release tests and was rehearsed is installed. |
+| deploy needs the builder's artifact and the tester's verdicts on it and on the rehearsal. | Only a version that built, passed its release tests and was rehearsed is installed. Deploy's way out is the stated exception. |
 
 A unit that is down holds back only what reads its contracts. The hub keeps its messages
 until it is back.

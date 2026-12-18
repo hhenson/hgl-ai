@@ -25,7 +25,7 @@ name      = "bridge"
 job       = "Delivers each note to its seat by starting a turn."
 platforms = ["linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64"]
 provides  = ["bridge.seat.v1", "bridge.turn.v1", "bridge.account.v1", "bridge.drain.v1",
-             "bridge.run.v1"]
+             "bridge.run.v1", "bridge.override.v1"]
 consumes  = ["roles.turn-request.v1", "roles.turn-result.v1", "rules.document.v1",
              "usage.account.v1", "scheduler.tick.v1"]
 commands  = ["bridge"]
@@ -153,7 +153,7 @@ this out again for each gate it asks and once more before it merges. So:
 
 A unit that runs only on the hub host is gated on Linux only once its record has landed
 and its row is set. Deploy installs a version on a host only where it built and passed its
-release tests on that host's platform.
+release tests on that host's platform, or by its own way out, on the record.
 
 A package goes with its platform. The release unit's recipe makes each package on the
 platform it is for. It builds no unit: it packs the artifact of each unit at the version
@@ -174,7 +174,9 @@ the change that adds the record still builds the package.
 
 `checks` runs first, in seconds, before any compile:
 
-- the change touches one unit, or the contracts, or the kit, or documents;
+- the change touches one unit, or the contracts, or the kit, or documents. This is the one
+  rule of a change: it runs in each build of a task's change, and not in a build of `main`
+  for an artifact or a release;
 - a contract change inside a major version only adds, and adds an example for what it
   adds; a new major version is new files beside the old; a major version's files are
   removed only when no `unit.toml` names it;

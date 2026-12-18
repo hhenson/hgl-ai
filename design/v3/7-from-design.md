@@ -21,8 +21,9 @@ feature is cited as its page and number, such as "bridge 5".
 - **Drawn again:** 21 features, which are eight matters. They are listed
   [below](#the-features-v3-draws-again), each with its reason and what it gives up.
 - **Added by the owner on 2026-12-18** (hgl-ai#2362): the operator's override, a builder
-  that only builds, the tester, a task's tree that is also its build tree, and debugging
-  and testing as skills and as seats. Where one of them departs from `design/`, this page
+  that only builds, the tester, a task's tree that is also its build tree, debugging and
+  testing as skills and as seats, and a way out of each unit's stalls, which is the
+  override made general. Where one of them departs from `design/`, this page
   says so and names the owner.
 - **Added:** what `design/` does not have. A unit is also the unit of build, test and
   deploy. A boundary is a schema with examples. One change touches one unit. The whole is
@@ -45,7 +46,7 @@ Every box of ours in `design/3-architecture.md` is a unit of v3. Ten keep the jo
 | Scheduler | **scheduler** | The schedules are rows of the rules document. |
 | Watcher | **watcher** | The stall limits are rows of the rules document. |
 | Usage service | **usage** | Nothing. |
-| Landing | **lander** | It merges, and it runs no train. The operator's override is one of its rules. See the features drawn again. |
+| Landing | **lander** | It merges, and it runs no train. The operator's override is one of its rules, and its way out. See the features drawn again. |
 | Forge adaptor | **forge adaptor** | It is the only holder of a forge API credential. |
 | Bridge | **bridge** | It is the one hub identity for a host's turns. |
 | Roles | **roles** | It is a command: a turn request in, checked messages out. |
@@ -73,7 +74,7 @@ Thirteen units are added. Eleven are work that `design/` describes inside a comp
 ## The objectives
 
 `design/` says that a rule which cannot be traced to an objective has no reason to exist.
-The eleven rules of v3 trace as follows.
+The twelve rules of v3 trace as follows.
 
 | Rule of v3 | Serves |
 | --- | --- |
@@ -85,8 +86,9 @@ The eleven rules of v3 trace as follows.
 | V9 fleet rules are data. | O4: the owner decides at little effort. O6: nothing fixed in the code. |
 | V10 every unit is operated the same way. | O5 and O8. |
 | V11 the whole is proven at the rehearsal. | O3, with the tension below. |
+| V12 a unit that can stall work offers a way out. | O2: work does not stop. O4: the owner decides at little effort. O5: each use is on the record. |
 
-Five tensions with the objectives. Each is a decision of the owner or a stated cost, not a
+Six tensions with the objectives. Each is a decision of the owner or a stated cost, not a
 silent change.
 
 1. **O3 and V11.** O3 is met when "every `main` builds and passes its tests on each
@@ -112,15 +114,19 @@ silent change.
    operator's override can land a change without that proof. The owner asked for it on
    2026-12-18, for faults and exceptional cases. Each override is recorded with what did
    not hold. The landed commit is still built and tested for its artifact, and deploy
-   rolls only a version that passed.
+   rolls only a version that passed, unless deploy's own way out is used as well.
+6. **O3, O8 and the way out.** A way out sets a rule aside for one item: a hold, a cap, a
+   proof before a roll. The owner asked for it on 2026-12-18, for the case that no rule
+   foresaw. Each use names what it set aside, reaches the owner, and is counted, so one
+   that recurs is mended by a rule.
 
 ## The lines that always hold
 
 | Line of `design/3-architecture.md` | In v3 |
 | --- | --- |
-| An agent holds no forge credential and nothing that can move `main`. | Kept. It holds no hub credential either. An override is the operator's, and no seat can send one. |
-| Only the owner channel carries the owner's words. | Kept: **owner** states them, from a face or from the operator marked as relayed. |
-| Only a builder states a build result. Only a reviewer of another family states a review result. | Kept for a build. Testing has left the builder (the owner, 2026-12-18), so a test result is stated only by the **tester**, in the same way. Builder 7 is drawn again in that part. |
+| An agent holds no forge credential and nothing that can move `main`. | Kept. It holds no hub credential either. An override, of the lander or of any other unit, is the operator's, and no seat can send one. |
+| Only the owner channel carries the owner's words. | Kept: **owner** states them, from a face or from the operator marked as relayed. No way out writes them. |
+| Only a builder states a build result. Only a reviewer of another family states a review result. | Kept for a build. Testing has left the builder (the owner, 2026-12-18), so a test result is stated only by the **tester**, in the same way. Builder 7 is drawn again in that part. No way out states a result or turns one: it sets the need for it aside. |
 | `main` moves only through the landing gate, or by the owner's own hand. | Kept, with one more way through the lander, which the owner asked for on 2026-12-18. The operator's override lands one named head past the gate's evidence, and is recorded as that. `main` is still moved only by the lander or by the owner's own hand. The forge gives the right to push `main` to the lander's identity and to the owner. |
 | Every receipt and every verdict is about one exact commit. | Kept. |
 | Nothing that decides a matter lives only on the hub. | Kept, with one gap that is stated. The current rules document is on the hub and every revision is recorded on the forge, but a change takes effect at once and is recorded just after. See owner channel 6 below. |
@@ -285,6 +291,24 @@ normal flow: it is the stated exception. Owner channel 12 is "Relays, does not d
 It holds but for the override. There the owner's text has the operator say when, so
 owner channel 12 is drawn again in that part. v3 records who asked, and names the thread
 where the request rests on the owner's word.
+The owner made this general on the same day: "we need to provide similar corrective
+tooling for each components data-set that would otherwise cause stalls in the workflow",
+and "these overrides / tooling to work-around belong to the remit of the operator under
+the direction of the user". v3 draws one pattern for every unit
+([page 3](3-contracts.md#the-way-out)). Against `design/` it does three things. Owner
+channel 11 has the operator use "the same commands and pages as everyone else: no back
+door". A way out is a command that only the operator may use, so that clause is drawn
+again with the rest of owner channel 11. It is still no back door: the unit acts, by its
+own contract, and the operator gains no credential. Owner channel 12 is drawn again in
+the part it already was: the operator says when, under the owner's direction. And for one
+item a way out sets aside a feature that is otherwise kept: a hold (owner channel 10),
+the cap and the review rules (coordinator 5, 9 and 11), Ready after a pass (roles 5),
+work that is never done twice (builder 6), a release with every integration step run
+(landing 10), a figure built from events (usage 1). Those are counted as kept, for the
+reason given for the landing. Coordinator
+8 already has it that the owner "can read and override" a routing decision. Owner channel
+13 and 14 hold as written and carry the rest: a privileged step goes to the owner as one
+command, and everything that the operator changes names it.
 
 **A spent allowance (usage 4, in part).** `design/`: "the controller moves that seat's
 work to a fallback".
@@ -375,9 +399,9 @@ v3 keeps the words of `design/README.md`. These change or are new.
 | Verdict | Pass, fail or not run for a build and its tests, for one commit on one `main` under one recipe. The builder states it. | The **tester**'s statement about the release tests of one build, or about the rehearsal of one release set. That it built is the **builder**'s result. A gate's pass is both. Not run is an event of its own, the builder's or the tester's. |
 | Recipe | The steps that build and test a repository. | Two for a unit: the build recipe and the release test recipe. |
 | Probe | A role's own test code on top of a commit, run by a builder. | A custom test: the builder compiles it and the tester runs it. The probe branch keeps its name. |
-| Override | Under Never, in the normal flow. | A landing rule: the operator's typed record for one head. |
+| Override | Under Never, in the normal flow. | A way out: the operator's typed step for one named item, on the record. The landing override is the first. |
 | Responder | A part that does one job when an event arrives. | Any unit that reads an event. |
-| Contract, document, kit, face, rehearsal, release set, task's tree, copy, test writer | Not used. | [Page 3](3-contracts.md) and [page 5](5-build-and-change.md). |
+| Contract, document, kit, face, rehearsal, release set, task's tree, copy, test writer, way out | Not used. | [Page 3](3-contracts.md) and [page 5](5-build-and-change.md). |
 
 ## Method and limits
 
@@ -391,6 +415,9 @@ v3 keeps the words of `design/README.md`. These change or are new.
   and the tester, by the test that "who does it" is part of a feature, as it was for who
   merges, and owner channel 12 for the override. The override moved no feature of the
   landing page: it is an exception that its matter states.
+- The owner's input of the same day on the way out was written in after that. It moved no
+  feature: owner channel 11 and 12 were already drawn again, and what a way out sets aside
+  for one item is counted as kept.
 - The code column rests on page 1 and on the review of 2026-12-18 (hgl-ai#2356). I checked
   again that the adaptor has no service, that the projector's name is reserved with nothing
   behind it, and the three landing switches.
