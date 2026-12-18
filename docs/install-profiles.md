@@ -153,6 +153,7 @@ after the deploy installer's own parser accepts them, and these rows:
 
 ```text
 controller CONTROLLER_BRIDGE_LOGIN
+controller_seat CONTROLLER_SEAT
 lander_token ABSOLUTE_TOKEN_FILE_IN_LANDER_HOME
 mirror_host SECOND_HOST
 admin_credential ABSOLUTE_SERVER_ADMIN_CREDENTIAL
@@ -163,6 +164,8 @@ lander_forge_user LANDER_FORGE_LOGIN
 backup MIRROR_URL_WITH_{repo} OFF_HOST_DIR
 ```
 
+`controller` is the bridge's login; `controller_seat` is its seat (`[github]
+controller`), which the bridge passes the staging helper last.
 From the `forge` to `backup` rows the script renders `[forge_install]`,
 `[forge_install.credential]` (that user, `role = "lander"`, the
 `lander_token` file) and `[forge_install.backup]`, as in
@@ -191,8 +194,8 @@ its marked tables as the profile renders them, `deploy.conf` holding the
 profile's rows, no owed systemd reload, `grants.done` for the current
 registry, binary and configuration, the sudoers fragments as rendered,
 root's `sudo -n -l` for the exact staging command from the controller as the
-lander, the controller's own `sudo -k -n` run of that exact command, its seat
-included, reaching an argument recorder that only its private mount namespace
+lander, the controller's own `sudo -k -n` run of that exact command, from
+`controller` and ending in `controller_seat` as the bridge passes it, reaching an argument recorder that only its private mount namespace
 sees at the helper's path (nothing is staged), the
 deploy installation's `verify`, the lander unit `disabled` and `inactive`,
 and the lander's `doctor --landing preflight --landing-candidate hgl-ai`.

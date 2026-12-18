@@ -188,7 +188,7 @@ plain() {
 # The deploy rows go to deploy.conf as they are, after the deploy parser
 # (packaging/hub-deploy/common.sh) accepts them; the other rows are this script's.
 read_profile() {
-    deploy_rows= operator= controller= token= mirror_host= admin_cred= server= server_config=
+    deploy_rows= operator= controller= controller_seat= token= mirror_host= admin_cred= server= server_config=
     forge_product= forge_version= forge_binary= forge_profile= forge_key= forge_user=
     mirror_url= off_host_dir= deploy_user= deploy_home= deploy_stage=
     while read -r key value arg extra || [ -n "$key" ]; do
@@ -222,6 +222,11 @@ read_profile() {
                 deploy_rows="${deploy_rows}server $value $arg
 " ;;
             controller) login "$value" controller; controller=$value ;;
+            # The bridge passes its seat, not its login, as the helper's last argument.
+            controller_seat)
+                case $value in [a-z0-9]*) ;; *) die 'invalid controller_seat' ;; esac
+                case $value in *[!a-z0-9_-]*|?????????????????????????????????*) die 'invalid controller_seat' ;; esac
+                controller_seat=$value ;;
             lander_token) absolute "$value"; token=$value ;;
             mirror_host)
                 case $value in ''|-*|*[!a-zA-Z0-9.:-]*) die 'invalid mirror_host' ;; esac
@@ -252,7 +257,7 @@ read_profile() {
             *) die "unknown profile key: $key" ;;
         esac
     done < "$1"
-    [ -n "$operator" ] && [ -n "$controller" ] && [ -n "$token" ] && [ -n "$mirror_host" ] &&
+    [ -n "$operator" ] && [ -n "$controller" ] && [ -n "$controller_seat" ] && [ -n "$token" ] && [ -n "$mirror_host" ] &&
         [ -n "$server" ] && [ -n "$admin_cred" ] && [ -n "$forge_product" ] && [ -n "$forge_key" ] &&
         [ -n "$forge_user" ] && [ -n "$mirror_url" ] && [ -n "$forge_profile" ] || die 'incomplete profile'
     # The deploy installer's own parser, on the rows deploy.conf will hold.
@@ -670,10 +675,11 @@ step_checks() {
     check "$rc" "review-recipe sudoers as rendered"
     rc=0; printf '%s\n' "$(units_policy)" | /usr/bin/cmp -s - "$sudoers_d/hgl-ai-units" || rc=1
     check "$rc" "unit control sudoers as rendered"
-    # The exact staging command, as the controller's bridge runs it, without a password.
+    # The exact staging command, as the controller's bridge runs it, without a
+    # password: from its login, ending in its seat.
     zero=0000000000000000000000000000000000000000
     rc=0; "$sudo" -n -l -U "$controller" -u "$lander" "$helper" --review-recipe "$first" 1 \
-        "$zero" "$controller" > /dev/null 2>&1 || rc=1
+        "$zero" "$controller_seat" > /dev/null 2>&1 || rc=1
     check "$rc" "$controller may stage review recipes as $lander"
     # The controller runs that exact command itself, ignoring cached authentication.
     # A recorder stands in for the helper, so nothing is staged; it must be
@@ -684,10 +690,10 @@ step_checks() {
     printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$@"' | publish "$state/check/record-args" root:root 0755
     recorder=$state/check/record-args
     rc=0; ran=$(as_user "$controller" "$sudo" -k -n -u "$lander" "$helper" --review-recipe "$first" 1 \
-        "$zero" "$controller" < /dev/null 2> /dev/null) || rc=1
+        "$zero" "$controller_seat" < /dev/null 2> /dev/null) || rc=1
     recorder=
     /usr/bin/rm -f "$state/check/record-args"
-    [ "$ran" = "$(printf '%s\n' --review-recipe "$first" 1 "$zero" "$controller")" ] || rc=1
+    [ "$ran" = "$(printf '%s\n' --review-recipe "$first" 1 "$zero" "$controller_seat")" ] || rc=1
     check "$rc" "$controller runs the staging helper as $lander without a password"
     rc=0; "$deploy_installer" verify > /dev/null 2>&1 || rc=1
     check "$rc" "deploy installation"

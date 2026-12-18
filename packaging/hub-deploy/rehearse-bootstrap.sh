@@ -161,6 +161,9 @@ echo '# fixture hub users, one removal pending' > srvdata/hub-users.toml
 : > srvdata/revoking
 chown "$server" srvdata/nats.conf srvdata/hub-users.toml srvdata/hub-users.lock srvdata/revoking
 token=${lander_home#.}/.config/forge.token
+# The bridge's seat differs from its login; the staging command ends in the seat.
+seat=controller
+[ "$seat" != "$controller" ] || exit 2
 cat > profile <<EOF
 deploy_user $(id -nu 1)
 operator $operator
@@ -170,6 +173,7 @@ server $server /srv/config.toml
 service $controller /controller/config.toml
 file /usr/local/bin/hgl-ai
 controller $controller
+controller_seat $seat
 lander_token $token
 mirror_host mirror.test
 admin_credential /srv/admin.cred
@@ -194,6 +198,10 @@ grep -v '^stage ' profile > profile-no-stage
 refused profile-no-stage 'refused by the deploy parser'
 grep -v '^admin_credential ' profile > profile-no-admin
 refused profile-no-admin 'incomplete profile'
+grep -v '^controller_seat ' profile > profile-no-seat
+refused profile-no-seat 'incomplete profile'
+sed 's|^controller_seat .*|controller_seat Bad.Seat|' profile > profile-bad-seat
+refused profile-bad-seat 'invalid controller_seat'
 grep -v '^forge_profile ' profile > profile-no-forge-profile
 refused profile-no-forge-profile 'incomplete profile'
 
@@ -304,11 +312,12 @@ fails() {
 }
 : > sudo-asks-password
 fails "$controller runs the staging helper as $lander without a password"
-# A password rule for the real seat alone is caught too, and nothing is staged.
-printf '%s' "$controller" > sudo-asks-password
+# A password rule for the bridge's seat alone is caught too, and nothing is
+# staged; a rule for arguments ending in its login is not the bridge's command.
+printf '%s' "$seat" > sudo-asks-password
 fails "$controller runs the staging helper as $lander without a password"
-printf '%s' other-seat > sudo-asks-password
-./bootstrap verify > out 2>&1 || { cat out; fail 'a rule for another seat failed the check'; }
+printf '%s' "$controller" > sudo-asks-password
+./bootstrap verify > out 2>&1 || { cat out; fail 'a rule for the login as an argument failed the check'; }
 rm sudo-asks-password
 [ ! -e staged ] || fail 'the staging check staged'
 : > var/lib/hgl-ai-bootstrap/reload-pending
