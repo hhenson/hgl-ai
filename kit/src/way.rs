@@ -25,6 +25,11 @@ mod present {
     }
 }
 
+/// An optional field of a type: absent is `None`; `null` is not of the type, and is refused.
+fn some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 /// The two ways that every service has.
 pub const SKIP: &str = "skip";
 pub const UNSKIP: &str = "unskip";
@@ -32,15 +37,35 @@ pub const UNSKIP: &str = "unskip";
 /// The one item an override names, as the operator read it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Item {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub repo: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub pr: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub head: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub at: Option<At>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -91,7 +116,11 @@ pub struct Override {
     pub item: Item,
     pub reason: String,
     /// The thread of the owner's direction.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub thread: Option<String>,
     /// What a way that writes or moves takes, as the unit's contract says.
     #[serde(default, with = "present", skip_serializing_if = "Option::is_none")]
@@ -215,6 +244,22 @@ pub struct Changed {
     pub aside: Option<String>,
 }
 
+impl Changed {
+    /// `override-record.v1`'s rules for what a unit's way says it changed.
+    pub fn check(&self) -> Result<(), String> {
+        if self.set_aside.iter().any(String::is_empty) {
+            return Err("it names an empty constraint".into());
+        }
+        if self.aside.as_deref().is_some_and(|a| !crate::hub::is_id(a)) {
+            return Err("its aside is not a message's id".into());
+        }
+        if self.revision == Some(0) {
+            return Err("its revision is 1 or more".into());
+        }
+        Ok(())
+    }
+}
+
 /// `doc.<unit>.aside.<id>`: a message that the unit set aside, whole, with its place.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Aside {
@@ -224,10 +269,13 @@ pub struct Aside {
     /// The `skip` that set it aside.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip: Option<String>,
-    /// The `unskip` that gave it again and was done: a field `aside.v1` does not name,
-    /// so that a second `unskip` is refused.
+    /// The `unskip` that took it to give it again, before the unit has it: a field
+    /// `aside.v1` does not name, so that one `unskip` alone gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unskip: Option<String>,
+    /// The unit did the work of the message that `unskip` gave it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub given: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -575,6 +623,34 @@ mod tests {
         assert_eq!(serde_json::to_value(&r).unwrap()["before"], Value::Null);
         let reply = Reply::value(Value::Null);
         assert_eq!(Reply::of(&reply.body("r1")).unwrap().1, reply);
+        // A typed field's null is not absent: it is refused, as override.v1 refuses it.
+        for null in [
+            json!({ "way": "w", "item": { "at": null }, "reason": "r" }),
+            json!({ "way": "w", "item": { "id": null }, "reason": "r" }),
+            json!({ "way": "w", "item": {}, "reason": "r", "thread": null }),
+        ] {
+            assert!(serde_json::from_value::<Override>(null).is_err());
+        }
+    }
+
+    #[test]
+    fn what_a_way_changed_is_checked_as_its_record() {
+        let bad = [
+            Changed {
+                revision: Some(0),
+                ..Changed::default()
+            },
+            Changed {
+                set_aside: vec![String::new()],
+                ..Changed::default()
+            },
+            Changed {
+                aside: Some(String::new()),
+                ..Changed::default()
+            },
+        ];
+        assert!(bad.iter().all(|c| c.check().is_err()));
+        assert_eq!(Changed::default().check(), Ok(()));
     }
 
     /// v2's `doctor::tests::lines`.
