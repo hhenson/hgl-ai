@@ -1,10 +1,10 @@
 {
   "type": "object",
-  "description": "override.forge: the body of req.forge.override for the ways on the forge adaptor's card. skip and unskip are every service's, in common's override.v1. The command group is `hgl-ai forge`.",
+  "description": "override.forge: the body of req.forge.override for the way on the forge adaptor's card. skip and unskip are every service's, in common's override.v1. The command group is `hgl-ai forge`.",
   "properties": {
     "way": {
       "const": "read",
-      "description": "read REPO N (rewrite a record): the adaptor reads the issue or the pull request on the forge and publishes its state again as events."
+      "description": "read REPO N (rewrite a record): the adaptor reads the issue or the pull request on the forge and publishes its state again as events. v2's read_merge_fact reads a merged pull request again; the way reads any issue or pull request."
     },
     "item": {
       "type": "object",
@@ -17,7 +17,7 @@
         "number": {
           "type": "integer",
           "minimum": 1,
-          "description": "An issue or pull request number."
+          "description": "The issue or pull request number."
         }
       },
       "required": [

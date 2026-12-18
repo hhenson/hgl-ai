@@ -1,155 +1,224 @@
 {
   "type": "object",
-  "description": "file.lander.landing: the root-owned landing settings, read as JSON. The lander and the coordinator read it; only the owner writes it, with sudo. No agent can write the place it is read from.",
+  "description": "file.lander.landing: the root-owned landing settings (v2's /etc/hgl-ai/landing.toml), read as JSON. The lander and the coordinator read it; only the owner writes it.",
   "properties": {
-    "tiers": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "tier": {
-            "type": "string",
-            "enum": [
-              "low",
-              "ordinary",
-              "sensitive"
-            ]
+    "github": {
+      "type": "object",
+      "properties": {
+        "gate": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "description": "v2's RepoGate ([github.gate.<repo>], crates/config/src/github.rs). Every key is optional with v2's default.",
+            "properties": {
+              "review_receipt": {
+                "type": "boolean"
+              },
+              "reviewer_keys": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "description": "By seat: a public key."
+              },
+              "gpt_review_waiver": {
+                "type": "boolean",
+                "description": "Always refused when true."
+              },
+              "carry_same_patch": {
+                "type": "boolean"
+              },
+              "batch_landing": {
+                "type": "boolean"
+              },
+              "owner_bar": {
+                "type": "boolean",
+                "description": "v2's owner bar: the owner's own approval at the head."
+              },
+              "signoff_paths": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "owner_question_labels": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "global_paths": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "tier3_paths": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "tier3_new_exceptions": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "verdicts_skip_paths": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "verdicts": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9_-]{1,32}$"
+                },
+                "description": "The gate's platforms."
+              },
+              "at_ready": {
+                "type": "boolean"
+              },
+              "ahead": {
+                "type": "boolean"
+              },
+              "hosted": {
+                "type": "string",
+                "enum": [
+                  "required",
+                  "advisory"
+                ],
+                "description": "v2's HostedChecks."
+              },
+              "checks": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "relax_paths": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "relax_required": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "relax_optional": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "coordinator_lands": {
+                "type": "boolean"
+              },
+              "lander_serves": {
+                "type": "boolean"
+              },
+              "auto_land_block_labels": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "train": {
+                "type": "boolean"
+              },
+              "train_wait_minutes": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "small_lines": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "units": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "properties": {
+                    "verdicts": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9_-]{1,32}$"
+                      }
+                    },
+                    "left_out": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9_-]{1,32}$"
+                      }
+                    }
+                  },
+                  "required": [
+                    "verdicts"
+                  ]
+                },
+                "description": "Added (the card): by unit, the platforms of its gate and those the settings leave out."
+              }
+            }
           },
-          "review": {
-            "type": "boolean",
-            "description": "Whether a clean receipt at the head, from a family other than the author's, is needed: v2's review_receipt."
-          },
-          "rounds": {
-            "type": "integer",
-            "minimum": 1,
-            "description": "Where set, how many clean rounds."
-          }
-        },
-        "required": [
-          "tier",
-          "review"
-        ]
+          "description": "By repository."
+        }
       },
-      "description": "What each risk tier needs."
+      "required": [
+        "gate"
+      ]
     },
-    "paths": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "pattern": {
+    "landing": {
+      "type": "object",
+      "description": "Added (the card).",
+      "properties": {
+        "overriders": {
+          "type": "array",
+          "items": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 200,
-            "description": "A path pattern, as the recipe's."
+            "pattern": "^[a-z][a-z0-9.-]{0,62}$"
           },
-          "tier": {
-            "type": "string",
-            "enum": [
-              "low",
-              "ordinary",
-              "sensitive"
-            ]
-          }
-        },
-        "required": [
-          "pattern",
-          "tier"
-        ]
+          "description": "Who may override: the hub identities the lander obeys req.lander.override from."
+        }
       },
-      "description": "The tier that the paths a change touches raise it to."
-    },
-    "units": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "repo": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-            "description": "A repository name: v2's check_repo."
-          },
-          "unit": {
-            "type": "string",
-            "pattern": "^[a-z][a-z0-9-]{0,31}$",
-            "description": "A unit's name."
-          },
-          "platforms": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "pattern": "^[a-z0-9]+-[a-z0-9_]+$",
-              "description": "A platform, such as linux-x86_64 or macos-arm64."
-            },
-            "description": "The platforms of the unit's gate: v2's verdicts."
-          },
-          "left_out": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "pattern": "^[a-z0-9]+-[a-z0-9_]+$",
-              "description": "A platform, such as linux-x86_64 or macos-arm64."
-            },
-            "description": "The platforms the settings leave out. One counts only where the unit's recipe records it too, on current main as well."
-          }
-        },
-        "required": [
-          "repo",
-          "unit",
-          "platforms"
-        ]
-      },
-      "description": "The platforms each unit's gate needs."
-    },
-    "repos": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "repo": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-            "description": "A repository name: v2's check_repo."
-          },
-          "bar": {
-            "type": "string",
-            "enum": [
-              "architect",
-              "owner"
-            ],
-            "description": "The owner's bar: the architect's sign-off and a clean receipt, or the owner's own approval, at the head."
-          },
-          "platforms": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "pattern": "^[a-z0-9]+-[a-z0-9_]+$",
-              "description": "A platform, such as linux-x86_64 or macos-arm64."
-            },
-            "description": "The gate's platforms for a change outside units/: v2's verdicts."
-          }
-        },
-        "required": [
-          "repo",
-          "bar"
-        ]
-      },
-      "description": "Per repository."
-    },
-    "overriders": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "pattern": "^[a-z][a-z0-9-]{0,62}$",
-        "description": "A hub identity, such as operator."
-      },
-      "description": "Who may override: the senders the lander obeys req.lander.override from."
+      "required": [
+        "overriders"
+      ]
     }
   },
   "required": [
-    "tiers",
-    "units",
-    "repos",
-    "overriders"
+    "github",
+    "landing"
   ]
 }

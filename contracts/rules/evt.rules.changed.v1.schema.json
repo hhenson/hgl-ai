@@ -1,61 +1,64 @@
 {
   "type": "object",
-  "description": "evt.rules.changed: a new revision of doc.rules. The document at that revision is read by revision.",
+  "description": "evt.rules.changed: a new revision of doc.rules. v2 has no message: a change is a new revision of its key and a line appended to the decisions log (decision_append, CapsDecision and decision_line). The document at that revision is read by revision.",
   "properties": {
     "revision": {
       "type": "integer",
       "minimum": 1,
       "description": "A document revision: the bucket's."
     },
-    "cause": {
-      "type": "string",
-      "enum": [
-        "set",
-        "revert",
-        "ended"
-      ],
-      "description": "set: a req.rules.set with a key; revert: a req.rules.set with revert; ended: a hold or a stop removed at its end, with no asker."
-    },
     "keys": {
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^[a-z][a-z0-9_]{0,31}(\\.[A-Za-z0-9][A-Za-z0-9_.=-]{0,99})?$",
-        "description": "A key of doc.rules: a section, or a section and the name of one entry of it, joined by a dot (`caps.hgl-ai`, `holds.reboot-build-1`, `text.tests`)."
+        "pattern": "^[a-z][a-z_]{0,31}(\\.[A-Za-z0-9][A-Za-z0-9_.=-]{0,99})?$",
+        "description": "A key of doc.rules: a section (`fleet`), or for a map section a section and one key of it (`caps.impl-1.implementor`, `fleet.open_prs` is not a key: `fleet` is not a map), or `dispatch_hold.<id>` for one hold."
       },
-      "description": "The keys that changed."
+      "description": "Added: the keys that changed."
     },
-    "request": {
+    "stamp": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,160}$",
-      "description": "The id of the req.rules.set, for set and revert."
-    },
-    "reverted_to": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "For revert: the revision taken again."
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "v2's CapsDecision stamp."
     },
     "reason": {
       "type": "string",
       "minLength": 1,
       "maxLength": 200,
-      "description": "The asker's text, or for ended the end that passed."
+      "description": "v2's CapsDecision reason: the asker's text, or for a hold that ended, its end."
+    },
+    "line": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 16384,
+      "description": "v2's decisions.log line, from the message alone: `<stamp> rules <set|unset|revert|ended> <key> (revision N): <reason>`, as decision_line writes `capability`."
+    },
+    "request": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "Added: the req.rules.set, where one asked."
     },
     "by": {
       "type": "string",
       "minLength": 1,
       "maxLength": 64,
-      "description": "Who asked."
+      "description": "Added: who asked."
     },
     "thread": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,64}$",
-      "description": "The thread of an owner's ruling."
+      "description": "Added: the owner's ruling it rests on."
+    },
+    "reverted_to": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Added: for a revert, the revision taken again."
     }
   },
   "required": [
     "revision",
-    "cause",
-    "keys"
+    "keys",
+    "stamp",
+    "reason"
   ]
 }

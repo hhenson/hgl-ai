@@ -1,10 +1,10 @@
-# The hub rights of the scheduler (contracts/README.md; file.hub.v1).
-# It publishes evt.scheduler.> and writes doc.scheduler.> by its name.
+# The scheduler's rights on the hub (contracts/README.md, "Rights follow the names").
+# It publishes evt.scheduler.> and writes doc.scheduler.>, and nothing else.
 unit = "scheduler"
 identity = "scheduler"
 
-[requests."req.scheduler.health"]
-senders = ["deploy", "operator"]
-
 [requests."req.scheduler.override"]
 senders = ["operator"]
+
+[requests."req.scheduler.health"]
+senders = ["deploy", "operator"]

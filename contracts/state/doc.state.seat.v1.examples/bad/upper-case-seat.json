@@ -1,25 +1,20 @@
 {
-  "seat": "IMPL-1",
-  "host": "build-1",
+  "seat": "W3",
   "role": "implementor",
-  "runtime": "claude",
-  "family": "claude",
-  "model": "model-a",
-  "state": "busy",
-  "task": {
-    "repo": "hgl-ai",
-    "issue": 2385
-  },
+  "runtime": "codex",
+  "family": "gpt",
+  "model": "gpt-6.1-sol",
   "turn": {
-    "started": "20261218T163400Z",
-    "note": "n-115922",
     "task": {
       "repo": "hgl-ai",
-      "issue": 2385
-    }
+      "issue": 173
+    },
+    "started_at": "20261127T082500Z"
   },
+  "host": "build-1",
+  "state": "busy",
   "folded": {
     "place": 88002,
-    "id": "bridge-turn-impl-1-115922"
+    "id": "bridge-turn-w3-173"
   }
 }

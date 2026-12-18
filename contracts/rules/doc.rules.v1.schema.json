@@ -1,103 +1,88 @@
 {
   "type": "object",
-  "description": "doc.rules: one document, key `rules` of the bucket doc_rules. Its revision is the bucket's. Every section is optional; an absent section is empty. A section is a list of entries, each named by its first field (repo, seat, name, unit, what, section, runtime or account), and no two entries of a section share a name.",
+  "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional.",
   "properties": {
+    "dispatch_hold": {
+      "type": "object",
+      "description": "v2's Holds, the value of state key dispatch.hold.",
+      "properties": {
+        "next": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The next id to give; kept after the last clear, so an id is never reused."
+        },
+        "holds": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "v2's Hold (crates/proto/src/dispatch_hold.rs).",
+            "properties": {
+              "id": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "v2's hold id: rules gives the next one."
+              },
+              "host": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+                "description": "The host the hold covers; absent, every host."
+              },
+              "seats": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                  "description": "A seat name: v2's seat rule."
+                },
+                "description": "The seats it covers; absent, every seat but the controller."
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "One line, 1 to 200 bytes."
+              },
+              "by": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "description": "Who asked, at most 64 bytes."
+              },
+              "at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+              },
+              "until": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "Added (the card: a hold has an end, where one is set): rules removes it then, as a new revision."
+              },
+              "restart": {
+                "type": "boolean",
+                "description": "Added (the card: deploy's restart hold, which has no end and which the bridge answers with evt.bridge.drain)."
+              }
+            },
+            "required": [
+              "id",
+              "reason",
+              "by",
+              "at"
+            ]
+          },
+          "description": "Every hold in force, at most 64."
+        }
+      }
+    },
     "caps": {
-      "type": "array",
-      "items": {
+      "type": "object",
+      "additionalProperties": {
         "type": "object",
+        "description": "v2's Capability (crates/proto/src/caps.rs). An implementor or reviewer cell has complexity and risk; the other roles have neither.",
         "properties": {
-          "repo": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-            "description": "A repository name: v2's check_repo."
+          "v": {
+            "const": 1
           },
-          "cap": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "Open work at once."
-          },
-          "feature_intake": {
-            "type": "boolean",
-            "description": "Whether new feature work is taken."
-          }
-        },
-        "required": [
-          "repo",
-          "cap"
-        ]
-      },
-      "description": "Open-work caps, one entry for each repository: v2's capacity row."
-    },
-    "seats": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "seat": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-            "description": "A seat name: v2's seat rule."
-          },
-          "host": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-            "description": "A host label: v2's host rule."
-          },
-          "role": {
-            "type": "string",
-            "enum": [
-              "controller",
-              "architect",
-              "triage",
-              "implementor",
-              "reviewer"
-            ],
-            "description": "A role: v2's roles."
-          },
-          "runtime": {
-            "type": "string",
-            "pattern": "^[a-z][a-z0-9-]{0,22}$",
-            "description": "An agent runtime, such as claude or codex."
-          },
-          "family": {
-            "type": "string",
-            "pattern": "^[a-z][a-z0-9-]{0,22}$",
-            "description": "A model family: v2's family rule."
-          },
-          "model": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 64,
-            "description": "The model."
-          },
-          "effort": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 16,
-            "description": "The effort, where the runtime takes one."
-          },
-          "account": {
-            "type": "string",
-            "pattern": "^[a-z][a-z0-9-]{0,22}\\.[0-9a-f]{12}$",
-            "description": "An account: the runtime and v2's 12-hex fingerprint of its own account id."
-          }
-        },
-        "required": [
-          "seat",
-          "host",
-          "role",
-          "runtime",
-          "model"
-        ]
-      },
-      "description": "Seats: v2's SeatRecord, less what the bridge observes."
-    },
-    "capabilities": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
           "seat": {
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
@@ -135,291 +120,267 @@
           "family": {
             "type": "string",
             "pattern": "^[a-z][a-z0-9-]{0,22}$",
-            "description": "A further rule: the family the capability binds."
+            "description": "A model family: v2's family rule."
           }
         },
         "required": [
+          "v",
           "seat",
           "role"
         ]
       },
-      "description": "Capability cells: v2's Capability, one for each seat and role."
+      "description": "The capability cells, by `<seat>.<role>`: v2's HGL_CAPS bucket, key cap.<seat>.<role>."
     },
-    "accounts": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "runtime": {
-            "type": "string",
-            "pattern": "^[a-z][a-z0-9-]{0,22}$",
-            "description": "An agent runtime, such as claude or codex."
-          },
-          "order": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "pattern": "^[a-z][a-z0-9-]{0,22}\\.[0-9a-f]{12}$",
-              "description": "An account: the runtime and v2's 12-hex fingerprint of its own account id."
-            },
-            "description": "The accounts in the order they are used."
-          }
-        },
-        "required": [
-          "runtime",
-          "order"
-        ]
-      },
-      "description": "Account order, one entry for each runtime."
-    },
-    "stops": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "account": {
-            "type": "string",
-            "pattern": "^[a-z][a-z0-9-]{0,22}\\.[0-9a-f]{12}$",
-            "description": "An account: the runtime and v2's 12-hex fingerprint of its own account id."
-          },
-          "reason": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 200,
-            "description": "One line."
-          },
-          "by": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 64,
-            "description": "Who asked."
-          },
-          "at": {
-            "type": "string",
-            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
-          },
-          "until": {
-            "type": "string",
-            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-            "description": "Where set, the stop's end."
-          }
-        },
-        "required": [
-          "account",
-          "reason"
-        ]
-      },
-      "description": "Account stops: an account that is not to be used."
-    },
-    "holds": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "description": "One hold: v2's dispatch hold, with an end.",
-        "properties": {
-          "name": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
-            "description": "A hold's name: v2's hold id, as text, or a name the asker gives."
-          },
-          "host": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-            "description": "The host the hold covers; absent, every host."
-          },
-          "seats": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-              "description": "A seat name: v2's seat rule."
-            },
-            "description": "The seats the hold covers; absent or empty, every seat but the controller."
-          },
-          "restart": {
-            "type": "boolean",
-            "description": "A restart hold: deploy's, for a reboot of the host. It has no end."
-          },
-          "reason": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 200,
-            "description": "One line."
-          },
-          "by": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 64,
-            "description": "Who asked."
-          },
-          "at": {
-            "type": "string",
-            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
-          },
-          "until": {
-            "type": "string",
-            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-            "description": "Where set, the hold's end: rules removes it then, as a new revision."
-          }
-        },
-        "required": [
-          "name",
-          "reason",
-          "by",
-          "at"
-        ]
-      },
-      "description": "Holds in force."
-    },
-    "freezes": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "repo": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-            "description": "A repository name: v2's check_repo."
-          },
-          "reason": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 200,
-            "description": "One line."
-          },
-          "by": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 64,
-            "description": "Who asked."
-          },
-          "at": {
-            "type": "string",
-            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
-          },
-          "until": {
-            "type": "string",
-            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
-          }
-        },
-        "required": [
-          "repo",
-          "reason"
-        ]
-      },
-      "description": "Freezes: no new task and no landing in the repository."
-    },
-    "reviews": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
-            "description": "The row's name."
-          },
-          "class": {
-            "type": "string",
-            "enum": [
-              "simple",
-              "standard",
-              "complex"
-            ]
-          },
-          "risk": {
-            "type": "string",
-            "enum": [
-              "low",
-              "ordinary",
-              "sensitive"
-            ]
-          },
-          "repo": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-            "description": "A repository name: v2's check_repo."
-          },
-          "author_family": {
-            "type": "string",
-            "pattern": "^[a-z][a-z0-9-]{0,22}$",
-            "description": "The author's family that the row is for."
-          },
-          "rounds": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "seats": {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-                    "description": "A seat name: v2's seat rule."
-                  }
+    "usage_dispatch": {
+      "type": "object",
+      "description": "v2's Policy (crates/proto/src/usage_dispatch.rs), the value of state key usage.dispatch: the card's account order and stops.",
+      "properties": {
+        "guards": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "description": "v2's Guard.",
+            "properties": {
+              "runtime": {
+                "type": "string",
+                "enum": [
+                  "claude",
+                  "codex",
+                  "agy",
+                  "kimi"
+                ],
+                "description": "v2's Runtime."
+              },
+              "profile": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+                "description": "v2's identifier(): 1 to 128 of letters, digits and ._:/+-."
+              },
+              "model": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+                "description": "v2's identifier(): 1 to 128 of letters, digits and ._:/+-."
+              },
+              "account": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{12}$",
+                "description": "v2's 12-hex fingerprint of the runtime's account id."
+              },
+              "max_age_s": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "limits": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "description": "v2's Limit.",
+                  "properties": {
+                    "scope": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+                      "description": "v2's identifier(): 1 to 128 of letters, digits and ._:/+-."
+                    },
+                    "window": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+                      "description": "v2's identifier(): 1 to 128 of letters, digits and ._:/+-."
+                    },
+                    "stop_at_pct": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "minimum": 0,
+                      "maximum": 100,
+                      "description": "Stop at this percent used (more than 0), or null."
+                    }
+                  },
+                  "required": [
+                    "scope",
+                    "window",
+                    "stop_at_pct"
+                  ]
                 },
-                "families": {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "pattern": "^[a-z][a-z0-9-]{0,22}$",
-                    "description": "A model family: v2's family rule."
-                  }
-                },
-                "final": {
-                  "type": "boolean",
-                  "description": "The round whose clean receipt lands the change."
+                "description": "At least one."
+              },
+              "waivers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "description": "v2's Waiver.",
+                  "properties": {
+                    "task": {
+                      "type": "object",
+                      "description": "A task: its repository and issue.",
+                      "properties": {
+                        "repo": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+                          "description": "A repository name: v2's check_repo."
+                        },
+                        "issue": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "An issue or pull request number."
+                        }
+                      },
+                      "required": [
+                        "repo",
+                        "issue"
+                      ]
+                    },
+                    "account": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{12}$",
+                      "description": "v2's 12-hex fingerprint of the runtime's account id."
+                    },
+                    "owner_comment": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "The owner's comment that granted it."
+                    },
+                    "require_seat": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "task",
+                    "account",
+                    "owner_comment"
+                  ]
                 }
               }
             },
-            "description": "The review rounds in order. A round names seats, families, or both."
-          }
+            "required": [
+              "runtime",
+              "profile",
+              "model",
+              "account",
+              "max_age_s",
+              "limits"
+            ]
+          },
+          "description": "By seat."
         },
-        "required": [
-          "name",
-          "rounds"
-        ]
+        "reservations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "v2's Reservation.",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+                "description": "v2's identifier(): 1 to 128 of letters, digits and ._:/+-."
+              },
+              "runtime": {
+                "type": "string",
+                "enum": [
+                  "claude",
+                  "codex",
+                  "agy",
+                  "kimi"
+                ],
+                "description": "v2's Runtime."
+              },
+              "account": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{12}$",
+                "description": "v2's 12-hex fingerprint of the runtime's account id."
+              },
+              "seat": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                "description": "A seat name: v2's seat rule."
+              },
+              "since": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+              },
+              "until": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "A stamp, or null."
+              }
+            },
+            "required": [
+              "id",
+              "runtime",
+              "account",
+              "seat",
+              "since",
+              "until"
+            ]
+          }
+        }
       },
-      "description": "Who reviews what: the first row that matches a change applies."
+      "required": [
+        "guards",
+        "reservations"
+      ]
     },
-    "priorities": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "repo": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-            "description": "A repository name: v2's check_repo."
-          },
-          "issue": {
-            "type": "integer",
-            "minimum": 1,
-            "description": "An issue or pull request number."
-          },
-          "reason": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 200,
-            "description": "One line."
-          }
+    "runbook": {
+      "type": "object",
+      "description": "v2's Runbook (crates/proto/src/runbook.rs), key controller.runbook: the controller's standing rules as text.",
+      "properties": {
+        "v": {
+          "const": 1
         },
-        "required": [
-          "repo",
-          "issue"
-        ]
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "author": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "date": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32768,
+          "description": "Markdown, 1 to 32768 bytes."
+        },
+        "status_post_secs": {
+          "type": "integer",
+          "minimum": 1
+        }
       },
-      "description": "The owner's priorities, first first."
+      "required": [
+        "v",
+        "revision",
+        "author",
+        "date",
+        "source",
+        "reason",
+        "text"
+      ]
     },
     "schedules": {
-      "type": "array",
-      "items": {
+      "type": "object",
+      "additionalProperties": {
         "type": "object",
-        "description": "One schedule: v2's ScheduleDef.",
+        "description": "v2's ScheduleDef (crates/proto/src/timer/wire.rs), key schedule.def.<name>.",
         "properties": {
           "name": {
             "type": "string",
@@ -428,30 +389,28 @@
           },
           "spec": {
             "type": "object",
+            "description": "v2's ScheduleSpec.",
             "properties": {
               "schedule": {
-                "description": "When the schedule is due: v2's Schedule forms that the ticks-only scheduler takes.",
+                "description": "v2's Schedule, externally tagged and lowercase, in the forms ScheduleSpec::check takes (not `after`). Times are seconds since the epoch (Secs).",
                 "oneOf": [
                   {
                     "type": "object",
-                    "description": "A fixed rate on multiples of the period since the epoch.",
                     "properties": {
                       "every": {
                         "type": "object",
                         "properties": {
                           "period": {
                             "type": "integer",
-                            "minimum": 1,
-                            "description": "Seconds."
+                            "minimum": 1
                           },
                           "offset": {
-                            "type": "integer",
-                            "minimum": 0,
-                            "description": "Seconds after a multiple of the period."
+                            "type": "integer"
                           }
                         },
                         "required": [
-                          "period"
+                          "period",
+                          "offset"
                         ]
                       }
                     },
@@ -461,16 +420,14 @@
                   },
                   {
                     "type": "object",
-                    "description": "A calendar.",
                     "properties": {
                       "cron": {
                         "type": "object",
                         "properties": {
                           "expr": {
                             "type": "string",
-                            "minLength": 9,
-                            "maxLength": 200,
-                            "description": "Five fields, as Vixie cron."
+                            "minLength": 1,
+                            "maxLength": 200
                           },
                           "tz": {
                             "type": "string",
@@ -491,15 +448,12 @@
                   },
                   {
                     "type": "object",
-                    "description": "Once.",
                     "properties": {
                       "at": {
                         "type": "object",
                         "properties": {
                           "at": {
-                            "type": "string",
-                            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-                            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+                            "type": "integer"
                           }
                         },
                         "required": [
@@ -513,7 +467,6 @@
                   },
                   {
                     "type": "object",
-                    "description": "A level: each boundary is a tick.",
                     "properties": {
                       "window": {
                         "type": "object",
@@ -538,14 +491,12 @@
                                 "start": {
                                   "type": "integer",
                                   "minimum": 0,
-                                  "maximum": 1439,
-                                  "description": "Minutes after local midnight."
+                                  "maximum": 1439
                                 },
                                 "end": {
                                   "type": "integer",
                                   "minimum": 1,
-                                  "maximum": 1440,
-                                  "description": "Minutes after local midnight."
+                                  "maximum": 1440
                                 }
                               },
                               "required": [
@@ -559,8 +510,7 @@
                             "type": "array",
                             "items": {
                               "type": "string",
-                              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
-                              "description": "A local date on which the window is never active."
+                              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
                             }
                           }
                         },
@@ -584,7 +534,7 @@
               "grace": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Seconds a missed slot may be late and still fire once."
+                "description": "Seconds a missed slot may be late."
               }
             },
             "required": [
@@ -596,8 +546,7 @@
           "by": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 64,
-            "description": "Who asked."
+            "maxLength": 64
           },
           "at": {
             "type": "string",
@@ -607,80 +556,507 @@
         },
         "required": [
           "name",
-          "spec"
+          "spec",
+          "by",
+          "at"
         ]
       },
-      "description": "Schedules: every timer in the fleet."
+      "description": "By name."
     },
-    "stall_limits": {
+    "fleet": {
+      "type": "object",
+      "description": "v2's Fleet ([fleet] of the fleet file, crates/config/src/fleet.rs). review_registry and review_coordinator_user are left out: they name a local path and a login.",
+      "properties": {
+        "nightly_repos": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+            "description": "A repository name: v2's check_repo."
+          }
+        },
+        "open_prs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "description": "The caps: open work at once, by repository (at most 64)."
+        },
+        "feature_intake": {
+          "type": "boolean"
+        },
+        "idle_intake_minutes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "intake_seats": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat name: v2's seat rule."
+            }
+          },
+          "description": "By repository."
+        },
+        "prefer": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "v2's Preference ([[fleet.prefer]]): a work preference; a `review:` row says who reviews what.",
+            "properties": {
+              "outside_cap": {
+                "type": "boolean",
+                "description": "Obsolete in v2; kept."
+              },
+              "class": {
+                "type": "string",
+                "enum": [
+                  "simple",
+                  "standard",
+                  "complex"
+                ]
+              },
+              "work": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "One line, 1 to 200 bytes."
+              },
+              "seats": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                  "description": "A seat name: v2's seat rule."
+                }
+              },
+              "models": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200,
+                  "description": "One line, 1 to 200 bytes."
+                }
+              },
+              "hours": {
+                "type": "string",
+                "pattern": "^[0-9]{2}:[0-9]{2}-[0-9]{2}:[0-9]{2}$",
+                "description": "HH:MM-HH:MM; may wrap midnight."
+              },
+              "note": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "One line, 1 to 200 bytes."
+              }
+            }
+          },
+          "description": "At most 32 rows."
+        },
+        "track": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "v2's Track ([[fleet.track]]).",
+            "properties": {
+              "issue": {
+                "type": "string",
+                "pattern": "^[a-z0-9._-]+#[1-9][0-9]*$",
+                "maxLength": 100,
+                "description": "repo#N."
+              },
+              "through": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "note": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "One line, 1 to 200 bytes."
+              }
+            },
+            "required": [
+              "issue"
+            ]
+          },
+          "description": "At most 8."
+        },
+        "owner_only": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "One line, 1 to 200 bytes."
+          },
+          "description": "What only the owner does: at most 32 lines."
+        },
+        "status_post_every": {
+          "type": "string",
+          "pattern": "^[0-9]+(s|m|h|d)?$",
+          "description": "Such as 3h."
+        },
+        "bridge_hosts": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat name: v2's seat rule."
+            }
+          },
+          "description": "By host: the seats it serves."
+        },
+        "foreground_recipe_alerts": {
+          "type": "boolean"
+        },
+        "builder_drains": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "One line, 1 to 200 bytes."
+          },
+          "description": "By builder label: the reason."
+        },
+        "priority_idle_minutes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "seats": {
       "type": "array",
       "items": {
         "type": "object",
+        "description": "v2's SeatConfig ([[seat]], crates/config/src/lib.rs), Binding flattened in.",
         "properties": {
-          "what": {
+          "name": {
             "type": "string",
-            "pattern": "^[a-z][a-z0-9-]{0,31}$",
-            "description": "What the watcher looks for: evt.watcher.stall's `what`."
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
           },
-          "seconds": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "controller",
+              "architect",
+              "triage",
+              "implementor",
+              "reviewer"
+            ],
+            "description": "A role: v2's roles."
+          },
+          "runtime": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "agy",
+              "kimi"
+            ],
+            "description": "v2's Runtime."
+          },
+          "profile": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "family": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "description": "A model family: v2's family rule."
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "frontier",
+              "balanced",
+              "fast"
+            ]
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "effort": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16
+          },
+          "cost": {
+            "type": "string",
+            "enum": [
+              "scarce",
+              "plentiful"
+            ]
+          },
+          "qualities": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "description": "One line, 1 to 200 bytes."
+            }
+          },
+          "fallback": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "v2's Binding: exactly one of model and tier.",
+              "properties": {
+                "runtime": {
+                  "type": "string",
+                  "enum": [
+                    "claude",
+                    "codex",
+                    "agy",
+                    "kimi"
+                  ],
+                  "description": "v2's Runtime."
+                },
+                "profile": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "family": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9-]{0,22}$",
+                  "description": "A model family: v2's family rule."
+                },
+                "tier": {
+                  "type": "string",
+                  "enum": [
+                    "frontier",
+                    "balanced",
+                    "fast"
+                  ]
+                },
+                "model": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "effort": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 16
+                }
+              },
+              "required": [
+                "runtime"
+              ]
+            }
+          },
+          "memcap_gb": {
             "type": "integer",
-            "minimum": 1,
-            "description": "The limit."
+            "minimum": 0
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "Only for the controller role."
           }
         },
         "required": [
-          "what",
-          "seconds"
+          "name",
+          "role",
+          "runtime"
         ]
       },
-      "description": "Stall limits."
+      "description": "v2's [[seat]] tables: the card's seats (model, account, role)."
     },
-    "urgent": {
+    "review_pools": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "description": "v2's ReviewPool ([github.review_pools.<repo>], crates/config/src/github.rs).",
+        "properties": {
+          "seats": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat name: v2's seat rule."
+            }
+          },
+          "tier1": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat name: v2's seat rule."
+            }
+          },
+          "tier2": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat name: v2's seat rule."
+            }
+          },
+          "tier3": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat name: v2's seat rule."
+            }
+          },
+          "manual": {
+            "type": "boolean"
+          },
+          "review_window_minutes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "review_set_max": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          }
+        }
+      },
+      "description": "By repository: who reviews what, with fleet.prefer's review rows."
+    },
+    "implementor_pool": {
+      "type": "object",
+      "description": "v2's ImplementorPool ([github.implementor_pool]).",
+      "properties": {
+        "seats": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          }
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          }
+        },
+        "max_active": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "free_when": {
+          "type": "string",
+          "enum": [
+            "ready",
+            "clean",
+            "closed"
+          ]
+        },
+        "prefer_balanced": {
+          "type": "boolean"
+        },
+        "balanced_models": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "frontier_models": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      }
+    },
+    "queue_priority": {
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^evt\\.[a-z][a-z0-9-]*\\.[a-z][a-z0-9_.-]*$",
-        "description": "An event kind, such as evt.watcher.stall."
+        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+        "description": "A repository name: v2's check_repo."
       },
-      "description": "Which events are urgent for the owner."
+      "description": "v2's [github] queue_priority: the owner's priorities, first first."
     },
-    "pins": {
-      "type": "array",
-      "items": {
+    "freezes": {
+      "type": "object",
+      "additionalProperties": {
         "type": "object",
         "properties": {
-          "unit": {
+          "until": {
             "type": "string",
-            "pattern": "^[a-z][a-z0-9-]{0,31}$",
-            "description": "A unit's name."
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "Where set, its end."
           },
-          "host": {
+          "reason": {
             "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-            "description": "Where set, the pin holds on this host only."
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "One line, 1 to 200 bytes."
           },
+          "by": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          }
+        },
+        "required": [
+          "reason",
+          "by",
+          "at"
+        ]
+      },
+      "description": "No v2 source. By repository: no new task and no landing."
+    },
+    "pins": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
           "version": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 64,
-            "description": "The version."
+            "maxLength": 64
           },
           "build": {
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]{1,64}$",
             "description": "Where deploy set the pin after a roll-back: the build put back."
           },
+          "until": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "Where set, its end."
+          },
           "reason": {
             "type": "string",
             "minLength": 1,
             "maxLength": 200,
-            "description": "One line."
+            "description": "One line, 1 to 200 bytes."
           },
           "by": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 64,
-            "description": "Who asked."
+            "maxLength": 64
           },
           "at": {
             "type": "string",
@@ -689,66 +1065,29 @@
           }
         },
         "required": [
-          "unit",
           "version",
-          "reason"
+          "reason",
+          "by",
+          "at"
         ]
       },
-      "description": "Version pins."
+      "description": "No v2 source (v2's Pin is a submodule pin). Version pins, by unit."
     },
-    "askers": {
+    "stall_limits": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "description": "Seconds, by what the watcher looks for (evt.watcher.stall's kind). v2 holds these as constants in code."
+    },
+    "urgent": {
       "type": "array",
       "items": {
-        "type": "object",
-        "properties": {
-          "section": {
-            "type": "string",
-            "pattern": "^[a-z][a-z0-9_]{0,31}$",
-            "description": "A section of this document."
-          },
-          "who": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "enum": [
-                "owner",
-                "controller",
-                "deploy"
-              ],
-              "description": "Who may ask: the owner channel (console, slack, the operator's command line), the controller seat, or deploy."
-            }
-          }
-        },
-        "required": [
-          "section",
-          "who"
-        ]
+        "type": "string",
+        "pattern": "^evt\\.[a-z][a-z0-9-]*\\.[a-z][a-z0-9_.-]*$"
       },
-      "description": "Who may ask for a change, by section. Only the owner changes this section."
-    },
-    "text": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
-            "description": "The row's name."
-          },
-          "text": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 32768,
-            "description": "Markdown."
-          }
-        },
-        "required": [
-          "name",
-          "text"
-        ]
-      },
-      "description": "The controller's standing rules as text, one row each."
+      "description": "No v2 source. Which events are urgent for the owner."
     }
   }
 }

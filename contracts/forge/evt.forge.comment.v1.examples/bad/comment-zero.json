@@ -1,17 +1,17 @@
 {
   "env": {
-    "id": "forge-comment-hgl-ai-2385-901",
+    "id": "comment-718293a4b5c6d7e8f90a1b2c",
     "kind": "evt.forge.comment",
     "v": 1,
     "time": "20261218T170000Z",
-    "sender": "forge"
+    "sender": "forge",
+    "about": {
+      "repo": "hgl-ai"
+    }
   },
   "body": {
-    "repo": "hgl-ai",
+    "kind": "comment-created",
     "number": 2385,
-    "comment": 0,
-    "action": "created",
-    "author": "bot-login",
-    "owner": false
+    "comment": 0
   }
 }

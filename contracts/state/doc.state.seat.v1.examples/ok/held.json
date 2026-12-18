@@ -1,11 +1,18 @@
 {
   "seat": "impl-2",
-  "host": "build-1",
   "role": "implementor",
-  "state": "held",
+  "runtime": "claude",
+  "family": "claude",
+  "model": "model-a",
   "held": {
-    "hold": "7",
-    "rules_revision": 41
+    "id": 7,
+    "reason": "disk check",
+    "queued": 2
+  },
+  "state": "held",
+  "activity": {
+    "observed_since": "20261218T100000Z",
+    "last_turn_ended_at": "20261218T155900Z"
   },
   "waits": {
     "on": "hold",

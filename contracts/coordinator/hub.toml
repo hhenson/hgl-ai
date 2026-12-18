@@ -1,15 +1,13 @@
-# The hub rights of the coordinator (contracts/README.md; file.hub.v1).
-# It publishes evt.coordinator.> and writes doc.coordinator.> by its name.
+# The coordinator's rights on the hub (contracts/README.md, "Rights follow the names").
+# It publishes evt.coordinator.> and writes doc.coordinator.>.
 unit = "coordinator"
 identity = "coordinator"
 
-# It writes notes to seats: assign, review, signoff, sendback, landed, closed, pin, debug, write-tests.
-[[exceptions]]
-subject = "note.>"
-why = "the coordinator's notes to seats (page 3, the coordinator's card)"
-
-[requests."req.coordinator.health"]
-senders = ["deploy", "operator"]
+# Exception: its notes to seats (assign, review, signoff, sendback, landed, closed, pin, debug, write-tests).
+notes = true
 
 [requests."req.coordinator.override"]
 senders = ["operator"]
+
+[requests."req.coordinator.health"]
+senders = ["deploy", "operator"]

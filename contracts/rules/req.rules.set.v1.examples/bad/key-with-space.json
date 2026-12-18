@@ -9,11 +9,12 @@
     "reply": "_INBOX.console.rs-20261218-001"
   },
   "body": {
-    "key": "caps hgl-ai",
+    "key": "caps impl-1",
     "value": {
-      "repo": "hgl-ai",
-      "cap": 6,
-      "feature_intake": true
+      "open_prs": {
+        "hgl-compiler": 6,
+        "hgl-ai": 6
+      }
     },
     "reason": "two more v3 seats",
     "by": "owner",

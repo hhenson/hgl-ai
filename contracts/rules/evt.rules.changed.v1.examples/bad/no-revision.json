@@ -1,15 +1,19 @@
 {
   "env": {
-    "id": "rules-rev-x",
+    "id": "rules-rev-42",
     "kind": "evt.rules.changed",
     "v": 1,
     "time": "20261218T170000Z",
     "sender": "rules"
   },
   "body": {
-    "cause": "set",
     "keys": [
-      "caps"
-    ]
+      "caps.impl-1.implementor"
+    ],
+    "stamp": "20261218T170000Z",
+    "reason": "impl-1 takes complex work",
+    "line": "20261218T170000Z rules set caps.impl-1.implementor (revision 42): impl-1 takes complex work",
+    "request": "rs-20261218-002",
+    "by": "seat-ctl"
   }
 }

@@ -1,6 +1,6 @@
 {
   "type": "object",
-  "description": "doc.usage.cost.<repo>.<pr>: what a change cost.",
+  "description": "doc.usage.cost.<repo>.<pr>: what a change cost. v2 has only the inputs (TurnRecord, ProviderTurnUsage); nothing sums by pull request.",
   "properties": {
     "repo": {
       "type": "string",
@@ -32,11 +32,17 @@
         "issue"
       ]
     },
-    "runs": {
+    "turns": {
       "type": "array",
       "items": {
         "type": "object",
+        "description": "One turn's cost: v2's TurnRecord (crates/proto/src/turns.rs) with v2's ProviderTurnUsage tokens.",
         "properties": {
+          "turn": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+            "description": "v2's TurnRecord id."
+          },
           "seat": {
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
@@ -53,6 +59,16 @@
             ],
             "description": "A role: v2's roles."
           },
+          "runtime": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "agy",
+              "kimi"
+            ],
+            "description": "v2's Runtime."
+          },
           "family": {
             "type": "string",
             "pattern": "^[a-z][a-z0-9-]{0,22}$",
@@ -61,58 +77,80 @@
           "model": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 64
+            "maxLength": 128
           },
-          "turns": {
+          "account": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{12}$",
+            "description": "v2's 12-hex fingerprint of the runtime's account id."
+          },
+          "provider": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "description": "A model family: v2's family rule."
+          },
+          "started_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          },
+          "ended_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          },
+          "duration_ms": {
             "type": "integer",
             "minimum": 0
+          },
+          "outcome": {
+            "type": "string",
+            "pattern": "^[a-z][a-z-]{0,31}$",
+            "description": "v2's TurnRecord outcome: running, clean, quota, failed, stopped, shutdown, blocked, busy, prep-failed, cannot-start."
           },
           "input_tokens": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "v2's ProviderTurnUsage."
-          },
-          "output_tokens": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "minimum": 0
           },
-          "seconds": {
-            "type": "integer",
+          "output_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
             "minimum": 0
           }
         },
         "required": [
+          "turn",
           "seat",
-          "turns"
+          "outcome"
         ]
       },
-      "description": "By seat: what the runs on the change cost, from evt.roles.run."
+      "description": "Each turn on the change, from evt.roles.run and evt.bridge.turn."
     },
     "review_rounds": {
       "type": "integer",
       "minimum": 0,
-      "description": "Rounds of review, from evt.roles.receipt."
-    },
-    "failures": {
-      "type": "integer",
-      "minimum": 0,
-      "description": "Failed turns, from evt.bridge.turn."
+      "description": "Added: rounds of review, from evt.roles.receipt."
     },
     "escaped": {
       "type": "integer",
       "minimum": 0,
-      "description": "Defects traced to it after it landed, from evt.roles.escaped."
+      "description": "Added: defects traced to it after it landed (evt.roles.escaped)."
     },
     "landed": {
       "type": "object",
-      "description": "From evt.lander.landed.",
+      "description": "Added: from evt.lander.landed.",
       "properties": {
         "merge_commit": {
           "type": "string",
           "pattern": "^[0-9a-f]{40}$",
           "description": "A full 40-character commit."
         },
-        "time": {
+        "at": {
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
           "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
@@ -146,6 +184,7 @@
   "required": [
     "repo",
     "pr",
+    "turns",
     "folded"
   ]
 }

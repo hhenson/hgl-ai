@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "forge-review-hgl-ai-2410-55",
+    "id": "review-93a4b5c6d7e8f90a1b2c3d4e",
     "kind": "evt.forge.review",
     "v": 1,
     "time": "20261218T170000Z",
@@ -12,12 +12,9 @@
     }
   },
   "body": {
-    "repo": "hgl-ai",
-    "pr": 2410,
-    "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+    "kind": "review",
     "review": 55,
     "verdict": "lgtm",
-    "author": "owner-login",
     "owner": true,
     "blocking": 0
   }

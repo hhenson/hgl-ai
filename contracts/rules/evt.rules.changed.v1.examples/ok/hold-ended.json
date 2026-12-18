@@ -8,10 +8,11 @@
   },
   "body": {
     "revision": 43,
-    "cause": "ended",
     "keys": [
-      "holds.7"
+      "dispatch_hold.7"
     ],
-    "reason": "until 20261218T180000Z"
+    "stamp": "20261218T180000Z",
+    "reason": "until 20261218T180000Z",
+    "line": "20261218T180000Z rules ended dispatch_hold.7 (revision 43): until 20261218T180000Z"
   }
 }

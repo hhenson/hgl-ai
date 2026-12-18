@@ -1,16 +1,15 @@
-# The hub rights of the rules unit (contracts/README.md; file.hub.v1).
-# It publishes evt.rules.> and writes doc.rules.> by its name.
+# The rules unit's rights on the hub (contracts/README.md, "Rights follow the names").
+# It publishes evt.rules.> and writes doc.rules.>, and nothing else.
 unit = "rules"
 identity = "rules"
 
+# Who may send each req.rules.<name> (page 3, "Who may ask what").
 [requests."req.rules.set"]
-# "bridge" is every bridge's identity, one for each host: bridge-<host>.
-senders = ["console", "slack", "operator", "bridge", "deploy"]
-only.bridge = "for its controller role; the bridge checks the role"
-only.deploy = "its own restart hold and its roll-back pin; rules checks the key"
-
-[requests."req.rules.health"]
-senders = ["deploy", "operator"]
+senders = ["console", "slack", "operator", "bridge.<host>", "deploy"]
+note = "a bridge for its controller role only; deploy for its own restart hold and its roll-back pin only, which rules checks by the key"
 
 [requests."req.rules.override"]
 senders = ["operator"]
+
+[requests."req.rules.health"]
+senders = ["deploy", "operator"]

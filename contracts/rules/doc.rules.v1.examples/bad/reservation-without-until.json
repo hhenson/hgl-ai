@@ -1,0 +1,14 @@
+{
+  "usage_dispatch": {
+    "guards": {},
+    "reservations": [
+      {
+        "id": "r-1",
+        "runtime": "claude",
+        "account": "0a1b2c3d4e5f",
+        "seat": "impl-1",
+        "since": "20261218T120000Z"
+      }
+    ]
+  }
+}

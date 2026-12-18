@@ -1,6 +1,6 @@
 {
   "type": "object",
-  "description": "evt.lander.status: where one land ask stands.",
+  "description": "evt.lander.status: where one land ask stands. v2's land check Report (crates/gh/src/land/check.rs), which v2 prints as the JSON output of `land check` and never publishes (kind gate has no publisher).",
   "properties": {
     "repo": {
       "type": "string",
@@ -13,86 +13,92 @@
       "description": "An issue or pull request number."
     },
     "head": {
-      "type": "string",
+      "type": [
+        "string",
+        "null"
+      ],
       "pattern": "^[0-9a-f]{40}$",
-      "description": "A full 40-character commit."
+      "description": "The head, or null if unread."
     },
     "main": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "The main the head is merged onto for the gate."
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{40}$"
     },
-    "state": {
+    "outcome": {
       "type": "string",
       "enum": [
-        "queued",
-        "gating",
-        "waiting",
-        "merging"
+        "ready",
+        "not_ready",
+        "fails"
       ],
-      "description": "queued: asked, not yet worked; gating: a gate is asked; waiting: a prerequisite is missing; merging: the merge is under way."
+      "description": "v2's Outcome (exit 0, 3, 1)."
     },
-    "tier": {
+    "summary": {
       "type": "string",
-      "enum": [
-        "low",
-        "ordinary",
-        "sensitive"
-      ],
-      "description": "The tier: the one triage set, raised by the paths."
+      "pattern": "^[ -~]{0,512}$",
+      "description": "v2's status_line: printable ASCII, at most 512."
     },
-    "prerequisites": {
+    "ready_too": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "An issue or pull request number."
+      },
+      "description": "Other pull requests that are ready too."
+    },
+    "lines": {
       "type": "array",
       "items": {
         "type": "object",
+        "description": "v2's Line (crates/gh/src/land/check.rs).",
         "properties": {
+          "item": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9
+          },
           "name": {
             "type": "string",
             "enum": [
-              "review",
+              "pull request",
+              "receipt",
+              "sign-off",
+              "findings",
               "gate",
-              "thread",
-              "bar",
-              "question",
-              "one-unit",
-              "open",
-              "mergeable",
-              "settings"
+              "merges",
+              "holds",
+              "land ask",
+              "batch"
             ],
-            "description": "A landing prerequisite: the review the tier asks for; the gate on a platform; no blocking thread; the owner's bar; no question to the owner open on the change; one change, one unit; the pull request open at this head; git can merge the head onto main; the landing settings could be read."
+            "description": "v2's NAMES, items 1 to 9."
           },
-          "holds": {
-            "type": "boolean",
-            "description": "Whether it holds."
-          },
-          "platform": {
+          "status": {
             "type": "string",
-            "pattern": "^[a-z0-9]+-[a-z0-9_]+$",
-            "description": "For gate: the platform."
+            "enum": [
+              "holds",
+              "missing",
+              "fails"
+            ],
+            "description": "v2's Status."
           },
-          "build": {
+          "record": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9_-]{1,64}$",
-            "description": "A build id."
-          },
-          "run": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_-]{1,64}$",
-            "description": "A test run id."
-          },
-          "detail": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 512,
-            "description": "What is missing or fails, or the builder's or the tester's reason."
+            "pattern": "^[ -~]{0,512}$",
+            "description": "v2's status_line: printable ASCII, at most 512."
           }
         },
         "required": [
+          "item",
           "name",
-          "holds"
+          "status",
+          "record"
         ]
       },
-      "description": "Each prerequisite as the lander last worked it out."
+      "description": "All nine prerequisites."
     },
     "units": {
       "type": "array",
@@ -108,10 +114,9 @@
             "type": "array",
             "items": {
               "type": "string",
-              "pattern": "^[a-z0-9]+-[a-z0-9_]+$",
-              "description": "A platform, such as linux-x86_64 or macos-arm64."
+              "pattern": "^[a-z0-9_-]{1,32}$"
             },
-            "description": "The platforms of the unit's gate."
+            "description": "The platforms of its gate, as v2's verdicts name them."
           }
         },
         "required": [
@@ -119,13 +124,17 @@
           "platforms"
         ]
       },
-      "description": "Each unit the change touches, with the platforms of its gate."
+      "description": "Added (the card): each unit the change touches, with its gate's platforms."
     }
   },
   "required": [
     "repo",
     "pr",
     "head",
-    "state"
+    "main",
+    "outcome",
+    "summary",
+    "ready_too",
+    "lines"
   ]
 }

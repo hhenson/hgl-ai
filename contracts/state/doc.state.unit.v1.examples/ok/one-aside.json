@@ -4,7 +4,7 @@
     {
       "request": "ov-20261218-010",
       "way": "skip",
-      "item": "evt-lander-landed-2366",
+      "item": "merged-5bd2d98148f97c5a4ad2db72",
       "outcome": "done",
       "by": "operator",
       "reason": "the forge refuses the comment",
@@ -14,7 +14,7 @@
   ],
   "aside": [
     {
-      "message": "evt-lander-landed-2366",
+      "message": "merged-5bd2d98148f97c5a4ad2db72",
       "kind": "evt.lander.landed",
       "place": 87001,
       "since": 88500

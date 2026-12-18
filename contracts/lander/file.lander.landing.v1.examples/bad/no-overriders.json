@@ -1,62 +1,48 @@
 {
-  "tiers": [
-    {
-      "tier": "low",
-      "review": true
-    },
-    {
-      "tier": "ordinary",
-      "review": true
-    },
-    {
-      "tier": "sensitive",
-      "review": true,
-      "rounds": 2
+  "github": {
+    "gate": {
+      "hgl-ai": {
+        "review_receipt": true,
+        "checks": [
+          "lint",
+          "test (ubuntu-latest)",
+          "web"
+        ],
+        "hosted": "advisory",
+        "verdicts": [
+          "macos",
+          "linux"
+        ],
+        "verdicts_skip_paths": [],
+        "train": false,
+        "coordinator_lands": false,
+        "units": {
+          "contracts": {
+            "verdicts": [
+              "linux",
+              "macos"
+            ]
+          },
+          "lander": {
+            "verdicts": [
+              "linux",
+              "macos"
+            ],
+            "left_out": [
+              "macos"
+            ]
+          }
+        }
+      },
+      "hgl_core": {
+        "owner_bar": true,
+        "signoff_paths": [
+          "spec/",
+          "hgl/"
+        ],
+        "review_receipt": true
+      }
     }
-  ],
-  "paths": [
-    {
-      "pattern": "recipes/**",
-      "tier": "sensitive"
-    },
-    {
-      "pattern": "ci/v3-*",
-      "tier": "sensitive"
-    }
-  ],
-  "units": [
-    {
-      "repo": "hgl-ai",
-      "unit": "contracts",
-      "platforms": [
-        "linux-x86_64",
-        "macos-arm64"
-      ]
-    },
-    {
-      "repo": "hgl-ai",
-      "unit": "lander",
-      "platforms": [
-        "linux-x86_64",
-        "macos-arm64"
-      ],
-      "left_out": [
-        "macos-arm64"
-      ]
-    }
-  ],
-  "repos": [
-    {
-      "repo": "hgl-ai",
-      "bar": "architect",
-      "platforms": [
-        "linux-x86_64",
-        "macos-arm64"
-      ]
-    },
-    {
-      "repo": "other-repo",
-      "bar": "owner"
-    }
-  ]
+  },
+  "landing": {}
 }

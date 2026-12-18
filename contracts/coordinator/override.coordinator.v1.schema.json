@@ -1,5 +1,5 @@
 {
-  "description": "override.coordinator: the body of req.coordinator.override for the ways on the coordinator's card. skip and unskip are every service's, in common's override.v1.",
+  "description": "override.coordinator: the body of req.coordinator.override for the ways on the coordinator's card. v2 has no operator step: a decision is replaced only by a later one (supersedes), and nothing clears a Block by hand. skip and unskip are every service's, in common's override.v1.",
   "oneOf": [
     {
       "type": "object",
@@ -34,10 +34,18 @@
             "step": {
               "type": "string",
               "enum": [
-                "assign",
                 "review",
-                "signoff",
+                "escalate",
+                "forward",
                 "sendback",
+                "rejected_receipt",
+                "candidate",
+                "superseded",
+                "carried",
+                "park",
+                "alert",
+                "assign",
+                "signoff",
                 "land",
                 "landed",
                 "closed",
@@ -46,17 +54,15 @@
                 "write-tests",
                 "again",
                 "release",
-                "unblock",
                 "block",
-                "controller",
-                "wait"
+                "unblock"
               ],
               "description": "The step to take now."
             },
-            "seat": {
+            "to": {
               "type": "string",
               "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-              "description": "The seat the step goes to."
+              "description": "The seat the step goes to (RoutingEvent's to)."
             },
             "head": {
               "type": "string",
@@ -66,13 +72,13 @@
             "over": {
               "type": "string",
               "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-              "description": "--over SEAT: the first seat's bridge does not answer; another bridge takes the release over the turn its document shows."
+              "description": "--over SEAT: the first seat's bridge does not answer."
             }
           },
           "required": [
             "task",
             "step",
-            "seat"
+            "to"
           ]
         },
         "reason": {
@@ -126,7 +132,7 @@
             "at": {
               "type": "integer",
               "minimum": 1,
-              "description": "--at REVISION: the revision of doc.coordinator.blocked that `hgl-ai coordinator why` showed."
+              "description": "--at REVISION: the revision of doc.coordinator.blocked that `why` showed."
             }
           },
           "required": [

@@ -1,6 +1,6 @@
 {
   "type": "object",
-  "description": "req.lander.land: land this pull request at this head, by the landing rules. Every ask goes through the same gate. The reply says the ask is queued, or refuses it with the reason.",
+  "description": "req.lander.land: v2's Land ask line, `Land: REPO#PR head SHA` (parse_land_ask_line, crates/proto/src/note.rs), with its citations. The reply says the ask is queued, or refuses it with the reason.",
   "properties": {
     "repo": {
       "type": "string",
@@ -17,10 +17,19 @@
       "pattern": "^[0-9a-f]{40}$",
       "description": "A full 40-character commit."
     },
+    "builds": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+        "description": "v2's build id: YYYYMMDD-HHMMSS-6hex."
+      },
+      "description": "v2's AskCitations: the builds the asker cites (a `Builds:` line). Absent or empty is `Builds: none`. Every ask goes through the same gate, whatever it cites."
+    },
     "thread": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,64}$",
-      "description": "From console, slack or the operator: the owner's word it rests on."
+      "description": "Added: from console, slack or the operator, the owner's word it rests on."
     }
   },
   "required": [

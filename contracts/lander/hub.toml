@@ -1,17 +1,16 @@
-# The hub rights of the lander (contracts/README.md; file.hub.v1).
-# It publishes evt.lander.> and writes doc.lander.> by its name.
+# The lander's rights on the hub (contracts/README.md, "Rights follow the names").
+# It publishes evt.lander.> and writes doc.lander.>, and nothing else.
 unit = "lander"
 identity = "lander"
 
+# Who may send each req.lander.<name> (page 3, "Who may ask what").
 [requests."req.lander.land"]
 senders = ["coordinator", "console", "slack", "operator"]
-only.console = "at the owner's word"
-only.slack = "at the owner's word"
-only.operator = "at the owner's word"
-
-[requests."req.lander.health"]
-senders = ["deploy", "operator"]
+note = "console, slack and the operator at the owner's word; every one goes through the same gate"
 
 [requests."req.lander.override"]
 senders = ["operator"]
-only.operator = "the lander obeys it only from a sender that the landing settings name (file.lander.landing.v1, overriders)"
+note = "obeyed only from a sender that the landing settings name (file.lander.landing.v1, landing.overriders)"
+
+[requests."req.lander.health"]
+senders = ["deploy", "operator"]

@@ -1,50 +1,323 @@
 {
   "type": "object",
-  "description": "doc.state.host.<host>: a host, folded from events: v2's HostRecord.",
+  "description": "doc.state.host.<host>: one host, folded from events. v2's HostRecord (crates/proto/src/records.rs), which the bridge's heartbeat writes. memcap_gb, work_root_free_gb, updated_at and seats, required in v2, are optional here until a heartbeat is folded.",
   "properties": {
+    "main_node": {
+      "type": "boolean",
+      "description": "v2's NodePolicy, flattened."
+    },
+    "can_sleep": {
+      "type": "boolean"
+    },
+    "portable": {
+      "type": "boolean"
+    },
+    "power": {
+      "description": "v2's Power, internally tagged by state.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "awake"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "sleeping"
+            },
+            "since": {
+              "type": "integer"
+            },
+            "grace_until": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "state",
+            "since",
+            "grace_until"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "presumed-asleep"
+            },
+            "since": {
+              "type": "integer"
+            },
+            "grace_until": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "state",
+            "since",
+            "grace_until"
+          ]
+        }
+      ]
+    },
     "host": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-      "description": "A host label: v2's host rule."
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "The host."
     },
     "bridge": {
       "type": "object",
-      "description": "The bridge of the host, as its evt.bridge.up said.",
+      "description": "v2's BridgeInstance.",
       "properties": {
-        "version": {
+        "running_version": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 64,
-          "description": "Its version."
+          "maxLength": 64
         },
-        "commit": {
+        "running_commit": {
           "type": "string",
           "pattern": "^[0-9a-f]{40}$",
           "description": "A full 40-character commit."
         },
-        "started": {
+        "started_at": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "upgrading": {
+          "type": "boolean"
+        },
+        "draining_since": {
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
           "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
         }
       },
       "required": [
-        "version"
+        "id",
+        "pid",
+        "upgrading"
+      ]
+    },
+    "seats": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "v2's SeatRecord (crates/proto/src/records.rs).",
+        "properties": {
+          "profile": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "seat": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "controller",
+              "architect",
+              "triage",
+              "implementor",
+              "reviewer"
+            ],
+            "description": "A role: v2's roles."
+          },
+          "runtime": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "agy",
+              "kimi"
+            ],
+            "description": "v2's Runtime."
+          },
+          "family": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "description": "A model family: v2's family rule."
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "effort": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16
+          },
+          "turn": {
+            "type": "object",
+            "description": "v2's SeatTurn.",
+            "properties": {
+              "notes_stream": {
+                "type": "integer"
+              },
+              "handoff_seq": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "through": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "task": {
+                "type": "object",
+                "description": "A task: its repository and issue.",
+                "properties": {
+                  "repo": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+                    "description": "A repository name: v2's check_repo."
+                  },
+                  "issue": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "An issue or pull request number."
+                  }
+                },
+                "required": [
+                  "repo",
+                  "issue"
+                ]
+              },
+              "review": {
+                "type": "boolean"
+              },
+              "started_at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+              },
+              "runbook": {
+                "type": "object",
+                "description": "v2's TurnRunbook.",
+                "properties": {
+                  "key": {
+                    "const": "controller.runbook"
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "key",
+                  "revision"
+                ]
+              }
+            },
+            "required": [
+              "started_at"
+            ]
+          },
+          "held": {
+            "type": "object",
+            "description": "v2's SeatHeld.",
+            "properties": {
+              "id": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "queued": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "reason",
+              "queued"
+            ]
+          },
+          "activity": {
+            "type": "object",
+            "description": "v2's SeatActivity.",
+            "properties": {
+              "observed_since": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+              },
+              "last_turn_ended_at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+              }
+            },
+            "required": [
+              "observed_since"
+            ]
+          }
+        },
+        "required": [
+          "seat",
+          "role",
+          "runtime",
+          "family",
+          "model"
+        ]
+      },
+      "description": "v2's seats of the host."
+    },
+    "memcap_gb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "work_root_free_gb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "min_free_gb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "free_measured": {
+      "type": "boolean"
+    },
+    "updated_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+    },
+    "accounts_capable": {
+      "type": "boolean"
+    },
+    "seat_builds": {
+      "type": "string",
+      "enum": [
+        "builder",
+        "foreground"
       ]
     },
     "boot": {
       "type": "string",
       "minLength": 1,
       "maxLength": 64,
-      "description": "The host's boot, as its services' evt.<unit>.up name it."
-    },
-    "seats": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-        "description": "A seat name: v2's seat rule."
-      }
+      "description": "Added: the host's boot, as its services' evt.<unit>.up name it."
     },
     "units": {
       "type": "array",
@@ -59,19 +332,12 @@
           "version": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 64,
-            "description": "Its version."
+            "maxLength": 64
           },
           "boot": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 64,
-            "description": "The boot it published up in."
-          },
-          "up": {
-            "type": "string",
-            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+            "maxLength": 64
           }
         },
         "required": [
@@ -79,25 +345,22 @@
           "version"
         ]
       },
-      "description": "The services that published up on the host."
+      "description": "Added: the services that published up on the host."
     },
     "drain": {
       "type": "object",
-      "description": "The bridge's last answer to a restart hold (evt.bridge.drain).",
+      "description": "Added: the bridge's last answer to a restart hold (evt.bridge.drain).",
       "properties": {
         "hold": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64,
-          "description": "The restart hold's name."
+          "type": "integer",
+          "minimum": 0
         },
         "boot": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 64,
-          "description": "The boot the answer was given in."
+          "maxLength": 64
         },
-        "state": {
+        "outcome": {
           "type": "string",
           "enum": [
             "stopped",
@@ -107,22 +370,12 @@
       },
       "required": [
         "hold",
-        "state"
+        "outcome"
       ]
-    },
-    "memcap_gb": {
-      "type": "integer",
-      "minimum": 0,
-      "description": "v2's HostRecord memcap_gb."
-    },
-    "free_gb": {
-      "type": "integer",
-      "minimum": 0,
-      "description": "v2's work_root_free_gb."
     },
     "folded": {
       "type": "object",
-      "description": "The last event folded into this document: its place and its id.",
+      "description": "Added (the card).",
       "properties": {
         "place": {
           "type": "integer",

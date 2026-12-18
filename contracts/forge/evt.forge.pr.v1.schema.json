@@ -1,155 +1,155 @@
 {
-  "type": "object",
-  "description": "evt.forge.pr: a pull request on the forge changed.",
-  "properties": {
-    "repo": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-      "description": "A repository name: v2's check_repo."
-    },
-    "number": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "An issue or pull request number."
-    },
-    "action": {
-      "type": "string",
-      "enum": [
-        "opened",
-        "edited",
-        "pushed",
-        "closed",
-        "reopened",
-        "merged",
-        "labelled"
-      ],
-      "description": "v2's PullRequest* facts; pushed is v2's synchronized, and carries the push."
-    },
-    "head": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "The head after the change."
-    },
-    "before": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "For pushed: the head before."
-    },
-    "base": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 200,
-      "description": "The branch it targets."
-    },
-    "branch": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 200,
-      "description": "Its head branch."
-    },
-    "draft": {
-      "type": "boolean"
-    },
-    "author": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
-      "description": "A forge account, as the forge names it."
-    },
-    "task": {
+  "description": "evt.forge.pr: v2's ForgeFact pull-request variants, internally tagged by `kind`. The envelope's about carries v2's Event repo, pr and commit: repo always, pr always, and head (v2's commit) where the forge gives one. pull-request-synchronized is the push that moves the head (v2's push to any other ref has no contract). Two variants are added for the card: pull-request-merged (v2's MergeFact, which v2 publishes as `merged`), and pull-request-labelled (the risk tier).",
+  "oneOf": [
+    {
       "type": "object",
-      "description": "The task the pull request is for, where its body or branch names one.",
+      "description": "A pull request was opened.",
       "properties": {
-        "repo": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-          "description": "A repository name: v2's check_repo."
+        "kind": {
+          "const": "pull-request-opened"
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "A pull request was edited.",
+      "properties": {
+        "kind": {
+          "const": "pull-request-edited"
         },
-        "issue": {
+        "revision": {
+          "type": "object",
+          "description": "v2's Revision (crates/proto/src/events/forge.rs).",
+          "properties": {
+            "updated_at": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+              "description": "The forge's own time, RFC 3339 in UTC with Z, as v2's events::forge::timestamp normalises it."
+            },
+            "fingerprint": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "SHA-256, hex, of the changed record's fields; edit text is hashed, never sent."
+            }
+          },
+          "required": [
+            "updated_at",
+            "fingerprint"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "revision"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "A push moved the head: about.head is the new head.",
+      "properties": {
+        "kind": {
+          "const": "pull-request-synchronized"
+        },
+        "push": {
           "type": "integer",
           "minimum": 1,
-          "description": "An issue or pull request number."
+          "description": "The forge's timeline record of the push."
         }
       },
       "required": [
-        "repo",
-        "issue"
+        "kind",
+        "push"
       ]
     },
-    "labels": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "minLength": 1,
-        "maxLength": 64,
-        "description": "A label's name."
-      },
-      "description": "Every label after the change, sorted."
-    },
-    "risk": {
-      "type": "string",
-      "enum": [
-        "low",
-        "ordinary",
-        "sensitive"
-      ],
-      "description": "The risk tier its labels give."
-    },
-    "revision": {
+    {
       "type": "object",
-      "description": "For edited.",
+      "description": "Closed unmerged, or merged.",
       "properties": {
+        "kind": {
+          "const": "pull-request-closed"
+        },
+        "closed_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "The forge's own time, RFC 3339 in UTC with Z, as v2's events::forge::timestamp normalises it."
+        }
+      },
+      "required": [
+        "kind",
+        "closed_at"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added: the forge reports the pull request merged onto main. about.head is the head that was merged. The lander reads it and publishes evt.lander.landed.",
+      "properties": {
+        "kind": {
+          "const": "pull-request-merged"
+        },
+        "merge": {
+          "type": "object",
+          "description": "v2's EventMerge, as merge_from_delivery and read_merge_fact make it (MergeFact).",
+          "properties": {
+            "merge_commit": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "A full 40-character commit."
+            },
+            "resulting_main": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "A full 40-character commit."
+            }
+          },
+          "required": [
+            "merge_commit",
+            "resulting_main"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "merge"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added: the pull request's labels changed, as issue-labelled.",
+      "properties": {
+        "kind": {
+          "const": "pull-request-labelled"
+        },
         "updated_at": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 40,
-          "description": "The forge's own time of the change, RFC 3339."
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "The forge's own time, RFC 3339 in UTC with Z, as v2's events::forge::timestamp normalises it."
         },
-        "fingerprint": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$",
-          "description": "v2's Revision fingerprint: SHA-256 of the changed fields; edit text is hashed."
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "The forge's label ids after the change, ascending (v2)."
+        },
+        "names": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "description": "Added (the card: the risk tier is read from the labels): the same labels by name, in the order of `labels`."
         }
       },
       "required": [
+        "kind",
         "updated_at",
-        "fingerprint"
+        "labels"
       ]
-    },
-    "merged": {
-      "type": "object",
-      "description": "For merged.",
-      "properties": {
-        "commit": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{40}$",
-          "description": "A full 40-character commit."
-        },
-        "by_owner": {
-          "type": "boolean",
-          "description": "A merge by the owner's own hand, not the lander's."
-        },
-        "by": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
-          "description": "A forge account, as the forge names it."
-        }
-      },
-      "required": [
-        "commit",
-        "by_owner"
-      ]
-    },
-    "closed_at": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 40,
-      "description": "For closed: the forge's time, RFC 3339."
     }
-  },
-  "required": [
-    "repo",
-    "number",
-    "action",
-    "head"
   ]
 }

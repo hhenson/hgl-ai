@@ -1,0 +1,32 @@
+{
+  "env": {
+    "id": "lander-status-2410-3",
+    "kind": "evt.lander.status",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "lander",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2410,
+      "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
+    }
+  },
+  "body": {
+    "repo": "hgl-ai",
+    "pr": 2410,
+    "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+    "main": "2e1f00112233445566778899aabbccddeeff0011",
+    "outcome": "not_ready",
+    "summary": "hgl-ai#2410 at 1f0d3c4b5a69: missing: gate",
+    "ready_too": [],
+    "units": [
+      {
+        "unit": "contracts",
+        "platforms": [
+          "linux",
+          "macos"
+        ]
+      }
+    ]
+  }
+}

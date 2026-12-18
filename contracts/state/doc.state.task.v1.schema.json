@@ -1,6 +1,6 @@
 {
   "type": "object",
-  "description": "doc.state.task.<repo>.<n>: a task, folded from events. Deleted and replayed it comes out the same.",
+  "description": "doc.state.task.<repo>.<n>: one task. v2 keeps every task in one text table, state key tasks (crates/gh/src/tasks.rs NotesIndex, render); this is one row of it, with its trees, folded from events.",
   "properties": {
     "repo": {
       "type": "string",
@@ -12,160 +12,223 @@
       "minimum": 1,
       "description": "An issue or pull request number."
     },
-    "title": {
-      "type": "string",
-      "maxLength": 256,
-      "description": "The issue's title."
-    },
-    "class": {
-      "type": "string",
-      "enum": [
-        "simple",
-        "standard",
-        "complex"
+    "last": {
+      "type": "object",
+      "description": "v2's by_task: the task's last note.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The note's place."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "assign",
+            "ready",
+            "blocked",
+            "question",
+            "answer",
+            "review",
+            "receipt",
+            "sendback",
+            "approved",
+            "landed",
+            "closed",
+            "done",
+            "note",
+            "build",
+            "tick",
+            "unknown"
+          ],
+          "description": "v2's note Kind."
+        },
+        "sender": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "recipient": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        }
+      },
+      "required": [
+        "seq",
+        "kind",
+        "sender",
+        "recipient",
+        "at"
       ]
-    },
-    "risk": {
-      "type": "string",
-      "enum": [
-        "low",
-        "ordinary",
-        "sensitive"
-      ]
-    },
-    "state": {
-      "type": "string",
-      "enum": [
-        "open",
-        "assigned",
-        "working",
-        "ready",
-        "review",
-        "landing",
-        "landed",
-        "closed"
-      ],
-      "description": "Where the task is."
     },
     "seats": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "description": "v2's LastNote (crates/gh/src/tasks.rs).",
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The note's place."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "assign",
+              "ready",
+              "blocked",
+              "question",
+              "answer",
+              "review",
+              "receipt",
+              "sendback",
+              "approved",
+              "landed",
+              "closed",
+              "done",
+              "note",
+              "build",
+              "tick",
+              "unknown"
+            ],
+            "description": "v2's note Kind."
+          },
+          "sender": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          },
+          "recipient": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          }
+        },
+        "required": [
+          "seq",
+          "kind",
+          "sender",
+          "recipient",
+          "at"
+        ]
+      },
+      "description": "v2's by_seat: the last note of the task at each seat, by seat."
+    },
+    "trees": {
       "type": "array",
       "items": {
         "type": "object",
+        "description": "A tree row of v2's tasks table: `# tree HOST SEAT REPO ISSUE implement|review CREATED` and its last note.",
         "properties": {
+          "host": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+            "description": "A host label: v2's host rule."
+          },
           "seat": {
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
             "description": "A seat name: v2's seat rule."
           },
-          "role": {
-            "type": "string",
-            "enum": [
-              "controller",
-              "architect",
-              "triage",
-              "implementor",
-              "reviewer"
-            ],
-            "description": "A role: v2's roles."
+          "review": {
+            "type": "boolean",
+            "description": "v2's implement|review column."
           },
-          "since": {
+          "created": {
             "type": "string",
             "pattern": "^[0-9]{8}T[0-9]{6}Z$",
             "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
           },
-          "note": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_-]{1,160}$",
-            "description": "The note that gave the seat its step."
+          "last": {
+            "type": "object",
+            "description": "v2's LastNote (crates/gh/src/tasks.rs).",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The note's place."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "assign",
+                  "ready",
+                  "blocked",
+                  "question",
+                  "answer",
+                  "review",
+                  "receipt",
+                  "sendback",
+                  "approved",
+                  "landed",
+                  "closed",
+                  "done",
+                  "note",
+                  "build",
+                  "tick",
+                  "unknown"
+                ],
+                "description": "v2's note Kind."
+              },
+              "sender": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                "description": "A seat name: v2's seat rule."
+              },
+              "recipient": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                "description": "A seat name: v2's seat rule."
+              },
+              "at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+              }
+            },
+            "required": [
+              "seq",
+              "kind",
+              "sender",
+              "recipient",
+              "at"
+            ]
           }
         },
         "required": [
+          "host",
           "seat",
-          "role"
+          "review",
+          "created"
         ]
       },
-      "description": "The seats that have worked the task, the current one last."
-    },
-    "pr": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "Its pull request, where one is open."
-    },
-    "head": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "The head of its pull request."
-    },
-    "decision": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,160}$",
-      "description": "The coordinator's decision in force: its event's id."
-    },
-    "blocked": {
-      "type": "object",
-      "description": "Where the coordinator holds the task blocked: doc.coordinator.blocked as last folded.",
-      "properties": {
-        "on": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "repo": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-                "description": "A repository name: v2's check_repo."
-              },
-              "pr": {
-                "type": "integer",
-                "minimum": 1,
-                "description": "An issue or pull request number."
-              },
-              "issue": {
-                "type": "integer",
-                "minimum": 1,
-                "description": "An issue or pull request number."
-              }
-            }
-          }
-        },
-        "revision": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "A document revision: the bucket's."
-        }
-      },
-      "required": [
-        "revision"
-      ]
+      "description": "v2's tree rows for the task."
     },
     "waits": {
       "type": "object",
-      "description": "What a waiting item waits for (the card: each waiting item says what it waits for).",
+      "description": "Added (the card: each waiting item says what it waits for).",
       "properties": {
         "on": {
           "type": "string",
-          "enum": [
-            "seat",
-            "review",
-            "signoff",
-            "build",
-            "test",
-            "gate",
-            "landing",
-            "owner",
-            "change",
-            "author",
-            "controller",
-            "hold",
-            "allowance"
-          ],
-          "description": "What the item waits for."
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "description": "What the item waits for: a seat, a review, a build, a gate, a landing, the owner, a change."
         },
         "detail": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 200,
-          "description": "What exactly: a seat, a build id, a change, a thread."
+          "maxLength": 512
         },
         "since": {
           "type": "string",
@@ -180,7 +243,7 @@
     },
     "folded": {
       "type": "object",
-      "description": "The last event folded into this document: its place and its id.",
+      "description": "Added (the card: a document names the last event folded).",
       "properties": {
         "place": {
           "type": "integer",
@@ -202,7 +265,6 @@
   "required": [
     "repo",
     "issue",
-    "state",
     "folded"
   ]
 }

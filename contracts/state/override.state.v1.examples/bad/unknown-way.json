@@ -9,7 +9,7 @@
     "reply": "_INBOX.operator.ov-20261218-020"
   },
   "body": {
-    "way": "rewrite",
+    "way": "put",
     "item": {
       "key": "doc.state.pr.hgl-ai.2410"
     },

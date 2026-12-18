@@ -9,15 +9,16 @@
     "reply": "_INBOX.operator.ov-20261218-060"
   },
   "body": {
-    "way": "reset",
+    "way": "forget",
     "item": {
-      "account": "claude.0a1b2c3d4e5f",
+      "runtime": "codex",
+      "account": "0a1b2c3d4e5f",
       "buckets": [
         {
           "scope": "all",
           "window": "5h",
           "used_pct": 0,
-          "resets_at": "20261218T200000Z"
+          "resets_at": "20261205T080000Z"
         }
       ]
     },

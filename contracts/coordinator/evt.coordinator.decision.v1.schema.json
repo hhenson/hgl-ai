@@ -1,7 +1,17 @@
 {
   "type": "object",
-  "description": "evt.coordinator.decision: the coordinator's decision for one task, head and step, with its reason. Its id is the decision's id. It takes v2's decision-routing, decision-controller and decision-owner into one kind: the coordinator is its one writer.",
+  "description": "evt.coordinator.decision: v2's RoutingEvent (crates/proto/src/routing.rs), which v2 publishes on its routing stream with a decision-routing sidecar. Nothing is taken from decision-controller and decision-owner: no code publishes them.",
   "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "v2's id: route- and a SHA-256; the envelope's id."
+    },
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "v2's at; the envelope's time."
+    },
     "task": {
       "type": "object",
       "description": "A task: its repository and issue.",
@@ -22,13 +32,31 @@
         "issue"
       ]
     },
-    "step": {
+    "trigger": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "v2's trigger: the place of the message the decision answers, or 0."
+    },
+    "rule": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+      "description": "v2's rule: its name in the coordinator's rules, such as ready-review; `override` for a step."
+    },
+    "action": {
       "type": "string",
       "enum": [
-        "assign",
         "review",
-        "signoff",
+        "escalate",
+        "forward",
         "sendback",
+        "rejected_receipt",
+        "candidate",
+        "superseded",
+        "carried",
+        "park",
+        "alert",
+        "assign",
+        "signoff",
         "land",
         "landed",
         "closed",
@@ -37,57 +65,24 @@
         "write-tests",
         "again",
         "release",
-        "unblock",
         "block",
-        "controller",
-        "wait"
+        "unblock"
       ],
-      "description": "The step: a note the coordinator sends (assign, review, signoff, sendback, landed, closed, pin, debug, write-tests), an ask (land: req.lander.land; again: req.builder.again or req.tester.again; release: req.bridge.release), a change of the task's blocked state (block, unblock), a pass to the controller seat (controller), or no step yet (wait)."
+      "description": "The card's step. v2's RoutingEvent actions (review to alert) and, added for the card's notes and asks, assign to unblock. escalate is the card's pass to the controller seat."
+    },
+    "to": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "v2's to: the seat the step goes to, or null."
     },
     "reason": {
       "type": "string",
       "minLength": 1,
       "maxLength": 512,
-      "description": "A reason: one line."
-    },
-    "rule": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
-      "description": "The rule that decided: its name in the coordinator's rules, or `override`."
-    },
-    "seat": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-      "description": "The seat the step goes to."
-    },
-    "head": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "The head the step is for."
-    },
-    "pr": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "The pull request, where it is not the task's issue."
-    },
-    "trigger": {
-      "type": "object",
-      "description": "The message that the decision answers: v2's RoutingEvent trigger.",
-      "properties": {
-        "place": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "A place in the hub's stream: a number that only rises."
-        },
-        "id": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{1,160}$",
-          "description": "A message id: v2's event id rule."
-        }
-      },
-      "required": [
-        "place"
-      ]
+      "description": "v2's reason."
     },
     "candidates": {
       "type": "array",
@@ -96,25 +91,34 @@
         "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
         "description": "A seat name: v2's seat rule."
       },
-      "description": "The seats the rule chose among: v2's candidates."
+      "description": "v2's candidates."
     },
-    "rules_revision": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "The revision of doc.rules the decision was made under."
+    "state": {
+      "type": "string",
+      "enum": [
+        "applied",
+        "not-acted"
+      ],
+      "description": "v2's state, applied. not-acted is added (the card): a new rule that runs without acting; its decision is not acted on."
+    },
+    "by": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "v2's by: the coordinator; the envelope's sender."
     },
     "supersedes": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,160}$",
-      "description": "The decision this one replaces, which is in force no longer."
+      "description": "v2's supersedes: the decision this one replaces, which is in force no longer."
     },
-    "acted": {
-      "type": "boolean",
-      "description": "false: a new rule that runs without acting; its decision is published and not acted on. Absent means true."
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Added (the card: one decision for each task, head and step)."
     },
     "override": {
       "type": "object",
-      "description": "Where the decision is an override's step: its request.",
+      "description": "Added (the card): the step is an override's, by its request.",
       "properties": {
         "request": {
           "type": "string",
@@ -124,27 +128,25 @@
         "over": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-          "description": "The seat named with --over."
+          "description": "--over SEAT."
         }
       },
       "required": [
         "request"
       ]
-    },
-    "build": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,64}$",
-      "description": "For again or debug: the build."
-    },
-    "run": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,64}$",
-      "description": "For again or debug: the test run."
     }
   },
   "required": [
+    "id",
+    "at",
     "task",
-    "step",
-    "reason"
+    "trigger",
+    "rule",
+    "action",
+    "to",
+    "reason",
+    "candidates",
+    "state",
+    "by"
   ]
 }

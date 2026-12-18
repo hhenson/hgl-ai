@@ -1,96 +1,70 @@
 {
   "type": "object",
-  "description": "evt.lander.refused: a land ask the rules refuse, with what is missing.",
+  "description": "evt.lander.refused: a land ask the rules refuse. v2's gate Outcome (crates/gh/src/gate.rs), which v2 returns and prints as its line; GateFailure names the prerequisite. merge_commit, landed, approved, waiting_after_merge and waiting_for_verdict are left out: they describe a merge, not a refusal. The envelope's about names the repository, pull request and head.",
   "properties": {
-    "repo": {
+    "failure": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-      "description": "A repository name: v2's check_repo."
+      "enum": [
+        "blocked",
+        "review",
+        "findings",
+        "unresolved",
+        "checks_failed",
+        "build_failed",
+        "build_not_run",
+        "stacked"
+      ],
+      "description": "v2's GateFailure."
     },
-    "pr": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "An issue or pull request number."
-    },
-    "head": {
+    "kind": {
       "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "A full 40-character commit."
+      "enum": [
+        "MERGED",
+        "PARTIAL",
+        "UPDATED",
+        "WAIT",
+        "BLOCKED",
+        "BEHIND",
+        "CONFLICT",
+        "HOLD",
+        "WOULD-MERGE",
+        "WOULD-UPDATE"
+      ],
+      "description": "v2's Kind word, which ends the line."
+    },
+    "line": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "description": "v2's one-line outcome, ending in the kind word."
+    },
+    "retry": {
+      "type": "boolean",
+      "description": "v2's retry: the gate may be tried again."
+    },
+    "missing_platforms": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9_-]{1,32}$"
+      },
+      "description": "v2's missing_platforms."
     },
     "main": {
       "type": "string",
       "pattern": "^[0-9a-f]{40}$",
-      "description": "A full 40-character commit."
-    },
-    "missing": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "enum": [
-              "review",
-              "gate",
-              "thread",
-              "bar",
-              "question",
-              "one-unit",
-              "open",
-              "mergeable",
-              "settings"
-            ],
-            "description": "A landing prerequisite: the review the tier asks for; the gate on a platform; no blocking thread; the owner's bar; no question to the owner open on the change; one change, one unit; the pull request open at this head; git can merge the head onto main; the landing settings could be read."
-          },
-          "holds": {
-            "type": "boolean",
-            "description": "Whether it holds."
-          },
-          "platform": {
-            "type": "string",
-            "pattern": "^[a-z0-9]+-[a-z0-9_]+$",
-            "description": "For gate: the platform."
-          },
-          "build": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_-]{1,64}$",
-            "description": "A build id."
-          },
-          "run": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_-]{1,64}$",
-            "description": "A test run id."
-          },
-          "detail": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 512,
-            "description": "What is missing or fails, or the builder's or the tester's reason."
-          }
-        },
-        "required": [
-          "name",
-          "holds"
-        ]
-      },
-      "description": "Each prerequisite that is missing or fails."
+      "description": "Added: the main the head was gated on."
     },
     "request": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,160}$",
-      "description": "The req.lander.land that was refused."
-    },
-    "reason": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 512,
-      "description": "A reason: one line."
+      "description": "Added: the req.lander.land that was refused."
     }
   },
   "required": [
-    "repo",
-    "pr",
-    "head",
-    "missing"
+    "failure",
+    "kind",
+    "line",
+    "retry"
   ]
 }

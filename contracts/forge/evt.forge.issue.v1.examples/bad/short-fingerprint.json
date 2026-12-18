@@ -1,15 +1,14 @@
 {
   "env": {
-    "id": "forge-issue-x",
+    "id": "issue-x",
     "kind": "evt.forge.issue",
     "v": 1,
     "time": "20261218T170000Z",
     "sender": "forge"
   },
   "body": {
-    "repo": "hgl-ai",
+    "kind": "issue-edited",
     "number": 2385,
-    "action": "edited",
     "revision": {
       "updated_at": "2026-12-18T16:30:00Z",
       "fingerprint": "abc"

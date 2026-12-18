@@ -1,16 +1,17 @@
 {
-  "description": "req.forge.write: one write that records no event, keyed so it happens once. The reply says done, with what the forge gave (an issue's number, a comment's id), or refused with the reason. A label that lowers a change's risk tier is written only at the owner's word.",
+  "description": "req.forge.write: one write that records no event. v2's ForgeWrite methods (crates/forge/src/forge/write.rs) create_issue (NewIssue), post_comment_unless_declined, add_label and remove_label, named by `op`. `key` is v2's NewIssue key, added to the other three (the card: each with a key). The reply carries v2's result: CreatedIssue {number, created} for create_issue, CommentOutcome (posted, with created_at, or declined) for a comment. A label that lowers a change's risk tier is written only at the owner's word.",
   "oneOf": [
     {
       "type": "object",
+      "description": "v2's NewIssue.",
       "properties": {
         "op": {
-          "const": "open-issue"
+          "const": "create_issue"
         },
         "key": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-          "description": "The write's key: the adaptor writes once for each key."
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker)."
         },
         "repo": {
           "type": "string",
@@ -49,14 +50,15 @@
     },
     {
       "type": "object",
+      "description": "v2's post_comment_unless_declined.",
       "properties": {
         "op": {
-          "const": "comment"
+          "const": "post_comment"
         },
         "key": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-          "description": "The write's key: the adaptor writes once for each key."
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker)."
         },
         "repo": {
           "type": "string",
@@ -66,7 +68,7 @@
         "number": {
           "type": "integer",
           "minimum": 1,
-          "description": "An issue or pull request number."
+          "description": "The issue or pull request number."
         },
         "body": {
           "type": "string",
@@ -85,14 +87,15 @@
     },
     {
       "type": "object",
+      "description": "v2's add_label.",
       "properties": {
         "op": {
-          "const": "label"
+          "const": "add_label"
         },
         "key": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
-          "description": "The write's key: the adaptor writes once for each key."
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker)."
         },
         "repo": {
           "type": "string",
@@ -102,25 +105,13 @@
         "number": {
           "type": "integer",
           "minimum": 1,
-          "description": "An issue or pull request number."
+          "description": "The issue or pull request number."
         },
-        "add": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 64,
-            "description": "A label's name."
-          }
-        },
-        "remove": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 64,
-            "description": "A label's name."
-          }
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "A label's name."
         },
         "thread": {
           "type": "string",
@@ -132,7 +123,50 @@
         "op",
         "key",
         "repo",
-        "number"
+        "number",
+        "label"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's remove_label.",
+      "properties": {
+        "op": {
+          "const": "remove_label"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker)."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The issue or pull request number."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "A label's name."
+        },
+        "thread": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "For a label whose removal lowers a risk tier: the owner's word."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "repo",
+        "number",
+        "label"
       ]
     }
   ]

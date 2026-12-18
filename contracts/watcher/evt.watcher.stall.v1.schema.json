@@ -1,131 +1,1275 @@
 {
-  "type": "object",
-  "description": "evt.watcher.stall: one thing past its limit, on one tick of the watcher's schedule.",
-  "properties": {
-    "what": {
-      "type": "string",
-      "enum": [
-        "pr-waits",
-        "idle-seat",
-        "unread-inbox",
-        "disk",
-        "schedule-missed",
-        "restart-hold",
-        "reboot-pending",
-        "not-run",
-        "forge-aside"
-      ],
-      "description": "What is stuck, as the card lists it: a pull request that waits; an idle seat beside ready work; an unread inbox; a disk that is filling; a schedule that did not run; a restart hold that was not cleared; a host stopped for a reboot and not rebooted; a seat that waits on a build or a test run that was not run; a record that the forge adaptor set aside and has not written."
-    },
-    "item": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 200,
-      "description": "Which one: a document's key, a seat, a host, a schedule, a build or a message id."
-    },
-    "since": {
-      "type": "string",
-      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-      "description": "Since when it has been so."
-    },
-    "limit": {
+  "description": "evt.watcher.stall: one thing past its limit. v2 has no such message (kind stall has no publisher); each watcher reports by note. The kinds are v2's fleet-health Finding (crates/build-client/src/fleet_health.rs, tag kind, snake_case; an absent Option is null), the disk watcher's level (crates/watchers/src/host_disk.rs), the Ready watchdog (crates/gh/src/routing/watchdog.rs), and the card's cases that v2 lacks, marked added. `since` and `limit` are added to each.",
+  "oneOf": [
+    {
       "type": "object",
-      "description": "Which limit was passed.",
+      "description": "v2: the nightly build did not run or failed.",
       "properties": {
-        "name": {
-          "type": "string",
-          "pattern": "^[a-z][a-z0-9-]{0,31}$",
-          "description": "The limit's `what` in doc.rules stall_limits."
+        "kind": {
+          "const": "nightly"
         },
-        "seconds": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "The limit."
-        },
-        "rules_revision": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "A document revision: the bucket's."
-        }
-      },
-      "required": [
-        "name"
-      ]
-    },
-    "tick": {
-      "type": "object",
-      "description": "The tick the watcher looked on.",
-      "properties": {
-        "schedule": {
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9_=-]{0,63}$",
-          "description": "A schedule's name: v2's TimerName."
-        },
-        "seq": {
-          "type": "integer",
-          "minimum": 1
-        }
-      },
-      "required": [
-        "schedule",
-        "seq"
-      ]
-    },
-    "task": {
-      "type": "object",
-      "description": "A task: its repository and issue.",
-      "properties": {
         "repo": {
           "type": "string",
           "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
           "description": "A repository name: v2's check_repo."
         },
-        "issue": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "An issue or pull request number."
+        "due": {
+          "type": "integer"
+        },
+        "platform": {
+          "type": "string",
+          "enum": [
+            "linux",
+            "macos",
+            "windows"
+          ]
+        },
+        "head": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full 40-character commit."
+        },
+        "build_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "A build id."
+        },
+        "problem": {
+          "type": "string",
+          "enum": [
+            "failed",
+            "not-run",
+            "missing-start",
+            "missing-result"
+          ]
+        },
+        "refusal": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
         }
       },
       "required": [
+        "kind",
         "repo",
-        "issue"
+        "due",
+        "platform",
+        "problem"
       ]
     },
-    "repo": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-      "description": "A repository name: v2's check_repo."
+    {
+      "type": "object",
+      "description": "v2.",
+      "properties": {
+        "kind": {
+          "const": "missing_bridge"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A host label: v2's host rule."
+        },
+        "unserved_seats": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          }
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "unserved_seats"
+      ]
     },
-    "pr": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "An issue or pull request number."
+    {
+      "type": "object",
+      "description": "v2: HEARTBEAT_LIMIT.",
+      "properties": {
+        "kind": {
+          "const": "stale_bridge"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A host label: v2's host rule."
+        },
+        "last_heartbeat": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "RFC 3339, as chrono writes it."
+        },
+        "unserved_seats": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          }
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "last_heartbeat",
+        "unserved_seats"
+      ]
     },
-    "seat": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-      "description": "A seat name: v2's seat rule."
+    {
+      "type": "object",
+      "description": "v2: DRAIN_LIMIT. Its own `since` is v2's RFC 3339 time.",
+      "properties": {
+        "kind": {
+          "const": "stuck_bridge"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A host label: v2's host rule."
+        },
+        "instance": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "upgrading": {
+          "type": "boolean"
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "last_heartbeat": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "RFC 3339, as chrono writes it."
+        },
+        "unserved_seats": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          }
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "instance",
+        "upgrading",
+        "last_heartbeat",
+        "unserved_seats"
+      ]
     },
-    "host": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-      "description": "A host label: v2's host rule."
+    {
+      "type": "object",
+      "description": "v2.",
+      "properties": {
+        "kind": {
+          "const": "unreachable_builder"
+        },
+        "builder": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "builder"
+      ]
     },
-    "build": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,64}$",
-      "description": "For not-run: the build that was not run."
+    {
+      "type": "object",
+      "description": "v2.",
+      "properties": {
+        "kind": {
+          "const": "non_active_builder"
+        },
+        "builder": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "state": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "builder",
+        "state"
+      ]
     },
-    "run": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,64}$",
-      "description": "For not-run: the test run that was not run."
+    {
+      "type": "object",
+      "description": "v2.",
+      "properties": {
+        "kind": {
+          "const": "builder_restarts"
+        },
+        "builder": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "evidence": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "manager": {
+                  "const": "systemd"
+                },
+                "unit": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "nrestarts": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "manager",
+                "unit",
+                "nrestarts"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "manager": {
+                  "const": "launchd"
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "runs": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "manager",
+                "label",
+                "runs"
+              ]
+            }
+          ],
+          "description": "v2's BuilderRestarts."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "builder",
+        "evidence"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2: REQUEUE_WINDOW.",
+      "properties": {
+        "kind": {
+          "const": "shutdown_requeues"
+        },
+        "builder": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "build_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "description": "A build id."
+          }
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "builder",
+        "build_ids"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2: QUEUE_LIMIT.",
+      "properties": {
+        "kind": {
+          "const": "queued_build"
+        },
+        "builder": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "build_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "A build id."
+        },
+        "elapsed_secs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "builder",
+        "build_id",
+        "elapsed_secs"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2: the recipe's run time-out.",
+      "properties": {
+        "kind": {
+          "const": "overdue_build"
+        },
+        "builder": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "build_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "A build id."
+        },
+        "elapsed_secs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "builder",
+        "build_id",
+        "elapsed_secs",
+        "timeout_secs"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2: an idle seat beside ready work (priority_idle_minutes).",
+      "properties": {
+        "kind": {
+          "const": "idle_priority_seat"
+        },
+        "incident": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "task": {
+          "type": "object",
+          "description": "A task: its repository and issue.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "An issue or pull request number."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A host label: v2's host rule."
+        },
+        "priority": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "assigned_at": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "RFC 3339, as chrono writes it."
+        },
+        "last_turn_ended_at": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "RFC 3339, as chrono writes it."
+        },
+        "idle_since": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "RFC 3339, as chrono writes it."
+        },
+        "elapsed_secs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "threshold_secs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "waits": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 200
+          }
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "incident",
+        "task",
+        "seat",
+        "host",
+        "priority",
+        "assigned_at",
+        "idle_since",
+        "elapsed_secs",
+        "threshold_secs"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2.",
+      "properties": {
+        "kind": {
+          "const": "priority_activity_unknown"
+        },
+        "incident": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "task": {
+          "type": "object",
+          "description": "A task: its repository and issue.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "An issue or pull request number."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A host label: v2's host rule."
+        },
+        "priority": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "assigned_at": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "RFC 3339, as chrono writes it."
+        },
+        "elapsed_secs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "threshold_secs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "waits": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 200
+          }
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "incident",
+        "task",
+        "seat",
+        "host",
+        "priority",
+        "assigned_at",
+        "elapsed_secs",
+        "threshold_secs",
+        "reason"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2.",
+      "properties": {
+        "kind": {
+          "const": "priority_evidence_unavailable"
+        },
+        "reference": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "reference",
+        "detail"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's DiskWatcher level: critical under min_free_gb, low under twice it.",
+      "properties": {
+        "kind": {
+          "const": "disk"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A host label: v2's host rule."
+        },
+        "level": {
+          "type": "string",
+          "enum": [
+            "low",
+            "critical"
+          ]
+        },
+        "free_gb": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "min_free_gb": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "level"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's Ready watchdog, READY_ALERT_AFTER: a pull request that waits.",
+      "properties": {
+        "kind": {
+          "const": "ready_stalled"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "An issue or pull request number."
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full 40-character commit."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "repo",
+        "pr",
+        "head"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the card).",
+      "properties": {
+        "kind": {
+          "const": "unread_inbox"
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "notes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "seat"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the card): a schedule that did not run.",
+      "properties": {
+        "kind": {
+          "const": "schedule_missed"
+        },
+        "schedule": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_=-]{0,63}$",
+          "description": "A schedule's name: v2's TimerName."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "schedule"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the card): a restart hold that was not cleared.",
+      "properties": {
+        "kind": {
+          "const": "restart_hold"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A host label: v2's host rule."
+        },
+        "hold": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host",
+        "hold"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the card): a host stopped for a reboot and not rebooted.",
+      "properties": {
+        "kind": {
+          "const": "reboot_pending"
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "A host label: v2's host rule."
+        },
+        "boot": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "host"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the card): a seat that waits on a build or a test run that was not run.",
+      "properties": {
+        "kind": {
+          "const": "not_run_wait"
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "task": {
+          "type": "object",
+          "description": "A task: its repository and issue.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "An issue or pull request number."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "build_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "A build id."
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "A test run id."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "seat"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the card): a record that the forge adaptor set aside and has not written.",
+      "properties": {
+        "kind": {
+          "const": "forge_aside"
+        },
+        "message": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "Its key in doc.rules stall_limits."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "message"
+      ]
     }
-  },
-  "required": [
-    "what",
-    "item",
-    "since",
-    "limit"
   ]
 }

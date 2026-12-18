@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "dec-2385-step-ov",
+    "id": "route-7f3e2c1a7f3e2c1a7f3e2c1a7f3e2c1a7f3e2c1a7f3e2c1a7f3e2c1a7f3e2c1a",
     "kind": "evt.coordinator.decision",
     "v": 1,
     "time": "20261218T170000Z",
@@ -11,15 +11,21 @@
     }
   },
   "body": {
+    "id": "route-7f3e2c1a7f3e2c1a7f3e2c1a7f3e2c1a7f3e2c1a7f3e2c1a7f3e2c1a7f3e2c1a",
+    "at": "20261218T170000Z",
     "task": {
       "repo": "hgl-ai",
       "issue": 2385
     },
-    "step": "assign",
-    "seat": "impl-2",
-    "reason": "operator: impl-1's host is down",
+    "trigger": 0,
+    "candidates": [],
+    "state": "applied",
+    "by": "coordinator",
+    "to": "impl-2",
     "rule": "override",
-    "supersedes": "dec-2385-assign-1",
+    "action": "assign",
+    "supersedes": "route-6e2d1b0f6e2d1b0f6e2d1b0f6e2d1b0f6e2d1b0f6e2d1b0f6e2d1b0f6e2d1b0f",
+    "reason": "operator: impl-1's host is down",
     "override": {
       "request": "ov-20261218-030",
       "over": "impl-1"

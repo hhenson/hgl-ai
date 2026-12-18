@@ -1,16 +1,16 @@
 {
   "type": "object",
-  "description": "doc.state.seat.<seat>: a seat, folded from events: v2's SeatRecord.",
+  "description": "doc.state.seat.<seat>: one seat, folded from events. v2's SeatRecord, which v2 keeps inside its host's HostRecord, written by the bridge's heartbeat.",
   "properties": {
+    "profile": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
     "seat": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
       "description": "A seat name: v2's seat rule."
-    },
-    "host": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-      "description": "A host label: v2's host rule."
     },
     "role": {
       "type": "string",
@@ -25,8 +25,13 @@
     },
     "runtime": {
       "type": "string",
-      "pattern": "^[a-z][a-z0-9-]{0,22}$",
-      "description": "An agent runtime, such as claude or codex."
+      "enum": [
+        "claude",
+        "codex",
+        "agy",
+        "kimi"
+      ],
+      "description": "v2's Runtime."
     },
     "family": {
       "type": "string",
@@ -36,55 +41,27 @@
     "model": {
       "type": "string",
       "minLength": 1,
-      "maxLength": 64,
-      "description": "The model."
+      "maxLength": 128
     },
-    "state": {
+    "effort": {
       "type": "string",
-      "enum": [
-        "idle",
-        "busy",
-        "waiting",
-        "held",
-        "stopped",
-        "limited",
-        "off"
-      ],
-      "description": "As evt.bridge.seat last said."
-    },
-    "task": {
-      "type": "object",
-      "description": "A task: its repository and issue.",
-      "properties": {
-        "repo": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-          "description": "A repository name: v2's check_repo."
-        },
-        "issue": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "An issue or pull request number."
-        }
-      },
-      "required": [
-        "repo",
-        "issue"
-      ]
+      "minLength": 1,
+      "maxLength": 16
     },
     "turn": {
       "type": "object",
-      "description": "The turn that runs.",
+      "description": "v2's SeatTurn.",
       "properties": {
-        "started": {
-          "type": "string",
-          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        "notes_stream": {
+          "type": "integer"
         },
-        "note": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{1,160}$",
-          "description": "A message id: v2's event id rule."
+        "handoff_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "through": {
+          "type": "integer",
+          "minimum": 0
         },
         "task": {
           "type": "object",
@@ -105,80 +82,110 @@
             "repo",
             "issue"
           ]
-        }
-      },
-      "required": [
-        "started"
-      ]
-    },
-    "held": {
-      "type": "object",
-      "properties": {
-        "hold": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64,
-          "description": "The hold's name in doc.rules."
         },
-        "rules_revision": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "A document revision: the bucket's."
-        }
-      },
-      "required": [
-        "hold"
-      ]
-    },
-    "last_turn": {
-      "type": "object",
-      "properties": {
-        "ended": {
+        "review": {
+          "type": "boolean"
+        },
+        "started_at": {
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
           "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
         },
-        "ending": {
-          "type": "string",
-          "enum": [
-            "ended",
-            "failed"
+        "runbook": {
+          "type": "object",
+          "description": "v2's TurnRunbook.",
+          "properties": {
+            "key": {
+              "const": "controller.runbook"
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "key",
+            "revision"
           ]
         }
       },
       "required": [
-        "ended",
-        "ending"
+        "started_at"
       ]
+    },
+    "held": {
+      "type": "object",
+      "description": "v2's SeatHeld.",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "queued": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "reason",
+        "queued"
+      ]
+    },
+    "activity": {
+      "type": "object",
+      "description": "v2's SeatActivity.",
+      "properties": {
+        "observed_since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        },
+        "last_turn_ended_at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        }
+      },
+      "required": [
+        "observed_since"
+      ]
+    },
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "Added: the host that serves the seat (v2's enclosing HostRecord)."
+    },
+    "state": {
+      "type": "string",
+      "enum": [
+        "idle",
+        "busy",
+        "waiting",
+        "held",
+        "stopped",
+        "limited",
+        "off"
+      ],
+      "description": "Added (the card's evt.bridge.seat): the seat's state."
     },
     "waits": {
       "type": "object",
-      "description": "What a waiting item waits for (the card: each waiting item says what it waits for).",
+      "description": "Added (the card: each waiting item says what it waits for).",
       "properties": {
         "on": {
           "type": "string",
-          "enum": [
-            "seat",
-            "review",
-            "signoff",
-            "build",
-            "test",
-            "gate",
-            "landing",
-            "owner",
-            "change",
-            "author",
-            "controller",
-            "hold",
-            "allowance"
-          ],
-          "description": "What the item waits for."
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "description": "What the item waits for: a seat, a review, a build, a gate, a landing, the owner, a change."
         },
         "detail": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 200,
-          "description": "What exactly: a seat, a build id, a change, a thread."
+          "maxLength": 512
         },
         "since": {
           "type": "string",
@@ -193,7 +200,7 @@
     },
     "folded": {
       "type": "object",
-      "description": "The last event folded into this document: its place and its id.",
+      "description": "Added (the card).",
       "properties": {
         "place": {
           "type": "integer",
@@ -214,7 +221,10 @@
   },
   "required": [
     "seat",
-    "state",
+    "role",
+    "runtime",
+    "family",
+    "model",
     "folded"
   ]
 }

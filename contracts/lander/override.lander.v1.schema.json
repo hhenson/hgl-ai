@@ -1,15 +1,16 @@
 {
-  "description": "override.lander: the body of req.lander.override for the ways on the lander's card. The lander obeys it only from a sender the landing settings name. skip and unskip are every service's, in common's override.v1.",
+  "description": "override.lander: the body of req.lander.override for the ways on the lander's card. v2 has only the owner's own register, request and withdraw (crates/gh/src/land/owner.rs Target, Action). The lander obeys it only from a sender the landing settings name. skip and unskip are every service's, in common's override.v1.",
   "oneOf": [
     {
       "type": "object",
       "properties": {
         "way": {
           "const": "merge",
-          "description": "merge PR HEAD (override a constraint): land this head whatever else is missing or fails."
+          "description": "merge PR HEAD (override a constraint)."
         },
         "item": {
           "type": "object",
+          "description": "v2's owner Target, less main, tree, task, author and family: the lander reads those itself.",
           "properties": {
             "repo": {
               "type": "string",
@@ -24,7 +25,7 @@
             "head": {
               "type": "string",
               "pattern": "^[0-9a-f]{40}$",
-              "description": "The head to land: checked against the pull request."
+              "description": "Checked against the pull request."
             }
           },
           "required": [
@@ -56,7 +57,7 @@
       "properties": {
         "way": {
           "const": "drop",
-          "description": "drop PR HEAD (rewrite a record): one ask leaves the queue."
+          "description": "drop PR HEAD (rewrite a record): one ask leaves the queue; v2's withdraw."
         },
         "item": {
           "type": "object",
@@ -74,7 +75,7 @@
             "head": {
               "type": "string",
               "pattern": "^[0-9a-f]{40}$",
-              "description": "The head the ask was made for, as `hgl-ai land pending` listed it."
+              "description": "The head the ask was made for, as `land pending` listed it."
             },
             "at": {
               "type": "integer",

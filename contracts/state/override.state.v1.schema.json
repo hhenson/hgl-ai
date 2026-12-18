@@ -1,10 +1,10 @@
 {
   "type": "object",
-  "description": "override.state: the body of req.state.override for the ways on state's card. skip and unskip are every service's, in common's override.v1.",
+  "description": "override.state: the body of req.state.override for the way on state's card. skip and unskip are every service's, in common's override.v1.",
   "properties": {
     "way": {
       "const": "rebuild",
-      "description": "rebuild KEY (rewrite a record): one document is folded again from the events."
+      "description": "rebuild KEY (rewrite a record): one document is folded again from the events. v2 has state put and del (crates/hgl-ai/src/cmd/state.rs) and rewrites its tables each round."
     },
     "item": {
       "type": "object",

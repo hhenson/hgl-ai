@@ -16,7 +16,7 @@
         "issue": 2385
       },
       "step": "assign",
-      "seat": "impl-2",
+      "to": "impl-2",
       "over": "impl-1"
     },
     "reason": "impl-1's host is down",

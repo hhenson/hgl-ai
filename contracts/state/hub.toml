@@ -1,10 +1,10 @@
-# The hub rights of the state unit (contracts/README.md; file.hub.v1).
-# It publishes evt.state.> and writes doc.state.> by its name. It reads every event.
+# The state unit's rights on the hub (contracts/README.md, "Rights follow the names").
+# It publishes evt.state.> and writes doc.state.>, and nothing else. It reads every event.
 unit = "state"
 identity = "state"
 
-[requests."req.state.health"]
-senders = ["deploy", "operator"]
-
 [requests."req.state.override"]
 senders = ["operator"]
+
+[requests."req.state.health"]
+senders = ["deploy", "operator"]

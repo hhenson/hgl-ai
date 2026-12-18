@@ -1,0 +1,33 @@
+{
+  "repo": "hgl-ai",
+  "number": 2410,
+  "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+  "draft": false,
+  "bot": "running",
+  "unresolved": 0,
+  "checks": "pending",
+  "updated": "20260105T115500Z",
+  "folded": {
+    "place": 501,
+    "id": "pull-request-3d4e5f60718293a4b5c6d7e8"
+  },
+  "detail": {
+    "counts": {
+      "passed": 3,
+      "total": 5
+    }
+  },
+  "task": {
+    "repo": "hgl-ai",
+    "issue": 2385
+  },
+  "unread_ready": {
+    "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+    "at": "20261218T200000Z"
+  },
+  "waits": {
+    "on": "review",
+    "detail": "rev-1",
+    "since": "20261218T200000Z"
+  }
+}

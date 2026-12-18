@@ -1,0 +1,32 @@
+{
+  "host": "build-1",
+  "bridge": {
+    "id": "0123456789abcdef.fedcba9876543210",
+    "pid": 1234,
+    "upgrading": true
+  },
+  "seats": [
+    {
+      "seat": "w3",
+      "role": "implementor",
+      "runtime": "codex",
+      "family": "gpt",
+      "model": "gpt-6.1-sol",
+      "turn": {
+        "task": {
+          "repo": "hgl-ai",
+          "issue": 173
+        },
+        "started_at": "20261127T082500Z"
+      }
+    }
+  ],
+  "memcap_gb": 64,
+  "work_root_free_gb": 812,
+  "updated_at": "20261127T083000Z",
+  "accounts_capable": true,
+  "folded": {
+    "place": 88400,
+    "id": "bridge-seat-build-1-3"
+  }
+}

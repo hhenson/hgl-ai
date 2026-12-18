@@ -1,40 +1,40 @@
 {
   "type": "object",
-  "description": "evt.usage.spent: an account's allowance is spent. v2's allowance-spent and QuotaRefusal.",
+  "description": "evt.usage.spent: v2's QuotaRefusal (crates/proto/src/usage.rs), which v2 publishes as kind allowance-spent (Event::for_refusal). v2's ending {kind: allowance-spent} is left out: the kind says it.",
   "properties": {
-    "account": {
-      "type": "string",
-      "pattern": "^[a-z][a-z0-9-]{0,22}\\.[0-9a-f]{12}$",
-      "description": "An account: the runtime and v2's 12-hex fingerprint of its own account id."
+    "kind": {
+      "const": "quota_refusal",
+      "description": "v2 writes this tag always and does not require it on read."
     },
     "runtime": {
       "type": "string",
-      "pattern": "^[a-z][a-z0-9-]{0,22}$",
-      "description": "An agent runtime, such as claude or codex."
+      "enum": [
+        "claude",
+        "codex",
+        "agy",
+        "kimi"
+      ],
+      "description": "v2's Runtime."
     },
-    "scope": {
+    "profile": {
       "type": "string",
       "minLength": 1,
       "maxLength": 64
     },
-    "window": {
+    "account": {
       "type": "string",
-      "pattern": "^([0-9]+[hm]|week)$"
+      "pattern": "^[0-9a-f]{12}$",
+      "description": "v2's 12-hex fingerprint of the runtime's account id."
     },
-    "resets_at": {
+    "host": {
       "type": "string",
-      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-      "description": "When it resets, where known."
+      "minLength": 1,
+      "maxLength": 64
     },
     "seat": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-      "description": "v2's QuotaRefusal: the seat whose turn was refused."
-    },
-    "host": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-      "description": "A host label: v2's host rule."
+      "description": "A seat name: v2's seat rule."
     },
     "family": {
       "type": "string",
@@ -44,35 +44,21 @@
     "model": {
       "type": "string",
       "minLength": 1,
-      "maxLength": 64
+      "maxLength": 128
     },
     "at": {
       "type": "string",
       "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-      "description": "When the vendor refused."
-    },
-    "from": {
-      "type": "object",
-      "description": "The message that showed it spent.",
-      "properties": {
-        "place": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "A place in the hub's stream: a number that only rises."
-        },
-        "id": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{1,160}$",
-          "description": "A message id: v2's event id rule."
-        }
-      },
-      "required": [
-        "place"
-      ]
+      "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
     }
   },
   "required": [
+    "runtime",
     "account",
-    "runtime"
+    "host",
+    "seat",
+    "family",
+    "model",
+    "at"
   ]
 }

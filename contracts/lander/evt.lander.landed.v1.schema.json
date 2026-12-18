@@ -1,50 +1,25 @@
 {
   "type": "object",
-  "description": "evt.lander.landed: a change landed on main. Its id binds the repository, the pull request and the merge commit, as v2's merged event does.",
+  "description": "evt.lander.landed: v2's merged event, EventMerge with MergeFact (crates/proto/src/events.rs). v2's Event repo, pr, commit (the head that landed) and task are the envelope's about. The id is v2's: merged- and SHA-256 of repo, pr and merge commit.",
   "properties": {
-    "repo": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-      "description": "A repository name: v2's check_repo."
-    },
-    "pr": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "An issue or pull request number."
-    },
-    "head": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "The head that landed."
-    },
-    "merge_commit": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "v2's EventMerge merge_commit."
-    },
-    "resulting_main": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "v2's EventMerge resulting_main: main after the push."
-    },
-    "task": {
+    "merge": {
       "type": "object",
-      "description": "A task: its repository and issue.",
+      "description": "v2's EventMerge; both are nonzero commits.",
       "properties": {
-        "repo": {
+        "merge_commit": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-          "description": "A repository name: v2's check_repo."
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full 40-character commit."
         },
-        "issue": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "An issue or pull request number."
+        "resulting_main": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full 40-character commit."
         }
       },
       "required": [
-        "repo",
-        "issue"
+        "merge_commit",
+        "resulting_main"
       ]
     },
     "units": {
@@ -61,10 +36,9 @@
             "type": "array",
             "items": {
               "type": "string",
-              "pattern": "^[a-z0-9]+-[a-z0-9_]+$",
-              "description": "A platform, such as linux-x86_64 or macos-arm64."
+              "pattern": "^[a-z0-9_-]{1,32}$"
             },
-            "description": "The platforms of the unit's gate."
+            "description": "The platforms of its gate, as v2's verdicts name them."
           }
         },
         "required": [
@@ -72,20 +46,20 @@
           "platforms"
         ]
       },
-      "description": "Each unit the change touches, with the platforms of its gate."
+      "description": "Added (the card): each unit the change touches, with its gate's platforms."
     },
-    "by": {
+    "mark": {
       "type": "string",
       "enum": [
         "rules",
         "override",
         "owner"
       ],
-      "description": "rules: by the landing rules; override: by req.lander.override (merge); owner: a merge by the owner's own hand, recorded."
+      "description": "Added (the card): by the landing rules; by req.lander.override merge; or a merge by the owner's own hand, which the lander records from evt.forge.pr. Absent is rules."
     },
     "override": {
       "type": "object",
-      "description": "For by = override.",
+      "description": "Added (the card): for mark override.",
       "properties": {
         "request": {
           "type": "string",
@@ -95,8 +69,7 @@
         "by": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 64,
-          "description": "Who asked."
+          "maxLength": 64
         },
         "reason": {
           "type": "string",
@@ -108,51 +81,48 @@
           "type": "array",
           "items": {
             "type": "object",
+            "description": "v2's Line (crates/gh/src/land/check.rs).",
             "properties": {
+              "item": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9
+              },
               "name": {
                 "type": "string",
                 "enum": [
-                  "review",
+                  "pull request",
+                  "receipt",
+                  "sign-off",
+                  "findings",
                   "gate",
-                  "thread",
-                  "bar",
-                  "question",
-                  "one-unit",
-                  "open",
-                  "mergeable",
-                  "settings"
+                  "merges",
+                  "holds",
+                  "land ask",
+                  "batch"
                 ],
-                "description": "A landing prerequisite: the review the tier asks for; the gate on a platform; no blocking thread; the owner's bar; no question to the owner open on the change; one change, one unit; the pull request open at this head; git can merge the head onto main; the landing settings could be read."
+                "description": "v2's NAMES, items 1 to 9."
               },
-              "holds": {
-                "type": "boolean",
-                "description": "Whether it holds."
-              },
-              "platform": {
+              "status": {
                 "type": "string",
-                "pattern": "^[a-z0-9]+-[a-z0-9_]+$",
-                "description": "For gate: the platform."
+                "enum": [
+                  "holds",
+                  "missing",
+                  "fails"
+                ],
+                "description": "v2's Status."
               },
-              "build": {
+              "record": {
                 "type": "string",
-                "pattern": "^[A-Za-z0-9_-]{1,64}$",
-                "description": "A build id."
-              },
-              "run": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9_-]{1,64}$",
-                "description": "A test run id."
-              },
-              "detail": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 512,
-                "description": "What is missing or fails, or the builder's or the tester's reason."
+                "pattern": "^[ -~]{0,512}$",
+                "description": "v2's status_line: printable ASCII, at most 512."
               }
             },
             "required": [
+              "item",
               "name",
-              "holds"
+              "status",
+              "record"
             ]
           },
           "description": "Each prerequisite that did not hold."
@@ -167,12 +137,7 @@
     }
   },
   "required": [
-    "repo",
-    "pr",
-    "head",
-    "merge_commit",
-    "resulting_main",
-    "units",
-    "by"
+    "merge",
+    "units"
   ]
 }

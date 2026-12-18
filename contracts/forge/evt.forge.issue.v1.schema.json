@@ -1,79 +1,128 @@
 {
-  "type": "object",
-  "description": "evt.forge.issue: an issue on the forge changed.",
-  "properties": {
-    "repo": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-      "description": "A repository name: v2's check_repo."
-    },
-    "number": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "An issue or pull request number."
-    },
-    "action": {
-      "type": "string",
-      "enum": [
-        "opened",
-        "edited",
-        "closed",
-        "reopened",
-        "labelled"
-      ],
-      "description": "v2's Issue* forge facts."
-    },
-    "title": {
-      "type": "string",
-      "maxLength": 256,
-      "description": "The title."
-    },
-    "author": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
-      "description": "A forge account, as the forge names it."
-    },
-    "labels": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "minLength": 1,
-        "maxLength": 64,
-        "description": "A label's name."
-      },
-      "description": "For opened and labelled: every label after the change, sorted."
-    },
-    "revision": {
+  "description": "evt.forge.issue: v2's ForgeFact issue variants (crates/proto/src/events/forge.rs), internally tagged by `kind`. The envelope's about carries v2's Event repo, pr and commit: repo always; no pr.",
+  "oneOf": [
+    {
       "type": "object",
-      "description": "For edited.",
+      "description": "An issue was opened.",
       "properties": {
-        "updated_at": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 40,
-          "description": "The forge's own time of the change, RFC 3339."
+        "kind": {
+          "const": "issue-opened"
         },
-        "fingerprint": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$",
-          "description": "v2's Revision fingerprint: SHA-256 of the changed fields; edit text is hashed."
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The issue or pull request number."
         }
       },
       "required": [
-        "updated_at",
-        "fingerprint"
+        "kind",
+        "number"
       ]
     },
-    "closed_at": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 40,
-      "description": "For closed: the forge's time, RFC 3339."
+    {
+      "type": "object",
+      "description": "An issue was edited.",
+      "properties": {
+        "kind": {
+          "const": "issue-edited"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The issue or pull request number."
+        },
+        "revision": {
+          "type": "object",
+          "description": "v2's Revision (crates/proto/src/events/forge.rs).",
+          "properties": {
+            "updated_at": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+              "description": "The forge's own time, RFC 3339 in UTC with Z, as v2's events::forge::timestamp normalises it."
+            },
+            "fingerprint": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "SHA-256, hex, of the changed record's fields; edit text is hashed, never sent."
+            }
+          },
+          "required": [
+            "updated_at",
+            "fingerprint"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "number",
+        "revision"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "An issue was closed.",
+      "properties": {
+        "kind": {
+          "const": "issue-closed"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The issue or pull request number."
+        },
+        "closed_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "The forge's own time, RFC 3339 in UTC with Z, as v2's events::forge::timestamp normalises it."
+        }
+      },
+      "required": [
+        "kind",
+        "number",
+        "closed_at"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "An issue's labels changed.",
+      "properties": {
+        "kind": {
+          "const": "issue-labelled"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The issue or pull request number."
+        },
+        "updated_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "The forge's own time, RFC 3339 in UTC with Z, as v2's events::forge::timestamp normalises it."
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "The forge's label ids after the change, ascending (v2)."
+        },
+        "names": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "description": "Added (the card: the risk tier is read from the labels): the same labels by name, in the order of `labels`."
+        }
+      },
+      "required": [
+        "kind",
+        "number",
+        "updated_at",
+        "labels"
+      ]
     }
-  },
-  "required": [
-    "repo",
-    "number",
-    "action"
   ]
 }

@@ -1,34 +1,24 @@
 {
   "type": "object",
-  "description": "doc.usage.seat.<seat>: a seat's record.",
+  "description": "doc.usage.seat.<seat>: a seat's record. v2 has only the inputs (TurnRecord); nothing sums by seat.",
   "properties": {
     "seat": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
       "description": "A seat name: v2's seat rule."
     },
-    "runtime": {
-      "type": "string",
-      "pattern": "^[a-z][a-z0-9-]{0,22}$",
-      "description": "An agent runtime, such as claude or codex."
-    },
-    "account": {
-      "type": "string",
-      "pattern": "^[a-z][a-z0-9-]{0,22}\\.[0-9a-f]{12}$",
-      "description": "An account: the runtime and v2's 12-hex fingerprint of its own account id."
-    },
     "turns": {
       "type": "integer",
-      "minimum": 0
-    },
-    "failures": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "spent": {
-      "type": "integer",
       "minimum": 0,
-      "description": "Turns refused because the allowance was spent."
+      "description": "Turns counted."
+    },
+    "outcomes": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "description": "Turns by v2's TurnRecord outcome."
     },
     "input_tokens": {
       "type": "integer",
@@ -38,26 +28,99 @@
       "type": "integer",
       "minimum": 0
     },
-    "last_turn": {
+    "last": {
       "type": "object",
+      "description": "The seat's last turn.",
       "properties": {
-        "ended": {
+        "turn": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+          "description": "v2's TurnRecord id."
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "controller",
+            "architect",
+            "triage",
+            "implementor",
+            "reviewer"
+          ],
+          "description": "A role: v2's roles."
+        },
+        "runtime": {
+          "type": "string",
+          "enum": [
+            "claude",
+            "codex",
+            "agy",
+            "kimi"
+          ],
+          "description": "v2's Runtime."
+        },
+        "family": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,22}$",
+          "description": "A model family: v2's family rule."
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "account": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{12}$",
+          "description": "v2's 12-hex fingerprint of the runtime's account id."
+        },
+        "provider": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,22}$",
+          "description": "A model family: v2's family rule."
+        },
+        "started_at": {
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
           "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
         },
-        "ending": {
+        "ended_at": {
           "type": "string",
-          "enum": [
-            "ended",
-            "failed",
-            "spent"
-          ]
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "pattern": "^[a-z][a-z-]{0,31}$",
+          "description": "v2's TurnRecord outcome: running, clean, quota, failed, stopped, shutdown, blocked, busy, prep-failed, cannot-start."
+        },
+        "input_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
         }
       },
       "required": [
-        "ended",
-        "ending"
+        "turn",
+        "seat",
+        "outcome"
       ]
     },
     "folded": {

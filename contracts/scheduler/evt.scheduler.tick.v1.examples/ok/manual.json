@@ -1,16 +1,16 @@
 {
   "env": {
-    "id": "tick-nightly-g1-77",
+    "id": "tick-precheck-harvest-1765000000-g1-3",
     "kind": "evt.scheduler.tick",
     "v": 1,
     "time": "20261218T170000Z",
     "sender": "scheduler"
   },
   "body": {
-    "schedule": "nightly",
-    "seq": 77,
+    "schedule": "precheck-harvest",
+    "seq": 3,
     "due": "20261218T171000Z",
-    "not_after": "20261218T181000Z",
+    "not_after": "20261218T171200Z",
     "manual": true
   }
 }

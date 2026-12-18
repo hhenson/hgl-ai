@@ -8,13 +8,13 @@
   },
   "body": {
     "revision": 42,
-    "cause": "set",
     "keys": [
-      "caps.hgl-ai"
+      "caps.impl-1.implementor"
     ],
-    "request": "rs-20261218-001",
-    "reason": "two more v3 seats",
-    "by": "owner",
-    "thread": "q-48e3329e"
+    "stamp": "20261218T170000Z",
+    "reason": "impl-1 takes complex work",
+    "line": "20261218T170000Z rules set caps.impl-1.implementor (revision 42): impl-1 takes complex work",
+    "request": "rs-20261218-002",
+    "by": "seat-ctl"
   }
 }

@@ -1,20 +1,25 @@
 {
   "env": {
-    "id": "forge-issue-hgl-ai-2385-labelled-1",
+    "id": "issue-5d1c0a9e8b7f6a5d4c3b2a19",
     "kind": "evt.forge.issue",
     "v": 1,
     "time": "20261218T170000Z",
     "sender": "forge",
     "about": {
-      "repo": "hgl-ai",
-      "issue": 2385
+      "repo": "hgl-ai"
     }
   },
   "body": {
-    "repo": "hgl-ai",
+    "kind": "issue-labelled",
     "number": 2385,
-    "action": "labelled",
+    "updated_at": "2026-12-18T16:30:00Z",
     "labels": [
+      11,
+      14,
+      27,
+      31
+    ],
+    "names": [
       "complexity:complex",
       "ready",
       "risk:ordinary",

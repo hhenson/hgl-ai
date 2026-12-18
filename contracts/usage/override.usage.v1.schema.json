@@ -1,18 +1,28 @@
 {
   "type": "object",
-  "description": "override.usage: the body of req.usage.override for the ways on usage's card. skip and unskip are every service's, in common's override.v1.",
+  "description": "override.usage: the body of req.usage.override for the way on usage's card. skip and unskip are every service's, in common's override.v1.",
   "properties": {
     "way": {
       "const": "rewrite",
-      "description": "rewrite ACCOUNT (rewrite a record): what is left and the reset time are set as the operator gives them, marked as the operator's."
+      "description": "rewrite ACCOUNT (rewrite a record): what is left and the reset time are set as the operator gives them, marked as the operator's. v2 can only forget a record (usage_forget) or label an account (usage_label), which stay usage's own commands."
     },
     "item": {
       "type": "object",
       "properties": {
+        "runtime": {
+          "type": "string",
+          "enum": [
+            "claude",
+            "codex",
+            "agy",
+            "kimi"
+          ],
+          "description": "v2's Runtime."
+        },
         "account": {
           "type": "string",
-          "pattern": "^[a-z][a-z0-9-]{0,22}\\.[0-9a-f]{12}$",
-          "description": "An account: the runtime and v2's 12-hex fingerprint of its own account id."
+          "pattern": "^[0-9a-f]{12}$",
+          "description": "v2's 12-hex fingerprint of the runtime's account id."
         },
         "buckets": {
           "type": "array",
@@ -26,7 +36,8 @@
               },
               "window": {
                 "type": "string",
-                "pattern": "^([0-9]+[hm]|week)$"
+                "pattern": "^([0-9]+[hm]|week)$",
+                "description": "v2's window: 5h, week, or <minutes>m."
               },
               "used_pct": {
                 "type": "number",
@@ -46,10 +57,11 @@
               "resets_at"
             ]
           },
-          "description": "The figures, each with its reset time, until which they hold."
+          "description": "v2's UsageBucket, each with its reset time, until which it holds."
         }
       },
       "required": [
+        "runtime",
         "account",
         "buckets"
       ]

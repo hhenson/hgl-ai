@@ -1,6 +1,6 @@
 {
   "type": "object",
-  "description": "doc.state.unit.<unit>: a unit's overrides and what it has set aside.",
+  "description": "doc.state.unit.<unit>: a unit's overrides and what it has set aside. No v2 source (new by the ruling of 2026-12-18).",
   "properties": {
     "unit": {
       "type": "string",
@@ -19,8 +19,7 @@
           },
           "way": {
             "type": "string",
-            "pattern": "^[a-z][a-z0-9-]{0,31}$",
-            "description": "The way."
+            "pattern": "^[a-z][a-z0-9-]{0,31}$"
           },
           "item": {
             "type": "string",
@@ -38,8 +37,7 @@
           "by": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 64,
-            "description": "Who asked."
+            "maxLength": 64
           },
           "reason": {
             "type": "string",
@@ -50,7 +48,7 @@
           "place": {
             "type": "integer",
             "minimum": 1,
-            "description": "The place of the override's record, evt.<unit>.override."
+            "description": "The place of the override's record."
           },
           "time": {
             "type": "string",
@@ -65,7 +63,7 @@
           "place"
         ]
       },
-      "description": "The unit's overrides, as their records say, oldest first."
+      "description": "The unit's overrides, oldest first."
     },
     "aside": {
       "type": "array",
@@ -79,8 +77,7 @@
           },
           "kind": {
             "type": "string",
-            "pattern": "^(evt|req|note)\\.[a-z0-9_.-]+$",
-            "description": "Its kind."
+            "pattern": "^(evt|req|note)\\.[a-z0-9_.-]+$"
           },
           "place": {
             "type": "integer",
@@ -98,7 +95,7 @@
           "since"
         ]
       },
-      "description": "What the unit has set aside: from the record of a skip until the record of an unskip that was done."
+      "description": "What the unit has set aside, from its skip until an unskip that was done."
     },
     "folded": {
       "type": "object",

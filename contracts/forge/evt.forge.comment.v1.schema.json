@@ -1,66 +1,96 @@
 {
-  "type": "object",
-  "description": "evt.forge.comment: a comment on an issue or a pull request changed.",
-  "properties": {
-    "repo": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-      "description": "A repository name: v2's check_repo."
-    },
-    "number": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "An issue or pull request number."
-    },
-    "comment": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "The comment's id on the forge."
-    },
-    "action": {
-      "type": "string",
-      "enum": [
-        "created",
-        "edited",
-        "deleted"
-      ],
-      "description": "v2's Comment* facts."
-    },
-    "author": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
-      "description": "A forge account, as the forge names it."
-    },
-    "owner": {
-      "type": "boolean",
-      "description": "Whether the owner wrote it."
-    },
-    "revision": {
+  "description": "evt.forge.comment: v2's ForgeFact comment variants, internally tagged by `kind`. The envelope's about carries v2's Event repo, pr and commit: repo always; pr, where present, equals number.",
+  "oneOf": [
+    {
       "type": "object",
-      "description": "For edited.",
+      "description": "A comment was posted.",
       "properties": {
-        "updated_at": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 40,
-          "description": "The forge's own time of the change, RFC 3339."
+        "kind": {
+          "const": "comment-created"
         },
-        "fingerprint": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$",
-          "description": "v2's Revision fingerprint: SHA-256 of the changed fields; edit text is hashed."
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The issue or pull request number."
+        },
+        "comment": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The comment's id."
         }
       },
       "required": [
-        "updated_at",
-        "fingerprint"
+        "kind",
+        "number",
+        "comment"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "A comment was edited.",
+      "properties": {
+        "kind": {
+          "const": "comment-edited"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The issue or pull request number."
+        },
+        "comment": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "revision": {
+          "type": "object",
+          "description": "v2's Revision (crates/proto/src/events/forge.rs).",
+          "properties": {
+            "updated_at": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+              "description": "The forge's own time, RFC 3339 in UTC with Z, as v2's events::forge::timestamp normalises it."
+            },
+            "fingerprint": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "SHA-256, hex, of the changed record's fields; edit text is hashed, never sent."
+            }
+          },
+          "required": [
+            "updated_at",
+            "fingerprint"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "number",
+        "comment",
+        "revision"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "A comment was deleted.",
+      "properties": {
+        "kind": {
+          "const": "comment-deleted"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The issue or pull request number."
+        },
+        "comment": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "kind",
+        "number",
+        "comment"
       ]
     }
-  },
-  "required": [
-    "repo",
-    "number",
-    "comment",
-    "action"
   ]
 }

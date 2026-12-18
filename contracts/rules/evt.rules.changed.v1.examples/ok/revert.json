@@ -8,13 +8,13 @@
   },
   "body": {
     "revision": 44,
-    "cause": "revert",
     "keys": [
-      "caps.hgl-ai"
+      "fleet"
     ],
-    "request": "rs-20261218-004",
-    "reverted_to": 40,
+    "stamp": "20261218T181000Z",
     "reason": "undo the cap change",
-    "by": "owner"
+    "request": "rs-20261218-005",
+    "by": "owner",
+    "reverted_to": 40
   }
 }

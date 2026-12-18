@@ -1,12 +1,12 @@
 {
   "env": {
-    "id": "rs-20261218-004",
+    "id": "rs-20261218-005",
     "kind": "req.rules.set",
     "v": 1,
     "time": "20261218T170000Z",
     "sender": "operator",
     "until": "20261218T170500Z",
-    "reply": "_INBOX.operator.rs-20261218-004"
+    "reply": "_INBOX.operator.rs-20261218-005"
   },
   "body": {
     "revert": 40,

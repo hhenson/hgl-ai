@@ -1,6 +1,6 @@
 {
   "type": "object",
-  "description": "doc.lander.queue.<repo>: the lander's queue for one repository.",
+  "description": "doc.lander.queue.<repo>: the lander's queue. v2 has no document: the queue is folded from the notes stream (crates/gh/src/land/queue.rs fold, PendingLandAsk). stream, seq and body are left out: a v3 ask is a request, named by its id, with no note body. age_seconds and overdue are the command's, worked out when it is read.",
   "properties": {
     "repo": {
       "type": "string",
@@ -12,6 +12,11 @@
       "items": {
         "type": "object",
         "properties": {
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+            "description": "A repository name: v2's check_repo."
+          },
           "pr": {
             "type": "integer",
             "minimum": 1,
@@ -20,55 +25,37 @@
           "head": {
             "type": "string",
             "pattern": "^[0-9a-f]{40}$",
-            "description": "The head the ask was made for."
+            "description": "A full 40-character commit."
           },
-          "revision": {
-            "type": "integer",
-            "minimum": 1,
-            "description": "The entry's own revision: it rises at each change of the entry. drop names it."
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "waiting",
-              "gating",
-              "under-way"
-            ]
-          },
-          "request": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_-]{1,160}$",
-            "description": "The req.lander.land, or the override, that made the ask."
-          },
-          "by": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 64,
-            "description": "Who asked."
-          },
-          "since": {
+          "asked_at": {
             "type": "string",
             "pattern": "^[0-9]{8}T[0-9]{6}Z$",
             "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
           },
-          "override": {
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Added (the card: drop names the revision of its entry): rises at each change of the entry."
+          },
+          "request": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "Added: the req.lander.land or override that made the ask (v2 names it by notes stream and seq)."
+          },
+          "under_way": {
             "type": "boolean",
-            "description": "An override's merge: it goes ahead of the asks that wait for evidence."
+            "description": "Added (the card): the landing is under way."
           }
         },
         "required": [
+          "repo",
           "pr",
           "head",
-          "revision",
-          "state"
+          "asked_at",
+          "revision"
         ]
       },
-      "description": "The asks in the order the lander takes them."
-    },
-    "mark": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "The lander's mark, as it last moved it."
+      "description": "v2's PendingLandAsk entries, sorted by (asked_at, repo, pr) as fold sorts them."
     }
   },
   "required": [
