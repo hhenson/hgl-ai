@@ -50,10 +50,17 @@ fn hub_bootstrap_plans_applies_once_and_names_a_failed_step() {
     assert!(cfg.github.repos.iter().any(|r| r == "hgl-ai"));
     let gate = &cfg.github.gate["hgl-ai"];
     assert!(!gate.lander_serves && !gate.train && !gate.coordinator_lands);
+    // The lander serves only Forgejo: hgl-ai resolves to the Forgejo profile, not
+    // the legacy GitHub route its preflight refuses, and the install targets it.
+    let repo = cfg.resolve_forge_repo("hgl-ai").expect("hgl-ai resolves");
+    assert_eq!(repo.provider, hgl_ai_config::ForgeProvider::Forgejo);
+    assert!(!repo.legacy_github && repo.profile_id == "work");
     let forge = cfg
         .resolve_forge_install()
         .expect("forge_install resolves")
         .expect("forge_install is present");
+    assert_eq!(forge.profile.as_deref(), Some("work"));
+    assert_eq!(forge.repos, ["hgl-ai"]);
     let credential = forge.credential.expect("the lander's Forge credential");
     assert_eq!(credential.role, hgl_ai_config::ForgeRole::Lander);
     assert!(credential.file.ends_with("/.config/forge.token"));

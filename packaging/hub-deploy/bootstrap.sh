@@ -109,10 +109,12 @@ record() {
 }
 
 # Keep a file this script replaces, once, under its path with / as _.
+saved_copy() { printf '%s/saved/%s\n' "$state" "$(printf '%s' "${1#"$prefix"}" | /usr/bin/tr / _)"; }
+
 keep() {
     ensure_state
     [ -d "$state/saved" ] || /usr/bin/mkdir -m 0700 "$state/saved"
-    saved=$state/saved/$(printf '%s' "${1#"$prefix"}" | /usr/bin/tr / _)
+    saved=$(saved_copy "$1")
     if [ -f "$1" ] && [ ! -e "$saved" ]; then
         /usr/bin/cp -p "$1" "$saved"
         say "  saved: $1"
@@ -176,14 +178,19 @@ plain() {
 # (packaging/hub-deploy/common.sh) accepts them; the other rows are this script's.
 read_profile() {
     deploy_rows= operator= controller= token= mirror_host= admin_cred= server= server_config=
-    forge_product= forge_version= forge_binary= forge_profile= forge_url= forge_key= forge_user=
-    mirror_url= off_host_dir=
+    forge_product= forge_version= forge_binary= forge_profile= forge_key= forge_user=
+    mirror_url= off_host_dir= deploy_user= deploy_home= deploy_stage=
     while read -r key value arg extra || [ -n "$key" ]; do
         case $key in
             ''|'#'*) continue ;;
             deploy_user|home|stage|service|train|file)
                 deploy_rows="$deploy_rows$key $value${arg:+ $arg}${extra:+ $extra}
 "
+                case $key in
+                    deploy_user) deploy_user=$value ;;
+                    home) deploy_home=$value ;;
+                    stage) deploy_stage=$value ;;
+                esac
                 continue ;;
         esac
         case $key in
@@ -218,11 +225,6 @@ read_profile() {
             forge_profile)
                 case $value in ''|[.-]*|*[!a-zA-Z0-9._-]*) die 'invalid forge_profile' ;; esac
                 forge_profile=$value ;;
-            forge_url)
-                case ${value%%:*} in http|https) ;; *) die 'invalid forge_url' ;; esac
-                case ${value#*:} in //?*) ;; *) die 'invalid forge_url' ;; esac
-                case $value in *@*|*[!a-zA-Z0-9:/._-]*) die 'invalid forge_url' ;; esac
-                forge_url=$value ;;
             forge_attestation_key)
                 case $value in U*) ;; *) die 'invalid forge_attestation_key' ;; esac
                 case $value in *[!A-Z0-9]*) die 'invalid forge_attestation_key' ;; esac
@@ -241,10 +243,7 @@ read_profile() {
     done < "$1"
     [ -n "$operator" ] && [ -n "$controller" ] && [ -n "$token" ] && [ -n "$mirror_host" ] &&
         [ -n "$server" ] && [ -n "$admin_cred" ] && [ -n "$forge_product" ] && [ -n "$forge_key" ] &&
-        [ -n "$forge_user" ] && [ -n "$mirror_url" ] || die 'incomplete profile'
-    if [ -n "$forge_profile" ] && [ -n "$forge_url" ] || [ -z "$forge_profile$forge_url" ]; then
-        die 'give exactly one of forge_profile and forge_url'
-    fi
+        [ -n "$forge_user" ] && [ -n "$mirror_url" ] && [ -n "$forge_profile" ] || die 'incomplete profile'
     # The deploy installer's own parser, on the rows deploy.conf will hold.
     printf '%s' "$deploy_rows" | (
         . "$deploy_common"
@@ -260,11 +259,8 @@ read_profile() {
 render_tables() {
     printf '[forge_install]\nproduct = "%s"\nlts_line = "%s"\nversion = "%s"\n' \
         "$forge_product" "${forge_version%%.*}" "$forge_version"
-    if [ -n "$forge_profile" ]; then
-        printf 'profile = "%s"\n' "$forge_profile"
-    else
-        printf 'url = "%s"\n' "$forge_url"
-    fi
+    # The lander serves only a Forgejo profile of [forge] (its preflight refuses others).
+    printf 'profile = "%s"\n' "$forge_profile"
     printf 'binary = "%s"\nattestation_key = "%s"\n\n' "$forge_binary" "$forge_key"
     printf '[forge_install.credential]\nuser = "%s"\nrole = "lander"\nfile = "%s"\n\n' "$forge_user" "$token"
     printf '[forge_install.backup]\nmirror_url = "%s"\noff_host_dir = "%s"\n' "$mirror_url" "$off_host_dir"
@@ -363,6 +359,11 @@ step_policies() {
     install_policy hgl-ai-units units_policy
 }
 
+# The marked tables in landing.toml are the profile's, as rendered.
+tables_installed() {
+    [ "$(/usr/bin/sed -n "/^$begin\$/,/^$end\$/p" "$landing" | /usr/bin/sed '1d;$d')" = "$(render_tables)" ]
+}
+
 # Append the tables to landing.toml once the lander's own check accepts the result.
 add_tables() {
     ensure_state
@@ -396,8 +397,7 @@ step_lander() {
     protected "$landing" f
     tables=$(render_tables)
     if /usr/bin/grep -qxF "$begin" "$landing"; then
-        [ "$(/usr/bin/sed -n "/^$begin\$/,/^$end\$/p" "$landing" | /usr/bin/sed '1d;$d')" = "$tables" ] ||
-            die "the bootstrap tables in $landing differ from the profile's; reconcile by hand"
+        tables_installed || die "the bootstrap tables in $landing differ from the profile's; reconcile by hand"
         same "$landing tables"
     elif /usr/bin/grep -q '^[[:space:]]*\[[[:space:]]*forge_install' "$landing"; then
         die "$landing already has [forge_install] tables; reconcile by hand"
@@ -484,17 +484,29 @@ step_lander() {
 
 # 4. Grants reload and stream provisioning, as the server account. Done once
 # for each registry, binary and server configuration; a later run skips it.
+# The registry is read under its lock, shared (writers hold it exclusively from
+# their load until the hub serves the result), so the hash is of a registry the
+# hub serves. The lock file is opened, never created: plan writes nothing.
 grants_inputs() {
-    for input in "$prefix$data/hub-users.toml" "$hgl" "$prefix$server_config"; do
+    data=$(as_user "$server" env HGL_AI_CONFIG="$server_config" "$hgl" config path data-dir)
+    absolute "$data"
+    as_user "$server" /bin/sh -c \
+        'if [ -e "$1" ]; then exec 9< "$1"; /usr/bin/flock -s 9; fi
+         if [ -f "$2" ]; then /usr/bin/sha256sum < "$2"; else echo absent; fi' \
+        sh "$prefix$data/hub-users.lock" "$prefix$data/hub-users.toml"
+    for input in "$hgl" "$prefix$server_config"; do
         if [ -f "$input" ]; then /usr/bin/sha256sum < "$input"; else echo absent; fi
     done
+}
+
+# Provisioning evidence: init succeeded after the reload, for the inputs as they are now.
+grants_done() {
+    [ -f "$state/grants.done" ] && [ "$(/usr/bin/cat "$state/grants.done")" = "$(grants_inputs)" ]
 }
 
 step_grants() {
     step=grants
     say "4. grants reload and streams"
-    data=$(as_user "$server" env HGL_AI_CONFIG="$server_config" "$hgl" config path data-dir)
-    absolute "$data"
     inputs=$(grants_inputs)
     if [ -f "$state/grants.done" ] && [ "$(/usr/bin/cat "$state/grants.done")" = "$inputs" ]; then
         same "hub grants and streams (done for this registry, binary and configuration)"
@@ -503,29 +515,72 @@ step_grants() {
     change "server user apply and init as $server" || return 0
     as_user "$server" env HGL_AI_CONFIG="$server_config" "$hgl" server user apply
     as_user "$server" env HGL_AI_CONFIG="$server_config" HGL_AI_HUB_CREDENTIAL="$admin_cred" "$hgl" init
-    ensure_state
-    printf '%s\n' "$inputs" > "$state/grants.done"
+    record "applied hub grants and init"
+    # Apply may itself rewrite the registry (finishing pending removals): the
+    # marker holds what the hub serves now, not what it read.
+    grants_inputs > "$state/grants.done"
 }
 
 # 5. The deploy account, helper, sudoers and disabled unit (hgl-ai#2159).
+# What the deploy installer writes: files, then directories.
+deploy_paths() {
+    printf '%s\n' "$etc/deploy.conf" "$prefix/usr/local/libexec/hgl-ai-deploy-common.sh" \
+        "$prefix/usr/local/sbin/hgl-ai-deploy" "$units/$deploy_unit" "$sudoers_d/hgl-ai-deploy" \
+        "$prefix/var/lib/hgl-ai-deploy" "$prefix$deploy_home" "$prefix$deploy_stage"
+}
+
+deploy_conf_installed() {
+    [ -f "$etc/deploy.conf" ] && printf '%s' "$deploy_rows" | /usr/bin/cmp -s - "$etc/deploy.conf"
+}
+
+# Before the installer runs: which of its paths and its account exist; files kept.
+deploy_before() {
+    deploy_existed=
+    for path in $(deploy_paths); do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            deploy_existed="$deploy_existed $path "
+            [ -d "$path" ] || keep "$path"
+        fi
+    done
+    deploy_account=
+    if /usr/bin/id "$deploy_user" > /dev/null 2>&1; then deploy_account=1; fi
+}
+
+# After it ran, or stopped: each path it made or changed, one line each.
+deploy_records() {
+    for path in $(deploy_paths); do
+        case $deploy_existed in
+            *" $path "*)
+                if [ -f "$path" ] && ! /usr/bin/cmp -s "$path" "$(saved_copy "$path")"; then
+                    record "replaced ${path#"$prefix"}"
+                fi ;;
+            *)
+                if [ -e "$path" ] || [ -L "$path" ]; then record "created ${path#"$prefix"}"; fi ;;
+        esac
+    done
+    if [ -z "$deploy_account" ] && /usr/bin/id "$deploy_user" > /dev/null 2>&1; then
+        record "created account $deploy_user"
+    fi
+}
+
 step_deploy() {
     step=deploy
     say "5. deploy account and helper (unit disabled)"
-    if [ -f "$etc/deploy.conf" ] && printf '%s' "$deploy_rows" | /usr/bin/cmp -s - "$etc/deploy.conf" &&
-        "$deploy_installer" verify > /dev/null 2>&1; then
+    # The installer refuses a different deploy.conf; so does this, before anything runs.
+    if [ -e "$etc/deploy.conf" ] && ! deploy_conf_installed; then
+        die "a different $etc/deploy.conf is installed; reconcile by hand"
+    fi
+    if deploy_conf_installed && "$deploy_installer" verify > /dev/null 2>&1; then
         same "deploy installation (verified)"
         return
     fi
     change "deploy installation" || return 0
     ensure_state
     printf '%s' "$deploy_rows" > "$state/deploy.conf"
-    # The hand-made helper and its sudoers fragment, kept for the way back.
-    for old in "$prefix/usr/local/sbin/hgl-ai-deploy" "$sudoers_d/hgl-ai-deploy"; do
-        /usr/bin/cmp -s "$old" "$here/hgl-ai-deploy" 2>/dev/null || keep "$old"
-    done
-    record "deploy installation"
-    "$deploy_installer" install "$state/deploy.conf"
-    "$deploy_installer" configure
+    deploy_before
+    "$deploy_installer" install "$state/deploy.conf" || { deploy_records; die 'deploy install failed'; }
+    "$deploy_installer" configure || { deploy_records; die 'deploy configure failed'; }
+    deploy_records
     "$deploy_installer" verify
 }
 
@@ -539,6 +594,15 @@ step_checks() {
     say "6. checks"
     check_paths
     protected "$profile" f
+    protected "$landing" f
+    rc=0; tables_installed || rc=1
+    check "$rc" "landing.toml has the profile's tables"
+    rc=0; deploy_conf_installed || rc=1
+    check "$rc" "deploy.conf holds the profile's deploy rows"
+    rc=0; [ ! -e "$state/reload-pending" ] || rc=1
+    check "$rc" "no systemd reload owed"
+    rc=0; grants_done || rc=1
+    check "$rc" "hub grants and streams provisioned for the current registry, binary and configuration"
     rc=0; printf '%s\n' "$(review_policy)" | /usr/bin/cmp -s - "$sudoers_d/hgl-ai-review-recipe" || rc=1
     check "$rc" "review-recipe sudoers as rendered"
     rc=0; printf '%s\n' "$(units_policy)" | /usr/bin/cmp -s - "$sudoers_d/hgl-ai-units" || rc=1
@@ -547,6 +611,13 @@ step_checks() {
     rc=0; "$sudo" -n -l -U "$controller" -u "$lander" "$helper" --review-recipe "$first" 1 \
         0000000000000000000000000000000000000000 "$controller" > /dev/null 2>&1 || rc=1
     check "$rc" "$controller may stage review recipes as $lander"
+    # The controller itself, without a password: the helper refuses the probe's
+    # seat name at its argument check (status 2) before it reads anything, while
+    # sudo exits 1 where it would ask for a password or refuse.
+    rc=0; as_user "$controller" "$sudo" -n -u "$lander" "$helper" --review-recipe "$first" 1 \
+        0000000000000000000000000000000000000000 bootstrap.check > /dev/null 2>&1 || rc=$?
+    [ "$rc" = 2 ] && rc=0 || rc=1
+    check "$rc" "$controller runs the staging helper as $lander without a password"
     rc=0; "$deploy_installer" verify > /dev/null 2>&1 || rc=1
     check "$rc" "deploy installation"
     enabled=$("$systemctl" is-enabled hgl-ai-lander.service 2>/dev/null || true)
@@ -585,8 +656,9 @@ summary() {
     say "  hgl-ai --config /etc/hgl-ai/landing.toml doctor --landing-released hgl-ai"
     say "Only then set the one switch in /etc/hgl-ai/landing.toml (root):"
     say "  [github.gate.hgl-ai] lander_serves = true   (train and coordinator_lands false)"
-    say "with the same gate in the coordinator's and controller's configurations, and"
-    say "start the unit."
+    say "with the same gate in the coordinator's and controller's configurations. Start"
+    say "the unit only after, in \"Lander service\", doctor --landing protection as the"
+    say "Forge administrator and doctor --landing preflight as the lander both pass."
 }
 
 [ "$(/usr/bin/id -u)" = 0 ] || die 'run as root'

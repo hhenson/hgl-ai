@@ -30,7 +30,10 @@ case "$*" in
     printf '[Unit]\nDescription=fixture lander\n\n[Service]\nUser=%s\n' "$(id -nu 5)" ;;
 "config check "*) [ -r "$3" ] ;;
 "config path data-dir") echo /srvdata ;;
-"server user apply") echo applied >> ./srvdata/nats.conf ;;
+# Applying finishes pending removals, which rewrites the registry.
+"server user apply")
+    echo applied >> ./srvdata/nats.conf
+    if [ -e ./srvdata/revoking ]; then echo '# removals finished' >> ./srvdata/hub-users.toml; rm ./srvdata/revoking; fi ;;
 init) echo 'provisioned (idempotent)' ;;
 # Before the switch only the candidate check can pass (no served repository).
 "--config /etc/hgl-ai/landing.toml doctor --landing preflight --landing-candidate hgl-ai") exit 0 ;;
@@ -51,9 +54,16 @@ cat > fake/visudo <<'EOF'
 #!/bin/sh
 [ "$1" = -cf ] && grep -q ' ALL=' "$2"
 EOF
-# Root asks whether the controller may run the exact staging command as the lander.
+# Root asks whether the controller may run the exact staging command as the
+# lander; the controller runs the helper, which refuses the probe's seat (2),
+# unless a later rule asks it for a password.
 cat > fake/sudo <<'EOF'
 #!/bin/sh
+if [ "$#" = 9 ] && [ "$1 $2 $5 $9" = "-n -u --review-recipe bootstrap.check" ]; then
+    [ "$(id -u)" = 3 ] || exit 9
+    if [ -e ./sudo-asks-password ]; then echo 'sudo: a password is required' >&2; exit 1; fi
+    exit 2
+fi
 [ "$#" = 12 ] && [ "$1 $2 $3 $5 $8" = "-n -l -U -u --review-recipe" ] || exit 9
 grep -qxF "$4 ALL=($6) NOPASSWD: NOSETENV: $7 $8 *" ./etc/sudoers.d/hgl-ai-review-recipe
 EOF
@@ -69,8 +79,8 @@ cat > fake/install.sh <<'EOF'
 #!/bin/sh
 echo "deploy $1" >> ./log
 case $1 in
-install) cp "$2" ./etc/hgl-ai/deploy.conf ;;
-configure) : > ./var/lib/fake-deploy-configured ;;
+install) cp "$2" ./etc/hgl-ai/deploy.conf; echo 'installed helper' > ./usr/local/sbin/hgl-ai-deploy ;;
+configure) : > ./var/lib/fake-deploy-configured; echo '[Unit]' > ./etc/systemd/system/hgl-ai-deploy.service ;;
 verify) [ -e ./var/lib/fake-deploy-configured ] ;;
 esac
 EOF
@@ -104,6 +114,16 @@ repos = ["hgl-ai"]
 lander_serves = false
 train = false
 coordinator_lands = false
+
+[forge]
+default_profile = "work"
+
+[forge.profiles.work]
+provider = "forgejo"
+owner = "$name"
+web_base = "https://forge.test"
+api_base = "https://forge.test/api/v1"
+clone_url = "https://forge.test/{owner}/{repo}.git"
 EOF
 chown "root:$(id -gn "$lander")" etc/hgl-ai/landing.toml
 chmod 0640 etc/hgl-ai/landing.toml
@@ -116,7 +136,10 @@ chmod 0440 etc/sudoers.d/hgl-ai-units
 cp etc/sudoers.d/hgl-ai-units units-before
 echo 'mirror.test ssh-ed25519 fixture-host-key' > root/.ssh/known_hosts
 echo '# fixture nats.conf' > srvdata/nats.conf
-chown "$server" srvdata/nats.conf
+echo '# fixture hub users, one removal pending' > srvdata/hub-users.toml
+: > srvdata/hub-users.lock
+: > srvdata/revoking
+chown "$server" srvdata/nats.conf srvdata/hub-users.toml srvdata/hub-users.lock srvdata/revoking
 token=${lander_home#.}/.config/forge.token
 cat > profile <<EOF
 deploy_user $(id -nu 1)
@@ -131,7 +154,7 @@ lander_token $token
 mirror_host mirror.test
 admin_credential /srv/admin.cred
 forge forgejo 11.0.6 /usr/local/bin/forgejo
-forge_url https://forge.test
+forge_profile work
 forge_attestation_key UFIXTURE
 lander_forge_user fixture-lander
 backup git@mirror.test:hgl/{repo}.git backup@mirror.test:/srv/backup
@@ -151,6 +174,8 @@ grep -v '^stage ' profile > profile-no-stage
 refused profile-no-stage 'refused by the deploy parser'
 grep -v '^admin_credential ' profile > profile-no-admin
 refused profile-no-admin 'incomplete profile'
+grep -v '^forge_profile ' profile > profile-no-forge-profile
+refused profile-no-forge-profile 'incomplete profile'
 
 # 1. plan changes nothing and lists every step.
 ./bootstrap plan "$PWD/profile" > out 2>&1 || { cat out; fail 'plan failed'; }
@@ -171,6 +196,7 @@ done
     cmp etc/sudoers.d/hgl-ai-units units-before || fail 'plan wrote units or sudoers'
 cmp etc/hgl-ai/landing.toml before.toml || fail 'plan changed landing.toml'
 ! grep -q 'server user apply\|hgl-ai init\|deploy install\|daemon-reload' log || fail 'plan ran a change'
+[ -e srvdata/revoking ] || fail 'plan changed the registry'
 
 # 2. Without the token and with no terminal, the lander step stops the run.
 if setsid -w ./bootstrap apply "$PWD/profile" > out 2>&1; then cat out; fail 'apply without a token passed'; fi
@@ -212,19 +238,26 @@ grep -qx "User=$lander" etc/systemd/system/hgl-ai-lander.service || fail 'lander
     fail 'lander mirror key'
 grep -qF 'mirror.test ssh-ed25519 fixture-host-key' "$lander_home/.ssh/known_hosts" || fail 'known_hosts'
 grep -qx 'hgl-ai server user apply' log && grep -qx 'hgl-ai init' log || fail 'grants and init'
+grep -qx '# removals finished' srvdata/hub-users.toml || fail 'apply did not rewrite the registry'
 grep -qx 'hand-made helper' var/lib/hgl-ai-bootstrap/saved/_usr_local_sbin_hgl-ai-deploy ||
     fail 'the hand-made helper is not kept'
 [ "$(grep -c '^deploy ' log)" = 4 ] && grep -qx "operator $operator" etc/hgl-ai/deploy.conf ||
     fail 'deploy install, configure, verify and the check'
 for line in 'created /etc/hgl-ai/bootstrap.conf' 'replaced /etc/sudoers.d/hgl-ai-units' \
     'created /etc/sudoers.d/hgl-ai-review-recipe' 'created unit /etc/systemd/system/hgl-ai-lander.service' \
-    'deploy installation'; do
+    'applied hub grants and init' 'created /etc/hgl-ai/deploy.conf' 'replaced /usr/local/sbin/hgl-ai-deploy' \
+    'created /etc/systemd/system/hgl-ai-deploy.service'; do
     grep -qxF "$line" var/lib/hgl-ai-bootstrap/created || fail "not recorded: $line"
 done
 ! grep -q 'token' var/lib/hgl-ai-bootstrap/created || fail 'a token it did not write is recorded'
+! grep -q 'sudoers.d/hgl-ai-deploy\|common.sh\|account' var/lib/hgl-ai-bootstrap/created ||
+    fail 'a deploy path the installer did not write is recorded'
 for line in 'pass: lander unit disabled and inactive' 'pass: lander preflight for hgl-ai' \
     "pass: $controller may stage review recipes as $lander" 'pass: deploy installation' \
-    'doctor --landing-released hgl-ai' 'Only then set the one switch'; do
+    "pass: $controller runs the staging helper as $lander without a password" \
+    'pass: hub grants and streams provisioned' 'pass: no systemd reload owed' \
+    'doctor --landing-released hgl-ai' 'Only then set the one switch' \
+    'doctor --landing protection as the'; do
     grep -qF "$line" out || fail "apply lacks: $line"
 done
 cp etc/hgl-ai/landing.toml after.toml
@@ -239,18 +272,48 @@ cmp etc/hgl-ai/landing.toml after.toml || fail 'landing.toml changed again'
 [ "$(grep '^deploy ' log | sort -u)" = 'deploy verify' ] || fail 'deploy reinstalled'
 ! grep -q 'daemon-reload\|server user apply\|hgl-ai init' log || fail 'a second run reloaded'
 
-# 6. The checks alone: they pass, and fail on a broken deploy or a unit that is
-# not inactive; a different profile is refused.
+# 6. The checks alone: they pass, and each fails on its own evidence. The
+# cutover text is never printed after a failed check.
 ./bootstrap verify > out 2>&1 || { cat out; fail 'verify failed'; }
+fails() {
+    if ./bootstrap verify > out 2>&1; then cat out; fail "verify passed: $1"; fi
+    grep -qF "FAIL: $1" out && ! grep -qF 'switched off.' out || { cat out; fail "verify: $1"; }
+}
+: > sudo-asks-password
+fails "$controller runs the staging helper as $lander without a password"
+rm sudo-asks-password
+: > var/lib/hgl-ai-bootstrap/reload-pending
+fails 'no systemd reload owed'
+rm var/lib/hgl-ai-bootstrap/reload-pending
+cp etc/hgl-ai/landing.toml landing-good
+sed -i 's/^version = .*/version = "11.0.7"/' etc/hgl-ai/landing.toml
+fails "landing.toml has the profile's tables"
+cp landing-good etc/hgl-ai/landing.toml
+chmod g+w etc/hgl-ai/landing.toml
+if ./bootstrap verify > out 2>&1; then fail 'verify passed a writable landing.toml'; fi
+grep -qF 'unprotected ./etc/hgl-ai/landing.toml' out || { cat out; fail 'landing protection'; }
+chmod g-w etc/hgl-ai/landing.toml
+cp etc/hgl-ai/deploy.conf deploy-good
+echo "service $controller /other/config.toml" >> etc/hgl-ai/deploy.conf
+fails "deploy.conf holds the profile's deploy rows"
+if ./bootstrap apply > out 2>&1; then fail 'apply passed a different deploy.conf'; fi
+grep -qF 'FAILED at step: deploy' out && grep -qF 'a different ./etc/hgl-ai/deploy.conf' out ||
+    { cat out; fail 'deploy.conf refusal'; }
+cp deploy-good etc/hgl-ai/deploy.conf
+# A new hub user: the evidence is stale until one apply provisions it again.
+echo '# another user' >> srvdata/hub-users.toml
+fails 'hub grants and streams provisioned'
+: > log
+./bootstrap apply > out 2>&1 || { cat out; fail 'apply after a registry change failed'; }
+[ "$(grep -c 'server user apply' log)" = 1 ] && [ "$(grep -c '^hgl-ai init' log)" = 1 ] ||
+    { cat log; fail 'a registry change is provisioned once'; }
 rm var/lib/fake-deploy-configured
-if ./bootstrap verify > out 2>&1; then cat out; fail 'verify passed a broken deploy'; fi
-grep -qF 'FAIL: deploy installation' out || fail 'deploy recheck'
+fails 'deploy installation'
 : > var/lib/fake-deploy-configured
 echo failed > unit-state
-if ./bootstrap verify > out 2>&1; then cat out; fail 'verify passed a failed unit'; fi
-grep -qF 'FAIL: lander unit disabled and inactive' out && ! grep -qF 'switched off.' out ||
-    { cat out; fail 'unit state check'; }
+fails 'lander unit disabled and inactive'
 rm unit-state
+./bootstrap verify > out 2>&1 || { cat out; fail 'verify failed after the restores'; }
 echo 'controller other' >> profile
 if ./bootstrap apply "$PWD/profile" > out 2>&1; then fail 'a different profile was accepted'; fi
 grep -qF 'FAILED at step: profile' out || fail 'profile refusal'

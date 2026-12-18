@@ -157,7 +157,7 @@ lander_token ABSOLUTE_TOKEN_FILE_IN_LANDER_HOME
 mirror_host SECOND_HOST
 admin_credential ABSOLUTE_SERVER_ADMIN_CREDENTIAL
 forge PRODUCT VERSION ABSOLUTE_BINARY
-forge_profile PROFILE_ID              (or forge_url URL)
+forge_profile FORGEJO_PROFILE_ID
 forge_attestation_key ISSUER_NKEY
 lander_forge_user LANDER_FORGE_LOGIN
 backup MIRROR_URL_WITH_{repo} OFF_HOST_DIR
@@ -167,7 +167,8 @@ From the `forge` to `backup` rows the script renders `[forge_install]`,
 `[forge_install.credential]` (that user, `role = "lander"`, the
 `lander_token` file) and `[forge_install.backup]`, as in
 [owner setup](#auto-land-owner-setup); `lts_line` is the version's major.
-Values are plain: no quote, backslash or space. It appends them between
+`forge_profile` names the Forgejo profile in `landing.toml`'s `[forge]` that
+serves hgl-ai: the lander serves no other provider. Values are plain: no quote, backslash or space. It appends them between
 `# hgl-ai bootstrap` markers to a `landing.toml` that has no
 `[forge_install]`, keeps the existing text byte for byte, and publishes the
 result only after the lander's `config check`. TOML refuses a repeated table
@@ -177,15 +178,25 @@ and writes its token file, which is never replaced. The mirror key's host
 entry is copied from root's `known_hosts`. Grants run `server user apply`
 then `hgl-ai init` with `admin_credential` (per-message TTL on `HGL_STATE`),
 once for each hub user registry, binary and server configuration.
+`STATE/grants.done` holds their hashes after init, the registry's read under
+its lock, so a registry the apply itself rewrote is not applied again.
+The deploy step refuses a different `deploy.conf`, as its installer does.
 
-The checks need positive evidence: the sudoers fragments as rendered, root's
-`sudo -n -l` for the exact staging command from the controller as the lander,
-the deploy installation's `verify`, the lander unit `disabled` and `inactive`,
-and the lander's `doctor --landing preflight --landing-candidate hgl-ai` (no
-repository is served before the switch, so it checks hgl-ai as its switch
-would serve it, train and coordinator landing off). If the mirror read fails,
-authorize the printed public key on the second host and run `verify`.
-`verify` also rechecks the protected paths. It fails once the unit runs.
+The checks need positive evidence: the protected paths and `landing.toml`,
+its marked tables as the profile renders them, `deploy.conf` holding the
+profile's rows, no owed systemd reload, `grants.done` for the current
+registry, binary and configuration, the sudoers fragments as rendered,
+root's `sudo -n -l` for the exact staging command from the controller as the
+lander, the controller's own `sudo -n` run of the helper (which refuses the
+probe's seat name before reading anything, so a password prompt shows), the
+deploy installation's `verify`, the lander unit `disabled` and `inactive`,
+and the lander's `doctor --landing preflight --landing-candidate hgl-ai`.
+No repository is served before the first switch, so that checks hgl-ai as its
+switch would serve it, train and coordinator landing off; it refuses once any
+repository is switched on. If the mirror read fails, authorize the printed
+public key on the second host and run `verify`. `verify` runs every check and
+fails once the unit runs or a repository is switched on. A failed check
+withholds the switch instructions.
 
 The lander stays off. After hgl-ai#2275, #2313 and #2154 land, follow
 [Lander service](#lander-service) "Exclusive switch" in its order: stop new
@@ -193,7 +204,9 @@ asks, drain the operator's `forge-land.sh`, stop every runner, and pass
 `doctor --landing-released hgl-ai` as the lander with the switch still off.
 Only then set `lander_serves = true` in `[github.gate.hgl-ai]` of
 `landing.toml`, with the same gate in the coordinator's and controller's
-configurations, and start the unit.
+configurations. Start the unit only after the protection check as the Forge
+administrator and the switched `doctor --landing preflight` as the lander
+both pass, as [Lander service](#lander-service) lists them.
 
 Ways back, as root, newest step first. `STATE` is the script's `state`
 directory. `STATE/created` lists what the script made, added or replaced;
@@ -201,8 +214,8 @@ undo only those lines. Replaced files are in `STATE/saved/`, named by path.
 
 | Step | Way back, for the lines in `STATE/created` |
 | --- | --- |
-| deploy | `systemctl disable --now hgl-ai-deploy.service`. Restore `/usr/local/sbin/hgl-ai-deploy` and `/etc/sudoers.d/hgl-ai-deploy` from `STATE/saved/` and run `visudo -c`. Remove `/etc/hgl-ai/deploy.conf` and the unit. Keep or remove the account. |
-| grants | Install the previous binary, run `server user apply` as the server account again and remove `STATE/grants.done`. |
+| deploy | `systemctl disable --now hgl-ai-deploy.service`. Each `created PATH`: remove it. Each `replaced PATH`: restore it from `STATE/saved/`. `created account USER`: keep or remove it. Run `visudo -c` and `systemctl daemon-reload`. |
+| grants | `applied hub grants and init`: install the previous binary, run `server user apply` as the server account again and remove `STATE/grants.done`. Streams and buckets `init` made stay. |
 | lander | `systemctl disable --now hgl-ai-lander.service`. A created unit: remove it and run `systemctl daemon-reload`. Added tables: restore `landing.toml` from `STATE/landing.toml.before`. A created token: remove the file and revoke the token on the forge. A created key: remove it and its entry on the second host. An added `known_hosts` entry: remove it. |
 | sudoers | Remove a created fragment; restore a replaced one from `STATE/saved/`. Run `visudo -c`. |
 | profile | Remove `/etc/hgl-ai/bootstrap.conf`. |

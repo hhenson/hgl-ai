@@ -97,10 +97,25 @@ pub fn modes() -> [&'static str; 4] {
     ]
 }
 
-/// Before the switch (hgl-ai#2371): check `repo` as the switch would leave it, served
-/// with train and coordinator landing off. Reads only; the configuration is unchanged.
+/// Before the first switch (hgl-ai#2371): check `repo` as the switch would leave it,
+/// served with train and coordinator landing off. Reads only; the configuration is
+/// unchanged. Refused once any repository is switched on: that is no longer the first
+/// switch, and the plain preflight checks what is served.
 fn candidate(s: &mut Settings, repo: &str) -> Result<Check, Check> {
     let name = format!("lander candidate {repo}");
+    if let Some(on) = s
+        .gates
+        .iter()
+        .find(|(_, g)| g.lander_serves)
+        .map(|(r, _)| r)
+    {
+        return Err(fail(
+            name,
+            &format!(
+                "{on} is already switched on; the candidate check is for the first switch only"
+            ),
+        ));
+    }
     if !s.repos.iter().any(|r| r == repo) {
         return Err(fail(name, "list the repository in github.repos first"));
     }
@@ -110,9 +125,6 @@ fn candidate(s: &mut Settings, repo: &str) -> Result<Check, Check> {
             "give the repository an explicit gate table first",
         ));
     };
-    if gate.lander_serves {
-        return Ok(Check::ok(name, "already switched on"));
-    }
     let also = match (gate.train, gate.coordinator_lands) {
         (false, false) => "",
         (true, false) => "; the switch must also turn train off",

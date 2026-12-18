@@ -383,15 +383,30 @@ fn candidate_checks_a_listed_repository_as_its_switch_would_serve_it() {
         note.line()
     );
     assert_eq!(served(&s).unwrap(), ["two"]);
-    assert!(
-        candidate(&mut s, "two")
-            .unwrap()
-            .line()
-            .contains("already switched on")
-    );
-    assert!(candidate(&mut s, "three").is_err());
+    let mut s = Settings::from_config(&cfg).unwrap();
+    s.gates.get_mut("one").unwrap().lander_serves = false;
+    assert!(candidate(&mut s.clone(), "three").is_err());
     s.gates.remove("one");
     assert!(candidate(&mut s, "one").is_err());
+}
+
+/// hgl-ai#2371 r5 round 2: once any repository is switched on, the candidate check
+/// refuses, for that repository and for another, instead of simulating a first switch.
+#[test]
+fn candidate_refuses_once_any_repository_is_served() {
+    let mut cfg = config();
+    cfg.github.repos.push("two".into());
+    cfg.github.gate.entry("two".into()).or_default();
+    let s = Settings::from_config(&cfg).unwrap();
+    assert!(s.gates["one"].lander_serves);
+    for repo in ["one", "two"] {
+        let refused = candidate(&mut s.clone(), repo).unwrap_err();
+        assert!(
+            refused.line().contains("one is already switched on"),
+            "{}",
+            refused.line()
+        );
+    }
 }
 
 #[tokio::test]
