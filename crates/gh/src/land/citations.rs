@@ -184,7 +184,18 @@ pub async fn verify_ask(
 /// The controller's Land ask guard (hgl-ai#2275): verify the citations and save the
 /// Land decision the ask relies on, through the landing hold. The bridge runs it on the
 /// stamped note before publication and bounds it; the log names where its time went.
-pub async fn guard_ask(
+/// The future is erased here: proving `Send` for the whole chain at the bridge's
+/// trait object would exceed the caller's recursion limit.
+pub fn guard_ask<'a, F: Forge + Sync>(
+    forge: &'a F,
+    s: &'a Settings,
+    bus: &'a Bus,
+    parsed: &'a AskCitations,
+) -> futures::future::BoxFuture<'a, Result<()>> {
+    Box::pin(guard_ask_inner(forge, s, bus, parsed))
+}
+
+async fn guard_ask_inner(
     forge: &impl Forge,
     s: &Settings,
     bus: &Bus,

@@ -648,11 +648,9 @@ impl hgl_ai_roles::LandCheck for LandGuard {
             land::citations::check_builds_line(&self.s, &parsed).map_err(|e| e.to_string())?;
             let forge = crate::forge::for_repo(&self.gh, &self.s, &parsed.ask.repo)
                 .map_err(|e| e.to_string())?;
-            Box::pin(land::citations::guard_ask(
-                &forge, &self.s, &self.bus, &parsed,
-            ))
-            .await
-            .map_err(|e| e.to_string())
+            land::citations::guard_ask(&forge, &self.s, &self.bus, &parsed)
+                .await
+                .map_err(|e| e.to_string())
         })
     }
 }

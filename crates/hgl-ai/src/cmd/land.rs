@@ -279,7 +279,7 @@ pub(super) async fn check_note(
     let gh = super::gh::repo_gh(cfg, &settings, &parsed.ask.repo, GhLaunch::Operator)?;
     let forge =
         hgl_ai_gh::forge::for_repo(&gh, &settings, &parsed.ask.repo).map_err(super::gh::lift)?;
-    Box::pin(citations::guard_ask(&forge, &settings, bus, &parsed))
+    citations::guard_ask(&forge, &settings, bus, &parsed)
         .await
         .map_err(super::gh::lift)
 }
