@@ -2,8 +2,9 @@
   "description": "doc.builder.build.<id>: the record of one build, written only by the builder. Extracted from v2's `RunRecord` (`HGL_BUILD/run.<id>`: the build part of `Summary` flattened, `completion`, `handoff`). The lander, deploy and the release unit read `replaced` in the step in which they act.",
   "type": "object",
   "properties": {
+    "v": {"description": "v2 `Summary.v` (`BUILD_VERSION`).", "const": 1},
     "id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
-    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$"},
+    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"},
     "head": {
       "description": "What was built: a gate's head, the commit of `main` of a release or an artifact, a `ready` build's pushed head; for a build of a role's tree as it stood (`worktree`), the commit that **tree** recorded of it.",
       "type": "string",
@@ -27,16 +28,20 @@
       "pattern": "^[0-9a-f]{40}$"
     },
     "dirty": {"type": "boolean"},
-    "host": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
+    "host": {"type": "string", "pattern": "^[a-z0-9_-]{1,24}$"},
     "platform": {
-      "description": "An operating system and a processor (card; page 5): `linux-x86_64`, `macos-arm64`. v2 sends the operating system alone (`Platform`).",
-      "type": "string",
-      "pattern": "^(linux|macos|windows)-[a-z0-9_]+$"
+      "description": "v2 `Platform`: the operating system. With `arch` it is the card's platform.",
+      "enum": ["linux", "macos", "windows"]
     },
-    "executor": {"type": "string"},
-    "proxy": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
-    "requester": {"type": "string"},
-    "issue": {"type": "integer", "minimum": 0},
+    "arch": {
+      "description": "Added (card: a platform is an operating system and a processor): v2 `BuilderRecord.arch`, `std::env::consts::ARCH` (`x86_64`, `aarch64`).",
+      "type": "string",
+      "pattern": "^[a-z0-9_]+$"
+    },
+    "executor": {"enum": ["local", "ssh"]},
+    "proxy": {"type": "string", "pattern": "^[a-z0-9_-]{1,24}$"},
+    "requester": {"type": "string", "minLength": 1},
+    "issue": {"type": "integer", "minimum": 1},
     "builder_job": {"type": "boolean"},
     "slot": {"enum": ["warm", "cold"]},
     "worktree": {
@@ -48,12 +53,12 @@
       "type": "object",
       "properties": {
         "from": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
-        "host": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
+        "host": {"type": "string", "pattern": "^[a-z0-9_-]{1,24}$"},
         "how": {"enum": ["attached", "pass"]}
       },
       "required": ["from", "host", "how"]
     },
-    "reoffered_from": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
+    "reoffered_from": {"type": "string", "pattern": "^[a-z0-9_-]{1,24}$"},
     "queued_ms": {"type": "integer", "minimum": 0},
     "queue_position": {"type": "integer", "minimum": 1},
     "reason": {"type": "string"},
@@ -79,8 +84,8 @@
             "description": "v2 `FailedAttempt`: the failed execution before a retry. Its log is `STEP@first`.",
             "type": "object",
             "properties": {
-              "exit": {"type": "integer"},
-              "reason": {"type": "string"},
+              "exit": {"type": ["integer", "null"]},
+              "reason": {"type": ["string", "null"]},
               "wall_ms": {"type": "integer", "minimum": 0},
               "log_bytes": {"type": "integer", "minimum": 0},
               "errors": {"type": "integer", "minimum": 0},
@@ -100,7 +105,7 @@
           "cpu_ms": {"type": "integer", "minimum": 0},
           "peak_bytes": {"type": "integer", "minimum": 0},
           "cap_bytes": {"type": "integer", "minimum": 0},
-          "cache": {"type": "string"},
+          "cache": {"enum": ["hit", "partial", "miss"]},
           "cxx_cache": {
             "description": "v2 `CxxStats`.",
             "type": "object",
@@ -122,7 +127,7 @@
             },
             "required": ["hits", "misses", "uncacheable"]
           },
-          "limit": {"type": "string"},
+          "limit": {"enum": ["memory", "time"]},
           "reason": {"type": "string"},
           "selection": {
             "enum": [
@@ -194,7 +199,7 @@
     "notify": {
       "description": "v2 `BuildJob.notify`, carried here (added): the seat that gets the `build` or `test` note.",
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },
     "status": {
       "description": "v2 `BuildStatus`.",
@@ -216,8 +221,8 @@
       "properties": {
         "through": {"type": "integer", "minimum": 0},
         "job": {"$ref": "req.builder.run.v1.schema.json"},
-        "to": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
-        "from": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"}
+        "to": {"type": "string", "pattern": "^[a-z0-9_-]{1,24}$"},
+        "from": {"type": "string", "pattern": "^[a-z0-9_-]{1,24}$"}
       },
       "required": ["through", "job"]
     },
@@ -266,7 +271,8 @@
         "properties": {
           "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
           "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
-          "platform": {"type": "string", "pattern": "^(linux|macos|windows)-[a-z0-9_]+$"},
+          "platform": {"enum": ["linux", "macos", "windows"]},
+          "arch": {"type": "string", "pattern": "^[a-z0-9_]+$"},
           "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
         },
         "required": ["unit", "build"]
@@ -283,5 +289,16 @@
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     }
   },
-  "required": ["id", "repo", "host", "platform", "status"]
+  "required": [
+    "v",
+    "id",
+    "repo",
+    "host",
+    "platform",
+    "executor",
+    "status",
+    "started_at",
+    "log_dir",
+    "steps"
+  ]
 }

@@ -55,7 +55,7 @@
         "item": {
           "type": "object",
           "properties": {
-            "repo": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$"},
+            "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"},
             "change": {"type": "string", "pattern": "^(pr/[0-9]+|head/[0-9a-f]{40})$"}
           },
           "required": ["repo", "change"]

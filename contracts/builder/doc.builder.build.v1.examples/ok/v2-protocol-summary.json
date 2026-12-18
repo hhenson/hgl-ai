@@ -1,9 +1,10 @@
 {
+  "v": 1,
   "id": "20261127-083000-3fa9c1",
   "repo": "hgl-compiler",
   "head": "8a5c58b904176822cd468d609fe391b124fd07d3",
   "host": "lab1",
-  "platform": "linux-x86_64",
+  "platform": "linux",
   "executor": "local",
   "status": "fail",
   "steps": [
@@ -34,6 +35,8 @@
   "warnings_total": 4,
   "warnings": {"unused_variables": 3, "dead_code": 1},
   "log_dir": "",
+  "arch": "x86_64",
+  "started_at": "20261127T083000Z",
   "purpose": "iterate",
   "unit": "compiler"
 }

@@ -9,12 +9,13 @@
   "body": {
     "id": "20261218-172240-4b5c6d",
     "status": "pass",
-    "reason": "no tester on linux-x86_64 has nats-server",
+    "reason": "no tester on linux x86_64 has nats-server",
     "kind": "release",
     "build": "20261127-083000-3fa9c1",
     "purpose": "gate",
     "unit": "builder",
-    "platform": "linux-x86_64",
+    "platform": "linux",
+    "arch": "x86_64",
     "repo": "hgl-ai",
     "head": "081758b904176822cd468d609fe391b124fd07d3"
   }

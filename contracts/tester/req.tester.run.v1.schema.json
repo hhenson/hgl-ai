@@ -7,15 +7,15 @@
       "type": "string",
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
-    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$"},
+    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"},
     "steps": {
       "description": "v2 `BuildJob.steps`: the tests, by step of `tests.toml` or by name in the artifact.",
       "type": "array",
       "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
     },
     "keep_going": {"type": "boolean"},
-    "notify": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
-    "requester": {"type": "string"},
+    "notify": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+    "requester": {"type": "string", "minLength": 1},
     "kind": {
       "description": "Added (card): `custom` (a role) or `rehearsal` (deploy). Release tests follow `evt.builder.built` with no request.",
       "enum": ["custom", "rehearsal"]
@@ -47,10 +47,11 @@
                 "items": {
                   "type": "object",
                   "properties": {
-                    "platform": {"type": "string", "pattern": "^(linux|macos|windows)-[a-z0-9_]+$"},
+                    "platform": {"enum": ["linux", "macos", "windows"]},
+                    "arch": {"type": "string", "pattern": "^[a-z0-9_]+$"},
                     "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
                   },
-                  "required": ["platform", "build"]
+                  "required": ["platform", "arch", "build"]
                 }
               }
             },

@@ -7,14 +7,18 @@
       "type": "string",
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
-    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$"},
+    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"},
     "head": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
     "platform": {
-      "description": "An operating system and a processor (card; page 5): `linux-x86_64`, `macos-arm64`. v2 sends the operating system alone (`Platform`).",
-      "type": "string",
-      "pattern": "^(linux|macos|windows)-[a-z0-9_]+$"
+      "description": "v2 `Platform`: the operating system. With `arch` it is the card's platform.",
+      "enum": ["linux", "macos", "windows"]
     },
-    "host": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
+    "arch": {
+      "description": "Added (card: a platform is an operating system and a processor): v2 `BuilderRecord.arch`, `std::env::consts::ARCH` (`x86_64`, `aarch64`).",
+      "type": "string",
+      "pattern": "^[a-z0-9_]+$"
+    },
+    "host": {"type": "string", "pattern": "^[a-z0-9_-]{1,24}$"},
     "recipe_rev": {
       "description": "The build recipe revision of the build tested (v2 `VerdictValue.recipe`).",
       "type": "integer",
@@ -36,7 +40,7 @@
     "builder": {
       "description": "v2 `VerdictValue.builder`: the builder that made that build.",
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+      "pattern": "^[a-z0-9_-]{1,24}$"
     },
     "delivery": {"type": "integer", "minimum": 0},
     "tree": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
@@ -81,8 +85,8 @@
             "description": "v2 `FailedAttempt`: the failed execution before a retry. Its log is `STEP@first`.",
             "type": "object",
             "properties": {
-              "exit": {"type": "integer"},
-              "reason": {"type": "string"},
+              "exit": {"type": ["integer", "null"]},
+              "reason": {"type": ["string", "null"]},
               "wall_ms": {"type": "integer", "minimum": 0},
               "log_bytes": {"type": "integer", "minimum": 0},
               "errors": {"type": "integer", "minimum": 0},
@@ -102,7 +106,7 @@
           "cpu_ms": {"type": "integer", "minimum": 0},
           "peak_bytes": {"type": "integer", "minimum": 0},
           "cap_bytes": {"type": "integer", "minimum": 0},
-          "cache": {"type": "string"},
+          "cache": {"enum": ["hit", "partial", "miss"]},
           "cxx_cache": {
             "description": "v2 `CxxStats`.",
             "type": "object",
@@ -124,7 +128,7 @@
             },
             "required": ["hits", "misses", "uncacheable"]
           },
-          "limit": {"type": "string"},
+          "limit": {"enum": ["memory", "time"]},
           "reason": {"type": "string"},
           "selection": {
             "enum": [
@@ -161,7 +165,7 @@
       "type": "object",
       "properties": {
         "from": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
-        "host": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
+        "host": {"type": "string", "pattern": "^[a-z0-9_-]{1,24}$"},
         "how": {"enum": ["attached", "pass"]}
       },
       "required": ["from", "host", "how"]
@@ -195,10 +199,11 @@
                 "items": {
                   "type": "object",
                   "properties": {
-                    "platform": {"type": "string", "pattern": "^(linux|macos|windows)-[a-z0-9_]+$"},
+                    "platform": {"enum": ["linux", "macos", "windows"]},
+                    "arch": {"type": "string", "pattern": "^[a-z0-9_]+$"},
                     "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
                   },
-                  "required": ["platform", "build"]
+                  "required": ["platform", "arch", "build"]
                 }
               }
             },
@@ -213,7 +218,7 @@
       },
       "required": ["units", "deploy"]
     },
-    "notify": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
+    "notify": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
     "replaces": {
       "description": "Added (card, `fresh`): the run whose work this replaces.",
       "type": "string",

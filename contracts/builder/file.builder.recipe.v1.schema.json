@@ -2,7 +2,7 @@
   "description": "`units/<unit>/recipe.toml`, read as JSON: the unit's build recipe (builder card). Extracted from v2's `Recipe` and `Step` (`crates/build-client/src/recipe.rs`); v2's recipes (`recipes/*.toml`) read as it. The build steps of v2's one file per repository come here; its test steps go to `tests.toml`.",
   "type": "object",
   "properties": {
-    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$"},
+    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"},
     "unit": {
       "description": "Added: the unit (its directory names it too).",
       "type": "string",
@@ -37,9 +37,14 @@
           },
           "env": {"type": "object", "additionalProperties": {"type": "string"}},
           "platforms": {
-            "description": "v2's operating systems (`linux`, `macos`, `windows`), each of its processors, or one platform (`linux-x86_64`).",
+            "description": "v2 `Platform`: the operating systems it runs on; all where absent.",
             "type": "array",
-            "items": {"type": "string", "pattern": "^(linux|macos|windows)(-[a-z0-9_]+)?$"}
+            "items": {"enum": ["linux", "macos", "windows"]}
+          },
+          "arch": {
+            "description": "Added (card): the processors it runs on; all where absent. A step for `x86_64` does not cover `aarch64`.",
+            "type": "array",
+            "items": {"type": "string", "pattern": "^[a-z0-9_]+$"}
           },
           "memcap_gb": {"type": "integer", "minimum": 1},
           "parallel_safe": {"type": "boolean"},
@@ -123,7 +128,7 @@
         "type": "object",
         "properties": {
           "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"},
-          "repo": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$"},
+          "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"},
           "rev": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
           "cargo": {"type": "boolean"}
         },
@@ -148,7 +153,8 @@
         "type": "object",
         "properties": {
           "what": {"enum": ["platform", "target", "package"]},
-          "platform": {"type": "string", "pattern": "^(linux|macos|windows)-[a-z0-9_]+$"},
+          "platform": {"enum": ["linux", "macos", "windows"]},
+          "arch": {"type": "string", "pattern": "^[a-z0-9_]+$"},
           "target": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,80}$"},
           "package": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
           "by": {"description": "Who decided.", "type": "string", "minLength": 1, "maxLength": 200},
@@ -161,8 +167,8 @@
         },
         "required": ["what", "by", "on", "why"],
         "oneOf": [
-          {"properties": {"what": {"const": "platform"}}, "required": ["platform"]},
-          {"properties": {"what": {"const": "target"}}, "required": ["platform", "target"]},
+          {"properties": {"what": {"const": "platform"}}, "required": ["platform", "arch"]},
+          {"properties": {"what": {"const": "target"}}, "required": ["platform", "arch", "target"]},
           {"properties": {"what": {"const": "package"}}, "required": ["package"]}
         ]
       }

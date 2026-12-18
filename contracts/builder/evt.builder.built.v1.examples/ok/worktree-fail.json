@@ -8,11 +8,12 @@
     "about": {"repo": "hgl-ai", "issue": 2406}
   },
   "body": {
+    "v": 1,
     "id": "20261127-083000-3fa9c1",
     "repo": "hgl-ai",
     "head": "ccbf88defa6735783eca30df2ca7b5c14d2f6401",
     "host": "lab1",
-    "platform": "linux-x86_64",
+    "platform": "linux",
     "executor": "local",
     "status": "fail",
     "steps": [
@@ -43,6 +44,8 @@
     "warnings_total": 4,
     "warnings": {"unused_variables": 3, "dead_code": 1},
     "log_dir": "",
+    "arch": "x86_64",
+    "started_at": "20261127T083000Z",
     "source_head": "081758b904176822cd468d609fe391b124fd07d3",
     "worktree": true,
     "dirty": true,

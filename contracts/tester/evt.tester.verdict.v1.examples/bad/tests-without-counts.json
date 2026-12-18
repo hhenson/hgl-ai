@@ -20,7 +20,8 @@
     "kind": "release",
     "purpose": "gate",
     "unit": "builder",
-    "platform": "linux-x86_64",
+    "platform": "linux",
+    "arch": "x86_64",
     "host": "test-a",
     "tests": {"failures": []},
     "steps": [

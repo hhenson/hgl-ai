@@ -1,9 +1,11 @@
 {
+  "v": 1,
   "id": "20261218-170511-b07e42",
   "repo": "hgl-ai",
   "head": "081758b904176822cd468d609fe391b124fd07d3",
   "host": "lab2",
-  "platform": "macos-arm64",
+  "platform": "macos",
+  "arch": "aarch64",
   "executor": "ssh",
   "proxy": "lab1",
   "status": "running",

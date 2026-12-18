@@ -8,12 +8,14 @@
     "about": {"repo": "hgl-ai", "pr": 2420, "head": "081758b904176822cd468d609fe391b124fd07d3"}
   },
   "body": {
+    "v": 1,
     "id": "20261218-172959-0c1d2e",
     "repo": "hgl-ai",
     "head": "081758b904176822cd468d609fe391b124fd07d3",
     "base": "main",
     "host": "lab1",
-    "platform": "linux-arm64",
+    "platform": "linux",
+    "arch": "aarch64",
     "executor": "local",
     "status": "not-run",
     "started_at": "20261218T172959Z",

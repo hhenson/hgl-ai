@@ -1,4 +1,5 @@
 {
+  "v": 1,
   "id": "20261127-083000-3fa9c1",
   "repo": "hgl-ai",
   "head": "081758b904176822cd468d609fe391b124fd07d3",
@@ -21,6 +22,8 @@
   "warnings_total": 0,
   "warnings": {},
   "log_dir": "",
+  "arch": "x86_64",
+  "started_at": "20261218T163737Z",
   "base": "main",
   "base_sha": "dd89230b3cad6c215c3fa63ace259db25906413a",
   "purpose": "gate",
@@ -28,7 +31,6 @@
   "builder_job": true,
   "slot": "warm",
   "recipe_rev": 41,
-  "started_at": "20261218T163737Z",
   "ended_at": "20261218T164107Z",
   "wall_ms": 210000,
   "requester": "lander",

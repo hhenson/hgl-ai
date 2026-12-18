@@ -20,7 +20,8 @@
     "kind": "custom",
     "purpose": "gate",
     "unit": "builder",
-    "platform": "linux-x86_64",
+    "platform": "linux",
+    "arch": "x86_64",
     "host": "test-a",
     "tests": {"passed": 496, "failed": 0, "skipped": 0},
     "steps": [

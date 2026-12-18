@@ -11,7 +11,7 @@
       "type": "string",
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
-    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$"},
+    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"},
     "head": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
     "base": {
       "description": "v2: merge `head` onto this branch or commit first. A gate's is the commit of `main`.",
@@ -44,7 +44,7 @@
     "notify": {
       "description": "v2: a seat that also gets the result. For a role's build the bridge sets the asking seat.",
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },
     "requester": {"type": "string"},
     "purpose": {
@@ -57,14 +57,18 @@
       "pattern": "^[a-z][a-z0-9-]{0,39}$"
     },
     "platform": {
-      "description": "Added (card): the platform to build on, where the asker wants one.",
+      "description": "Added (card): the platform to build on, where the asker wants one (v2 `Platform`).",
+      "enum": ["linux", "macos", "windows"]
+    },
+    "arch": {
+      "description": "Added (card): with `platform`, the processor.",
       "type": "string",
-      "pattern": "^(linux|macos|windows)-[a-z0-9_]+$"
+      "pattern": "^[a-z0-9_]+$"
     },
     "host": {
       "description": "Added (card): the builder's host, where the asker wants one (v2 sends to `builder_inbox(label)`).",
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+      "pattern": "^[a-z0-9_-]{1,24}$"
     },
     "for": {
       "description": "Added (card): a custom build, the build whose artifacts the tests are compiled against. It goes to the builder that made that build.",

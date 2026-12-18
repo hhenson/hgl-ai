@@ -1,6 +1,7 @@
 {
   "id": "20261127-083000-3fa9c1",
   "unit": "builder",
-  "platform": "linux-x86_64",
+  "platform": "linux",
+  "arch": "x86_64",
   "artifacts": {"pack": [{"path": "bin/x", "size": 1}]}
 }
