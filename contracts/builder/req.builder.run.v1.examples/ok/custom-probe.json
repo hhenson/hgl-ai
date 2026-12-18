@@ -3,12 +3,12 @@
     "id": "01JFH000000000000000000017",
     "kind": "req.builder.run",
     "v": 1,
-    "time": "2026-12-18T16:41:07Z",
+    "time": "20261218T164107Z",
     "sender": "bridge.host-b",
     "seat": "seat-b",
     "about": {"repo": "hgl-ai", "pr": 2420, "head": "081758b904176822cd468d609fe391b124fd07d3"},
-    "until": "2026-12-18T16:46:07Z",
-    "reply": "reply.bridge.host-b.01JFH000000000000000000017"
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.bridge.host-b.17"
   },
   "body": {
     "id": "20261218-181000-77ab10",

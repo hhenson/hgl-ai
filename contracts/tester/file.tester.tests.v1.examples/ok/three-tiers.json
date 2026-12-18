@@ -19,7 +19,8 @@
       "parser": "cargo",
       "needs": ["tool:nats-server", "tool:git", "step:contract"],
       "memcap_gb": 8,
-      "time": "20m"
+      "time": "20m",
+      "on": ["nightly"]
     }
   ]
 }

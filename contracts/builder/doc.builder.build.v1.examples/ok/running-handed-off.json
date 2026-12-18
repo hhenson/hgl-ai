@@ -17,13 +17,11 @@
   "handoff": {
     "through": 88230,
     "job": {
-      "v": 7,
       "id": "20261218-170511-b07e42",
       "repo": "hgl-ai",
       "head": "081758b904176822cd468d609fe391b124fd07d3",
       "base": "dd89230b3cad6c215c3fa63ace259db25906413a",
       "issue": 2420,
-      "reply_to": "r-20261218-170511-b07e42",
       "requester": "lander",
       "purpose": "gate",
       "unit": "builder"

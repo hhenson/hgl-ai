@@ -10,12 +10,31 @@
   "steps": [
     {"name": "fmt", "status": "pass", "wall_ms": 900},
     {"name": "clippy", "status": "pass", "wall_ms": 61000},
-    {"name": "compile", "status": "pass", "wall_ms": 142000},
+    {
+      "name": "compile",
+      "status": "pass",
+      "wall_ms": 142000,
+      "time_limit_secs": 3600,
+      "log": "compile.log",
+      "log_bytes": 81920,
+      "errors": 0,
+      "warnings": 0,
+      "flaky": false,
+      "first_attempt": {
+        "exit": null,
+        "reason": "host out of memory",
+        "wall_ms": 50400,
+        "log_bytes": 40960,
+        "errors": 0,
+        "warnings": 0,
+        "artifacts": []
+      }
+    },
     {
       "name": "pack",
       "status": "pass",
       "wall_ms": 4000,
-      "artifacts": ["bin/hgl-ai-builder", "tests/contract"]
+      "artifacts": ["artifacts/pack/bin/hgl-ai-builder", "artifacts/pack/tests/contract"]
     }
   ],
   "errors": [],
@@ -23,8 +42,8 @@
   "warnings_total": 0,
   "warnings": {},
   "log_dir": "",
-  "arch": "x86_64",
   "started_at": "20261218T163737Z",
+  "arch": "x86_64",
   "base": "main",
   "base_sha": "dd89230b3cad6c215c3fa63ace259db25906413a",
   "purpose": "gate",

@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "step.v1: v2's `Step` (crates/build-client/src/recipe.rs), one `[[step]]` of `recipe.toml` or of `tests.toml`, read as JSON. A part of a file: an example is the value. Each pattern is v2's check. Added: `arch`, `target`, `package`.",
+  "type": "object",
+  "properties": {
+    "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+    "run": {
+      "description": "v2 `Run`: one command, or a table of platform (or `default`) to command.",
+      "oneOf": [
+        {"type": "string", "minLength": 1},
+        {"type": "object", "additionalProperties": {"type": "string", "minLength": 1}}
+      ]
+    },
+    "cwd": {
+      "description": "Relative to the unit (build) or the artifact (tests); `.` where absent.",
+      "type": "string"
+    },
+    "env": {"type": "object", "additionalProperties": {"type": "string"}},
+    "platforms": {
+      "description": "v2 `Platform`: the operating systems it runs on; all where absent.",
+      "type": "array",
+      "items": {"enum": ["linux", "macos", "windows"]}
+    },
+    "arch": {
+      "description": "Added (card): the processors it runs on; all where absent.",
+      "type": "array",
+      "items": {"type": "string", "pattern": "^[a-z0-9_]+$"}
+    },
+    "on": {
+      "description": "v2 `StepTrigger`: the triggers it runs for; all where absent.",
+      "type": "array",
+      "items": {"enum": ["main", "release", "pull-request", "workflow-dispatch", "nightly"]}
+    },
+    "paths": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "memcap_gb": {"type": "integer", "minimum": 1},
+    "parallel_safe": {"type": "boolean"},
+    "memory_per_job_mib": {"type": "integer", "minimum": 1},
+    "job_budget_mib": {"type": "integer", "minimum": 1},
+    "cargo_group": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"},
+    "cxx_cache": {
+      "type": "object",
+      "properties": {
+        "source": {"type": "string"},
+        "mode": {"type": "string"},
+        "direct": {"type": "boolean"}
+      },
+      "required": ["source", "mode"]
+    },
+    "address_limit": {"type": "boolean"},
+    "macos_debug": {"type": "boolean"},
+    "time": {
+      "description": "v2 `parse_duration`: one number, with no unit or with `s`, `m`, `h` or `d`.",
+      "type": "string",
+      "pattern": "^\\s*[0-9]+[smhd]?\\s*$"
+    },
+    "parser": {
+      "enum": ["cargo", "gcc", "clang", "msvc", "ctest", "catch2", "junit", "hgl-test", "lines"]
+    },
+    "needs": {
+      "type": "array",
+      "items": {"type": "string", "pattern": "^((sdk|tool|step|source|git):)?[A-Za-z0-9_.+-]+$"}
+    },
+    "artifacts": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "patterns": {
+      "type": "object",
+      "properties": {
+        "error": {"type": "array", "items": {"type": "string"}},
+        "warning": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "target": {
+      "description": "Added (card, `checks units`): the compiler target the step builds, where a release target.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]{1,80}$"
+    },
+    "package": {
+      "description": "Added (card): a pack step of the release unit, the package of the release list that it makes.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
+    }
+  },
+  "required": ["name", "run"]
+}

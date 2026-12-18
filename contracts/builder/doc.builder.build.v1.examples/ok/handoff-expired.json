@@ -1,0 +1,33 @@
+{
+  "v": 1,
+  "id": "20261218-170511-b07e42",
+  "repo": "hgl-ai",
+  "head": "081758b904176822cd468d609fe391b124fd07d3",
+  "host": "lab2",
+  "platform": "macos",
+  "arch": "aarch64",
+  "executor": "ssh",
+  "proxy": "lab1",
+  "status": "stopped",
+  "started_at": "20261218T170511Z",
+  "log_dir": "",
+  "steps": [{"name": "fmt", "status": "running"}],
+  "purpose": "gate",
+  "unit": "builder",
+  "handoff": {
+    "through": 88300,
+    "job": {
+      "id": "20261218-170511-b07e42",
+      "repo": "hgl-ai",
+      "head": "081758b904176822cd468d609fe391b124fd07d3",
+      "base": "dd89230b3cad6c215c3fa63ace259db25906413a",
+      "issue": 2420,
+      "requester": "lander",
+      "purpose": "gate",
+      "unit": "builder"
+    },
+    "to": null,
+    "from": null
+  },
+  "reason": "the lane expired"
+}

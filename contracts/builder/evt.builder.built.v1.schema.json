@@ -1,207 +1,22 @@
 {
-  "description": "evt.builder.built: a build that ran ended, built or failed (builder card). Extracted from v2's `Summary` (its build part: `BuildStatus`, `StepSummary`, `Diag`) as `build_event` publishes it in `crates/build-client/src/store.rs`. `tests` is the tester's. The envelope's `about` names the change.",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.builder.built: a build that ran ended, built or failed (builder card). The body is v2's `Summary` (`summary.v1`) as `build_event` (crates/build-client/src/store.rs) publishes it, filled by the builder: the rows of build steps, and no `tests`. Narrowed: `status` is `pass` or `fail`; `head`, `purpose` and `unit` are required, and a gate's `base_sha`. Added beside it: `purpose`, `unit`, `notify`, `test`, `version`, `packed`, `without`, `for`, `replaces`. The envelope's `about` names the change.",
+  "$ref": "summary.v1.schema.json",
   "type": "object",
   "properties": {
-    "v": {"description": "v2 `Summary.v` (`BUILD_VERSION`).", "const": 1},
-    "id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
-    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"},
-    "head": {
-      "description": "What was built: a gate's head, the commit of `main` of a release or an artifact, a `ready` build's pushed head; for a build of a role's tree as it stood (`worktree`), the commit that **tree** recorded of it.",
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$"
-    },
-    "source_head": {
-      "description": "A `worktree` build: the commit the tree stood at.",
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$"
-    },
-    "checkout_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
-    "tree": {
-      "description": "v2: the root tree of the prepared checkout.",
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$"
-    },
-    "base": {"type": "string"},
-    "base_sha": {
-      "description": "The commit of `main` that `head` was merged onto: the card's \"the `main` it was merged onto\".",
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$"
-    },
-    "dirty": {"type": "boolean"},
-    "host": {"type": "string", "pattern": "^[a-z0-9_-]{1,24}$"},
-    "platform": {
-      "description": "v2 `Platform`: the operating system. With `arch` it is the card's platform.",
-      "enum": ["linux", "macos", "windows"]
-    },
-    "arch": {
-      "description": "Added (card: a platform is an operating system and a processor): v2 `BuilderRecord.arch`, `std::env::consts::ARCH` (`x86_64`, `aarch64`).",
-      "type": "string",
-      "pattern": "^[a-z0-9_]+$"
-    },
-    "executor": {"enum": ["local", "ssh"]},
-    "proxy": {"type": "string", "pattern": "^[a-z0-9_-]{1,24}$"},
-    "requester": {"type": "string", "minLength": 1},
-    "issue": {"type": "integer", "minimum": 1},
-    "builder_job": {"type": "boolean"},
-    "slot": {"enum": ["warm", "cold"]},
-    "worktree": {
-      "description": "A build of a role's tree as it stood. It counts for no change.",
-      "type": "boolean"
-    },
-    "reused": {
-      "description": "v2 `Reused`: the build (or run) whose work this result states. The card's \"names the build whose work it states\". Absent where it did the work itself.",
-      "type": "object",
-      "properties": {
-        "from": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
-        "host": {"type": "string", "pattern": "^[a-z0-9_-]{1,24}$"},
-        "how": {"enum": ["attached", "pass"]}
-      },
-      "required": ["from", "host", "how"]
-    },
-    "reoffered_from": {"type": "string", "pattern": "^[a-z0-9_-]{1,24}$"},
-    "queued_ms": {"type": "integer", "minimum": 0},
-    "queue_position": {"type": "integer", "minimum": 1},
-    "recipe_rev": {"type": "integer", "minimum": 0},
-    "started_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
-    "ended_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
-    "wall_ms": {"type": "integer", "minimum": 0},
-    "log_dir": {
-      "description": "On `host`. Logs are read by `req.*.log`, not by path.",
-      "type": "string"
-    },
-    "steps": {
-      "type": "array",
-      "items": {
-        "description": "v2 `StepSummary`: one step, as its last attempt ended.",
-        "type": "object",
-        "properties": {
-          "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
-          "status": {"enum": ["running", "pass", "fail", "not-run", "skipped", "stopped"]},
-          "time_limit_secs": {"type": "integer", "minimum": 0},
-          "first_attempt": {
-            "description": "v2 `FailedAttempt`: the failed execution before a retry. Its log is `STEP@first`.",
-            "type": "object",
-            "properties": {
-              "exit": {"type": ["integer", "null"]},
-              "reason": {"type": ["string", "null"]},
-              "wall_ms": {"type": "integer", "minimum": 0},
-              "log_bytes": {"type": "integer", "minimum": 0},
-              "errors": {"type": "integer", "minimum": 0},
-              "warnings": {"type": "integer", "minimum": 0},
-              "artifacts": {"type": "array", "items": {"type": "string"}}
-            },
-            "required": ["wall_ms", "log_bytes", "errors", "warnings", "artifacts"]
-          },
-          "flaky": {"type": "boolean"},
-          "index": {"type": "integer", "minimum": 0},
-          "exit": {"type": "integer"},
-          "wall_ms": {"type": "integer", "minimum": 0},
-          "start_offset_ms": {"type": "integer", "minimum": 0},
-          "admission_wait_ms": {"type": "integer", "minimum": 0},
-          "jobs": {"type": "integer", "minimum": 0},
-          "cmake_jobs": {"type": "integer", "minimum": 0},
-          "cpu_ms": {"type": "integer", "minimum": 0},
-          "peak_bytes": {"type": "integer", "minimum": 0},
-          "cap_bytes": {"type": "integer", "minimum": 0},
-          "cache": {"enum": ["hit", "partial", "miss"]},
-          "cxx_cache": {
-            "description": "v2 `CxxStats`.",
-            "type": "object",
-            "properties": {
-              "seed": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
-              "hits": {"type": "integer", "minimum": 0},
-              "misses": {"type": "integer", "minimum": 0},
-              "uncacheable": {"type": "integer", "minimum": 0},
-              "breakdown": {
-                "type": "object",
-                "properties": {
-                  "explicit_pch": {"type": "integer", "minimum": 0},
-                  "implicit_pch": {"type": "integer", "minimum": 0},
-                  "other_bypass": {"type": "integer", "minimum": 0},
-                  "ccache": {"type": "integer", "minimum": 0}
-                },
-                "required": ["explicit_pch", "implicit_pch", "other_bypass", "ccache"]
-              }
-            },
-            "required": ["hits", "misses", "uncacheable"]
-          },
-          "limit": {"enum": ["memory", "time"]},
-          "reason": {"type": "string"},
-          "selection": {
-            "enum": [
-              "unrelated",
-              "matched",
-              "unnamed",
-              "unavailable",
-              "required",
-              "full",
-              "release-tag",
-              "workflow-dispatch",
-              "nightly"
-            ]
-          },
-          "trigger_skip": {
-            "enum": ["main-only", "release-only", "main-release-only", "trigger-mismatch"]
-          },
-          "changed_paths": {"type": "integer", "minimum": 0},
-          "log": {"type": "string"},
-          "log_bytes": {"type": "integer", "minimum": 0},
-          "errors": {"type": "integer", "minimum": 0},
-          "warnings": {"type": "integer", "minimum": 0},
-          "artifacts": {
-            "description": "Files the step left, relative to the run's `artifacts/<step>/` ([file.builder.artifact.v1](../builder/file.builder.artifact.v1.schema.json)).",
-            "type": "array",
-            "items": {"type": "string"}
-          }
-        },
-        "required": ["name", "status"]
-      }
-    },
-    "total_steps": {"type": "integer", "minimum": 0},
-    "errors": {
-      "type": "array",
-      "items": {
-        "description": "v2 `Diag`. `start` and `end` are byte offsets in the step's log.",
-        "type": "object",
-        "properties": {
-          "step": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
-          "file": {"type": "string"},
-          "line": {"type": "integer", "minimum": 0},
-          "col": {"type": "integer", "minimum": 0},
-          "code": {"type": "string"},
-          "message": {"type": "string"},
-          "count": {"type": "integer", "minimum": 1},
-          "start": {"type": "integer", "minimum": 0},
-          "end": {"type": "integer", "minimum": 0},
-          "source": {"type": "string"}
-        },
-        "required": ["step", "message", "start", "end"]
-      }
-    },
-    "errors_total": {"type": "integer", "minimum": 0},
-    "warnings_total": {"type": "integer", "minimum": 0},
-    "warnings": {
-      "description": "v2 `warnings`: warnings counted by kind. A map.",
-      "type": "object",
-      "additionalProperties": {"type": "integer", "minimum": 0}
-    },
     "purpose": {
-      "description": "Added (card): what the build is for. It stands in for v2's `Trigger` and the job flags `verdict`, `at_ready` and `worktree_trigger`.",
+      "description": "Added (card): what the build is for. It stands in for v2's job flags `verdict` and `at_ready`; `worktree_trigger` still selects the steps.",
       "enum": ["iterate", "ready", "gate", "custom", "release", "artifact"]
     },
     "unit": {
-      "description": "Added (card): the unit built.",
+      "description": "Added (card): the unit.",
       "type": "string",
-      "pattern": "^[a-z][a-z0-9-]{0,39}$"
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
     },
     "notify": {
-      "description": "v2 `BuildJob.notify`, carried here (added): the seat that gets the `build` or `test` note.",
+      "description": "v2 `BuildJob.notify`, carried on (added): the seat that gets the `build` or `test` note.",
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
-    },
-    "status": {
-      "description": "v2 `BuildStatus`: `pass` is the card's built, `fail` failed.",
-      "enum": ["pass", "fail"]
     },
     "test": {
       "description": "Added (card): what is to be tested once it has built. Absent: nothing.",
@@ -232,7 +47,7 @@
       "items": {
         "type": "object",
         "properties": {
-          "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+          "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
           "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
           "platform": {"enum": ["linux", "macos", "windows"]},
           "arch": {"type": "string", "pattern": "^[a-z0-9_]+$"},
@@ -246,27 +61,26 @@
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
     },
+    "for": {
+      "description": "Added (card): a custom build, the build whose artifacts the tests are compiled against. It goes to the builder that made that build.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "status": {
+      "description": "v2 `BuildStatus`, narrowed: `pass` is the card's built, `fail` failed.",
+      "enum": ["pass", "fail"]
+    },
+    "reason": {
+      "description": "v2: why it failed, where it was cut short (`cancelled` writes it).",
+      "type": "string"
+    },
     "replaces": {
       "description": "Added (card, `fresh`): the build whose work this fresh result replaces.",
       "type": "string",
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     }
   },
-  "required": [
-    "v",
-    "id",
-    "repo",
-    "host",
-    "platform",
-    "executor",
-    "status",
-    "started_at",
-    "log_dir",
-    "steps",
-    "head",
-    "purpose",
-    "unit"
-  ],
+  "required": ["head", "purpose", "unit"],
   "oneOf": [
     {"properties": {"purpose": {"const": "gate"}}, "required": ["base_sha"]},
     {"properties": {"purpose": {"enum": ["iterate", "ready", "custom", "release", "artifact"]}}}

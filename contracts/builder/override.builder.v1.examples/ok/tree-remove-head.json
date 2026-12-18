@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000040",
+    "kind": "req.builder.override",
+    "v": 1,
+    "time": "20261218T164107Z",
+    "sender": "operator",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.operator.40"
+  },
+  "body": {
+    "way": "tree-remove",
+    "item": {"repo": "hgl-ai", "head": "ccbf88defa6735783eca30df2ca7b5c14d2f6401"},
+    "reason": "a probe tree of a closed task"
+  }
+}

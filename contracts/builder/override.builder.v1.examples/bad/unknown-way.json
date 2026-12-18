@@ -1,12 +1,16 @@
 {
   "env": {
-    "id": "01JFH000000000000000000039",
+    "id": "01JFH000000000000000000042",
     "kind": "req.builder.override",
     "v": 1,
-    "time": "2026-12-18T16:41:07Z",
+    "time": "20261218T164107Z",
     "sender": "operator",
-    "until": "2026-12-18T16:46:07Z",
-    "reply": "reply.operator.01JFH000000000000000000039"
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.operator.42"
   },
-  "body": {"way": "merge", "item": "20261127-083000-3fa9c1", "reason": "not a way of the builder"}
+  "body": {
+    "way": "merge",
+    "item": {"id": "20261127-083000-3fa9c1"},
+    "reason": "not a way of the builder"
+  }
 }

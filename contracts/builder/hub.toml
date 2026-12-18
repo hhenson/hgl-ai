@@ -1,32 +1,26 @@
-# The builder's rights on the hub (contracts/README.md, "Rights follow the names").
-# It publishes evt.builder.> and writes doc.builder.>. Senders are hub identities;
-# `bridge.<host>` is each work host's bridge, which checks the role of its seat.
+# The builder's rights on the hub, read as file.hub.v1 (contracts/README.md, "Rights
+# follow the names"). It publishes evt.builder.> and writes doc.builder.>.
 unit = "builder"
 identity = "builder"
 
-# Exceptions: the `build` note, the summary of a build to the seat that asked.
-notes = ["build"]
+# The exception: the `build` note to the seat that asked.
+[[access]]
+target = { kind = "subjects", subject = "note.>" }
+access = "w"
 
-# Who may send each req.builder.<name> (page 3, "Who may ask what").
-[requests."req.builder.run"]
-senders = ["bridge.<host>", "lander", "release", "operator"]
-note = "a bridge for its roles"
+# Who may send each req.builder.<name> (page 3, "Who may ask what"). `bridge` is each
+# work host's bridge, for the roles of its seats.
+[[request]]
+name = "req.builder.run"
+senders = ["bridge", "lander", "release", "operator"]
 
-[requests."req.builder.again"]
-senders = ["coordinator", "deploy", "bridge.<host>", "operator"]
-note = "coordinator by rule; deploy for a build it waits for; a bridge for its controller role only"
+[[request]]
+name = "req.builder.again"
+senders = ["coordinator", "deploy", "bridge", "operator"]
+roles = ["controller"]
+note = "the coordinator by rule; deploy for a build it waits for"
 
-[requests."req.builder.log"]
-senders = ["bridge.<host>", "operator"]
-note = "a bridge for its roles"
-
-[requests."req.builder.health"]
-senders = ["deploy", "operator"]
-
-[requests."req.builder.override"]
-senders = ["operator"]
-
-# Exception: a build's artifacts, kept by build in this object store
-# (file.builder.artifact.v1). The builder writes it; these read it.
-[exceptions."obj_builder"]
-readers = ["tester", "deploy", "release"]
+[[request]]
+name = "req.builder.log"
+senders = ["bridge", "tester", "deploy", "release", "operator"]
+note = "tester, deploy and release fetch a build's artifacts by their paths (`artifacts/<step>/<path>`), which page 3's row does not name"

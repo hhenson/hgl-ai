@@ -3,7 +3,7 @@
   "unit": "builder",
   "env": {"CARGO_TERM_COLOR": "never"},
   "step": [
-    {"name": "fmt", "run": "cargo fmt --check", "needs": ["tool:cargo"]},
+    {"name": "fmt", "run": "cargo fmt --check", "needs": ["tool:cargo"], "time": "90"},
     {
       "name": "clippy",
       "run": "cargo clippy --all-targets --locked -- -D warnings",

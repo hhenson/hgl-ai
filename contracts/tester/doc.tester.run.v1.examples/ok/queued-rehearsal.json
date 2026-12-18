@@ -1,5 +1,14 @@
 {
+  "v": 1,
   "id": "20261218-180001-a17f3b",
+  "repo": "hgl-ai",
+  "host": "test-a",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "started_at": "20261218T180001Z",
+  "log_dir": "",
+  "steps": [],
   "status": "queued",
   "kind": "rehearsal",
   "set": {
@@ -16,5 +25,6 @@
       }
     ],
     "deploy": "20261218-150101-0a0b0c"
-  }
+  },
+  "queue_position": 1
 }

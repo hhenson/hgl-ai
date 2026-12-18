@@ -3,7 +3,7 @@
     "id": "01JFH000000000000000000004",
     "kind": "evt.builder.built",
     "v": 1,
-    "time": "2026-12-18T16:41:07Z",
+    "time": "20261218T164107Z",
     "sender": "builder",
     "about": {"repo": "hgl-ai", "issue": 2406}
   },
@@ -44,13 +44,14 @@
     "warnings_total": 4,
     "warnings": {"unused_variables": 3, "dead_code": 1},
     "log_dir": "",
-    "arch": "x86_64",
     "started_at": "20261127T083000Z",
+    "arch": "x86_64",
     "source_head": "081758b904176822cd468d609fe391b124fd07d3",
     "worktree": true,
     "dirty": true,
     "purpose": "iterate",
     "unit": "builder",
-    "notify": "seat-a"
+    "notify": "seat-a",
+    "reason": "cancelled"
   }
 }

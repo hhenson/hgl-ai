@@ -1,5 +1,6 @@
 {
-  "description": "req.builder.run: build one unit (builder card). Extracted from v2's `BuildJob` (the body of a `build` note to a builder inbox), less `v` (the envelope's), `reply_to` (the envelope's `reply`), `train_base` (a projected base; the card's gate is a head merged onto `main`), `worktree_trigger`, `verdict` and `at_ready` (the purpose stands in for them) and `source` (a path on the builder's host). The reply is accepted with `{\"id\"}` or refused with the reason.",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.builder.run: build one unit (builder card). From v2's `BuildJob` (the body of a `build` note to a builder inbox). Left out: `v` (the envelope's), `reply_to` (the envelope's `reply`), `train_base` (a projected base; the card's gate is a head merged onto `main`), `verdict` and `at_ready` (`purpose` stands in for them) and `source` (a path on the builder's host; **tree** records the tree). Added: `purpose`, `unit`, `platform`, `arch`, `host`, `for`, `test`. The reply is `accepted` with `{\"id\"}`, or `refused` with the reason.",
   "type": "object",
   "properties": {
     "measurement": {
@@ -7,7 +8,7 @@
       "type": "boolean"
     },
     "id": {
-      "description": "The build's id, chosen by the asker as in v2. The reply is accepted with the value `{\"id\": \"<id>\"}`.",
+      "description": "The build's id, chosen by the asker as in v2. The reply is `accepted` with the value `{\"id\": \"<id>\"}`.",
       "type": "string",
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
@@ -23,7 +24,7 @@
       "minimum": 0
     },
     "steps": {
-      "description": "v2: only these steps; every step of the platform where absent. Not on a ready, gate, release or artifact build.",
+      "description": "v2: only these steps; every step of the platform where absent.",
       "type": "array",
       "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
     },
@@ -37,6 +38,23 @@
       "description": "v2: a build of the role's tree as it stands. In v3 the builder has **tree** record the tree, found by the task in the envelope, so the request names no `head` and no `source` path.",
       "type": "boolean"
     },
+    "worktree_trigger": {
+      "description": "v2 `Trigger`, under v2's wire name `worktree_trigger` (a name from before v2's version 5, when only a worktree build named one): which steps run by their `on`. `full` where absent.",
+      "oneOf": [
+        {"enum": ["full", "release_tag", "workflow_dispatch", "nightly", "manual"]},
+        {
+          "type": "object",
+          "properties": {
+            "pull_request": {
+              "type": "object",
+              "properties": {"base": {"type": ["string", "null"]}, "full": {"type": "boolean"}},
+              "required": ["full"]
+            }
+          },
+          "required": ["pull_request"]
+        }
+      ]
+    },
     "full": {
       "description": "v2: every step, none left out by its path filter. A gate's.",
       "type": "boolean"
@@ -48,13 +66,13 @@
     },
     "requester": {"type": "string"},
     "purpose": {
-      "description": "Added (card): what the build is for. It stands in for v2's `Trigger` and the job flags `verdict`, `at_ready` and `worktree_trigger`.",
+      "description": "Added (card): what the build is for. It stands in for v2's job flags `verdict` and `at_ready`; `worktree_trigger` still selects the steps.",
       "enum": ["iterate", "ready", "gate", "custom", "release", "artifact"]
     },
     "unit": {
-      "description": "Added (card): the unit built.",
+      "description": "Added (card): the unit.",
       "type": "string",
-      "pattern": "^[a-z][a-z0-9-]{0,39}$"
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
     },
     "platform": {
       "description": "Added (card): the platform to build on, where the asker wants one (v2 `Platform`).",

@@ -1,13 +1,13 @@
 {
   "env": {
-    "id": "01JFH000000000000000000027",
+    "id": "01JFH000000000000000000028",
     "kind": "req.builder.log",
     "v": 1,
-    "time": "2026-12-18T16:41:07Z",
+    "time": "20261218T164107Z",
     "sender": "bridge.host-a",
     "seat": "seat-a",
-    "until": "2026-12-18T16:46:07Z",
-    "reply": "reply.bridge.host-a.01JFH000000000000000000027"
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.bridge.host-a.28"
   },
   "body": {"id": "20261218-170511-b07e42", "step": "clippy", "bytes": "0-65535"}
 }

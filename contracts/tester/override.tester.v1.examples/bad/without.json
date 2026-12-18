@@ -1,17 +1,17 @@
 {
   "env": {
-    "id": "01JFH000000000000000000072",
+    "id": "01JFH000000000000000000078",
     "kind": "req.tester.override",
     "v": 1,
-    "time": "2026-12-18T16:41:07Z",
+    "time": "20261218T164107Z",
     "sender": "operator",
-    "until": "2026-12-18T16:46:07Z",
-    "reply": "reply.operator.01JFH000000000000000000072"
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.operator.78"
   },
   "body": {
     "way": "without",
-    "item": "20261218-172233-9c04ee",
+    "item": {"id": "20261218-172233-9c04ee"},
     "reason": "not a way of the tester",
-    "options": {"step": "integration"}
+    "value": "integration"
   }
 }

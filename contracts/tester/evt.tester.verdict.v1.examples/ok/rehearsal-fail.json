@@ -1,13 +1,23 @@
 {
   "env": {
-    "id": "01JFH000000000000000000046",
+    "id": "01JFH000000000000000000050",
     "kind": "evt.tester.verdict",
     "v": 1,
-    "time": "2026-12-18T16:41:07Z",
+    "time": "20261218T164107Z",
     "sender": "tester"
   },
   "body": {
+    "v": 1,
     "id": "20261218-180001-a17f3b",
+    "repo": "hgl-ai",
+    "host": "test-a",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "started_at": "20261218T180001Z",
+    "log_dir": "",
+    "steps": [{"name": "rehearse", "status": "fail", "exit": 1}],
+    "status": "fail",
     "word": "fail",
     "kind": "rehearsal",
     "set": {

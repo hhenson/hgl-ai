@@ -1,9 +1,10 @@
 {
-  "description": "req.tester.run: test what was built (tester card). Extracted from v2's `BuildJob` (tests are steps of the same job in v2), less what names the source (`head`, `base`, `worktree`, `cold`: the build names them, and the tester compiles nothing). A rehearsal is run for each request.",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.tester.run: test what was built (tester card). From v2's `BuildJob` (tests are steps of the same job in v2). Left out: what names the source (`head`, `base`, `issue`, `worktree`, `source`, `cold`, `train_base`, `measurement`: the build names them, and the tester compiles nothing), `recipe_rev`, `verdict`, `full` and `at_ready` (release tests follow the build), `v` and `reply_to` (the envelope's). Added: `kind`, `build`, `times`, `set`. A rehearsal is run for each request.",
   "type": "object",
   "properties": {
     "id": {
-      "description": "The run's id, chosen by the asker as v2's `BuildJob.id`. The reply is accepted with `{\"id\"}`.",
+      "description": "The run's id, chosen by the asker as v2's `BuildJob.id`. The reply is `accepted` with `{\"id\"}`.",
       "type": "string",
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
@@ -14,6 +15,23 @@
       "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
     },
     "keep_going": {"type": "boolean"},
+    "worktree_trigger": {
+      "description": "v2 `Trigger`, under v2's wire name `worktree_trigger` (a name from before v2's version 5, when only a worktree build named one): which steps run by their `on`. `full` where absent.",
+      "oneOf": [
+        {"enum": ["full", "release_tag", "workflow_dispatch", "nightly", "manual"]},
+        {
+          "type": "object",
+          "properties": {
+            "pull_request": {
+              "type": "object",
+              "properties": {"base": {"type": ["string", "null"]}, "full": {"type": "boolean"}},
+              "required": ["full"]
+            }
+          },
+          "required": ["pull_request"]
+        }
+      ]
+    },
     "notify": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
     "requester": {"type": "string", "minLength": 1},
     "kind": {
@@ -32,7 +50,7 @@
       "maximum": 1000
     },
     "set": {
-      "description": "No v2 source (v2 tests one repository's build): a release set, each unit at its version by the builds of its artifacts, one per platform.",
+      "description": "Added; no v2 source (v2 tests one repository's build): a release set, each unit at its version by the builds of its artifacts, one per platform.",
       "type": "object",
       "properties": {
         "units": {
@@ -40,7 +58,7 @@
           "items": {
             "type": "object",
             "properties": {
-              "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$"},
+              "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
               "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
               "builds": {
                 "type": "array",
@@ -59,7 +77,7 @@
           }
         },
         "deploy": {
-          "description": "The build of deploy whose artifact carries `rehearsal.toml`.",
+          "description": "The build of deploy whose artifact carries the rehearsal's recipe.",
           "type": "string",
           "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
         }

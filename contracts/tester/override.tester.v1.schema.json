@@ -1,33 +1,41 @@
 {
-  "description": "The tester's ways out: the body of `req.tester.override`, from the operator alone (card, 'The way out'). The answer and the record are the common `reply.v1` and `override-record.v1`.",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.tester.v1: the tester's ways out (card, \"The way out\"), as the body of `req.tester.override`: `override.v1`, with what each way names. The reply and the record are `reply.v1` and `override-record.v1`.",
+  "$ref": "../common/override.v1.schema.json",
   "type": "object",
-  "properties": {
-    "way": {"enum": ["end", "fresh", "skip", "unskip"]},
-    "item": {"description": "The item, named exactly as the operator read it."},
-    "reason": {"type": "string", "minLength": 1, "maxLength": 2048},
-    "thread": {"type": "string", "minLength": 1, "maxLength": 160}
-  },
-  "required": ["way", "item", "reason"],
+  "properties": {"way": {"enum": ["end", "fresh", "skip", "unskip"]}},
   "oneOf": [
     {
       "description": "`end RUN` (rewrite a record). v2 `cancel`: the run is ended as not run.",
       "properties": {
         "way": {"const": "end"},
-        "item": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}},
+          "required": ["id"]
+        }
       }
     },
     {
       "description": "`fresh RUN` (bypass a control): run again though a verdict for the same artifacts and recipe is held; the earlier run's record is marked `replaced`. v2 `cold` on a new job.",
       "properties": {
         "way": {"const": "fresh"},
-        "item": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}},
+          "required": ["id"]
+        }
       }
     },
     {
-      "description": "`skip MESSAGE`, `unskip MESSAGE`: every service's, served by the kit. The item is a message's id.",
+      "description": "`skip MESSAGE`, `unskip MESSAGE`: every service's, which the kit serves. The item is the message's envelope id.",
       "properties": {
         "way": {"enum": ["skip", "unskip"]},
-        "item": {"type": "string", "minLength": 1, "maxLength": 160}
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"}},
+          "required": ["id"]
+        }
       }
     }
   ]

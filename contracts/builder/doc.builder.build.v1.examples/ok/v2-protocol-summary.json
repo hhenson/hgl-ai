@@ -35,8 +35,8 @@
   "warnings_total": 4,
   "warnings": {"unused_variables": 3, "dead_code": 1},
   "log_dir": "",
-  "arch": "x86_64",
   "started_at": "20261127T083000Z",
+  "arch": "x86_64",
   "purpose": "iterate",
   "unit": "compiler"
 }

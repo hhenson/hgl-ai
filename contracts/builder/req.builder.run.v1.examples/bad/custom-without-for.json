@@ -3,10 +3,10 @@
     "id": "01JFH000000000000000000020",
     "kind": "req.builder.run",
     "v": 1,
-    "time": "2026-12-18T16:41:07Z",
+    "time": "20261218T164107Z",
     "sender": "bridge.host-a",
-    "until": "2026-12-18T16:46:07Z",
-    "reply": "reply.bridge.host-a.01JFH000000000000000000020"
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.bridge.host-a.20"
   },
   "body": {
     "id": "20261218-170511-b07e42",

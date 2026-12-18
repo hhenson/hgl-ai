@@ -1,12 +1,12 @@
 {
   "env": {
-    "id": "01JFH000000000000000000058",
+    "id": "01JFH000000000000000000064",
     "kind": "req.tester.run",
     "v": 1,
-    "time": "2026-12-18T16:41:07Z",
+    "time": "20261218T164107Z",
     "sender": "bridge.host-a",
-    "until": "2026-12-18T16:46:07Z",
-    "reply": "reply.bridge.host-a.01JFH000000000000000000058"
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.bridge.host-a.64"
   },
   "body": {"id": "20261218-172233-9c04ee", "kind": "custom", "build": "20261127-083000-3fa9c1"}
 }

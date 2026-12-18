@@ -1,28 +1,26 @@
-# The tester's rights on the hub (contracts/README.md, "Rights follow the names").
-# It publishes evt.tester.> and writes doc.tester.>. Senders are hub identities;
-# `bridge.<host>` is each work host's bridge, which checks the role of its seat.
-# It reads the builder's artifacts by the grant in contracts/builder/hub.toml.
+# The tester's rights on the hub, read as file.hub.v1 (contracts/README.md, "Rights
+# follow the names"). It publishes evt.tester.> and writes doc.tester.>.
 unit = "tester"
 identity = "tester"
 
-# Exceptions: the `test` note, the summary of a run to the seat that asked.
-notes = ["test"]
+# The exception: the `test` note to the seat that asked.
+[[access]]
+target = { kind = "subjects", subject = "note.>" }
+access = "w"
 
-# Who may send each req.tester.<name> (page 3, "Who may ask what").
-[requests."req.tester.run"]
-senders = ["bridge.<host>", "deploy", "operator"]
-note = "a bridge for its roles; deploy for a rehearsal"
+# Who may send each req.tester.<name> (page 3, "Who may ask what"). `bridge` is each
+# work host's bridge, for the roles of its seats.
+[[request]]
+name = "req.tester.run"
+senders = ["bridge", "deploy", "operator"]
+note = "deploy for a rehearsal"
 
-[requests."req.tester.again"]
-senders = ["coordinator", "deploy", "bridge.<host>", "operator"]
-note = "coordinator by rule; deploy for a run it waits for; a bridge for its controller role only"
+[[request]]
+name = "req.tester.again"
+senders = ["coordinator", "deploy", "bridge", "operator"]
+roles = ["controller"]
+note = "the coordinator by rule; deploy for a run it waits for"
 
-[requests."req.tester.log"]
-senders = ["bridge.<host>", "operator"]
-note = "a bridge for its roles"
-
-[requests."req.tester.health"]
-senders = ["deploy", "operator"]
-
-[requests."req.tester.override"]
-senders = ["operator"]
+[[request]]
+name = "req.tester.log"
+senders = ["bridge", "operator"]

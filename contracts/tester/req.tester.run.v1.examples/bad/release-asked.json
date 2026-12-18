@@ -1,12 +1,12 @@
 {
   "env": {
-    "id": "01JFH000000000000000000060",
+    "id": "01JFH000000000000000000066",
     "kind": "req.tester.run",
     "v": 1,
-    "time": "2026-12-18T16:41:07Z",
+    "time": "20261218T164107Z",
     "sender": "operator",
-    "until": "2026-12-18T16:46:07Z",
-    "reply": "reply.operator.01JFH000000000000000000060"
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.operator.66"
   },
   "body": {"id": "20261218-172233-9c04ee", "kind": "release", "build": "20261127-083000-3fa9c1"}
 }
