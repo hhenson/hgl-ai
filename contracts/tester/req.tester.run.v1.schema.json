@@ -52,11 +52,6 @@
         }
       },
       "required": ["units", "deploy"]
-    },
-    "seat": {
-      "description": "For a role's run: the seat that asked, which the bridge sets. The `test` note goes there.",
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
     }
   },
   "required": ["kind"],

@@ -13,7 +13,6 @@
     "kind": "custom",
     "build": "20261218-163402-3fa9c1",
     "tests": ["integration::again_after_restart"],
-    "times": 20,
-    "seat": "w4"
+    "times": 20
   }
 }

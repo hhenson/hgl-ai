@@ -15,7 +15,6 @@
     "purpose": "iterate",
     "unit": "builder",
     "tree": "hgl-ai#2406",
-    "seat": "w3",
     "test": {"what": "named", "tests": ["unit::recipe"], "times": 1}
   }
 }

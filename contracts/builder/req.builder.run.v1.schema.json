@@ -47,11 +47,6 @@
         "times": {"type": "integer", "minimum": 1, "maximum": 1000}
       },
       "required": ["what"]
-    },
-    "seat": {
-      "description": "For a role's build: the seat that asked, which the bridge sets. The `build` or `test` note goes there.",
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
     }
   },
   "required": ["purpose", "unit"],
