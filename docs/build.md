@@ -1304,9 +1304,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   verdict is renewed at each attachment, with the leader's budget and 5 minutes, and
   again if it then runs. A renewal that failed is retried each poll, and a leader that
   re-leads its record under the same ID is shown again. The gate keeps the last bound
-  it confirmed, starting with the one written before admission. When that bound is
-  within two polls of lapsing, read after the renewal returns, the gate leaves the
-  admission and runs. Admission, these writes, the veto reads and the final stop read
+  it confirmed, starting with the one written before admission. Every hub read,
+  renewal and poll while it waits ends two polls before that bound. The gate then
+  leaves the admission and runs, so a slow or failing hub never carries it past the
+  bound. Admission, these writes, the veto reads and the final stop read
   run in the job's stop budget (hgl-ai#1699). A stopped job starts no further liveness
   read. An answered gate then runs its own offline Cargo preflight. After it, the veto
   is read again: a failure recorded while the gate followed or ran its preflight

@@ -185,8 +185,9 @@ impl Hub for Fake {
             let mut w = self.world.borrow_mut();
             (w.renewals.pop_front(), w.renewal_takes)
         };
-        if !takes.is_zero() {
-            tokio::time::advance(takes).await;
+        // Virtual time passes a second at a time, so a deadline can end the wait.
+        for _ in 0..takes.as_secs() {
+            tokio::time::advance(Duration::from_secs(1)).await;
         }
         next.unwrap_or(Renewal::Unbounded)
     }

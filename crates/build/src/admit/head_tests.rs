@@ -1489,3 +1489,42 @@ async fn a_vetoed_gate_supersedes_the_records_pass() {
     assert_eq!(hub.follows(), 0);
     assert_eq!(hub.record(&key).unwrap().leader, "g");
 }
+
+/// r5 round 3: consecutive slow renewals that fail never carry a following gate past
+/// its confirmed bound. Each wait on the hub, the next renewal included, ends where the
+/// gate must leave (two polls before the bound). With a 15 s renewal the first returns
+/// clear of the bound, the gate polls and starts another, which would return 5 s after
+/// the bound were it not cut short.
+#[tokio::test(start_paused = true)]
+async fn consecutive_slow_failed_renewals_never_pass_the_bound() {
+    for takes in [5, 10, 15, 20, 25, 40] {
+        let hub = Fake::new();
+        let a = author_identity(&author("a"));
+        let long = Me {
+            budget: Duration::from_secs(3600),
+            ..me("a", false)
+        };
+        admit(&mut hub.clone(), &long, &a, &POLICY, None, || false)
+            .await
+            .unwrap();
+        let bound = hub.now() + chrono::Duration::seconds(30);
+        hub.renew(std::iter::repeat_n(Renewal::Failed, 64));
+        hub.renewals_take(Duration::from_secs(takes));
+        let gm = Me {
+            bound: Some(bound),
+            ..me("g", true)
+        };
+        let mut h = hub.clone();
+        let g = gate_identity(&gate("g"));
+        let out = admit(&mut h, &gm, &g, &POLICY, None, || false)
+            .await
+            .unwrap();
+        assert_eq!(out, Some(Outcome::Run(None)), "renewals take {takes} s");
+        assert!(
+            hub.now() < bound,
+            "renewals take {takes} s: left at {}",
+            hub.now()
+        );
+        assert_eq!(hub.record(&a.key()).unwrap().leader, "a");
+    }
+}

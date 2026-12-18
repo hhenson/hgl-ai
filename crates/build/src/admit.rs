@@ -600,7 +600,11 @@ pub async fn admit<H: Hub>(
         if followed.is_some() {
             handover = None;
         }
-        let read = hub.read(&key).await?;
+        // A gate's waits on the hub end where its confirmed bound requires it to leave.
+        let Some(read) = before(hub.now(), leave_by(bound), hub.read(&key)).await else {
+            return Ok(lapsing(&key));
+        };
+        let read = read?;
         // The leader it attached to is no longer the record's (it ended and another job
         // leads now, or the record was swept). Its failure still answers the job. Its
         // pass never does: how many runs of the identity followed it, and whether one of
@@ -611,7 +615,16 @@ pub async fn admit<H: Hub>(
         {
             // Between author jobs only: a gate's failure, or a failure a gate would
             // take, may lie outside the other's plan (hgl-ai#2354).
-            if let Some(s) = hub.result(&result_key(&key, &leader)).await?
+            let Some(result) = before(
+                hub.now(),
+                leave_by(bound),
+                hub.result(&result_key(&key, &leader)),
+            )
+            .await
+            else {
+                return Ok(lapsing(&key));
+            };
+            if let Some(s) = result?
                 && s.status == BuildStatus::Fail
                 && !crosses(identity.is_head(), &s, me)
                 && hub.owns(&leader, &s.host, None).await?
@@ -689,7 +702,12 @@ pub async fn admit<H: Hub>(
                 // record): show and publish again until that is confirmed.
                 let current = (a.leader.clone(), a.until.clone());
                 if shown.as_ref() != Some(&current) {
-                    match hub.following(a).await {
+                    // A renewal that does not return in time carries the gate no further.
+                    let Some(renewal) = before(hub.now(), leave_by(bound), hub.following(a)).await
+                    else {
+                        return Ok(lapsing(&key));
+                    };
+                    match renewal {
                         Renewal::Failed => {}
                         Renewal::Unbounded => shown = Some(current),
                         Renewal::Until(b) => {
@@ -701,34 +719,58 @@ pub async fn admit<H: Hub>(
                 // A gate leaves before the bound it last confirmed could lapse unseen:
                 // the next read comes a poll later (hgl-ai#2354). It then runs itself.
                 // Read the time anew: the renewal may have waited.
-                if let Some(b) = bound
-                    && hub.now() + chrono::Duration::from_std(FOLLOW_POLL * 2).unwrap_or_default()
-                        >= b
-                {
-                    tracing::warn!(
-                        "admission record {key}: its running bound would lapse; leaving"
-                    );
-                    return Ok(Some(Outcome::Run(None)));
+                if leave_by(bound).is_some_and(|by| hub.now() >= by) {
+                    return Ok(lapsing(&key));
                 }
                 // A stopped job starts no further hub read (hgl-ai#1699).
                 if cancelled() {
                     return Ok(None);
                 }
-                absent = if hub.live(&a.label).await.unwrap_or(true) {
-                    0
-                } else {
-                    absent + 1
+                let Some(live) = before(hub.now(), leave_by(bound), hub.live(&a.label)).await
+                else {
+                    return Ok(lapsing(&key));
                 };
+                absent = if live.unwrap_or(true) { 0 } else { absent + 1 };
                 if cancelled() {
                     return Ok(None);
                 }
-                tokio::time::sleep(FOLLOW_POLL).await;
+                let polled = before(hub.now(), leave_by(bound), tokio::time::sleep(FOLLOW_POLL));
+                if polled.await.is_none() {
+                    return Ok(lapsing(&key));
+                }
                 if cancelled() {
                     return Ok(None);
                 }
             }
         }
     }
+}
+
+/// When a gate whose `running` verdict holds `bound` must have left its admission
+/// (hgl-ai#2354): two polls before, time to run and publish a new bound.
+fn leave_by(bound: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    bound.map(|b| b - chrono::Duration::from_std(FOLLOW_POLL * 2).unwrap_or_default())
+}
+
+/// `fut`, unless the hub's clock (`now` as it starts) reaches `by` first: no hub read,
+/// renewal or poll carries a following gate past the bound its verdict holds
+/// (hgl-ai#2354). `None`: it must leave.
+async fn before<T>(
+    now: DateTime<Utc>,
+    by: Option<DateTime<Utc>>,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let Some(by) = by else {
+        return Some(fut.await);
+    };
+    let left = (by - now).to_std().ok().filter(|d| !d.is_zero())?;
+    tokio::time::timeout(left, fut).await.ok()
+}
+
+/// A gate leaving its admission before its `running` bound lapses: it runs itself.
+fn lapsing(key: &str) -> Option<Outcome> {
+    tracing::warn!("admission record {key}: its running bound would lapse; leaving");
+    Some(Outcome::Run(None))
 }
 
 /// Record the leader's final summary in the record it leads (`key`). Nothing when
