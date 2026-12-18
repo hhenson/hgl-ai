@@ -7,9 +7,9 @@
   },
   "boot": "b7c1e2a0-0001",
   "seats": [
-    "w90",
-    "w91",
-    "neon"
+    "impl-1",
+    "impl-2",
+    "rev-1"
   ],
   "units": [
     {

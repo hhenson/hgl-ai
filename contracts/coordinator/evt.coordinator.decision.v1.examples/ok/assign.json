@@ -16,7 +16,7 @@
       "issue": 2385
     },
     "step": "assign",
-    "seat": "w90",
+    "seat": "impl-1",
     "reason": "first free complex implementor under the hgl-ai cap",
     "rule": "assign-by-capability",
     "trigger": {
@@ -24,8 +24,8 @@
       "id": "forge-issue-2385-labelled"
     },
     "candidates": [
-      "w90",
-      "w91"
+      "impl-1",
+      "impl-2"
     ],
     "rules_revision": 41
   }

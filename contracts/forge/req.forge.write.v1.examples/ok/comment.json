@@ -5,14 +5,14 @@
     "v": 1,
     "time": "20261218T170000Z",
     "sender": "bridge-build-1",
-    "seat": "w90",
+    "seat": "impl-1",
     "role": "implementor",
     "until": "20261218T170500Z",
     "reply": "_INBOX.bridge-build-1.fw-20261218-002"
   },
   "body": {
     "op": "comment",
-    "key": "w90:2385:findings-1",
+    "key": "impl-1:2385:findings-1",
     "repo": "hgl-ai",
     "number": 2385,
     "body": "Validation: the contracts' examples, local."

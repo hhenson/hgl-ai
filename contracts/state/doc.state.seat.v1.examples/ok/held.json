@@ -1,5 +1,5 @@
 {
-  "seat": "w91",
+  "seat": "impl-2",
   "host": "build-1",
   "role": "implementor",
   "state": "held",
@@ -14,6 +14,6 @@
   },
   "folded": {
     "place": 88010,
-    "id": "bridge-seat-w91-12"
+    "id": "bridge-seat-impl-2-12"
   }
 }

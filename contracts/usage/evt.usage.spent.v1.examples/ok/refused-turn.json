@@ -12,14 +12,14 @@
     "scope": "all",
     "window": "week",
     "resets_at": "20261221T000000Z",
-    "seat": "w90",
+    "seat": "impl-1",
     "host": "build-1",
     "family": "claude",
-    "model": "claude-opus-5-5",
+    "model": "model-a",
     "at": "20261218T163000Z",
     "from": {
       "place": 88004,
-      "id": "bridge-turn-w90-115901"
+      "id": "bridge-turn-impl-1-115901"
     }
   }
 }

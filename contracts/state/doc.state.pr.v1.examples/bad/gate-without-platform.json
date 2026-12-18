@@ -11,16 +11,16 @@
   "state": "open",
   "draft": false,
   "risk": "ordinary",
-  "author": "w90",
+  "author": "impl-1",
   "ready": {
     "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
-    "seat": "w90",
+    "seat": "impl-1",
     "place": 88001
   },
   "receipts": [
     {
       "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
-      "seat": "neon",
+      "seat": "rev-1",
       "family": "gemini",
       "verdict": "clean",
       "place": 88200

@@ -18,14 +18,14 @@
       "issue": 2385
     },
     "step": "review",
-    "seat": "neon",
+    "seat": "rev-1",
     "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
     "pr": 2410,
     "reason": "Ready and the pull request at this head have arrived",
     "rule": "review-round-1",
     "trigger": {
       "place": 88001,
-      "id": "roles-ready-w90-2410"
+      "id": "roles-ready-impl-1-2410"
     }
   }
 }

@@ -7,13 +7,13 @@
   "state": "review",
   "seats": [
     {
-      "seat": "w90",
+      "seat": "impl-1",
       "role": "implementor",
       "since": "20261218T163359Z",
       "note": "n-115922"
     },
     {
-      "seat": "neon",
+      "seat": "rev-1",
       "role": "reviewer",
       "since": "20261218T190000Z"
     }
@@ -23,7 +23,7 @@
   "decision": "dec-2385-review-1",
   "waits": {
     "on": "review",
-    "detail": "neon",
+    "detail": "rev-1",
     "since": "20261218T190000Z"
   },
   "folded": {

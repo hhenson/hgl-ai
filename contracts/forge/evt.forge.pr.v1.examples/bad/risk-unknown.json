@@ -19,7 +19,7 @@
     "base": "main",
     "branch": "codex/q2385-v3-contracts-the-flow-services",
     "draft": false,
-    "author": "hgl-bot",
+    "author": "bot-login",
     "task": {
       "repo": "hgl-ai",
       "issue": 2385

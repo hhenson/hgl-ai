@@ -16,13 +16,13 @@
       "issue": 2385
     },
     "step": "assign",
-    "seat": "w91",
-    "reason": "operator: w90's host is down",
+    "seat": "impl-2",
+    "reason": "operator: impl-1's host is down",
     "rule": "override",
     "supersedes": "dec-2385-assign-1",
     "override": {
       "request": "ov-20261218-030",
-      "over": "w90"
+      "over": "impl-1"
     }
   }
 }

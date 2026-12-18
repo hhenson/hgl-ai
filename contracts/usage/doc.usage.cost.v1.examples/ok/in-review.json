@@ -7,20 +7,20 @@
   },
   "runs": [
     {
-      "seat": "w90",
+      "seat": "impl-1",
       "role": "implementor",
       "family": "claude",
-      "model": "claude-opus-5-5",
+      "model": "model-a",
       "turns": 3,
       "input_tokens": 1800000,
       "output_tokens": 95000,
       "seconds": 5400
     },
     {
-      "seat": "neon",
+      "seat": "rev-1",
       "role": "reviewer",
       "family": "gemini",
-      "model": "gemini-3-pro",
+      "model": "model-b",
       "turns": 1
     }
   ],
@@ -28,6 +28,6 @@
   "failures": 0,
   "folded": {
     "place": 88800,
-    "id": "roles-run-neon-2410-1"
+    "id": "roles-run-rev-1-2410-1"
   }
 }

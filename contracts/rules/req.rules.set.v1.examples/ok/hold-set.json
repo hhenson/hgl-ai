@@ -16,7 +16,7 @@
       "name": "7",
       "host": "build-1",
       "seats": [
-        "w90"
+        "impl-1"
       ],
       "reason": "disk check",
       "by": "controller",

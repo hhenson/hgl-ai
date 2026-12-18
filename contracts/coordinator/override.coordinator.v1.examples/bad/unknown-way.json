@@ -16,10 +16,10 @@
         "issue": 2385
       },
       "step": "assign",
-      "seat": "w91",
-      "over": "w90"
+      "seat": "impl-2",
+      "over": "impl-1"
     },
-    "reason": "w90's host is down",
+    "reason": "impl-1's host is down",
     "thread": "q-7a1b2c3d"
   }
 }
