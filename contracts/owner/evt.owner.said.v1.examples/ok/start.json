@@ -11,7 +11,7 @@
     "said": "start",
     "title": "The release cadence",
     "body": "Can we release weekly?",
-    "seat": "controller",
+    "seat": "seat-a",
     "user": "slack:U0123",
     "via": "slack"
   }

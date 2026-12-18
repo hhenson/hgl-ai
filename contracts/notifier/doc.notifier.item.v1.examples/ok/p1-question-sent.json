@@ -4,7 +4,7 @@
   "from": { "kind": "evt.roles.question", "id": "01JFH3000000000000000000Q1", "place": 4411 },
   "priority": "urgent",
   "title": "p1 question: Pick the lowering rule",
-  "link": "https://console.example/threads/q-0123abcd",
+  "link": "https://console.example/t/q-0123abcd",
   "thread": "q-0123abcd",
   "state": "sent",
   "channel": "ntfy",

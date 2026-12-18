@@ -35,7 +35,7 @@
       "kind": "homebrew-tap",
       "made_on": "linux-x86_64",
       "platforms": ["macos-arm64", "linux-x86_64", "linux-arm64"],
-      "repo": "homebrew-hgraph",
+      "repo": "homebrew-example",
       "formula": "hgl-ai",
       "flow": "workflow-pr",
       "checks": ["linux-formula"],

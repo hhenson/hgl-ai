@@ -3,12 +3,12 @@
   "kind": "conversation",
   "title": "The release cadence",
   "state": "open",
-  "seat": "controller",
+  "seat": "seat-a",
   "created_at": "20261201T090000Z",
   "updated_at": "20261201T091500Z",
   "messages": [
     { "sender": "owner", "user": "slack:U0123", "via": "slack", "at": "20261201T090000Z", "body": "Can we release weekly?" },
-    { "sender": "controller", "at": "20261201T091500Z", "body": "Yes, from the next tag." }
+    { "sender": "seat-a", "at": "20261201T091500Z", "body": "Yes, from the next tag." }
   ],
   "place": 7,
   "older": 0,

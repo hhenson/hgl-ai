@@ -3,7 +3,7 @@
   "kind": "question",
   "title": "A thread id of the wrong kind",
   "state": "open",
-  "seat": "controller",
+  "seat": "seat-a",
   "created_at": "20261127T100000Z",
   "updated_at": "20261127T100000Z",
   "place": 1
