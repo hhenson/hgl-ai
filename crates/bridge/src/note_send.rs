@@ -388,12 +388,13 @@ fn encode_reply<T: Serialize>(result: Result<T, String>) -> serde_json::Result<V
 
 /// A note was submitted, but its answer or the hub's acknowledgement was lost: it may
 /// have been published. A retry is a new note with its own creation time, so the hub
-/// stores another copy; only the open Land queue folds a same-head ask into the first.
+/// may store another copy (an identical one stamped in the same second shares its
+/// message ID and is dropped); only the open Land queue folds a same-head ask into the first.
 pub fn indeterminate_note(land_ask: bool, reason: impl std::fmt::Display) -> String {
     let check = if land_ask {
-        "Check `hgl-ai land pending` for the head before retrying. A retry is checked again and publishes another copy; the open queue keeps one ask per head at its first sequence."
+        "Check `hgl-ai land pending` for the head before retrying. A retry is checked again and may publish another copy; the open queue keeps one ask per head at its first sequence."
     } else {
-        "Check that it arrived before retrying: a retry publishes another copy."
+        "Check that it arrived before retrying: a retry may publish another copy."
     };
     format!("Note publication outcome unknown; it may have been published. {check} {reason}")
 }

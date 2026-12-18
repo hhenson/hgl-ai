@@ -2852,11 +2852,18 @@ async fn record_ask_decision(
                             == Some(policy::Model::Sol)
                 })
     {
-        let (report, _) = Box::pin(phases.time(
+        let (report, unread) = Box::pin(phases.time(
             "land check",
             check_with_asks(forge, s, bus, repo, *pr, Some(head), (asks, None)),
         ))
         .await?;
+        // As the service defers on an unread input, the decision is not saved
+        // on incomplete evidence, such as a peer whose pull could not be read.
+        if let Some(source) = unread {
+            return Err(crate::invalid(format!(
+                "Land verification incomplete: a {source} read failed"
+            )));
+        }
         if let Some(base) = base
             && report.main.as_ref() != Some(&base)
         {
@@ -3068,11 +3075,11 @@ async fn scan(
         None
     };
     // Every candidate ranks against the listed heads, so each pull read must
-    // show its listed head. A difference means a PR moved during the check.
-    let moved = std::sync::atomic::AtomicBool::new(
-        open.as_ref()
-            .is_ok_and(|open| open.iter().any(|o| o.number == pr && o.head != target.head)),
-    );
+    // show its listed head, still open, and an open target must be listed. A
+    // difference means a PR moved, opened or closed during the check.
+    let moved = std::sync::atomic::AtomicBool::new(open.as_ref().is_ok_and(|open| {
+        open.len() < OPEN_LIST_PAGE && !listed_as(&target, open.iter().find(|o| o.number == pr))
+    }));
     let gather = Gather {
         preference,
         forge,
@@ -3085,6 +3092,7 @@ async fn scan(
         // Every candidate ranks against the list its peers were chosen from, with
         // ranges read from the checkout that fetched those heads (hgl-ai#2275).
         stack_ranges: stack::CommitRanges::for_check(
+            Some(format!("land check {repo}#{pr} range reads")),
             open.as_deref().ok(),
             git.as_ref().ok().map(|d| d.path()),
         ),
@@ -3111,10 +3119,11 @@ async fn scan(
                 let peers: Vec<_> = open
                     .iter()
                     .filter(|o| o.number != pr)
-                    .map(|o| (o.number, o.head.clone()))
+                    .map(|o| (o.number, o.clone()))
                     .map(|(number, listed)| async move {
+                        // A failed read leaves the peer unread, which a decision refuses.
                         let pull = gather.pull(number).await;
-                        if pull.as_ref().is_ok_and(|p| p.head != listed) {
+                        if pull.as_ref().is_ok_and(|p| !listed_as(p, Some(&listed))) {
                             moved.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         Box::pin(gather.facts(number, None, pull, FactsScope::Land)).await
@@ -3148,6 +3157,7 @@ async fn scan(
     );
     phases.finish();
     gather.phases.finish();
+    gather.stack_ranges.finish();
     let unread = std::iter::once(&facts)
         .chain(others.iter().flatten())
         .find_map(|f| {
@@ -3191,6 +3201,16 @@ async fn scan(
         ),
         moved,
     ))
+}
+
+/// Whether a pull read agrees with the open list: open at its listed head, or
+/// closed and absent from the list.
+fn listed_as(pull: &LandPull, listed: Option<&crate::forge::OpenPrHead>) -> bool {
+    let open = pull.state == "open" && !pull.merged;
+    match listed {
+        Some(listed) => open && listed.head == pull.head,
+        None => !open,
+    }
 }
 
 #[cfg(test)]

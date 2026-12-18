@@ -73,6 +73,18 @@ impl Phases {
         }
     }
 
+    /// Calls and summed time of one phase so far.
+    pub(crate) fn calls(&self, phase: &str) -> (usize, Duration) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(name, ..)| *name == phase)
+            .map_or((0, Duration::ZERO), |&(_, calls, total)| {
+                (calls as usize, total)
+            })
+    }
+
     /// The caller logged the complete summary.
     pub(crate) fn finish(&self) {
         self.finished.store(true, Ordering::Relaxed);

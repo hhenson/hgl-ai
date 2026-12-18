@@ -3,13 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Result, order::Preference, resp};
 use crate::forge::{Forge, OpenPrHead};
+use crate::land::check::Phases;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::OnceCell;
-use tokio::time::Instant;
 
 pub(crate) struct Rank {
     pub position: usize,
@@ -75,6 +75,8 @@ pub(crate) fn blocks(
 }
 
 type CommitRange = Arc<BTreeSet<String>>;
+const CHECKOUT_READ: &str = "checkout range";
+const FORGE_READ: &str = "forge range";
 /// `(repository, main, head)`, and the one read of that range.
 type RangeCells = BTreeMap<(String, String, String), Arc<OnceCell<CommitRange>>>;
 
@@ -89,11 +91,13 @@ pub(crate) struct CommitRanges {
     entries: Mutex<RangeCells>,
     open: Option<Vec<OpenPrHead>>,
     git: Option<PathBuf>,
-    reads: Mutex<RangeReads>,
+    /// Reads by source, counted when they end or are cancelled.
+    reads: Phases,
     list_reads: AtomicUsize,
 }
 
-/// Range reads made by one check, by source, with their summed time.
+/// Range reads made by one check, by source, with their summed time. A checkout
+/// read that fails falls back to the forge and counts under both.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RangeReads {
     pub local: usize,
@@ -102,18 +106,36 @@ pub(crate) struct RangeReads {
 }
 
 impl CommitRanges {
-    pub(crate) fn for_check(open: Option<&[OpenPrHead]>, git: Option<&Path>) -> CommitRanges {
+    /// With a label, a check stopped before [`CommitRanges::finish`] logs its
+    /// range reads so far.
+    pub(crate) fn for_check(
+        label: Option<String>,
+        open: Option<&[OpenPrHead]>,
+        git: Option<&Path>,
+    ) -> CommitRanges {
         CommitRanges {
             open: open.map(<[_]>::to_vec),
             git: git.map(Path::to_path_buf),
+            reads: label.map(Phases::labelled).unwrap_or_default(),
             ..CommitRanges::default()
         }
     }
 
+    /// The caller logged the range reads.
+    pub(crate) fn finish(&self) {
+        self.reads.finish();
+    }
+
     /// Range reads made so far, and open-list reads beyond the list given.
     pub(crate) fn reads(&self) -> (RangeReads, usize) {
+        let (local, local_spent) = self.reads.calls(CHECKOUT_READ);
+        let (forge, forge_spent) = self.reads.calls(FORGE_READ);
         (
-            *self.reads.lock().expect("range reads"),
+            RangeReads {
+                local,
+                forge,
+                spent: local_spent + forge_spent,
+            },
             self.list_reads.load(Ordering::Relaxed),
         )
     }
@@ -142,23 +164,25 @@ impl CommitRanges {
             .or_default()
             .clone();
         cell.get_or_try_init(|| async {
-            let start = Instant::now();
             let local = match &self.git {
-                Some(git) => crate::land::history::unlanded(git, main, head).await.ok(),
+                Some(git) => self
+                    .reads
+                    .time(
+                        CHECKOUT_READ,
+                        crate::land::history::unlanded(git, main, head),
+                    )
+                    .await
+                    .ok(),
                 None => None,
             };
-            let from_checkout = local.is_some();
             let range = match local {
                 Some(range) => Ok(range),
-                None => forge.unlanded_commits(repo, main, head).await,
+                None => {
+                    self.reads
+                        .time(FORGE_READ, forge.unlanded_commits(repo, main, head))
+                        .await
+                }
             };
-            let mut reads = self.reads.lock().expect("range reads");
-            if from_checkout {
-                reads.local += 1;
-            } else {
-                reads.forge += 1;
-            }
-            reads.spent += start.elapsed();
             range.map(Arc::new)
         })
         .await
@@ -402,7 +426,7 @@ mod tests {
                 head: peer.clone(),
             },
         ];
-        let ranges = CommitRanges::for_check(Some(&open), None);
+        let ranges = CommitRanges::for_check(None, Some(&open), None);
         fx.run(async {
             let forge = forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
             for (pr, candidate, expected) in [(9, &head, Some(4)), (4, &peer, None)] {
@@ -450,7 +474,7 @@ mod tests {
         let (resume, wait) = tokio::sync::oneshot::channel();
         fx.api
             .on(Method::Get, "commits", 1, Hook::Hold(arrived, wait));
-        let ranges = CommitRanges::for_check(Some(&[]), None);
+        let ranges = CommitRanges::for_check(None, Some(&[]), None);
         fx.run(async {
             let forge = forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
             let (first, second, ()) = tokio::join!(
@@ -475,6 +499,34 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// hgl-ai#2275 r2: a range read cancelled while the forge holds it still counts,
+    /// so a Land check its bound stops reports where the time went.
+    #[tokio::test]
+    async fn a_cancelled_range_read_still_counts() {
+        let (main, head) = ("a".repeat(40), "b".repeat(40));
+        let fx = Fixture::new(&["r"]);
+        fx.api.set(|r| {
+            r.main = main.clone();
+            r.commit(&head, &main);
+        });
+        let (arrived, held) = tokio::sync::oneshot::channel();
+        let (_resume, wait) = tokio::sync::oneshot::channel::<()>();
+        fx.api
+            .on(Method::Get, "commits", 1, Hook::Hold(arrived, wait));
+        let ranges = CommitRanges::for_check(None, Some(&[]), None);
+        fx.run(async {
+            let forge = forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
+            let read = ranges.read(&forge, "r", &main, &head);
+            tokio::select! {
+                result = read => panic!("the held read finished: {:?}", result.err()),
+                arrived = held => arrived.unwrap(),
+            }
+        })
+        .await;
+        let (reads, _) = ranges.reads();
+        assert_eq!((reads.local, reads.forge), (0, 1));
     }
 
     #[tokio::test]

@@ -906,16 +906,41 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
             Some(&git.base),
         ))
         .await;
+        let inconclusive = inconclusive.unwrap_err().to_string();
         assert!(
-            inconclusive
-                .unwrap_err()
-                .to_string()
-                .contains("Land verification changed")
+            inconclusive.contains("Land verification incomplete: a forge pull list read failed"),
+            "{inconclusive}"
         );
         assert_eq!(
             before.revision,
             b.state_get(&key).await.unwrap().unwrap().revision
         );
+        // hgl-ai#2275 r2: a listed peer whose own read fails is unconfirmed, so
+        // the decision is not saved either.
+        fx.api.set(|r| {
+            r.pull(8, &head);
+        });
+        fx.api
+            .on(Method::Get, "pulls/8", 1, Hook::Fail(Reply::new(502, "{}")));
+        let unread_peer = Box::pin(land::check::record_ask_review(
+            &forge,
+            &fx.s,
+            &b,
+            &ask,
+            Some(&git.base),
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            unread_peer.contains("Land verification incomplete"),
+            "{unread_peer}"
+        );
+        assert_eq!(
+            before.revision,
+            b.state_get(&key).await.unwrap().unwrap().revision
+        );
+        fx.api.set(|r| r.issue(8).closed = true);
         register_author(&b, "alpha", hgl_ai_proto::Family::Gpt).await;
         let mut tree = b.trees().await.unwrap().pop().unwrap();
         tree.seat = receipt.sender.clone();

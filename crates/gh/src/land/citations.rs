@@ -202,29 +202,40 @@ async fn guard_ask_inner(
     parsed: &AskCitations,
 ) -> Result<()> {
     let forge = forge::Guarded::new(forge, crate::guard::Guard::new(Some(bus), None));
-    let started = tokio::time::Instant::now();
-    let verified = Box::pin(verify_ask(&forge, s, bus, parsed)).await?;
-    if let Some(report) = &verified {
-        tracing::info!("{}", report.text());
+    // Labelled, so a guard the bridge's bound cancels still logs where its time went.
+    let phases = super::check::Phases::labelled(format!(
+        "Land ask {}#{} guard",
+        parsed.ask.repo, parsed.ask.pr
+    ));
+    let checked = async {
+        let verified = phases
+            .time("citations", Box::pin(verify_ask(&forge, s, bus, parsed)))
+            .await?;
+        if let Some(report) = &verified {
+            tracing::info!("{}", report.text());
+        }
+        phases
+            .time(
+                "review record",
+                Box::pin(super::check::record_ask_review(
+                    &forge,
+                    s,
+                    bus,
+                    &parsed.ask,
+                    verified.as_ref().map(|v| v.main.as_str()),
+                )),
+            )
+            .await
     }
-    let cited = started.elapsed();
-    let recorded = Box::pin(super::check::record_ask_review(
-        &forge,
-        s,
-        bus,
-        &parsed.ask,
-        verified.as_ref().map(|v| v.main.as_str()),
-    ))
     .await;
     tracing::info!(
-        "Land ask {}#{} checked in {:.2}s: citations {:.2}s, review record {:.2}s",
+        "Land ask {}#{} checked: {}",
         parsed.ask.repo,
         parsed.ask.pr,
-        started.elapsed().as_secs_f64(),
-        cited.as_secs_f64(),
-        (started.elapsed() - cited).as_secs_f64(),
+        phases.summary(),
     );
-    recorded
+    phases.finish();
+    checked
 }
 
 fn resolve(id: &str, keys: &[String]) -> Result<String> {

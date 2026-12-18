@@ -127,7 +127,7 @@ Runbook publication remains a separate owner action.
    use `Builds: none` only if every changed path matches `verdicts_skip_paths`.
    The bridge checks the ask for up to 120 s before publishing it; a refusal
    publishes nothing. "Outcome unknown" means the reply or the hub's
-   acknowledgement was lost after submission; a retry publishes another copy,
+   acknowledgement was lost after submission; a retry may publish another copy,
    which the open queue folds into the first ask at that head. Verify the exact
    retained ask via `hgl-ai land pending --json`, including before retry after a
    lost reply. Reconcile any merge first.
