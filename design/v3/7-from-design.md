@@ -80,16 +80,18 @@ The eleven rules of v3 trace as follows.
 | V10 every unit is operated the same way. | O5 and O8. |
 | V11 the whole is proven at the rehearsal. | O3, with the tension below. |
 
-Four tensions with the objectives. Each is an open choice or a stated cost, not a silent
-change.
+Four tensions with the objectives. Each is a decision of the owner or a stated cost, not a
+silent change.
 
 1. **O3 and V11.** O3 is met when "every `main` builds and passes its tests on each
    platform it supports". In v3 every unit does, for each change. The units together are
-   proven before a deploy and every night, not for each change. Open choice 4.
+   proven before a deploy and every night, not for each change. The owner decided this on
+   2026-12-18 ([README](README.md#decided-by-the-owner), 4).
 2. **O3, O6 and the platforms of a unit.** A unit that runs only on the hub host is gated
    on that host's platform. That leaves a platform out, so by requirement 7 it is the
    owner's recorded choice: a row of the root-owned landing settings, not a line of the
-   unit's own files. Open choice 3.
+   unit's own files. The owner decided the principle on 2026-12-18
+   ([README](README.md#decided-by-the-owner), 3).
 3. **O7 and the lander.** The lander merges with git, an established tool. It no longer
    uses the forge's own merge. See the features drawn again.
 4. **O1 and V6.** One feature is more changes, so more reviews. A contract change is a

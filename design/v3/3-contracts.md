@@ -86,7 +86,7 @@ These are not repeated in the cards.
 | --- | --- |
 | **Job** | Connects a unit to the hub, its settings and its health check. |
 | **Owns** | Nothing on the hub. |
-| **Offers** | A library, one for each language in use: connect; publish an event; send a request; consume with acknowledgement; get, put-if-revision and watch a document; read the unit's settings; serve health; one log format. For tests: a hub in memory, and a player that replays contract examples and checks what the unit publishes. |
+| **Offers** | A library: connect; publish an event; send a request; consume with acknowledgement; get, put-if-revision and watch a document; read the unit's settings; serve health; one log format. For tests: a hub in memory, and a player that replays contract examples and checks what the unit publishes. |
 | **Reads** | **contracts**: the envelope only. |
 | **Guarantees** | Stamps the envelope. Delivers each message to a consumer at least once. Refuses a put on a stale revision. |
 | **Never** | Holds a message type other than the envelope, a rule of the flow, or a unit's setting. It stays small: today `proto`, `config` and `bus` are 59,883 lines; the kit's budget is a tenth of that. |

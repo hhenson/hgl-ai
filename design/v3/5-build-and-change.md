@@ -8,7 +8,7 @@ Status: proposed.
 contracts/<unit>/<name>.v1.schema.json     the schema of one contract
 contracts/<unit>/<name>.v1.examples/ok/    messages every reader must accept
 contracts/<unit>/<name>.v1.examples/bad/   messages every reader must refuse
-kit/                                       the kit, one directory for each language in use
+kit/                                       the kit
 units/<unit>/unit.toml                     what the unit is
 units/<unit>/recipe.toml                   how it is built and tested
 units/<unit>/...                           its manifest, lock file, source and tests
@@ -20,7 +20,6 @@ changes. `checks`, the deploy and the command line read it.
 ```toml
 name      = "bridge"
 job       = "Delivers each note to its seat by starting a turn."
-language  = "rust"
 platforms = ["linux", "macos", "windows"]
 provides  = ["bridge.seat.v1", "bridge.turn.v1", "bridge.account.v1", "bridge.run.v1"]
 consumes  = ["roles.turn-request.v1", "roles.turn-result.v1", "rules.document.v1",
@@ -61,10 +60,11 @@ to choose by path.
 The gate runs on the platforms that the root-owned landing settings ask for the unit. With
 no row for a unit, that is every platform the repository is gated on. The `platforms` line
 of `unit.toml` says where the unit may be installed. It does not choose the gate, so a pull
-request cannot lower its own gate. A unit that runs only on the hub host is gated on Linux
-only once the owner has set that row, with who decided, when and why, as requirement 7
-asks. That is an owner step with sudo, like every landing setting (hgl-ai#2356). Deploy
-installs a version on a host only where its gate passed on that host's platform.
+request cannot lower its own gate. The owner decided on 2026-12-18 that a unit is gated
+only on the platforms it runs on. So a unit that runs only on the hub host is gated on
+Linux only, from the time its row is set, with who decided, when and why, as requirement 7
+asks. Setting a row is an owner step with sudo, like every landing setting (hgl-ai#2356).
+Deploy installs a version on a host only where its gate passed on that host's platform.
 
 `checks` runs first, in seconds, before any compile:
 
@@ -78,7 +78,8 @@ installs a version on a host only where its gate passed on that host's platform.
 
 **One change, one unit (V6).** A pull request touches exactly one of: one directory under
 `units/`, `contracts/`, `kit/`, or documents. `checks` refuses anything else when the pull
-request opens.
+request opens. The rule is strict: a contract change and the unit that provides it are two
+changes (owner, 2026-12-18).
 
 **A feature is split in dependency order:**
 
@@ -113,15 +114,15 @@ Step 6 of the order the owner approved on hgl-ai#2356 on 2026-12-18.
 Three small changes. The two at order 2 run side by side. The bridge and the coordinator
 do not change: each acts on the holds that the document has, and a hold that has ended is
 no longer in it. None of the three builds or tests the coordinator, the lander, the
-builder or the installer. The gates shown are those of open choice 3 (a). Today the same
-feature would be one change to at least `proto`, `bus`, `bridge` and the command line, and
-a change to `proto` alone selects 47 of the 74 gate steps on Linux.
+builder or the installer. Each gate shown is on the one platform its unit runs on. Today
+the same feature would be one change to at least `proto`, `bus`, `bridge` and the command
+line, and a change to `proto` alone selects 47 of the 74 gate steps on Linux.
 
 ## What "each item builds and tests itself" requires
 
 | Of | Requirement |
 | --- | --- |
-| Repositories | One repository can stay: a unit is a directory, not a repository. See the open choice in the [README](README.md#open-choices-for-the-owner). |
+| Repositories | One repository, hgl-ai. A unit is a directory, not a repository (owner, 2026-12-18). |
 | Workspaces | None over the units. No shared lock file, no shared version. |
 | Versioning | A unit's version is a commit of `main` that changed it. Nothing is bumped by hand. The kit is named by commit. A contract's major version is in its name. |
 | Contracts | Every boundary has a schema and examples. A contract only grows. Two major versions are served side by side while readers move, and the old one is served until no installed or kept version reads it. |
@@ -154,5 +155,5 @@ To be measured on the first units; none of this is measured yet.
   inside it (page 1).
 - A unit owns a few of today's steps, not 57 of them. No single step of today's recipe has
   a median over 4.6 minutes on Linux or 7.9 on macOS.
-- The 13 units that run only on the hub host have no macOS gate, once the owner has set
-  that (open choice 3). Today the median change waits 44 to 49 minutes for it.
+- The 13 units that run only on the hub host have no macOS gate, once their rows are set
+  in the landing settings. Today the median change waits 44 to 49 minutes for it.

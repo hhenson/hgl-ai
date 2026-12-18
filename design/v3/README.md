@@ -1,7 +1,9 @@
 # hgl-ai v3: architecture proposal
 
-**Status: proposed, for the owner's review.** Nothing here is agreed. Migration is not
-planned here: it follows the owner's agreement. Tracking issue: hgl-ai#2362.
+**Status: proposed, for the owner's review.** The architecture is not agreed. On
+2026-12-18 the owner decided the five choices that the proposal put; they are
+[below](#decided-by-the-owner). Migration is not planned here: it follows the owner's
+agreement of the architecture. Tracking issue: hgl-ai#2362.
 
 **v3 starts from [`design/`](../README.md).** `design/` is the reference: a good starting
 point that is itself not yet agreed. The code is not the design. It is where `design/` has
@@ -32,8 +34,8 @@ The owner asked for this on 2026-12-18:
    examples. Under every unit there are two layers, the contracts and a small kit.
 5. **One change, one unit.** A feature is a contract change, then one change for each unit
    it affects, each gated alone on the platforms that unit runs on.
-6. **On language: migrate in Rust, make language a property of a unit, and run one measured
-   trial in Go** before choosing for new units.
+6. **The language is Rust.** Every unit is written in it. The smaller units are expected
+   to lower the cost of compiling.
 
 ## Read in order
 
@@ -43,7 +45,7 @@ The owner asked for this on 2026-12-18:
 4. [The key workflows](4-workflows.md). Eight sequence diagrams.
 5. [The build and change unit](5-build-and-change.md). How a unit builds alone and how a
    feature is split.
-6. [The implementation language](6-language.md). For debate.
+6. [The implementation language](6-language.md). Rust, decided.
 7. [v3 against `design/`](7-from-design.md). What is kept, what is drawn again, and where
    the code has not converged.
 
@@ -89,48 +91,21 @@ Where the first draft of v3 had followed the code and not `design/`, it now foll
 only through its bridge. No turn waits on a build. A question is an event. Each revision of
 the rules document is recorded on the forge. Page 7 lists all of these.
 
-## Open choices for the owner
+## Decided by the owner
 
-Each has one recommendation.
+The proposal put five choices to the owner. The owner decided all five on 2026-12-18. The
+record is on hgl-ai#2362.
 
-**1. Repositories.** A unit must build alone. Does it need its own repository?
-Example: a fix to the bridge.
-- (a) One repository; a unit is a directory. One place for issues, labels and caps.
-- (b) One repository for each unit. The forge enforces the boundary; 25 sets of settings.
-- (c) Three: foundations, hub-host units, work-host units.
+| | Matter | Decision | Example |
+| --- | --- | --- | --- |
+| 1 | Repositories | One repository, hgl-ai. Each unit is a directory. `checks` enforces the boundary. | A fix to the bridge is a change under `units/bridge/`. |
+| 2 | One change, one unit | Strict. A contract change and its provider are two changes. | A new optional field is one change. The unit that fills it is another. |
+| 3 | Platforms | A unit is gated only on the platforms it runs on. Each unit's platforms are rows of the root-owned landing settings, so a change cannot lower its own gate. | The coordinator runs only on the Linux hub host. Its gate has no macOS build. |
+| 4 | Where the whole is proven | At a rehearsal before each roll, and every night. | A builder change passes its own gate and breaks the lander's reading of a verdict. The rehearsal stops it before it is deployed, not before it lands. The fix adds the missing contract example. |
+| 5 | Language | Rust, with no trial of another language. See [page 6](6-language.md). | A unit cut out of today's code stays Rust. A new unit is written in Rust. |
 
-Recommended: **(a)**. `checks` enforces the boundary. A unit can move out later at no cost,
-because nothing links it.
-
-**2. How strict is "one change, one unit"?** Example: a new optional field and the unit
-that fills it.
-- (a) Strict. The contract is one change; the provider is another.
-- (b) A contract and its provider may share a change.
-
-Recommended: **(a)**. The contract change gates in seconds, and readers can start as soon
-as it lands.
-
-**3. Platforms by unit.** Example: the coordinator runs only on the Linux hub host.
-- (a) A unit is gated on the platforms it runs on. The owner sets them for each unit in
-  the root-owned landing settings, so a change cannot lower its own gate.
-- (b) Every unit is gated on every platform, as today.
-
-Recommended: **(a)**. It removes the 44 to 49 minute macOS gate from 13 units.
-
-**4. Where the whole is proven.** Example: a change to the builder that passes its own gate
-but breaks the lander's reading of a verdict.
-- (a) At the rehearsal: before each roll and every night.
-- (b) In every gate, as today.
-
-Recommended: **(a)**. (b) is today's loop. With (a) such a fault is stopped before it is
-deployed, not before it lands, and the fix adds the missing contract example.
-
-**5. Language.** See [page 6](6-language.md).
-- (a) Rust throughout; no trial.
-- (b) Migrate in Rust; one measured trial of a small unit in Go; then decide for new units.
-- (c) Write new units in Go from now.
-
-Recommended: **(b)**.
+On the language the owner said: "Stick with rust for now, hopefully the smaller surface
+makes the compiler cost less important."
 
 ## Not in this proposal
 
