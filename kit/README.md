@@ -27,9 +27,9 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 | Document | |
 | --- | --- |
 | `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the body and the event's id. |
-| `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once; `evt.<unit>.override` is published from it. |
-| `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`). |
-| `doc.<unit>.stuck.<id>` | The instance that holds a message it cannot get past; another leaves its `skip` to it. |
+| `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. |
+| `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`), written before `term`: any instance that has the message at that place terminates it. `unskip` takes it by revision before the unit has it, and marks it `given`. |
+| `doc.<unit>.stuck.<id>` | A message that an instance cannot get past, whole with its place, so that any instance can take its `skip`. |
 
 The one-call harness writes the `ok` examples of each document that a unit reads, and
 answers each request that it sends to another unit `accepted`. A file that a unit
