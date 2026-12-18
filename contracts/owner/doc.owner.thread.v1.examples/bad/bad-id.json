@@ -1,10 +1,1 @@
-{
-  "id": "x-12345678",
-  "kind": "question",
-  "title": "A thread id of the wrong kind",
-  "state": "open",
-  "seat": "seat-a",
-  "created_at": "20261127T100000Z",
-  "updated_at": "20261127T100000Z",
-  "place": 1
-}
+{ "id": "x-12345678", "state": "open", "kind": "question", "title": "T", "seat": "seat-a", "created_at": "20261127T100000Z", "updated_at": "20261127T100000Z", "messages": [], "seq": 1 }

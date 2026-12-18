@@ -7,5 +7,5 @@
     "sender": "operator",
     "until": "20261218T031500Z"
   },
-  "body": { "way": "roll", "item": "builder@2026.12.3", "builds": [ { "platform": "linux-x86_64", "build": "b-6e2950" } ], "reason": "the rehearsal fails by a fault of its own (hgl-ai#2500)", "thread": "q-0123abcd" }
+  "body": { "way": "roll", "item": "builder@2026.12.3", "builds": { "linux-x86_64": "b-6e2950" }, "reason": "the rehearsal fails by a fault of its own (hgl-ai#2500)", "thread": "q-0123abcd" }
 }

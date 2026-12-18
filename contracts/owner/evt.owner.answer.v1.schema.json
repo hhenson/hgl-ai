@@ -1,21 +1,16 @@
 {
-  "description": "evt.owner.answer: the owner answered a question, once, on its thread. Body of the message; the envelope's `about` names the issue the thread concerns. From v2's owner `answer` event and `Answer` (crates/owner/src/event.rs, model.rs).",
+  "description": "evt.owner.answer: the owner answered a question. Extracted from v2's owner `Event` with `Body::Answer` (crates/owner/src/event.rs), wire names kept: `v`, `sender` and `at` are the envelope's `v`, `sender` and `time`; `id` stays in the body as the thread's id (v2's `Event.id` is the thread, not the message). Added: `relayed`. In v2 this was an event on the owner's own stream; in v3 the owner unit publishes it on `evt.>` after it accepts req.owner.answer.",
   "type": "object",
-  "required": ["thread", "choice", "user", "via"],
+  "required": ["id", "type", "choice"],
   "properties": {
-    "thread": { "type": "string", "pattern": "^q-[0-9a-f]{8}$" },
+    "id": { "description": "The question's thread id.", "type": "string", "pattern": "^q-[0-9a-f]{8}$" },
+    "type": { "type": "string", "const": "answer" },
+    "user": { "description": "The signed-in user who answered.", "type": "string" },
+    "handle": { "type": "string" },
     "choice": { "type": "string", "enum": ["accept", "option", "reject", "other"] },
-    "option": { "description": "The option taken: the suggested one for accept, the picked one for option.", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,16}$" },
-    "line": { "description": "The taken option's line, as the question gave it.", "type": "string" },
-    "text": { "description": "The owner's own answer, for other.", "type": "string" },
+    "option": { "type": "string" },
+    "text": { "type": "string" },
     "note": { "type": "string" },
-    "user": { "description": "The signed-in user who answered.", "type": "string", "minLength": 1 },
-    "handle": { "type": "string", "minLength": 1, "maxLength": 31 },
-    "via": {
-      "description": "The face it came through. `operator`: relayed by the operator.",
-      "type": "string",
-      "enum": ["console", "slack", "operator"]
-    },
-    "request": { "description": "The id of the req.owner.answer it records.", "type": "string" }
+    "relayed": { "description": "Added: true where the operator relayed the owner's answer.", "type": "boolean" }
   }
 }

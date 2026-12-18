@@ -1,24 +1,27 @@
 {
-  "host": "host-a",
-  "platform": "linux-x86_64",
-  "boot": "3c1f0e2a-9b7d-4c55-8e21-6d4a0b9f1c22",
+  "running_version": "2026.12.5",
+  "running_commit": "0123456789abcdef0123456789abcdef01234567",
+  "pid": 4242,
+  "started_at": "20261218T020000Z",
   "updated_at": "20261218T031000Z",
-  "units": [
-    {
-      "unit": "bridge",
-      "version": "2026.12.5",
+  "status": {
+    "bridge": {
+      "installed": "2026.12.5",
+      "previous": "2026.12.4",
+      "daemon": { "running_version": "2026.12.5", "pid": 5151, "started_at": "20261218T030100Z", "ready": true, "work": [] },
       "build": "b-7f3a01",
-      "prior": { "version": "2026.12.4", "build": "b-6e2901" },
-      "state": "idle",
-      "since": "20261218T031000Z"
+      "previous_build": "b-6e2901"
     },
-    {
-      "unit": "builder",
-      "version": "2026.12.3",
+    "builder": {
+      "installed": "2026.12.3",
+      "previous": null,
+      "daemon": null,
       "build": "b-6e2950",
-      "without": ["clippy"],
-      "state": "idle",
-      "failed": [ { "version": "2026.12.4", "build": "b-7f3a05", "reason": "health: hub check failed" } ]
+      "without": ["clippy"]
     }
-  ]
+  },
+  "active": { "01JFH6F00000000000000000R1": "installing" },
+  "blocked": null,
+  "platform": "linux-x86_64",
+  "boot": "3c1f0e2a-9b7d-4c55-8e21-6d4a0b9f1c22"
 }

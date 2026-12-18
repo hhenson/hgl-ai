@@ -1,28 +1,32 @@
 {
-  "updated_at": "20261218T030000Z",
-  "units": [
-    {
-      "unit": "bridge",
-      "version": "2026.12.5",
+  "units": {
+    "bridge": {
+      "installed": "2026.12.5",
+      "last_round": "20261218T030000Z",
+      "state": "idle",
+      "work": null,
+      "prior": "2026.12.4",
+      "failed": {},
+      "seconds": { "install": 12, "verify": 40 },
+      "since_us": 1797562800000000,
+      "pending": null,
+      "unconfirmed": [],
+      "reason": null,
       "commit": "0123456789abcdef0123456789abcdef01234567",
-      "builds": [
-        { "platform": "linux-x86_64", "build": "b-7f3a01" },
-        { "platform": "macos-arm64", "build": "b-7f3a02" }
-      ],
-      "tests": [
-        { "platform": "linux-x86_64", "run": "t-91c001", "verdict": "pass" },
-        { "platform": "macos-arm64", "run": "t-91c002", "verdict": "pass" }
-      ],
-      "state": "proven"
+      "builds": { "linux-x86_64": "b-7f3a01", "macos-arm64": "b-7f3a02" }
     },
-    {
-      "unit": "owner",
-      "version": "2026.12.2",
-      "builds": [ { "platform": "linux-x86_64", "build": "b-7f3a10" } ],
-      "tests": [ { "platform": "linux-x86_64", "run": "t-91c010", "verdict": "pending" } ],
-      "state": "waiting",
-      "missing": ["release tests on linux-x86_64"]
+    "owner": {
+      "installed": "2026.12.1",
+      "last_round": "20261218T030000Z",
+      "state": "checking",
+      "work": "2026.12.2",
+      "prior": "2026.12.1",
+      "failed": { "2026.12.0": "health: hub check failed" },
+      "seconds": {},
+      "since_us": 1797562800000000,
+      "pending": "0123456789abcdef0123456789abcdef01234567",
+      "reason": null
     }
-  ],
-  "rehearsal": { "run": "t-91c100", "deploy_build": "b-7f3a20", "verdict": "pass", "at": "20261218T020000Z" }
+  },
+  "rehearsal": { "run": "t-91c100", "deploy_build": "b-7f3a20", "verdict": "pass" }
 }

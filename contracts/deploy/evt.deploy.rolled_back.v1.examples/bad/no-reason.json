@@ -1,10 +1,4 @@
 {
-  "env": {
-    "id": "01JFH7000000000000000000E3",
-    "kind": "evt.deploy.rolled_back",
-    "v": 1,
-    "time": "20261218T031000Z",
-    "sender": "deploy"
-  },
-  "body": { "host": "host-a", "unit": "bridge", "version": "2026.12.5", "build": "b-7f3a01", "platform": "linux-x86_64", "restored": { "version": "2026.12.4", "build": "b-6e2901" } }
+  "env": { "id": "01JFH7000000000000000000E3", "kind": "evt.deploy.rolled_back", "v": 1, "time": "20261218T031000Z", "sender": "deploy" },
+  "body": { "host": "host-a", "unit": "bridge", "version": "2026.12.5", "prior": "2026.12.4" }
 }

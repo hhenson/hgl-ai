@@ -1,10 +1,4 @@
 {
-  "env": {
-    "id": "01JFH8000000000000000000P1",
-    "kind": "evt.release.published",
-    "v": 1,
-    "time": "20261218T120000Z",
-    "sender": "release"
-  },
-  "body": { "version": "2026.12.12", "tag": "2026.12.12", "commit": "0123456789abcdef0123456789abcdef01234567", "build": "b-r00001", "runs": [ { "platform": "linux-x86_64", "run": "t-r00001" }, { "platform": "macos-arm64", "run": "t-r00002" } ], "packages": [ { "name": "assets", "kind": "github-release", "url": "https://releases.example/2026.12.12", "artifacts": [ { "unit": "cli", "platform": "linux-x86_64", "build": "b-r00001" }, { "unit": "cli", "platform": "macos-arm64", "build": "b-r00002" } ], "files": [ { "name": "hgl-ai-2026.12.12-x86_64-unknown-linux-musl.tar.gz", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } ] } ] }
+  "env": { "id": "01JFH8000000000000000000P1", "kind": "evt.release.published", "v": 1, "time": "20261218T120000Z", "sender": "release" },
+  "body": { "release_commit": "0123456789abcdef0123456789abcdef01234567", "fork_commit": "89abcdef0123456789abcdef0123456789abcdef", "tree": "fedcba9876543210fedcba9876543210fedcba98", "history": "full", "attempt_id": "a-20261218-1", "tag": "2026.12.12", "manifest": { "from_fork_commit": "fedcba9876543210fedcba9876543210fedcba98", "to_fork_commit": "89abcdef0123456789abcdef0123456789abcdef", "entries": [ { "merge_commit": "89abcdef0123456789abcdef0123456789abcdef", "pr": 2390, "title": "Add the rules unit", "author_seats": ["seat-a"] } ] }, "confirmed_at": "20261218T120000Z", "version": "2026.12.12", "build": "b-r00001", "runs": { "linux-x86_64": "t-r00001", "macos-arm64": "t-r00002" }, "packages": { "assets": { "url": "https://releases.example/2026.12.12", "artifacts": { "cli": { "linux-x86_64": "b-r00001", "macos-arm64": "b-r00002" } } } } }
 }

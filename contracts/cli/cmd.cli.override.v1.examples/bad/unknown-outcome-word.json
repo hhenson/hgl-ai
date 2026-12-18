@@ -1,1 +1,0 @@
-{ "args": ["thread", "override", "close", "q-feedf00d", "--reason", "x", "--json"], "exit": 1, "result": { "id": "01J", "unit": "owner", "way": "close", "item": "q-feedf00d", "outcome": "lost" } }

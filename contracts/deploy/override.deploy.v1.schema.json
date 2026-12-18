@@ -1,27 +1,62 @@
 {
-  "description": "override.deploy: the ways of req.deploy.override, the body of the request. `roll UNIT@VERSION` (override a constraint): the version is rolled though a proof is missing or fails; it must have landed and have an artifact for each host's platform; one unit at a time, health checked, the version before put back when health fails. With `builds`, the artifacts of those builds are installed, one for each platform, which is the only way to roll an artifact made without a step; with none, the complete artifact. `skip` and `unskip` are the kit's. Command: `hgl-ai deploy override roll UNIT@VERSION [--build BUILD ...] --reason R [--thread ID] [--id ID]`.",
+  "description": "override.deploy: the ways of req.deploy.override, the body of the request. v2 has no override that names the missing proofs: its nearest is an install `Order` (crates/proto/src/host.rs) signed by an install key (`Authority`). `roll UNIT@VERSION` (override a constraint): the version is rolled though a proof is missing or fails; it must have landed and have an artifact for each host's platform; one unit at a time, health checked, the version before put back when health fails. With `builds` (platform to build, `--build`), those artifacts are installed, which is the only way to roll an artifact made without a step; with none, the complete artifact. `skip` and `unskip` are the kit's. Command: `hgl-ai deploy override roll UNIT@VERSION [--build BUILD ...] --reason R [--thread ID] [--id ID]`.",
   "type": "object",
-  "required": ["way", "item", "reason"],
+  "required": [
+    "way",
+    "item",
+    "reason"
+  ],
   "properties": {
-    "way": { "type": "string", "enum": ["roll", "skip", "unskip"] },
-    "item": { "description": "roll: `UNIT@VERSION`. skip, unskip: the id of a message.", "type": "string", "minLength": 1 },
+    "way": {
+      "type": "string",
+      "enum": [
+        "roll",
+        "skip",
+        "unskip"
+      ]
+    },
+    "item": {
+      "description": "roll: `UNIT@VERSION`. skip, unskip: the id of a message.",
+      "type": "string",
+      "minLength": 1
+    },
     "builds": {
-      "description": "roll: the build to install for each platform.",
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["platform", "build"],
-        "properties": {
-          "platform": { "type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$" },
-          "build": { "type": "string", "minLength": 1 }
+      "description": "roll: platform to the build to install.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "thread": {
+      "description": "The thread of the owner's direction, where there is one.",
+      "type": "string",
+      "pattern": "^[qc]-[0-9a-f]{8}$"
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "way": {
+          "const": "roll"
+        },
+        "item": {
+          "pattern": "^[a-z][a-z0-9-]*@[^@\\s]+$"
         }
       }
     },
-    "reason": { "type": "string", "minLength": 1 },
-    "thread": { "description": "The thread of the owner's direction, where there is one.", "type": "string", "pattern": "^[qc]-[0-9a-f]{8}$" }
-  },
-  "oneOf": [
-    { "properties": { "way": { "const": "roll" }, "item": { "pattern": "^[a-z][a-z0-9-]*@[^@\\s]+$" } } },
-    { "properties": { "way": { "enum": ["skip", "unskip"] } } }
+    {
+      "properties": {
+        "way": {
+          "enum": [
+            "skip",
+            "unskip"
+          ]
+        }
+      }
+    }
   ]
 }

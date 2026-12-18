@@ -1,53 +1,46 @@
 {
-  "description": "doc.notifier.item.<id>: one thing told to the owner, what was sent and whether it arrived. Key: the item id. From v2's `Notification` and the console's kept unsent notices (crates/notify/src/lib.rs, crates/console/src/service.rs).",
+  "description": "doc.notifier.item.<id>: one notification to the owner, what was sent and whether it arrived. Extracted from v2's `Notification` (`title`, `priority`, `link`), `Priority`, `Failure` and `send` (crates/notify/src/lib.rs), and from the console's kept unsent notices (`on_new_question`, `p2_batch`, `p1_retry`, `disk_retry` in crates/console/src/service.rs). v2 stores no record per item: `send` returns the channel that took it or the failures. Added: `id`, `source`, `state`, `channel`, `failures`, `created_at`, `sent_at`, `next_at`. Key: the item id.",
   "type": "object",
-  "required": ["id", "kind", "from", "priority", "title", "state", "created_at"],
+  "required": ["id", "title", "priority", "link", "state"],
   "properties": {
     "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
-    "kind": {
-      "description": "What it tells: a question, a stall, a landing, a roll-back, an override, a message set aside, the digest, the report.",
-      "type": "string",
-      "enum": ["question", "stall", "landed", "rolled_back", "override", "aside", "digest", "report"]
-    },
-    "from": {
-      "description": "The message it came from: its kind, its id and its place in the hub's stream.",
-      "type": "object",
-      "required": ["kind", "id"],
-      "properties": {
-        "kind": { "type": "string", "minLength": 1 },
-        "id": { "type": "string", "minLength": 1 },
-        "place": { "type": "integer", "minimum": 1 }
-      }
-    },
+    "title": { "description": "What a channel delivers: never the context.", "type": "string" },
     "priority": {
-      "description": "urgent: at once and tried again until delivered. high: the next batch. normal: the digest.",
+      "description": "v2's `Priority`, lower-cased: a p1 question and an urgent status are urgent; an hourly p2 batch is high.",
       "type": "string",
       "enum": ["urgent", "high", "normal"]
     },
-    "title": { "description": "One line, never the context.", "type": "string", "minLength": 1, "maxLength": 200 },
-    "link": { "description": "Where the owner reads it, such as the console page of a thread.", "type": "string" },
-    "thread": { "type": "string", "pattern": "^[qc]-[0-9a-f]{8}$" },
-    "state": {
-      "description": "pending: not yet tried, or waiting for its batch or digest. sent: a channel accepted it. not_delivered: every channel failed; tried again. dropped: no longer to tell, such as a question that is no longer open.",
-      "type": "string",
-      "enum": ["pending", "sent", "not_delivered", "dropped"]
+    "link": { "description": "Where the owner reads it, such as the console page of the thread.", "type": "string" },
+    "source": {
+      "description": "Added: the message it tells of, by its kind, id and stream sequence.",
+      "type": "object",
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": { "type": "string" },
+        "id": { "type": "string" },
+        "seq": { "type": "integer", "minimum": 0 }
+      }
     },
-    "channel": { "description": "The channel that accepted it.", "type": "string", "enum": ["ntfy", "slack", "email"] },
-    "attempts": { "type": "integer", "minimum": 0 },
+    "state": {
+      "description": "Added. pending: waiting for its batch or digest. sent: a channel took it. unsent: every channel failed; tried again (v2's kept unsent notices). dropped: no longer to tell, such as a p1 whose question is no longer open (`p1_retry`).",
+      "type": "string",
+      "enum": ["pending", "sent", "unsent", "dropped"]
+    },
+    "channel": { "description": "Added: the kind of channel that took it, as `send` returns it.", "type": "string", "enum": ["ntfy", "slack", "email"] },
     "failures": {
-      "description": "The last attempt's failure of each channel, in the configured order. Never holds a secret.",
+      "description": "Added: the last attempt's `Failure` of each channel, in the configured order. Never holds a secret.",
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["channel", "reason"],
+        "required": ["kind", "reason"],
         "properties": {
-          "channel": { "type": "string", "enum": ["ntfy", "slack", "email"] },
+          "kind": { "type": "string", "enum": ["ntfy", "slack", "email"] },
           "reason": { "type": "string" }
         }
       }
     },
     "created_at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
     "sent_at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
-    "next_at": { "description": "When a not_delivered item is tried again.", "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" }
+    "next_at": { "description": "When an unsent item is tried again.", "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" }
   }
 }

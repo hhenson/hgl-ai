@@ -1,11 +1,4 @@
 {
-  "env": {
-    "id": "01JFH49ZZZZZZZZZZZZZZZZZZ2",
-    "kind": "req.owner.answer",
-    "v": 1,
-    "time": "20261127T105900Z",
-    "sender": "operator",
-    "until": "20261127T110100Z"
-  },
-  "body": { "thread": "q-0badc0de", "said": "answer", "choice": "other", "text": "Neither: wait for the spec change.", "user": "owner", "relayed": true }
+  "env": { "id": "01JFH49ZZZZZZZZZZZZZZZZZZ2", "kind": "req.owner.answer", "v": 1, "time": "20261127T110000Z", "sender": "operator", "until": "20261127T110200Z" },
+  "body": { "id": "q-0badc0de", "type": "answer", "user": "owner", "choice": "other", "text": "Neither: wait for the spec change.", "relayed": true }
 }

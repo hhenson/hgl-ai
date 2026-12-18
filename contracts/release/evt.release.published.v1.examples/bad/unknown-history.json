@@ -1,0 +1,4 @@
+{
+  "env": { "id": "01JFH8000000000000000000P4", "kind": "evt.release.published", "v": 1, "time": "20261218T120000Z", "sender": "release" },
+  "body": { "release_commit": "0123456789abcdef0123456789abcdef01234567", "fork_commit": "89abcdef0123456789abcdef0123456789abcdef", "tree": "fedcba9876543210fedcba9876543210fedcba98", "history": "rebase" }
+}

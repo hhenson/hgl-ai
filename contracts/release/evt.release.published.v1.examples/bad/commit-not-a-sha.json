@@ -1,10 +1,4 @@
 {
-  "env": {
-    "id": "01JFH8000000000000000000P3",
-    "kind": "evt.release.published",
-    "v": 1,
-    "time": "20261218T120000Z",
-    "sender": "release"
-  },
-  "body": { "version": "2026.12.12", "tag": "2026.12.12", "commit": "main", "build": "b-r00001", "packages": [] }
+  "env": { "id": "01JFH8000000000000000000P3", "kind": "evt.release.published", "v": 1, "time": "20261218T120000Z", "sender": "release" },
+  "body": { "release_commit": "main", "fork_commit": "89abcdef0123456789abcdef0123456789abcdef", "tree": "fedcba9876543210fedcba9876543210fedcba98", "history": "full" }
 }

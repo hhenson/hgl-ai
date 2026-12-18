@@ -1,5 +1,0 @@
-{
-  "args": ["release", "override", "publish", "0123456789abcdef0123456789abcdef01234567", "--reason", "macOS step cannot run", "--json"],
-  "exit": 1,
-  "result": { "id": "01JFH3Q8Z5X9K2M4N6P8R0T2Y1", "unit": "release", "way": "publish", "item": "0123456789abcdef0123456789abcdef01234567", "outcome": "refused", "reason": "no owner's tag at the commit" }
-}

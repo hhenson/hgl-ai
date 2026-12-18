@@ -1,6 +1,0 @@
-{
-  "host": "host-a",
-  "platform": "linux-x86_64",
-  "updated_at": "20261218T031000Z",
-  "units": [ { "unit": "bridge", "version": "2026.12.5", "state": "building" } ]
-}

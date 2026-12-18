@@ -1,6 +1,0 @@
-{
-  "updated_at": "20261218T030000Z",
-  "units": [
-    { "unit": "bridge", "version": "2026.12.5", "builds": [ { "platform": "linux", "build": "b-7f3a01" } ], "state": "proven" }
-  ]
-}

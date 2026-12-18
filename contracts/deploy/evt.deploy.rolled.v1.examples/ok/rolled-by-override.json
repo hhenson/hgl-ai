@@ -1,10 +1,4 @@
 {
-  "env": {
-    "id": "01JFH7000000000000000000D2",
-    "kind": "evt.deploy.rolled",
-    "v": 1,
-    "time": "20261218T031000Z",
-    "sender": "deploy"
-  },
-  "body": { "host": "host-a", "unit": "builder", "version": "2026.12.3", "build": "b-6e2950", "platform": "linux-x86_64", "without": ["clippy"], "override": "01JFH3Q8Z5X9K2M4N6P8R0T2X1" }
+  "env": { "id": "01JFH7000000000000000000D2", "kind": "evt.deploy.rolled", "v": 1, "time": "20261218T031000Z", "sender": "deploy" },
+  "body": { "host": "host-a", "unit": "builder", "version": "2026.12.3", "prior": null, "build": "b-6e2950", "without": ["clippy"], "override": "01JFH3Q8Z5X9K2M4N6P8R0T2X1" }
 }

@@ -1,0 +1,14 @@
+{
+  "id": "01JFH5000000000000000000R1",
+  "title": "bridge 2026.12.4 rolled back on host-a: health failed",
+  "priority": "urgent",
+  "link": "https://console.example/",
+  "source": { "kind": "evt.deploy.rolled_back", "id": "01JFH5000000000000000000R1", "seq": 5120 },
+  "state": "unsent",
+  "failures": [
+    { "kind": "ntfy", "reason": "no answer within 10s" },
+    { "kind": "email", "reason": "smtp.example: connection refused" }
+  ],
+  "created_at": "20261212T030000Z",
+  "next_at": "20261212T030400Z"
+}

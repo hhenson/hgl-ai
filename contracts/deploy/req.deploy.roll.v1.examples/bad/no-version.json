@@ -1,11 +1,4 @@
 {
-  "env": {
-    "id": "01JFH6F00000000000000000R4",
-    "kind": "req.deploy.roll",
-    "v": 1,
-    "time": "20261218T031000Z",
-    "sender": "slack",
-    "until": "20261218T031500Z"
-  },
-  "body": { "unit": "bridge" }
+  "env": { "id": "01JFH6F00000000000000000R5", "kind": "req.deploy.roll", "v": 1, "time": "20261218T031000Z", "sender": "operator", "until": "20261218T031500Z" },
+  "body": { "verb": "install", "unit": "bridge" }
 }

@@ -1,90 +1,65 @@
 {
-  "description": "doc.notifier.report: the latest status report for the owner, made at a scheduler tick. From v2's digest (crates/owner/src/digest.rs) with the overrides, the messages set aside and the items not delivered that the card adds.",
+  "description": "doc.notifier.report: the latest report for the owner, made at a scheduler tick. Extracted from v2's `Digest`, `Report`, `Decision` and `Question` (crates/owner/src/digest.rs), wire names and value types kept (`since` and `through` in Unix seconds, `conflicts` a pair); a report's `seq`, `at` and `body` are v2's status report (`Status`, crates/owner/src/event.rs), which v2 keeps as an event on the owner's stream. Added: `overrides` (counted by unit and way) and `aside` (each message set aside, by id and kind), which the card asks of the report.",
   "type": "object",
-  "required": ["at", "through", "overrides", "aside"],
+  "required": ["v", "through", "reports", "decisions", "questions", "more_reports", "more_decisions", "more_questions"],
   "properties": {
-    "at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
-    "tick": { "description": "The id of the evt.scheduler.tick it was made for.", "type": "string" },
-    "since": { "description": "The place in the event stream it starts after.", "type": "integer", "minimum": 0 },
-    "through": { "description": "The last place in the event stream it covers.", "type": "integer", "minimum": 0 },
-    "body": { "description": "The report as Markdown, for a person.", "type": "string" },
-    "questions": {
-      "description": "Open questions.",
+    "v": { "description": "v2's digest version (2).", "type": "integer", "minimum": 1 },
+    "since": { "description": "Inclusive start of the window, Unix seconds.", "type": "integer" },
+    "through": { "description": "Exclusive end of the window, Unix seconds.", "type": "integer" },
+    "reports": {
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "title"],
+        "required": ["seq", "at", "body"],
         "properties": {
-          "id": { "type": "string", "pattern": "^q-[0-9a-f]{8}$" },
-          "title": { "type": "string" },
-          "priority": { "type": "string", "enum": ["p1", "p2", "p3"] }
+          "seq": { "type": "integer", "minimum": 0 },
+          "at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
+          "body": { "type": "string" }
         }
       }
     },
     "decisions": {
-      "description": "The owner's answers since the last report.",
       "type": "array",
       "items": {
         "type": "object",
         "required": ["thread", "preview"],
-        "properties": {
-          "thread": { "type": "string", "pattern": "^q-[0-9a-f]{8}$" },
-          "preview": { "type": "string" }
-        }
+        "properties": { "thread": { "type": "string" }, "preview": { "type": "string" } }
       }
     },
-    "landed": {
+    "questions": {
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["repo", "pr"],
-        "properties": {
-          "repo": { "type": "string" },
-          "pr": { "type": "integer", "minimum": 1 },
-          "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" }
-        }
+        "required": ["id", "title"],
+        "properties": { "id": { "type": "string" }, "title": { "type": "string" } }
       }
     },
+    "train": { "type": "array", "items": { "type": "string" } },
+    "conflicts": { "description": "A pair of counts, as v2's tuple.", "type": "array", "items": { "type": "integer", "minimum": 0 } },
+    "more_reports": { "type": "integer", "minimum": 0 },
+    "more_decisions": { "type": "integer", "minimum": 0 },
+    "more_questions": { "type": "integer", "minimum": 0 },
     "overrides": {
-      "description": "The overrides in the period, counted by unit and way.",
+      "description": "Added: the overrides in the window, counted by unit and way.",
       "type": "array",
       "items": {
         "type": "object",
         "required": ["unit", "way", "count"],
         "properties": {
-          "unit": { "type": "string", "minLength": 1 },
-          "way": { "type": "string", "minLength": 1 },
+          "unit": { "type": "string" },
+          "way": { "type": "string" },
           "count": { "type": "integer", "minimum": 1 },
-          "refused": { "type": "integer", "minimum": 0 },
-          "ids": { "description": "The ids of the override records.", "type": "array", "items": { "type": "string" } }
+          "refused": { "type": "integer", "minimum": 0 }
         }
       }
     },
     "aside": {
-      "description": "Each message that is set aside (skip) and not given again, by its id and its kind, at whichever unit.",
+      "description": "Added: each message set aside (skip) and not given again, by unit, id and kind.",
       "type": "array",
       "items": {
         "type": "object",
         "required": ["unit", "id", "kind"],
-        "properties": {
-          "unit": { "type": "string", "minLength": 1 },
-          "id": { "type": "string", "minLength": 1 },
-          "kind": { "type": "string", "minLength": 1 }
-        }
-      }
-    },
-    "not_delivered": {
-      "description": "The ids of the items (doc.notifier.item) not delivered yet.",
-      "type": "array",
-      "items": { "type": "string" }
-    },
-    "more": {
-      "description": "How many of each list were left out to keep the report short.",
-      "type": "object",
-      "properties": {
-        "questions": { "type": "integer", "minimum": 0 },
-        "decisions": { "type": "integer", "minimum": 0 },
-        "landed": { "type": "integer", "minimum": 0 }
+        "properties": { "unit": { "type": "string" }, "id": { "type": "string" }, "kind": { "type": "string" } }
       }
     }
   }

@@ -1,21 +1,4 @@
 {
-  "env": {
-    "id": "01JFH4A0000000000000000001",
-    "kind": "evt.owner.answer",
-    "v": 1,
-    "time": "20261127T110000Z",
-    "sender": "owner",
-    "about": { "repo": "example-repo", "issue": 980 }
-  },
-  "body": {
-    "thread": "q-0123abcd",
-    "choice": "accept",
-    "option": "a",
-    "line": "The first",
-    "note": "keep it simple",
-    "user": "github:owner-login",
-    "handle": "HPH",
-    "via": "console",
-    "request": "01JFH49ZZZZZZZZZZZZZZZZZZ1"
-  }
+  "env": { "id": "01JFH4A0000000000000000001", "kind": "evt.owner.answer", "v": 1, "time": "20261127T110000Z", "sender": "owner", "about": { "repo": "example-repo", "issue": 980 } },
+  "body": { "id": "q-0123abcd", "type": "answer", "user": "github:owner-login", "handle": "HPH", "choice": "accept", "note": "keep it simple" }
 }

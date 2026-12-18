@@ -1,18 +1,21 @@
 {
-  "description": "req.deploy.roll: roll a version of a unit. With no host, deploy rolls it by the rules to every host that runs the unit, one at a time, once every proof is there. With a host and a build, deploy's agent on that host installs that artifact, checks health and answers with evt.deploy.rolled or evt.deploy.rolled_back; deploy sends this form itself. The reply is accepted or refused with the reason. From v2's install order (crates/proto/src/host.rs, `Order`); the hub checks the sender, so the order carries no signature.",
+  "description": "req.deploy.roll: an order to deploy. Extracted from v2's `Order`, `Operation` (tag `verb`), `Service` and `SignedOrder` (crates/proto/src/host.rs), wire names kept. `Order.id` is the envelope's `id`. `SignedOrder`'s `signer` and `signature` are left out: the hub checks the sender (page 3, every contract, 3 and 4), which replaces `Authority`. Added: `unit` and, for an order to one host's agent, `host` and `build`. With no `host`, deploy rolls by the rules to every host that runs the unit (console, slack, the operator); with a host, deploy's agent there takes it as v2's agent takes an order (`prior` must be what is installed). Restart keeps v2's fields; its `service` names a unit in place of v2's two.",
   "type": "object",
-  "required": ["unit", "version"],
+  "required": ["verb"],
   "properties": {
-    "unit": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
-    "version": { "type": "string", "minLength": 1 },
-    "host": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,63}$" },
-    "build": { "description": "With a host: the build whose artifact to install.", "type": "string", "minLength": 1 },
-    "prior": {
-      "description": "With a host: what to keep and put back when health fails.",
-      "type": "object",
-      "required": ["version", "build"],
-      "properties": { "version": { "type": "string" }, "build": { "type": "string" } }
-    },
-    "override": { "description": "The id of the override (way roll) the roll is under, where one.", "type": "string" }
-  }
+    "verb": { "type": "string", "enum": ["install", "rollback", "restart"] },
+    "version": { "type": "string" },
+    "prior": { "type": "string" },
+    "service": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+    "pid": { "type": "integer", "minimum": 0 },
+    "sent_at": { "type": "integer" },
+    "reason": { "type": "string" },
+    "unit": { "description": "Added: install, rollback.", "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+    "host": { "description": "Added: one host's agent.", "type": "string" },
+    "build": { "description": "Added: with a host, the build whose artifact to install.", "type": "string" }
+  },
+  "oneOf": [
+    { "properties": { "verb": { "enum": ["install", "rollback"] } }, "required": ["unit", "version"] },
+    { "properties": { "verb": { "const": "restart" } }, "required": ["service", "pid", "sent_at", "reason"] }
+  ]
 }

@@ -1,11 +1,4 @@
 {
-  "env": {
-    "id": "01JFH49ZZZZZZZZZZZZZZZZZZ5",
-    "kind": "req.owner.answer",
-    "v": 1,
-    "time": "20261127T105900Z",
-    "sender": "console",
-    "until": "20261127T110100Z"
-  },
-  "body": { "thread": "c-89ab4567", "said": "close", "user": "github:owner-login" }
+  "env": { "id": "01JFH49ZZZZZZZZZZZZZZZZZZ5", "kind": "req.owner.answer", "v": 1, "time": "20261127T110000Z", "sender": "console", "until": "20261127T110200Z" },
+  "body": { "id": "c-89ab4567", "type": "close", "user": "github:owner-login" }
 }

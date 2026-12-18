@@ -1,9 +1,1 @@
-{
-  "id": "01JFH5000000000000000000R3",
-  "kind": "landed",
-  "from": { "kind": "evt.lander.landed", "id": "01JFH5000000000000000000L1" },
-  "priority": "normal",
-  "title": "hgl-ai#2388 landed",
-  "state": "maybe",
-  "created_at": "20261212T030000Z"
-}
+{ "id": "x2", "title": "Unknown state", "priority": "normal", "link": "https://console.example/", "state": "maybe" }

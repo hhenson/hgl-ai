@@ -1,30 +1,15 @@
 {
-  "description": "doc.owner.thread.<id>: one question or conversation, as the owner unit folds it. From v2 `Thread` (crates/owner/src/model.rs). Key: the thread id.",
+  "description": "doc.owner.thread.<id>: one question or conversation. Extracted from v2's `Thread`, `Message`, `QOption`, `Answer` and `ThreadState` (crates/owner/src/model.rs), the record of the threads bucket, with their wire names. Added: `relayed` on an answer and a message. A message whose sender is `operator` is the way out `close`: it states no word of the owner. Key: the thread id.",
   "type": "object",
-  "required": ["id", "kind", "title", "state", "seat", "created_at", "updated_at", "place"],
+  "required": ["id", "kind", "title", "state", "seat", "created_at", "updated_at", "seq"],
   "properties": {
-    "id": {
-      "description": "q- for a question, c- for a conversation, then eight lower-case hex digits. Also the document's key.",
-      "type": "string",
-      "pattern": "^[qc]-[0-9a-f]{8}$"
-    },
+    "id": { "description": "q- or c- and eight lower-case hex digits (check_id).", "type": "string", "pattern": "^[qc]-[0-9a-f]{8}$" },
     "kind": { "type": "string", "enum": ["question", "conversation"] },
-    "title": { "type": "string", "minLength": 1, "maxLength": 200 },
-    "issue": {
-      "description": "The issue it concerns (`repo#number`) or another identifier.",
-      "type": "string"
-    },
-    "priority": {
-      "description": "A question's: p1 blocks work now, p2 soon, p3 whenever.",
-      "type": "string",
-      "enum": ["p1", "p2", "p3"]
-    },
+    "title": { "type": "string" },
+    "issue": { "description": "The issue it concerns (`repo#number`) or another identifier.", "type": "string" },
+    "priority": { "type": "string", "enum": ["p1", "p2", "p3"] },
     "state": { "type": "string", "enum": ["open", "answered", "withdrawn", "closed"] },
-    "seat": {
-      "description": "The seat that asked; for a conversation, the seat the owner talks to.",
-      "type": "string",
-      "minLength": 1
-    },
+    "seat": { "description": "The seat that asked; for a conversation, the seat the owner talks to.", "type": "string" },
     "created_at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
     "updated_at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
     "context": { "type": "string" },
@@ -36,67 +21,43 @@
         "required": ["label", "line"],
         "properties": {
           "label": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,16}$" },
-          "line": { "type": "string", "minLength": 1 }
+          "line": { "type": "string" }
         }
       }
     },
-    "suggested": { "description": "The label of the suggested option.", "type": "string" },
+    "suggested": { "type": "string" },
     "answer": {
-      "description": "The owner's answer, recorded once.",
       "type": "object",
-      "required": ["choice", "user", "via", "at"],
+      "required": ["choice", "user", "at"],
       "properties": {
         "choice": { "type": "string", "enum": ["accept", "option", "reject", "other"] },
-        "option": { "description": "The option taken: the suggested one for accept, the picked one for option.", "type": "string" },
-        "text": { "description": "The owner's own answer, for other.", "type": "string" },
+        "option": { "type": "string" },
+        "text": { "type": "string" },
         "note": { "type": "string" },
-        "user": { "description": "The signed-in user who answered (`github:<login>`, `slack:<id>`, ...).", "type": "string", "minLength": 1 },
-        "handle": { "type": "string", "minLength": 1, "maxLength": 31 },
-        "via": {
-          "description": "The face it came through. `operator`: relayed by the operator.",
-          "type": "string",
-          "enum": ["console", "slack", "operator"]
-        },
-        "at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" }
-      }
-    },
-    "closed": {
-      "description": "How a thread came to be closed or withdrawn with no answer.",
-      "type": "object",
-      "required": ["by", "at"],
-      "properties": {
-        "by": {
-          "description": "`owner`: the owner closed a conversation. `asker`: the seat withdrew its question. `operator`: the way out `close`, which states no word of the owner.",
-          "type": "string",
-          "enum": ["owner", "asker", "operator"]
-        },
-        "reason": { "type": "string" },
-        "override": { "description": "For `operator`: the id of the override request.", "type": "string" },
-        "at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" }
+        "user": { "description": "The signed-in user who answered (`github:<login>`, `slack:<id>`, ...).", "type": "string" },
+        "handle": { "type": "string" },
+        "at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
+        "relayed": { "description": "Added: true where the operator relayed the owner's answer.", "type": "boolean" }
       }
     },
     "messages": {
-      "description": "The newest messages; `older` more are only in the event stream.",
+      "description": "The newest messages; `older` more are only in the stream.",
       "type": "array",
       "items": {
         "type": "object",
         "required": ["sender", "at", "body"],
         "properties": {
-          "sender": { "description": "A seat, or `owner`.", "type": "string", "minLength": 1 },
+          "sender": { "description": "A seat, `owner`, or `operator` for the way out `close`.", "type": "string" },
           "user": { "type": "string" },
           "handle": { "type": "string" },
-          "via": { "type": "string", "enum": ["console", "slack", "operator"] },
           "at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
-          "body": { "type": "string" }
+          "body": { "type": "string" },
+          "relayed": { "description": "Added: true where the operator relayed the owner's words.", "type": "boolean" }
         }
       }
     },
-    "place": {
-      "description": "The hub's place of the last message folded in.",
-      "type": "integer",
-      "minimum": 1
-    },
-    "older": { "description": "Messages left out of this record (the oldest).", "type": "integer", "minimum": 0 },
-    "cut": { "description": "Some text of this record is shortened; the event stream has it whole.", "type": "boolean" }
+    "seq": { "description": "The stream sequence of the last message folded in.", "type": "integer", "minimum": 0 },
+    "older": { "type": "integer", "minimum": 0 },
+    "cut": { "type": "boolean" }
   }
 }

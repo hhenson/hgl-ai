@@ -1,62 +1,32 @@
 {
-  "description": "doc.deploy.host.<host>: what is installed on one host, by version and by build, and where a roll or a restart of it stands. Key: the host. From v2's `DeployRecord` and `DeployState` (crates/proto/src/host.rs), one entry for each unit in place of one workspace version.",
+  "description": "doc.deploy.host.<host>: what is installed on one host. Extracted from v2's host report (`report_body` and `put` in crates/install/src/host.rs, under `record` of crates/proto/src/host.rs) and its `Status` and `Daemon` (crates/install/src/host/agent.rs), wire names kept. v2's `status` is one version and two daemons (`bridge`, `builder`); here it is keyed by unit, each with its one `daemon`. Added: `platform`, `boot`, and in each unit's status `build`, `previous_build` and `without`. Key: the host.",
   "type": "object",
-  "required": ["host", "platform", "units", "updated_at"],
+  "required": ["running_version", "updated_at", "status"],
   "properties": {
-    "host": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,63}$" },
-    "platform": { "type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$" },
-    "boot": { "description": "The host's boot, as its services' evt.<unit>.up name it.", "type": "string" },
+    "running_version": { "description": "The deploy agent's own version.", "type": "string" },
+    "running_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "pid": { "type": "integer", "minimum": 0 },
+    "started_at": { "type": "string" },
     "updated_at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
-    "units": {
-      "type": "array",
-      "items": {
+    "status": {
+      "description": "Keyed by unit; null where the agent has not read it yet.",
+      "type": ["object", "null"],
+      "additionalProperties": {
         "type": "object",
-        "required": ["unit", "state"],
+        "required": ["installed"],
         "properties": {
-          "unit": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
-          "version": { "description": "Installed; absent before the first install.", "type": "string" },
-          "build": { "description": "The build whose artifact is installed.", "type": "string" },
-          "without": { "description": "Steps that artifact was made without; absent for a complete artifact.", "type": "array", "items": { "type": "string" } },
-          "prior": {
-            "description": "The version kept for roll-back.",
-            "type": "object",
-            "required": ["version", "build"],
-            "properties": { "version": { "type": "string" }, "build": { "type": "string" } }
-          },
-          "state": {
-            "description": "As v2's DeployState, less the build and check stages, which are the builder's and the tester's in v3.",
-            "type": "string",
-            "enum": ["idle", "installing", "verifying", "rolling_back", "restoring", "broken"]
-          },
-          "work": { "description": "The version being installed or put back.", "type": "string" },
-          "since": { "description": "When the current state began.", "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
-          "failed": {
-            "description": "Builds that failed their health here, with the reason.",
-            "type": "array",
-            "items": {
-              "type": "object",
-              "required": ["version", "reason"],
-              "properties": { "version": { "type": "string" }, "build": { "type": "string" }, "reason": { "type": "string" } }
-            }
-          },
-          "reason": { "type": "string" }
+          "installed": { "type": "string" },
+          "previous": { "type": ["string", "null"] },
+          "daemon": { "type": ["object", "null"], "required": ["running_version", "pid", "started_at", "ready"], "properties": { "running_version": { "type": "string" }, "pid": { "type": "integer", "minimum": 0 }, "started_at": { "type": "string" }, "ready": { "type": "boolean" }, "work": { "type": "array", "items": { "type": "string" } } } },
+          "build": { "description": "Added: the build whose artifact is installed.", "type": "string" },
+          "previous_build": { "description": "Added.", "type": "string" },
+          "without": { "description": "Added: steps the artifact was made without; absent for a complete artifact.", "type": "array", "items": { "type": "string" } }
         }
       }
     },
-    "restart": {
-      "description": "A restart of the host under its restart hold (`hgl-ai restart HOST`).",
-      "type": "object",
-      "required": ["state"],
-      "properties": {
-        "state": {
-          "description": "holding: the hold is set, waiting for the bridge's answer. not_stopped: the bridge answered not stopped; no reboot. rebooting: rebooting on a stopped answer. waiting_up: waiting for each service's up in a later boot. done: the hold is cleared.",
-          "type": "string",
-          "enum": ["holding", "not_stopped", "rebooting", "waiting_up", "done"]
-        },
-        "boot": { "description": "The boot that the bridge's stopped answer names.", "type": "string" },
-        "since": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
-        "reason": { "type": "string" }
-      }
-    }
+    "active": { "description": "Order id to the state of its outcome.", "type": "object", "additionalProperties": { "type": "string" } },
+    "blocked": { "type": ["string", "null"] },
+    "platform": { "description": "Added.", "type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$" },
+    "boot": { "description": "Added: the host's boot, as its services' up name it.", "type": "string" }
   }
 }

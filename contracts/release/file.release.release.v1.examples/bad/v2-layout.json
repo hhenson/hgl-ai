@@ -1,3 +1,0 @@
-{
-  "release": [ { "version": { "source": "cargo-workspace", "scheme": "year.month.count", "tag": "{version}" } } ]
-}

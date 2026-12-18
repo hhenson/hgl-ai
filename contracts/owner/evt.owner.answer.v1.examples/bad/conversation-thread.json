@@ -1,10 +1,4 @@
 {
-  "env": {
-    "id": "01JFH4A0000000000000000004",
-    "kind": "evt.owner.answer",
-    "v": 1,
-    "time": "20261127T110000Z",
-    "sender": "owner"
-  },
-  "body": { "thread": "c-89ab4567", "choice": "reject", "user": "github:owner-login", "via": "console" }
+  "env": { "id": "01JFH4A0000000000000000003", "kind": "evt.owner.answer", "v": 1, "time": "20261127T110000Z", "sender": "owner" },
+  "body": { "id": "c-89ab4567", "type": "answer", "choice": "reject" }
 }

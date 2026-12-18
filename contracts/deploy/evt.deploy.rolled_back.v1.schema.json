@@ -1,23 +1,16 @@
 {
-  "description": "evt.deploy.rolled_back: a version's health failed on a host, and the version before was put back. Deploy then pins the unit there, by version and build, with the reason (req.rules.set). From v2's rollback order (crates/proto/src/host.rs).",
+  "description": "evt.deploy.rolled_back: a version's health failed on a host and the version before was put back. v2 has no such message: the outcome is the deploy record (`DeployRecord`, crates/proto/src/host.rs) after `rolling_back`, with `prior` installed again and the reason in `failed`. Fields: `version` (the one that failed), `prior` (the one put back), `reason` (its `failed` entry). Added: `host`, `unit`, `build`, `prior_build`, `platform`, `override`.",
   "type": "object",
-  "required": ["host", "unit", "version", "build", "platform", "restored", "reason"],
+  "required": ["host", "unit", "version", "prior", "reason"],
   "properties": {
-    "host": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,63}$" },
+    "host": { "type": "string" },
     "unit": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
-    "version": { "description": "The version whose health failed.", "type": "string", "minLength": 1 },
-    "build": { "description": "The build whose artifact failed.", "type": "string", "minLength": 1 },
+    "version": { "type": "string" },
+    "prior": { "type": "string" },
+    "reason": { "type": "string" },
+    "build": { "type": "string" },
+    "prior_build": { "type": "string" },
     "platform": { "type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$" },
-    "restored": {
-      "description": "What was put back.",
-      "type": "object",
-      "required": ["version", "build"],
-      "properties": { "version": { "type": "string" }, "build": { "type": "string" } }
-    },
-    "reason": { "type": "string", "minLength": 1 },
-    "restored_ok": { "description": "Whether the health of what was put back passed. False: the host's unit is broken.", "type": "boolean" },
-    "checks": { "description": "The health checks of the unit, as its reply to req.<unit>.health gave them.", "type": "array", "items": { "type": "object", "required": ["name", "ok"], "properties": { "name": { "type": "string" }, "ok": { "type": "boolean" }, "detail": { "type": "string" } } } },
-    "request": { "description": "The id of the req.deploy.roll it answers.", "type": "string" },
     "override": { "type": "string" }
   }
 }

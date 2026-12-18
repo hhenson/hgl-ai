@@ -1,10 +1,1 @@
-{
-  "id": "c-89ab4567",
-  "kind": "conversation",
-  "title": "A state no reader knows",
-  "state": "paused",
-  "seat": "seat-a",
-  "created_at": "20261201T090000Z",
-  "updated_at": "20261201T090000Z",
-  "place": 3
-}
+{ "id": "q-0123abcd", "state": "paused", "kind": "question", "title": "T", "seat": "seat-a", "created_at": "20261127T100000Z", "updated_at": "20261127T100000Z", "messages": [], "seq": 1 }

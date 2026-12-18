@@ -1,19 +1,4 @@
 {
-  "env": {
-    "id": "01JFH4B0000000000000000002",
-    "kind": "evt.owner.said",
-    "v": 1,
-    "time": "20261201T100000Z",
-    "sender": "owner",
-    "about": { "repo": "hgl-ai", "issue": 2388 }
-  },
-  "body": {
-    "thread": "q-0123abcd",
-    "said": "message",
-    "body": "One more thing: keep the old name as an alias.",
-    "seat": "seat-c",
-    "user": "github:owner-login",
-    "handle": "HPH",
-    "via": "console"
-  }
+  "env": { "id": "01JFH4B0000000000000000002", "kind": "evt.owner.said", "v": 1, "time": "20261127T110000Z", "sender": "owner" },
+  "body": { "id": "q-0123abcd", "type": "owner_message", "user": "github:owner-login", "handle": "HPH", "body": "Keep the old name as an alias." }
 }
