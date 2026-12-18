@@ -2512,6 +2512,8 @@ fn only_the_linux_two_uid_check_needs_podman_for_hub_users() {
     for changed in [
         "packaging/hub-deploy/common.sh",
         "packaging/hub-deploy/hgl-ai-deploy",
+        "packaging/hub-deploy/bootstrap.sh",
+        "packaging/hub-deploy/rehearse-bootstrap.sh",
         "packaging/hgl-approve-and-merge",
         "packaging/hgl-buildwatch",
         "packaging/hgl-builder-step",

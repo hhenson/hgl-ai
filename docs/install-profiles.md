@@ -124,6 +124,71 @@ Its `github tier labels` check probes the configured credential's access on
 If tier processing fails, the controller receives a note and `coord.tiers` records
 the Ready head, timestamp and failure reason. The coordinator retries on later rounds.
 
+### Hub bootstrap (one owner session)
+
+`packaging/hub-deploy/bootstrap.sh` performs the hub host's pending root steps
+in one run (hgl-ai#2371): review-recipe staging for the controller's login,
+the lander switched off, the deploy account and helper of
+[Hub deploy](#hub-deploy-linux-systemd), the grants reload, then the checks.
+It asks only for the lander's Forge token, when that file is missing. Each
+step reports `changed`, `unchanged` or, in `plan`, `would change`. A second
+`apply` changes nothing. A failed step stops the run and names itself.
+
+The installed `hgl-ai` must render the lander unit
+(`server install --print-lander-unit`). Run from a root-owned copy of the
+reviewed main, never from an account's checkout:
+
+```sh
+sudo install -d -m 0755 /usr/local/share/hgl-ai-bootstrap
+git -c tar.umask=022 -C CHECKOUT archive MAIN packaging/hub-deploy |
+  sudo tar -x --no-same-owner -C /usr/local/share/hgl-ai-bootstrap
+sudo /usr/local/share/hgl-ai-bootstrap/packaging/hub-deploy/bootstrap.sh plan PROFILE
+sudo /usr/local/share/hgl-ai-bootstrap/packaging/hub-deploy/bootstrap.sh apply PROFILE
+```
+
+Later runs take the installed profile: `apply` or `verify` with no argument.
+The operator writes `PROFILE` and the landing tables it names. The profile
+holds the [Hub deploy](#hub-deploy-linux-systemd) rows, which go to
+`deploy.conf` as they are, and these rows:
+
+```text
+controller CONTROLLER_BRIDGE_LOGIN
+lander_tables ABSOLUTE_TOML
+lander_token ABSOLUTE_TOKEN_FILE_IN_LANDER_HOME
+mirror_host SECOND_HOST
+admin_credential ABSOLUTE_SERVER_ADMIN_CREDENTIAL
+```
+
+`lander_tables` holds `[forge_install]` with `[forge_install.credential]`
+(the lander, `role = "lander"`, the `lander_token` file) and
+`[forge_install.backup]`, as in [owner setup](#auto-land-owner-setup).
+The script appends them between `# hgl-ai bootstrap` markers to a
+`landing.toml` that has no `[forge_install]`, after the lander's
+`config check` of the result. The lander account comes from the install
+profile. The mirror key's host entry is copied from root's `known_hosts`.
+`admin_credential` is optional and runs `hgl-ai init`.
+
+The lander stays off. After hgl-ai#2275, #2313 and #2154 land, the switch
+for hgl-ai is `lander_serves = true` in `[github.gate.hgl-ai]` of
+`landing.toml`, with the same gate in the coordinator's and controller's
+configurations. Then follow [Lander service](#lander-service). If the lander
+preflight fails only on the mirror, authorize the printed public key on the
+second host and run `verify`.
+
+Ways back, as root, newest step first. `STATE` is the script's `state` directory.
+
+| Step | Way back |
+| --- | --- |
+| deploy | `systemctl disable --now hgl-ai-deploy.service`. Restore `/usr/local/sbin/hgl-ai-deploy` and `/etc/sudoers.d/hgl-ai-deploy` from `STATE/saved/` (named by path) and run `visudo -c`. Remove `/etc/hgl-ai/deploy.conf` and the unit. Keep or remove the account. |
+| grants | Install the previous binary and run `server user apply` as the server account again. |
+| lander | `systemctl disable --now hgl-ai-lander.service`, remove its unit and run `systemctl daemon-reload`. Restore `landing.toml` from `STATE/landing.toml.before`. Remove the token file, revoke the token on the forge, and remove the key from the second host. |
+| sudoers | Remove `/etc/sudoers.d/hgl-ai-review-recipe` and `/etc/sudoers.d/hgl-ai-units`. |
+| profile | Remove `/etc/hgl-ai/bootstrap.conf` and `STATE/landing-tables.toml`. |
+
+`hgl-ai-units` lets the operator start, stop, restart, enable and disable the
+lander and deploy units. Their configuration and the `lander_serves` switch
+stay root-owned.
+
 ### Hub deploy (Linux, systemd)
 
 One-time operator bootstrap from a reviewed, protected checkout. Stop hand

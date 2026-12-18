@@ -21,6 +21,28 @@ fn hub_deploy_checks_a_private_copy_and_restores_the_whole_set() {
     assert!(status.success(), "hub deploy rehearsal failed: {status}");
 }
 
+/// hgl-ai#2371: plan changes nothing, a failed step stops the run and names
+/// itself, apply installs every step, and a second apply changes nothing.
+#[test]
+fn hub_bootstrap_plans_applies_once_and_names_a_failed_step() {
+    let root = tempfile::tempdir().unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packaging/hub-deploy/rehearse-bootstrap.sh");
+    let output = Command::new("podman")
+        .current_dir(root.path())
+        .args(["unshare", "sh"])
+        .arg(script)
+        .output()
+        .expect("Linux bootstrap rehearsal needs rootless Podman");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("PASSED hub bootstrap rehearsal"),
+        "hub bootstrap rehearsal failed: {}\n{text}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn worker_cannot_read_privileged_credentials() {
     let root = tempfile::tempdir().unwrap();
