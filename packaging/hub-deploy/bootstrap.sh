@@ -130,13 +130,24 @@ login() {
 
 home_of() { /usr/bin/getent passwd "$1" | /usr/bin/cut -d: -f6; }
 
-# Run as another account with a clean environment, as its unit would.
+# Run as another account with a clean environment, as its unit would. With
+# $recorder set, the run sees it in place of the staging helper; only its
+# private mount namespace does (as common.sh's wrapper probe).
+recorder=
 as_user() {
     who=$1
     shift
-    "$setpriv" --reuid="$(/usr/bin/id -u "$who")" --regid="$(/usr/bin/id -g "$who")" --init-groups \
+    set -- "$setpriv" --reuid="$(/usr/bin/id -u "$who")" --regid="$(/usr/bin/id -g "$who")" --init-groups \
         /usr/bin/env -i HOME="$(home_of "$who")" USER="$who" LOGNAME="$who" \
         PATH=/usr/local/bin:/usr/bin:/bin "$@"
+    if [ -n "$recorder" ]; then
+        set -- /usr/bin/unshare --mount --propagation private /bin/sh -ec '
+            /usr/bin/mount -n --bind "$1" "$2"
+            shift 2
+            exec "$@"
+        ' sh "$recorder" "$prefix$helper" "$@"
+    fi
+    "$@"
 }
 
 # The lander's own, not a link, and writable by no one else.
@@ -484,41 +495,92 @@ step_lander() {
 
 # 4. Grants reload and stream provisioning, as the server account. Done once
 # for each registry, binary and server configuration; a later run skips it.
-# The registry is read under its lock, shared (writers hold it exclusively from
-# their load until the hub serves the result), so the hash is of a registry the
-# hub serves. The lock file is opened, never created: plan writes nothing.
-grants_inputs() {
-    data=$(as_user "$server" env HGL_AI_CONFIG="$server_config" "$hgl" config path data-dir)
-    absolute "$data"
-    as_user "$server" /bin/sh -c \
-        'if [ -e "$1" ]; then exec 9< "$1"; /usr/bin/flock -s 9; fi
-         if [ -f "$2" ]; then /usr/bin/sha256sum < "$2"; else echo absent; fi' \
-        sh "$prefix$data/hub-users.lock" "$prefix$data/hub-users.toml"
-    for input in "$hgl" "$prefix$server_config"; do
-        if [ -f "$input" ]; then /usr/bin/sha256sum < "$input"; else echo absent; fi
-    done
+# The evidence is one line each. Apply prints the digest of the registry it made
+# the hub serve under the registry lock, which writers hold from their load until
+# the hub serves the result; a later read takes the lock shared. The lock file is
+# opened, never created: plan writes nothing. A failed read is no evidence.
+sum_of() {
+    if [ -f "$2" ]; then
+        sum=$(/usr/bin/sha256sum < "$2") || return 1
+        printf '%s %s\n' "$1" "${sum%% *}"
+    elif [ -e "$2" ] || [ -L "$2" ]; then
+        return 1
+    else
+        printf '%s absent\n' "$1"
+    fi
 }
 
-# Provisioning evidence: init succeeded after the reload, for the inputs as they are now.
+registry_now() {
+    data=$(as_user "$server" env HGL_AI_CONFIG="$server_config" "$hgl" config path data-dir) || return 1
+    absolute "$data"
+    as_user "$server" /bin/sh -c '
+        if [ -e "$1" ]; then exec 9< "$1" || exit 1; /usr/bin/flock -s 9 || exit 1; fi
+        if [ -f "$2" ]; then
+            sum=$(/usr/bin/sha256sum < "$2") || exit 1
+            echo "registry ${sum%% *}"
+        elif [ -e "$2" ] || [ -L "$2" ]; then exit 1
+        else echo registry absent
+        fi' sh "$prefix$data/hub-users.lock" "$prefix$data/hub-users.toml"
+}
+
+other_inputs() {
+    binary=$(sum_of binary "$hgl") && config=$(sum_of config "$prefix$server_config") || return 1
+    printf '%s\n%s\n' "$binary" "$config"
+}
+
+# Always in a command substitution: a refused path ends only that.
+grants_inputs() {
+    registry=$(registry_now) && others=$(other_inputs) || return 1
+    printf '%s\n%s\n' "$registry" "$others"
+}
+
+# Complete evidence: registry, binary and configuration, each a digest (or absent).
+complete() {
+    printf '%s\n' "$1" | /usr/bin/awk '
+        BEGIN { want[1] = "registry"; want[2] = "binary"; want[3] = "config" }
+        NF != 2 || $1 != want[NR] { bad = 1 }
+        !($2 == "absent" && NR != 2) && (length($2) != 64 || $2 ~ /[^0-9a-f]/) { bad = 1 }
+        END { exit bad || NR != 3 }'
+}
+
+# Provisioning evidence: complete, published after init, for these inputs.
+grants_recorded() {
+    [ -f "$state/grants.done" ] || return 1
+    recorded=$(/usr/bin/cat "$state/grants.done") || return 1
+    complete "$recorded" && [ "$recorded" = "$1" ]
+}
+
 grants_done() {
-    [ -f "$state/grants.done" ] && [ "$(/usr/bin/cat "$state/grants.done")" = "$(grants_inputs)" ]
+    now=$(grants_inputs) && complete "$now" && grants_recorded "$now"
 }
 
 step_grants() {
     step=grants
     say "4. grants reload and streams"
-    inputs=$(grants_inputs)
-    if [ -f "$state/grants.done" ] && [ "$(/usr/bin/cat "$state/grants.done")" = "$inputs" ]; then
+    inputs=$(grants_inputs) && complete "$inputs" ||
+        die 'cannot read the hub registry, binary or server configuration'
+    if grants_recorded "$inputs"; then
         same "hub grants and streams (done for this registry, binary and configuration)"
         return
     fi
     change "server user apply and init as $server" || return 0
-    as_user "$server" env HGL_AI_CONFIG="$server_config" "$hgl" server user apply
-    as_user "$server" env HGL_AI_CONFIG="$server_config" HGL_AI_HUB_CREDENTIAL="$admin_cred" "$hgl" init
-    record "applied hub grants and init"
+    # Listed before the reload, so a failed apply or init has its way back.
+    record "reloaded hub grants"
+    /usr/bin/rm -f "$state/grants.done"
+    out=$(as_user "$server" env HGL_AI_CONFIG="$server_config" "$hgl" server user apply \
+        --print-registry-digest) || { printf '%s\n' "$out"; die 'server user apply failed'; }
+    printf '%s\n' "$out" | /usr/bin/sed '$d'
     # Apply may itself rewrite the registry (finishing pending removals): the
-    # marker holds what the hub serves now, not what it read.
-    grants_inputs > "$state/grants.done"
+    # evidence holds what the hub serves now, not what was read before.
+    evidence=$(printf '%s\n' "$out" | /usr/bin/tail -n 1; printf '%s\n' "$inputs" | /usr/bin/sed 1d)
+    complete "$evidence" || die 'server user apply printed no registry digest'
+    as_user "$server" env HGL_AI_CONFIG="$server_config" HGL_AI_HUB_CREDENTIAL="$admin_cred" "$hgl" init
+    # A change after apply let go of its lock (another writer's unserved save, a
+    # new binary or configuration) is not what was provisioned.
+    now=$(grants_inputs) || die 'cannot read the hub registry, binary or server configuration after init'
+    [ "$now" = "$evidence" ] ||
+        die 'the hub registry, binary or server configuration changed during the grants step; run apply again'
+    printf '%s\n' "$evidence" | publish "$state/grants.done" root:root 0600
 }
 
 # 5. The deploy account, helper, sudoers and disabled unit (hgl-ai#2159).
@@ -526,7 +588,8 @@ step_grants() {
 deploy_paths() {
     printf '%s\n' "$etc/deploy.conf" "$prefix/usr/local/libexec/hgl-ai-deploy-common.sh" \
         "$prefix/usr/local/sbin/hgl-ai-deploy" "$units/$deploy_unit" "$sudoers_d/hgl-ai-deploy" \
-        "$prefix/var/lib/hgl-ai-deploy" "$prefix$deploy_home" "$prefix$deploy_stage"
+        "$prefix/var/lib/hgl-ai-deploy/private" "$prefix/var/lib/hgl-ai-deploy" \
+        "$prefix$deploy_home" "$prefix$deploy_stage"
 }
 
 deploy_conf_installed() {
@@ -608,15 +671,23 @@ step_checks() {
     rc=0; printf '%s\n' "$(units_policy)" | /usr/bin/cmp -s - "$sudoers_d/hgl-ai-units" || rc=1
     check "$rc" "unit control sudoers as rendered"
     # The exact staging command, as the controller's bridge runs it, without a password.
+    zero=0000000000000000000000000000000000000000
     rc=0; "$sudo" -n -l -U "$controller" -u "$lander" "$helper" --review-recipe "$first" 1 \
-        0000000000000000000000000000000000000000 "$controller" > /dev/null 2>&1 || rc=1
+        "$zero" "$controller" > /dev/null 2>&1 || rc=1
     check "$rc" "$controller may stage review recipes as $lander"
-    # The controller itself, without a password: the helper refuses the probe's
-    # seat name at its argument check (status 2) before it reads anything, while
-    # sudo exits 1 where it would ask for a password or refuse.
-    rc=0; as_user "$controller" "$sudo" -n -u "$lander" "$helper" --review-recipe "$first" 1 \
-        0000000000000000000000000000000000000000 bootstrap.check > /dev/null 2>&1 || rc=$?
-    [ "$rc" = 2 ] && rc=0 || rc=1
+    # The controller runs that exact command itself, ignoring cached authentication.
+    # A recorder stands in for the helper, so nothing is staged; it must be
+    # reached with the arguments as given.
+    ensure_state
+    [ -d "$state/check" ] || /usr/bin/mkdir -m 0711 "$state/check"
+    protected "$state/check" d
+    printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$@"' | publish "$state/check/record-args" root:root 0755
+    recorder=$state/check/record-args
+    rc=0; ran=$(as_user "$controller" "$sudo" -k -n -u "$lander" "$helper" --review-recipe "$first" 1 \
+        "$zero" "$controller" < /dev/null 2> /dev/null) || rc=1
+    recorder=
+    /usr/bin/rm -f "$state/check/record-args"
+    [ "$ran" = "$(printf '%s\n' --review-recipe "$first" 1 "$zero" "$controller")" ] || rc=1
     check "$rc" "$controller runs the staging helper as $lander without a password"
     rc=0; "$deploy_installer" verify > /dev/null 2>&1 || rc=1
     check "$rc" "deploy installation"

@@ -178,8 +178,12 @@ and writes its token file, which is never replaced. The mirror key's host
 entry is copied from root's `known_hosts`. Grants run `server user apply`
 then `hgl-ai init` with `admin_credential` (per-message TTL on `HGL_STATE`),
 once for each hub user registry, binary and server configuration.
-`STATE/grants.done` holds their hashes after init, the registry's read under
-its lock, so a registry the apply itself rewrote is not applied again.
+`STATE/grants.done` holds their hashes, published by rename after init. The
+registry's is the one `server user apply --print-registry-digest` reports
+under the registry lock for what the hub then serves, so a registry the apply
+itself rewrote is not applied again. A registry, binary or configuration that
+differs after init (another writer's unserved save included), or any failed
+read, leaves no evidence and fails the step.
 The deploy step refuses a different `deploy.conf`, as its installer does.
 
 The checks need positive evidence: the protected paths and `landing.toml`,
@@ -187,8 +191,9 @@ its marked tables as the profile renders them, `deploy.conf` holding the
 profile's rows, no owed systemd reload, `grants.done` for the current
 registry, binary and configuration, the sudoers fragments as rendered,
 root's `sudo -n -l` for the exact staging command from the controller as the
-lander, the controller's own `sudo -n` run of the helper (which refuses the
-probe's seat name before reading anything, so a password prompt shows), the
+lander, the controller's own `sudo -k -n` run of that exact command, its seat
+included, reaching an argument recorder that only its private mount namespace
+sees at the helper's path (nothing is staged), the
 deploy installation's `verify`, the lander unit `disabled` and `inactive`,
 and the lander's `doctor --landing preflight --landing-candidate hgl-ai`.
 No repository is served before the first switch, so that checks hgl-ai as its
@@ -214,8 +219,8 @@ undo only those lines. Replaced files are in `STATE/saved/`, named by path.
 
 | Step | Way back, for the lines in `STATE/created` |
 | --- | --- |
-| deploy | `systemctl disable --now hgl-ai-deploy.service`. Each `created PATH`: remove it. Each `replaced PATH`: restore it from `STATE/saved/`. `created account USER`: keep or remove it. Run `visudo -c` and `systemctl daemon-reload`. |
-| grants | `applied hub grants and init`: install the previous binary, run `server user apply` as the server account again and remove `STATE/grants.done`. Streams and buckets `init` made stay. |
+| deploy | `systemctl disable --now hgl-ai-deploy.service`. Each `created PATH`: remove it (`/var/lib/hgl-ai-deploy/private` before its parent). Each `replaced PATH`: restore it from `STATE/saved/`. `created account USER`: keep or remove it. Run `visudo -c` and `systemctl daemon-reload`. |
+| grants | `reloaded hub grants` (listed before the reload): install the previous binary, run `server user apply` as the server account again and remove `STATE/grants.done`. Streams and buckets `init` made stay. |
 | lander | `systemctl disable --now hgl-ai-lander.service`. A created unit: remove it and run `systemctl daemon-reload`. Added tables: restore `landing.toml` from `STATE/landing.toml.before`. A created token: remove the file and revoke the token on the forge. A created key: remove it and its entry on the second host. An added `known_hosts` entry: remove it. |
 | sudoers | Remove a created fragment; restore a replaced one from `STATE/saved/`. Run `visudo -c`. |
 | profile | Remove `/etc/hgl-ai/bootstrap.conf`. |

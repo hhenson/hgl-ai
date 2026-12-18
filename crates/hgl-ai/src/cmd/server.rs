@@ -98,6 +98,10 @@ enum UserCmd {
         handoff: Option<String>,
         #[arg(long)]
         dry_run: bool,
+        /// Print `registry SHA256` last: the registry file the hub was confirmed to
+        /// serve, read under the registry lock (packaging/hub-deploy/bootstrap.sh).
+        #[arg(long, hide = true, conflicts_with = "dry_run")]
+        print_registry_digest: bool,
     },
 }
 
@@ -474,10 +478,20 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     }
                 }
             }
-            UserCmd::Apply { handoff, dry_run } => {
-                server::user_apply(pick(dry_run), &BusHub, handoff.as_deref())
+            UserCmd::Apply {
+                handoff,
+                dry_run,
+                print_registry_digest,
+            } => {
+                let served = server::user_apply(pick(dry_run), &BusHub, handoff.as_deref())
                     .await
                     .map_err(lift)?;
+                if print_registry_digest {
+                    let digest = served.ok_or_else(|| {
+                        anyhow::anyhow!("the hub serves no hub-user registry: nothing applied")
+                    })?;
+                    println!("registry {digest}");
+                }
             }
             UserCmd::Remove { name, dry_run } => {
                 if !server::user_remove(pick(dry_run), &name).map_err(lift)? {

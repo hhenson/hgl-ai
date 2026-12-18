@@ -29,12 +29,21 @@ case "$*" in
 "server install --print-lander-unit")
     printf '[Unit]\nDescription=fixture lander\n\n[Service]\nUser=%s\n' "$(id -nu 5)" ;;
 "config check "*) [ -r "$3" ] ;;
-"config path data-dir") echo /srvdata ;;
-# Applying finishes pending removals, which rewrites the registry.
-"server user apply")
+"config path data-dir") [ ! -e ./srvdata/fail-data-dir ] && echo /srvdata ;;
+# Applying finishes pending removals, which rewrites the registry, and reports
+# what the hub then serves.
+"server user apply --print-registry-digest")
     echo applied >> ./srvdata/nats.conf
-    if [ -e ./srvdata/revoking ]; then echo '# removals finished' >> ./srvdata/hub-users.toml; rm ./srvdata/revoking; fi ;;
-init) echo 'provisioned (idempotent)' ;;
+    if [ -e ./srvdata/revoking ]; then echo '# removals finished' >> ./srvdata/hub-users.toml; rm ./srvdata/revoking; fi
+    echo 'hub: reloaded with the new users (connections kept)'
+    sum=$(sha256sum < ./srvdata/hub-users.toml)
+    echo "registry ${sum%% *}" ;;
+# Another writer saves a removal the hub never serves; a lookup breaks; init fails.
+init)
+    if [ -e ./srvdata/writer-during-init ]; then rm ./srvdata/writer-during-init; echo '# unserved removal' >> ./srvdata/hub-users.toml; fi
+    if [ -e ./srvdata/init-breaks-lookup ]; then rm ./srvdata/init-breaks-lookup; : > ./srvdata/fail-data-dir; fi
+    if [ -e ./srvdata/fail-init ]; then rm ./srvdata/fail-init; exit 1; fi
+    echo 'provisioned (idempotent)' ;;
 # Before the switch only the candidate check can pass (no served repository).
 "--config /etc/hgl-ai/landing.toml doctor --landing preflight --landing-candidate hgl-ai") exit 0 ;;
 *) exit 9 ;;
@@ -55,14 +64,19 @@ cat > fake/visudo <<'EOF'
 [ "$1" = -cf ] && grep -q ' ALL=' "$2"
 EOF
 # Root asks whether the controller may run the exact staging command as the
-# lander; the controller runs the helper, which refuses the probe's seat (2),
-# unless a later rule asks it for a password.
+# lander; the controller runs it, uncached, reaching whatever is at the helper
+# path, unless a later rule asks for a password: for every seat, or only for
+# the seat named in ./sudo-asks-password.
 cat > fake/sudo <<'EOF'
 #!/bin/sh
-if [ "$#" = 9 ] && [ "$1 $2 $5 $9" = "-n -u --review-recipe bootstrap.check" ]; then
+if [ "$#" = 10 ] && [ "$1 $2 $3 $6" = "-k -n -u --review-recipe" ]; then
     [ "$(id -u)" = 3 ] || exit 9
-    if [ -e ./sudo-asks-password ]; then echo 'sudo: a password is required' >&2; exit 1; fi
-    exit 2
+    if [ -e ./sudo-asks-password ] && { [ ! -s ./sudo-asks-password ] || [ "${10}" = "$(cat ./sudo-asks-password)" ]; }; then
+        echo 'sudo: a password is required' >&2; exit 1
+    fi
+    helper=$5
+    shift 5
+    exec ".$helper" "$@"
 fi
 [ "$#" = 12 ] && [ "$1 $2 $3 $5 $8" = "-n -l -U -u --review-recipe" ] || exit 9
 grep -qxF "$4 ALL=($6) NOPASSWD: NOSETENV: $7 $8 *" ./etc/sudoers.d/hgl-ai-review-recipe
@@ -79,7 +93,9 @@ cat > fake/install.sh <<'EOF'
 #!/bin/sh
 echo "deploy $1" >> ./log
 case $1 in
-install) cp "$2" ./etc/hgl-ai/deploy.conf; echo 'installed helper' > ./usr/local/sbin/hgl-ai-deploy ;;
+install)
+    cp "$2" ./etc/hgl-ai/deploy.conf; echo 'installed helper' > ./usr/local/sbin/hgl-ai-deploy
+    mkdir -p -m 0700 ./var/lib/hgl-ai-deploy/private ;;
 configure) : > ./var/lib/fake-deploy-configured; echo '[Unit]' > ./etc/systemd/system/hgl-ai-deploy.service ;;
 verify) [ -e ./var/lib/fake-deploy-configured ] ;;
 esac
@@ -129,11 +145,14 @@ chown "root:$(id -gn "$lander")" etc/hgl-ai/landing.toml
 chmod 0640 etc/hgl-ai/landing.toml
 cp etc/hgl-ai/landing.toml before.toml
 echo 'hand-made helper' > usr/local/sbin/hgl-ai-deploy
-echo 'landing helper' > usr/local/libexec/hgl-approve-and-merge
+# Staging from the rehearsal's checks would leave ./staged.
+printf '%s\n' '#!/bin/sh' ': > ./staged' > usr/local/libexec/hgl-approve-and-merge
 chmod 0755 usr/local/libexec/hgl-approve-and-merge
 echo "$operator ALL=(root) NOPASSWD: /usr/bin/systemctl start hgl-ai-lander.service" > etc/sudoers.d/hgl-ai-units
 chmod 0440 etc/sudoers.d/hgl-ai-units
 cp etc/sudoers.d/hgl-ai-units units-before
+# The deploy base exists already; the installer adds its private state.
+mkdir -m 0755 var/lib/hgl-ai-deploy
 echo 'mirror.test ssh-ed25519 fixture-host-key' > root/.ssh/known_hosts
 echo '# fixture nats.conf' > srvdata/nats.conf
 echo '# fixture hub users, one removal pending' > srvdata/hub-users.toml
@@ -237,7 +256,8 @@ grep -qx "User=$lander" etc/systemd/system/hgl-ai-lander.service || fail 'lander
 [ -f "$lander_home/.ssh/id_ed25519" ] && [ "$(stat -c %U:%a "$lander_home/.ssh")" = "$lander:700" ] ||
     fail 'lander mirror key'
 grep -qF 'mirror.test ssh-ed25519 fixture-host-key' "$lander_home/.ssh/known_hosts" || fail 'known_hosts'
-grep -qx 'hgl-ai server user apply' log && grep -qx 'hgl-ai init' log || fail 'grants and init'
+grep -qx 'hgl-ai server user apply --print-registry-digest' log && grep -qx 'hgl-ai init' log ||
+    fail 'grants and init'
 grep -qx '# removals finished' srvdata/hub-users.toml || fail 'apply did not rewrite the registry'
 grep -qx 'hand-made helper' var/lib/hgl-ai-bootstrap/saved/_usr_local_sbin_hgl-ai-deploy ||
     fail 'the hand-made helper is not kept'
@@ -245,13 +265,14 @@ grep -qx 'hand-made helper' var/lib/hgl-ai-bootstrap/saved/_usr_local_sbin_hgl-a
     fail 'deploy install, configure, verify and the check'
 for line in 'created /etc/hgl-ai/bootstrap.conf' 'replaced /etc/sudoers.d/hgl-ai-units' \
     'created /etc/sudoers.d/hgl-ai-review-recipe' 'created unit /etc/systemd/system/hgl-ai-lander.service' \
-    'applied hub grants and init' 'created /etc/hgl-ai/deploy.conf' 'replaced /usr/local/sbin/hgl-ai-deploy' \
-    'created /etc/systemd/system/hgl-ai-deploy.service'; do
+    'reloaded hub grants' 'created /etc/hgl-ai/deploy.conf' 'replaced /usr/local/sbin/hgl-ai-deploy' \
+    'created /etc/systemd/system/hgl-ai-deploy.service' 'created /var/lib/hgl-ai-deploy/private'; do
     grep -qxF "$line" var/lib/hgl-ai-bootstrap/created || fail "not recorded: $line"
 done
 ! grep -q 'token' var/lib/hgl-ai-bootstrap/created || fail 'a token it did not write is recorded'
-! grep -q 'sudoers.d/hgl-ai-deploy\|common.sh\|account' var/lib/hgl-ai-bootstrap/created ||
+! grep -q 'sudoers.d/hgl-ai-deploy\|common.sh\|account\|^created /var/lib/hgl-ai-deploy$' var/lib/hgl-ai-bootstrap/created ||
     fail 'a deploy path the installer did not write is recorded'
+[ ! -e staged ] && [ ! -e var/lib/hgl-ai-bootstrap/check/record-args ] || fail 'the staging check staged or left its recorder'
 for line in 'pass: lander unit disabled and inactive' 'pass: lander preflight for hgl-ai' \
     "pass: $controller may stage review recipes as $lander" 'pass: deploy installation' \
     "pass: $controller runs the staging helper as $lander without a password" \
@@ -281,7 +302,13 @@ fails() {
 }
 : > sudo-asks-password
 fails "$controller runs the staging helper as $lander without a password"
+# A password rule for the real seat alone is caught too, and nothing is staged.
+printf '%s' "$controller" > sudo-asks-password
+fails "$controller runs the staging helper as $lander without a password"
+printf '%s' other-seat > sudo-asks-password
+./bootstrap verify > out 2>&1 || { cat out; fail 'a rule for another seat failed the check'; }
 rm sudo-asks-password
+[ ! -e staged ] || fail 'the staging check staged'
 : > var/lib/hgl-ai-bootstrap/reload-pending
 fails 'no systemd reload owed'
 rm var/lib/hgl-ai-bootstrap/reload-pending
@@ -307,6 +334,31 @@ fails 'hub grants and streams provisioned'
 ./bootstrap apply > out 2>&1 || { cat out; fail 'apply after a registry change failed'; }
 [ "$(grep -c 'server user apply' log)" = 1 ] && [ "$(grep -c '^hgl-ai init' log)" = 1 ] ||
     { cat log; fail 'a registry change is provisioned once'; }
+grants() {
+    if ./bootstrap apply > out 2>&1; then cat out; fail "apply passed: $1"; fi
+    grep -qF 'FAILED at step: grants' out && grep -qF "$2" out || { cat out; fail "grants: $1"; }
+    [ ! -e var/lib/hgl-ai-bootstrap/grants.done ] || fail "evidence left: $1"
+    ! grep -qF 'switched off.' out || fail "switch instructions after: $1"
+}
+# Another writer saves a registry the hub does not serve after apply lets go
+# of its lock: refused, and the next run applies it.
+echo '# another change' >> srvdata/hub-users.toml
+: > srvdata/writer-during-init
+grants 'a registry change during init' 'changed during the grants step'
+fails 'hub grants and streams provisioned'
+# A lookup that fails after init leaves no evidence, and verify fails on it.
+: > srvdata/init-breaks-lookup
+grants 'a failed lookup after init' 'after init'
+fails 'hub grants and streams provisioned'
+rm srvdata/fail-data-dir
+# A failed init after the reload still lists the reload's way back.
+sed -i '/^reloaded hub grants$/d' var/lib/hgl-ai-bootstrap/created
+: > srvdata/fail-init
+grants 'a failed init' 'FAILED at step: grants'
+grep -qxF 'reloaded hub grants' var/lib/hgl-ai-bootstrap/created || fail 'a reload before a failed init is not recorded'
+: > log
+./bootstrap apply > out 2>&1 || { cat out; fail 'apply after the grants failures failed'; }
+[ "$(grep -c 'server user apply' log)" = 1 ] || { cat log; fail 'the grants step did not run again'; }
 rm var/lib/fake-deploy-configured
 fails 'deploy installation'
 : > var/lib/fake-deploy-configured
