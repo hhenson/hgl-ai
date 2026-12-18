@@ -7,5 +7,11 @@
     "sender": "operator",
     "until": "20261211T080100Z"
   },
-  "body": { "way": "answer", "item": "q-feedf00d", "reason": "a way out never writes the owner's words" }
+  "body": {
+    "way": "answer",
+    "item": {
+      "id": "q-feedf00d"
+    },
+    "reason": "a way out never writes the owner's words"
+  }
 }

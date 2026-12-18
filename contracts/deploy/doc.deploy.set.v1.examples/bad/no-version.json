@@ -1,0 +1,9 @@
+{
+  "units": {
+    "bridge": {
+      "builds": {
+        "linux-x86_64": "b-7f3a01"
+      }
+    }
+  }
+}

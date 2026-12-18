@@ -7,5 +7,11 @@
     "sender": "operator",
     "until": "20261218T031500Z"
   },
-  "body": { "way": "pin", "item": "owner@2026.12.2", "reason": "a pin is a row of the rules, not a way" }
+  "body": {
+    "way": "pin",
+    "item": {
+      "id": "owner@2026.12.2"
+    },
+    "reason": "a pin is a row of the rules, not a way"
+  }
 }

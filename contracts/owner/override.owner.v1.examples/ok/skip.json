@@ -7,5 +7,11 @@
     "sender": "operator",
     "until": "20261211T080100Z"
   },
-  "body": { "way": "skip", "item": "01JFH4A0000000000000000009", "reason": "a question the fold cannot read" }
+  "body": {
+    "way": "skip",
+    "item": {
+      "id": "01JFH4A0000000000000000009"
+    },
+    "reason": "a question the fold cannot read"
+  }
 }

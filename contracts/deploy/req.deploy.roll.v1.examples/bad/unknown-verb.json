@@ -1,4 +1,0 @@
-{
-  "env": { "id": "01JFH6F00000000000000000R7", "kind": "req.deploy.roll", "v": 1, "time": "20261218T031000Z", "sender": "slack", "until": "20261218T031500Z" },
-  "body": { "verb": "upgrade", "unit": "bridge", "version": "2026.12.5" }
-}

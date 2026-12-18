@@ -7,5 +7,10 @@
     "sender": "operator",
     "until": "20261211T080100Z"
   },
-  "body": { "way": "close", "item": "q-feedf00d" }
+  "body": {
+    "way": "close",
+    "item": {
+      "id": "q-feedf00d"
+    }
+  }
 }

@@ -1,32 +1,208 @@
 {
-  "description": "doc.deploy.host.<host>: what is installed on one host. Extracted from v2's host report (`report_body` and `put` in crates/install/src/host.rs, under `record` of crates/proto/src/host.rs) and its `Status` and `Daemon` (crates/install/src/host/agent.rs), wire names kept. v2's `status` is one version and two daemons (`bridge`, `builder`); here it is keyed by unit, each with its one `daemon`. Added: `platform`, `boot`, and in each unit's status `build`, `previous_build` and `without`. Key: the host.",
+  "description": "doc.deploy.host.<host>: what is installed on one host, for each unit. Each unit's value is v2's `DeployRecord` and `DeployState` (crates/proto/src/host.rs) with its wire names, and that unit's `Status` and `Daemon` (crates/install/src/host/agent.rs). Beside them, the running facts of v2's host report, `report_body` and `put` (crates/install/src/host.rs) under `record`: `running_version`, `running_commit`, `pid`, `started_at`, `updated_at`, `active` and `blocked`. In v2 these are the deploy agent's own process, so they stay at the top. Added: `platform`, `boot`, and `build`, `prior_build` and `without` for each unit. Left out: none. Key: the host.",
   "type": "object",
-  "required": ["running_version", "updated_at", "status"],
+  "required": [
+    "running_version",
+    "updated_at",
+    "units"
+  ],
   "properties": {
-    "running_version": { "description": "The deploy agent's own version.", "type": "string" },
-    "running_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
-    "pid": { "type": "integer", "minimum": 0 },
-    "started_at": { "type": "string" },
-    "updated_at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
-    "status": {
-      "description": "Keyed by unit; null where the agent has not read it yet.",
-      "type": ["object", "null"],
+    "running_version": {
+      "description": "The deploy agent's own version.",
+      "type": "string"
+    },
+    "running_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "pid": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "started_at": {
+      "type": "string"
+    },
+    "updated_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "active": {
+      "description": "Order id to the state of its outcome.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "blocked": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "units": {
+      "description": "Unit to its record on this host.",
+      "type": "object",
       "additionalProperties": {
         "type": "object",
-        "required": ["installed"],
+        "required": [
+          "last_round",
+          "state"
+        ],
         "properties": {
-          "installed": { "type": "string" },
-          "previous": { "type": ["string", "null"] },
-          "daemon": { "type": ["object", "null"], "required": ["running_version", "pid", "started_at", "ready"], "properties": { "running_version": { "type": "string" }, "pid": { "type": "integer", "minimum": 0 }, "started_at": { "type": "string" }, "ready": { "type": "boolean" }, "work": { "type": "array", "items": { "type": "string" } } } },
-          "build": { "description": "Added: the build whose artifact is installed.", "type": "string" },
-          "previous_build": { "description": "Added.", "type": "string" },
-          "without": { "description": "Added: steps the artifact was made without; absent for a complete artifact.", "type": "array", "items": { "type": "string" } }
+          "installed": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_round": {
+            "description": "The last round, a protocol UTC stamp.",
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "building",
+              "checking",
+              "installing",
+              "verifying",
+              "rolling_back",
+              "restoring",
+              "broken"
+            ]
+          },
+          "work": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prior": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failed": {
+            "description": "Version to the reason it failed.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "seconds": {
+            "description": "Stage to its seconds.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "since_us": {
+            "description": "The current stage's start, Unix microseconds.",
+            "type": "integer"
+          },
+          "pending": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Alert id."
+          },
+          "unconfirmed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`Status` (crates/install/src/host/agent.rs) for this unit: v2's two daemons, `bridge` and `builder`, are this unit's one `daemon`.",
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "installed"
+            ],
+            "properties": {
+              "installed": {
+                "type": "string"
+              },
+              "previous": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "daemon": {
+                "description": "`Daemon` (crates/install/src/host/agent.rs): the unit's service as the agent reads it.",
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "required": [
+                  "running_version",
+                  "pid",
+                  "started_at",
+                  "ready"
+                ],
+                "properties": {
+                  "running_version": {
+                    "type": "string"
+                  },
+                  "pid": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "started_at": {
+                    "type": "string"
+                  },
+                  "ready": {
+                    "type": "boolean"
+                  },
+                  "work": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "build": {
+            "description": "Added: the build whose artifact is installed.",
+            "type": "string"
+          },
+          "prior_build": {
+            "description": "Added: the build of `prior`.",
+            "type": "string"
+          },
+          "without": {
+            "description": "Added: steps that artifact was made without; absent for a complete artifact.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         }
       }
     },
-    "active": { "description": "Order id to the state of its outcome.", "type": "object", "additionalProperties": { "type": "string" } },
-    "blocked": { "type": ["string", "null"] },
-    "platform": { "description": "Added.", "type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$" },
-    "boot": { "description": "Added: the host's boot, as its services' up name it.", "type": "string" }
+    "platform": {
+      "description": "Added.",
+      "type": "string",
+      "pattern": "^(linux|macos|windows)-(x86_64|arm64)$"
+    },
+    "boot": {
+      "description": "Added: the host's boot, as its services' up name it.",
+      "type": "string"
+    }
   }
 }

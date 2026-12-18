@@ -1,7 +1,4 @@
-# The notifier on the hub. It publishes evt.notifier.> and writes doc.notifier.>.
+# The notifier on the hub, read as file.hub.v1. Its rights follow its names; the senders of
+# req.notifier.health and req.notifier.override are in contracts/common/hub.toml.
 unit = "notifier"
 identity = "notifier"
-
-[requests]
-health = ["deploy", "operator"]
-override = ["operator"]

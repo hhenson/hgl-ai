@@ -7,5 +7,11 @@
     "sender": "operator",
     "until": "20261211T080100Z"
   },
-  "body": { "way": "close", "item": "hgl-ai#2388", "reason": "not a thread" }
+  "body": {
+    "way": "close",
+    "item": {
+      "id": "hgl-ai#2388"
+    },
+    "reason": "not a thread"
+  }
 }

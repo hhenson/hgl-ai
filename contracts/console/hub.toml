@@ -1,8 +1,4 @@
-# The console, a face of the owner channel. It has no contract of its own: it reads
-# documents and sends requests that their units' hub.toml allow it.
+# The console on the hub, read as file.hub.v1. Its rights follow its names; the senders of
+# req.console.health and req.console.override are in contracts/common/hub.toml.
 unit = "console"
 identity = "console"
-
-[requests]
-health = ["deploy", "operator"]
-override = ["operator"]

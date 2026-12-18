@@ -1,39 +1,58 @@
 {
-  "description": "doc.deploy.set: the release set, one deploy record for each unit. Each value is v2's `DeployRecord` with `DeployState` (crates/proto/src/host.rs, `HGL_MANAGEMENT/deploy`), wire names and value types kept: v2 has one record for its one program, the card a version for each unit. Added: `builds` and `commit` in each record (what is installed is named by its build), and the set's `rehearsal`.",
+  "description": "doc.deploy.set: the release set, the version of each unit that deploy rolls, named by its commit and its builds, with the runs that prove it. New in v3: v2 deploys one version of one program (`DeployRecord.installed`, `prior`, crates/proto/src/host.rs). It names the work and restates no verdict: the tester's `doc.tester.run.<id>` holds each run's verdict, and deploy reads it in the step in which it acts.",
   "type": "object",
-  "required": ["units"],
+  "required": [
+    "units"
+  ],
   "properties": {
     "units": {
-      "description": "Keyed by unit.",
+      "description": "Unit to its entry.",
       "type": "object",
       "additionalProperties": {
         "type": "object",
-        "required": ["last_round", "state"],
+        "required": [
+          "version"
+        ],
         "properties": {
-          "installed": { "type": ["string", "null"] },
-          "last_round": { "description": "The last round, a protocol UTC stamp.", "type": "string" },
-          "state": { "type": "string", "enum": ["idle", "building", "checking", "installing", "verifying", "rolling_back", "restoring", "broken"] },
-          "work": { "type": ["string", "null"] },
-          "prior": { "type": ["string", "null"] },
-          "failed": { "description": "Version to the reason it failed.", "type": "object", "additionalProperties": { "type": "string" } },
-          "seconds": { "description": "Stage to its seconds.", "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
-          "since_us": { "description": "The current stage's start, Unix microseconds.", "type": "integer" },
-          "pending": { "description": "Alert id.", "type": ["string", "null"] },
-          "unconfirmed": { "type": "array", "items": { "type": "string" } },
-          "reason": { "type": ["string", "null"] },
-          "commit": { "description": "Added: the landed commit of `work` or `installed`.", "type": "string", "pattern": "^[0-9a-f]{40}$" },
-          "builds": { "description": "Added: platform to the build of the artifact.", "type": "object", "additionalProperties": { "type": "string" } }
+          "version": {
+            "type": "string"
+          },
+          "commit": {
+            "description": "The landed commit it was built at.",
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "builds": {
+            "description": "Platform to the build of its artifact.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "runs": {
+            "description": "Platform to the run of its release tests.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
         }
       }
     },
     "rehearsal": {
-      "description": "Added: the last rehearsal of the set.",
+      "description": "The last rehearsal of the set.",
       "type": "object",
-      "required": ["run", "verdict"],
+      "required": [
+        "run"
+      ],
       "properties": {
-        "run": { "type": "string" },
-        "deploy_build": { "description": "The build of deploy that carried the recipe.", "type": "string" },
-        "verdict": { "type": "string", "enum": ["pass", "fail", "pending", "not_run"] }
+        "run": {
+          "type": "string"
+        },
+        "deploy_build": {
+          "description": "The build of deploy that carried the recipe.",
+          "type": "string"
+        }
       }
     }
   }

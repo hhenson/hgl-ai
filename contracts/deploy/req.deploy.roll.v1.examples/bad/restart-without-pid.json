@@ -1,4 +1,0 @@
-{
-  "env": { "id": "01JFH6F00000000000000000R6", "kind": "req.deploy.roll", "v": 1, "time": "20261218T031000Z", "sender": "deploy", "until": "20261218T031500Z" },
-  "body": { "verb": "restart", "service": "bridge", "reason": "no pid" }
-}

@@ -1,5 +1,5 @@
 {
-  "description": "override.owner: the ways of req.owner.override, the body of the request. From v2's `close` (crates/console/src/threads.rs, the owner's close of a conversation) and `withdraw` (crates/owner/src/lib.rs, the asker's withdrawal of a question, with its `reason`), which v2 has as two commands of two parties. `close THREAD` (rewrite a record): the thread, question or conversation, is closed with no answer; the record's message has sender `operator` and the reason, and states no word of the owner. `skip` and `unskip` are the kit's. Command: `hgl-ai thread override WAY ITEM --reason R [--thread ID] [--id ID]`. Added: `way`, `item`, `thread` (page 3, the way out).",
+  "description": "override.owner: the ways of req.owner.override, the body of the request. From v2's `close` (crates/console/src/threads.rs, the owner's close of a conversation) and `withdraw` (crates/owner/src/lib.rs, the asker's withdrawal of a question, with its `reason`), which v2 has as two commands of two parties. `close THREAD` (rewrite a record): the thread, question or conversation, is closed with no answer; the record's message has sender `operator` and the reason, and states no word of the owner. `skip` and `unskip` are the kit's. Command: `hgl-ai thread override WAY ITEM --reason R [--thread ID] [--id ID]`. Added: `way`, `item`, `thread` (page 3, the way out). The body is override.v1 (contracts/common) with `item` as that shape's object.",
   "type": "object",
   "required": [
     "way",
@@ -16,9 +16,14 @@
       ]
     },
     "item": {
-      "description": "close: a thread id. skip, unskip: the id of a message.",
-      "type": "string",
-      "minLength": 1
+      "description": "close: `id` the thread. skip, unskip: `id` the message.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
     },
     "reason": {
       "type": "string",
@@ -37,7 +42,14 @@
           "const": "close"
         },
         "item": {
-          "pattern": "^[qc]-[0-9a-f]{8}$"
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "pattern": "^[qc]-[0-9a-f]{8}$"
+            }
+          }
         }
       }
     },
@@ -47,6 +59,11 @@
           "enum": [
             "skip",
             "unskip"
+          ]
+        },
+        "item": {
+          "required": [
+            "id"
           ]
         }
       }

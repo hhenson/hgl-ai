@@ -4,24 +4,64 @@
   "pid": 4242,
   "started_at": "20261218T020000Z",
   "updated_at": "20261218T031000Z",
-  "status": {
+  "active": {
+    "01JFH6F00000000000000000R1": "installing"
+  },
+  "blocked": null,
+  "units": {
     "bridge": {
       "installed": "2026.12.5",
-      "previous": "2026.12.4",
-      "daemon": { "running_version": "2026.12.5", "pid": 5151, "started_at": "20261218T030100Z", "ready": true, "work": [] },
+      "last_round": "20261218T030000Z",
+      "state": "idle",
+      "work": null,
+      "prior": "2026.12.4",
+      "failed": {},
+      "seconds": {
+        "install": 12,
+        "verify": 40
+      },
+      "since_us": 1797562800000000,
+      "pending": null,
+      "unconfirmed": [],
+      "reason": null,
+      "status": {
+        "installed": "2026.12.5",
+        "previous": "2026.12.4",
+        "daemon": {
+          "running_version": "2026.12.5",
+          "pid": 5151,
+          "started_at": "20261218T030100Z",
+          "ready": true,
+          "work": []
+        }
+      },
       "build": "b-7f3a01",
-      "previous_build": "b-6e2901"
+      "prior_build": "b-6e2901"
     },
     "builder": {
       "installed": "2026.12.3",
-      "previous": null,
-      "daemon": null,
+      "last_round": "20261218T030000Z",
+      "state": "verifying",
+      "work": "2026.12.4",
+      "prior": "2026.12.3",
+      "failed": {
+        "2026.12.2": "health: hub check failed"
+      },
+      "seconds": {},
+      "since_us": 1797562800000000,
+      "pending": "0123456789abcdef0123456789abcdef01234567",
+      "reason": null,
+      "status": {
+        "installed": "2026.12.4",
+        "previous": "2026.12.3",
+        "daemon": null
+      },
       "build": "b-6e2950",
-      "without": ["clippy"]
+      "without": [
+        "clippy"
+      ]
     }
   },
-  "active": { "01JFH6F00000000000000000R1": "installing" },
-  "blocked": null,
   "platform": "linux-x86_64",
   "boot": "3c1f0e2a-9b7d-4c55-8e21-6d4a0b9f1c22"
 }

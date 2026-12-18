@@ -1,8 +1,4 @@
-# The slack, a face of the owner channel. It has no contract of its own: it reads
-# documents and sends requests that their units' hub.toml allow it.
+# The slack on the hub, read as file.hub.v1. Its rights follow its names; the senders of
+# req.slack.health and req.slack.override are in contracts/common/hub.toml.
 unit = "slack"
 identity = "slack"
-
-[requests]
-health = ["deploy", "operator"]
-override = ["operator"]

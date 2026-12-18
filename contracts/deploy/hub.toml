@@ -1,9 +1,9 @@
-# The deploy unit on the hub: the service and its agent on each host, under one
-# identity. It publishes evt.deploy.> and writes doc.deploy.>.
+# The deploy unit on the hub, read as file.hub.v1: the service and its agent on
+# each host, under one identity. Its rights follow its names; the senders of
+# req.deploy.health and req.deploy.override are in contracts/common/hub.toml.
 unit = "deploy"
 identity = "deploy"
 
-[requests]
-roll = ["deploy", "console", "slack", "operator"]
-health = ["deploy", "operator"]
-override = ["operator"]
+[[request]]
+name = "req.deploy.roll"
+senders = ["deploy", "console", "slack", "operator"]

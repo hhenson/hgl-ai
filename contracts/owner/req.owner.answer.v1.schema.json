@@ -1,26 +1,116 @@
 {
   "description": "req.owner.answer: the owner's input to a thread, from a face (console, slack) or relayed by the operator's command line. Extracted from the console's `Answer`, `Message` and `Start` forms and its `answer`, `message`, `start` and `close` handlers (crates/console/src/threads.rs), which publish v2's owner `Body` with `validate_event` (crates/owner/src/event.rs); the body is that `Event` less the envelope's `v`, `sender` and `at`. `csrf` is the console's web check and is left out. Added: `relayed`, which the operator's command line sets and a face never does. For `start` the owner unit makes the c- id (v2's `start_conversation`) and the reply carries it. The reply is accepted or refused with the reason (validate_event, fold).",
   "type": "object",
-  "required": ["type", "user"],
+  "required": [
+    "type"
+  ],
   "properties": {
-    "id": { "description": "The thread's id; absent for start.", "type": "string", "pattern": "^[qc]-[0-9a-f]{8}$" },
-    "type": { "type": "string", "enum": ["answer", "owner_message", "start", "close"] },
-    "user": { "description": "The signed-in user at the face; the owner as the operator names them when relayed.", "type": "string", "minLength": 1 },
-    "handle": { "type": "string" },
-    "choice": { "type": "string", "enum": ["accept", "option", "reject", "other"] },
-    "option": { "type": "string" },
-    "text": { "type": "string" },
-    "note": { "type": "string" },
-    "body": { "type": "string" },
-    "title": { "type": "string" },
-    "issue": { "type": "string" },
-    "seat": { "type": "string" },
-    "relayed": { "description": "Added: true from the operator's command line, the owner's words relayed.", "type": "boolean" }
+    "id": {
+      "description": "The thread's id; absent for start.",
+      "type": "string",
+      "pattern": "^[qc]-[0-9a-f]{8}$"
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "answer",
+        "owner_message",
+        "start",
+        "close"
+      ]
+    },
+    "user": {
+      "description": "The signed-in user at the face; the owner as the operator names them when relayed. Optional, as v2's `Event.user`.",
+      "type": "string",
+      "minLength": 1
+    },
+    "handle": {
+      "type": "string"
+    },
+    "choice": {
+      "type": "string",
+      "enum": [
+        "accept",
+        "option",
+        "reject",
+        "other"
+      ]
+    },
+    "option": {
+      "type": "string"
+    },
+    "text": {
+      "type": "string"
+    },
+    "note": {
+      "type": "string"
+    },
+    "body": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    },
+    "issue": {
+      "type": "string"
+    },
+    "seat": {
+      "type": "string"
+    },
+    "relayed": {
+      "description": "Added: true from the operator's command line, the owner's words relayed.",
+      "type": "boolean"
+    }
   },
   "oneOf": [
-    { "properties": { "type": { "const": "answer" }, "id": { "pattern": "^q-" } }, "required": ["id", "choice"] },
-    { "properties": { "type": { "const": "owner_message" } }, "required": ["id", "body"] },
-    { "properties": { "type": { "const": "start" } }, "required": ["title", "body"] },
-    { "properties": { "type": { "const": "close" }, "id": { "pattern": "^c-" } }, "required": ["id"] }
+    {
+      "properties": {
+        "type": {
+          "const": "answer"
+        },
+        "id": {
+          "pattern": "^q-"
+        }
+      },
+      "required": [
+        "id",
+        "choice"
+      ]
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "owner_message"
+        }
+      },
+      "required": [
+        "id",
+        "body"
+      ]
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "start"
+        }
+      },
+      "required": [
+        "title",
+        "body"
+      ]
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "close"
+        },
+        "id": {
+          "pattern": "^c-"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    }
   ]
 }

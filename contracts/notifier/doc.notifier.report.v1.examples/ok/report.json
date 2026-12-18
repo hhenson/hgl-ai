@@ -2,13 +2,51 @@
   "v": 2,
   "since": 1797548400,
   "through": 1797552000,
-  "reports": [ { "seq": 812, "at": "20261218T090000Z", "body": "## Since the last report\n\n2 landed, 1 open question." } ],
-  "decisions": [ { "thread": "q-0123abcd", "preview": "accept a: The first" } ],
-  "questions": [ { "id": "q-0badc0de", "title": "Pick the base" } ],
-  "conflicts": [0, 3],
+  "reports": [
+    {
+      "seq": 812,
+      "at": "20261218T090000Z",
+      "body": "## Since the last report\n\n2 landed, 1 open question."
+    }
+  ],
+  "decisions": [
+    {
+      "thread": "q-0123abcd",
+      "preview": "accept a: The first"
+    }
+  ],
+  "questions": [
+    {
+      "id": "q-0badc0de",
+      "title": "Pick the base"
+    }
+  ],
+  "conflicts": [
+    0,
+    3
+  ],
   "more_reports": 0,
   "more_decisions": 0,
   "more_questions": 0,
-  "overrides": [ { "unit": "lander", "way": "merge", "count": 1 } ],
-  "aside": [ { "unit": "watcher", "id": "01JFH4C0000000000000000001", "kind": "evt.bridge.turn" } ]
+  "overrides": [
+    {
+      "unit": "lander",
+      "way": "merge",
+      "count": 1
+    }
+  ],
+  "aside": [
+    {
+      "unit": "watcher",
+      "id": "01JFH4C0000000000000000001",
+      "kind": "evt.bridge.turn"
+    }
+  ],
+  "sender": "seat-a",
+  "at": "20261218T090000Z",
+  "body": "## Since the last report\n\n2 landed, 1 open question.",
+  "review_checkpoint": {
+    "controller": "seat-a",
+    "through": "example-repo#2390@0123456789abcdef0123456789abcdef01234567"
+  }
 }

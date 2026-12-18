@@ -1,7 +1,4 @@
-# The release unit on the hub. It publishes evt.release.>.
+# The release on the hub, read as file.hub.v1. Its rights follow its names; the senders of
+# req.release.health and req.release.override are in contracts/common/hub.toml.
 unit = "release"
 identity = "release"
-
-[requests]
-health = ["deploy", "operator"]
-override = ["operator"]

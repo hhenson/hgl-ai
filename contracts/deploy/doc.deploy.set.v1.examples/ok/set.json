@@ -1,32 +1,26 @@
 {
   "units": {
     "bridge": {
-      "installed": "2026.12.5",
-      "last_round": "20261218T030000Z",
-      "state": "idle",
-      "work": null,
-      "prior": "2026.12.4",
-      "failed": {},
-      "seconds": { "install": 12, "verify": 40 },
-      "since_us": 1797562800000000,
-      "pending": null,
-      "unconfirmed": [],
-      "reason": null,
+      "version": "2026.12.5",
       "commit": "0123456789abcdef0123456789abcdef01234567",
-      "builds": { "linux-x86_64": "b-7f3a01", "macos-arm64": "b-7f3a02" }
+      "builds": {
+        "linux-x86_64": "b-7f3a01",
+        "macos-arm64": "b-7f3a02"
+      },
+      "runs": {
+        "linux-x86_64": "t-91c001",
+        "macos-arm64": "t-91c002"
+      }
     },
     "owner": {
-      "installed": "2026.12.1",
-      "last_round": "20261218T030000Z",
-      "state": "checking",
-      "work": "2026.12.2",
-      "prior": "2026.12.1",
-      "failed": { "2026.12.0": "health: hub check failed" },
-      "seconds": {},
-      "since_us": 1797562800000000,
-      "pending": "0123456789abcdef0123456789abcdef01234567",
-      "reason": null
+      "version": "2026.12.2",
+      "builds": {
+        "linux-x86_64": "b-7f3a10"
+      }
     }
   },
-  "rehearsal": { "run": "t-91c100", "deploy_build": "b-7f3a20", "verdict": "pass" }
+  "rehearsal": {
+    "run": "t-91c100",
+    "deploy_build": "b-7f3a20"
+  }
 }
