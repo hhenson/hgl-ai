@@ -5,6 +5,7 @@
 
 pub mod clock;
 pub mod hub;
+pub mod testing;
 
 pub use clock::{Clock, ManualClock, SystemClock, Time};
 pub use hub::{
