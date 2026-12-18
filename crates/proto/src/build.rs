@@ -680,6 +680,10 @@ pub struct Admission {
     /// The leader's final summary (bounded), once it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Box<Summary>>,
+    /// The leader's builder delivery (hgl-ai#2354): only that delivery, while a
+    /// handoff has not fenced it, ends the record or supplies its result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<u64>,
 }
 
 /// Maximum number of source commits in one projected build base.
