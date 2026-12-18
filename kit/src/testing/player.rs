@@ -21,6 +21,9 @@ pub const OPERATOR: &str = "operator";
 /// The seat that the player gives a note to, unless the unit reads another.
 pub const PLAYED_SEAT: &str = "played-to";
 
+/// The host that the player runs a unit on, where the unit runs on each.
+pub const PLAYED_HOST: &str = "played-host";
+
 /// The field that the player adds to an `ok` example: one a reader does not know.
 pub const UNKNOWN: &str = "x-kit-unknown";
 
@@ -317,13 +320,22 @@ pub struct Given {
 /// The player's answers to what the unit asks of others; they end when it is dropped.
 pub struct Answering(
     Vec<tokio::task::JoinHandle<()>>,
-    Arc<std::sync::Mutex<Vec<String>>>,
+    Arc<tokio::sync::watch::Sender<Vec<String>>>,
 );
 
 impl Answering {
-    /// Each answer that the hub refused, so that the unit's wait on it is not hidden.
+    /// Each request that the player could not take or answer.
     pub fn findings(&self) -> Vec<String> {
-        self.1.lock().map(|f| f.clone()).unwrap_or_default()
+        self.1.borrow().clone()
+    }
+
+    /// Once the player could not take or answer one: a wait on the unit ends on it, as
+    /// the unit's own wait on that answer would not.
+    pub async fn failed(&self) {
+        let mut rx = self.1.subscribe();
+        if rx.wait_for(|f| !f.is_empty()).await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -365,6 +377,12 @@ impl Player {
             seat: PLAYED_SEAT.into(),
             given: 0,
         })
+    }
+
+    /// The identity that `unit` connects as, as its `hub.toml` declares it: on a host of
+    /// its own where it runs on each, [`PLAYED_HOST`].
+    pub fn identity(&self, unit: &str) -> String {
+        self.hub.identity_of(unit, PLAYED_HOST)
     }
 
     pub fn connect(&self, identity: &str) -> Arc<dyn Hub> {
@@ -519,7 +537,7 @@ impl Player {
                     continue;
                 }
             };
-            let hub = self.hub.connect(&owner);
+            let hub = self.hub.connect(&self.identity(&owner));
             for ex in ok {
                 let key: String = ex
                     .file
@@ -547,7 +565,8 @@ impl Player {
     /// (`req.<other>.<name>` in its `consumes`) in that unit's name, `accepted`, so that
     /// no wait on it hangs. Dropping the handle ends it.
     pub async fn answer_requests(&self, unit: &UnitToml) -> Answering {
-        let (mut tasks, findings) = (Vec::new(), Arc::<std::sync::Mutex<Vec<String>>>::default());
+        let mut tasks = Vec::new();
+        let findings = Arc::new(tokio::sync::watch::Sender::new(Vec::new()));
         let others: std::collections::BTreeSet<String> = unit
             .consumes
             .iter()
@@ -556,9 +575,13 @@ impl Player {
             .filter(|other| *other != unit.name)
             .collect();
         for other in others {
-            let hub = self.hub.connect(&other);
-            let Ok(mut taken) = hub.requests(&other).await else {
-                continue;
+            let hub = self.hub.connect(&self.identity(&other));
+            let mut taken = match hub.requests(&other).await {
+                Ok(taken) => taken,
+                Err(e) => {
+                    findings.send_modify(|f| f.push(format!("{other}'s requests: {e}")));
+                    continue;
+                }
             };
             let found = Arc::clone(&findings);
             tasks.push(tokio::spawn(async move {
@@ -571,7 +594,7 @@ impl Player {
                             .await
                     {
                         let why = format!("{} {}: no answer: {e}", m.env.kind, m.env.id);
-                        found.lock().map(|mut f| f.push(why)).ok();
+                        found.send_modify(|f| f.push(why));
                     }
                     drop(d.ack().await);
                 }

@@ -257,7 +257,8 @@ impl MemoryHub {
         self.lock().units.push(row);
     }
 
-    /// The write of the document or subject `name` after `after` more of them fails, as
+    /// The write of the document, subject or reply kind `name` after `after` more of them
+    /// fails, as
     /// the hub's going away would: where a test stops a unit between two of its writes.
     pub fn cut(&self, name: &str, after: usize) {
         self.lock().cuts.push((name.to_owned(), after));
@@ -277,6 +278,16 @@ impl MemoryHub {
             url: "memory".into(),
             reason: format!("cut at {name}"),
         })
+    }
+
+    /// The identity that `unit` connects as: as declared, and on `host` where it runs on
+    /// each host; undeclared, its name.
+    pub fn identity_of(&self, unit: &str, host: &str) -> String {
+        match self.lock().units.iter().find(|(u, ..)| u == unit) {
+            Some((_, id, true)) => format!("{id}.{host}"),
+            Some((_, id, false)) => id.clone(),
+            None => unit.to_owned(),
+        }
     }
 
     /// The unit of `identity`, as the declared units name it.
@@ -811,7 +822,9 @@ impl Hub for MemoryClient {
         if unit_of(&routed) != self.hub.unit_of(&self.identity).as_deref() {
             return Err(State::denied(&self.identity, &subject));
         }
-        let mut draft = Draft::new(reply_kind(&routed), body);
+        let kind = reply_kind(&routed);
+        self.hub.take_cut(&kind)?;
+        let mut draft = Draft::new(kind, body);
         draft.about = request.env.about.clone();
         let mut reply = self.message(draft);
         {
@@ -1054,8 +1067,12 @@ mod tests {
             let (answerer, body) = (hub.connect("a"), json!({ "id": long, "state": "done" }));
             let mut elsewhere = m.clone();
             elsewhere.env.reply = Some("_INBOX.op.elsewhere".into());
-            let refused = answerer.answer(&elsewhere, body.clone()).await;
-            assert!(matches!(refused, Err(HubError::Invalid(_))));
+            let mut moved = m.clone();
+            moved.place = Place::new(REQUESTS, 99);
+            for other in [elsewhere, moved] {
+                let refused = answerer.answer(&other, body.clone()).await;
+                assert!(matches!(refused, Err(HubError::Invalid(_))));
+            }
             answerer.answer(&m, body).await.unwrap();
             got
         };

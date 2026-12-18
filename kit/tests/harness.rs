@@ -219,7 +219,7 @@ fn the_command_tests() {
     let toml = unit_toml("name = \"echo\"\nprovides = [\"cmd.echo.say.v1\"]\n");
     let report = contract::command(&contracts(), &toml, &Echo);
     report.assert_clean();
-    assert_eq!(report.played.len(), 5);
+    assert_eq!(report.played.len(), 6);
 }
 
 /// Accepts all that it is given.
@@ -281,6 +281,8 @@ fn a_command_that_prints_or_exits_otherwise_is_found() {
         all.contains("bad/1.json: exit 10, where the example has 1"),
         "{all}"
     );
+    // A bad one's result, where its example has one, is what it printed.
+    assert!(all.contains(r#"bad/3.json: it printed {"error":"#), "{all}");
     assert!(
         all.contains(r#"ok/1.json: it printed {"more":1,"said":"something else"}, where the example has {"said":"hi"}"#),
         "{all}"

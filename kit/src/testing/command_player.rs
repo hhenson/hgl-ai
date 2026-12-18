@@ -192,7 +192,7 @@ fn launcher(dir: &Path, exe: &Path) -> Result<PathBuf, String> {
          set \"{ARG_ENV}%i%=%~1\"\r\nset /a i+=1\r\nshift\r\ngoto args\r\n:run\r\n\
          set {ARGC_ENV}=%i%\r\nset \"{DIR_ENV}={dir}\"\r\n\
          :reserve\r\nset \"out={dir}\\out.%RANDOM%%RANDOM%\"\r\n\
-         mkdir \"%out%\" 2>nul || goto reserve\r\nset \"{OUT_ENV}=%out%\\out.txt\"\r\n\
+         mkdir \"%out%\" || if exist \"%out%\" (goto reserve) else (exit /b 1)\r\nset \"{OUT_ENV}=%out%\\out.txt\"\r\n\
          \"{exe}\" {TEST} --exact --quiet --nocapture --test-threads 1 >nul\r\n\
          set code=%errorlevel%\r\n\
          if exist \"%{OUT_ENV}%\" type \"%{OUT_ENV}%\"\r\nrmdir /s /q \"%out%\"\r\nexit /b %code%\r\n",

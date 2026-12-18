@@ -1,6 +1,8 @@
-# A kit fixture: who may ask the keeper.
+# A kit fixture: who may ask the keeper, which runs on each host under an identity
+# that is not its name.
 unit = "keeper"
-identity = "keeper"
+identity = "keeper-svc"
+per_host = true
 
 [[request]]
 name = "req.keeper.count"

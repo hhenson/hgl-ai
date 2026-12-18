@@ -573,7 +573,28 @@ async fn a_request_whose_kind_is_not_its_subject_is_refused() {
             .unwrap()
             .contains("is not read on req.sample.override")
     );
+    // A kind that names another unit is answered on the subject it came on, and stops
+    // nothing.
+    let text = String::from_utf8(override_request("k2", "20261218T010000Z", json!({})))
+        .unwrap()
+        .replace("req.sample.override", "req.other.x");
+    player.hub.inject("req.sample.override", text.into_bytes());
+    running.wait(|s| s.answered.iter().any(|a| a == "k2")).await;
+    let reply = player.reply("k2").unwrap();
+    assert_eq!(reply.env.kind, "reply.sample.override");
+    assert_eq!(reply_of(&reply.body).state, State::Refused);
+    let health = ask_health_reply(&player, &mut running).await;
+    assert_eq!(health.state, State::Done);
     assert!(records(&player).is_empty());
+}
+
+async fn ask_health_reply(player: &Player, running: &mut Running) -> Reply {
+    let text = String::from_utf8(override_request("h9", "20261218T010000Z", json!({})))
+        .unwrap()
+        .replace("req.sample.override", "req.sample.health");
+    player.hub.inject("req.sample.health", text.into_bytes());
+    running.wait(|s| s.answered.iter().any(|a| a == "h9")).await;
+    reply_of(&player.reply("h9").unwrap().body)
 }
 
 /// v2's `a_request_with_no_answer_is_asked_again`, through the service: the request

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::command::{self, Command};
 use crate::hub::{Hub, matches};
 use crate::service::{Handled, Running, Status};
-use crate::testing::player::{Contracts, Player, UnitToml};
+use crate::testing::player::{Answering, Contracts, Player, UnitToml};
 use crate::way::{Reply, State};
 
 /// What a contract test played and found. Empty findings: it passed.
@@ -73,7 +73,7 @@ where
     // What it depends on: the documents it reads, and an answer to what it asks.
     r.findings.extend(player.supply_docs(&unit).await);
     let answering = player.answer_requests(&unit).await;
-    let mut running = match start(player.connect(&unit.name)).await {
+    let mut running = match start(player.connect(&player.identity(&unit.name))).await {
         Ok(running) => running,
         Err(e) => {
             r.findings.push(format!("{} did not start: {e}", unit.name));
@@ -93,7 +93,12 @@ where
     ] {
         match ask(&mut player, what, body) {
             Ok(id) => {
-                running.wait(|s| s.answered.contains(&id)).await;
+                if wait(&mut running, &answering, |s| s.answered.contains(&id))
+                    .await
+                    .is_none()
+                {
+                    break;
+                }
                 r.played.push(format!("req.{name}.{what}"));
                 let reply = reply_to(&player, &id);
                 if reply.as_ref().map(|r| r.state == State::Refused) != Some(refused) {
@@ -141,7 +146,7 @@ where
         if let Some(seat) = note_seat.filter(|s| !s.contains(['*', '>'])) {
             player.seat = seat.to_owned();
         }
-        if !play(&mut player, &mut running, id, &mut r).await {
+        if !play(&mut player, &mut running, &answering, id, &mut r).await {
             break;
         }
     }
@@ -152,7 +157,7 @@ where
         if req.starts_with("health.") || req.starts_with("override.") {
             continue;
         }
-        ask_examples(&mut player, &mut running, id, &mut r).await;
+        ask_examples(&mut player, &mut running, &answering, id, &mut r).await;
     }
     // Stopped first, so that all it does is in what is checked.
     if let Err(e) = running.stop().await {
@@ -164,6 +169,19 @@ where
     r
 }
 
+/// Wait on the service until `done`; `None` where the player could not answer what the
+/// unit asked, which the unit may wait on.
+async fn wait(
+    running: &mut Running,
+    answering: &Answering,
+    done: impl Fn(&Status) -> bool,
+) -> Option<Status> {
+    tokio::select! {
+        status = running.wait(done) => Some(status),
+        () = answering.failed() => None,
+    }
+}
+
 fn reply_to(player: &Player, id: &str) -> Option<Reply> {
     player
         .reply(id)
@@ -172,7 +190,13 @@ fn reply_to(player: &Player, id: &str) -> Option<Reply> {
 }
 
 /// Give each example of `id`; false when the unit is stuck and nothing more can be given.
-async fn play(player: &mut Player, running: &mut Running, id: &str, r: &mut Report) -> bool {
+async fn play(
+    player: &mut Player,
+    running: &mut Running,
+    answering: &Answering,
+    id: &str,
+    r: &mut Report,
+) -> bool {
     let Ok((ok, bad)) = player
         .contracts
         .examples(id)
@@ -191,7 +215,10 @@ async fn play(player: &mut Player, running: &mut Running, id: &str, r: &mut Repo
             };
             // By its place: one whose envelope the kit cannot read has no id.
             let seen = |s: &Status| s.handled.iter().any(|(p, _, _)| *p == place);
-            let status = running.wait(|s| seen(s) || s.stuck.is_some()).await;
+            let Some(status) = wait(running, answering, |s| seen(s) || s.stuck.is_some()).await
+            else {
+                return false;
+            };
             r.played.push(ex.file.display().to_string());
             let handled = status.handled.iter().find(|(p, _, _)| *p == place);
             match (handled.map(|(_, _, h)| h), good) {
@@ -213,7 +240,13 @@ async fn play(player: &mut Player, running: &mut Running, id: &str, r: &mut Repo
 
 /// Ask each example request of `id`: each `ok` one is accepted or done, and each `bad`
 /// one refused, or, where the kit cannot read its envelope, acknowledged with no reply.
-async fn ask_examples(player: &mut Player, running: &mut Running, id: &str, r: &mut Report) {
+async fn ask_examples(
+    player: &mut Player,
+    running: &mut Running,
+    answering: &Answering,
+    id: &str,
+    r: &mut Report,
+) {
     let Ok((ok, bad)) = player
         .contracts
         .examples(id)
@@ -232,7 +265,10 @@ async fn ask_examples(player: &mut Player, running: &mut Running, id: &str, r: &
                 }
             };
             // By its place: a bad example may share its id with another.
-            let status = running.wait(|s| s.settled.contains(&given.place)).await;
+            let Some(status) = wait(running, answering, |s| s.settled.contains(&given.place)).await
+            else {
+                return;
+            };
             r.played.push(ex.file.display().to_string());
             if status.unread.contains(&given.place) {
                 if good {
@@ -343,7 +379,13 @@ pub fn command(contracts: &[PathBuf], unit_toml: &Path, cmd: &dyn Command) -> Re
                             ));
                         }
                     }
-                    (false, Err(_)) => {}
+                    (false, Err(e)) => {
+                        if let Some(expected) = ex.value.get("result") {
+                            r.findings.push(format!(
+                                "{file}: it printed no result, where the example has {expected}: {e}"
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -431,4 +473,50 @@ pub fn examples(roots: &[PathBuf]) -> Report {
         }
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::{Service, Unit};
+
+    struct Idle;
+
+    #[async_trait::async_trait]
+    impl Unit for Idle {}
+
+    /// A request of the unit's that the player cannot answer ends the wait on the unit,
+    /// as the unit's own wait on that answer would not on a clock that stands still.
+    #[tokio::test]
+    async fn a_wait_ends_where_the_player_cannot_answer() {
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
+        let player = Player::new(&[PathBuf::from(fixtures)]).unwrap();
+        let unit = UnitToml {
+            name: "asker".into(),
+            job: String::new(),
+            platforms: Vec::new(),
+            provides: Vec::new(),
+            consumes: vec!["req.keeper.count.v1".into()],
+            commands: Vec::new(),
+        };
+        player.hub.cut("reply.keeper.count", 0);
+        let answering = player.answer_requests(&unit).await;
+        let mut running = Service::new("asker", "v1", player.connect("asker"))
+            .boot(std::time::UNIX_EPOCH.into(), None)
+            .started(std::time::UNIX_EPOCH.into())
+            .start(Idle)
+            .await
+            .unwrap();
+        let asker = player.connect("asker");
+        let until = crate::Clock::now(&player.clock) + chrono::Duration::days(1);
+        // Its answer never comes, and the ask waits for a day that never comes.
+        let ask = tokio::spawn(async move {
+            let count = crate::Draft::new("req.keeper.count", json!({ "n": 1 }));
+            drop(asker.request(count, until).await);
+        });
+        assert!(wait(&mut running, &answering, |_| false).await.is_none());
+        ask.abort();
+        let findings = answering.findings();
+        assert!(findings[0].contains("req.keeper.count"), "{findings:?}");
+    }
 }
