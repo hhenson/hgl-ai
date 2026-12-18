@@ -54,8 +54,7 @@
             "properties": {
               "scope": {
                 "type": "string",
-                "minLength": 1,
-                "maxLength": 64
+                "minLength": 1
               },
               "window": {
                 "type": "string",
@@ -64,7 +63,8 @@
               "used_pct": {
                 "type": "number",
                 "minimum": 0,
-                "maximum": 100
+                "maximum": 100,
+                "description": "Percent used; what is left is 100 less this. v2's parsers clamp it to 0..100 (crates/usage/src/parse.rs pct, kimi.rs)."
               },
               "resets_at": {
                 "type": "string",

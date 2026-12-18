@@ -19,10 +19,9 @@
                 "type": "object",
                 "additionalProperties": {
                   "type": "string",
-                  "minLength": 1,
-                  "maxLength": 128
+                  "pattern": "^U[A-Z2-7]{55}$"
                 },
-                "description": "By seat: a public key."
+                "description": "By seat: a public user NKey, distinct per seat (v2's validate_gates)."
               },
               "gpt_review_waiver": {
                 "type": "boolean",
@@ -42,57 +41,52 @@
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1,
-                  "maxLength": 256
-                }
+                  "minLength": 1
+                },
+                "description": "v2's validate_gates: no prefix is empty."
               },
               "owner_question_labels": {
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1,
-                  "maxLength": 256
+                  "minLength": 1
                 }
               },
               "global_paths": {
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1,
-                  "maxLength": 256
+                  "minLength": 1
                 }
               },
               "tier3_paths": {
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1,
-                  "maxLength": 256
+                  "minLength": 1
                 }
               },
               "tier3_new_exceptions": {
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1,
-                  "maxLength": 256
+                  "minLength": 1
                 }
               },
               "verdicts_skip_paths": {
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1,
-                  "maxLength": 256
+                  "minLength": 1
                 }
               },
               "verdicts": {
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "pattern": "^[a-z0-9_-]{1,32}$"
+                  "minLength": 1
                 },
-                "description": "The gate's platforms."
+                "description": "The gate's platforms (v2 checks no form)."
               },
               "at_ready": {
                 "type": "boolean"
@@ -112,32 +106,28 @@
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1,
-                  "maxLength": 256
+                  "minLength": 1
                 }
               },
               "relax_paths": {
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1,
-                  "maxLength": 256
+                  "minLength": 1
                 }
               },
               "relax_required": {
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1,
-                  "maxLength": 256
+                  "minLength": 1
                 }
               },
               "relax_optional": {
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1,
-                  "maxLength": 256
+                  "minLength": 1
                 }
               },
               "coordinator_lands": {
@@ -150,8 +140,7 @@
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "minLength": 1,
-                  "maxLength": 256
+                  "minLength": 1
                 }
               },
               "train": {
@@ -174,14 +163,14 @@
                       "type": "array",
                       "items": {
                         "type": "string",
-                        "pattern": "^[a-z0-9_-]{1,32}$"
+                        "minLength": 1
                       }
                     },
                     "left_out": {
                       "type": "array",
                       "items": {
                         "type": "string",
-                        "pattern": "^[a-z0-9_-]{1,32}$"
+                        "minLength": 1
                       }
                     }
                   },

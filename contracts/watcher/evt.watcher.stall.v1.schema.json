@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.watcher.stall: one thing past its limit. v2 has no such message (kind stall has no publisher); each watcher reports by note. The kinds are v2's fleet-health Finding (crates/build-client/src/fleet_health.rs, tag kind, snake_case; an absent Option is null), the disk watcher's level (crates/watchers/src/host_disk.rs), the Ready watchdog (crates/gh/src/routing/watchdog.rs), and the card's cases that v2 lacks, marked added. `limit` is added to each, and `since` to each but stuck_bridge, whose `since` is v2's.",
+  "description": "evt.watcher.stall: one thing past its limit. v2 has no such message (kind stall has no publisher); each watcher reports by note. The kinds are v2's fleet-health Finding (crates/build-client/src/fleet_health.rs, tag kind, snake_case; an absent Option is null), the disk watcher's level (crates/watchers/src/host_disk.rs), the Ready watchdog (crates/gh/src/routing/watchdog.rs), and the card's cases that v2 lacks, marked added. `limit` is added to each, and `since` to each but stuck_bridge and dispatch_idle, whose `since` is v2's.",
   "oneOf": [
     {
       "type": "object",
@@ -54,8 +54,7 @@
           "type": [
             "string",
             "null"
-          ],
-          "maxLength": 512
+          ]
         },
         "since": {
           "type": "string",
@@ -155,7 +154,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 40,
-          "description": "RFC 3339, as chrono writes it."
+          "description": "v2's DateTime<Utc>: RFC 3339, as chrono writes it."
         },
         "unserved_seats": {
           "type": "array",
@@ -209,9 +208,7 @@
           "description": "A host label: v2's host rule."
         },
         "instance": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
+          "type": "string"
         },
         "upgrading": {
           "type": "boolean"
@@ -226,7 +223,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 40,
-          "description": "RFC 3339, as chrono writes it."
+          "description": "v2's DateTime<Utc>: RFC 3339, as chrono writes it."
         },
         "unserved_seats": {
           "type": "array",
@@ -273,9 +270,7 @@
           "const": "unreachable_builder"
         },
         "builder": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64
+          "type": "string"
         },
         "since": {
           "type": "string",
@@ -314,14 +309,10 @@
           "const": "non_active_builder"
         },
         "builder": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64
+          "type": "string"
         },
         "state": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 32
+          "type": "string"
         },
         "since": {
           "type": "string",
@@ -361,9 +352,7 @@
           "const": "builder_restarts"
         },
         "builder": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64
+          "type": "string"
         },
         "evidence": {
           "oneOf": [
@@ -374,9 +363,7 @@
                   "const": "systemd"
                 },
                 "unit": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 128
+                  "type": "string"
                 },
                 "nrestarts": {
                   "type": "integer",
@@ -396,9 +383,7 @@
                   "const": "launchd"
                 },
                 "label": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 128
+                  "type": "string"
                 },
                 "runs": {
                   "type": "integer",
@@ -452,9 +437,7 @@
           "const": "shutdown_requeues"
         },
         "builder": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64
+          "type": "string"
         },
         "build_ids": {
           "type": "array",
@@ -502,9 +485,7 @@
           "const": "queued_build"
         },
         "builder": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64
+          "type": "string"
         },
         "build_id": {
           "type": "string",
@@ -554,9 +535,7 @@
           "const": "overdue_build"
         },
         "builder": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64
+          "type": "string"
         },
         "build_id": {
           "type": "string",
@@ -605,7 +584,7 @@
     },
     {
       "type": "object",
-      "description": "v2: an idle seat beside ready work (priority_idle_minutes).",
+      "description": "v2: an assigned seat holding an open owner-priority task with no turn (priority_idle_minutes, fleet_health).",
       "properties": {
         "kind": {
           "const": "idle_priority_seat"
@@ -647,27 +626,25 @@
           "description": "A host label: v2's host rule."
         },
         "priority": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64
+          "type": "string"
         },
         "assigned_at": {
           "type": "string",
           "minLength": 1,
           "maxLength": 40,
-          "description": "RFC 3339, as chrono writes it."
+          "description": "v2's DateTime<Utc>: RFC 3339, as chrono writes it."
         },
         "last_turn_ended_at": {
           "type": "string",
           "minLength": 1,
           "maxLength": 40,
-          "description": "RFC 3339, as chrono writes it."
+          "description": "v2's DateTime<Utc>: RFC 3339, as chrono writes it."
         },
         "idle_since": {
           "type": "string",
           "minLength": 1,
           "maxLength": 40,
-          "description": "RFC 3339, as chrono writes it."
+          "description": "v2's DateTime<Utc>: RFC 3339, as chrono writes it."
         },
         "elapsed_secs": {
           "type": "integer",
@@ -680,8 +657,7 @@
         "waits": {
           "type": "array",
           "items": {
-            "type": "string",
-            "maxLength": 200
+            "type": "string"
           }
         },
         "since": {
@@ -719,6 +695,48 @@
         "idle_since",
         "elapsed_secs",
         "threshold_secs"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's dispatch idle alert (crates/gh/src/coord/idle.rs, the coordinator's Idle): a seat with no task beside open unassigned issues, the card's idle seat beside ready work. The limit is idle_intake_controller (v2's CONTROLLER_AFTER, to the controller) or idle_intake_owner (OWNER_AFTER, to the owner).",
+      "properties": {
+        "kind": {
+          "const": "dispatch_idle"
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "v2's Idle.since: since when the seat has had no task. Not an added field."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "seat",
+        "since"
       ]
     },
     {
@@ -765,15 +783,13 @@
           "description": "A host label: v2's host rule."
         },
         "priority": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64
+          "type": "string"
         },
         "assigned_at": {
           "type": "string",
           "minLength": 1,
           "maxLength": 40,
-          "description": "RFC 3339, as chrono writes it."
+          "description": "v2's DateTime<Utc>: RFC 3339, as chrono writes it."
         },
         "elapsed_secs": {
           "type": "integer",
@@ -784,14 +800,12 @@
           "minimum": 0
         },
         "reason": {
-          "type": "string",
-          "maxLength": 512
+          "type": "string"
         },
         "waits": {
           "type": "array",
           "items": {
-            "type": "string",
-            "maxLength": 200
+            "type": "string"
           }
         },
         "since": {
@@ -839,12 +853,10 @@
           "const": "priority_evidence_unavailable"
         },
         "reference": {
-          "type": "string",
-          "maxLength": 200
+          "type": "string"
         },
         "detail": {
-          "type": "string",
-          "maxLength": 512
+          "type": "string"
         },
         "since": {
           "type": "string",
@@ -1132,8 +1144,7 @@
         },
         "boot": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 64
+          "minLength": 1
         },
         "since": {
           "type": "string",

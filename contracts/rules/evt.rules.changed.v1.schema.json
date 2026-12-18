@@ -26,13 +26,13 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 200,
-      "description": "v2's CapsDecision reason: the asker's text, or for a hold that ended, its end."
+      "description": "v2's CapsDecision reason, check_reason's CAP_REASON_MAX 200: the asker's text, or for a hold that ended, its end."
     },
     "line": {
       "type": "string",
       "minLength": 1,
       "maxLength": 16384,
-      "description": "v2's decisions.log line, from the message alone: `<stamp> rules <set|unset|revert|ended> <key> (revision N): <reason>`, as decision_line writes `capability`."
+      "description": "v2's decisions.log line, at most DECISION_LINE_MAX (16 << 10) bytes, from the message alone: `<stamp> rules <set|unset|revert|ended> <key> (revision N): <reason>`, as decision_line writes `capability`."
     },
     "request": {
       "type": "string",
@@ -43,12 +43,13 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 64,
-      "description": "Added: who asked."
+      "description": "Added: who asked; v2's hold --by, MAX_BY 64."
     },
     "thread": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,64}$",
-      "description": "Added: the owner's ruling it rests on."
+      "description": "Added: the owner's ruling it rests on. 1 to 128, as common's override.v1 has a thread.",
+      "minLength": 1,
+      "maxLength": 128
     },
     "reverted_to": {
       "type": "integer",

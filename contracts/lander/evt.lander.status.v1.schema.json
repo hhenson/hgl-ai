@@ -115,9 +115,9 @@
             "type": "array",
             "items": {
               "type": "string",
-              "pattern": "^[a-z0-9_-]{1,32}$"
+              "minLength": 1
             },
-            "description": "The platforms of its gate, as v2's verdicts name them."
+            "description": "The platforms of its gate, as v2's verdicts name them (v2 checks no form)."
           }
         },
         "required": [

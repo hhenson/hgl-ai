@@ -6,9 +6,7 @@
     "args": {
       "type": "array",
       "items": {
-        "type": "string",
-        "minLength": 1,
-        "maxLength": 256
+        "type": "string"
       },
       "description": "After `hgl-ai`: coordinator why TASK [--json]; TASK is REPO#N."
     },
@@ -80,8 +78,7 @@
                   },
                   "rule": {
                     "type": "string",
-                    "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
-                    "description": "v2's rule: its name in the coordinator's rules, such as ready-review; `override` for a step."
+                    "description": "v2's rule: its name in the coordinator's rules, such as ready-review; `override` for a step. v2 does not check it (a literal in its code): no pattern."
                   },
                   "action": {
                     "type": "string",
@@ -121,9 +118,7 @@
                   },
                   "reason": {
                     "type": "string",
-                    "minLength": 1,
-                    "maxLength": 512,
-                    "description": "v2's reason."
+                    "description": "v2's reason. v2 does not check it: no bound."
                   },
                   "candidates": {
                     "type": "array",
@@ -222,14 +217,14 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 64,
-                      "description": "v2's item: the sequence item, or the task."
+                      "description": "v2's item: the sequence item, or the task. 1 to 64: v2's valid_id (crates/gh/src/sequence.rs:80)."
                     },
                     "host": {
                       "type": [
                         "string",
                         "null"
                       ],
-                      "maxLength": 64
+                      "description": "v2's host: the serving host, or null. Unchecked in v2."
                     },
                     "assignment": {
                       "oneOf": [
@@ -244,8 +239,7 @@
                             },
                             "tree_host": {
                               "type": "string",
-                              "minLength": 1,
-                              "maxLength": 64
+                              "description": "v2's tree_host (TreeRecord.host). Unchecked in v2."
                             },
                             "handoff_seq": {
                               "type": [
@@ -256,7 +250,7 @@
                             },
                             "created_at": {
                               "type": "string",
-                              "maxLength": 32
+                              "description": "v2's created_at (TreeRecord.created_at). Unchecked in v2."
                             }
                           },
                           "required": [
@@ -276,7 +270,7 @@
                         "string",
                         "null"
                       ],
-                      "maxLength": 128
+                      "description": "v2's waiver: a reference to the owner's waiver, or null. Unchecked in v2."
                     },
                     "start": {
                       "type": "null",
@@ -294,12 +288,11 @@
                         "properties": {
                           "code": {
                             "type": "string",
-                            "pattern": "^[a-z][a-z0-9_]{0,63}$",
-                            "description": "v2's Block code: record_unavailable, drain, dispatch_hold, seat_unavailable, host_asleep, bridge_draining, active_turn, assignment_missing, reassigned, owner_question_label, predecessor_cleanup, assignment_ended, assignment_changed, owner_question, usage_* and fallback_reserved; and, added for the card, waits_on_change (reference: REPO#PR)."
+                            "description": "v2's Block code: record_unavailable, drain, dispatch_hold, seat_unavailable, host_asleep, bridge_draining, active_turn, assignment_missing, reassigned, owner_question_label, predecessor_cleanup, assignment_ended, assignment_changed, owner_question, usage_* and fallback_reserved; and, added for the card, waits_on_change (reference: REPO#PR). v2 does not check it (a literal in its code): no pattern."
                           },
                           "reference": {
                             "type": "string",
-                            "maxLength": 200
+                            "description": "v2's reference: the record the block reads. Unchecked in v2."
                           },
                           "since": {
                             "type": "string",
@@ -308,13 +301,11 @@
                           },
                           "detail": {
                             "type": "string",
-                            "maxLength": 512
+                            "description": "v2's detail. Unchecked in v2."
                           },
                           "clears": {
                             "type": "string",
-                            "minLength": 1,
-                            "maxLength": 512,
-                            "description": "v2's clears: what ends the block."
+                            "description": "v2's clears: what ends the block. Unchecked in v2."
                           }
                         },
                         "required": [
@@ -358,9 +349,7 @@
           "description": "The result where the exit code is not 0.",
           "properties": {
             "error": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 512
+              "type": "string"
             }
           },
           "required": [

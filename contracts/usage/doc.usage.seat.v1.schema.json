@@ -72,7 +72,8 @@
         "model": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 128
+          "maxLength": 128,
+          "description": "v2's TurnRecord::validate: at most 128 (crates/proto/src/turns.rs)."
         },
         "account": {
           "type": "string",
@@ -100,8 +101,8 @@
         },
         "outcome": {
           "type": "string",
-          "pattern": "^[a-z][a-z-]{0,31}$",
-          "description": "v2's TurnRecord outcome: running, clean, quota, failed, stopped, shutdown, blocked, busy, prep-failed, cannot-start."
+          "description": "v2's TurnRecord outcome: running, clean, quota, failed, stopped, shutdown, blocked, busy, prep-failed, cannot-start; v2 checks no form.",
+          "minLength": 1
         },
         "input_tokens": {
           "type": [

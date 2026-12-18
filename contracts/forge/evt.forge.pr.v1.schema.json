@@ -13,7 +13,8 @@
           "type": "array",
           "items": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "description": "Not empty: v2 refuses a file with no filename (crates/forge/src/forge/github.rs:533)."
           },
           "description": "Added (the designer's answer on hgl-ai#2409): the paths that the change touches against its base, v2's FileList.files (crates/forge/src/forge/types.rs), which the coordinator raises the tier by."
         },
@@ -82,7 +83,8 @@
           "type": "array",
           "items": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "description": "Not empty: v2 refuses a file with no filename (crates/forge/src/forge/github.rs:533)."
           },
           "description": "Added (the designer's answer on hgl-ai#2409): the paths that the change touches against its base, v2's FileList.files (crates/forge/src/forge/types.rs), which the coordinator raises the tier by."
         },
@@ -177,9 +179,7 @@
         "names": {
           "type": "array",
           "items": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 64
+            "type": "string"
           },
           "description": "Added (the card: the risk tier is read from the labels): the same labels by name, in the order of `labels`."
         }

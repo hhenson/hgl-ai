@@ -36,7 +36,6 @@
     "line": {
       "type": "string",
       "minLength": 1,
-      "maxLength": 1024,
       "description": "v2's one-line outcome, ending in the kind word."
     },
     "retry": {

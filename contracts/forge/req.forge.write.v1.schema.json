@@ -12,7 +12,7 @@
         "key": {
           "type": "string",
           "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
-          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker)."
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker, crates/forge/src/forge/github/write.rs:74)."
         },
         "repo": {
           "type": "string",
@@ -21,23 +21,17 @@
         },
         "title": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 256,
-          "description": "The title."
+          "description": "The title. Unchecked in v2."
         },
         "body": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 65536,
-          "description": "Markdown."
+          "description": "Markdown. Unchecked in v2."
         },
         "labels": {
           "type": "array",
           "items": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 64,
-            "description": "A label's name."
+            "description": "A label's name. Unchecked in v2's create_issue."
           }
         },
         "first_attempt": {
@@ -65,7 +59,7 @@
         "key": {
           "type": "string",
           "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
-          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker)."
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker, crates/forge/src/forge/github/write.rs:74)."
         },
         "repo": {
           "type": "string",
@@ -79,9 +73,7 @@
         },
         "body": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 65536,
-          "description": "Markdown."
+          "description": "Markdown. Unchecked in v2."
         }
       },
       "required": [
@@ -102,7 +94,7 @@
         "key": {
           "type": "string",
           "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
-          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker)."
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker, crates/forge/src/forge/github/write.rs:74)."
         },
         "repo": {
           "type": "string",
@@ -117,13 +109,13 @@
         "label": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 64,
-          "description": "A label's name."
+          "description": "A label's name. Not empty: v2's label_segment (crates/forge/src/forge/github/write.rs:38), with no length bound (Forgejo's label_name allows 255)."
         },
         "thread": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{1,64}$",
-          "description": "For a label that lowers a risk tier: the owner's word."
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The thread of the owner's direction for a label that lowers the risk tier, as common's override.v1 has a thread."
         }
       },
       "required": [
@@ -144,7 +136,7 @@
         "key": {
           "type": "string",
           "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
-          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker)."
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker, crates/forge/src/forge/github/write.rs:74)."
         },
         "repo": {
           "type": "string",
@@ -159,13 +151,13 @@
         "label": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 64,
-          "description": "A label's name."
+          "description": "A label's name. Not empty: v2's label_segment (crates/forge/src/forge/github/write.rs:38), with no length bound (Forgejo's label_name allows 255)."
         },
         "thread": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{1,64}$",
-          "description": "For a label whose removal lowers a risk tier: the owner's word."
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The thread of the owner's direction for a label that lowers the risk tier, as common's override.v1 has a thread."
         }
       },
       "required": [

@@ -19,8 +19,8 @@
     },
     "profile": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 64
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "A profile name: v2 requires it to parse as a family (crates/config/src/lib.rs, Config::validate)."
     },
     "account": {
       "type": "string",
@@ -29,8 +29,8 @@
     },
     "host": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 64
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "The host: v2's host label check (crates/config/src/lib.rs, Config::validate)."
     },
     "seat": {
       "type": "string",
@@ -44,8 +44,7 @@
     },
     "model": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 128
+      "minLength": 1
     },
     "at": {
       "type": "string",

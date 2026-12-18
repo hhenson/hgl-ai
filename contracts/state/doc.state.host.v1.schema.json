@@ -69,17 +69,15 @@
     },
     "host": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 64,
-      "description": "The host."
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "The host: v2's host label check (crates/config/src/lib.rs, Config::validate)."
     },
     "bridge": {
       "type": "object",
       "description": "v2's BridgeInstance.",
       "properties": {
         "running_version": {
-          "type": "string",
-          "maxLength": 64
+          "type": "string"
         },
         "running_commit": {
           "type": "string",
@@ -88,12 +86,12 @@
         },
         "started_at": {
           "type": "string",
-          "maxLength": 16
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ: v2's utc_now_stamp (crates/bus/src/upgrade.rs, started_at)."
         },
         "id": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 128
+          "minLength": 1
         },
         "pid": {
           "type": "integer",
@@ -122,8 +120,8 @@
         "properties": {
           "profile": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 64
+            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "description": "A profile name: v2 requires it to parse as a family (crates/config/src/lib.rs, Config::resolve)."
           },
           "seat": {
             "type": "string",
@@ -158,13 +156,11 @@
           },
           "model": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 128
+            "minLength": 1
           },
           "effort": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 16
+            "minLength": 1
           },
           "turn": {
             "type": "object",
@@ -242,7 +238,8 @@
               "reason": {
                 "type": "string",
                 "minLength": 1,
-                "maxLength": 200
+                "maxLength": 200,
+                "description": "v2's dispatch hold reason, which the bridge cuts to MAX_REASON (crates/proto/src/dispatch_hold.rs)."
               },
               "queued": {
                 "type": "integer",
@@ -316,9 +313,8 @@
     },
     "boot": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 64,
-      "description": "Added: the host's boot, as its services' evt.<unit>.up name it."
+      "description": "The host's boot, as up.v1 has it: when the host last started, UTC.",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
     },
     "units": {
       "type": "array",
@@ -332,13 +328,12 @@
           },
           "version": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 64
+            "minLength": 1
           },
           "boot": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 64
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "The host's boot, as up.v1 has it: when the host last started, UTC."
           }
         },
         "required": [
@@ -358,8 +353,8 @@
         },
         "boot": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 64
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "The host's boot, as up.v1 has it: when the host last started, UTC."
         },
         "outcome": {
           "type": "string",

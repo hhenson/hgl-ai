@@ -15,8 +15,8 @@
     },
     "profile": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 64
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "A profile name: v2 requires it to parse as a family (crates/config/src/lib.rs, Config::validate)."
     },
     "account": {
       "type": "string",
@@ -26,17 +26,16 @@
     "label": {
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9_., -]{0,31}$",
-      "description": "v2's check_label."
+      "description": "v2's UsageLabel.label (key HGL_USAGE/label.<account>), checked by check_label. UsageLabel.set_at is left out: v2 writes it and nothing reads it."
     },
     "host": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 64
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "The host: v2's host label check (crates/config/src/lib.rs, Config::validate)."
     },
     "plan": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 64
+      "minLength": 1
     },
     "observed_at": {
       "type": "string",
@@ -60,8 +59,7 @@
         "properties": {
           "scope": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 64
+            "minLength": 1
           },
           "window": {
             "type": "string",
@@ -71,7 +69,7 @@
             "type": "number",
             "minimum": 0,
             "maximum": 100,
-            "description": "Percent used; what is left is 100 less this."
+            "description": "Percent used; what is left is 100 less this. v2's parsers clamp it to 0..100 (crates/usage/src/parse.rs pct, kimi.rs)."
           },
           "resets_at": {
             "type": "string",
@@ -94,8 +92,7 @@
         "properties": {
           "scope": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 64
+            "minLength": 1
           },
           "window": {
             "type": "string",
@@ -122,14 +119,14 @@
     },
     "limit_reached": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 64
+      "minLength": 1
     },
     "unparsed": {
       "type": "array",
       "items": {
         "type": "string",
-        "maxLength": 240
+        "maxLength": 240,
+        "description": "v2's MAX_UNPARSED_CHARS: the collector keeps the first 240 (crates/usage/src/parse.rs)."
       }
     },
     "replaced_by": {
@@ -144,8 +141,7 @@
         "properties": {
           "scope": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 64
+            "minLength": 1
           },
           "window": {
             "type": "string",

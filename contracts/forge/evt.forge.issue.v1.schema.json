@@ -111,9 +111,7 @@
         "names": {
           "type": "array",
           "items": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 64
+            "type": "string"
           },
           "description": "Added (the card: the risk tier is read from the labels): the same labels by name, in the order of `labels`."
         }

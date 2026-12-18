@@ -37,9 +37,9 @@
             "type": "array",
             "items": {
               "type": "string",
-              "pattern": "^[a-z0-9_-]{1,32}$"
+              "minLength": 1
             },
-            "description": "The platforms of its gate, as v2's verdicts name them."
+            "description": "The platforms of its gate, as v2's verdicts name them (v2 checks no form)."
           }
         },
         "required": [
@@ -69,13 +69,12 @@
         },
         "by": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 64
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+          "description": "Who asked: the override request's sender, as override-record.v1's by (v2's check_publisher)."
         },
         "reason": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 512,
           "description": "A reason: one line."
         },
         "unmet": {

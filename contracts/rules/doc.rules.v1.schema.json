@@ -41,13 +41,13 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 200,
-                "description": "One line, 1 to 200 bytes."
+                "description": "One line, 1 to 200 bytes: v2's MAX_REASON, 200, after escaping (dispatch_hold.rs)."
               },
               "by": {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 64,
-                "description": "Who asked, at most 64 bytes."
+                "description": "Who asked: v2's MAX_BY, 64, after escaping (dispatch_hold.rs)."
               },
               "at": {
                 "type": "string",
@@ -337,7 +337,8 @@
         "author": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 512
+          "maxLength": 512,
+          "description": "One line: v2's MAX_FIELD, 512 (runbook.rs)."
         },
         "date": {
           "type": "string",
@@ -347,18 +348,20 @@
         "source": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 512
+          "maxLength": 512,
+          "description": "One line: v2's MAX_FIELD, 512 (runbook.rs)."
         },
         "reason": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 512
+          "maxLength": 512,
+          "description": "One line: v2's MAX_FIELD, 512 (runbook.rs)."
         },
         "text": {
           "type": "string",
           "minLength": 1,
           "maxLength": 32768,
-          "description": "Markdown, 1 to 32768 bytes."
+          "description": "Markdown, 1 to 32768 bytes: v2's MAX_TEXT, 32 << 10 (runbook.rs)."
         },
         "status_post_secs": {
           "type": "integer",
@@ -426,13 +429,12 @@
                           "expr": {
                             "type": "string",
                             "minLength": 1,
-                            "maxLength": 200
+                            "description": "Five cron fields (v2's Cron::new); v2 bounds no length."
                           },
                           "tz": {
                             "type": "string",
                             "minLength": 1,
-                            "maxLength": 64,
-                            "description": "An IANA zone."
+                            "description": "An IANA zone (v2's chrono-tz parse); v2 bounds no length."
                           }
                         },
                         "required": [
@@ -473,8 +475,7 @@
                           "tz": {
                             "type": "string",
                             "minLength": 1,
-                            "maxLength": 64,
-                            "description": "An IANA zone."
+                            "description": "An IANA zone (v2's chrono-tz parse); v2 bounds no length."
                           },
                           "spans": {
                             "type": "array",
@@ -484,8 +485,8 @@
                                 "days": {
                                   "type": "integer",
                                   "minimum": 1,
-                                  "maximum": 127,
-                                  "description": "Bit 0 is Monday, bit 6 Sunday."
+                                  "maximum": 255,
+                                  "description": "Bit 0 is Monday, bit 6 Sunday: v2's u8 Span.days, not zero."
                                 },
                                 "start": {
                                   "type": "integer",
@@ -509,7 +510,8 @@
                             "type": "array",
                             "items": {
                               "type": "string",
-                              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+                              "pattern": "^\\s*[+-]?[0-9]{1,6}\\s*-\\s*[0-9]{1,2}\\s*-\\s*[0-9]{1,2}\\s*$",
+                              "description": "A local date: v2's chrono NaiveDate, which also takes a one-digit month or day, a signed year and spaces."
                             }
                           }
                         },
@@ -545,7 +547,8 @@
           "by": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 64
+            "maxLength": 64,
+            "description": "Who added it: v2's ScheduleDef::check, 1 to 64 bytes."
           },
           "at": {
             "type": "string",
@@ -623,7 +626,7 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 200,
-                "description": "One line, 1 to 200 bytes."
+                "description": "One line, 1 to 200 bytes: v2's MAX_TEXT (fleet.rs)."
               },
               "seats": {
                 "type": "array",
@@ -639,7 +642,7 @@
                   "type": "string",
                   "minLength": 1,
                   "maxLength": 200,
-                  "description": "One line, 1 to 200 bytes."
+                  "description": "One line, 1 to 200 bytes: v2's MAX_TEXT (fleet.rs)."
                 }
               },
               "hours": {
@@ -651,7 +654,7 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 200,
-                "description": "One line, 1 to 200 bytes."
+                "description": "One line, 1 to 200 bytes: v2's MAX_TEXT (fleet.rs)."
               }
             }
           },
@@ -667,7 +670,7 @@
                 "type": "string",
                 "pattern": "^[a-z0-9._-]+#[1-9][0-9]*$",
                 "maxLength": 100,
-                "description": "repo#N."
+                "description": "repo#N: v2's issue_ok, at most MAX_ISSUE (100) bytes (fleet.rs)."
               },
               "through": {
                 "type": "integer",
@@ -677,7 +680,7 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 200,
-                "description": "One line, 1 to 200 bytes."
+                "description": "One line, 1 to 200 bytes: v2's MAX_TEXT (fleet.rs)."
               }
             },
             "required": [
@@ -692,14 +695,14 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 200,
-            "description": "One line, 1 to 200 bytes."
+            "description": "One line, 1 to 200 bytes: v2's MAX_TEXT (fleet.rs)."
           },
           "description": "What only the owner does: at most 32 lines."
         },
         "status_post_every": {
           "type": "string",
-          "pattern": "^[0-9]+(s|m|h|d)?$",
-          "description": "Such as 3h."
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Such as 3h: v2's parse_duration, which trims spaces."
         },
         "bridge_hosts": {
           "type": "object",
@@ -722,7 +725,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 200,
-            "description": "One line, 1 to 200 bytes."
+            "description": "One line, 1 to 200 bytes: v2's MAX_TEXT (fleet.rs)."
           },
           "description": "By builder label: the reason."
         },
@@ -776,8 +779,8 @@
           },
           "profile": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 64
+            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "description": "A provider profile: v2's resolve parses its name as a family (lib.rs)."
           },
           "family": {
             "type": "string",
@@ -794,13 +797,11 @@
           },
           "model": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 128
+            "description": "A model slug; v2 checks no length."
           },
           "effort": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 16
+            "description": "v2 checks it only for kimi: low, medium, high, xhigh or max (EFFORTS)."
           },
           "cost": {
             "type": "string",
@@ -815,7 +816,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 200,
-              "description": "One line, 1 to 200 bytes."
+              "description": "One line, 1 to 200 bytes: v2's fleet::MAX_TEXT (lib.rs)."
             }
           },
           "fallback": {
@@ -836,8 +837,8 @@
                 },
                 "profile": {
                   "type": "string",
-                  "minLength": 1,
-                  "maxLength": 64
+                  "pattern": "^[a-z][a-z0-9-]{0,22}$",
+                  "description": "A provider profile: v2's resolve parses its name as a family (lib.rs)."
                 },
                 "family": {
                   "type": "string",
@@ -854,13 +855,11 @@
                 },
                 "model": {
                   "type": "string",
-                  "minLength": 1,
-                  "maxLength": 128
+                  "description": "A model slug; v2 checks no length."
                 },
                 "effort": {
                   "type": "string",
-                  "minLength": 1,
-                  "maxLength": 16
+                  "description": "v2 checks it only for kimi: low, medium, high, xhigh or max (EFFORTS)."
                 }
               },
               "required": [
@@ -978,16 +977,14 @@
           "type": "array",
           "items": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 128
+            "description": "A model slug; v2 checks none."
           }
         },
         "frontier_models": {
           "type": "array",
           "items": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 128
+            "description": "A model slug; v2 checks none."
           }
         }
       }
@@ -996,8 +993,8 @@
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-        "description": "A repository name: v2's check_repo."
+        "pattern": "^[^A-Z]*$",
+        "description": "A repository name: v2's validate_repo_names, lower case (lib.rs); v2 also needs it in github.repos."
       },
       "description": "v2's [github] queue_priority: the owner's priorities, first first."
     },
@@ -1014,13 +1011,11 @@
           "reason": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 200,
-            "description": "One line, 1 to 200 bytes."
+            "description": "One line."
           },
           "by": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 64
+            "minLength": 1
           },
           "at": {
             "type": "string",
@@ -1043,8 +1038,7 @@
         "properties": {
           "version": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 64
+            "minLength": 1
           },
           "build": {
             "type": "string",
@@ -1059,13 +1053,11 @@
           "reason": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 200,
-            "description": "One line, 1 to 200 bytes."
+            "description": "One line."
           },
           "by": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 64
+            "minLength": 1
           },
           "at": {
             "type": "string",

@@ -22,15 +22,16 @@
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
-        "description": "v2's build id: YYYYMMDD-HHMMSS-6hex."
+        "pattern": "^([0-9]{8}-[0-9]{6}-[0-9a-f]{6}|[0-9a-f]{6})$",
+        "description": "v2's AskCitations: a build id (YYYYMMDD-HHMMSS-6hex) or its six-hex suffix, which v2 resolves."
       },
       "description": "v2's AskCitations: the builds the asker cites (a `Builds:` line). Absent or empty is `Builds: none`. Every ask goes through the same gate, whatever it cites."
     },
     "thread": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,64}$",
-      "description": "Added: from console, slack or the operator, the owner's word it rests on."
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Added: from console, slack or the operator, the owner's word it rests on; 1 to 128, as common's override.v1 has a thread."
     }
   },
   "required": [

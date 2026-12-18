@@ -32,17 +32,17 @@
   "power": {
     "state": "awake"
   },
-  "boot": "b7c1e2a0-0001",
+  "boot": "20261218T040000Z",
   "units": [
     {
       "unit": "bridge",
       "version": "3.0.0",
-      "boot": "b7c1e2a0-0001"
+      "boot": "20261218T040000Z"
     }
   ],
   "drain": {
     "hold": 6,
-    "boot": "b7c1e2a0-0001",
+    "boot": "20261218T040000Z",
     "outcome": "stopped"
   }
 }
