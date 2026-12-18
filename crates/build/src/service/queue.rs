@@ -494,6 +494,8 @@ impl Queue {
                         h.submission.share = Some(Share::Starting(rx.clone()));
                     }
                 }
+                // Gates of the same head wait on its result (hgl-ai#2354).
+                observe_starting(held.values_mut().map(|h| &mut h.submission), key, &rx);
                 starting.insert(key.clone(), rx);
             }
         }
