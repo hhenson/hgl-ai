@@ -6,7 +6,6 @@ use super::peaks::Peaks;
 use crate::Step;
 use crate::exec::HostError;
 use std::collections::{BTreeMap, VecDeque};
-#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -25,8 +24,23 @@ fn monotonic() -> Duration {
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
+type Probe = Box<dyn Fn() -> std::io::Result<()> + Send + Sync>;
+
+/// The longest wait, in heartbeats, between two probes of a serial pool.
+const REPROBE_MAX_HEARTBEATS: u32 = 32;
 #[cfg(test)]
 type Clock = Box<dyn Fn(&Host) -> Duration + Send + Sync>;
+
+/// Memory the host keeps outside the step pool: `step_reserve_gib` where set, so a
+/// build-only Mac can give steps nearly all of it (hgl-ai#2364); else 24 GiB on
+/// Linux and an eighth of RAM on macOS.
+fn host_reserve(ram: u64, configured: Option<u32>, linux: bool) -> u64 {
+    match configured {
+        Some(gib) => u64::from(gib) << 30,
+        None if linux => 24 << 30,
+        None => ram / 8,
+    }
+}
 
 pub(crate) fn cores_per_build(cores: usize, slots: u32) -> usize {
     (cores / slots as usize).max(1)
@@ -214,9 +228,17 @@ pub(crate) struct Host {
     sample: Box<dyn Fn() -> std::io::Result<Capacity> + Send + Sync>,
     pub allows_slices: bool,
     pub profiles: bool,
-    serial: std::sync::OnceLock<()>,
-    #[cfg(target_os = "macos")]
-    pub(crate) on_serial: std::sync::OnceLock<Wake>,
+    /// Why this pool dispatches one step at a time per build; `None` while
+    /// profiles keep step trees apart. A probe can clear it (hgl-ai#2364).
+    serial: Mutex<Option<String>>,
+    /// Census aborts since startup.
+    aborts: AtomicUsize,
+    /// Checks again that two profiles keep their trees apart (the startup probe).
+    pub(crate) probe: Option<Probe>,
+    /// Heartbeats until the next probe, the current backoff, and the last failure.
+    reprobe: Mutex<(u32, u32, Option<String>)>,
+    /// Told each time the step mode changes.
+    pub(crate) on_mode: std::sync::OnceLock<Wake>,
     #[cfg(target_os = "macos")]
     records: Option<crate::exec::record::Records>,
     // Health reporting on the async runtime must not wait on ledger I/O.
@@ -261,11 +283,7 @@ impl Host {
             .ok_or_else(|| {
                 std::io::Error::other("cannot determine physical memory for step admission")
             })?;
-        let reserve = if cfg!(target_os = "linux") {
-            u64::from(cfg.step_reserve_gib.unwrap_or(24)) << 30
-        } else {
-            ram / 8
-        };
+        let reserve = host_reserve(ram, cfg.step_reserve_gib, cfg!(target_os = "linux"));
         let total = (u64::from(gib) << 30).min(ram.saturating_sub(reserve));
         if total == 0 {
             return Err(std::io::Error::other(
@@ -378,8 +396,10 @@ impl Host {
             sample: Box::new(sample),
             profiles: false,
             serial: Default::default(),
-            #[cfg(target_os = "macos")]
-            on_serial: Default::default(),
+            aborts: AtomicUsize::new(0),
+            probe: None,
+            reprobe: Mutex::new((1, 1, None)),
+            on_mode: Default::default(),
             #[cfg(target_os = "macos")]
             records: None,
             #[cfg(target_os = "macos")]
@@ -410,7 +430,121 @@ impl Host {
     }
 
     pub(crate) fn profiling(&self) -> bool {
-        self.profiles && self.serial.get().is_none()
+        self.profiles && !self.is_serial()
+    }
+
+    fn is_serial(&self) -> bool {
+        self.serial.lock().unwrap().is_some()
+    }
+
+    /// A build that ran a step while the pool was serial stays serial to its end:
+    /// its steps' trees were never kept apart, and its C++ cache must say so.
+    fn build_serial(&self, latched: &AtomicBool) -> bool {
+        if latched.load(Ordering::SeqCst) {
+            return true;
+        }
+        if self.profiles && self.is_serial() {
+            latched.store(true, Ordering::SeqCst);
+            return true;
+        }
+        false
+    }
+
+    fn build_width(&self, latched: &AtomicBool) -> usize {
+        if self.build_serial(latched) {
+            1
+        } else {
+            self.width()
+        }
+    }
+
+    fn build_profiling(&self, latched: &AtomicBool) -> bool {
+        self.profiles && !self.build_serial(latched)
+    }
+
+    /// The step mode `builder list` and `doctor` show, on one line.
+    pub(crate) fn mode(&self) -> String {
+        if self.allows_slices {
+            return "parallel steps (step slices)".into();
+        }
+        let aborts = self.aborts.load(Ordering::SeqCst);
+        let aborted = match aborts {
+            0 => String::new(),
+            1 => "; 1 census abort since start".into(),
+            n => format!("; {n} census aborts since start"),
+        };
+        // Each reason keeps its first line and a bound, so the probe status, the
+        // abort count and the closing parenthesis always show.
+        let brief =
+            |s: &str| hgl_ai_proto::redact::single_line(s.lines().next().unwrap_or(""), 200);
+        let serial = self.serial.lock().unwrap().clone();
+        match serial {
+            None if self.profiles => format!("distinct step trees verified{aborted}"),
+            None => "serial steps (cannot distinguish process trees)".into(),
+            Some(why) => {
+                // The backoff, not the countdown: the text changes only when a probe
+                // ends, which reports it.
+                let (_, every, failed) = self.reprobe.lock().unwrap().clone();
+                let next = match (self.probe.is_some(), failed) {
+                    (false, _) => String::new(),
+                    (true, None) => "; probing again".into(),
+                    (true, Some(e)) => {
+                        let e = brief(&e);
+                        format!("; probe failed again: {e}; probing every {every} heartbeats")
+                    }
+                };
+                let why = brief(&why);
+                format!("serial steps (cannot distinguish process trees: {why}{next}{aborted})")
+            }
+        }
+    }
+
+    fn report_mode(&self) {
+        if let Some(report) = self.on_mode.get() {
+            report();
+        }
+    }
+
+    /// Nothing a lost census left behind: no hold, cleanup, drain or fence.
+    fn settled(&self, state: &State) -> bool {
+        !state.draining && self.fence.get().is_none() && self.cleanup_pending().is_none()
+    }
+
+    /// Each heartbeat (hgl-ai#2364): while this pool is serial and a lost census
+    /// left nothing to clean up, run the startup probe again, after one heartbeat
+    /// and then a doubling backoff. When it passes, builds that have not run a
+    /// serial step get profiled, parallel steps again. `Some` when a probe ran.
+    pub(crate) fn reprobe(&self) -> Option<std::io::Result<()>> {
+        let probe = self.probe.as_ref()?;
+        if !self.profiles || !self.is_serial() || !self.settled(&self.state.lock().unwrap()) {
+            return None;
+        }
+        {
+            let mut reprobe = self.reprobe.lock().unwrap();
+            if reprobe.0 > 1 {
+                reprobe.0 -= 1;
+                return None;
+            }
+        }
+        let result = probe().and_then(|()| {
+            let state = self.state.lock().unwrap();
+            if !self.settled(&state) {
+                return Err(std::io::Error::other(
+                    "step profile cleanup started during the probe",
+                ));
+            }
+            *self.serial.lock().unwrap() = None;
+            *self.reprobe.lock().unwrap() = (1, 1, None);
+            Ok(())
+        });
+        if let Err(e) = &result {
+            let mut reprobe = self.reprobe.lock().unwrap();
+            reprobe.1 = (reprobe.1 * 2).min(REPROBE_MAX_HEARTBEATS);
+            reprobe.0 = reprobe.1;
+            reprobe.2 = Some(e.to_string());
+        }
+        self.report_mode();
+        Some(result)
     }
 
     fn width(&self) -> usize {
@@ -421,10 +555,30 @@ impl Host {
         }
     }
 
+    /// Dispatch one step at a time per build, saying why, until a probe passes.
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn fall_back(&self) {
+    pub(crate) fn fall_back(&self, why: &str) {
+        self.fall_back_for(why, None);
+    }
+
+    /// As [`Self::fall_back`], only while step `id` still holds its permit: a census
+    /// loss reported after its step was released must not undo a later probe.
+    /// True when the pool entered serial mode, which reports the new mode.
+    #[cfg(any(target_os = "macos", test))]
+    fn fall_back_for(&self, why: &str, id: Option<u64>) -> bool {
         let mut state = self.state.lock().unwrap();
-        if self.serial.set(()).is_ok() {
+        if id.is_some_and(|id| !state.running.contains_key(&id)) {
+            return false;
+        }
+        let entered = {
+            let mut serial = self.serial.lock().unwrap();
+            serial.is_none() && {
+                *serial = Some(why.to_owned());
+                true
+            }
+        };
+        if entered {
+            *self.reprobe.lock().unwrap() = (1, 1, None);
             // Keep each client's earliest recipe step in its original
             // position, including single-request SDK clients.
             let mut first = BTreeMap::new();
@@ -456,11 +610,9 @@ impl Host {
             });
             self.waiters_changed(&mut state, before);
             drop(state);
-            #[cfg(target_os = "macos")]
-            if let Some(report) = self.on_serial.get() {
-                report();
-            }
+            self.report_mode();
         }
+        entered
     }
 
     pub(crate) fn cleanup_pending(&self) -> Option<String> {
@@ -481,16 +633,8 @@ impl Host {
         None
     }
 
+    /// A pool that can profile samples idle cores in serial mode too (hgl-ai#2364).
     fn capacity(&self) -> std::io::Result<Capacity> {
-        if self.serial.get().is_some()
-            && let Some(cores) = self.session_jobs
-        {
-            return Ok(Capacity {
-                since: None,
-                bytes: self.total,
-                cores,
-            });
-        }
         (self.sample)()
     }
 
@@ -686,7 +830,19 @@ impl Host {
     }
 
     pub fn build(self: &Arc<Self>) -> BuildAdmission {
-        BuildAdmission { host: self.clone() }
+        BuildAdmission {
+            host: self.clone(),
+            serial: Arc::default(),
+        }
+    }
+
+    /// The retry of a build whose census was lost: serial to its end, whatever the
+    /// pool's mode by then, as the failed step promised (hgl-ai#2364).
+    pub fn retry_build(self: &Arc<Self>) -> BuildAdmission {
+        BuildAdmission {
+            host: self.clone(),
+            serial: Arc::new(AtomicBool::new(self.profiles)),
+        }
     }
 }
 
@@ -695,20 +851,27 @@ impl Host {
 #[derive(Clone)]
 pub struct BuildAdmission {
     pub(super) host: Arc<Host>,
+    /// This build ran, or was about to run, a step while the pool was serial.
+    serial: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for BuildAdmission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BuildAdmission")
             .field("pool_bytes", &self.host.total)
-            .field("width", &self.width())
+            .field("width", &self.host.width())
             .finish()
     }
 }
 
 impl BuildAdmission {
     pub(super) fn width(&self) -> usize {
-        self.host.width()
+        self.host.build_width(&self.serial)
+    }
+
+    /// Every step this build ran so far was profiled.
+    pub(super) fn profiling(&self) -> bool {
+        self.host.build_profiling(&self.serial)
     }
 
     /// A preparation command runs alone, before the scheduler starts the plan.
@@ -757,6 +920,7 @@ impl BuildAdmission {
         state.next_id += 1;
         Client {
             host: self.host.clone(),
+            serial: self.serial.clone(),
             id,
             wake: Arc::new(wake),
         }
@@ -765,11 +929,20 @@ impl BuildAdmission {
 
 pub(super) struct Client {
     host: Arc<Host>,
+    serial: Arc<AtomicBool>,
     id: u64,
     wake: Wake,
 }
 
 impl Client {
+    fn width(&self) -> usize {
+        self.host.build_width(&self.serial)
+    }
+
+    fn profiling(&self) -> bool {
+        self.host.build_profiling(&self.serial)
+    }
+
     pub(super) fn end_wait(&self, index: usize) -> Option<u64> {
         let mut state = self.host.state.lock().unwrap();
         let key = (self.id, index);
@@ -797,7 +970,7 @@ impl Client {
         step: &Step,
         starting: usize,
     ) -> Result<Option<Permit>, HostError> {
-        self.admit_ready(index, repo, step, starting, &[], self.host.width())
+        self.admit_ready(index, repo, step, starting, &[], self.width())
     }
 
     pub fn admit_ready(
@@ -814,7 +987,7 @@ impl Client {
         if let Some(reason) = self.host.fence.get() {
             return Err(HostError::Unreachable(reason.clone()));
         }
-        if width != self.host.width() {
+        if width != self.width() {
             // Fallback raced preparation. The coordinator must recheck
             // running siblings and order before requesting a serial permit.
             return Ok(None);
@@ -859,12 +1032,13 @@ impl Client {
             )));
         }
         let permit = self.request(&mut state, index, minimum, monotonic, true, |free| {
-            let jobs = match self.host.session_jobs.filter(|_| !self.host.profiling()) {
+            // A pool that can profile sizes serial steps from idle cores too.
+            let jobs = match self.host.session_jobs.filter(|_| !self.host.profiles) {
                 Some(share) if exclusive => free.jobs(step, 1).min(share),
                 Some(share) => step.job_budget_mib.map_or(share, |mib| {
                     share.min(((u64::from(mib) << 20) / step.job_bytes()) as usize)
                 }),
-                None if self.host.profiling() => {
+                None if self.profiling() => {
                     let mut bytes = free.bytes - minimum;
                     let group = |s: &Step| {
                         s.cargo_group
@@ -1056,7 +1230,7 @@ impl Client {
             host: self.host.clone(),
             id,
             jobs,
-            track_profile: self.host.profiling(),
+            track_profile: self.profiling(),
             #[cfg(target_os = "macos")]
             census: Arc::default(),
             #[cfg(test)]
@@ -1115,6 +1289,7 @@ impl SliceRegistration {
         // The prelaunch reservation already excludes peer grants.
         if !self.census.lost.swap(true, Ordering::SeqCst) {
             host.census_holds.fetch_add(1, Ordering::SeqCst);
+            host.aborts.fetch_add(1, Ordering::SeqCst);
         }
         if self.census.queued.swap(true, Ordering::SeqCst) {
             return;
@@ -1127,8 +1302,14 @@ impl SliceRegistration {
     #[cfg(target_os = "macos")]
     fn publish_loss(&self, reason: String) {
         if let Some(host) = self.host.upgrade() {
+            let why = format!("census abort: {reason}");
             self.pause(reason);
-            host.fall_back();
+            // Off the watchdog and outside the locks: the abort count changed
+            // even when the pool was already serial. Entering serial mode
+            // already reported it, once.
+            if !host.fall_back_for(&why, Some(self.id)) {
+                host.report_mode();
+            }
         }
         self.census.queued.store(false, Ordering::SeqCst);
     }
@@ -1278,8 +1459,7 @@ impl Drop for Permit {
         if self.census.lost.load(Ordering::SeqCst) {
             // The worker may still be queued, or unavailable. The leader
             // has been reaped, so it is safe to wait for the transition.
-            self.host.fall_back();
-            self.host.census_holds.fetch_sub(1, Ordering::SeqCst);
+            self.host.fall_back("census abort");
         }
         let mut state = self.host.state.lock().unwrap();
         #[cfg(target_os = "macos")]
@@ -1289,6 +1469,12 @@ impl Drop for Permit {
             state.draining = !cleanup.is_empty();
         }
         state.release(self.id, &self.host);
+        // Released and unheld in one section under the state lock, so a probe never
+        // sees the hold gone while a late census loss can still find the step.
+        #[cfg(target_os = "macos")]
+        if self.census.lost.load(Ordering::SeqCst) {
+            self.host.census_holds.fetch_sub(1, Ordering::SeqCst);
+        }
         if let Some(ledger) = &self.host.ledger {
             // A release that is not written leaves the file saying more than this pool
             // holds (or nothing a reader can parse): the other pools admit less, never
@@ -1785,7 +1971,7 @@ mod tests {
         assert!(ask(&build, 4, 80, 1).is_none());
         assert!(ask(&sdk, 0, 75, 2).is_none());
         assert!(ask(&build, 2, 70, 3).is_none());
-        host.fall_back();
+        host.fall_back("test");
         let queue = host
             .state
             .lock()
@@ -1824,7 +2010,7 @@ mod tests {
         let last = ask(&build, 20, 0).unwrap();
         let lost = ask(&other, 50, 0).unwrap();
         assert!(ask(&build, 40, 1).is_none());
-        host.fall_back();
+        host.fall_back("test");
         assert!(ask(&sdk, 10, 121).is_some());
         drop(lost);
         assert!(ask(&sdk, 10, 122).is_some());
@@ -1879,7 +2065,7 @@ mod tests {
     }
 
     #[test]
-    fn serial_fallback_rechecks_stale_dispatch_and_uses_the_session_share() {
+    fn serial_fallback_rechecks_stale_dispatch_and_sizes_jobs_from_idle_cores() {
         let mut host = Host::new(80 << 30, 12, false);
         let pool = Arc::get_mut(&mut host).unwrap();
         pool.profiles = true;
@@ -1889,7 +2075,7 @@ mod tests {
         let width = policy.width();
         let step = step("memory_per_job_mib=512\njob_budget_mib=4096");
         let running = client.admit(0, "demo", &step, 1).unwrap().unwrap();
-        host.fall_back();
+        host.fall_back("test");
         assert!(running.track_profile);
         assert!(
             client
@@ -1900,9 +2086,118 @@ mod tests {
         drop(running);
         let serial = client.admit(1, "demo", &step, 1).unwrap().unwrap();
         assert!(!serial.track_profile);
-        assert_eq!(serial.jobs, 3);
+        // Idle cores (12) bounded by the step budget (4 GiB at 512 MiB a job), not
+        // the fixed 3-core session share (hgl-ai#2364).
+        assert_eq!(serial.jobs, 8);
         assert_eq!(policy.width(), 1);
         assert_eq!(serial.session_limit(step.memcap_bytes()), 40 << 30);
+    }
+
+    #[test]
+    fn a_configured_reserve_applies_on_macos_too() {
+        let ram = 256 << 30;
+        // A configured reserve wins on either platform; the defaults differ.
+        assert_eq!(host_reserve(ram, Some(16), false), 16 << 30);
+        assert_eq!(host_reserve(ram, None, false), 32 << 30);
+        assert_eq!(host_reserve(ram, None, true), 24 << 30);
+        assert_eq!(host_reserve(ram, Some(12), true), 12 << 30);
+    }
+
+    #[test]
+    fn a_serial_pool_says_why_and_probes_again_with_backoff() {
+        let result = Arc::new(Mutex::new(Err::<(), _>("no profile")));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let mut host = Host::new(80 << 30, 12, false);
+        let pool = Arc::get_mut(&mut host).unwrap();
+        pool.profiles = true;
+        pool.session_jobs = Some(3);
+        let (answer, count) = (result.clone(), probes.clone());
+        pool.probe = Some(Box::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            (*answer.lock().unwrap()).map_err(std::io::Error::other)
+        }));
+        let reports = Arc::new(AtomicUsize::new(0));
+        let seen = reports.clone();
+        let _ = host.on_mode.set(Arc::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(host.mode(), "distinct step trees verified");
+        // No probe while profiled.
+        assert!(host.reprobe().is_none());
+        host.fall_back("startup probe failed: x");
+        host.fall_back("census abort: later");
+        assert_eq!(reports.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            host.mode(),
+            "serial steps (cannot distinguish process trees: startup probe failed: x; probing again)"
+        );
+        // A long, multi-line reason keeps the probe status and closing parenthesis.
+        let long = Host::new(80 << 30, 12, false);
+        long.fall_back(&format!(
+            "startup probe failed: {}\nsupervisor pid=1",
+            "y".repeat(900)
+        ));
+        let mode = long.mode();
+        assert!(mode.len() < 300 && mode.ends_with("…)") && !mode.contains("pid=1"));
+        let old = host.build();
+        assert_eq!(old.width(), 1);
+        // A drain left by a lost census holds the probe off.
+        host.state.lock().unwrap().draining = true;
+        assert!(host.reprobe().is_none());
+        host.state.lock().unwrap().draining = false;
+        // Failures back off: 2, then 4 heartbeats. Only a probe changes the text,
+        // and each one reports it, so doctor's copy is never stale.
+        let mut ran = Vec::new();
+        let mut shown = host.mode();
+        for beat in 0..8 {
+            let before = reports.load(Ordering::SeqCst);
+            if let Some(r) = host.reprobe() {
+                assert!(r.is_err());
+                assert_eq!(reports.load(Ordering::SeqCst), before + 1);
+                ran.push(beat);
+            } else {
+                assert_eq!(host.mode(), shown);
+                assert_eq!(reports.load(Ordering::SeqCst), before);
+            }
+            shown = host.mode();
+        }
+        assert_eq!(ran, [0, 2, 6]);
+        assert!(
+            host.mode()
+                .contains("probe failed again: no profile; probing every 8 heartbeats")
+        );
+        *result.lock().unwrap() = Ok(());
+        let mut beats = 0;
+        let passed = loop {
+            beats += 1;
+            if let Some(r) = host.reprobe() {
+                break r;
+            }
+        };
+        assert!(passed.is_ok());
+        assert_eq!(beats, 7);
+        assert_eq!(probes.load(Ordering::SeqCst), 4);
+        assert_eq!(reports.load(Ordering::SeqCst), 5);
+        assert_eq!(host.mode(), "distinct step trees verified");
+        assert!(host.reprobe().is_none());
+        // The build that saw the pool serial stays serial; a new one is profiled.
+        assert_eq!(old.width(), 1);
+        assert!(!old.profiling());
+        let new = host.build();
+        assert_eq!(new.width(), 8);
+        let step = step("memory_per_job_mib=512\njob_budget_mib=4096");
+        let grant = new
+            .client(|| {})
+            .admit(0, "demo", &step, 1)
+            .unwrap()
+            .unwrap();
+        assert!(grant.track_profile);
+        let serial = old
+            .client(|| {})
+            .admit(0, "demo", &step, 1)
+            .unwrap()
+            .unwrap();
+        assert!(!serial.track_profile);
     }
 
     #[test]
@@ -1931,6 +2226,52 @@ mod tests {
             }
             assert!(b.take(1, false).is_none());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_overlapping_census_loss_reports_its_count_while_already_serial() {
+        let mut host = Host::new(100, 4, false);
+        Arc::get_mut(&mut host).unwrap().profiles = true;
+        let reports = Arc::new(AtomicUsize::new(0));
+        let seen = reports.clone();
+        let _ = host.on_mode.set(Arc::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        let client = host.build().client(|| {});
+        let (a, b) = (
+            client.take(1, false).unwrap(),
+            client.take(2, false).unwrap(),
+        );
+        a.registration().census_lost(&Default::default());
+        host.flush_usage();
+        // Once each: entering serial mode reports the first loss itself.
+        assert_eq!(reports.load(Ordering::SeqCst), 1);
+        assert!(host.mode().ends_with("; 1 census abort since start)"));
+        b.registration().census_lost(&Default::default());
+        host.flush_usage();
+        assert_eq!(reports.load(Ordering::SeqCst), 2);
+        assert!(host.mode().ends_with("; 2 census aborts since start)"));
+        drop((a, b));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_census_loss_reported_after_release_does_not_undo_a_probe() {
+        let mut host = Host::new(100, 4, false);
+        let pool = Arc::get_mut(&mut host).unwrap();
+        pool.profiles = true;
+        pool.probe = Some(Box::new(|| Ok(())));
+        let permit = host.build().client(|| {}).take(1, false).unwrap();
+        let registration = permit.registration();
+        // The watchdog marks the loss; its report is still queued for the worker.
+        registration.census.lost.store(true, Ordering::SeqCst);
+        host.census_holds.fetch_add(1, Ordering::SeqCst);
+        drop(permit);
+        assert_eq!(host.census_holds.load(Ordering::SeqCst), 0);
+        assert!(host.reprobe().unwrap().is_ok());
+        registration.publish_loss("late".into());
+        assert_eq!(host.mode(), "distinct step trees verified");
     }
 
     #[cfg(target_os = "macos")]
@@ -2314,7 +2655,7 @@ mod tests {
         let path = waiter(&ledger.path);
         let last = old.take(100, false).unwrap();
         assert!(old.take(40, true).is_none());
-        outgoing.fall_back();
+        outgoing.fall_back("test");
 
         // Reactivating the sibling cannot write its waiter file.
         std::fs::create_dir(&path).unwrap();
@@ -2536,7 +2877,7 @@ mod tests {
         assert!(build.take(60, true).is_none());
         assert_eq!(host.width(), 8);
         time(20);
-        host.fall_back();
+        host.fall_back("test");
         time(300);
         drop(first);
         assert_eq!(host.width(), 1);
