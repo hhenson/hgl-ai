@@ -2118,8 +2118,111 @@ impl<'a> ForgejoForge<'a> {
     }
 
     /// Every code conversation of pull request `number`, complete or an error: the code
-    /// comments grouped by file and signed line, each keyed by its first comment.
+    /// comments grouped by file and signed line, each keyed by its first comment, then this
+    /// provider's own replies joined to the thread they answer whatever line they are at.
+    ///
+    /// Forgejo's API names no comment a reply (a review comment has no parent link), and it
+    /// may keep this provider's reply at another line than its starter's (hgl-ai#1017: reply
+    /// 81466 at line 1139 for starter 77938 at 1307). The thread's record is the link: a
+    /// comment it lists among its replies, or one this provider's login made carrying its
+    /// pending claim's marker (a secret only the record knows), is that thread's, on the same
+    /// file. A reply that opened a conversation at its own line brings the comments that
+    /// followed it there. Without the login, a marked comment stays a thread of its own.
     async fn conversations(&self, repo: &str, number: u64) -> Result<Vec<Conversation>> {
+        let groups = self.line_conversations(repo, number).await?;
+        let Some(store) = self.findings else {
+            return Ok(groups);
+        };
+        let id_of = |m: &Value| m.get("id").and_then(Value::as_u64);
+        // A reply's ID -> the thread whose record owns it.
+        let mut owner: BTreeMap<u64, u64> = BTreeMap::new();
+        // This provider's login, read once if a marked comment needs it.
+        let mut writer: Option<Option<String>> = None;
+        for g in &groups {
+            // Only a later comment at another line of the same file can be one to join.
+            let later: Vec<(u64, &Value)> = groups
+                .iter()
+                .filter(|h| h.id != g.id && h.path == g.path)
+                .flat_map(|h| &h.comments)
+                .filter_map(|m| id_of(m).filter(|id| *id > g.id).map(|id| (id, m)))
+                .collect();
+            if later.is_empty() {
+                continue;
+            }
+            let key = self.thread_key(repo, number, g.id);
+            let Some((record, _)) = findings::read(store, &key).await? else {
+                continue;
+            };
+            let pending = record
+                .pending
+                .as_ref()
+                .map(|p| findings::reply_marker(&record, &p.head, &p.reply));
+            for (id, m) in later {
+                let marked = pending
+                    .as_deref()
+                    .is_some_and(|mark| str_at(m, "/body").is_some_and(|b| b.contains(mark)));
+                let mut own = record.replies.contains(&id);
+                if !own && marked {
+                    if writer.is_none() {
+                        writer = Some(self.read_account().await.ok());
+                    }
+                    let login = str_at(m, "/user/login");
+                    own = writer
+                        .as_ref()
+                        .and_then(Option::as_deref)
+                        .zip(login)
+                        .is_some_and(|(w, l)| w.eq_ignore_ascii_case(&l));
+                }
+                if own {
+                    owner.entry(id).or_insert(g.id);
+                }
+            }
+        }
+        if owner.is_empty() {
+            return Ok(groups);
+        }
+        // The thread a reply joins: its owner, or the thread that owner's own starter joins.
+        let target = |id: u64| {
+            let mut to = owner[&id];
+            for _ in 0..owner.len() {
+                match owner.get(&to) {
+                    Some(&up) if up != to => to = up,
+                    _ => break,
+                }
+            }
+            to
+        };
+        let mut joining: BTreeMap<u64, Vec<Value>> = BTreeMap::new();
+        let mut kept = Vec::with_capacity(groups.len());
+        for mut h in groups {
+            if owner.contains_key(&h.id) {
+                joining
+                    .entry(target(h.id))
+                    .or_default()
+                    .append(&mut h.comments);
+                continue;
+            }
+            let (out, stay) = std::mem::take(&mut h.comments)
+                .into_iter()
+                .partition::<Vec<_>, _>(|m| id_of(m).is_some_and(|id| owner.contains_key(&id)));
+            for m in out {
+                let to = target(id_of(&m).expect("an owned reply has an ID"));
+                joining.entry(to).or_default().push(m);
+            }
+            h.comments = stay;
+            kept.push(h);
+        }
+        for c in &mut kept {
+            if let Some(mut more) = joining.remove(&c.id) {
+                c.comments.append(&mut more);
+                c.comments.sort_by_key(|m| id_of(m));
+            }
+        }
+        Ok(kept)
+    }
+
+    /// The code comments grouped by file and signed line, each keyed by its first comment.
+    async fn line_conversations(&self, repo: &str, number: u64) -> Result<Vec<Conversation>> {
         let api = self.repo_api(repo)?;
         // (path, signed line) -> comments of that conversation.
         let mut conversations: BTreeMap<(String, i64), Vec<Value>> = BTreeMap::new();
