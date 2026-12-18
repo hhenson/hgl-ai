@@ -2095,10 +2095,10 @@ mod tests {
 
     #[test]
     fn a_configured_reserve_applies_on_macos_too() {
-        let ram = 192 << 30;
-        // mac192, build-only: 176 GiB of steps needs a 16 GiB reserve, not 24.
+        let ram = 256 << 30;
+        // A configured reserve wins on either platform; the defaults differ.
         assert_eq!(host_reserve(ram, Some(16), false), 16 << 30);
-        assert_eq!(host_reserve(ram, None, false), 24 << 30);
+        assert_eq!(host_reserve(ram, None, false), 32 << 30);
         assert_eq!(host_reserve(ram, None, true), 24 << 30);
         assert_eq!(host_reserve(ram, Some(12), true), 12 << 30);
     }
