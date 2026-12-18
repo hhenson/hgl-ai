@@ -34,8 +34,7 @@
       "parser": "cargo",
       "needs": [
         "tool:git",
-        "tool:nats-server",
-        "step:tree-soak"
+        "tool:nats-server"
       ]
     }
   ]

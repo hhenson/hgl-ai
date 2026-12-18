@@ -17,18 +17,64 @@
           "required": ["env", "body"]
         },
         "event": {
-          "description": "The event by kind and envelope id, with the inputs it resolved to, frozen at the first write, so `again` and `fresh` need nothing else: the build tested, the run's purpose and scope, the unit, and the seat that the `test` note goes to (`notify`, from the build's result; absent where no seat asked).",
+          "description": "The event by kind and envelope id, with the test plan it resolved to, frozen at the first write, so `again` and `fresh` need nothing else. `notify` is the seat that the `test` note goes to and `ask` the envelope id of that seat's ask, which the note's `about.ask` carries again so that a replayed note ends the seat's wait (#2416); both from the build's result, absent where no seat asked.",
           "type": "object",
           "properties": {
             "kind": {"type": "string", "pattern": "^evt(\\.[a-z][a-z0-9_-]*){2,}$"},
             "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"},
             "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
-            "purpose": {"enum": ["ready", "gate", "release", "artifact", "nightly"]},
+            "purpose": {"enum": ["iterate", "ready", "gate", "custom", "release", "artifact", "nightly"]},
             "worktree_trigger": {"enum": ["full", "nightly"]},
             "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
-            "notify": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"}
+            "steps": {
+              "description": "A custom plan: the tests that the build's `test.steps` named.",
+              "type": "array",
+              "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
+            },
+            "times": {
+              "description": "A custom plan: the build's `test.times`; 1 where absent.",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "notify": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+            "ask": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"}
           },
-          "required": ["kind", "id", "build", "purpose", "worktree_trigger", "unit"]
+          "required": ["kind", "id", "build", "purpose", "unit"],
+          "oneOf": [
+            {
+              "description": "Release tests that `evt.builder.built` handed on after a gate, Ready, release or artifact build: `tests.toml` whole.",
+              "properties": {
+                "kind": {"const": "evt.builder.built"},
+                "purpose": {"enum": ["ready", "gate", "release", "artifact"]},
+                "worktree_trigger": {"const": "full"},
+                "steps": {"type": "null"},
+                "times": {"type": "null"}
+              },
+              "required": ["worktree_trigger"]
+            },
+            {
+              "description": "Custom tests that `evt.builder.built` handed on after an `iterate` or `custom` build: the named tests, each run `times`, for the seat that asked.",
+              "properties": {
+                "kind": {"const": "evt.builder.built"},
+                "purpose": {"enum": ["iterate", "custom"]},
+                "worktree_trigger": {"type": "null"}
+              },
+              "required": ["steps", "notify", "ask"]
+            },
+            {
+              "description": "The night's run on the scheduler's tick: the night-only lines of `tests.toml` on the build.",
+              "properties": {
+                "kind": {"const": "evt.scheduler.tick"},
+                "purpose": {"const": "nightly"},
+                "worktree_trigger": {"const": "nightly"},
+                "steps": {"type": "null"},
+                "times": {"type": "null"},
+                "notify": {"type": "null"}
+              },
+              "required": ["worktree_trigger"]
+            }
+          ]
         }
       },
       "oneOf": [{"required": ["request"]}, {"required": ["event"]}]
