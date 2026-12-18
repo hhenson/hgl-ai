@@ -1,6 +1,6 @@
 # 2. The target architecture
 
-Status: proposed.
+Status: agreed by the owner, 2026-12-18.
 
 v3 starts from [`design/`](../README.md). The picture below is the system diagram of
 `design/3-architecture.md` drawn again. Its thirteen boxes of ours are all here, each as a
@@ -252,8 +252,8 @@ This table is against the code, not against `design/`. The code has not converge
 | A feature is one change across 3.1 crates on average. | A feature is one change for each unit, in order. |
 | Every change is gated on Linux and macOS. | A unit is gated on the platforms it runs on, where the owner has set that. |
 
-Where today's code falls, for orientation only. Migration is planned after the owner agrees
-the architecture.
+Where today's code falls, for orientation only. Migration is planned apart from these
+pages, now that the owner has agreed the architecture.
 
 | Unit | Today's crates |
 | --- | --- |

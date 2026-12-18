@@ -1,12 +1,12 @@
 # 7. v3 against `design/`
 
-Status: proposed.
+Status: agreed by the owner, 2026-12-18.
 
 The owner, 2026-12-18: "the existing design is a good starting point, though we still have
 not converged on that". So v3 starts from `design/`, not from the code. This page reads
-`design/` against v3 and says what is kept, what is drawn again and why. It treats neither
-as agreed: where `design/` says two things it says so, and where the code has not reached
-`design/` it says that too.
+`design/` against v3 and says what is kept, what is drawn again and why. It was written
+while neither was agreed, and `design/` still is not. Where `design/` says two things it
+says so, and where the code has not reached `design/` it says that too.
 
 What was read: the system diagram, the 8 objectives, the 7 lines that always hold, the 126
 numbered features of the 13 component pages and the 7 non-functional requirements. A

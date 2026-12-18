@@ -1,8 +1,8 @@
 # 6. The implementation language: Rust, decided 2026-12-18
 
-Status: proposed. The language itself is the owner's decision of 2026-12-18, and the
-record is on hgl-ai#2362. The reasons, costs and expectations on this page are the
-proposal's, and none of them is proven.
+Status: agreed by the owner, 2026-12-18, with the architecture. The language itself is
+the owner's decision of the same day, and the record is on hgl-ai#2362. The reasons, costs
+and expectations on this page are expectations still, and none of them is proven.
 
 > Stick with rust for now, hopefully the smaller surface makes the compiler cost less
 > important.

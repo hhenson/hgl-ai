@@ -1,6 +1,7 @@
 # 3. The boundary contracts
 
-Status: proposed. Names are proposals; the shape is what is offered for review.
+Status: agreed by the owner, 2026-12-18. The shape is what is agreed; the names are still
+proposals.
 
 One card for each unit. A card says what the unit owns, what it offers, what it reads, and
 what it guarantees. A unit may depend on nothing that its card does not list.

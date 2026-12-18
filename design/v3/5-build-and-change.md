@@ -1,6 +1,6 @@
 # 5. The build and change unit
 
-Status: proposed.
+Status: agreed by the owner, 2026-12-18.
 
 ## A unit on disk
 

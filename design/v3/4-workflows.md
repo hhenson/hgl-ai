@@ -1,6 +1,6 @@
 # 4. The key workflows
 
-Status: proposed.
+Status: agreed by the owner, 2026-12-18.
 
 Each workflow shows the units it crosses and the contract at each crossing. Names are those
 of [the contracts](3-contracts.md): `evt.` is an event, `req.` a request, `note.` a note to

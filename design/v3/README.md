@@ -1,11 +1,12 @@
-# hgl-ai v3: architecture proposal
+# hgl-ai v3: architecture
 
-**Status: proposed, for the owner's review.** The architecture is not agreed. On
-2026-12-18 the owner decided the five choices that the proposal put; they are
-[below](#decided-by-the-owner). The same day the owner agreed twelve readings of the points
-that the owner had added, and one tree for each task on a host; they are under
-[Added by the owner](#added-by-the-owner). Migration is not planned here: it follows the owner's
-agreement of the architecture. Tracking issue: hgl-ai#2362.
+**Status: agreed by the owner, 2026-12-18.** The owner approved the architecture as these
+pages have it; the words are on hgl-ai#2362. Earlier the same day the owner had decided
+the five choices that the proposal put; they are [below](#decided-by-the-owner). The owner
+had also agreed twelve readings of the points that the owner had added, and one tree for
+each task on a host; they are under [Added by the owner](#added-by-the-owner). Migration is
+not planned here: its plan follows this agreement and is a design of its own. Tracking
+issue: hgl-ai#2362.
 
 **v3 starts from [`design/`](../README.md).** `design/` is the reference: a good starting
 point that is itself not yet agreed. The code is not the design. It is where `design/` has
@@ -125,8 +126,8 @@ On 2026-12-18 the owner added four points to the proposal. The words are on hgl-
 
 Where the words left room, v3 reads them as follows. The owner agreed all twelve on
 2026-12-18. They had been put as a to l. Of readings 1 to 8 the owner said: "a-h look
-good". Then, with readings 9 to 12 added: "accept a-l". The architecture as a whole stays
-proposed until the owner agrees it.
+good". Then, with readings 9 to 12 added: "accept a-l". The owner approved the
+architecture as a whole later that day.
 
 Agreed by the owner:
 

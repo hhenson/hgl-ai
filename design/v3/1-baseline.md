@@ -1,6 +1,7 @@
 # 1. The current structure, measured
 
-Status: proposed. Measured on 2026-12-18 at `main` `5e11af68`. Methods are at the end.
+Status: agreed by the owner, 2026-12-18, with the architecture. Measured on 2026-12-18 at
+`main` `5e11af68`. Methods are at the end.
 
 ## What there is
 
