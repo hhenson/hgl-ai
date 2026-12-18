@@ -551,16 +551,17 @@ impl Host {
     /// Dispatch one step at a time per build, saying why, until a probe passes.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn fall_back(&self, why: &str) {
-        self.fall_back_for(why, None)
+        self.fall_back_for(why, None);
     }
 
     /// As [`Self::fall_back`], only while step `id` still holds its permit: a census
     /// loss reported after its step was released must not undo a later probe.
+    /// True when the pool entered serial mode, which reports the new mode.
     #[cfg(any(target_os = "macos", test))]
-    fn fall_back_for(&self, why: &str, id: Option<u64>) {
+    fn fall_back_for(&self, why: &str, id: Option<u64>) -> bool {
         let mut state = self.state.lock().unwrap();
         if id.is_some_and(|id| !state.running.contains_key(&id)) {
-            return;
+            return false;
         }
         let entered = {
             let mut serial = self.serial.lock().unwrap();
@@ -604,6 +605,7 @@ impl Host {
             drop(state);
             self.report_mode();
         }
+        entered
     }
 
     pub(crate) fn cleanup_pending(&self) -> Option<String> {
@@ -1295,10 +1297,12 @@ impl SliceRegistration {
         if let Some(host) = self.host.upgrade() {
             let why = format!("census abort: {reason}");
             self.pause(reason);
-            host.fall_back_for(&why, Some(self.id));
             // Off the watchdog and outside the locks: the abort count changed
-            // even when the pool was already serial.
-            host.report_mode();
+            // even when the pool was already serial. Entering serial mode
+            // already reported it, once.
+            if !host.fall_back_for(&why, Some(self.id)) {
+                host.report_mode();
+            }
         }
         self.census.queued.store(false, Ordering::SeqCst);
     }
@@ -2224,12 +2228,12 @@ mod tests {
         );
         a.registration().census_lost(&Default::default());
         host.flush_usage();
-        let first = reports.load(Ordering::SeqCst);
-        assert!(first >= 1);
+        // Once each: entering serial mode reports the first loss itself.
+        assert_eq!(reports.load(Ordering::SeqCst), 1);
         assert!(host.mode().ends_with("; 1 census abort since start)"));
         b.registration().census_lost(&Default::default());
         host.flush_usage();
-        assert!(reports.load(Ordering::SeqCst) > first);
+        assert_eq!(reports.load(Ordering::SeqCst), 2);
         assert!(host.mode().ends_with("; 2 census aborts since start)"));
         drop((a, b));
     }
