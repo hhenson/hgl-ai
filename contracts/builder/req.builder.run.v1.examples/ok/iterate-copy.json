@@ -23,7 +23,7 @@
       "clippy"
     ],
     "keep_going": true,
-    "notify": "seat-a",
+    "notify": "seat-d",
     "purpose": "iterate",
     "unit": "demo",
     "test": {

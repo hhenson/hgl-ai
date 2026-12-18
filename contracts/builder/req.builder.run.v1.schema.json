@@ -160,16 +160,16 @@
     {
       "properties": {"purpose": {"const": "iterate"}},
       "oneOf": [
-        {"properties": {"tree": {"type": "null"}}, "required": ["head"]},
-        {"properties": {"worktree": {"const": true}}, "required": ["worktree"]}
+        {"properties": {"tree": {"type": "null"}, "worktree": {"const": false}}, "required": ["head"]},
+        {"properties": {"worktree": {"const": true}, "head": {"type": "null"}}, "required": ["worktree"]}
       ]
     },
     {
       "properties": {"purpose": {"const": "custom"}},
       "required": ["for"],
       "oneOf": [
-        {"properties": {"tree": {"type": "null"}}, "required": ["head"]},
-        {"properties": {"worktree": {"const": true}}, "required": ["worktree"]}
+        {"properties": {"tree": {"type": "null"}, "worktree": {"const": false}}, "required": ["head"]},
+        {"properties": {"worktree": {"const": true}, "head": {"type": "null"}}, "required": ["worktree"]}
       ]
     }
   ]

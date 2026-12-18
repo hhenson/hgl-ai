@@ -7,7 +7,8 @@
     "sender": "builder",
     "about": {
       "repo": "hgl-ai",
-      "issue": 2406
+      "issue": 2406,
+      "ask": "01JFH000000000000000000016"
     }
   },
   "body": {
@@ -23,27 +24,14 @@
       {
         "name": "test",
         "status": "pass",
-        "exit": 101,
+        "exit": 0,
         "wall_ms": 81000,
         "cpu_ms": 302000,
         "peak_bytes": 3650000000,
         "cap_bytes": 34359738368
       }
     ],
-    "errors": [
-      {
-        "step": "test",
-        "file": "src/lib.rs",
-        "line": 10,
-        "col": 5,
-        "code": "E0308",
-        "message": "mismatched types",
-        "count": 1,
-        "start": 1234,
-        "end": 2345
-      }
-    ],
-    "errors_total": 1,
+    "errors_total": 0,
     "warnings_total": 4,
     "warnings": {
       "unused_variables": 3,
