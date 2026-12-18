@@ -466,8 +466,12 @@ impl Host {
             1 => "; 1 census abort since start".into(),
             n => format!("; {n} census aborts since start"),
         };
+        // Each reason keeps its first line and a bound, so the probe status, the
+        // abort count and the closing parenthesis always show.
+        let brief =
+            |s: &str| hgl_ai_proto::redact::single_line(s.lines().next().unwrap_or(""), 200);
         let serial = self.serial.lock().unwrap().clone();
-        let mode = match serial {
+        match serial {
             None if self.profiles => format!("distinct step trees verified{aborted}"),
             None => "serial steps (cannot distinguish process trees)".into(),
             Some(why) => {
@@ -476,13 +480,14 @@ impl Host {
                     (false, _) => String::new(),
                     (true, None) => "; probing again".into(),
                     (true, Some(e)) => {
+                        let e = brief(&e);
                         format!("; probe failed again: {e}; next in {wait} heartbeats")
                     }
                 };
+                let why = brief(&why);
                 format!("serial steps (cannot distinguish process trees: {why}{next}{aborted})")
             }
-        };
-        hgl_ai_proto::redact::single_line(&mode, 600)
+        }
     }
 
     fn report_mode(&self) {
@@ -544,7 +549,17 @@ impl Host {
     /// Dispatch one step at a time per build, saying why, until a probe passes.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn fall_back(&self, why: &str) {
+        self.fall_back_for(why, None)
+    }
+
+    /// As [`Self::fall_back`], only while step `id` still holds its permit: a census
+    /// loss reported after its step was released must not undo a later probe.
+    #[cfg(any(target_os = "macos", test))]
+    fn fall_back_for(&self, why: &str, id: Option<u64>) {
         let mut state = self.state.lock().unwrap();
+        if id.is_some_and(|id| !state.running.contains_key(&id)) {
+            return;
+        }
         let entered = {
             let mut serial = self.serial.lock().unwrap();
             serial.is_none() && {
@@ -1269,7 +1284,7 @@ impl SliceRegistration {
         if let Some(host) = self.host.upgrade() {
             let why = format!("census abort: {reason}");
             self.pause(reason);
-            host.fall_back(&why);
+            host.fall_back_for(&why, Some(self.id));
         }
         self.census.queued.store(false, Ordering::SeqCst);
     }
@@ -1420,7 +1435,6 @@ impl Drop for Permit {
             // The worker may still be queued, or unavailable. The leader
             // has been reaped, so it is safe to wait for the transition.
             self.host.fall_back("census abort");
-            self.host.census_holds.fetch_sub(1, Ordering::SeqCst);
         }
         let mut state = self.host.state.lock().unwrap();
         #[cfg(target_os = "macos")]
@@ -1430,6 +1444,12 @@ impl Drop for Permit {
             state.draining = !cleanup.is_empty();
         }
         state.release(self.id, &self.host);
+        // Released and unheld in one section under the state lock, so a probe never
+        // sees the hold gone while a late census loss can still find the step.
+        #[cfg(target_os = "macos")]
+        if self.census.lost.load(Ordering::SeqCst) {
+            self.host.census_holds.fetch_sub(1, Ordering::SeqCst);
+        }
         if let Some(ledger) = &self.host.ledger {
             // A release that is not written leaves the file saying more than this pool
             // holds (or nothing a reader can parse): the other pools admit less, never
@@ -2076,6 +2096,14 @@ mod tests {
             host.mode(),
             "serial steps (cannot distinguish process trees: startup probe failed: x; probing again)"
         );
+        // A long, multi-line reason keeps the probe status and closing parenthesis.
+        let long = Host::new(80 << 30, 12, false);
+        long.fall_back(&format!(
+            "startup probe failed: {}\nsupervisor pid=1",
+            "y".repeat(900)
+        ));
+        let mode = long.mode();
+        assert!(mode.len() < 300 && mode.ends_with("…)") && !mode.contains("pid=1"));
         let old = host.build();
         assert_eq!(old.width(), 1);
         // A drain left by a lost census holds the probe off.
@@ -2155,6 +2183,25 @@ mod tests {
             }
             assert!(b.take(1, false).is_none());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_census_loss_reported_after_release_does_not_undo_a_probe() {
+        let mut host = Host::new(100, 4, false);
+        let pool = Arc::get_mut(&mut host).unwrap();
+        pool.profiles = true;
+        pool.probe = Some(Box::new(|| Ok(())));
+        let permit = host.build().client(|| {}).take(1, false).unwrap();
+        let registration = permit.registration();
+        // The watchdog marks the loss; its report is still queued for the worker.
+        registration.census.lost.store(true, Ordering::SeqCst);
+        host.census_holds.fetch_add(1, Ordering::SeqCst);
+        drop(permit);
+        assert_eq!(host.census_holds.load(Ordering::SeqCst), 0);
+        assert!(host.reprobe().unwrap().is_ok());
+        registration.publish_loss("late".into());
+        assert_eq!(host.mode(), "distinct step trees verified");
     }
 
     #[cfg(target_os = "macos")]

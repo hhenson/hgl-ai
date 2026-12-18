@@ -285,14 +285,18 @@ impl Lane {
         }
     }
 
+    /// Reports run one at a time, each reading the mode under the lock, so the
+    /// last report is never older than the last change.
     #[cfg(target_os = "macos")]
     pub fn report_step_mode(&self, report: impl Fn(&str) + Send + Sync + 'static) {
+        let report = Arc::new(Mutex::new(report));
         // Installed at startup before any build can reach the watchdog.
-        report(&self.step_mode());
+        (report.lock().unwrap_or_else(|e| e.into_inner()))(&self.step_mode());
         if let Some(pool) = &self.step_pool {
             let weak = Arc::downgrade(pool);
             let _ = pool.on_mode.set(Arc::new(move || {
                 if let Some(pool) = weak.upgrade() {
+                    let report = report.lock().unwrap_or_else(|e| e.into_inner());
                     report(&pool.mode())
                 }
             }));
@@ -553,7 +557,9 @@ impl Lane {
         if let Some(reason) = pool.cleanup_pending() {
             return Some(reason);
         }
-        if !pool.profiling() {
+        // A serial pool can pass its probe while an accepted build has not yet
+        // latched serial: wait for the outgoing daemon whenever it can profile.
+        if !pool.profiles {
             return None;
         }
         // The cached outgoing count can be empty after a failed first scan.
@@ -4577,9 +4583,18 @@ time = "2m"
         lane.step_pool = Some(pool.clone());
         assert!(lane.step_pause().is_none());
         lane.step_pool = None;
-        Arc::get_mut(&mut pool).unwrap().profiles = true;
+        let host = Arc::get_mut(&mut pool).unwrap();
+        host.profiles = true;
+        host.probe = Some(Box::new(|| Ok(())));
+        // A pool that can profile waits for the outgoing daemon even while serial:
+        // its probe may pass before an accepted build latches serial.
+        pool.fall_back("startup probe failed: test");
         lane.step_pool = Some(pool);
         assert!(lane.outgoing().is_none());
+        assert!(lane.step_pause().unwrap().contains("outgoing PID"));
+        let pool = lane.step_pool.as_mut().unwrap();
+        assert!(pool.reprobe().unwrap().is_ok());
+        Arc::get_mut(pool).unwrap().probe = None;
         assert!(lane.step_pause().unwrap().contains("outgoing PID"));
         drop(held);
         assert!(lane.step_pause().is_none());
