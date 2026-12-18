@@ -333,7 +333,8 @@ pub struct Up {
 }
 
 /// The boot of this host, as v2's `boot_probe` (`crates/build/src/exec/ssh.rs`) reads
-/// it: `/proc/stat` btime, or macOS `kern.boottime` sec, in seconds since the epoch.
+/// it: `/proc/stat` btime, macOS `kern.boottime` sec or Windows `LastBootUpTime`, in
+/// seconds since the epoch.
 /// Read once, as a service starts; `unknown` where neither is.
 pub fn boot() -> String {
     host_boot().map_or_else(|| "unknown".to_owned(), |s| s.to_string())
@@ -367,7 +368,22 @@ fn host_boot() -> Option<i64> {
     (rc == 0).then_some(tv.tv_sec)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// v2's PowerShell probe: `LastBootUpTime` in seconds since the epoch.
+#[cfg(windows)]
+fn host_boot() -> Option<i64> {
+    let script = "$os = Get-CimInstance -ClassName Win32_OperatingSystem -Property \
+        LastBootUpTime -OperationTimeoutSec 4 -ErrorAction Stop; \
+        ([DateTimeOffset]$os.LastBootUpTime).ToUnixTimeSeconds()";
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    out.status.success().then(|| text.trim().parse().ok())?
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn host_boot() -> Option<i64> {
     None
 }
