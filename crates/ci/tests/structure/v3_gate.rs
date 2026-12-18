@@ -1,6 +1,6 @@
 //! `ci/v3-gate.sh` (hgl-ai#2382) in fixture repositories. A stub `cargo` records
-//! where and what the script runs, so no fixture unit is compiled; the gate's
-//! file checks run the real `hgl-ai-ci`. They run with `structure`: the gate
+//! where and what the script runs, so no fixture unit is compiled. The script's
+//! own checks need only the tools linked here. They run with `structure`: the gate
 //! holds the layout rule of v3, and its own steps are not read by the test audit.
 
 use std::{
@@ -66,7 +66,7 @@ impl Gate {
         // Only what the script and git need, so a missing stub is a missing tool.
         let tools = gate.bin.path().join("tools");
         fs::create_dir_all(&tools).unwrap();
-        for tool in ["sh", "git", "grep", "sed", "sort"] {
+        for tool in ["sh", "git", "grep", "sed", "sort", "awk", "find"] {
             let found = Command::new("sh")
                 .args(["-c", &format!("command -v {tool}")])
                 .output()
@@ -123,7 +123,6 @@ impl Gate {
             .env("HOME", self.bin.path())
             .env("ROOT", &self.root)
             .env("LOG", self.bin.path().join("log"))
-            .env("HGL_AI_CI", env!("CARGO_BIN_EXE_hgl-ai-ci"))
             .output()
             .unwrap()
     }
@@ -239,6 +238,32 @@ fn a_lock_entry_outside_the_root_lock_fails() {
         &["units/tree/Cargo.lock: anyhow 1.0.0", "FAIL lock files"],
     );
     assert!(!stderr.contains("serde"), "{stderr}");
+    // The name, the version and the source must all match; a path package has none.
+    let git = "git+https://example.invalid/serde?rev=1#1";
+    let entry = |extra: &str| format!("{}\n[[package]]\nname = \"serde\"\n{extra}", lock(&[]));
+    for (text, said) in [
+        (lock(&[("serde", "1.0.1")]), "serde 1.0.1 ("),
+        (
+            entry(&format!("version = \"1.0.0\"\nsource = \"{git}\"\n")),
+            "serde 1.0.0 (git+",
+        ),
+        (
+            entry("source = \"x\"\n"),
+            "a package without a name or version",
+        ),
+    ] {
+        let gate = Gate::new();
+        gate.change(&[("units/tree/Cargo.lock", &text)]);
+        assert_output(gate.run(&[]), 1, &[said, "FAIL lock files"]);
+    }
+    let gate = Gate::new();
+    let path =
+        lock(&[("serde", "1.0.0")]) + "\n[[package]]\nname = \"tree\"\nversion = \"0.1.0\"\n";
+    gate.change(&[("units/tree/Cargo.lock", &path)]);
+    assert_output(gate.run(&[]), 0, &["lock files: units/tree/Cargo.lock"]);
+    gate.repo.git(&["rm", "-q", "units/cap/Cargo.lock"]);
+    gate.repo.commit();
+    assert_output(gate.run(&["cap"]), 1, &["units/cap/Cargo.lock: missing"]);
 }
 
 #[test]
@@ -258,12 +283,28 @@ fn each_contract_needs_an_ok_and_a_bad_example() {
         ],
     );
     gate.change(&[(&format!("{id}.examples/bad/one.json"), "[]")]);
-    assert_output(
-        gate.run(&[]),
-        0,
-        &["gates: contracts", "v3 contracts: pass"],
-    );
+    assert_output(gate.run(&[]), 0, &["gates: contracts", "v3-gate: pass"]);
     assert_eq!(gate.log(), "");
+    // Each file is JSON; a fault names the file and where it is.
+    let bad = format!("{id}.examples/bad/one.json");
+    for (text, said) in [
+        ("{\"a\": 1,}", "a key that is not a string at byte 9"),
+        ("{\"a\": tru}", "an unexpected character at byte 7"),
+        ("[1 2]", "no comma or ] at byte 4"),
+        ("{} x", "text after the value"),
+        ("", "no value"),
+    ] {
+        gate.repo.write(&bad, text);
+        let said = format!("{bad}: not JSON: {said}");
+        assert_output(gate.run(&["contracts"]), 1, &[&said, "FAIL contracts"]);
+    }
+    gate.repo.write(&bad, "[]");
+    // An example only in a nested directory is not one of the contract's examples.
+    gate.repo
+        .write(&format!("{id}.examples/ok/more/two.json"), "{}");
+    fs::remove_file(gate.root.join(format!("{id}.examples/ok/one.json"))).unwrap();
+    assert_output(gate.run(&["contracts"]), 1, &["no ok example"]);
+    gate.repo.write(&format!("{id}.examples/ok/one.json"), "{}");
     // Once the kit has its contract test, the gate runs that instead.
     gate.repo.write("kit/tests/contracts.rs", "");
     assert_output(gate.run(&["contracts"]), 0, &["v3-gate: pass"]);
@@ -359,4 +400,25 @@ fn the_checks_unit_takes_over_the_change_and_lock_rules() {
     );
     gate.stub("cargo", "case \"$*\" in *' change '*) exit 1;; esac");
     assert_output(gate.run(&[]), 1, &["FAIL units/checks: change"]);
+}
+
+/// The script finds its base as the `structure` step does: its merge-base lines are
+/// that step's, word for word (hgl-ai#2382, "Source in v2").
+#[test]
+fn the_gate_takes_its_base_as_the_structure_step_does() {
+    let recipe = repo_file("recipes/hgl-ai.toml");
+    let step = recipe.split("name = \"structure\"").nth(1).unwrap();
+    let script = repo_file("ci/v3-gate.sh");
+    let lines: Vec<_> = script.lines().map(str::trim).collect();
+    let base: Vec<_> = step
+        .lines()
+        .map(str::trim)
+        .skip_while(|l| !l.starts_with("if [ -n \"${HGL_AI_STRUCTURE_BASE:-}\" ]"))
+        .take(5)
+        .collect();
+    assert_eq!(base.last(), Some(&"fi"), "{base:?}");
+    assert!(
+        lines.windows(base.len()).any(|w| w == base.as_slice()),
+        "ci/v3-gate.sh lacks the structure step's base lines: {base:?}"
+    );
 }

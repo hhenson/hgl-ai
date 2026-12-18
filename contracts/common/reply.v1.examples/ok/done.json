@@ -7,7 +7,7 @@
     "sender": "lander"
   },
   "body": {
-    "request": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
-    "outcome": "done"
+    "id": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
+    "state": "done"
   }
 }

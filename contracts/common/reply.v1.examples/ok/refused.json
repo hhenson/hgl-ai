@@ -7,8 +7,8 @@
     "sender": "rules"
   },
   "body": {
-    "request": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
-    "outcome": "refused",
+    "id": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
+    "state": "refused",
     "reason": "late: received after its until"
   }
 }

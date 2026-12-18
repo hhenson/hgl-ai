@@ -1,9 +1,21 @@
 {
   "unit": "bridge",
   "identity": "bridge",
-  "publishes": [
-    "evt.roles.>",
-    "note.>"
+  "access": [
+    {
+      "target": {
+        "kind": "subjects",
+        "subject": "evt.roles.>"
+      },
+      "access": "w"
+    },
+    {
+      "target": {
+        "kind": "subjects",
+        "subject": "note.>"
+      },
+      "access": "w"
+    }
   ],
   "request": [
     {

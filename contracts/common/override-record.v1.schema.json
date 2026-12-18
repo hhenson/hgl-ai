@@ -14,12 +14,12 @@
     "request": {
       "description": "The override request's id.",
       "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,128}$"
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
     },
     "by": {
       "description": "Who asked: the request's sender.",
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
     },
     "way": {
       "description": "One of the ways that the unit's card lists, such as `skip`, `unskip` or `merge`.",
@@ -39,8 +39,7 @@
         "repo": {
           "description": "A way that acts on a change: the repository.",
           "type": "string",
-          "maxLength": 100,
-          "pattern": "^[A-Za-z0-9_-]([A-Za-z0-9._-]*[A-Za-z0-9_-])?$"
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
         },
         "pr": {
           "description": "A way that acts on a change: the pull request.",
@@ -111,7 +110,7 @@
     "aside": {
       "description": "`skip` and `unskip`: the id of the `doc.<unit>.aside.<id>` that keeps the message.",
       "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,128}$"
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
     }
   },
   "oneOf": [

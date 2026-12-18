@@ -3,7 +3,7 @@
   "checks": [
     {
       "name": "forge",
-      "ok": false,
+      "level": "fail",
       "detail": "the forge refused the token"
     }
   ]

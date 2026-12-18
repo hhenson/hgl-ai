@@ -51,14 +51,17 @@ v3 by review until `checks` counts them. v2's counts read `crates/` only.
 
 ## What the gate runs
 
-`sh ci/v3-gate.sh [--hub] [NAME]`. With no name it judges the change against its merge
-base, as the `structure` step does. A name is `contracts`, `kit` or a unit, and runs
+`sh ci/v3-gate.sh [--hub] [NAME]`. It builds nothing of v2: its own checks use git,
+awk and find, and cargo runs only in a v3 package's directory. With no name it judges
+the change against its merge base, with the `structure` step's lines. A name is `contracts`, `kit` or a unit, and runs
 that one target. `--hub` keeps to the listed units; without it they are left out. Each
 target that is left out is named, and so is the step that gates it.
 
 - **The change:** rule 1. The change that adds the script is exempt. A change to
   `ci/v3-*` gates every target.
-- **Lock files:** rule 3, for each package that the run gates.
+- **Lock files:** rule 3, for each package that the run gates. A lock is read as
+  v2's `cargo_gaps` reads one: each entry has a name and a version, and one with a
+  `source` must be in the root lock with that name, version and source.
 - **A unit:** in `units/<unit>/`, `cargo fmt --check`,
   `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` (the
   unit and contract tiers) and `cargo test --locked --features integration` (its own

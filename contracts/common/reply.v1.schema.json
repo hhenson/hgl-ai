@@ -1,24 +1,23 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "reply.v1: the body of a reply to a request, on the subject that the request's `reply` names; its kind is the request's with `reply.` for `req.`. It says accepted; done, for an override, which is answered once the unit acted; or refused, with the reason; or it carries the value asked for. A request is answered once, under its id.",
+  "description": "reply.v1: the body of a reply to a request, on the subject that the request's `reply` names; its kind is the request's with `reply.` for `req.`. It ports v2's `Outcome` (crates/install/src/host/agent.rs), kept by order id: `state` and `repeated` are v2's; `reason` and `value` are added. A request is answered once, under its id: accepted; done, for an override, which is answered once the unit acted; or refused, with the reason. A done reply may carry the value asked for.",
   "type": "object",
   "required": [
-    "request",
-    "outcome"
+    "id",
+    "state"
   ],
   "properties": {
-    "request": {
-      "description": "The request's id.",
+    "id": {
+      "description": "The request's id: its envelope `id`.",
       "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,128}$"
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
     },
-    "outcome": {
+    "state": {
       "type": "string",
       "enum": [
         "accepted",
         "done",
-        "refused",
-        "value"
+        "refused"
       ]
     },
     "reason": {
@@ -28,12 +27,16 @@
     },
     "value": {
       "description": "The value asked for, as the request's contract says."
+    },
+    "repeated": {
+      "description": "The request was asked again under the same id: this answers what was done the first time.",
+      "type": "boolean"
     }
   },
   "oneOf": [
     {
       "properties": {
-        "outcome": {
+        "state": {
           "enum": [
             "accepted",
             "done"
@@ -43,22 +46,12 @@
     },
     {
       "properties": {
-        "outcome": {
+        "state": {
           "const": "refused"
         }
       },
       "required": [
         "reason"
-      ]
-    },
-    {
-      "properties": {
-        "outcome": {
-          "const": "value"
-        }
-      },
-      "required": [
-        "value"
       ]
     }
   ]

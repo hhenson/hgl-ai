@@ -4,12 +4,14 @@
   "checks": [
     {
       "name": "hub",
-      "ok": true
+      "level": "ok",
+      "detail": "connected"
     },
     {
       "name": "disk",
-      "ok": true,
-      "detail": "41% used"
+      "level": "warn",
+      "detail": "81% used",
+      "fix": "remove old build trees"
     }
   ]
 }

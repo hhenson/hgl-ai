@@ -40,10 +40,15 @@ thing, which its file name says.
 
 JSON Schema 2020-12, in these words only: `type`, `properties`, `required`, `items`,
 `enum`, `const`, `pattern`, `minimum`, `maximum`, `minLength`, `maxLength`, `oneOf`,
-`$ref` (to a file under `contracts/`, by a path relative to the schema) and
-`description`, with `$schema` at the top. Never `additionalProperties:
+`$ref` (to a file under `contracts/`, by a path relative to the schema),
+`description`, and `additionalProperties` with a schema, for a map: v2's types have
+maps, and a map stays a map. `$schema` is at the top. Never `additionalProperties:
 false`: a reader ignores what it does not know. Require only what a reader cannot act
 without, so that a later fix is an addition.
+
+A contract's first version takes its fields from v2's type where there is one, and
+its `description` names that type, the fields added and the fields left out. A
+pattern is v2's check of that field.
 
 ## What a schema describes, and what an example is
 

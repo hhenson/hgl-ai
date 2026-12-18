@@ -16,7 +16,6 @@ mod structure;
 mod test_sleeps;
 mod test_time;
 mod timer_loops;
-mod v3;
 mod workspace;
 
 #[derive(Parser)]
@@ -60,19 +59,6 @@ enum Check {
         /// Omit individual kept names for pull request reports.
         #[arg(long)]
         summary: bool,
-    },
-    /// ci/v3-gate.sh: every contract parses and has an ok and a bad example.
-    V3Contracts {
-        #[arg(long)]
-        root: Option<PathBuf>,
-    },
-    /// ci/v3-gate.sh: each v3 lock file takes only the root lock's packages.
-    V3Locks {
-        #[arg(long)]
-        root: Option<PathBuf>,
-        /// Lock files, relative to the root.
-        #[arg(required = true)]
-        locks: Vec<String>,
     },
     /// Role image tooling (containers/).
     Image {
@@ -133,8 +119,6 @@ fn main() -> ExitCode {
             2,
             compare_tests::run(&before, &after, summary),
         ),
-        Check::V3Contracts { root: path } => ("v3-contracts: ", 2, v3::contracts(&root(path))),
-        Check::V3Locks { root: path, locks } => ("v3-locks: ", 2, v3::locks(&root(path), &locks)),
         Check::Image { command } => ("image: ", 1, image::run(&root(None), command)),
     };
     match result {

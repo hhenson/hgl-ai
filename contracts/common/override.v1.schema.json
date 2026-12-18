@@ -26,8 +26,7 @@
         "repo": {
           "description": "A way that acts on a change: the repository.",
           "type": "string",
-          "maxLength": 100,
-          "pattern": "^[A-Za-z0-9_-]([A-Za-z0-9._-]*[A-Za-z0-9_-])?$"
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
         },
         "pr": {
           "description": "A way that acts on a change: the pull request.",
