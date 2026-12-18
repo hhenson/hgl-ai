@@ -155,7 +155,7 @@ pub struct Service {
     hub: Arc<dyn Hub>,
     filters: Vec<String>,
     ways: Vec<String>,
-    boot: Option<String>,
+    boot: Option<crate::Time>,
     host: Option<String>,
     retry: chrono::Duration,
 }
@@ -187,8 +187,8 @@ impl Service {
     }
 
     /// The host's boot and name, in place of reading them.
-    pub fn boot(mut self, boot: &str, host: Option<&str>) -> Self {
-        self.boot = Some(boot.to_owned());
+    pub fn boot(mut self, boot: crate::Time, host: Option<&str>) -> Self {
+        self.boot = Some(boot);
         self.host = host.map(str::to_owned);
         self
     }
@@ -210,9 +210,13 @@ impl Service {
             true => futures::stream::pending().boxed(),
             false => self.hub.consume(&self.unit, &self.filters).await?,
         };
+        let boot = self
+            .boot
+            .or_else(way::boot)
+            .ok_or_else(|| HubError::Invalid("cannot read when this host last started".into()))?;
         let up = Up {
-            version: self.version.clone(),
-            boot: self.boot.clone().unwrap_or_else(way::boot),
+            running_version: self.version.clone(),
+            boot: utc_stamp(boot),
             host: self.host.clone(),
             running_commit: BUILD_COMMIT.map(str::to_owned),
             started_at: started_at().to_owned(),

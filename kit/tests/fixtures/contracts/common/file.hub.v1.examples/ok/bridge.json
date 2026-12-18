@@ -1,6 +1,7 @@
 {
   "unit": "bridge",
   "identity": "bridge",
+  "per_host": true,
   "access": [
     {
       "target": {

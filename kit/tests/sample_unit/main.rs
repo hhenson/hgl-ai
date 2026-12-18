@@ -72,15 +72,19 @@ async fn reads_its_settings_answers_health_and_publishes_up() {
         .unwrap();
     let up = up.decode().unwrap().body;
     assert_eq!(
-        (&up["version"], &up["boot"], up.get("host")),
-        (&json!(env!("CARGO_PKG_VERSION")), &json!("test-boot"), None)
+        (&up["running_version"], &up["boot"], up.get("host")),
+        (
+            &json!(env!("CARGO_PKG_VERSION")),
+            &json!("20261218T080012Z"),
+            None
+        )
     );
     assert_eq!(up["pid"], std::process::id());
     assert_eq!(up["started_at"], hgl_ai_kit::service::started_at());
     let health = ask_health(&mut player, &mut running).await;
     assert_eq!(
         (&health["unit"], &health["version"]),
-        (&json!("sample"), &up["version"])
+        (&json!("sample"), &up["running_version"])
     );
     assert_eq!(
         health["checks"][1],

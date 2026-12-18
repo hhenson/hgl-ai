@@ -44,7 +44,7 @@ async fn a_unit_that_breaks_its_contracts_is_found() {
         unit_toml("name = \"careless\"\nconsumes = [\"evt.feed.say.v1\", \"evt.nothing.v1\"]\n");
     let report = contract::service(&contracts(), &toml, |hub| {
         Service::new("careless", "v1", hub)
-            .boot("b", None)
+            .boot(chrono::DateTime::UNIX_EPOCH, None)
             .consume(&["evt.feed.>"])
             .start(Careless)
     })
@@ -67,7 +67,7 @@ async fn a_unit_that_reads_none_of_what_it_consumes_is_found() {
     let toml = unit_toml("name = \"deaf\"\nconsumes = [\"evt.feed.say.v1\"]\n");
     let report = contract::service(&contracts(), &toml, |hub| {
         Service::new("deaf", "v1", hub)
-            .boot("b", None)
+            .boot(chrono::DateTime::UNIX_EPOCH, None)
             .start(Careless)
     })
     .await;

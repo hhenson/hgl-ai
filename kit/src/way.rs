@@ -8,6 +8,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
+use crate::Time;
 use crate::hub::{Message, Place};
 
 /// The two ways that every service has.
@@ -321,7 +322,8 @@ pub fn health(unit: &str, version: &str, checks: &[Check]) -> Value {
 /// `up.v1`: v2's `BridgeInstance` with the host's boot and name.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Up {
-    pub version: String,
+    pub running_version: String,
+    /// When the host last started, as a compact stamp.
     pub boot: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -334,10 +336,9 @@ pub struct Up {
 
 /// The boot of this host, as v2's `boot_probe` (`crates/build/src/exec/ssh.rs`) reads
 /// it: `/proc/stat` btime, macOS `kern.boottime` sec or Windows `LastBootUpTime`, in
-/// seconds since the epoch.
-/// Read once, as a service starts; `unknown` where neither is.
-pub fn boot() -> String {
-    host_boot().map_or_else(|| "unknown".to_owned(), |s| s.to_string())
+/// seconds since the epoch. Read once, as a service starts.
+pub fn boot() -> Option<Time> {
+    Time::from_timestamp(host_boot()?, 0)
 }
 
 #[cfg(target_os = "linux")]
@@ -469,11 +470,9 @@ mod tests {
     }
 
     #[test]
-    fn the_boot_is_seconds() {
-        let boot = boot();
-        assert!(
-            boot == "unknown" || boot.parse::<i64>().is_ok_and(|s| s > 0),
-            "{boot}"
-        );
+    fn the_boot_is_read_on_the_gated_platforms() {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(boot().is_some_and(|t| t.timestamp() > 0));
+        }
     }
 }

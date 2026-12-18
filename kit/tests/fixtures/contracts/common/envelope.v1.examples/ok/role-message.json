@@ -1,9 +1,9 @@
 {
-  "id": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
+  "id": "01JFKC00000000000000000004",
   "kind": "evt.roles.receipt",
   "v": 1,
   "time": "20261218T163356Z",
-  "sender": "bridge-host-a",
+  "sender": "bridge.host-a",
   "seat": "w3",
   "role": "reviewer",
   "about": {

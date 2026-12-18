@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "reply.v1: the body of a reply to a request, on the subject that the request's `reply` names; its kind is the request's with `reply.` for `req.`. It ports v2's `Outcome` (crates/install/src/host/agent.rs), kept by order id: `state` and `repeated` are v2's; `reason` and `value` are added. A request is answered once, under its id: accepted; done, for an override, which is answered once the unit acted; or refused, with the reason. A done reply may carry the value asked for.",
+  "description": "reply.v1: the body of a reply to a request, on the subject that the request's `reply` names; its kind is the request's with `reply.` for `req.`. It ports v2's `Outcome` (crates/install/src/host/agent.rs), kept by order id: `state` and `repeated` are v2's; `reason` and `value` are added. v2's `state` is also a host order's progress text; a reply answers once, so its `state` is the answer, and progress stays in the contract of the unit that keeps it. A request is answered once, under its id: accepted; done, for an override, which is answered once the unit acted; or refused, with the reason. A done reply may carry the value asked for.",
   "type": "object",
   "required": [
     "id",
