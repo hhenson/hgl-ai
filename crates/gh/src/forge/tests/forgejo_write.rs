@@ -92,6 +92,12 @@ struct State {
     on_pull_read: Option<(usize, StateHook)>,
     /// Reads of the pull request fail (HTTP 500).
     pull_fails: bool,
+    /// The new-side line Forgejo keeps a posted reply at, if not the one asked (hgl-ai#1017).
+    reply_line: Option<u64>,
+    /// The account read fails (HTTP 500).
+    user_fails: bool,
+    /// The login the account read answers.
+    account: &'static str,
 }
 
 /// A stateful Forgejo for pull request #7 of `org-alpha/alpha`.
@@ -135,6 +141,9 @@ impl Fake {
                 pull_reads: 0,
                 on_pull_read: None,
                 pull_fails: false,
+                reply_line: None,
+                user_fails: false,
+                account: "bridge-host",
             }),
         })
     }
@@ -264,7 +273,8 @@ impl Fake {
             ),
             p if p == format!("{R}/issues/7/comments") => Self::page(s.issue_comments.clone()),
             p if p == format!("{R}/issues") => Self::page(s.issues.clone()),
-            "user" => Self::json(200, json!({"login": "bridge-host"})),
+            "user" if s.user_fails => Self::json(500, json!({})),
+            "user" => Self::json(200, json!({"login": s.account})),
             // The open list of `open_pull_evidence` (#832 PR 2): #7 alone, from this repository.
             p if p == format!("{R}/pulls") => Self::page(vec![json!({
                 "number": 7, "state": "open", "draft": false, "html_url": "",
@@ -310,7 +320,10 @@ impl Fake {
                     let id = Self::id(&mut s);
                     made.push(json!({
                         "id": id, "path": c["path"],
-                        "position": c.get("new_position").cloned().unwrap_or(json!(0)),
+                        "position": s.reply_line.map_or_else(
+                            || c.get("new_position").cloned().unwrap_or(json!(0)),
+                            |line| json!(line),
+                        ),
                         "original_position": c.get("old_position").cloned().unwrap_or(json!(0)),
                         "body": c["body"], "user": {"login": "bridge-host"},
                         "created_at": "2026-12-03T11:00:00Z",
@@ -318,7 +331,7 @@ impl Fake {
                         "commit_id": s.head,
                     }));
                 }
-                let head = s.head.clone();
+                let head = s.review_elsewhere.clone().unwrap_or_else(|| s.head.clone());
                 s.reviews.push((review, head, made));
                 match s.review_answer {
                     Answer::Lost => Err(Error::Response {
@@ -1148,12 +1161,30 @@ async fn thread_resolve_edit_before_settlement_reports_the_acknowledged_change()
     let forge = fx.forge(None).with_existing_findings(&store);
     assert!(!forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
     assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+    // hgl-ai#1017: the changed text is not the claim's reply, so it is never taken as the
+    // provider's own; the claim holds until its time to live, then a fresh disposition posts.
+    assert_eq!(
+        fx.resolve_outcome(&store, &request).await,
+        ResolveOutcome::FindingChanged {
+            during: "pending reply claim".into(),
+            reply_acknowledged: false,
+        }
+    );
+    fx.advance(findings::CLAIM_TTL + 1);
     assert_eq!(
         fx.resolve_outcome(&store, &request).await,
         ResolveOutcome::Resolved
     );
     assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 2);
     assert!(forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    let edited = fx.fake.state.lock().unwrap().reviews[1].2[0]["id"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        !record.replies.contains(&edited),
+        "the changed text is not the provider's"
+    );
 }
 
 #[tokio::test]
@@ -1308,6 +1339,8 @@ async fn thread_resolve_pending_claim_is_a_typed_json_conflict() {
         head: HEAD.into(),
         reply: findings::reply_digest("another disposition"),
         at: fx.now(),
+        login: None,
+        text: None,
     });
     let claim = findings::replace(&store, &key(t), &record, rev)
         .await
@@ -2591,6 +2624,8 @@ async fn a_different_reply_waits_for_one_whose_outcome_is_unknown() {
         head: HEAD.into(),
         reply: findings::reply_digest("an earlier reply"),
         at: fx.now(),
+        login: None,
+        text: None,
     });
     store
         .entries
@@ -3008,6 +3043,8 @@ async fn a_live_claim_is_never_taken_over_and_an_abandoned_one_is_recovered() {
         head: HEAD.into(),
         reply: findings::reply_digest("fixed"),
         at: fx.now(),
+        login: None,
+        text: None,
     });
     store
         .entries
@@ -3566,4 +3603,955 @@ async fn a_retry_of_a_resolved_read_after_a_new_question_is_refused() {
         "B stays open"
     );
     assert!(fx.fake.writes().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// hgl-ai#1017: a reply Forgejo keeps at another line than its starter's
+// ---------------------------------------------------------------------------------------
+
+/// The starter's line and the line Forgejo kept the disposition at on #2294.
+const STARTER_LINE: u64 = 1307;
+const MOVED_LINE: u64 = 1139;
+const CAP: &str = "crates/gh/src/routing/cap.rs";
+
+impl Fx {
+    /// A fleet finding at [`STARTER_LINE`] whose replies Forgejo keeps at [`MOVED_LINE`].
+    fn moving_thread(&self) -> u64 {
+        self.fake.set(|s| s.reply_line = Some(MOVED_LINE));
+        self.fake.thread(
+            "bridge-host",
+            "[codex] (w5, gpt) P1: fix",
+            CAP,
+            STARTER_LINE,
+        )
+    }
+
+    /// The new-side line of every code comment, by ID.
+    fn lines(&self) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        self.fake.set(|s| {
+            for (_, _, comments) in &s.reviews {
+                for c in comments {
+                    out.push((c["id"].as_u64().unwrap(), c["position"].as_u64().unwrap()));
+                }
+            }
+        });
+        out
+    }
+
+    async fn resolve_as_controller(&self, store: &Memory, request: &Request) -> ResolveOutcome {
+        let forge = self.forge(None).with_existing_findings(store);
+        let s = settings();
+        let controller = Asker::Seat(s.controller.clone());
+        thread_resolve::outcome(
+            thread_resolve::resolve(&forge, &s, "alpha", &controller, request, &none()).await,
+        )
+        .unwrap()
+    }
+}
+
+/// The controller's disposition, kept at line 1139 for a starter at 1307, is the starter's:
+/// one thread, resolved, with the reply settled as the provider's own. An unrelated thread
+/// already at line 1139 keeps its own comments and stays open.
+#[tokio::test]
+async fn a_reply_kept_at_another_line_joins_its_starters_thread() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let other = fx
+        .fake
+        .thread("owner-login", "Unrelated question", CAP, MOVED_LINE);
+    let t = fx.moving_thread();
+    assert_eq!(
+        fx.resolve_as_controller(&store, &fx.request(t, HEAD)).await,
+        ResolveOutcome::Resolved
+    );
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    let reply = record.replies[0];
+    assert!(
+        fx.lines().contains(&(reply, MOVED_LINE)),
+        "{:?}",
+        fx.lines()
+    );
+    assert!(record.pending.is_none());
+    assert_eq!(record.publication.unwrap().disposition.unwrap().id, reply);
+    let threads = fx
+        .forge(None)
+        .with_existing_findings(&store)
+        .review_threads("alpha", 7)
+        .await
+        .unwrap();
+    let state: Vec<_> = threads.iter().map(|t| (t.id.clone(), t.resolved)).collect();
+    assert_eq!(state, vec![(tid(other), false), (tid(t), true)]);
+}
+
+/// #2294's state: the reply was posted at line 1139 and its answer lost, so the claim was
+/// never settled. A retry of the same request finds the reply by its claim's marker across
+/// the moved line, posts nothing and resolves; a further retry writes nothing.
+#[tokio::test]
+async fn a_retry_finds_the_moved_reply_and_never_posts_again() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.moving_thread();
+    let request = fx.request(t, HEAD);
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    assert_eq!(
+        fx.resolve_as_controller(&store, &request).await,
+        ResolveOutcome::Indeterminate {
+            reply_acknowledged: false
+        }
+    );
+    let (claimed, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert!(claimed.pending.is_some() && claimed.replies.is_empty());
+    let forge = fx.forge(None).with_existing_findings(&store);
+    let threads = forge.review_threads("alpha", 7).await.unwrap();
+    assert_eq!(threads.len(), 1, "the moved reply is the starter's");
+    assert_eq!(
+        (threads[0].id.clone(), threads[0].resolved),
+        (tid(t), false)
+    );
+    fx.fake.set(|s| s.review_answer = Answer::Ok);
+    assert_eq!(
+        fx.resolve_as_controller(&store, &request).await,
+        ResolveOutcome::Resolved
+    );
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert!(record.pending.is_none());
+    assert_eq!(record.replies.len(), 1);
+    assert_eq!(
+        record.resolved.as_ref().map(|r| r.head.as_str()),
+        Some(HEAD)
+    );
+    let writes = fx.fake.writes().len();
+    assert_eq!(
+        fx.resolve_as_controller(&store, &request).await,
+        ResolveOutcome::AlreadyResolved
+    );
+    assert_eq!(fx.fake.writes().len(), writes);
+    assert!(forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+}
+
+/// A question after the moved disposition reopens the starter's thread with the question's
+/// author as its opener: at the reply's line (Forgejo's own reply to that conversation) or
+/// at the starter's.
+#[tokio::test]
+async fn a_question_after_the_moved_disposition_reopens_the_thread() {
+    for line in [MOVED_LINE, STARTER_LINE] {
+        let fx = Fx::new();
+        let store = Memory::default();
+        let t = fx.moving_thread();
+        assert_eq!(
+            fx.resolve_as_controller(&store, &fx.request(t, HEAD)).await,
+            ResolveOutcome::Resolved
+        );
+        let forge = fx.forge(None).with_existing_findings(&store);
+        let resolved = forge.review_threads("alpha", 7).await.unwrap();
+        fx.fake
+            .thread("owner-login", "This still panics.", CAP, line);
+        let threads = forge.review_threads("alpha", 7).await.unwrap();
+        assert_eq!(threads.len(), 1, "line {line}");
+        let thread = &threads[0];
+        assert_eq!(thread.id, tid(t));
+        assert!(!thread.resolved, "line {line}");
+        assert_ne!(thread.seen, resolved[0].seen, "a later read");
+        let first = thread.first_comment.as_ref().unwrap();
+        assert_eq!(first.author.as_deref(), Some("owner-login"));
+        assert_eq!(first.body, "This still panics.");
+        // The read before the question cannot close it.
+        let err = forge
+            .resolve_review_thread_as_read(
+                "alpha",
+                7,
+                HEAD,
+                &resolved[0].id,
+                resolved[0].seen.as_deref(),
+                &none(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::FindingChanged("conversation check")));
+    }
+}
+
+/// A retry at a stale head writes nothing, even with the moved reply's claim on the record;
+/// a head that moves after the post is reported as after the write. One resolve at the head
+/// the forge has then posts that head's disposition once and resolves the starter.
+#[tokio::test]
+async fn a_moved_reply_keeps_exact_head_validation() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.moving_thread();
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    let stale = fx.request(t, HEAD);
+    fx.resolve_as_controller(&store, &stale).await;
+    fx.fake.set(|s| {
+        s.review_answer = Answer::Ok;
+        s.head = OTHER_HEAD.into();
+    });
+    let before = findings::read(&store, &key(t)).await.unwrap();
+    let writes = fx.fake.writes().len();
+    assert_eq!(
+        fx.resolve_as_controller(&store, &stale).await,
+        ResolveOutcome::StaleHead {
+            head: OTHER_HEAD.into()
+        }
+    );
+    assert_eq!(fx.fake.writes().len(), writes);
+    assert_eq!(findings::read(&store, &key(t)).await.unwrap(), before);
+
+    // Reply: head before (1), after the claim (2), after the post (3).
+    let reads = fx.fake.state.lock().unwrap().pull_reads;
+    fx.fake.set(|s| {
+        s.on_pull_read = Some((reads + 3, Box::new(|s: &mut State| s.head = HEAD.into())))
+    });
+    assert_eq!(
+        fx.resolve_as_controller(&store, &fx.request(t, OTHER_HEAD))
+            .await,
+        ResolveOutcome::HeadMovedAfterWrite {
+            operation: "reply_to_review_thread".into(),
+            head: HEAD.into(),
+        }
+    );
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 2);
+    let forge = fx.forge(None).with_existing_findings(&store);
+    assert!(!forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+
+    fx.fake.set(|s| s.head = OTHER_HEAD.into());
+    assert_eq!(
+        fx.resolve_as_controller(&store, &fx.request(t, OTHER_HEAD))
+            .await,
+        ResolveOutcome::Resolved
+    );
+    assert_eq!(
+        fx.fake.posts_to("pulls/7/reviews"),
+        2,
+        "the reply at this head is found"
+    );
+    let threads = forge.review_threads("alpha", 7).await.unwrap();
+    assert_eq!(threads.len(), 1);
+    assert!(threads[0].resolved);
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert_eq!(
+        record.replies.len(),
+        2,
+        "both replies are the provider's own"
+    );
+}
+
+/// The owner/controller/opener rule is unchanged for a thread whose reply moved: with the
+/// moved reply joined to the starter, another seat is refused with nothing written, and the
+/// opener's retry finds the reply.
+#[tokio::test]
+async fn a_moved_thread_is_resolved_only_by_its_opener_the_owner_or_the_controller() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.moving_thread();
+    let forge = fx.forge(None).with_existing_findings(&store);
+    let s = settings();
+    let opener = Asker::Seat(seat("w5"));
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    assert!(
+        thread_resolve::resolve(&forge, &s, "alpha", &opener, &fx.request(t, HEAD), &none())
+            .await
+            .is_err()
+    );
+    fx.fake.set(|s| s.review_answer = Answer::Ok);
+    let threads = forge.review_threads("alpha", 7).await.unwrap();
+    assert_eq!(threads.len(), 1, "the moved reply is regrouped");
+    let before = findings::read(&store, &key(t)).await.unwrap();
+    let writes = fx.fake.writes().len();
+    let err = thread_resolve::resolve(
+        &forge,
+        &s,
+        "alpha",
+        &Asker::Seat(seat("w9")),
+        &fx.request(t, HEAD),
+        &none(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::ThreadForbidden));
+    assert_eq!(fx.fake.writes().len(), writes);
+    assert_eq!(findings::read(&store, &key(t)).await.unwrap(), before);
+    assert_eq!(
+        thread_resolve::resolve(&forge, &s, "alpha", &opener, &fx.request(t, HEAD), &none())
+            .await
+            .unwrap(),
+        ThreadResolution::Resolved
+    );
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+}
+
+/// Only this provider's login carries a claim's marker into the thread: another login quoting
+/// the moved reply at another line keeps a thread of its own, open.
+#[tokio::test]
+async fn a_quoted_marker_by_another_login_joins_no_thread() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.moving_thread();
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    fx.resolve_as_controller(&store, &fx.request(t, HEAD)).await;
+    let mut quoted = String::new();
+    fx.fake.set(|s| {
+        let reply = s.reviews.last().unwrap().2[0].clone();
+        quoted = reply["body"].as_str().unwrap().to_owned();
+    });
+    assert!(quoted.contains("<!-- hgl-ai reply "));
+    let quote = fx.fake.thread("owner-login", &quoted, CAP, 1200);
+    let threads = fx
+        .forge(None)
+        .with_existing_findings(&store)
+        .review_threads("alpha", 7)
+        .await
+        .unwrap();
+    let mut state: Vec<_> = threads.iter().map(|t| (t.id.clone(), t.resolved)).collect();
+    state.sort();
+    assert_eq!(state, vec![(tid(t), false), (tid(quote), false)]);
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+}
+
+impl Fx {
+    /// The ID and body of the newest review's first code comment.
+    fn last_reply(&self) -> (u64, String) {
+        let mut out = (0, String::new());
+        self.fake.set(|s| {
+            let c = &s.reviews.last().unwrap().2[0];
+            out = (
+                c["id"].as_u64().unwrap(),
+                c["body"].as_str().unwrap().to_owned(),
+            );
+        });
+        out
+    }
+}
+
+/// Review r23 P1: a foreign comment quoting the pending claim's marker is never the claim's
+/// reply. Following the moved reply at its line it is a question (it changes the read, and
+/// the retry answers it); alone, it joins no thread and settles no claim.
+#[tokio::test]
+async fn a_foreign_quote_of_the_claims_marker_is_never_its_reply() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.moving_thread();
+    let request = fx.request(t, HEAD);
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    fx.resolve_as_controller(&store, &request).await;
+    fx.fake.set(|s| s.review_answer = Answer::Ok);
+    let (reply, body) = fx.last_reply();
+    let forge = fx.forge(None).with_existing_findings(&store);
+    let before = forge.review_threads("alpha", 7).await.unwrap();
+    let quote = fx.fake.thread("owner-login", &body, CAP, MOVED_LINE);
+    let threads = forge.review_threads("alpha", 7).await.unwrap();
+    assert_eq!(threads.len(), 1, "the quote follows the moved reply");
+    assert_ne!(threads[0].seen, before[0].seen, "the quote is a question");
+    assert_eq!(
+        fx.resolve_as_controller(&store, &request).await,
+        ResolveOutcome::Resolved
+    );
+    assert_eq!(
+        fx.fake.posts_to("pulls/7/reviews"),
+        2,
+        "the question is answered"
+    );
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert!(record.replies.contains(&reply) && !record.replies.contains(&quote));
+
+    // Alone: the claim's own reply is gone and only the quote carries its marker.
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.moving_thread();
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    fx.resolve_as_controller(&store, &request).await;
+    fx.fake.set(|s| s.review_answer = Answer::Ok);
+    let (reply, body) = fx.last_reply();
+    fx.fake.set(|s| {
+        s.reviews
+            .retain(|(_, _, c)| c[0]["id"].as_u64() != Some(reply))
+    });
+    let quote = fx.fake.thread("owner-login", &body, CAP, MOVED_LINE);
+    let claimed = findings::read(&store, &key(t)).await.unwrap();
+    let forge = fx.forge(None).with_existing_findings(&store);
+    let mut state: Vec<_> = forge
+        .review_threads("alpha", 7)
+        .await
+        .unwrap()
+        .iter()
+        .map(|t| (t.id.clone(), t.resolved))
+        .collect();
+    state.sort();
+    assert_eq!(state, vec![(tid(t), false), (tid(quote), false)]);
+    assert_eq!(
+        fx.resolve_as_controller(&store, &request).await,
+        ResolveOutcome::FindingChanged {
+            during: "pending reply claim".into(),
+            reply_acknowledged: false,
+        }
+    );
+    assert_eq!(findings::read(&store, &key(t)).await.unwrap(), claimed);
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+}
+
+/// Review r23 P2: two threads whose replies Forgejo keeps at one line. Each reply goes to
+/// the thread whose record owns it, not to the thread of the first reply at that line.
+#[tokio::test]
+async fn co_located_moved_replies_go_to_the_threads_that_own_them() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    fx.fake.set(|s| s.reply_line = Some(MOVED_LINE));
+    let a = fx
+        .fake
+        .thread("bridge-host", "[codex] (w5, gpt) P1: first", CAP, 10);
+    let b = fx
+        .fake
+        .thread("bridge-host", "[codex] (w6, gpt) P1: second", CAP, 20);
+    for t in [a, b] {
+        assert_eq!(
+            fx.resolve_as_controller(&store, &fx.request(t, HEAD)).await,
+            ResolveOutcome::Resolved
+        );
+    }
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 2);
+    let state: Vec<_> = fx
+        .forge(None)
+        .with_existing_findings(&store)
+        .review_threads("alpha", 7)
+        .await
+        .unwrap()
+        .iter()
+        .map(|t| (t.id.clone(), t.resolved))
+        .collect();
+    assert_eq!(state, vec![(tid(a), true), (tid(b), true)]);
+    for t in [a, b] {
+        let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+        assert_eq!(record.replies.len(), 1);
+        assert!(fx.lines().contains(&(record.replies[0], MOVED_LINE)));
+    }
+    let (ra, _) = findings::read(&store, &key(a)).await.unwrap().unwrap();
+    let (rb, _) = findings::read(&store, &key(b)).await.unwrap().unwrap();
+    assert_ne!(ra.replies, rb.replies);
+}
+
+/// Review r23 P2: with a claim expired and the writer's login unreadable, the claim's reply
+/// cannot be found, so nothing is posted over it. Once the login reads, the retry finds the
+/// reply and posts nothing.
+#[tokio::test]
+async fn an_unreadable_login_after_claim_expiry_posts_nothing() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.moving_thread();
+    let request = fx.request(t, HEAD);
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    fx.resolve_as_controller(&store, &request).await;
+    fx.fake.set(|s| {
+        s.review_answer = Answer::Ok;
+        s.user_fails = true;
+    });
+    fx.advance(findings::CLAIM_TTL + 1);
+    let claimed = findings::read(&store, &key(t)).await.unwrap();
+    let forge = fx.forge(None).with_existing_findings(&store);
+    let s = settings();
+    let controller = Asker::Seat(s.controller.clone());
+    let err = thread_resolve::resolve(&forge, &s, "alpha", &controller, &request, &none())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("login is unreadable"), "{err}");
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+    assert_eq!(findings::read(&store, &key(t)).await.unwrap(), claimed);
+    assert!(
+        forge
+            .review_threads("alpha", 7)
+            .await
+            .unwrap()
+            .iter()
+            .all(|t| !t.resolved)
+    );
+    fx.fake.set(|s| s.user_fails = false);
+    assert_eq!(
+        fx.resolve_as_controller(&store, &request).await,
+        ResolveOutcome::Resolved
+    );
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+}
+
+/// Review r23 round 2 (PC-10): a reply settled before the thread closed is the record's own,
+/// so a retry during an account (`/user`) outage finds it by its recorded ID and posts no
+/// second reply, at the starter's line or a moved one. A new reply is refused unposted.
+#[tokio::test]
+async fn a_settled_reply_is_found_during_a_login_outage_and_never_posted_again() {
+    for moved in [None, Some(MOVED_LINE)] {
+        let fx = Fx::new();
+        let store = Memory::default();
+        fx.fake.set(|s| s.reply_line = moved);
+        let t = fx.fake.thread(
+            "bridge-host",
+            "[codex] (w5, gpt) P1: fix",
+            CAP,
+            STARTER_LINE,
+        );
+        let request = fx.request(t, HEAD);
+        // Stop after settlement, before the closure reads its hub revision.
+        fx.fake.set(|s| s.suspend_reviews_read = Some(5));
+        let mut first = Box::pin(fx.resolve_outcome(&store, &request));
+        assert!(futures::poll!(&mut first).is_pending());
+        drop(first);
+        let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+        assert_eq!(record.replies.len(), 1, "{moved:?}");
+        assert!(record.pending.is_none() && record.resolved.is_none());
+        fx.fake.set(|s| s.user_fails = true);
+        assert_eq!(
+            fx.resolve_outcome(&store, &request).await,
+            ResolveOutcome::Resolved,
+            "{moved:?}"
+        );
+        assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1, "{moved:?}");
+        let forge = fx.forge(None).with_existing_findings(&store);
+        let threads = forge.review_threads("alpha", 7).await.unwrap();
+        assert_eq!(threads.len(), 1, "{moved:?}");
+        assert!(threads[0].resolved, "{moved:?}");
+        // Another reply during the outage: nothing posted.
+        fx.fake
+            .thread("owner-login", "One more thing.", CAP, STARTER_LINE);
+        let mut other = request.clone();
+        other.reply = "Answered.".into();
+        let err =
+            thread_resolve::resolve(&forge, &settings(), "alpha", &Asker::Owner, &other, &none())
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("login is unreadable"), "{err}");
+        assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1, "{moved:?}");
+    }
+}
+
+/// Review r23 round 3 (PC-10): reply A settled, a different reply B posted with its answer
+/// lost and its claim expired, kept by Forgejo at another line (so without the login it joins
+/// no thread and the retry of A reads as before). A retry of A while the login is unreadable
+/// keeps B's claim: B cannot be found, so it is neither dropped nor posted over. Once the login reads, the
+/// retry records B as the provider's own and resolves with no further POST.
+#[tokio::test]
+async fn a_login_outage_keeps_another_replys_expired_claim() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.fake.thread(
+        "bridge-host",
+        "[codex] (w5, gpt) P1: fix",
+        CAP,
+        STARTER_LINE,
+    );
+    let a = fx.request(t, HEAD);
+    // Stop after A settles, before the closure reads its hub revision.
+    fx.fake.set(|s| s.suspend_reviews_read = Some(5));
+    let mut first = Box::pin(fx.resolve_outcome(&store, &a));
+    assert!(futures::poll!(&mut first).is_pending());
+    drop(first);
+    let mut b = a.clone();
+    b.reply = "Another reply.".into();
+    fx.fake.set(|s| {
+        s.review_answer = Answer::Lost;
+        s.reply_line = Some(MOVED_LINE);
+    });
+    assert_eq!(
+        fx.resolve_outcome(&store, &b).await,
+        ResolveOutcome::Indeterminate {
+            reply_acknowledged: false
+        }
+    );
+    fx.fake.set(|s| {
+        s.review_answer = Answer::Ok;
+        s.user_fails = true;
+    });
+    fx.advance(findings::CLAIM_TTL + 1);
+    let claimed = findings::read(&store, &key(t)).await.unwrap();
+    assert!(claimed.as_ref().unwrap().0.pending.is_some());
+    let forge = fx.forge(None).with_existing_findings(&store);
+    let err = thread_resolve::resolve(&forge, &settings(), "alpha", &Asker::Owner, &a, &none())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("login is unreadable"), "{err}");
+    assert_eq!(findings::read(&store, &key(t)).await.unwrap(), claimed);
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 2);
+    fx.fake.set(|s| s.user_fails = false);
+    assert_eq!(
+        fx.resolve_outcome(&store, &a).await,
+        ResolveOutcome::Resolved
+    );
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 2);
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert!(record.pending.is_none());
+    assert_eq!(
+        record.replies.len(),
+        2,
+        "B is remembered as the provider's own"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// hgl-ai#1017, final review (r5): a claim's reply is verified, never taken on its marker
+// ---------------------------------------------------------------------------------------
+
+impl Fx {
+    /// The comment `id`, changed in place.
+    fn edit_comment(&self, id: u64, f: impl FnOnce(&mut Value)) {
+        self.fake.set(|s| {
+            let c = s
+                .reviews
+                .iter_mut()
+                .flat_map(|(_, _, c)| c.iter_mut())
+                .find(|c| c["id"].as_u64() == Some(id))
+                .unwrap();
+            f(c);
+        });
+    }
+
+    async fn state(&self, store: &Memory) -> Vec<(String, bool)> {
+        let forge = self.forge(None).with_existing_findings(store);
+        let threads = forge.review_threads("alpha", 7).await.unwrap();
+        let mut out: Vec<_> = threads.iter().map(|t| (t.id.clone(), t.resolved)).collect();
+        out.sort();
+        out
+    }
+}
+
+/// r5 P1: another seat posting as the shared writer login quotes the claim's marker as the
+/// footer of an independent finding at another line, and the original reply is gone. The
+/// quote is not the claim's reply (its text is not the one the claim binds): it joins no
+/// thread, is never recorded, and stays open; the claim holds until its time to live.
+#[tokio::test]
+async fn a_shared_login_quote_of_the_claims_marker_is_never_its_reply() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.moving_thread();
+    let request = fx.request(t, HEAD);
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    fx.resolve_as_controller(&store, &request).await;
+    fx.fake.set(|s| s.review_answer = Answer::Ok);
+    let (reply, body) = fx.last_reply();
+    let marker = body.rsplit_once("\n\n").unwrap().1.to_owned();
+    fx.fake.set(|s| {
+        s.reviews
+            .retain(|(_, _, c)| c[0]["id"].as_u64() != Some(reply))
+    });
+    let quote = fx.fake.thread(
+        "bridge-host",
+        &format!("[codex] (w9, gpt) P1: an independent finding\n\n{marker}"),
+        CAP,
+        1200,
+    );
+    let claimed = findings::read(&store, &key(t)).await.unwrap();
+    assert_eq!(
+        fx.state(&store).await,
+        vec![(tid(t), false), (tid(quote), false)]
+    );
+    assert_eq!(
+        fx.resolve_as_controller(&store, &request).await,
+        ResolveOutcome::FindingChanged {
+            during: "pending reply claim".into(),
+            reply_acknowledged: false,
+        }
+    );
+    assert_eq!(findings::read(&store, &key(t)).await.unwrap(), claimed);
+    fx.advance(findings::CLAIM_TTL + 1);
+    assert_eq!(
+        fx.resolve_as_controller(&store, &request).await,
+        ResolveOutcome::Resolved
+    );
+    assert_eq!(
+        fx.fake.posts_to("pulls/7/reviews"),
+        2,
+        "the lost reply is gone"
+    );
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert!(!record.replies.contains(&quote));
+    assert_eq!(
+        fx.state(&store).await,
+        vec![(tid(t), true), (tid(quote), false)]
+    );
+}
+
+/// r5 P1: Forgejo keeps the reply under a review on another commit while the pull request
+/// stays at the head asked for. The exact text is not settled, nothing closes, and no
+/// second reply is posted (its authorship at the head is indeterminate). r5 round 2 P1: the
+/// same holds for an earlier provider's state, the reply's ID settled in the record with
+/// no claim left: a retry at the head neither closes on it nor posts again.
+#[tokio::test]
+async fn a_reply_under_a_review_on_another_commit_never_settles_or_closes() {
+    for settled in [false, true] {
+        let fx = Fx::new();
+        let store = Memory::default();
+        let t = fx.fake.thread(
+            "bridge-host",
+            "[codex] (w5, gpt) P1: fix",
+            CAP,
+            STARTER_LINE,
+        );
+        let request = fx.request(t, HEAD);
+        fx.fake
+            .set(|s| s.review_elsewhere = Some(OTHER_HEAD.into()));
+        assert_eq!(
+            fx.resolve_as_controller(&store, &request).await,
+            ResolveOutcome::Indeterminate {
+                reply_acknowledged: true
+            }
+        );
+        fx.fake.set(|s| s.review_elsewhere = None);
+        assert_eq!(fx.fake.state.lock().unwrap().head, HEAD);
+        let during = if settled {
+            let (reply, _) = fx.last_reply();
+            let (mut record, rev) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+            record.pending = None;
+            record.add_reply(reply);
+            findings::replace(&store, &key(t), &record, rev)
+                .await
+                .unwrap()
+                .unwrap();
+            "reply commit"
+        } else {
+            "pending reply claim"
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                fx.resolve_as_controller(&store, &request).await,
+                ResolveOutcome::FindingChanged {
+                    during: during.into(),
+                    reply_acknowledged: false,
+                },
+                "settled: {settled}"
+            );
+            fx.advance(findings::CLAIM_TTL + 1);
+        }
+        assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1, "settled: {settled}");
+        let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+        assert_eq!(record.pending.is_some(), !settled);
+        assert_eq!(record.replies.len(), usize::from(settled));
+        assert!(record.resolved.is_none());
+        assert_eq!(fx.state(&store).await, vec![(tid(t), false)]);
+    }
+}
+
+/// r5 P2: starter B is moved onto starter A's line while B's reply is claimed and kept at
+/// another line. B keeps its own thread: its retry finds the reply and resolves it, once.
+#[tokio::test]
+async fn a_starter_moved_onto_another_starters_line_keeps_its_thread() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    fx.fake.set(|s| s.reply_line = Some(MOVED_LINE));
+    let a = fx
+        .fake
+        .thread("bridge-host", "[codex] (w5, gpt) P1: first", CAP, 10);
+    let b = fx
+        .fake
+        .thread("bridge-host", "[codex] (w6, gpt) P1: second", CAP, 20);
+    let request = fx.request(b, HEAD);
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    fx.resolve_as_controller(&store, &request).await;
+    fx.fake.set(|s| s.review_answer = Answer::Ok);
+    fx.edit_comment(b, |c| c["position"] = json!(10));
+    assert_eq!(
+        fx.state(&store).await,
+        vec![(tid(a), false), (tid(b), false)]
+    );
+    assert_eq!(
+        fx.resolve_as_controller(&store, &request).await,
+        ResolveOutcome::Resolved
+    );
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+    assert_eq!(
+        fx.state(&store).await,
+        vec![(tid(a), false), (tid(b), true)]
+    );
+}
+
+/// r5 P2: a lost answer, then the posted comment shows no login, or the resolver restarts
+/// under another forge login. The claim names the login it was posted as: with no login the
+/// authorship is indeterminate and the claim is kept; under another login the reply is still
+/// found. Either way, one POST.
+#[tokio::test]
+async fn a_lost_reply_whose_authorship_changes_is_never_posted_again() {
+    for no_login in [true, false] {
+        let fx = Fx::new();
+        let store = Memory::default();
+        let t = fx.moving_thread();
+        let request = fx.request(t, HEAD);
+        fx.fake.set(|s| s.review_answer = Answer::Lost);
+        fx.resolve_as_controller(&store, &request).await;
+        fx.fake.set(|s| s.review_answer = Answer::Ok);
+        let (reply, _) = fx.last_reply();
+        if no_login {
+            fx.edit_comment(reply, |c| {
+                c.as_object_mut().unwrap().remove("user");
+            });
+        } else {
+            fx.fake.set(|s| s.account = "other-bot");
+        }
+        fx.advance(findings::CLAIM_TTL + 1);
+        let claimed = findings::read(&store, &key(t)).await.unwrap();
+        let got = fx.resolve_as_controller(&store, &request).await;
+        assert_eq!(
+            fx.fake.posts_to("pulls/7/reviews"),
+            1,
+            "no_login {no_login}"
+        );
+        if no_login {
+            assert_eq!(
+                got,
+                ResolveOutcome::FindingChanged {
+                    during: "pending reply claim".into(),
+                    reply_acknowledged: false,
+                }
+            );
+            assert_eq!(findings::read(&store, &key(t)).await.unwrap(), claimed);
+        } else {
+            assert_eq!(got, ResolveOutcome::Resolved);
+            let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+            assert_eq!(record.replies, vec![reply]);
+        }
+    }
+}
+
+/// r5 P2: a retry pauses after its first read of the thread; another attempt posts the same
+/// moved reply and loses the answer, and its claim expires. The retry judges that claim on a
+/// fresh read, not its snapshot: with the login unreadable on that read it posts nothing
+/// and keeps the claim; once the login reads, the reply is found and nothing is posted.
+#[tokio::test]
+async fn a_paused_retry_never_posts_over_another_attempts_moved_reply() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.moving_thread();
+    let request = fx.request(t, HEAD);
+    let s = settings();
+    let forge = fx.forge(None).with_existing_findings(&store);
+    let fence = none();
+    // Reads of the reviews: the retry's thread list (1), its reply's first snapshot (2).
+    fx.fake.set(|s| s.suspend_reviews_read = Some(2));
+    let mut retry = Box::pin(thread_resolve::resolve(
+        &forge,
+        &s,
+        "alpha",
+        &Asker::Owner,
+        &request,
+        &fence,
+    ));
+    assert!(futures::poll!(&mut retry).is_pending());
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    assert_eq!(
+        fx.resolve_outcome(&store, &request).await,
+        ResolveOutcome::Indeterminate {
+            reply_acknowledged: false
+        }
+    );
+    fx.fake.set(|s| {
+        s.review_answer = Answer::Ok;
+        s.user_fails = true;
+    });
+    fx.advance(findings::CLAIM_TTL + 1);
+    let claimed = findings::read(&store, &key(t)).await.unwrap();
+    fx.fake.resume_reviews_read.notify_one();
+    let err = retry.await.unwrap_err();
+    assert!(err.to_string().contains("login is unreadable"), "{err}");
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+    assert_eq!(findings::read(&store, &key(t)).await.unwrap(), claimed);
+    fx.fake.set(|s| s.user_fails = false);
+    assert_eq!(
+        fx.resolve_outcome(&store, &request).await,
+        ResolveOutcome::Resolved
+    );
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+}
+
+// ---------------------------------------------------------------------------------------
+// hgl-ai#1017, r23 round 5: the claim binds the text it posted
+// ---------------------------------------------------------------------------------------
+
+/// The starter is edited after a moved reply was posted with its answer lost. The claim
+/// names the posted text, so the reply is still its own: it joins the thread and is never
+/// left as a thread of its own. The edited finding then gets a fresh disposition.
+#[tokio::test]
+async fn an_edit_around_a_lost_moved_reply_keeps_it_the_claims() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.moving_thread();
+    let request = fx.request(t, HEAD);
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    fx.resolve_as_controller(&store, &request).await;
+    fx.fake.set(|s| s.review_answer = Answer::Ok);
+    let (reply, _) = fx.last_reply();
+    fx.edit_comment(t, |c| {
+        c["body"] = json!("[codex] (w5, gpt) P1: fix, and also the caller");
+        c["updated_at"] = json!("2026-12-03T12:00:00Z");
+    });
+    fx.advance(findings::CLAIM_TTL + 1);
+    assert_eq!(fx.state(&store).await, vec![(tid(t), false)]);
+    assert_eq!(
+        fx.resolve_as_controller(&store, &request).await,
+        ResolveOutcome::Resolved
+    );
+    assert_eq!(
+        fx.fake.posts_to("pulls/7/reviews"),
+        2,
+        "the edit gets its own"
+    );
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert!(record.replies.contains(&reply));
+    assert_eq!(fx.state(&store).await, vec![(tid(t), true)]);
+}
+
+/// A reply with a trailing newline is posted trimmed and its answer lost. The claim names
+/// the text as posted, so the retry finds it and posts nothing, after the claim's time too.
+#[tokio::test]
+async fn a_lost_reply_with_a_trailing_newline_is_found_not_posted_again() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    assert!(
+        fx.forge(Some(&store))
+            .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed\n", &none())
+            .await
+            .is_err()
+    );
+    fx.fake.set(|s| s.review_answer = Answer::Ok);
+    fx.advance(findings::CLAIM_TTL + 1);
+    let got = fx
+        .forge(Some(&store))
+        .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed\n", &none())
+        .await
+        .unwrap();
+    assert!(matches!(got, ThreadReply::Posted(_)), "{got:?}");
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert!(record.pending.is_none() && record.replies.len() == 1);
+}
+
+/// A known starter whose text ends in a reply marker (a finding quoting one) is moved onto
+/// another starter's line. It is no reply of either thread, so it keeps its own thread.
+#[tokio::test]
+async fn a_known_starter_ending_in_a_marker_keeps_its_thread_on_a_shared_line() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let a = fx
+        .fake
+        .thread("bridge-host", "[codex] (w5, gpt) P1: first", CAP, 10);
+    let quoting = fx.fake.thread(
+        "bridge-host",
+        "[codex] (w7, gpt) P1: quoted\n\n<!-- hgl-ai reply 0123456789abcdef0123456789abcdef -->",
+        CAP,
+        30,
+    );
+    // Seen once as threads: each starter has its record.
+    fx.forge(Some(&store))
+        .review_threads("alpha", 7)
+        .await
+        .unwrap();
+    fx.edit_comment(quoting, |c| c["position"] = json!(10));
+    assert_eq!(
+        fx.state(&store).await,
+        vec![(tid(a), false), (tid(quoting), false)]
+    );
+    let forge = fx.forge(None).with_existing_findings(&store);
+    let threads = forge.review_threads("alpha", 7).await.unwrap();
+    let quoted = threads.iter().find(|t| t.id == tid(quoting)).unwrap();
+    let first = quoted.first_comment.as_ref().unwrap();
+    assert!(first.body.starts_with("[codex] (w7, gpt) P1: quoted"));
 }
