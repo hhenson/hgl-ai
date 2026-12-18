@@ -822,6 +822,7 @@ fn census(integration: bool, ignored: bool) -> Result<Cases> {
 fn account(rows: &mut Vec<Row>, compiled: Cases, baseline: bool) -> Result<()> {
     let selected: BTreeSet<_> = rows.iter().map(|r| r.case.identity()).collect();
     let mut missing = vec![];
+    let mut unscheduled = vec![];
     for (mut case, _) in compiled {
         if selected.contains(&case.identity()) {
             continue;
@@ -830,7 +831,9 @@ fn account(rows: &mut Vec<Row>, compiled: Cases, baseline: bool) -> Result<()> {
         if reason.is_some() {
             case.step = "manual".into();
         } else if !baseline {
-            bail!("unscheduled compiled case {case:?}");
+            // Name every miss so one run lists the whole repair.
+            unscheduled.push(format!("unscheduled compiled case {case:?}"));
+            continue;
         }
         missing.push(Row {
             case,
@@ -848,6 +851,13 @@ fn account(rows: &mut Vec<Row>, compiled: Cases, baseline: bool) -> Result<()> {
             .into(),
             reason: reason.map(str::to_owned),
         });
+    }
+    if !unscheduled.is_empty() {
+        bail!(
+            "{} unscheduled compiled cases:\n{}",
+            unscheduled.len(),
+            unscheduled.join("\n")
+        );
     }
     rows.extend(missing);
     Ok(())
@@ -1056,10 +1066,20 @@ mod tests {
         manual.package = "hgl-ai-tree".into();
         manual.name = "tests::deep_rename_retries_for_subordinate_parent_or_child".into();
         let mut rows = vec![];
-        let compiled = Cases::from([(case(), "listed".into())]);
-        assert!(account(&mut rows, compiled.clone(), false).is_err());
+        let mut other = case();
+        other.name = "other".into();
+        let compiled = Cases::from([(case(), "listed".into()), (other, "listed".into())]);
+        let error = account(&mut rows, compiled.clone(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("2 unscheduled compiled cases:"),
+            "{error}"
+        );
+        assert!(rows.is_empty());
         account(&mut rows, compiled, true).unwrap();
         assert_eq!(rows[0].outcome, "unscheduled");
+        rows.truncate(1);
         let selected = Cases::from([(manual.clone(), "listed".into())]);
         account(&mut rows, selected.clone(), false).unwrap();
         assert_eq!(rows[1].outcome, "excluded");
