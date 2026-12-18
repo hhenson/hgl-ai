@@ -36,11 +36,14 @@ deploy_unit=hgl-ai-deploy.service
 helper=/usr/local/libexec/hgl-approve-and-merge
 begin='# hgl-ai bootstrap: forge_install tables'
 end='# end hgl-ai bootstrap'
+# The first repository the lander serves (hgl-ai#2153); checked before its switch.
+first=hgl-ai
 
 mode=
 step=
 changed=0
 failed=0
+echo_off=
 
 die() { echo "bootstrap: $*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
@@ -48,12 +51,14 @@ say() { printf '%s\n' "$*"; }
 # A failed step stops the script; the trap says which. Steps before it are done.
 finish() {
     rc=$?
+    if [ -n "$echo_off" ]; then /usr/bin/stty echo < /dev/tty || true; fi
     if [ "$rc" != 0 ] && [ -n "$step" ]; then
         say "FAILED at step: $step. Nothing after it ran; see its way back in the docs." >&2
     fi
     exit "$rc"
 }
 trap finish EXIT
+trap 'exit 130' INT TERM HUP
 
 # Report a change, or what apply would change. Returns 1 in plan mode.
 change() {
@@ -92,6 +97,14 @@ protected() (
 # every file in it is private (umask 077).
 ensure_state() {
     [ -d "$state" ] || /usr/bin/mkdir -m 0711 "$state"
+    protected "$state" d
+}
+
+# A non-root account that exists.
+login() {
+    account "$1"
+    uid=$(/usr/bin/id -u "$1" 2>/dev/null) || die "no account $1"
+    [ "$uid" != 0 ] || die "root cannot be $2"
 }
 
 home_of() { /usr/bin/getent passwd "$1" | /usr/bin/cut -d: -f6; }
@@ -105,17 +118,25 @@ as_user() {
         PATH=/usr/local/bin:/usr/bin:/bin "$@"
 }
 
-# A directory of the lander's, private, made by root under the lander's home.
+# The lander's own, not a link, and writable by no one else.
+lander_owned() {
+    [ "$(/usr/bin/find "$1" -maxdepth 0 -type "$2" -user "$lander" ! -perm /022 -print)" = "$1" ] ||
+        die "unsafe $1"
+}
+
+# A private directory of the lander's under its home, every component checked
+# from the home down; missing ones are made 0700.
 private_dir() {
+    lander_owned "$lander_home" d
     [ "$1" != "$lander_home" ] || return 0
     case $1 in "$lander_home"/*) ;; *) die "$1 is outside the lander home" ;; esac
-    if [ ! -d "$1" ]; then
-        private_dir_parent=$(/usr/bin/dirname "$1")
-        [ "$private_dir_parent" = "$lander_home" ] || private_dir "$private_dir_parent"
+    private_dir_parent=$(/usr/bin/dirname "$1")
+    private_dir "$private_dir_parent"
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then
         /usr/bin/mkdir -m 0700 "$1"
         /usr/bin/chown "$lander:" "$1"
     fi
-    [ ! -L "$1" ] && [ "$(/usr/bin/stat -c %U "$1")" = "$lander" ] || die "unsafe $1"
+    lander_owned "$1" d
 }
 
 # Write standard input to $1 by one rename, with owner $2 and mode $3.
@@ -138,14 +159,16 @@ read_profile() {
                 deploy_rows="$deploy_rows$key $value${arg:+ $arg}${extra:+ $extra}
 " ;;
             operator)
-                account "$value"; operator=$value
+                [ -z "$arg" ] || die 'extra argument after operator'
+                login "$value" operator; operator=$value
                 deploy_rows="${deploy_rows}operator $value
 " ;;
             server)
-                account "$value"; absolute "$arg"; server=$value; server_config=$arg
+                [ -z "$extra" ] || die 'extra argument after server'
+                login "$value" server; absolute "$arg"; server=$value; server_config=$arg
                 deploy_rows="${deploy_rows}server $value $arg
 " ;;
-            controller) account "$value"; controller=$value ;;
+            controller) login "$value" controller; controller=$value ;;
             lander_tables) absolute "$value"; tables=$value ;;
             lander_token) absolute "$value"; token=$value ;;
             mirror_host)
@@ -169,8 +192,7 @@ lander_account() {
     unit_text=$(as_user "$server" "$hgl" server install --print-lander-unit) ||
         die 'the installed hgl-ai cannot render the lander unit; deploy landed main first'
     lander=$(printf '%s\n' "$unit_text" | /usr/bin/sed -n 's/^User=//p')
-    account "$lander"
-    /usr/bin/id -u "$lander" >/dev/null 2>&1 || die "no lander account $lander"
+    login "$lander" lander
     lander_home=$prefix$(home_of "$lander")
 }
 
@@ -179,7 +201,12 @@ lander_account() {
 step_profile() {
     step=profile
     say "1. profile"
-    if [ -f "$profile" ]; then
+    for dir in "$etc" "$sudoers_d" "$units"; do protected "$dir" d; done
+    protected "$hgl" f
+    protected "$prefix$helper" f
+    [ ! -e "$state" ] || protected "$state" d
+    if [ -f "$profile" ] || [ -L "$profile" ]; then
+        protected "$profile" f
         /usr/bin/cmp -s "$1" "$profile" ||
             die "a different profile is installed at $profile; remove it to replace it"
         read_profile "$profile"
@@ -198,11 +225,18 @@ step_profile() {
         /usr/bin/sed 's/^/    /' "$profile"
     fi
     tables_copy=$state/landing-tables.toml
-    if [ -f "$tables_copy" ] && /usr/bin/cmp -s "$tables" "$tables_copy"; then
+    if [ -f "$tables_copy" ] || [ -L "$tables_copy" ]; then
+        protected "$tables_copy" f
+        # A run on the installed profile trusts the root copy alone.
+        [ "$1" = "$profile" ] || /usr/bin/cmp -s "$tables" "$tables_copy" ||
+            die "the landing tables differ from the copy in $state; remove it to replace it"
         same 'landing tables copy'
-    elif [ -f "$tables_copy" ]; then
-        die "the landing tables differ from the copy in $state; remove it to replace it"
-    elif change "copy $tables to $state:"; then
+        return
+    fi
+    # The end marker must start its own line, so the tables end with one.
+    [ -s "$tables" ] && [ -z "$(/usr/bin/tail -c 1 "$tables")" ] ||
+        die "$tables must be non-empty and end with a newline"
+    if change "copy $tables to $state:"; then
         ensure_state
         publish "$tables_copy" root:root 0600 < "$tables"
         /usr/bin/sed 's/^/    /' "$tables_copy"
@@ -254,7 +288,7 @@ step_policies() {
 step_lander() {
     step=lander
     say "3. lander (switched off)"
-    [ -f "$landing" ] || die "no $landing"
+    protected "$landing" f
     if /usr/bin/grep -qxF "$begin" "$landing"; then
         /usr/bin/sed -n "/^$begin\$/,/^$end\$/p" "$landing" | /usr/bin/sed '1d;$d' |
             /usr/bin/cmp -s - "$tables_copy" ||
@@ -268,6 +302,7 @@ step_lander() {
         # The lander checks the candidate as it will read it, from a directory
         # it may only traverse.
         [ -d "$state/check" ] || /usr/bin/mkdir -m 0711 "$state/check"
+        protected "$state/check" d
         candidate=$state/check/landing.toml
         owner=$(/usr/bin/stat -c %U:%G "$landing")
         perms=$(/usr/bin/stat -c %a "$landing")
@@ -282,26 +317,31 @@ step_lander() {
 
     case $token in "$(home_of "$lander")"/*) ;; *) die 'lander_token must be in the lander home' ;; esac
     file=$prefix$token
-    if [ -s "$file" ] && [ ! -L "$file" ] &&
-        [ "$(/usr/bin/stat -c %U:%a "$file")" = "$lander:600" ]; then
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        private_dir "$(/usr/bin/dirname "$file")"
+        [ -s "$file" ] && [ ! -L "$file" ] &&
+            [ "$(/usr/bin/stat -c %U:%a "$file")" = "$lander:600" ] ||
+            die "$token is not a private non-empty file of $lander"
         same "lander Forge token"
-    elif [ -e "$file" ]; then
-        die "$token is not a private non-empty file of $lander"
     elif change "lander Forge token (asked for now)"; then
+        private_dir "$(/usr/bin/dirname "$file")"
         [ -r /dev/tty ] || die 'no terminal to read the lander Forge token on'
         printf 'Forge token of the lander account (input hidden): ' > /dev/tty
+        echo_off=1
         /usr/bin/stty -echo < /dev/tty
         IFS= read -r secret < /dev/tty || secret=
         /usr/bin/stty echo < /dev/tty
+        echo_off=
         printf '\n' > /dev/tty
         [ -n "$secret" ] || die 'empty token'
-        private_dir "$(/usr/bin/dirname "$file")"
-        printf '%s\n' "$secret" | publish "$file" "$lander" 0600
+        printf '%s\n' "$secret" | publish "$file" "$lander:" 0600
         secret=
     fi
 
     ssh=$lander_home/.ssh
-    if [ -f "$ssh/id_ed25519" ]; then
+    if [ -e "$ssh" ] || [ -L "$ssh" ]; then private_dir "$ssh"; fi
+    if [ -e "$ssh/id_ed25519" ] || [ -L "$ssh/id_ed25519" ]; then
+        lander_owned "$ssh/id_ed25519" f
         same "lander mirror key"
     elif change "lander mirror key"; then
         private_dir "$ssh"
@@ -310,13 +350,16 @@ step_lander() {
     fi
     known=$(/usr/bin/ssh-keygen -F "$mirror_host" -f "$prefix/root/.ssh/known_hosts" | /usr/bin/grep -v '^#' || true)
     [ -n "$known" ] || die "root knows no host key for $mirror_host"
+    if [ -e "$ssh/known_hosts" ] || [ -L "$ssh/known_hosts" ]; then lander_owned "$ssh/known_hosts" f; fi
     if [ -f "$ssh/known_hosts" ] && /usr/bin/ssh-keygen -F "$mirror_host" -f "$ssh/known_hosts" >/dev/null; then
         same "lander known_hosts"
     elif change "lander known_hosts entry for $mirror_host"; then
         printf '%s\n' "$known" | as_user "$lander" /bin/sh -c 'cat >> "$1"' sh "$ssh/known_hosts"
     fi
 
-    if [ ! -e "$lander_unit" ]; then
+    if [ -L "$lander_unit" ]; then
+        say "  kept: $lander_unit is a link (as a system install keeps it)"
+    elif [ ! -e "$lander_unit" ]; then
         if change "$lander_unit, disabled"; then
             printf '%s\n' "$unit_text" | publish "$lander_unit" root:root 0644
             "$systemctl" daemon-reload
@@ -396,10 +439,13 @@ step_checks() {
     else
         say "  FAIL: lander unit is $enabled and $active before the switch"; failed=$((failed + 1))
     fi
-    if as_user "$lander" "$hgl" --config /etc/hgl-ai/landing.toml doctor --landing preflight; then
-        say "  pass: lander preflight (Forge, hub and mirror read as the lander)"
+    # Before the switch the preflight checks $first as its switch would serve it.
+    if as_user "$lander" "$hgl" --config "${landing#"$prefix"}" doctor --landing preflight \
+        --landing-candidate "$first"; then
+        say "  pass: lander preflight for $first (Forge, hub and mirror read as the lander)"
     else
-        say "  FAIL: lander preflight. If only the mirror read fails, authorize this key on $mirror_host:"
+        say "  FAIL: lander preflight for $first; its lines above name the failed check."
+        say "  If the mirror read failed, authorize the lander's key on $mirror_host:"
         /usr/bin/cat "$lander_home/.ssh/id_ed25519.pub" 2>/dev/null || true
         failed=$((failed + 1))
     fi

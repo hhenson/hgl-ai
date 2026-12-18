@@ -161,7 +161,8 @@ admin_credential ABSOLUTE_SERVER_ADMIN_CREDENTIAL
 
 `lander_tables` holds `[forge_install]` with `[forge_install.credential]`
 (the lander, `role = "lander"`, the `lander_token` file) and
-`[forge_install.backup]`, as in [owner setup](#auto-land-owner-setup).
+`[forge_install.backup]`, as in [owner setup](#auto-land-owner-setup), and
+ends with a newline. Later runs read only the root copies.
 The script appends them between `# hgl-ai bootstrap` markers to a
 `landing.toml` that has no `[forge_install]`, after the lander's
 `config check` of the result. The lander account comes from the install
@@ -171,9 +172,12 @@ profile. The mirror key's host entry is copied from root's `known_hosts`.
 The lander stays off. After hgl-ai#2275, #2313 and #2154 land, the switch
 for hgl-ai is `lander_serves = true` in `[github.gate.hgl-ai]` of
 `landing.toml`, with the same gate in the coordinator's and controller's
-configurations. Then follow [Lander service](#lander-service). If the lander
-preflight fails only on the mirror, authorize the printed public key on the
-second host and run `verify`.
+configurations. Then follow [Lander service](#lander-service). No repository
+is served before the switch, so the checks run the lander's
+`doctor --landing preflight --landing-candidate hgl-ai`: the same preflight
+with hgl-ai as its switch would serve it, train and coordinator landing off.
+If its mirror read fails, authorize the printed public key on the second host
+and run `verify`.
 
 Ways back, as root, newest step first. `STATE` is the script's `state` directory.
 

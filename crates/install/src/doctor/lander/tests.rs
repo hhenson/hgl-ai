@@ -364,3 +364,46 @@ async fn read_only_probes_reject_extra_owner_in_either_allowlist_and_unreadable_
         assert!(any_fail(&[probe(None).await]));
     }
 }
+
+/// hgl-ai#2371: before its switch, a listed repository is checked as the switch
+/// would serve it; nothing else changes and an unlisted one is refused.
+#[test]
+fn candidate_checks_a_listed_repository_as_its_switch_would_serve_it() {
+    let mut cfg = config();
+    cfg.github.repos.push("two".into());
+    let gate = cfg.github.gate.entry("two".into()).or_default();
+    gate.train = true;
+    let mut s = Settings::from_config(&cfg).unwrap();
+    s.gates.get_mut("one").unwrap().lander_serves = false;
+    assert!(served(&s).is_err());
+    let note = candidate(&mut s, "two").unwrap();
+    assert!(
+        note.line().contains("must also turn train off"),
+        "{}",
+        note.line()
+    );
+    assert_eq!(served(&s).unwrap(), ["two"]);
+    assert!(
+        candidate(&mut s, "two")
+            .unwrap()
+            .line()
+            .contains("already switched on")
+    );
+    assert!(candidate(&mut s, "three").is_err());
+    s.gates.remove("one");
+    assert!(candidate(&mut s, "one").is_err());
+}
+
+#[tokio::test]
+async fn candidate_is_only_a_preflight_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fake::new(dir.path(), Os::Linux);
+    let mut cfg = config();
+    cfg.github.gate.get_mut("one").unwrap().lander_serves = false;
+    for mode in ["lander", "coord", "protection"] {
+        let out = checks(&f, &cfg, mode, Some("one")).await;
+        assert!(any_fail(&out) && out.len() == 1, "{mode}");
+    }
+    let out = checks(&f, &cfg, "preflight", None).await;
+    assert!(out[0].line().contains("no served repositories"));
+}

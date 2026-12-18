@@ -16,6 +16,7 @@ pub async fn run(
     local: bool,
     landing: Option<String>,
     released: Option<String>,
+    candidate: Option<String>,
 ) -> anyhow::Result<i32> {
     let sys = real_system(ctx)?;
     if watch {
@@ -45,7 +46,13 @@ pub async fn run(
     let mut checks = if let Some(repo) = released.as_deref() {
         Box::pin(landing_handoff(&sys, &ctx.load_config()?, repo)).await
     } else if let Some(mode) = landing.as_deref() {
-        Box::pin(doctor::lander::checks(&sys, &ctx.load_config()?, mode)).await
+        Box::pin(doctor::lander::checks(
+            &sys,
+            &ctx.load_config()?,
+            mode,
+            candidate.as_deref(),
+        ))
+        .await
     } else if podman {
         doctor::podman_checks(&sys)
     } else if local {

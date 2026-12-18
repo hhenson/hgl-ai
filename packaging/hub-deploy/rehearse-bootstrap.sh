@@ -13,7 +13,7 @@ chmod 0711 .
 trap 'chown -R 0:0 .' EXIT
 server=$(id -nu 2) controller=$(id -nu 3) operator=$(id -nu 4) lander=$(id -nu 5)
 lander_home=.$(getent passwd "$lander" | cut -d: -f6)
-mkdir -p etc/hgl-ai etc/systemd/system etc/sudoers.d var/lib usr/local/sbin root/.ssh fake srvdata "$lander_home"
+mkdir -p etc/hgl-ai etc/systemd/system etc/sudoers.d var/lib usr/local/sbin usr/local/libexec root/.ssh fake srvdata "$lander_home"
 chmod 0711 etc var var/lib usr usr/local
 chown "$lander" "$lander_home"
 chmod 0700 "$lander_home"
@@ -33,7 +33,8 @@ case "$*" in
 "server user apply")
     if [ -e ./srvdata/pending ]; then echo applied >> ./srvdata/nats.conf; rm ./srvdata/pending; fi ;;
 init) echo 'provisioned (idempotent)' ;;
-"--config /etc/hgl-ai/landing.toml doctor --landing preflight") exit 0 ;;
+# Before the switch only the candidate check can pass (no served repository).
+"--config /etc/hgl-ai/landing.toml doctor --landing preflight --landing-candidate hgl-ai") exit 0 ;;
 *) exit 9 ;;
 esac
 EOF
@@ -88,6 +89,8 @@ chown "root:$(id -gn "$lander")" etc/hgl-ai/landing.toml
 chmod 0640 etc/hgl-ai/landing.toml
 cp etc/hgl-ai/landing.toml before.toml
 echo 'hand-made helper' > usr/local/sbin/hgl-ai-deploy
+echo 'landing helper' > usr/local/libexec/hgl-approve-and-merge
+chmod 0755 usr/local/libexec/hgl-approve-and-merge
 echo 'mirror.test ssh-ed25519 fixture-host-key' > root/.ssh/known_hosts
 echo '# fixture nats.conf' > srvdata/nats.conf
 : > srvdata/pending
@@ -112,6 +115,12 @@ admin_credential /srv/admin.cred
 EOF
 
 fail() { echo "rehearsal: $*" >&2; exit 1; }
+
+# 0. Tables without a final newline would join the end marker; refused.
+printf '[forge_install]\nproduct = "forgejo"' > tables-no-newline.toml
+sed "s|^lander_tables .*|lander_tables $PWD/tables-no-newline.toml|" profile > profile-no-newline
+if ./bootstrap plan "$PWD/profile-no-newline" > out 2>&1; then cat out; fail 'tables without a newline passed'; fi
+grep -qF 'must be non-empty and end with a newline' out || { cat out; fail 'newline refusal'; }
 
 # 1. plan changes nothing and lists every step.
 ./bootstrap plan "$PWD/profile" > out 2>&1 || { cat out; fail 'plan failed'; }
@@ -139,7 +148,7 @@ grep -qF 'FAILED at step: lander' out || fail 'the failed step is not named'
 [ -f etc/sudoers.d/hgl-ai-review-recipe ] || fail 'the steps before the failure are not done'
 
 # 3. With the token in place, apply completes.
-mkdir -m 0700 "$lander_home/.config"
+[ -d "$lander_home/.config" ] || fail "the token directory was not made before the prompt"
 echo fixture-token > "$lander_home/.config/forge.token"
 chown -R "$lander" "$lander_home/.config"
 chmod 0600 "$lander_home/.config/forge.token"
@@ -166,10 +175,11 @@ grep -qx 'hand-made helper' var/lib/hgl-ai-bootstrap/saved/._usr_local_sbin_hgl-
     fail 'the hand-made helper is not kept'
 [ "$(grep -c '^deploy ' log)" = 3 ] && grep -qx "operator $operator" etc/hgl-ai/deploy.conf ||
     fail 'deploy install, configure and verify'
-grep -qF 'pass: lander preflight' out && grep -qF 'lander_serves = true' out || fail 'checks and the switch'
+grep -qF 'pass: lander preflight for hgl-ai' out && grep -qF 'lander_serves = true' out || fail 'checks and the switch'
 cp etc/hgl-ai/landing.toml after.toml
 
-# 4. A second run changes nothing and says so.
+# 4. A second run changes nothing and says so, and reads only the root copies.
+rm tables.toml
 : > log
 ./bootstrap apply > out 2>&1 || { cat out; fail 'second apply failed'; }
 cat out

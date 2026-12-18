@@ -97,10 +97,56 @@ pub fn modes() -> [&'static str; 4] {
     ]
 }
 
-pub async fn checks(sys: &dyn System, cfg: &Config, mode: &str) -> Vec<Check> {
-    let Ok(s) = Settings::from_config(cfg) else {
+/// Before the switch (hgl-ai#2371): check `repo` as the switch would leave it, served
+/// with train and coordinator landing off. Reads only; the configuration is unchanged.
+fn candidate(s: &mut Settings, repo: &str) -> Result<Check, Check> {
+    let name = format!("lander candidate {repo}");
+    if !s.repos.iter().any(|r| r == repo) {
+        return Err(fail(name, "list the repository in github.repos first"));
+    }
+    let Some(gate) = s.gates.get_mut(repo) else {
+        return Err(fail(
+            name,
+            "give the repository an explicit gate table first",
+        ));
+    };
+    if gate.lander_serves {
+        return Ok(Check::ok(name, "already switched on"));
+    }
+    let also = match (gate.train, gate.coordinator_lands) {
+        (false, false) => "",
+        (true, false) => "; the switch must also turn train off",
+        (false, true) => "; the switch must also turn coordinator_lands off",
+        (true, true) => "; the switch must also turn train and coordinator_lands off",
+    };
+    gate.lander_serves = true;
+    gate.train = false;
+    gate.coordinator_lands = false;
+    Ok(Check::ok(
+        name,
+        format!("switched off, checked as served{also}"),
+    ))
+}
+
+pub async fn checks(
+    sys: &dyn System,
+    cfg: &Config,
+    mode: &str,
+    candidate_repo: Option<&str>,
+) -> Vec<Check> {
+    let Ok(mut s) = Settings::from_config(cfg) else {
         return vec![fail("lander settings", "invalid landing settings")];
     };
+    let mut out = Vec::new();
+    if let Some(repo) = candidate_repo {
+        if mode != "preflight" {
+            return vec![fail("lander candidate", "only with --landing preflight")];
+        }
+        match candidate(&mut s, repo) {
+            Ok(c) => out.push(c),
+            Err(c) => return vec![c],
+        }
+    }
     let repos = match served(&s) {
         Ok(repos) => repos,
         Err(c) => return vec![c],
@@ -108,7 +154,7 @@ pub async fn checks(sys: &dyn System, cfg: &Config, mode: &str) -> Vec<Check> {
     let Some(commit) = BUILD_COMMIT else {
         return vec![fail("lander binary", "missing build commit")];
     };
-    let mut out = vec![Check::ok("lander binary", commit)];
+    out.push(Check::ok("lander binary", commit));
     let mut targets = BTreeMap::new();
     for repo in &repos {
         let resolved = s.resolved_repo(repo);
