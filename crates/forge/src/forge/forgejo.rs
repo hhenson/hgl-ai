@@ -757,8 +757,12 @@ struct Conversation {
     writer_unread: bool,
     /// Comments of the same file outside this conversation whose last paragraph is a
     /// reply marker: a claim's reply kept there cannot be verified as this thread's.
-    elsewhere: Vec<Value>,
+    elsewhere: Arc<Footers>,
 }
+
+/// The comments of one file whose last paragraph is a reply marker, by that marker, each
+/// with the conversation it is in: indexed once per file and shared by its conversations.
+type Footers = BTreeMap<String, Vec<(u64, Value)>>;
 
 /// Where [`ForgejoForge::code_comments`] keeps the commit of a comment's enclosing review.
 const REVIEW_COMMIT: &str = "hgl_ai_review_commit";
@@ -801,7 +805,7 @@ impl Conversation {
             comments: vec![first],
             writer: self.writer.clone(),
             writer_unread: self.writer_unread,
-            elsewhere: Vec::new(),
+            elsewhere: Arc::default(),
         }
     }
 
@@ -816,22 +820,12 @@ impl Conversation {
         else {
             return Check::Other;
         };
-        let mut own: BTreeSet<u64> = record.replies.iter().copied().collect();
-        own.insert(id);
-        let read = findings::Read {
-            version: self.version(&own, id),
-            publication: record.publication.as_ref().map(|q| {
-                (
-                    q.attempt.clone(),
-                    self.has_disposition(q.disposition.as_ref()),
-                )
-            }),
-            receipt: None,
+        let text = match &p.text {
+            Some(posted) => {
+                str_at(m, "/body").is_some_and(|b| *posted == findings::reply_digest(&b))
+            }
+            None => self.rederives(id, &said, record, p),
         };
-        let text = p.reply == findings::reply_digest(&said)
-            || read.encode().is_ok_and(|seen| {
-                p.reply == findings::reply_digest(&format!("resolution\n{seen}\n{said}"))
-            });
         if !text {
             return Check::Other;
         }
@@ -850,6 +844,33 @@ impl Conversation {
         }
     }
 
+    /// An older claim (no posted-text digest): whether `said`, comment `id`'s text before its
+    /// marker, re-derives the claim's digest from this conversation as it stood before it.
+    fn rederives(
+        &self,
+        id: u64,
+        said: &str,
+        record: &findings::FindingRecord,
+        p: &findings::Pending,
+    ) -> bool {
+        let mut own: BTreeSet<u64> = record.replies.iter().copied().collect();
+        own.insert(id);
+        let read = findings::Read {
+            version: self.version(&own, id),
+            publication: record.publication.as_ref().map(|q| {
+                (
+                    q.attempt.clone(),
+                    self.has_disposition(q.disposition.as_ref()),
+                )
+            }),
+            receipt: None,
+        };
+        p.reply == findings::reply_digest(said)
+            || read.encode().is_ok_and(|seen| {
+                p.reply == findings::reply_digest(&format!("resolution\n{seen}\n{said}"))
+            })
+    }
+
     /// Where the reply of `record`'s pending claim stands.
     fn claimed(&self, record: Option<&findings::FindingRecord>) -> Claimed<'_> {
         let Some((record, p)) = record.and_then(|r| r.pending.as_ref().map(|p| (r, p))) else {
@@ -864,9 +885,11 @@ impl Conversation {
         };
         let mut unverified = self
             .elsewhere
-            .iter()
-            .filter(|m| carries(m))
-            .any(|m| self.check(m, record, p) != Check::Other);
+            .get(&marker)
+            .into_iter()
+            .flatten()
+            .filter(|(at, m)| *at != self.id && carries(m))
+            .any(|(_, m)| self.check(m, record, p) != Check::Other);
         for m in self.comments.iter().skip(1).filter(|m| carries(m)) {
             match self.check(m, record, p) {
                 Check::Reply => return Claimed::Reply(m),
@@ -2304,7 +2327,8 @@ impl<'a> ForgejoForge<'a> {
     /// the same file: a comment it lists among its replies, or its pending claim's reply
     /// once verified ([`Conversation::claimed`]). A reply that opened a conversation at its
     /// own line brings the comments that followed it there. A comment with a record of its
-    /// own (a thread's starter) keeps its conversation when it comes to share a line.
+    /// own (a thread's starter) keeps its conversation when it comes to share a line, unless
+    /// it is a reply whose ownership is verified.
     async fn conversations(&self, repo: &str, number: u64) -> Result<Vec<Conversation>> {
         let mut groups = self.line_conversations(repo, number).await?;
         let marked = groups
@@ -2330,8 +2354,10 @@ impl<'a> ForgejoForge<'a> {
             let mut rest = std::mem::take(&mut g.comments).into_iter();
             let mut cur = g.start(rest.next().expect("a conversation has a comment"));
             for m in rest {
+                // Even one ending in a reply marker: it joins a thread only once its
+                // ownership is verified below.
                 let starter = match id_of(&m) {
-                    Some(id) if reply_footer(&m).is_none() => {
+                    Some(id) => {
                         let key = self.thread_key(repo, number, id);
                         let record = findings::read(store, &key).await?.map(|(r, _)| r);
                         let known = record.is_some();
@@ -2404,19 +2430,22 @@ impl<'a> ForgejoForge<'a> {
         if !claimed.is_empty() {
             convs = regroup(convs, &claimed);
         }
-        // What a claim sees outside its thread.
-        let footers: Vec<(String, u64, Value)> = convs
-            .iter()
-            .flat_map(|c| c.comments.iter().map(move |m| (c.path.clone(), c.id, m)))
-            .filter(|(_, _, m)| reply_footer(m).is_some())
-            .map(|(p, id, m)| (p, id, m.clone()))
-            .collect();
+        // What a claim sees outside its thread: one index per file, shared.
+        let mut files: BTreeMap<String, Footers> = BTreeMap::new();
+        for c in &convs {
+            for m in &c.comments {
+                if let Some((_, marker)) = reply_footer(m) {
+                    let file = files.entry(c.path.clone()).or_default();
+                    file.entry(marker).or_default().push((c.id, m.clone()));
+                }
+            }
+        }
+        let files: BTreeMap<String, Arc<Footers>> =
+            files.into_iter().map(|(p, f)| (p, Arc::new(f))).collect();
         for c in &mut convs {
-            c.elsewhere = footers
-                .iter()
-                .filter(|(p, id, _)| *p == c.path && *id != c.id)
-                .map(|(_, _, m)| m.clone())
-                .collect();
+            if let Some(f) = files.get(&c.path) {
+                c.elsewhere = Arc::clone(f);
+            }
         }
         Ok(convs)
     }
@@ -2455,7 +2484,7 @@ impl<'a> ForgejoForge<'a> {
                 comments,
                 writer: None,
                 writer_unread: false,
-                elsewhere: Vec::new(),
+                elsewhere: Arc::default(),
             });
         }
         Ok(out)

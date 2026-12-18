@@ -984,6 +984,7 @@ impl ForgeWrite for ForgejoForge<'_> {
             reply: digest.clone(),
             at,
             login: Some(login),
+            text: Some(findings::reply_digest(&text)),
         });
         revision = findings::replace(store, &key, &record, revision)
             .await?
@@ -1061,11 +1062,20 @@ impl ForgeWrite for ForgejoForge<'_> {
             Claimed::Reply(made) => made,
             // Our marker on another text: the reply was changed after the POST.
             Claimed::None
-                if c.comments.iter().chain(&c.elsewhere).any(|m| {
-                    m["body"]
-                        .as_str()
-                        .is_some_and(|b| b.ends_with(&format!("\n\n{marker}")))
-                }) =>
+                if c.comments
+                    .iter()
+                    .chain(
+                        c.elsewhere
+                            .get(&marker)
+                            .into_iter()
+                            .flatten()
+                            .map(|(_, m)| m),
+                    )
+                    .any(|m| {
+                        m["body"]
+                            .as_str()
+                            .is_some_and(|b| b.ends_with(&format!("\n\n{marker}")))
+                    }) =>
             {
                 return Err(Error::FindingChanged("disposition check").after_thread_reply());
             }

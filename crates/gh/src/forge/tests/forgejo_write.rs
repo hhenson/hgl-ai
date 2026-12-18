@@ -1340,6 +1340,7 @@ async fn thread_resolve_pending_claim_is_a_typed_json_conflict() {
         reply: findings::reply_digest("another disposition"),
         at: fx.now(),
         login: None,
+        text: None,
     });
     let claim = findings::replace(&store, &key(t), &record, rev)
         .await
@@ -2624,6 +2625,7 @@ async fn a_different_reply_waits_for_one_whose_outcome_is_unknown() {
         reply: findings::reply_digest("an earlier reply"),
         at: fx.now(),
         login: None,
+        text: None,
     });
     store
         .entries
@@ -3042,6 +3044,7 @@ async fn a_live_claim_is_never_taken_over_and_an_abandoned_one_is_recovered() {
         reply: findings::reply_digest("fixed"),
         at: fx.now(),
         login: None,
+        text: None,
     });
     store
         .entries
@@ -4434,4 +4437,102 @@ async fn a_paused_retry_never_posts_over_another_attempts_moved_reply() {
         ResolveOutcome::Resolved
     );
     assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+}
+
+// ---------------------------------------------------------------------------------------
+// hgl-ai#1017, r23 round 5: the claim binds the text it posted
+// ---------------------------------------------------------------------------------------
+
+/// The starter is edited after a moved reply was posted with its answer lost. The claim
+/// names the posted text, so the reply is still its own: it joins the thread and is never
+/// left as a thread of its own. The edited finding then gets a fresh disposition.
+#[tokio::test]
+async fn an_edit_around_a_lost_moved_reply_keeps_it_the_claims() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx.moving_thread();
+    let request = fx.request(t, HEAD);
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    fx.resolve_as_controller(&store, &request).await;
+    fx.fake.set(|s| s.review_answer = Answer::Ok);
+    let (reply, _) = fx.last_reply();
+    fx.edit_comment(t, |c| {
+        c["body"] = json!("[codex] (w5, gpt) P1: fix, and also the caller");
+        c["updated_at"] = json!("2026-12-03T12:00:00Z");
+    });
+    fx.advance(findings::CLAIM_TTL + 1);
+    assert_eq!(fx.state(&store).await, vec![(tid(t), false)]);
+    assert_eq!(
+        fx.resolve_as_controller(&store, &request).await,
+        ResolveOutcome::Resolved
+    );
+    assert_eq!(
+        fx.fake.posts_to("pulls/7/reviews"),
+        2,
+        "the edit gets its own"
+    );
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert!(record.replies.contains(&reply));
+    assert_eq!(fx.state(&store).await, vec![(tid(t), true)]);
+}
+
+/// A reply with a trailing newline is posted trimmed and its answer lost. The claim names
+/// the text as posted, so the retry finds it and posts nothing, after the claim's time too.
+#[tokio::test]
+async fn a_lost_reply_with_a_trailing_newline_is_found_not_posted_again() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    assert!(
+        fx.forge(Some(&store))
+            .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed\n", &none())
+            .await
+            .is_err()
+    );
+    fx.fake.set(|s| s.review_answer = Answer::Ok);
+    fx.advance(findings::CLAIM_TTL + 1);
+    let got = fx
+        .forge(Some(&store))
+        .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed\n", &none())
+        .await
+        .unwrap();
+    assert!(matches!(got, ThreadReply::Posted(_)), "{got:?}");
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert!(record.pending.is_none() && record.replies.len() == 1);
+}
+
+/// A known starter whose text ends in a reply marker (a finding quoting one) is moved onto
+/// another starter's line. It is no reply of either thread, so it keeps its own thread.
+#[tokio::test]
+async fn a_known_starter_ending_in_a_marker_keeps_its_thread_on_a_shared_line() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let a = fx
+        .fake
+        .thread("bridge-host", "[codex] (w5, gpt) P1: first", CAP, 10);
+    let quoting = fx.fake.thread(
+        "bridge-host",
+        "[codex] (w7, gpt) P1: quoted\n\n<!-- hgl-ai reply 0123456789abcdef0123456789abcdef -->",
+        CAP,
+        30,
+    );
+    // Seen once as threads: each starter has its record.
+    fx.forge(Some(&store))
+        .review_threads("alpha", 7)
+        .await
+        .unwrap();
+    fx.edit_comment(quoting, |c| c["position"] = json!(10));
+    assert_eq!(
+        fx.state(&store).await,
+        vec![(tid(a), false), (tid(quoting), false)]
+    );
+    let forge = fx.forge(None).with_existing_findings(&store);
+    let threads = forge.review_threads("alpha", 7).await.unwrap();
+    let quoted = threads.iter().find(|t| t.id == tid(quoting)).unwrap();
+    let first = quoted.first_comment.as_ref().unwrap();
+    assert!(first.body.starts_with("[codex] (w7, gpt) P1: quoted"));
 }

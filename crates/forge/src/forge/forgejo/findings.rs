@@ -70,6 +70,11 @@ pub struct Pending {
     /// claim's reply. An older claim without it is matched to this provider's login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
+    /// The digest of the exact text posted, marker included (hgl-ai#1017): the claim's
+    /// reply is the comment with this text, whatever is edited around it. An older claim
+    /// without it is matched by re-deriving `reply` from the conversation before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
