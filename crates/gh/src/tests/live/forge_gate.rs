@@ -978,6 +978,9 @@ async fn forgejo_generated_carry_and_proof_fetch_with_profile_header() {
     r.stop().await;
 }
 
+/// hgl-ai#2275: a Land check over a target and 17 peers on shared unlanded history
+/// lists the open heads once and reads every commit range from its own checkout. The
+/// forge is asked for no range, and each peer is still judged.
 #[tokio::test]
 async fn land_check_shares_ancestry_across_target_and_peers() {
     use crate::testutil::forgejo::Fixture;
@@ -993,17 +996,27 @@ async fn land_check_shares_ancestry_across_target_and_peers() {
 
     let shared = &r.head;
     let head = commit_on(&r.seed, "target", shared, "target.txt", "target\n");
-    let peer = commit_on(&r.seed, "peer", shared, "peer.txt", "peer\n");
+    let peers: Vec<(u64, String)> = (10..27)
+        .map(|n| {
+            let file = format!("peer{n}.txt");
+            (
+                n,
+                commit_on(&r.seed, &format!("peer{n}"), shared, &file, "peer\n"),
+            )
+        })
+        .collect();
     fx.api.set(|repo| {
         repo.main = r.m1.clone();
         repo.commit(shared, &r.m1);
         repo.commit(&head, shared);
-        repo.commit(&peer, shared);
         repo.pull(9, &head);
-        repo.pull(4, &peer);
+        for (n, peer) in &peers {
+            repo.commit(peer, shared);
+            repo.pull(*n, peer);
+        }
     });
 
-    r.b.state_put("train.order.demo", "9 4").await.unwrap();
+    r.b.state_put("train.order.demo", "9 10").await.unwrap();
     fx.run(async {
         let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
         let report = Box::pin(crate::land::check::check(
@@ -1018,22 +1031,48 @@ async fn land_check_shares_ancestry_across_target_and_peers() {
         .unwrap();
         let gate = report.lines.iter().find(|l| l.name == "gate").unwrap();
         assert!(gate.record.contains("not stacked"), "{}", report.text());
+        let batch = report.lines.iter().find(|l| l.name == "batch").unwrap();
+        for (n, _) in &peers {
+            assert!(batch.record.contains(&format!("#{n}")), "{}", report.text());
+        }
     })
     .await;
-
     let calls = fx.api.calls();
-    for sha in [&head, &peer] {
-        let route = format!("commits?sha={sha}");
-        assert_eq!(calls.iter().filter(|c| c.url.contains(&route)).count(), 1);
-    }
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.url.contains("commits?sha="))
+            .count(),
+        0,
+        "every range comes from the checkout"
+    );
     assert_eq!(
         calls
             .iter()
             .filter(|c| c.url.contains("pulls?state=open"))
             .count(),
-        3,
-        "the peer scan and both stack guards read the open PR heads"
+        1,
+        "the target and every peer rank against one open-head list"
     );
+
+    // A peer behind the target on the shared history is still held by it.
+    let (behind, behind_head) = &peers[0];
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+        let report = Box::pin(crate::land::check::check(
+            &forge,
+            &fx.s,
+            &r.b,
+            "demo",
+            *behind,
+            Some(behind_head),
+        ))
+        .await
+        .unwrap();
+        let gate = report.lines.iter().find(|l| l.name == "gate").unwrap();
+        assert!(gate.record.contains("stacked on #9"), "{}", report.text());
+    })
+    .await;
     r.stop().await;
 }
 

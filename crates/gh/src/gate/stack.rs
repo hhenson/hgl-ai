@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Result, order::Preference, resp};
 use crate::forge::{Forge, OpenPrHead};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) struct Rank {
@@ -71,13 +73,44 @@ pub(crate) fn blocks(
 type CommitRange = Arc<BTreeSet<String>>;
 
 /// Successful SHA-to-SHA ranges shared by the candidates in one Land check.
-/// Open PR lists and mutable metadata are still read through the forge.
+/// A Land check also passes the open-head list it judges its peers by and its
+/// scratch checkout of `main` and those heads (hgl-ai#2275): every candidate then
+/// ranks against that one list, and a range is read from the checkout. The forge
+/// answers only what the checkout cannot.
 #[derive(Default)]
 pub(crate) struct CommitRanges {
     entries: Mutex<BTreeMap<(String, String, String), CommitRange>>,
+    open: Option<Vec<OpenPrHead>>,
+    git: Option<PathBuf>,
+    forge_reads: AtomicUsize,
+    list_reads: AtomicUsize,
 }
 
 impl CommitRanges {
+    pub(crate) fn for_check(open: Option<&[OpenPrHead]>, git: Option<&Path>) -> CommitRanges {
+        CommitRanges {
+            open: open.map(<[_]>::to_vec),
+            git: git.map(Path::to_path_buf),
+            ..CommitRanges::default()
+        }
+    }
+
+    /// Forge range and open-list reads made so far.
+    pub(crate) fn forge_reads(&self) -> (usize, usize) {
+        (
+            self.forge_reads.load(Ordering::Relaxed),
+            self.list_reads.load(Ordering::Relaxed),
+        )
+    }
+
+    async fn open_heads(&self, forge: &impl Forge, repo: &str) -> Result<Vec<OpenPrHead>> {
+        if let Some(open) = &self.open {
+            return Ok(open.clone());
+        }
+        self.list_reads.fetch_add(1, Ordering::Relaxed);
+        forge.open_pr_heads(repo).await
+    }
+
     async fn read(
         &self,
         forge: &impl Forge,
@@ -95,7 +128,17 @@ impl CommitRanges {
         {
             return Ok(range);
         }
-        let range = Arc::new(forge.unlanded_commits(repo, main, head).await?);
+        let local = match &self.git {
+            Some(git) => crate::land::history::unlanded(git, main, head).await.ok(),
+            None => None,
+        };
+        let range = Arc::new(match local {
+            Some(range) => range,
+            None => {
+                self.forge_reads.fetch_add(1, Ordering::Relaxed);
+                forge.unlanded_commits(repo, main, head).await?
+            }
+        });
         self.entries
             .lock()
             .expect("commit ranges")
@@ -156,7 +199,11 @@ pub(crate) async fn predecessor_with_ranges(
 ) -> Result<Option<u64>> {
     let PredecessorContext { position, order } = context;
     let mut others = Vec::new();
-    for pr in forge.open_pr_heads(repo).await? {
+    let open = match ranges {
+        Some(ranges) => ranges.open_heads(forge, repo).await?,
+        None => forge.open_pr_heads(repo).await?,
+    };
+    for pr in open {
         if pr.number == 0 {
             return Err(resp("open PRs", "invalid number"));
         }
@@ -305,6 +352,69 @@ mod tests {
                 "{route}"
             );
         }
+    }
+
+    /// hgl-ai#2275: without a checkout, one Land check still reads each range once,
+    /// and its candidates rank against the open-head list it was given.
+    #[tokio::test]
+    async fn one_land_check_reads_each_range_once_against_its_open_list() {
+        let (main, head, peer, shared) = (
+            "a".repeat(40),
+            "b".repeat(40),
+            "c".repeat(40),
+            "d".repeat(40),
+        );
+        let fx = Fixture::new(&["r"]);
+        fx.api.set(|r| {
+            r.main = main.clone();
+            r.pull(9, &head);
+            r.pull(4, &peer);
+            r.commit(&head, &shared);
+            r.commit(&peer, &shared);
+            r.commit(&shared, &main);
+        });
+        let open = [
+            OpenPrHead {
+                number: 9,
+                head: head.clone(),
+            },
+            OpenPrHead {
+                number: 4,
+                head: peer.clone(),
+            },
+        ];
+        let ranges = CommitRanges::for_check(Some(&open), None);
+        fx.run(async {
+            let forge = forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
+            for (pr, candidate, expected) in [(9, &head, Some(4)), (4, &peer, None)] {
+                let context = PredecessorContext {
+                    position: None,
+                    order: &Preference::default(),
+                };
+                assert_eq!(
+                    predecessor_with_ranges(
+                        &forge,
+                        "r",
+                        pr,
+                        candidate,
+                        &main,
+                        context,
+                        Some(&ranges)
+                    )
+                    .await
+                    .unwrap(),
+                    expected,
+                );
+            }
+        })
+        .await;
+        assert_eq!(ranges.forge_reads(), (2, 0));
+        let calls = fx.api.calls();
+        for sha in [&head, &peer] {
+            let route = format!("commits?sha={sha}");
+            assert_eq!(calls.iter().filter(|c| c.url.contains(&route)).count(), 1);
+        }
+        assert!(!calls.iter().any(|c| c.url.contains("pulls?state=open")));
     }
 
     #[tokio::test]

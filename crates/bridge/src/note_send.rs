@@ -51,6 +51,19 @@ const PR_REVIEW_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(16 * 60);
 /// Connection handlers kept in flight at once; a turn needs one, two at most.
 const MAX_IN_FLIGHT: usize = 8;
+/// The bridge's bound on the evidence check of a stamped Land ask (hgl-ai#2275). The
+/// check reads every open pull request of the repository; the serial check took 78 s
+/// on 15 Dec. When the bound runs out, the ask is refused before publication.
+pub const LAND_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
+/// A Land ask's exchange: its check, then publication and the reply. The bridge never
+/// cancels a publication it has started, so a caller can tell a refusal from a send.
+const LAND_ASK_TIMEOUT: Duration = Duration::from_secs(120 + 60);
+
+/// Whether a note is a Land ask, which the bridge checks before publishing for the
+/// controller. Only the controller's are checked; any sender gets the longer exchange.
+pub fn is_land_ask(kind: Kind, recipient: &Seat, body: &str) -> bool {
+    kind == Kind::Note && recipient.as_str() == "operator" && body.trim_start().starts_with("Land:")
+}
 
 /// A note an agent asks the bridge to send. Only these fields come from the agent:
 /// `to`, `kind`, `body`, `priority`, `class`, `branch`, `base` and assignment override reasons.
@@ -290,6 +303,13 @@ impl Endpoint {
                     Command::Note { draft } if draft.kind == Kind::Assign => {
                         encode_reply(handler.send(*draft).await)
                     }
+                    // The handler bounds the Land check itself. Once publication starts,
+                    // finish it and send the answer, including after a stop.
+                    Command::Note { draft } if is_land_ask(draft.kind, &draft.to, &draft.body) => {
+                        let reply = encode_reply(handler.send(*draft).await);
+                        deadline = Instant::now() + EXCHANGE_TIMEOUT;
+                        reply
+                    }
                     Command::Note { draft } => tokio::select! {
                         _ = timeout_at(deadline, &mut drain) => return,
                         result = handler.send(*draft) => encode_reply(result),
@@ -356,6 +376,16 @@ fn encode_reply<T: Serialize>(result: Result<T, String>) -> serde_json::Result<V
             error: Some(refusal(message)),
         },
     })
+}
+
+/// A note was submitted, but its answer was lost: the bridge may have published it.
+pub fn indeterminate_note(land_ask: bool, reason: impl std::fmt::Display) -> String {
+    let check = if land_ask {
+        "Check `hgl-ai land pending` for the head before retrying. A retry with the same body is checked again and the hub keeps one copy."
+    } else {
+        "Check before retrying. The hub keeps one copy of an identical note sent within a day."
+    };
+    format!("Note publication outcome unknown; it may have been published. {check} {reason}")
 }
 
 /// Submit `draft` to the turn's bridge endpoint and return what it sent.
@@ -427,11 +457,16 @@ async fn exchange<T: serde::de::DeserializeOwned>(
         return Err(format!("note send endpoint {endpoint} is not loopback"));
     }
     let staging = matches!(command, Command::PrReview { .. });
+    let note = match &command {
+        Command::Note { draft } => Some(is_land_ask(draft.kind, &draft.to, &draft.body)),
+        _ => None,
+    };
     // Allow the bridge its full operation budget in addition to transport.
     let budget = EXCHANGE_TIMEOUT
         + match &command {
             Command::PrReview { .. } => PR_REVIEW_TIMEOUT,
             Command::Resolve { .. } => RESOLUTION_TIMEOUT,
+            Command::Note { .. } if note == Some(true) => LAND_ASK_TIMEOUT,
             _ => Duration::ZERO,
         };
     let mut submitted = false;
@@ -481,6 +516,9 @@ async fn exchange<T: serde::de::DeserializeOwned>(
         .unwrap_or_else(|_| Err("the bridge's note send endpoint did not answer in time".into()));
     match result {
         Err(reason) if submitted && staging => Err(indeterminate_review(reason)),
+        Err(reason) if submitted && let Some(land_ask) = note => {
+            Err(indeterminate_note(land_ask, reason))
+        }
         Err(reason) if submitted => lost_ack.ok_or(reason),
         result => result,
     }
@@ -732,6 +770,110 @@ mod tests {
         };
         tokio::join!(endpoint.serve(rx, &handler), client);
         assert!(handler.finished.notified().now_or_never().is_some());
+    }
+
+    /// A Land ask handler: it starts, waits to be released, then answers `answer`.
+    struct LandAsk {
+        started: Notify,
+        release: Notify,
+        answer: Result<(), String>,
+    }
+
+    impl Handler for LandAsk {
+        fn send<'a>(
+            &'a self,
+            draft: Draft,
+        ) -> Pin<Box<dyn Future<Output = Result<Sent, String>> + Send + 'a>> {
+            Box::pin(async move {
+                assert!(is_land_ask(draft.kind, &draft.to, &draft.body));
+                self.started.notify_one();
+                self.release.notified().await;
+                self.answer.clone().map(|()| sent(Kind::Note, None))
+            })
+        }
+    }
+
+    fn land_ask(answer: Result<(), String>) -> (LandAsk, Draft) {
+        let handler = LandAsk {
+            started: Notify::new(),
+            release: Notify::new(),
+            answer,
+        };
+        let draft = serde_json::from_value(serde_json::json!({
+            "kind": "note", "to": "operator",
+            "body": format!("Land: demo#7 head {}\nBuilds: 2333a1", "f".repeat(40)),
+        }))
+        .unwrap();
+        (handler, draft)
+    }
+
+    /// hgl-ai#2275: a Land ask's check took 64 to 78 s against the 60 s exchange. The
+    /// exchange now waits for the bridge's own bounded check and finishes a started
+    /// publication even when the turn stops.
+    #[tokio::test]
+    async fn a_land_ask_outlasts_a_slow_check_and_a_stop() {
+        let (handler, draft) = land_ask(Ok(()));
+        let endpoint = Endpoint::bind().await.unwrap();
+        let (stop, rx) = watch::channel(false);
+        let mut server = Box::pin(endpoint.serve(rx, &handler));
+        let address = endpoint.address();
+        let request = submit(&address, endpoint.token(), draft);
+        tokio::pin!(request);
+        tokio::select! {
+            _ = handler.started.notified() => {}
+            result = &mut request => panic!("premature response: {result:?}"),
+            () = &mut server => panic!("endpoint stopped before the check"),
+        }
+        tokio::time::pause();
+        stop.send(true).unwrap();
+        tokio::time::advance(LAND_CHECK_TIMEOUT).await;
+        tokio::time::resume();
+        // The endpoint sees the expired exchange deadline and the stop first.
+        tokio::select! {
+            biased;
+            () = &mut server => panic!("the endpoint dropped the Land check"),
+            result = &mut request => panic!("answered during the check: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        handler.release.notify_one();
+        let (answer, ()) = tokio::join!(request, server);
+        assert_eq!(answer.unwrap().note.kind, Kind::Note);
+    }
+
+    /// hgl-ai#2275: a complete refusal is relayed as it is. An answer lost after the
+    /// ask was submitted says the outcome is unknown and how to check it.
+    #[tokio::test]
+    async fn a_lost_land_ask_answer_is_unknown_and_a_refusal_is_not() {
+        let (handler, draft) = land_ask(Err("refused: stale build 2333a1".into()));
+        let endpoint = Endpoint::bind().await.unwrap();
+        let (stop, rx) = watch::channel(false);
+        let client = async {
+            handler.release.notify_one();
+            let error = submit(&endpoint.address(), endpoint.token(), draft.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(error, "refused: stale build 2333a1");
+            stop.send(true).unwrap();
+        };
+        tokio::join!(endpoint.serve(rx, &handler), client);
+
+        let (handler, draft) = land_ask(Ok(()));
+        let endpoint = Endpoint::bind().await.unwrap();
+        let (_stop, rx) = watch::channel(false);
+        let mut server = Box::pin(endpoint.serve(rx, &handler));
+        let address = endpoint.address();
+        let request = submit(&address, endpoint.token(), draft);
+        tokio::pin!(request);
+        tokio::select! {
+            _ = handler.started.notified() => {}
+            result = &mut request => panic!("premature response: {result:?}"),
+            () = &mut server => panic!("endpoint stopped before the check"),
+        }
+        // The bridge disappears while the ask may be publishing.
+        drop(server);
+        let error = request.await.unwrap_err();
+        assert!(error.contains("outcome unknown"), "{error}");
+        assert!(error.contains("hgl-ai land pending"), "{error}");
     }
 
     fn sent(kind: Kind, head: Option<&str>) -> Sent {
