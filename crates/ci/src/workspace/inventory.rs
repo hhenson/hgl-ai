@@ -393,6 +393,12 @@ fn exclusion(c: &Case) -> Option<&'static str> {
         }
         (
             "hgl-ai-build",
+            "apple_paths_depfiles_and_forced_includes" | "apple_forwarding_and_response_files",
+        ) if c.platform == "macos" && c.name.starts_with("exec::local::ccache::tests::") => {
+            Some("Apple Clang at /usr/bin/clang++")
+        }
+        (
+            "hgl-ai-build",
             "limit_kills_only_the_over_budget_tree"
             | "sibling_failure_stops_and_drains_the_other_tree"
             | "cleanup_observes_stop_deadline_and_worker_rss"
@@ -443,7 +449,8 @@ fn exclusion(c: &Case) -> Option<&'static str> {
             | "a_cut_off_fetch_leaves_its_late_write_in_the_replaced_root"
             | "a_configured_default_serves_without_a_host_default"
             | "a_profiled_lane_that_builds_no_rust_serves"
-            | "fetch_profile_contains_hostile_npm_config_and_git_prepare",
+            | "fetch_profile_contains_hostile_npm_config_and_git_prepare"
+            | "profiled_step_reads_only_its_seed",
         ) => Some("native builder account outside Seatbelt"),
         (
             "hgl-ai-cap",
@@ -1011,6 +1018,27 @@ mod tests {
             target: "lib:demo".into(),
             features: vec![],
             name: "works".into(),
+        }
+    }
+
+    #[test]
+    fn the_macos_only_ccache_ignores_are_manual_on_macos() {
+        for name in [
+            "exec::local::ccache::tests::apple_paths_depfiles_and_forced_includes",
+            "exec::local::ccache::tests::apple_forwarding_and_response_files",
+            "exec::local::ccache::store::tests::profiled_step_reads_only_its_seed",
+        ] {
+            let mut c = case();
+            c.platform = "macos".into();
+            c.package = "hgl-ai-build".into();
+            c.target = "lib:hgl_ai_build".into();
+            c.features = vec!["integration-tests".into()];
+            c.name = name.into();
+            assert!(exclusion(&c).is_some(), "{name}");
+            if name.contains("::apple_") {
+                c.platform = "linux".into();
+                assert!(exclusion(&c).is_none(), "{name}");
+            }
         }
     }
 
