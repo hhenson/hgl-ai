@@ -178,8 +178,8 @@ pub(crate) fn current_implementor<'a>(
     .then_some(first)
 }
 
-fn handoff(tree: &TreeRecord) -> Option<u64> {
-    tree.handoff_seq.max(tree.seq)
+fn handoff(tree: &TreeRecord) -> (Option<i128>, Option<u64>) {
+    tree.handoff_position()
 }
 
 pub(crate) fn current_trees<'a>(
@@ -188,11 +188,11 @@ pub(crate) fn current_trees<'a>(
     issue: u64,
 ) -> Vec<&'a TreeRecord> {
     let mine = |t: &&TreeRecord| t.task.repo == repo && !t.review && t.task.issue == issue;
-    let newest = trees.iter().filter(mine).filter_map(handoff).max();
+    let newest = trees.iter().filter(mine).map(handoff).max();
     trees
         .iter()
         .filter(mine)
-        .filter(|t| handoff(t) == newest)
+        .filter(|t| Some(handoff(t)) == newest)
         .collect()
 }
 
@@ -491,9 +491,13 @@ mod tests {
             families: Vec::new(),
             class: None,
             class_seq: None,
+            class_stream: None,
+            created_stream: None,
             seq: None,
+            notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
+            assign_done_stream: None,
             assign_done_seq: None,
             sequence_start: None,
         }
@@ -709,6 +713,15 @@ mod tests {
         assert_eq!(seats(&mixed), ["w1"]);
         let mixed = vec![at("w1", Some(10), Some(30)), at("w2", Some(40), None)];
         assert_eq!(seats(&mixed), ["w2"]);
+        let mut transferred = [at("w1", Some(40), Some(1)), at("w2", Some(2), Some(2))];
+        transferred[0].notes_stream = Some(20);
+        transferred[1].notes_stream = Some(20);
+        assert_eq!(seats(&transferred), ["w2"]);
+        transferred[0].handoff_seq = Some(41);
+        transferred[0].notes_stream = Some(10);
+        assert_eq!(seats(&transferred), ["w2"]);
+        transferred[0].notes_stream = Some(20);
+        assert_eq!(seats(&transferred), ["w1"]);
     }
 
     #[test]

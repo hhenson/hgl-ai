@@ -694,6 +694,7 @@ async fn inbox_release_writes_require_the_controller_bridge() {
         created_at: now,
     };
     let rec = InboxRelease {
+        notes_stream: None,
         fence: Some(ReleaseFence {
             generation: 1,
             lease_token: "token-gen-1".into(),
@@ -711,6 +712,7 @@ async fn inbox_release_writes_require_the_controller_bridge() {
         purge_slots: Default::default(),
     };
     let rec2 = InboxRelease {
+        notes_stream: None,
         fence: Some(ReleaseFence {
             generation: 2,
             lease_token: "token-gen-2".into(),
@@ -728,6 +730,7 @@ async fn inbox_release_writes_require_the_controller_bridge() {
         purge_slots: Default::default(),
     };
     let forged = InboxRelease {
+        notes_stream: None,
         fence: None,
         decisions: [(
             99,

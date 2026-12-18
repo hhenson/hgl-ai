@@ -173,6 +173,7 @@ pub(super) async fn open_pulls<G: Gh>(
                 return Err(bad());
             }
             Ok(OpenPull {
+                author: pr["user"]["login"].as_str().map(str::to_owned),
                 number: pr["number"].as_u64().filter(|n| *n != 0).ok_or_else(bad)?,
                 head: head.to_owned(),
                 branch: pr["head"]["ref"]

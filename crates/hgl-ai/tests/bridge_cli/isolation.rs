@@ -268,6 +268,7 @@ async fn stage(
     let seat = cfg.controller().unwrap();
     let lock = hgl_ai_proto::seat_lock_key(&seat);
     let lease = admin.lock_acquire(&lock, "previous").await.unwrap();
+    let stream = admin.notes_created().await.unwrap();
     let seq = admin
         .send(&Note::new(
             Seat::new("coord").unwrap(),
@@ -279,6 +280,7 @@ async fn stage(
         .unwrap()
         .seq;
     let mut pending = InboxRelease {
+        notes_stream: Some(stream),
         fence: Some(ReleaseFence {
             generation,
             lease_token: lease.record().token.clone(),
@@ -355,13 +357,18 @@ async fn serve(
     let mut log = BufReader::new(bridge.0.stderr.take().unwrap())
         .lines()
         .map(Result::unwrap);
-    // Adoption and settlement each persist one index revision.
-    // Notice publication and payload cleanup each persist another.
-    for _ in 0..if notice.is_some() { 4 } else { 2 } {
+    // Follow the adoption, settlement and notice cleanup writes.
+    let (settled, revision) = loop {
         assert_eq!(changes.next().await.unwrap().unwrap(), key);
-    }
-    let (settled, revision) = authority.inbox_release_get(&seat).await.unwrap();
-    assert!(settled.is_empty());
+        let (record, revision) = authority.inbox_release_get(&seat).await.unwrap();
+        if record.is_empty() {
+            break (record, revision);
+        }
+    };
+    assert_eq!(
+        settled.notes_stream,
+        Some(admin.notes_created().await.unwrap())
+    );
     let fence = settled.fence.unwrap();
     assert_eq!(fence.generation, generation + 1);
     if let Some(id) = notice {

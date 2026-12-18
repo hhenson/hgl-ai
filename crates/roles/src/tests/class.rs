@@ -1,5 +1,137 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn a_fresh_checkout_takes_the_creators_class_after_an_unstamped_predecessor() {
+    use hgl_ai_tree::Registry as _;
+    for kind in [Kind::Assign, Kind::Sendback] {
+        let h = harness();
+        h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+        let mut n = note(kind, "w1", 23, "new checkout");
+        n.class = Some(TaskClass::Complex);
+        let prior = serde_json::from_value(serde_json::json!({
+            "host":"build-0", "seat":"w2", "task":n.task(), "seq":40,
+            "class":TaskClass::Simple, "class_seq":40, "handoff_seq":40,
+            "path":"elsewhere", "created_at":"20261127T100000Z"
+        }))
+        .unwrap();
+        h.bus.tree_put(&prior).await.unwrap();
+        let (tx, j) = h.start(&["w1"]);
+        h.bus.deliver_in_stream("w1", 20, 1, 1, n);
+        h.bus
+            .until("creator settled", || h.bus.events(1) == [Ev::Ack])
+            .await;
+        let check = || {
+            let f = hgl_ai_tree::read_task(&h.work().join("w1/demo-23")).unwrap();
+            let t = &h.bus.trees()["build-1.w1.demo-23"];
+            assert_eq!(
+                (f.class, f.class_stream, f.class_seq),
+                (Some(TaskClass::Complex), Some(20), Some(1))
+            );
+            assert_eq!(
+                (t.class, t.class_stream, t.class_seq),
+                (f.class, f.class_stream, f.class_seq)
+            );
+        };
+        check();
+        // The other seat's unstamped 40 is still registered on every reuse.
+        for (seq, class) in [(2, None), (3, Some(TaskClass::Complex))] {
+            let mut n = note(Kind::Sendback, "w1", 23, "reuse checkout");
+            n.class = class;
+            h.bus.deliver_in_stream("w1", 20, seq, 1, n);
+            h.bus
+                .until("reuse settled", || h.bus.events(seq) == [Ev::Ack])
+                .await;
+            check();
+        }
+        stop_after_fetch(tx, j).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn class_evidence_follows_its_own_generation_through_reuse() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    for (stream, seq, kind, class, expected, origin, at) in [
+        (
+            10,
+            40,
+            Kind::Assign,
+            Some(TaskClass::Simple),
+            TaskClass::Simple,
+            10,
+            40,
+        ),
+        (
+            10,
+            39,
+            Kind::Sendback,
+            Some(TaskClass::Complex),
+            TaskClass::Simple,
+            10,
+            40,
+        ),
+        (20, 1, Kind::Sendback, None, TaskClass::Simple, 10, 40),
+        (
+            20,
+            2,
+            Kind::Sendback,
+            Some(TaskClass::Standard),
+            TaskClass::Standard,
+            20,
+            2,
+        ),
+        (
+            10,
+            41,
+            Kind::Sendback,
+            Some(TaskClass::Complex),
+            TaskClass::Standard,
+            20,
+            2,
+        ),
+        (
+            20,
+            3,
+            Kind::Sendback,
+            Some(TaskClass::Complex),
+            TaskClass::Complex,
+            20,
+            3,
+        ),
+    ] {
+        let mut n = note(kind, "w1", 23, "class");
+        n.class = class;
+        h.bus.deliver_in_stream("w1", stream, seq, 1, n);
+        h.bus
+            .until("class delivery settled", || h.bus.events(seq) == [Ev::Ack])
+            .await;
+        let f = hgl_ai_tree::read_task(&h.work().join("w1/demo-23")).unwrap();
+        let t = &h.bus.trees()["build-1.w1.demo-23"];
+        assert_eq!((t.created_stream, t.seq), (Some(10), Some(40)));
+        assert_eq!(
+            (f.class, f.class_stream, f.class_seq),
+            (Some(expected), Some(origin), Some(at))
+        );
+        assert_eq!(
+            (t.class, t.class_stream, t.class_seq),
+            (f.class, f.class_stream, f.class_seq)
+        );
+        if seq == 40 || seq == 39 {
+            // Simulate an upgrade before both the delayed same-stream
+            // Sendback and the first unclassed replacement-stream handoff.
+            use hgl_ai_tree::Registry as _;
+            let mut legacy = f;
+            legacy.class_stream = None;
+            hgl_ai_tree::write_task(&h.work().join("w1/demo-23"), &legacy).unwrap();
+            let mut record = t.clone();
+            record.class_stream = None;
+            h.bus.tree_put(&record).await.unwrap();
+        }
+    }
+    stop_after_fetch(tx, j).await;
+}
+
 /// r1's minor 5 and r3's finding 3 on hgl-ai PR 25: a tree made anew for a task begun
 /// elsewhere (another host, another seat) takes the class of the record its notes set last,
 /// by stream sequence, not by tree creation.
@@ -25,9 +157,13 @@ async fn a_recreated_tree_keeps_the_class_from_its_record() {
             families: vec![],
             class,
             class_seq,
+            class_stream: None,
+            created_stream: None,
             seq: None,
+            notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
+            assign_done_stream: None,
             assign_done_seq: None,
             sequence_start: None,
         };

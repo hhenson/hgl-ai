@@ -10,6 +10,9 @@ use crate::{Seat, TaskKey};
 /// `task.json`: what the bridge knows about one task directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskFile {
+    /// HGL_NOTES generation of this admission, captured on delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_stream: Option<i128>,
     pub seat: Seat,
     pub repo: String,
     pub issue: u64,
@@ -64,6 +67,12 @@ pub struct TaskFile {
     /// (an older note delivered again) changes nothing (PROTO-21).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_seq: Option<u64>,
+    /// Generation of class_seq, independent of a later unclassed handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_stream: Option<i128>,
+    /// Generation of seq at creation, independent of later handoffs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_stream: Option<i128>,
     /// The stream sequence of the newest `assign` or `sendback` a turn in this tree ran
     /// (PROTO-21): verdicts go to the task's tree with the newest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,6 +81,9 @@ pub struct TaskFile {
     /// `sendback` in the same or a subsequent turn advances `handoff_seq`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assign_seq: Option<u64>,
+    /// Stream of the completed assignment, independent of later handoffs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign_done_stream: Option<i128>,
     /// The stream sequence of the newest `assign` whose turn completed cleanly in this tree
     /// (hgl-ai#467): a redelivery of that assignment after a lost ack starts no second turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +97,12 @@ pub struct TaskFile {
 }
 
 impl TaskFile {
+    /// A legacy class sequence shares the checkout's handoff generation.
+    pub fn class_position(&self) -> Option<(Option<i128>, u64)> {
+        self.class_seq
+            .map(|n| (self.class_stream.or(self.notes_stream), n))
+    }
+
     /// The local branch checked out in an implementor tree.
     pub fn local(&self) -> Option<&str> {
         self.local_branch.as_deref().or(self.branch.as_deref())
@@ -107,8 +125,25 @@ impl TaskFile {
         }
     }
 
+    /// An interrupted assignment can replay while a follow-up is using the
+    /// checkout. A legacy checkout has no stream to rule out that replay.
+    pub fn unfinished_assign(&self, stream: Option<i128>) -> Option<u64> {
+        if self.review || (self.notes_stream.is_some() && self.notes_stream != stream) {
+            return None;
+        }
+        self.assign_seq
+            .or_else(|| self.handoff_seq.is_none().then_some(self.seq).flatten())
+            .filter(|seq| {
+                self.assign_done_stream != self.notes_stream || self.assign_done_seq < Some(*seq)
+            })
+    }
+
     /// Highest stream sequence of an assignment or handoff recorded on this tree.
     pub fn effective_seq(&self) -> Option<u64> {
+        if self.notes_stream.is_some() {
+            // Creation and completion may belong to a retired stream.
+            return self.handoff_seq.or(self.assign_seq).or(self.seq);
+        }
         [
             self.seq,
             self.assign_seq,

@@ -23,9 +23,12 @@ pub struct Fleet {
     /// Additional watched repositories to build on the nightly tick.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub nightly_repos: BTreeSet<String>,
-    /// Most tasks and pull requests needing work per repository; a repository not listed has no cap.
+    /// Worker slots through landing per repository. Unlisted repositories have no cap.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub open_prs: BTreeMap<String, u32>,
+    /// Coordinator authorization for new feature assignments. Default paused.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub feature_intake: bool,
     /// Minutes of continuous spare intake capacity before each alert.
     pub idle_intake_minutes: std::num::NonZeroU32,
     /// Optional repository-specific subset of the implementor pool for intake alerts.
@@ -69,6 +72,7 @@ impl Default for Fleet {
         Self {
             nightly_repos: BTreeSet::new(),
             open_prs: BTreeMap::new(),
+            feature_intake: false,
             idle_intake_minutes: std::num::NonZeroU32::new(30).unwrap(),
             intake_seats: BTreeMap::new(),
             prefer: Vec::new(),
@@ -89,7 +93,7 @@ impl Default for Fleet {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preference {
-    /// A dedicated seat or model whose work is outside repository caps.
+    /// Obsolete preference retained for config check. Never authorizes an exception.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub outside_cap: bool,
     /// The task class the row is for; absent: every class.
@@ -335,6 +339,11 @@ pub fn render(cfg: &crate::Config) -> String {
             caps.join(", ")
         );
     }
+    s.push_str(
+        "- Report held work and caps, owner PRs separately, actual landings this interval \
+         and justified exceptions. For --over-cap and --second-task use \
+         'landing general | current fault | concrete fix' or 'landing #N | current blocker | concrete fix'.\n",
+    );
     let pool = &cfg.github.implementor_pool;
     if pool.seats.is_empty() {
         s.push_str("- Worker pool: none; `pick-worker` names no seat.\n");
@@ -425,10 +434,9 @@ pub fn render(cfg: &crate::Config) -> String {
                 let _ = write!(s, " models {};", models.join(", "));
             }
             s.pop();
-            if p.outside_cap {
-                s.push_str(" (outside the cap)");
-            }
-            if let Some(n) = &p.note {
+            if let Some(n) = &p.note
+                && !n.trim().eq_ignore_ascii_case("outside the cap")
+            {
                 let _ = write!(s, " ({})", text(n));
             }
             s.push('\n');
@@ -627,14 +635,16 @@ seats = []
     fn fleet_policy_round_trips_and_defaults_the_owner_only_list() {
         let c = parse("").unwrap();
         assert!(c.fleet.is_default());
+        assert!(!c.fleet.feature_intake);
         assert_eq!(c.fleet.owner_only, default_owner_only());
         let c = parse(
-            "[fleet]\nstatus_post_every = \"3h\"\n[fleet.open_prs]\ndemo = 4\n\
+            "[fleet]\nfeature_intake = true\nstatus_post_every = \"3h\"\n[fleet.open_prs]\ndemo = 4\n\
              [[fleet.prefer]]\nclass = \"simple\"\nwork = \"docs\"\nseats = [\"w1\"]\n\
              models = [\"m-light\"]\nhours = \"22:00-06:00\"\nnote = \"off-peak metered\"\n\
              [[fleet.track]]\nissue = \"demo#7\"\nthrough = 6\n",
         )
         .unwrap();
+        assert!(c.fleet.feature_intake);
         assert_eq!(c.fleet.open_prs["demo"], 4);
         assert_eq!(c.fleet.track[0].through, Some(6));
         assert_eq!(c.fleet.prefer[0].class, Some(TaskClass::Simple));

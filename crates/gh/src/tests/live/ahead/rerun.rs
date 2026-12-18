@@ -119,7 +119,7 @@ async fn rerun_eviction_and_terminal_publication_preserve_the_only_pass() {
         Publication::AfterEviction,
     ] {
         let t = Rig::manual(false).await;
-        eviction_race(&t, order).await;
+        Box::pin(eviction_race(&t, order)).await;
         t.r.stop().await;
     }
 }

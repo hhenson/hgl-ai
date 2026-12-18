@@ -459,9 +459,13 @@ mod tests {
             families: vec![],
             class: None,
             class_seq: None,
+            class_stream: None,
+            created_stream: None,
             seq: Some(seq),
+            notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
+            assign_done_stream: None,
             assign_done_seq: None,
             sequence_start: None,
         }
@@ -483,6 +487,8 @@ mod tests {
         let w1 = host.seats[0].seat.clone();
         assert_eq!(snapshot.seats.keys().collect::<Vec<_>>(), [&w1]);
         host.seats[0].turn = Some(SeatTurn {
+            handoff_seq: None,
+            notes_stream: None,
             through: None,
             task: None,
             review: false,

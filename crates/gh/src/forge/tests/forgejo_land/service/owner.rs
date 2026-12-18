@@ -253,6 +253,14 @@ async fn owner_ledger_commit_orders_with_withdrawal_and_identical_replacement() 
 
 #[tokio::test]
 async fn owner_request_uses_one_lease_for_one_exact_landing() {
+    // Keep setup and replay out of the held merge's poll frame on the
+    // 2 MiB test stack.
+    let (r, t, seq, request) = Box::pin(request_protected_landing()).await;
+    Box::pin(check_lease_during_merge(&r)).await;
+    Box::pin(check_owner_replay(&r, &t, seq, request)).await;
+}
+
+async fn request_protected_landing() -> (Rig, Target, u64, u64) {
     let (r, t) = Box::pin(Rig::owner_pr(true)).await;
     let seq = Box::pin(r.register(&t)).await;
     let attr = crate::authors::bound(&r.b, "alpha", 7, "feature", None)
@@ -274,13 +282,17 @@ async fn owner_request_uses_one_lease_for_one_exact_landing() {
             .is_empty()
     );
     assert!(recovery_pending(&r.lander, &r.s, "alpha").await.unwrap());
+    (r, t, seq, request)
+}
+
+async fn check_lease_during_merge(r: &Rig) {
     let (arrived, held) = tokio::sync::oneshot::channel();
     let (resume, wait) = tokio::sync::oneshot::channel();
     r.fx.fake
         .on(Method::Post, "pulls/7/merge", 1, Hook::Hold(arrived, wait));
     let mut first = Box::pin(r.round());
     tokio::select! {
-        _ = &mut first => panic!("did not merge: {:?} {:?}", r.records().await, r.heartbeat().await),
+        _ = &mut first => panic!("did not merge: {:?} {:?}", Box::pin(r.records()).await, Box::pin(r.heartbeat()).await),
         result = held => result.unwrap(),
     }
     Box::pin(r.round()).await;
@@ -290,7 +302,10 @@ async fn owner_request_uses_one_lease_for_one_exact_landing() {
     ));
     resume.send(()).unwrap();
     first.await;
-    assert!(r.command(&t, Action::Request(seq)).await.is_err());
+}
+
+async fn check_owner_replay(r: &Rig, t: &Target, seq: u64, request: u64) {
+    assert!(r.command(t, Action::Request(seq)).await.is_err());
     Box::pin(r.replay_request(request)).await;
     Box::pin(r.round()).await;
     r.assert_once_for(&[42, 7]).await;

@@ -304,11 +304,11 @@ repository per day.
   The console viewer needs read access to `HGL_STATE/dispatch.idle`.
 - `caps` holds the coordinator observation time, cadence, note cursor, pending assignments
   and per-repository limits, counts, tasks without PRs and PR heads with reasons.
-  The current implementation excludes clean and exempt PRs from its capacity
-  total. Its published count and idle report can therefore show room despite a
-  full policy cap; they are not full-lifecycle admission authority. Enforcement
-  and corrected reporting remain pending #2268. Until verified deployed, the
-  controller reconciles all unlanded work and concrete exceptions itself.
+  A worker slot runs from assignment to landing or explicit task closure
+  (ROLE-26, #2268). Pair by PR number first, then by a unique local branch.
+  Count ambiguous assignments separately. Draft, Ready, clean,
+  gate, sign-off, hold, landing and stack withdrawal for rework all retain it.
+  Owner-authored PRs (`owner = true`) appear separately. Unknown authors count.
   ROLE-26 requires each feature to retain capacity through landing, including
   clean review and gate waits. Balance intake against actual landings and
   downstream capacity. Stack on Ready to expose conflicts early; withdraw items
@@ -316,16 +316,57 @@ repository per day.
   and block dependents. Re-entry needs a new canonical Ready at the corrected head.
   After two intervals the row expires. Only the coordinator writes it. Reload hub
   grants on upgrade. `pick-worker` and `assign` include subsequent assignments and
-  recheck open PRs and mutable Land evidence under the current implementation.
+  recheck open PRs, mutable Land evidence and closed unpaired tasks.
+  Missing or stale capacity stops intake even for uncapped repositories.
+  On restart the coordinator recovers reservations from the last observation
+  and checks each delivery against its own completion and end markers.
+  Inbox settlement or a missing tree cannot end admitted work. Recreating
+  the notes stream resets the cursor and preserves unfinished admissions.
+  Assign requires an individual recipient. A resend must still match its
+  reservation after the hub gates.
+  The bridge owns cleanup.
   The publishing CLI, bridge or sequence responder holds `lock.dispatch.assign`
   through broker acknowledgement. A timeout can leave a publish in flight.
-  Configure `max_active` and explicit `free_when = "closed"` in
-  `[github.implementor_pool]` to retain tasks through landing. The current code
-  default remains `clean`; #2268 tracks the default, legacy settings and deployment.
-  Early seat release does not authorize admission against occupied repository
-  slots. `--second-task REASON` overrides the seat limit independently of
-  `--over-cap`; both require the concrete current landing-blocker justification
-  under ROLE-26. The decision log records both reasons before publication.
+  Capacity and task-end writers take `lock.dispatch.commit` and invalidate
+  any outstanding assignment position before updating KV. The broker checks
+  the writer's reserved sequence and message ID in the target bucket. Dispatch
+  reserves its note position and advances the internal `_dispatch.commit`
+  markers in `HGL_STATE` and `HGL_ENDED` before checking the lease, capacity
+  revision and matching end. If an earlier publisher commits before the
+  reserved position, dispatch includes that work in its final capacity check.
+  Later writes invalidate the reserved position even after lease loss.
+  Only an explicit rejection of the reserved position permits automatic retry.
+  Upgrade the coordinator, bridges and publishers together before relying on
+  this check.
+  Set `max_active` (default 1) in `[github.implementor_pool]`. The default
+  `free_when = "closed"` also applies to legacy `ready`, `clean` and both
+  `count_in_review` values. Audit early settings and obsolete preference
+  exemptions with `hgl-ai config check FILE`.
+- Only fixes to a current landing fault qualify for `--over-cap` (repository)
+  or `--second-task` (seat). Supply each reason on one line, up to 300 bytes
+  after escaping. Identify the scope, describe the failure and state its fix,
+  for example `landing general | gate loses verdicts | restore verdict lookup`
+  or `landing #42 | predecessor blocks merge | repair dependency order`.
+  Use a current PR or unpaired task number in this repository. The dispatcher
+  attests to the fault and remedy. Priority and preferences grant no exception.
+  Both reasons enter `decisions.log` before publication. Count admitted fixes.
+- Keep `[fleet] feature_intake = false` (default) on the coordinator for #2268.
+  Its `caps` observation controls direct and sequenced starts. Only an explicit
+  `true` resumes feature intake. Same-task follow-ups and logged landing fixes
+  remain available during the pause. Each limit needs its own exception.
+  Recheck named blockers against the forge before publication.
+  Until verified handover the operator
+  deploys through the existing reviewed management path. The controller verifies
+  a fresh `hgl-ai state get caps` row and `hgl-ai gh pick-worker --json REPO ISSUE`
+  counts and refusals against the forge and live assignments. Match by PR number
+  or local branch and verify unpaired issue states directly.
+  At cursor 104192 the old hgl-ai count was 18/8. Exclude four owner PRs and
+  closed #1762, include clean #2281 and #2230, and expect 15/8 (four worker PRs
+  plus eleven unpaired assignments). Recalculate against current work on deploy.
+  Closed #1762 and #2248 must be absent even with trees registered. Verify refusal
+  at cap through withdrawal and corrected Ready, then one release per landing.
+  Require fresh review and gate evidence on affected trees. Reconcile manually
+  until the controller verifies the live results.
 - On each complete PR observation the coordinator checks each repository in
   `[fleet.open_prs]`. Below cap, a free implementor in the configured pool starts
   a repository incident. Optional `[fleet.intake_seats]` entries narrow the pool
@@ -544,7 +585,7 @@ hours = "22:00-06:00"         # optional, [owner] timezone; may wrap midnight
 seats = ["w1"]                # seats and/or models, in order
 models = ["model-a"]
 note = "metered: off-peak"    # optional
-outside_cap = false           # true exempts the named seats or models for this class
+# outside_cap is obsolete. Preferences never exempt work from the cap.
 ```
 
 **Cutover.** Publish the runbook; add the seat with `headless = true`; the operator

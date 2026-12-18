@@ -1,5 +1,42 @@
 use super::*;
 
+const ADMISSION_WRITE: &str = "lock.dispatch.commit";
+const ADMISSION_WAIT: Duration = Duration::from_secs(3);
+const ASSIGNMENT_FENCE: &str = "assignment-fence/";
+
+/// A single use predecessor in the bucket being changed. A dispatcher
+/// closes both buckets before trusting its final capacity and end reads.
+pub(super) struct AdmissionCommit {
+    bucket: &'static str,
+    sequence: u64,
+    id: String,
+}
+
+impl AdmissionCommit {
+    pub(super) async fn write(self, bus: &Bus, key: &str, value: &[u8]) -> Result<u64> {
+        let write = if value.is_empty() {
+            fence::KvWrite::Purge { marker_ttl: None }
+        } else {
+            fence::KvWrite::Put(value)
+        };
+        #[cfg(feature = "integration-tests")]
+        bus.before_write(&format!("commit:{key}")).await;
+        bus.publish_fenced_kv(
+            self.bucket,
+            key,
+            write,
+            fence::FenceCondition::Stream {
+                stream: self.bucket,
+                token: self.sequence,
+                incarnation: None,
+                expected_last_msg_id: Some(&self.id),
+            },
+            None,
+        )
+        .await
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum NoteFence<'a> {
     Subject(u64),
@@ -104,8 +141,188 @@ impl Bus {
     /// Establish the predecessor before the caller commits its reservation. A
     /// stalled publisher cannot recreate this marker after losing its lease.
     pub async fn reserve_note_position(&self) -> Result<NotePosition> {
+        self.reserve_position("sequence-fence/").await
+    }
+
+    /// Reserve before the final capacity and end reads. An overlapping KV writer
+    /// either holds the lease here, has finished (visible to those reads), or
+    /// must invalidate this predecessor before it can commit. The broker checks
+    /// the predecessor even if a sequence publisher stalls after those reads.
+    pub async fn reserve_assignment_position(&self) -> Result<NotePosition> {
+        #[cfg(feature = "integration-tests")]
+        self.before_write(ASSIGNMENT_FENCE).await;
+        let position = self.reserve_position(ASSIGNMENT_FENCE).await?;
+        // Even if the writer lost its lease or its reply, its KV request
+        // cannot arrive after these markers and still satisfy the broker.
+        self.commit_position(KV_ENDED).await?;
+        self.commit_position(KV_STATE).await?;
+        if self.lock_get(ADMISSION_WRITE).await?.is_some() {
+            return Err(BusError::Nats("admission state is changing".into()));
+        }
+        Ok(position)
+    }
+
+    async fn commit_position(&self, bucket: &'static str) -> Result<AdmissionCommit> {
+        let subject = self.kv_subject(bucket, "_dispatch.commit");
+        let id = lease_token();
+        let marker = Publish::build()
+            .message_id(&id)
+            .header("KV-Operation", "PURGE")
+            .header("Nats-Rollup", "sub");
+        let sequence = self
+            .guarded(&subject, async {
+                self.js
+                    .send_publish(subject.clone(), marker)
+                    .await
+                    .map_err(|e| publish_error(&subject, e))?
+                    .await
+                    .map(|ack| ack.sequence)
+                    .map_err(|e| publish_error(&subject, e))
+            })
+            .await?;
+        Ok(AdmissionCommit {
+            bucket,
+            sequence,
+            id,
+        })
+    }
+
+    /// True on lease removal, false on acquisition or refresh. Role-account
+    /// imports need pulls, but older single-account grants only allow push.
+    async fn admission_changes(&self) -> Result<futures::stream::BoxStream<'static, Result<bool>>> {
+        const WHAT: &str = "watching admission lease";
+        let store = self.store(&self.locks, KV_LOCKS).await?;
+        if self.uses_local_nkey_api() {
+            let changes = store
+                .watch(ADMISSION_WRITE)
+                .await
+                .map_err(|e| nats(WHAT, e))?;
+            return Ok(changes
+                .map(|change| {
+                    change
+                        .map(|e| e.operation != kv::Operation::Put)
+                        .map_err(|e| nats(WHAT, e))
+                })
+                .boxed());
+        }
+        let consumer = reader::open(
+            &store.stream,
+            pull::Config {
+                filter_subject: format!("{}{ADMISSION_WRITE}", store.prefix),
+                deliver_policy: DeliverPolicy::New,
+                ack_policy: AckPolicy::None,
+                headers_only: true,
+                inactive_threshold: READER_IDLE,
+                memory_storage: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| nats(WHAT, e))?;
+        let changes = consumer
+            .batch()
+            .max_messages(READ_BATCH)
+            .expires(ADMISSION_WAIT)
+            .messages()
+            .await
+            .map_err(|e| nats(WHAT, e))?;
+        Ok(changes
+            .map(|change| {
+                change
+                    .map(|m| !kv_read::is_put(m.headers.as_ref()))
+                    .map_err(|e| nats(WHAT, e))
+            })
+            .boxed())
+    }
+
+    async fn admission_lease(&self) -> Result<Lease> {
+        let acquire = || Box::pin(self.lock_acquire(ADMISSION_WRITE, "admission"));
+        match acquire().await {
+            Err(BusError::Held { .. }) => {}
+            other => return other,
+        }
+
+        // Subscribe before trying again so a release during setup cannot
+        // strand us. Refreshes do not free the lease. Bound the whole wait
+        // in case a holder disappears without writing a release marker.
+        #[cfg(feature = "integration-tests")]
+        self.before_write("admission:subscribe").await;
+        let mut releases = self
+            .admission_changes()
+            .await?
+            .filter(|change| futures::future::ready(!matches!(change, Ok(false))));
+        let deadline = tokio::time::Instant::now() + ADMISSION_WAIT;
+        loop {
+            let held = match acquire().await {
+                Err(e @ BusError::Held { .. }) => e,
+                other => return other,
+            };
+            #[cfg(feature = "integration-tests")]
+            self.before_write("admission:waiting").await;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(held);
+            }
+            let Ok(Some(release)) = tokio::time::timeout_at(deadline, releases.next()).await else {
+                return Err(held);
+            };
+            release?;
+        }
+    }
+
+    pub(super) async fn admission_write<T, F: Future<Output = Result<T>>>(
+        &self,
+        bucket: &'static str,
+        mut write: impl FnMut(AdmissionCommit) -> F,
+    ) -> Result<T> {
+        let mut lease = Box::pin(self.admission_lease()).await?;
+        let result = async {
+            for _ in 0..APPEND_ATTEMPTS {
+                // Reserve before checking the lease and invalidating the
+                // notes position. Losing either predecessor forces a fresh
+                // read, including the original KV precondition.
+                let commit = self.commit_position(bucket).await?;
+                lease.refresh().await?;
+                self.invalidate_assignment().await?;
+                match write(commit).await {
+                    Err(BusError::Fenced { .. }) => continue,
+                    other => return other,
+                }
+            }
+            Err(BusError::Conflict {
+                key: bucket.into(),
+                expected: 0,
+            })
+        }
+        .await;
+        lease.release().await?;
+        result
+    }
+
+    async fn invalidate_assignment(&self) -> Result<()> {
+        let stream = self
+            .js
+            .get_stream(STREAM_NOTES)
+            .await
+            .map_err(|e| missing(STREAM_NOTES, e))?;
+        let tail = stream.cached_info().state.last_sequence;
+        if tail != 0
+            && self
+                .stream_raw(STREAM_NOTES, &stream, tail, None)
+                .await?
+                .is_none_or(|m| {
+                    m.headers
+                        .get(async_nats::header::NATS_MESSAGE_ID)
+                        .is_some_and(|id| id.as_str().starts_with(ASSIGNMENT_FENCE))
+                })
+        {
+            self.reserve_note_position().await?;
+        }
+        Ok(())
+    }
+
+    async fn reserve_position(&self, prefix: &str) -> Result<NotePosition> {
         let subject = format!("{SUBJECT_PREFIX}._fence");
-        let marker_id = format!("sequence-fence/{}", lease_token());
+        let marker_id = format!("{prefix}{}", lease_token());
         let ack = self
             .js
             .send_publish(subject.clone(), Publish::build().message_id(&marker_id))
@@ -238,6 +455,60 @@ impl Bus {
                 .get(async_nats::header::NATS_MESSAGE_ID)
                 .is_some_and(|header| header.as_str() == format!("hub-deploy/{id}"))
             && parse_delivery_note(&subject, &msg.payload, false, None).is_ok())
+    }
+
+    /// Corroborate a legacy turn cursor without opening an inbox or
+    /// comparing a replacement stream's sequence with the original one.
+    pub async fn handoff_at(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        seq: u64,
+        origin: i128,
+    ) -> Result<bool> {
+        Ok(self
+            .retained_handoff(seat, task, seq, origin)
+            .await?
+            .is_some())
+    }
+
+    pub(super) async fn retained_handoff(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        seq: u64,
+        origin: i128,
+    ) -> Result<Option<Note>> {
+        if seq == 0 {
+            return Ok(None);
+        }
+        let stream = self
+            .js
+            .get_stream(STREAM_NOTES)
+            .await
+            .map_err(|e| missing(STREAM_NOTES, e))?;
+        if stream.cached_info().created.unix_timestamp_nanos() != origin {
+            return Ok(None);
+        }
+        let Some(m) = self.stream_raw(STREAM_NOTES, &stream, seq, None).await? else {
+            return Ok(None);
+        };
+        let note = parse_note(m.subject.as_str(), &m.payload, self.coord_seat())
+            .ok()
+            .filter(|note| {
+                note.recipient == *seat
+                    && note.task().is_some_and(|t| {
+                        t.issue == task.issue && t.repo.eq_ignore_ascii_case(&task.repo)
+                    })
+                    && matches!(
+                        note.kind,
+                        hgl_ai_proto::Kind::Assign | hgl_ai_proto::Kind::Sendback
+                    )
+            });
+        if note.is_some() && self.notes_tail().await?.0 != origin.to_string() {
+            return Ok(None);
+        }
+        Ok(note)
     }
 
     /// Inspect an exact stream position. `None` is missing history, distinct from
@@ -403,6 +674,7 @@ impl Bus {
         let opened_pending = u64::try_from(info.num_ack_pending).unwrap_or(0);
         Ok(Inbox {
             allow_unknown: false,
+            bind_releases: false,
             intake: self.intake.clone(),
             seat: seat.clone(),
             consumer,
@@ -823,6 +1095,7 @@ impl Inbox {
         idle_bound: Option<Duration>,
     ) -> Result<usize> {
         let mut received = 0;
+        let mut generation = None;
         loop {
             let Some(m) = next_from_batch(&mut batch, idle_bound, &self.seat).await? else {
                 break;
@@ -848,7 +1121,7 @@ impl Inbox {
             } else {
                 None
             };
-            if let Some(d) = self.accept(msg).await? {
+            if let Some(d) = self.accept(msg, &mut generation).await? {
                 out.push(d);
             }
             if let Some((seq, delivered)) = startup_info {
@@ -860,6 +1133,14 @@ impl Inbox {
 }
 
 impl Delivery {
+    /// Original stream position for task, end and headless controller deliveries.
+    pub fn stamp(&self) -> DeliveryStamp {
+        DeliveryStamp {
+            seq: self.seq,
+            stream_created: self.stream_created,
+        }
+    }
+
     /// A delivery not bound to the hub, for tests of code that consumes deliveries.
     /// Its `ack`, `nak`, `in_progress` and `term` succeed and do nothing.
     pub fn detached(seq: u64, delivered: u64, note: Note) -> Delivery {
@@ -877,6 +1158,7 @@ impl Delivery {
         note: Note,
     ) -> Delivery {
         Delivery {
+            stream_created: 0,
             seq,
             delivered,
             subject,
@@ -889,6 +1171,19 @@ impl Delivery {
 
     /// Acknowledge, and wait for the hub to confirm it.
     pub async fn ack(&self) -> Result<()> {
+        if self.note.kind == hgl_ai_proto::Kind::Assign
+            && self.stream_created > 0
+            && let Some(handle) = &self.handle
+            && let Some(task) = self.note.task()
+        {
+            Box::pin(leases::bind_completion(
+                &handle.js,
+                &self.note.recipient,
+                &task,
+                self.stamp(),
+            ))
+            .await?;
+        }
         match &self.handle {
             Some(h) => h
                 .msg

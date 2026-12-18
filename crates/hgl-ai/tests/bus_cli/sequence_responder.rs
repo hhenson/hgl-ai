@@ -43,9 +43,10 @@ impl Responder {
             entered,
             resume: paused,
         });
+        // The pass and the racing hub write both live across the pause.
+        let change = Box::pin(change);
+        let mut pass = Box::pin(self.pass(false));
         tokio::time::timeout(Duration::from_secs(60), async {
-            let pass = self.pass(false);
-            tokio::pin!(pass);
             tokio::select! {
                 result = &mut pass => panic!("expected read of {path}, got {result:?}"),
                 result = wait => result.unwrap(),
@@ -175,6 +176,7 @@ async fn exercise_responder(scenario: Scenario) {
     let bus = Bus::connect_with(&hub.url, parse_credential(&admin).unwrap())
         .await
         .unwrap();
+    super::uncapped_intake(&bus, "alpha").await;
     let task = TaskKey {
         repo: "alpha".into(),
         issue: 7,
@@ -383,7 +385,10 @@ async fn exercise_responder(scenario: Scenario) {
     assert!(told[1].contains("item B") && told[1].contains("dispatch.hold #1"));
     bus.state_put("dispatch.hold", "{}").await.unwrap();
 
-    if matches!(scenario, Scenario::Findings) {
+    // Keep the mutually exclusive scenarios in separate poll frames. In
+    // debug builds the temporaries of every await otherwise share the
+    // responder's test thread stack, even for branches it never takes.
+    let mut findings = async || {
         *fixture.main.lock().unwrap() = Some(MERGE.into());
         let post_findings = |pr: u64, head: &str| {
             let mut note = Note::new(
@@ -424,8 +429,9 @@ async fn exercise_responder(scenario: Scenario) {
             covered.branch = Some(branch.into());
             covered.families = vec![hgl_ai_proto::Family::Gpt];
             let snap = json!({
+                "feature_intake":true,
                 "observed":chrono::Utc::now().timestamp(),"cadence_secs":300,"through":end,"pending":[],
-                "repos":{"alpha":{"main":MERGE,"count":0,"cap":cap,"pulls":[{
+                "repos":{"alpha":{"main":MERGE,"count":1,"cap":cap,"pulls":[{
                     "number":pr,"head":head,"branch":branch,"draft":false,"ready":true,
                     "clean":true,"exempt":false,"reason":"clean",
                     "release":{"authors":["gpt"],"simple":false,"skipped_verdicts":false}
@@ -434,16 +440,11 @@ async fn exercise_responder(scenario: Scenario) {
             (covered, snap)
         };
 
-        // 1) Repo cap = 1: PR #77 is clean in caps; a findings receipt arrives during
-        // releases.confirm's final /branches/main read with PR #77 and main unchanged.
+        // 1) A clean PR alone fills the cap even without a finding.
         let (covered, snap) = add_clean_pr(77, REVIEWED, "covered", "w3", 1);
         bus.tree_put(&covered).await.unwrap();
         bus.state_put("caps", &snap.to_string()).await.unwrap();
-        let cap_refused = responder
-            .during_nth(&fixture, "/branches/main", 1, async {
-                bus.send(&post_findings(77, REVIEWED)).await.unwrap();
-            })
-            .await;
+        let cap_refused = responder.pass(false).await;
         assert!(
             matches!(&cap_refused, Outcome::Blocked { codes, .. } if codes == &["dispatch_capacity"]),
             "{cap_refused:?}"
@@ -453,7 +454,7 @@ async fn exercise_responder(scenario: Scenario) {
             .unwrap()
             .to_string();
         assert!(detail.contains("cap reached: alpha 1 of 1"), "{detail}");
-        assert!(detail.contains("review changed"), "{detail}");
+        assert!(detail.contains("#77 clean"), "{detail}");
         assert!(
             inbox(&bus, "w1")
                 .await
@@ -461,7 +462,7 @@ async fn exercise_responder(scenario: Scenario) {
                 .all(|n| n.note.kind != Kind::Assign)
         );
 
-        // 2) Seat free_when = "clean": repo cap = 2 is open, w1 holds clean PR #78;
+        // 2) Seat held through landing: repo cap = 2 is open, w1 holds clean PR #78;
         // a findings receipt arrives during releases.confirm's final /branches/main read.
         bus.tree_del_of(&covered).await.unwrap();
         fixture.pulls.lock().unwrap().remove(&77);
@@ -546,17 +547,16 @@ async fn exercise_responder(scenario: Scenario) {
         fixture.pulls.lock().unwrap().remove(&80);
 
         // 4) Closed for another seat during final forge reads keeps a prior reservation
-        // from row.tasks (count = 2 == cap 2 once #79 gets findings), while a broadcast
+        // from row.tasks (count = 2 == cap 2 with clean #79), while a broadcast
         // Closed withdraws it so #79 alone (count = 1 < 2) admits item B.
         let (covered_79, mut snap_79) = add_clean_pr(79, REVIEWED, "covered-79", "w3", 2);
         snap_79["through"] = json!(w2_end);
         snap_79["repos"]["alpha"]["tasks"] = json!([99]);
-        snap_79["repos"]["alpha"]["count"] = json!(1);
+        snap_79["repos"]["alpha"]["count"] = json!(2);
         bus.tree_put(&covered_79).await.unwrap();
         bus.state_put("caps", &snap_79.to_string()).await.unwrap();
         let kept_refused = responder
-            .during_nth(&fixture, "/branches/main", 1, async {
-                bus.send(&post_findings(79, REVIEWED)).await.unwrap();
+            .during(&fixture, "/branches/main", async {
                 let mut closed_other = Note::new(
                     controller_seat.clone(),
                     Seat::new("w2").unwrap(),
@@ -595,12 +595,25 @@ async fn exercise_responder(scenario: Scenario) {
         closed_all.issue = 99;
         bus.send(&closed_all).await.unwrap();
         assert!(matches!(responder.pass(false).await, Outcome::Queued { item, .. } if item == "B"));
-        return;
+    };
+    if matches!(scenario, Scenario::Findings) {
+        return Box::pin(findings()).await;
     }
 
-    if race_assign {
-        let snapshot = json!({"observed":chrono::Utc::now().timestamp(),"cadence_secs":300,
+    let race = async || {
+        let mut snapshot = json!({"observed":chrono::Utc::now().timestamp(),"cadence_secs":300,
             "through":end,"pending":[],"repos":{"alpha":{"main":MERGE,"count":0,"cap":1,"pulls":[],"tasks":[]}}});
+        // A legacy coordinator has not explicitly authorized feature intake.
+        bus.state_put("caps", &snapshot.to_string()).await.unwrap();
+        assert!(matches!(responder.pass(false).await,
+            Outcome::Blocked { ref codes, .. } if codes == &["dispatch_capacity"]));
+        assert!(
+            status().await["recorded"]["reasons"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("feature intake paused")
+        );
+        snapshot["feature_intake"] = json!(true);
         bus.state_put("caps", &snapshot.to_string()).await.unwrap();
         // Force a capacity refusal before racing for the reopened slot, regardless
         // of which publisher wins the race below.
@@ -739,8 +752,7 @@ async fn exercise_responder(scenario: Scenario) {
                 .all(|n| n.note.kind != Kind::Assign)
         );
         fixture.parent.lock().unwrap()["state"] = json!("open");
-        // The capacity callback reads the parent. Move main while it is
-        // paused and require the clean release to be rejected on resume.
+        // Even a clean PR holds the final slot until landing.
         *fixture.main.lock().unwrap() = Some(MERGE.into());
         fixture.pulls.lock().unwrap().insert(
             77,
@@ -756,18 +768,14 @@ async fn exercise_responder(scenario: Scenario) {
         covered.branch = Some("covered".into());
         covered.families = vec![hgl_ai_proto::Family::Gpt];
         bus.tree_put(&covered).await.unwrap();
-        let mut snapshot = snapshot;
+        snapshot["repos"]["alpha"]["count"] = json!(1);
         snapshot["repos"]["alpha"]["pulls"] = json!([{
             "number":77,"head":REVIEWED,"branch":"covered","draft":false,"ready":true,
             "clean":true,"exempt":false,"reason":"clean",
             "release":{"authors":["gpt"],"simple":false,"skipped_verdicts":false}
         }]);
         bus.state_put("caps", &snapshot.to_string()).await.unwrap();
-        let moved = responder
-            .during(&fixture, "/issues/7", async {
-                *fixture.main.lock().unwrap() = Some(NEXT_MERGE.into());
-            })
-            .await;
+        let moved = responder.pass(false).await;
         assert!(
             matches!(&moved, Outcome::Blocked { codes, .. } if codes == &["dispatch_capacity"]),
             "{moved:?}"
@@ -777,10 +785,11 @@ async fn exercise_responder(scenario: Scenario) {
             blocked["recorded"]["reasons"][0]["detail"]
                 .as_str()
                 .unwrap()
-                .contains("main moved"),
+                .contains("cap reached: alpha 1 of 1"),
             "{blocked}"
         );
-        *fixture.main.lock().unwrap() = Some(MERGE.into());
+        fixture.pulls.lock().unwrap().remove(&77);
+        bus.tree_del_of(&covered).await.unwrap();
 
         let assign = cli(args(&[
             "note",
@@ -816,7 +825,7 @@ async fn exercise_responder(scenario: Scenario) {
                 matches!(automatic, Outcome::Blocked { ref codes, .. } if codes == &["dispatch_capacity"])
             );
             let mut close = Note::new(
-                controller_seat,
+                controller_seat.clone(),
                 Seat::new("w2").unwrap(),
                 Kind::Closed,
                 "withdrawn",
@@ -829,7 +838,9 @@ async fn exercise_responder(scenario: Scenario) {
                 Outcome::Queued { .. }
             ));
         }
-        return;
+    };
+    if race_assign {
+        return Box::pin(race()).await;
     }
 
     // Two consumers race: the coordinator and the controller's manual takeover.
@@ -1061,6 +1072,7 @@ async fn transfer_fixture(accounts: bool) -> TransferFixture {
         .await
         .unwrap();
     bus.provision().await.unwrap();
+    super::uncapped_intake(&bus, "alpha").await;
     let task = TaskKey {
         repo: "alpha".into(),
         issue: 7,
@@ -1955,4 +1967,51 @@ async fn transfer(accounts: bool, responder_first: bool, recreate: bool) {
         assert_eq!(start.note.kind, Kind::Note);
         assert_eq!(start.note.task(), Some(task));
     }
+}
+
+#[tokio::test]
+async fn capacity_change_fences_a_sequence_assignment_after_the_publishing_cas() {
+    let f = transfer_fixture(false).await;
+    let key = hgl_ai_gh::sequence::key(&f.responder.task);
+    f.bus
+        .state_create(&key, &f.record.to_string())
+        .await
+        .unwrap();
+    f.bus.tree_del(&f.tree.key()).await.unwrap();
+    let pause = f
+        .responder
+        .bus
+        .pause_write_fixture(&Seat::new("w1").unwrap().subject(), 0);
+    let mut publisher = Box::pin(f.responder.try_pass(false));
+    tokio::select! {
+        _ = pause.wait() => {}
+        result = &mut publisher => panic!("publisher did not pause: {result:?}"),
+    }
+    let pending = f.bus.state_get(&key).await.unwrap().unwrap();
+    let saved: Value = serde_json::from_str(&pending.value).unwrap();
+    assert_eq!(saved["intent"]["delivery"]["state"], "publishing");
+    let caps = f.bus.state_get("caps").await.unwrap().unwrap();
+    let mut value: Value = serde_json::from_str(&caps.value).unwrap();
+    value["feature_intake"] = json!(false);
+    f.bus
+        .state_update("caps", &value.to_string(), caps.revision)
+        .await
+        .unwrap();
+    let (_, result) = tokio::join!(pause.wait(), publisher);
+    // The responder retries the broker conflict and reads the new pause.
+    assert!(
+        matches!(&result, Ok(Outcome::Blocked { codes, .. }) if codes == &["dispatch_capacity"]),
+        "{result:?}"
+    );
+    assert!(
+        inbox(&f.bus, "w1")
+            .await
+            .iter()
+            .all(|n| n.note.kind != Kind::Assign)
+    );
+    f.bus.state_put("caps", &caps.value).await.unwrap();
+    assert!(matches!(
+        f.responder.pass(false).await,
+        Outcome::Queued { .. }
+    ));
 }

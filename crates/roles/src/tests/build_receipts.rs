@@ -464,3 +464,78 @@ async fn headless_controller_wakes_immediately_for_protected_builder_refusal_ale
     assert!(calls[0].stdin.contains("refused job"));
     stop(tx, j).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn protected_summary_never_replaces_owner_words_at_a_reused_position() {
+    for pending in [false, true] {
+        let mut h = harness();
+        let mut controller = h.cfg.seats[0].clone();
+        controller.name = seat("claude");
+        controller.role = Role::Controller;
+        controller.headless = true;
+        h.cfg.seats.push(controller);
+        let (started, release) = h.gate_first_turn();
+        let (tx, j) = h.start(&["claude"]);
+        if pending {
+            h.bus.push("claude", note(Kind::Note, "claude", 0, "busy"));
+            assert_eq!(started.next().await, "ready");
+        }
+        let id = "20261207-120002-bbbbbb";
+        let job = sample_job(id, "claude");
+        let summary = sample_summary(&job, "lab1", BuildStatus::Fail);
+        let mut receipt = Note::new(
+            builder_inbox("lab1").unwrap(),
+            seat("claude"),
+            Kind::Receipt,
+            serde_json::to_string(&summary).unwrap(),
+        );
+        receipt.repo = Some("demo".into());
+        receipt.head = Some(job.head.clone());
+        receipt.base = job.base.clone();
+        // Protected delivery 1 must precede the receipt's own position.
+        h.bus.push("w1", note(Kind::Note, "w1", 0, "earlier"));
+        let seq = h.bus.push_with(
+            "claude",
+            seat("claude").builder_subject(),
+            Some(ReceiptGeneration::Delivery(1).message_id(&seat("claude"))),
+            receipt,
+        );
+        if pending {
+            h.bus
+                .until("receipt buffered", || h.bus.admitted(seq))
+                .await;
+        } else {
+            tokio::select! {
+                line = started.next() => assert_eq!(line, "ready"),
+                outcome = h.bus.wait_settled(seq) => panic!("receipt settled before turn: {outcome:?}"),
+            }
+        }
+        let owner = Note::new(
+            Seat::owner(),
+            seat("claude"),
+            Kind::Note,
+            "keep intake paused",
+        );
+        h.bus.deliver_in_stream("claude", 20, seq, 1, owner);
+        h.bus.deliver_in_stream(
+            "claude",
+            20,
+            seq + 1,
+            1,
+            note(Kind::Note, "claude", 0, "after owner"),
+        );
+        h.bus
+            .until("replacement observed", || h.bus.admitted(seq + 1))
+            .await;
+        release.release();
+        h.bus
+            .until("owner acknowledged", || h.bus.events(seq) == [Ev::Ack])
+            .await;
+        let prompts = h.calls("codex");
+        assert!(prompts[usize::from(pending)].stdin.contains(id));
+        let shown = &prompts[1].stdin;
+        assert!(shown.contains("keep intake paused"), "{shown}");
+        assert_eq!(shown.contains(id), pending);
+        stop_after_fetch(tx, j).await;
+    }
+}

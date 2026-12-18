@@ -325,9 +325,15 @@ async fn a_pin_landing_finished_by_another_sync_is_done() {
         "hgl-project/pulls/50",
         50,
     );
-    let r = crate::pins::sync(&gh, &s, Some(&b), &crate::pins::PinOpts::default(), false)
-        .await
-        .unwrap();
+    let r = Box::pin(crate::pins::sync(
+        &gh,
+        &s,
+        Some(&b),
+        &crate::pins::PinOpts::default(),
+        false,
+    ))
+    .await
+    .unwrap();
     assert!(r.ok(), "{r:?}");
     assert!(
         matches!(&r, crate::pins::Synced::Current(l) if l == "pins current at cccccccc"),
@@ -368,9 +374,15 @@ async fn an_open_pin_pull_request_landed_by_another_sync_is_done() {
     let r = std::mem::take(&mut *more.rules.lock().unwrap());
     gh.rules.lock().unwrap().extend(r);
     let gh = Racing::new(gh, bus(&h).await, pin_merge, "hgl-project/pulls?head=", 60);
-    let r = crate::pins::sync(&gh, &s, Some(&b), &crate::pins::PinOpts::default(), false)
-        .await
-        .unwrap();
+    let r = Box::pin(crate::pins::sync(
+        &gh,
+        &s,
+        Some(&b),
+        &crate::pins::PinOpts::default(),
+        false,
+    ))
+    .await
+    .unwrap();
     assert!(r.ok(), "{r:?}");
     assert!(
         matches!(&r, crate::pins::Synced::Landed(o) if o.outcome().kind() == crate::gate::Kind::AlreadyMerged),

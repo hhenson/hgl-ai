@@ -51,22 +51,26 @@ pub struct Plan {
     pub create: Option<Create>,
 }
 
+pub type ResolvedSummaries =
+    std::collections::HashMap<usize, (hgl_ai_bus::DeliveryStamp, hgl_ai_proto::build::Summary)>;
+
 pub struct Job {
+    pub notes_stream: Option<i128>,
     pub seat: Arc<SeatRt>,
     /// The exact id its soft-limit warnings and answers name.
     pub turn_id: String,
     pub target: Target,
-    /// The tree to create, with the stream sequence of the note asking for it.
-    pub create: Option<(u64, Create)>,
+    /// The tree to create, with the exact delivery that selected it.
+    pub create: Option<(hgl_ai_bus::DeliveryStamp, Create)>,
     /// The other trees of a review set this turn takes with its own (hgl-ai#1769): each
-    /// member's task and the review tree to create, with its note's stream sequence.
-    pub set_trees: Vec<(u64, TaskKey, Create)>,
+    /// member's task and the review tree to create, with its own delivery stamp.
+    pub set_trees: Vec<(hgl_ai_bus::DeliveryStamp, TaskKey, Create)>,
     /// (seq, delivery count, note)
     pub notes: Vec<(u64, u64, Note)>,
     pub sequence_start: Option<Box<hgl_ai_proto::SequenceAdmission>>,
     pub tick_notes: Vec<(u64, u64, Note)>,
-    /// Resolved build summaries for protected build receipts and coordinator recovery notices.
-    pub resolved_receipts: std::collections::HashMap<u64, hgl_ai_proto::build::Summary>,
+    /// By prompt position (notes then tick_notes), resolved from the exact delivery.
+    pub resolved_receipts: ResolvedSummaries,
     pub hold: Option<String>,
     pub mode: Option<String>,
     pub binding_idx: usize,

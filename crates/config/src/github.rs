@@ -7,13 +7,14 @@ use std::collections::BTreeMap;
 use hgl_ai_proto::Seat;
 use serde::{Deserialize, Serialize};
 
-/// When an assigned task stops occupying an implementor slot.
+/// Legacy release settings remain readable for deployment audits. ROLE-26
+/// always holds the seat until the task ends.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FreeWhen {
     Ready,
-    #[default]
     Clean,
+    #[default]
     Closed,
 }
 
@@ -57,7 +58,7 @@ impl Default for ImplementorPool {
             seats: Vec::new(),
             exclude: Vec::new(),
             max_active: 1,
-            free_when: FreeWhen::Clean,
+            free_when: FreeWhen::Closed,
             prefer_balanced: false,
             balanced_models: Vec::new(),
             frontier_models: Vec::new(),
@@ -823,7 +824,7 @@ mod tests {
     fn implementor_pool_load_settings_default_and_round_trip() {
         let old: ImplementorPool = toml::from_str(r#"seats = ["w1"]"#).unwrap();
         assert_eq!(old.max_active, 1);
-        assert_eq!(old.free_when, FreeWhen::Clean);
+        assert_eq!(old.free_when, FreeWhen::Closed);
         let ready: ImplementorPool = toml::from_str("count_in_review = false").unwrap();
         assert_eq!(ready.free_when, FreeWhen::Ready);
         assert!(
