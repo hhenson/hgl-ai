@@ -54,8 +54,9 @@ tree and keeps its build cache, and building and testing are two jobs.
 
 1. **Every build goes through a builder.** No agent runs a compiler. A build that a role
    asks for runs on the builder of the role's own host, unless the role names another
-   platform or host. A build for a gate, a release or an artifact is of a commit, on a
-   builder of each platform asked.
+   platform or host. A custom build goes to the builder of the build that it tests. A
+   build for a gate, a release or an artifact is of a commit, on a builder of each
+   platform asked.
 2. **The task's tree is the build tree.** A task has one tree on a host. The agent works
    in it and the builder builds in it, so the code is checked out once. On a host where
    no seat has the task, the builder's builds of it run in one tree as well. The trees of
@@ -196,7 +197,9 @@ the change that adds the record still builds the package.
 **One change, one unit (V6).** A pull request touches exactly one of: one directory under
 `units/`, `contracts/`, `kit/`, or documents. `checks` refuses anything else when the pull
 request opens. The rule is strict: a contract change and the unit that provides it are two
-changes (owner, 2026-12-18).
+changes (owner, 2026-12-18). Only the operator's override or the owner's own hand can land
+a change that crosses units. It is recorded as that, and each unit that it touches is
+built and proven for itself (workflow 6).
 
 **A feature is split in dependency order:**
 
@@ -250,7 +253,7 @@ line, and a change to `proto` alone selects 47 of the 74 gate steps on Linux.
 | Tests | No test of one unit starts another unit. Fakes come from the contract examples, not from another unit's code. |
 | Review | A reviewer reads one unit's diff against its contracts. |
 | Deploy | Rolls one unit. Keeps the version before. Runs the rehearsal first. Knows what each installed and kept version consumes. |
-| The rehearsal | Runs the release set together, with fake seats, before each roll and every night (V11). It is the only cross-unit test. |
+| The rehearsal | Runs the release set together, with fake seats, before each roll and every night (V11). Each is a run of its own: a pass is never restated from an earlier night or roll. It is the only cross-unit test. |
 
 ## What it costs
 

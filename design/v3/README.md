@@ -126,8 +126,8 @@ Where the words left room, v3 reads them as follows. Each is for the owner to co
 1. **"The release is good to land"** is read as the change that is to land: one pull
    request at one head. Publishing to GitHub is not changed, and still needs the owner's
    tag.
-2. **An override sets aside every prerequisite,** the owner's bar and an open question to
-   the owner among them. It is the operator's alone, it names one head, and it changes no
+2. **An override sets aside every prerequisite,** the owner's bar, an open question to
+   the owner and the check of one change, one unit among them. It is the operator's alone, it names one head, and it changes no
    setting. The root-owned landing settings name the operator as the one that may
    override.
 3. **What landed by an override is proven before it is installed.** Deploy rolls a

@@ -114,7 +114,9 @@ sequenceDiagram
   done. On a pass of its release tests the role publishes Ready with no model run. On a
   failure the model gets the summary, the builder's or the tester's.
 - An agent that wants a build before it is done types `hgl-ai build run` and ends its turn
-  the same way. That build is `iterate`, of the tree as it stands. `hgl-ai test run` asks
+  the same way. That build is `iterate`, of the tree as it stands. The builder has the
+  tree recorded as a commit first, under the build's id, so a debug or a test can later
+  be given exactly what was built. `hgl-ai test run` asks
   for tests: named tests of the unit's recipe, or tests of its own (workflow 9). The
   summary goes to the model, to that seat only, and a pass never publishes Ready. Neither
   counts for the change.
@@ -269,7 +271,7 @@ sequenceDiagram
         L->>A: evt.lander.status (each prerequisite as it stands, set aside by the override)
         L->>F: git merge to main, only if the head is still the one named
     end
-    L->>A: evt.lander.landed (head, main before, main after, the unit and its gate's platforms, and for an override who, why and what did not hold)
+    L->>A: evt.lander.landed (head, main before, main after, each unit touched and its gate's platforms, and for an override who, why and what did not hold)
     A->>F: closes the issue, one comment
     L->>C: evt.lander.landed
     C->>B: note.SEAT landed, to every seat that worked the task
@@ -292,6 +294,13 @@ sequenceDiagram
   prerequisite that did not hold, so it can be found and looked at again. Or it is
   refused, with the reason: the head has moved, or git cannot merge it onto current
   `main`. A refused override is spent. An override changes no rule.
+- One change, one unit (V6) is among what an override can set aside. `checks` refuses a
+  change that crosses units, so its builds fail and it cannot land by the rules. Landed
+  by an override, it is recorded with that check among what did not hold, and
+  `evt.lander.landed` names every unit that it touches. Each of them is then built and
+  proven at the landed commit. That build does not run the check again: it is a check of
+  a change, and an artifact is built of a unit on `main`. They are rehearsed as one set
+  and rolled one at a time (workflow 6).
 - What landed by an override is proven before it is installed. Every landed unit is built
   and tested for its artifact at the landed commit, and deploy rolls only a version that
   passed (workflow 6). Only deploy's own way out sets that aside, as a second step with a
@@ -332,11 +341,11 @@ sequenceDiagram
     participant H as deploy agent (each host)
     participant X as the unit
     participant N as notifier
-    L->>Bu: evt.lander.landed (unit, main, the platforms of its gate)
+    L->>Bu: evt.lander.landed (each unit touched, main, the platforms of its gate)
     Bu->>D: evt.builder.built (artifact of the unit at its version)
     Bu->>Te: evt.builder.built (the same, with the release tests to follow)
     Te-->>D: evt.tester.verdict (the artifact, at the landed commit)
-    D->>Te: req.tester.run (rehearsal of the release set with the new version)
+    D->>Te: req.tester.run (rehearsal, the release set with the new version, each unit by its build, the build of deploy that carries the recipe)
     Te-->>D: evt.tester.verdict (the rehearsal)
     D->>H: req.deploy.roll (unit, version)
     H->>X: installs the version, restarts that unit only
@@ -359,8 +368,10 @@ sequenceDiagram
   commit. After a landing by the rules, the builder and the tester state that from the
   gate's work, in seconds. After an override it is the first proof, and a version that
   fails it is not rolled: `hgl-ai deploy status` says why, and the coordinator passes the
-  failure to the controller seat. The landing names the platforms of the unit's gate, and
-  the artifact is built on each.
+  failure to the controller seat. The landing names each unit that it touched and the
+  platforms of that unit's gate, and each artifact is built on each of them. By the rules
+  a landing touches one unit. One by an override can touch more: each is proven so, they
+  are rehearsed together, and they are rolled one at a time.
 - Deploy rolls what runs: services and commands. A change to **contracts** or the **kit**
   has nothing to roll. It reaches a host inside the next unit built with it.
 - A version that stops providing a contract is rolled only when no installed version of
@@ -370,6 +381,15 @@ sequenceDiagram
   of the whole, so the tester runs it, from the artifacts that the builder keeps. A
   failure there means a contract lacks an example. The fix adds the example, then fixes
   the unit.
+- Every rehearsal is run: the one before a roll and the one of each night. The tester
+  uses its earlier work only for a unit's release tests on the same artifacts, never for
+  a rehearsal.
+- The rehearsal's recipe travels as every test does, in an artifact: deploy's. The request
+  names each unit of the set by the builds that made its artifact, one for each platform,
+  and the build of deploy to take the recipe from, which is the version of deploy in the
+  set. The verdict names
+  both. So a test host needs nothing but the request, and a roll of deploy itself is
+  rehearsed under its own new recipe.
 - A change to the rules document is not a deploy.
 
 ## 7. Restart and recovery
@@ -492,7 +512,7 @@ sequenceDiagram
 sequenceDiagram
     participant Ro as roles (implementor or reviewer)
     participant B as bridge
-    participant Bu as builder
+    participant Bu as builder (the one of that build)
     participant Te as tester
     Ro->>Ro: the agent writes tests of its own and types hgl-ai test run
     Ro-->>B: turn result (the tests, the build they are for, how many times)
@@ -512,6 +532,10 @@ sequenceDiagram
 - A custom test is a script, or code compiled against the unit's standard artifacts. The
   builder compiles and packs it, and does not build the unit again. The tester runs it on
   the artifacts, and does not need the source.
+- A custom build goes to the builder that made the build under test, also for a reviewer
+  on another host. So it starts warm, from that build's artifacts and output (builder
+  13). Where that builder no longer holds them, the custom build is cold and its summary
+  says so.
 - Named tests of the unit's own recipe need no build. The role asks the tester for them
   directly (`req.tester.run`), on the build it names, as many times as it asks.
 - The summary goes to the seat that asked and to no other. A custom test gives no verdict
@@ -539,10 +563,10 @@ sequenceDiagram
     participant Bu as builder (that host)
     participant Te as tester
     Ro->>C: evt.roles.asked (debug, the failed build or test run)
-    C->>B: note.SEAT debug (the build, its summary, who asked)
+    C->>B: note.SEAT debug (the build or the test run, its summary, who asked)
     B->>D: runs roles turn
-    D->>T: runs tree copy (a debug tree at the commit that failed, from the task's tree and its build output)
-    D->>D: runs the seat with the debugging skill, the full log and the platform's debugger
+    D->>T: runs tree copy (a debug tree at the commit that the failed build names, from the task's tree and its build output)
+    D->>D: runs the seat with the debugging skill, the full log of that build or run and the platform's debugger
     loop while the cause is not found
         D->>Bu: req.builder.run (iterate, the debug tree as it stands, the tests to follow)
         Bu->>Te: evt.builder.built (built, the artifacts)
@@ -560,10 +584,15 @@ sequenceDiagram
   the debugging capability, and so a bridge. Where it has none, the ask goes to the
   controller seat.
 - The debug tree is a copy of the tree that the failed build ran in, put at the commit
-  that failed, with that tree's build output. A debug of a failed test run works over the
-  tree of the build that was tested. The debugger may change code there and compile it.
-  It compiles through that host's builder and tests through the tester, as every role
-  does, and a build of the copy compiles only what the debugger changed.
+  that the build names, with that tree's build output. For a build of a role's tree that
+  is the commit recorded of the tree as it stood. So an edit that was not committed is in
+  the copy, and it does not matter that a later turn has changed the tree. A debug of a
+  failed test run works over the tree of the build that was tested. The ask, the note and
+  the debugger's turn name that run, so where two runs on one build failed, the debugger
+  has the tests and the log of the one that was meant. The debugger may change code
+  there and compile it. It compiles through that host's builder and tests through the
+  tester, as every role does, and a build of the copy compiles only what the debugger
+  changed.
 - Only a debugger runs a built program in its turn: under the platform's debugger and
   **cap**.
 - Nothing it does reaches the task's tree or its branch. Its report names the cause and

@@ -128,7 +128,7 @@ silent change.
 | Only the owner channel carries the owner's words. | Kept: **owner** states them, from a face or from the operator marked as relayed. No way out writes them. |
 | Only a builder states a build result. Only a reviewer of another family states a review result. | Kept for a build. Testing has left the builder (the owner, 2026-12-18), so a test result is stated only by the **tester**, in the same way. Builder 7 is drawn again in that part. No way out states a result or turns one: it sets the need for it aside. |
 | `main` moves only through the landing gate, or by the owner's own hand. | Kept, with one more way through the lander, which the owner asked for on 2026-12-18. The operator's override lands one named head past the gate's evidence, and is recorded as that. `main` is still moved only by the lander or by the owner's own hand. The forge gives the right to push `main` to the lander's identity and to the owner. |
-| Every receipt and every verdict is about one exact commit. | Kept. |
+| Every receipt and every verdict is about one exact commit. | Kept for a receipt and for a unit's verdict. A rehearsal's verdict is about one release set, and a set can span commits. It names each unit at its one exact commit, by the build that was run, and the recipe by the build of deploy that it came from. |
 | Nothing that decides a matter lives only on the hub. | Kept, with one gap that is stated. The current rules document is on the hub and every revision is recorded on the forge, but a change takes effect at once and is recorded just after. See owner channel 6 below. |
 | A part that publishes an event knows nothing of who listens. | Kept. |
 
@@ -262,7 +262,8 @@ twice (builder 6). No agent can state a result (builder 7). A reviewer does not 
 and its challenge code runs on top of the exact commit, for it alone, with no verdict
 (review 5, builder 12). Kept whole: a summary and not a log (builder 3), no agent waits
 (builder 4), any platform from any host (builder 5), not run is not a failure (builder
-8), for a test run as for a build, and a warm start (builder 13).
+8), for a test run as for a build, and a warm start (builder 13): a custom build goes to
+the builder of the build that it names, and its summary says when it had to start cold.
 Given up: one unit that says pass or fail for a commit. A gate's pass is two statements.
 And a disk that is clean after every build: build output stays for the life of a task,
 and the watcher reports a disk that fills.
