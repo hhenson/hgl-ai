@@ -1,0 +1,719 @@
+# 4. The key workflows
+
+Status: agreed by the owner, 2026-12-18.
+
+Each workflow shows the units it crosses and the contract at each crossing. Names are those
+of [the contracts](3-contracts.md): `evt.` is an event, `req.` a request, `note.` a note to
+a seat, `doc.` a document, and "runs" a command. In the pictures a name in capitals, such as
+`note.SEAT`, stands for one seat or unit. Every message passes through the hub; the hub is
+left out of the pictures.
+
+An event names no receiver. In the pictures its arrow points at the unit that reads it in
+that workflow.
+
+Four things hold in all of them:
+
+- A unit acts on a message it reads and states what it did as an event. It calls no other
+  unit.
+- The forge adaptor records events on the forge by itself. No unit asks it to, except for
+  a write that records no event: a new issue, a comment, a label.
+- **state** folds every event into the picture. It is drawn only where a unit reads it.
+- A role speaks to the hub only through the bridge that ran it. In the pictures an arrow
+  from **roles** to a hub unit is a checked message that the role hands to its bridge, and
+  that the bridge stamps and publishes.
+
+## 1. Task intake and dispatch
+
+```mermaid
+sequenceDiagram
+    participant F as Forge
+    participant A as forge adaptor
+    participant S as state
+    participant C as coordinator
+    participant R as rules
+    participant U as usage
+    participant B as bridge
+    F->>A: webhook, issue labelled ready
+    A->>S: evt.forge.issue
+    S-->>C: doc.state.task
+    R-->>C: doc.rules (caps, capabilities, holds, account order)
+    U-->>C: doc.usage.account
+    S-->>C: doc.state.seat (who is free)
+    C->>B: note.SEAT assign
+    C->>A: evt.coordinator.decision (task, step, reason)
+    A->>F: label claimed, one comment
+```
+
+- Crosses: forge adaptor, state, coordinator, bridge. Reads: rules, usage.
+- The coordinator decides from three documents and one event. The same inputs give the same
+  decision.
+- No rule fits: the coordinator sends the task to the controller seat as a note, with what
+  it could not decide. Every exception reaches that seat the same way: a failed turn, a
+  passed soft limit, a spent allowance, a stall, a build or a test run that was not run.
+  The controller seat subscribes to no event. It reads the picture as any agent does,
+  through its bridge, with `hgl-ai status`.
+
+## 2. A turn
+
+```mermaid
+sequenceDiagram
+    participant B as bridge
+    participant Ro as roles
+    participant T as tree
+    participant Se as seat adaptor
+    participant F as Forge
+    participant Bu as builder (this host)
+    participant Te as tester
+    participant A as forge adaptor
+    B->>B: note.SEAT arrives, hold and usage checked (doc.rules, doc.usage.account)
+    B->>Ro: runs roles turn (turn request)
+    Ro->>T: runs tree make (the task's tree, kept from the turn before)
+    Ro->>Se: runs the seat adaptor (run request, under cap)
+    Se-->>Ro: started, usage, result
+    Ro->>F: git push
+    Ro-->>B: turn result (the pushed head, a build to ask for and its purpose)
+    B->>Bu: req.builder.run (ready, the task's tree at the pushed head)
+    B->>B: publishes evt.bridge.turn (ended), the seat waits
+    Bu->>T: runs tree make (the same tree), and builds in it
+    Bu->>Te: evt.builder.built (ready, head, built, the artifacts, the release tests to follow)
+    Te->>Te: runs the unit's release tests on the artifacts
+    Te->>B: note.SEAT test (ready, head, pass or fail, the summary)
+    B->>Ro: runs roles turn (the test note)
+    alt pass
+        Ro->>Ro: checks the tree is clean and the head is the one that passed, runs no model
+        Ro->>A: evt.roles.ready (head)
+        A->>F: opens or updates the pull request
+    else fail
+        Ro->>Se: runs the seat adaptor with the tester's summary
+    end
+```
+
+- Crosses: bridge, roles, tree, cap, seat adaptor, builder, tester, forge adaptor.
+- The bridge acknowledges the note when it has published the turn's end, clean or failed.
+  A turn that dies is a failed turn. The coordinator decides, by rule, whether it runs
+  again, and nothing else retries it (workflow 7).
+- No agent builds or tests in its turn (the owner, 2026-12-18). Every build goes through
+  a builder and every test through the tester. By default the builder is the one on the
+  seat's own host. An agent that wants another platform or host names it, and the builder
+  there builds the pushed commit. The tester places the tests: on that host, or on one
+  that has what they ask for.
+- The build runs in the task's own tree, the one the agent works in. No second checkout
+  is made. The tree keeps its build output from one build to the next, so each build
+  compiles only what changed.
+- While a seat waits on a build or a test run that it asked for, the bridge starts no
+  other turn in that task's tree. A note for that task stays until the note of the build
+  or the run has come. The task's own `landed` or `closed` note ends the wait too, and so
+  does `req.bridge.run`.
+- No turn waits on a build or a test run. The role pushes, asks for the build and ends
+  the turn. A note starts the next turn, as `design/` has it (builder 4): the tester's
+  `test` note when the code built, the builder's `build` note when it did not. The
+  build's result and the verdict are published as well, for the record.
+- The builder's job is over when the code builds. The tester then runs the unit's release
+  tests on what was built.
+- A build has a purpose. The role asks for a `ready` build when the agent says the work is
+  done. On a pass of its release tests the role publishes Ready with no model run. On a
+  failure the model gets the summary, the builder's or the tester's.
+- An agent that wants a build before it is done types `hgl-ai build run` and ends its turn
+  the same way. That build is `iterate`, of the tree as it stands. The builder has the
+  tree recorded as a commit first, under the build's id, so a debug or a test can later
+  be given exactly what was built. `hgl-ai test run` asks
+  for tests: named tests of the unit's recipe, or tests of its own (workflow 9). The
+  summary goes to the model, to that seat only, and a pass never publishes Ready. Neither
+  counts for the change.
+- A build or a test run that cannot run gives no note and no result. It ends in
+  `evt.builder.not_run` or `evt.tester.not_run`, with its reason. So nothing goes to the
+  author (builder 8), and the seat keeps waiting. The coordinator requeues it by rule.
+  When the watcher reports the wait as a stall, the coordinator asks for the same build or
+  run again (`req.builder.again`, `req.tester.again`), and the note of that run starts the
+  seat's next turn. Where no rule covers the reason, it passes it to the controller seat,
+  which can ask the same.
+- The model sets nothing a tool can set. The role sets the task and the head, and the
+  bridge stamps the seat and the role.
+- A spent allowance is a result of the seat adaptor, not a crash. The bridge marks the seat
+  limited and publishes `evt.bridge.turn` (failed, allowance). The coordinator moves the
+  task by rule.
+
+## 3. Review
+
+```mermaid
+sequenceDiagram
+    participant Ro as roles (author)
+    participant C as coordinator
+    participant R as rules
+    participant B as bridge
+    participant Rv as roles (reviewer)
+    participant A as forge adaptor
+    participant L as lander
+    Ro->>C: evt.roles.ready (head)
+    A->>C: evt.forge.pr (the pull request, at that head)
+    R-->>C: doc.rules (who may review what)
+    C->>B: note.REVIEWER review (pull request, head, full or delta)
+    B->>Rv: runs roles turn
+    Rv->>C: evt.roles.receipt (head, clean or findings)
+    Rv->>A: evt.roles.receipt
+    A->>A: posts the review at that head
+    alt findings
+        C->>B: note.AUTHOR sendback (findings, head)
+    else clean
+        C->>L: req.lander.land (pull request, head)
+    end
+```
+
+- Crosses: roles, coordinator, bridge, forge adaptor, lander. Reads: rules.
+- The coordinator asks for the review when it has both the Ready and the pull request at
+  that head. If the adaptor is slow the review waits. It is never asked without a pull
+  request to name.
+- A receipt names one head. A push makes `evt.forge.pr` (head moved), and every unit that
+  holds a receipt or a verdict for the old head drops it. One exception, as in `design/`: a
+  receipt carries over a merge of `main` that touches none of the reviewed code. The lander
+  makes no such merge, so this arises only when an author merges `main` to settle a
+  conflict.
+- The first review of a change is full. A re-review is a delta: the named findings and
+  their fix.
+- The mechanical pre-check has already run when the reviewer is asked. It is the first
+  steps of the build recipe, so its findings came back to the author with the build's
+  summary, at no reviewer cost. A finding that recurs is added there.
+- A reviewer does not build or test. Code that it writes to challenge the change is a
+  custom test (workflow 9), on a probe branch of its own, as review 5 and builder 12 have
+  it.
+- Where a row of the rules document asks for it, a light seat first checks the change
+  against a short list. That is one more review note, to a cheaper seat.
+- Which family reviews which author, and when a second review is asked, are rows of the
+  rules document. Changing them is workflow 8. What a landing needs for each risk tier is
+  a landing setting, which the owner sets and the coordinator and the lander both read.
+- Where the owner's bar for a repository is the architect's (landing 7), the coordinator
+  also sends the architect seat a `signoff` note. The sign-off is `evt.roles.signoff` at
+  that head. The bridge publishes it only for a seat whose role is architect. The lander
+  needs it and a clean receipt, both at the head it lands.
+
+## 4. Build, test and gate
+
+```mermaid
+sequenceDiagram
+    participant L as lander
+    participant Bu as builder (each platform)
+    participant K as checks
+    participant T as tree
+    participant Te as tester
+    participant F as Forge
+    L->>Bu: req.builder.run (gate, head on main, each platform of the unit's gate)
+    Bu->>F: git fetch
+    Bu->>T: runs tree make or copy (a tree of the task on this host, at the merge)
+    Bu->>K: runs checks (one change one unit, contracts only grow)
+    Bu->>Bu: finds the unit the change touches, builds it by its build recipe, under cap
+    Bu->>L: evt.builder.built (head, main, tree, recipe, platform, built or failed)
+    Bu->>Te: evt.builder.built (built, the artifacts, the release tests to follow)
+    Te->>Te: fetches the artifacts, runs the unit's release test recipe, under its own caps
+    Te->>L: evt.tester.verdict (the build, the test recipe, pass or fail)
+```
+
+- Crosses: lander, builder, checks, tree, cap, tester.
+- Building and testing are two jobs with two owners (the owner, 2026-12-18). The builder
+  builds one unit by its build recipe, and when the code builds its job is over. The
+  tester runs that unit's release test recipe on the artifacts: its unit tests, its
+  contract tests and its own integration tier. Nothing of another unit is built or run.
+- The tester needs the artifacts and not the source. It runs with resources of its own:
+  its own caps, and another host where the tests need one.
+- A gate's pass on a platform is two statements about one head merged onto one `main`:
+  the builder's, that it built, and the tester's verdict. The work under either can be
+  used again, whoever asked first, when everything the unit's build reads is the same: the
+  unit's merged tree, the contracts it names, the kit commit, the recipe, the platform,
+  the toolchain and the steps that were skipped. For the release unit that takes in the
+  build of each artifact it packs. The builder then states a new result for the head and
+  `main` asked about, in seconds. The tester finds the same artifacts under the same test
+  recipe and states a new verdict from the work it has. Work that a fresh attempt
+  replaced, by an override, is never used so, and a result that states it counts for
+  nothing from that override on. The record of the work says that it was replaced, and
+  the lander reads that record before it merges, since the fresh result may be stated
+  for another asker. A gate goes first to a builder
+  that holds the task's tree. So on the author's platform the gate's work is usually the
+  work of the `ready` build, and the gate's result is still its own.
+- A gate's build makes no checkout where it can avoid one. On a host where no seat has
+  the task, the builder builds in the task's tree there and keeps it from gate to gate.
+  On the author's host the work of the `ready` build answers the gate where the merge
+  changed nothing that the unit's build reads. Only where it did does the builder take a
+  copy of the tree for the task's gates, and the copy starts from the tree's build
+  output.
+- The platforms of a gate come from the root-owned landing settings and from the release
+  list, not from the change. A platform is left out only where the settings leave it out
+  and the unit's recipe records that, with who decided, when and why (requirement 7). The
+  lander reads the record in the head merged onto current `main`, and counts it only if
+  `main` has it too. A new record counts only for a platform that no builder can build,
+  on the owner's approval of the head. So an older change cannot keep a record that
+  `main` has dropped, a change that adds a record does not lower its own gate, and a unit
+  that runs only on the Linux hub host is gated on Linux only once its record has landed
+  and its row is set. The release list only adds platforms to a gate.
+- A gate whose build or tests were not run is `evt.builder.not_run` or
+  `evt.tester.not_run`. The lander's status shows that gate as missing, with the reason.
+  When the watcher reports the wait, the coordinator asks the lander again by rule, and
+  the lander asks for the gate again with a new reading of what it needs. The builder
+  states again what it has built, and the tester runs what it had not.
+
+## 5. Landing
+
+```mermaid
+sequenceDiagram
+    participant C as coordinator
+    participant O as Operator
+    participant L as lander
+    participant Bu as builder and tester
+    participant F as Forge
+    participant A as forge adaptor
+    participant B as bridge
+    alt by the evidence
+        C->>L: req.lander.land (pull request, head)
+        L->>L: checks the evidence (the review its risk tier needs at this head, a pass on each platform for this head on this main, no blocking thread, the owner's bar)
+        L->>A: evt.lander.status (each prerequisite holds, is missing or fails)
+        opt main moved since the gate
+            L->>Bu: req.builder.run (gate, head on the new main)
+            Bu-->>L: evt.builder.built, then evt.tester.verdict
+        end
+        L->>F: git merge to main, only if the head and main are still the two proven
+    else by the operator's override
+        O->>L: req.lander.override (merge, pull request, head, the reason)
+        L->>L: checks that the landing settings name this sender, and that the head is the one named
+        L->>A: evt.lander.status (each prerequisite as it stands, set aside by the override)
+        L->>F: git merge to main, only if the head is still the one named
+    end
+    L->>A: evt.lander.landed (head, main before, main after, each unit touched and its gate's platforms, and for an override who, why and what did not hold)
+    A->>F: closes the issue, one comment
+    L->>C: evt.lander.landed
+    C->>B: note.SEAT landed, to every seat that worked the task
+    C->>C: unblocks the next change of the feature
+```
+
+- Crosses: coordinator, lander, builder, tester, forge adaptor, bridge.
+- The lander is the only unit with the right to push `main`. It lands one change at a time
+  for each repository.
+- **The landing rules include the operator's override** (the owner, 2026-12-18). It is
+  one command, `hgl-ai land override merge PR HEAD --reason "..."`, and one typed record:
+  this pull request, at this head, with who asked and why. It is the first of the ways
+  out, which every unit has in the same shape (workflow 11). The lander then lands that head
+  though a prerequisite is missing or fails. It is the one step for a fault in the flow
+  itself or an exceptional case: a gate that cannot run, a reviewer family that is away,
+  a defect in a check.
+- An override sets the evidence aside and nothing else. It goes ahead of the landings
+  that wait for evidence, and waits only for a merge that is under way. It is answered
+  once. Either it lands, marked as an override on the hub and on the forge with each
+  prerequisite that did not hold, so it can be found and looked at again. Or it is
+  refused, with the reason: the head has moved, or git cannot merge it onto current
+  `main`. A refused override is spent. An override changes no rule.
+- One change, one unit (V6) is among what an override can set aside. `checks` refuses a
+  change that crosses units, so its builds fail and it cannot land by the rules. Landed
+  by an override, it is recorded with that check among what did not hold, and
+  `evt.lander.landed` names every unit that it touches. Each of them is then built and
+  proven at the landed commit. That build does not run the check again: it is a check of
+  a change, and an artifact is built of a unit on `main`. They are rehearsed as one set
+  and rolled one at a time (workflow 6).
+- What landed by an override is proven before it is installed. Every landed unit is built
+  and tested for its artifact at the landed commit, and deploy rolls only a version that
+  passed (workflow 6). Only deploy's own way out sets that aside, as a second step with a
+  record of its own (workflow 11). A change to **contracts** or the **kit** has no
+  artifact: it meets its proof in the next build of a unit that uses it.
+- How it sits with the root-owned landing settings (hgl-ai#2356, conflict 14). Those
+  settings are root-owned so that no agent can grant itself a merge, and that holds. The
+  settings name who may override, which is the operator, and only the owner changes them,
+  with sudo. The hub takes the request from the operator's identity and from no other. A
+  role reaches the hub only through its bridge, which sends that request for no role. An
+  override changes no setting.
+- The lander merges the reviewed head and never pushes to an author's branch. So the head
+  that a receipt names is the head that lands, and an author does not chase `main`. Only a
+  real conflict goes back to the author.
+- When `main` moves, the receipt stands: it is about the head, and the head has not
+  changed. The gate does not stand, so it is asked again for the head on the new `main`.
+  Where the move touched nothing that the unit's build reads, the builder and the tester
+  answer from the work they have.
+- The lander's job ends at the merge. What follows is done by the units that read
+  `evt.lander.landed`. The builder takes the landed recipe. The coordinator closes the
+  task and, where another repository pins the landed one, sends a `pin` note. The role
+  that takes a `pin` note runs no model, and its change goes through the gate like any
+  other.
+- A merge by the owner's own hand goes round the lander, by the owner's right on the
+  forge. The lander records it as `evt.lander.landed`, marked as the owner's, so what
+  follows a landing follows it too.
+- When a change lands, the coordinator clears `blocked` on the changes that waited on it.
+  That is how a feature moves down its dependency order with nobody watching.
+
+## 6. Deploy
+
+```mermaid
+sequenceDiagram
+    participant L as lander
+    participant Bu as builder
+    participant Te as tester
+    participant D as deploy
+    participant H as deploy agent (each host)
+    participant X as the unit
+    participant N as notifier
+    L->>Bu: evt.lander.landed (each unit touched, main, the platforms of its gate)
+    Bu->>D: evt.builder.built (artifact of the unit at its version)
+    Bu->>Te: evt.builder.built (the same, with the release tests to follow)
+    Te-->>D: evt.tester.verdict (the artifact, at the landed commit)
+    D->>Te: req.tester.run (rehearsal, the release set with the new version, each unit by its build, the build of deploy that carries the recipe)
+    Te-->>D: evt.tester.verdict (the rehearsal)
+    D->>H: req.deploy.roll (unit, version)
+    H->>X: installs the version, restarts that unit only
+    X-->>H: health (version, checks)
+    alt healthy
+        H->>D: evt.deploy.rolled
+    else not healthy
+        H->>X: installs the version before, restarts
+        H->>D: evt.deploy.rolled_back
+        D->>D: pins the unit at what was put back, by version and build (req.rules.set, with the reason)
+        H->>N: evt.deploy.rolled_back, which the notifier pushes to the owner
+    end
+```
+
+- Crosses: lander, builder, tester, deploy, the unit itself, rules, notifier.
+- After a roll-back the unit stays pinned at what was put back, by version and build.
+  The pin is a row of the rules document: the owner sees it with its reason and lifts it
+  in one command.
+- One unit is rolled at a time, and only it restarts.
+- Deploy rolls a version only when it built and passed its release tests at the landed
+  commit. After a landing by the rules, the builder and the tester state that from the
+  gate's work, in seconds. After an override it is the first proof, and a version that
+  fails it is not rolled: `hgl-ai deploy status` says why, and the coordinator passes the
+  failure to the controller seat. Before it asks for a rehearsal and before it rolls,
+  deploy reads the record of the work under each proof. Work that a fresh attempt
+  replaced is no proof, also where the fresh result was a gate's: deploy asks again and
+  is answered from the fresh work. The landing names each unit that it touched and the
+  platforms of that unit's gate, and each artifact is built on each of them. By the rules
+  a landing touches one unit. One by an override can touch more: each is proven so, they
+  are rehearsed together, and they are rolled one at a time.
+- Deploy rolls what runs: services and commands. A change to **contracts** or the **kit**
+  has nothing to roll. It reaches a host inside the next unit built with it.
+- A version that stops providing a contract is rolled only when no installed version of
+  another unit, and none kept for roll-back, still consumes it. So a pin or a kept version
+  holds a retirement back.
+- The rehearsal is the one place where units run together (V11). It is release testing
+  of the whole, so the tester runs it, from the artifacts that the builder keeps. A
+  failure there means a contract lacks an example. The fix adds the example, then fixes
+  the unit.
+- Every rehearsal is run: the one before a roll and the one of each night. The tester
+  uses its earlier work only for a unit's release tests on the same artifacts, never for
+  a rehearsal.
+- The rehearsal's recipe travels as every test does, in an artifact: deploy's. The request
+  names each unit of the set by the builds that made its artifact, one for each platform,
+  and the build of deploy to take the recipe from, which is the version of deploy in the
+  set. The verdict names
+  both. So a test host needs nothing but the request, and a roll of deploy itself is
+  rehearsed under its own new recipe.
+- A change to the rules document is not a deploy.
+
+## 7. Restart and recovery
+
+```mermaid
+sequenceDiagram
+    participant O as Operator
+    participant D as deploy
+    participant R as rules
+    participant B as bridge
+    participant SM as systemd or launchd
+    participant X as each service
+    participant C as coordinator
+    O->>D: hgl-ai restart HOST
+    D->>R: req.rules.set (a restart hold on that host's seats, with no end)
+    R->>B: doc.rules (the new revision)
+    B->>B: starts no new turn, lets running turns finish
+    B->>D: evt.bridge.drain (stopped, the host, that hold, this boot), when the last turn has ended
+    B->>B: starts no turn for the rest of this boot, whatever the rules say later
+    D->>SM: reboots the host, on that answer only, and only while the boot it names is still the host's
+    SM->>X: starts every service
+    X->>X: resumes its durable consumer where it stopped
+    B->>B: reads doc.rules, finds the hold, starts no turn
+    X->>D: evt.UNIT.up (version, the new boot)
+    D->>R: req.rules.set (clears its hold, when every service of the host is up in the new boot)
+    R->>B: doc.rules (the hold is gone)
+    B->>C: evt.bridge.turn (failed, restart) for a turn that did not survive
+    C->>B: note.SEAT again for a turn that failed, by rule
+```
+
+- Crosses: deploy, rules, bridge, every unit, coordinator.
+- One command for a planned restart. A crash is the same picture from "starts every
+  service", with no hold to clear.
+- The drain is answered by the one that starts turns. A host has one bridge. It reads the
+  revisions of the rules document in order and answers each restart hold on its host
+  once, with `evt.bridge.drain`. When the last turn of the host has ended and every seat
+  is held under the hold, the answer is stopped. In the same step the bridge stops for
+  the rest of that boot: it starts no turn there, whatever the rules document says later,
+  and also if the bridge itself restarts. A turn that runs too long is the operator's to
+  end or to wait for.
+- Deploy acts on that answer alone and never on its own reading of the hold. So a clear
+  of the hold by another hand has two possible orders, in the order the bridge reads
+  them, and no third. The clear first: the bridge answers not stopped and goes on as
+  before, deploy does not reboot, and `hgl-ai restart` says why. The stop first: the
+  clear changes the document and starts nothing on that host, and the reboot goes on. No
+  turn can start between a stopped answer and the reboot. After the reboot the bridge
+  finds no hold and dispatch opens, as the clear asked.
+- A stopped answer protects its own boot and no other. It names the boot, and deploy's
+  agent on the host reboots only while that boot is still the host's own. An answer can
+  be late: the hold is cleared and the host is rebooted by hand before deploy has it. The
+  bridge of the new boot may then have started turns, and a second reboot would go down
+  under them. So deploy treats a host in a later boot as restarted. It does not reboot,
+  and it waits for each service's `up` in the boot the host is in.
+- A host with no bridge has no turn to wait for, and deploy reboots it at once.
+- A restart hold has no end. A hold that ended by itself could open dispatch between the
+  last report and the reboot, and the host would go down under a new turn.
+- The hold stays through the reboot. A bridge that starts reads the rules document, finds
+  the hold and starts no turn. Deploy clears the hold when every service of the host has
+  published `up` in the new boot. An `up` from before the reboot does not count. A command
+  is not a service and publishes none.
+- A restart hold that deploy has not cleared inside its stall limit is a stall. The watcher
+  reports it, and `hgl-ai hold clear` lifts it in one step. A host that was stopped and
+  not rebooted stays stopped, also when its hold is cleared: the clear takes effect there
+  at the next boot. Its seats show as stopped and the watcher reports it. Running
+  `hgl-ai restart` again, or a reboot by hand, ends it.
+- One party runs a failed turn again: the coordinator, by rule, with a new note. The
+  bridge acknowledges a note when it has published the turn's end, clean or failed. When
+  it starts, it finds each note whose turn it had started and not ended, reports that turn
+  as failed (restart), and does not start it again. So the hub's redelivery and the
+  coordinator cannot both run a turn.
+- Nothing is lost, because a unit acknowledges a message only after it has published the
+  result. Nothing is done twice, because every handler keys its work by the message's id.
+- A unit keeps nothing only in memory that another unit needs. **state** can be deleted and
+  rebuilt from the events.
+
+## 8. An owner adjustment to the rules
+
+```mermaid
+sequenceDiagram
+    participant Ow as Owner
+    participant Ch as console, slack or operator
+    participant R as rules
+    participant C as coordinator, bridge, any reader
+    participant A as forge adaptor
+    Ow->>Ch: "hgl-ai may have 6 open pull requests"
+    Ch->>R: hgl-ai rules set caps.open_prs.hgl-ai 6 --reason "..."
+    R->>R: checks the value against the rules schema
+    R->>C: doc.rules (the new revision)
+    C->>C: uses the new value at its next decision
+    R->>A: evt.rules.changed (key, revision, by, reason)
+    R-->>A: doc.rules at that revision
+    A->>A: records the revision as a commit of the document, with who asked and why
+```
+
+- Crosses: owner channel, rules, every reader of the rules document.
+- One command. No code change, no host file, no restart, no deploy.
+- The current document is on the hub and every revision is recorded on the forge. The
+  adaptor reads the document at the revision that the event names, so two changes made
+  while the forge is away become two commits. So the hub stays transport, as in `design/`:
+  losing it loses no rule that was recorded. The change takes effect first and is recorded
+  just after, so a hub lost in between loses that revision. `design/` has it the other way
+  round: see page 7.
+- A typed value (a cap, a pool, an account order, a hold, a schedule) is checked before it
+  is written. A text rule reaches the controller seat with its next turn: the bridge reads
+  the rules document and passes the controller's text rules in the turn request.
+- The reason is the asker's own text, kept with the change. It is not the owner's words.
+  Only the **owner** unit states those, from a face that proved who the owner is or from
+  the operator, marked as relayed. A change that rests on an owner's ruling names the
+  thread of that ruling.
+- `hgl-ai rules revert N` puts back revision N. `hgl-ai rules log` shows every change with
+  its reason.
+- One exception, by the owner's ruling of 2026-12-18 on hgl-ai#2356 ("OK for now"): landing
+  and gate settings stay in a root-owned file that the lander and the coordinator read and
+  no agent can write, and changing them
+  is an owner step with sudo.
+
+## 9. A custom test
+
+```mermaid
+sequenceDiagram
+    participant Ro as roles (implementor or reviewer)
+    participant B as bridge
+    participant Bu as builder (the one of that build)
+    participant Te as tester
+    Ro->>Ro: the agent writes tests of its own and types hgl-ai test run
+    Ro-->>B: turn result (the tests, the build they are for, how many times)
+    B->>Bu: req.builder.run (custom, the tests, against the artifacts of that build)
+    B->>B: publishes evt.bridge.turn (ended), the seat waits
+    Bu->>Te: evt.builder.built (custom, built, the tests packed, these tests to follow)
+    Te->>Te: fetches the artifacts of both builds, runs the tests, under its own caps
+    Te->>B: note.SEAT test (custom, the summary)
+    B->>Ro: runs roles turn (the test note)
+```
+
+- Crosses: roles, bridge, builder, tester, cap.
+- Testing is of two kinds (the owner, 2026-12-18). Release testing follows the required
+  recipes and gives the verdicts (workflow 4). Custom testing is what an implementor or a
+  reviewer asks for while a feature is developed. The testing skill teaches the model how,
+  and `hgl-ai test run` with the tester is the tooling.
+- A custom test is a script, or code compiled against the unit's standard artifacts. The
+  builder compiles and packs it, and does not build the unit again. The tester runs it on
+  the artifacts, and does not need the source.
+- A custom build goes to the builder that made the build under test, also for a reviewer
+  on another host. So it starts warm, from that build's artifacts and output (builder
+  13). Where that builder no longer holds them, the custom build is cold and its summary
+  says so.
+- Named tests of the unit's own recipe need no build. The role asks the tester for them
+  directly (`req.tester.run`), on the build it names, as many times as it asks.
+- The summary goes to the seat that asked and to no other. A custom test gives no verdict
+  and counts for no change. It is the probe of `design/` (builder 12 and 13), for an
+  implementor as well as a reviewer. A reviewer's test code is on a probe branch on top of
+  the exact commit, so a finding names a commit that anyone can run.
+- A custom build that cannot be compiled ends in the builder's `build` note, as any
+  failed build does.
+- **Tests by another seat.** A role can also ask for tests to be written and run:
+  `evt.roles.asked` (tests, the build, what to test, how many). The coordinator sends a
+  `write-tests` note to a free seat with the testing capability. That test writer works
+  as a debugger does (workflow 10): in a copy of the built tree, where it may change and
+  compile code. It reports its tests and what they showed to the seat that asked. The
+  owner put this as "probably", so it is drawn as the debug is and no further.
+
+## 10. A debug
+
+```mermaid
+sequenceDiagram
+    participant Ro as roles (implementor)
+    participant C as coordinator
+    participant B as bridge (the host of the failed build)
+    participant D as roles (debugger)
+    participant T as tree
+    participant Bu as builder (that host)
+    participant Te as tester
+    Ro->>C: evt.roles.asked (debug, the failed build or test run)
+    C->>B: note.SEAT debug (the build or the test run, its summary, who asked)
+    B->>D: runs roles turn
+    D->>T: runs tree copy (a debug tree at the commit that the failed build names, from the task's tree and its build output)
+    D->>D: runs the seat with the debugging skill, the full log of that build or run and the platform's debugger
+    loop while the cause is not found
+        D->>Bu: req.builder.run (iterate, the debug tree as it stands, the tests to follow)
+        Bu->>Te: evt.builder.built (built, the artifacts)
+        Te->>B: note.SEAT test (the summary), which starts the debugger's next turn
+    end
+    D->>Ro: note.ASKER report (the cause, the change it proposes)
+    D->>C: evt.roles.done
+    D->>T: runs tree remove (the debug tree)
+```
+
+- Crosses: roles, coordinator, bridge, tree, builder, tester, cap.
+- Debugging is a skill, and a seat over a debug tree (the owner, 2026-12-18). The seat
+  is on the host of the failed build, so a platform that the implementor cannot reach can
+  still be debugged (builder 11). A build host that is to be debugged on has a seat with
+  the debugging capability, and so a bridge. Where it has none, the ask goes to the
+  controller seat.
+- The debug tree is a copy of the tree that the failed build ran in, put at the commit
+  that the build names, with that tree's build output. For a build of a role's tree that
+  is the commit recorded of the tree as it stood. So an edit that was not committed is in
+  the copy, and it does not matter that a later turn has changed the tree. A debug of a
+  failed test run works over the tree of the build that was tested. The ask, the note and
+  the debugger's turn name that run, so where two runs on one build failed, the debugger
+  has the tests and the log of the one that was meant. The debugger may change code
+  there and compile it. It compiles through that host's builder and tests through the
+  tester, as every role does, and a build of the copy compiles only what the debugger
+  changed.
+- Only a debugger runs a built program in its turn: under the platform's debugger and
+  **cap**.
+- Nothing it does reaches the task's tree or its branch. Its report names the cause and
+  carries the change it proposes. The implementor decides and makes the fix, as `design/`
+  has it.
+- A debug spends tokens only when it is asked for. The long log is read once, by the role
+  that needs it.
+- The debugger's role has the copy removed when the report is sent. A copy that a dead
+  turn left behind goes with the task's tree.
+
+## 11. A way out
+
+```mermaid
+sequenceDiagram
+    participant Ow as Owner
+    participant O as Operator
+    participant U as the unit that owns the item
+    participant A as forge adaptor
+    participant N as notifier
+    Ow->>O: direction, in plain words
+    O->>O: reads what is stuck (hgl-ai status) and the unit's ways (hgl-ai GROUP override)
+    alt a way of the unit
+        O->>U: req.UNIT.override (way, the item as it was read, by head or revision or id, the reason, the thread)
+        U->>U: the hub has checked the sender, and the unit checks that the item is as named
+        alt done
+            U->>U: acts itself, for that one item
+            U->>A: evt.UNIT.override (done, who, why, the way, the item, what was set aside or the record before and after)
+        else refused
+            U->>A: evt.UNIT.override (refused, the reason)
+        end
+        A->>A: records it on the forge
+        U->>N: evt.UNIT.override, for the owner's digest and report
+    else the owner's alone
+        O->>Ow: one checked command to run with sudo, and why
+        Ow->>Ow: runs it
+        O->>O: reads back the result
+    end
+```
+
+- Crosses: the operator, the unit that owns the item, forge adaptor, notifier. **state**
+  folds the record.
+- The owner, 2026-12-18: where an unexpected case stalls the work there must be a way out,
+  "either to override a constraint or re-write an envelope, or bypass a control", and it
+  belongs "to the remit of the operator under the direction of the user". The pattern is
+  on [page 3](3-contracts.md#the-way-out): one request, one command shape, one record.
+- The operator finds the stall as anyone does. `hgl-ai status` says what each waiting item
+  waits for, and the watcher has reported it. `hgl-ai <group> override` lists the ways of
+  the unit that holds it.
+- The direction is the owner's. The operator asks when it is unclear, and the record
+  names the thread where the direction is on one. Nothing checks the direction itself:
+  only the operator's identity can send the request, and every use reaches the owner in
+  the digest and the report.
+- One named item, once. The unit acts, by its own contract, and the operator gains no
+  credential. No rule and no setting changes, so the next item is under the rules again.
+  A standing change is workflow 8.
+- The item is as the operator read it: a pull request with its head, a Land ask, a
+  `blocked` state or a note that waits with its revision, anything else by its id. The
+  unit checks that as it writes, and refuses where it no longer holds.
+- Where no reply comes, the outcome is not known, and that is no refusal. The operator
+  asks again under the same id, and the unit, which acts at most once for an id, answers
+  what was done. A request that its unit receives after the time that the command waits
+  is refused as late.
+- No result is made or turned: no receipt, no build's result, no verdict, no word of the
+  owner. A way out sets the need for one aside and says so.
+- A way out that is used again for the same cause shows a fault in a rule or in a unit.
+  The report counts the overrides by unit and way.
+
+What is stuck, and the step that gets past it:
+
+| What is stuck | The step | Kind |
+| --- | --- | --- |
+| A hold keeps back one note that must go. | `hgl-ai bridge override deliver NOTE --at REVISION` | Bypass |
+| A hold that should no longer be there. | `hgl-ai hold clear` | No override |
+| A tree that is stale, or at the wrong branch. | `hgl-ai bridge override tree remove TREE`, `tree set-branch TREE BRANCH`; `hgl-ai build override tree remove TREE` for a builder's | Rewrite |
+| A cap, a pool or a capability leaves a task with no seat. | `hgl-ai coordinator override step TASK assign --seat SEAT` | Override |
+| A task is blocked on a change that will not land. | `hgl-ai coordinator override unblock TASK --at REVISION` | Rewrite |
+| A Land ask is stuck in the queue. | `hgl-ai land override drop PR HEAD --at REVISION`, with the head that the ask was made for | Rewrite |
+| A review, a sign-off or a gate cannot be had. | `hgl-ai land override merge PR HEAD` | Override |
+| A Ready is held back by a test or a check that is at fault. | `hgl-ai bridge override ready TASK HEAD` | Bypass |
+| A failure came from the host and would be given back. | `hgl-ai build override fresh BUILD`, `hgl-ai test override fresh RUN` | Bypass |
+| A build or a run will not end, or holds a tree. | `hgl-ai build override end BUILD`, `hgl-ai test override end RUN` | Rewrite |
+| A landed unit has no artifact, because a step of its recipe is at fault. | `hgl-ai build override without BUILD STEP`, then `hgl-ai deploy override roll UNIT VERSION --build BUILD` | Override |
+| A landed recipe was not taken. | `hgl-ai build override recipe UNIT` | Rewrite |
+| A note is queued for the wrong seat, or is dead. | `hgl-ai bridge override move NOTE SEAT --at REVISION`, or `drop NOTE --at REVISION`. A note of the coordinator is dropped, and `step` decides again. | Rewrite |
+| A message that a unit cannot get past. | `hgl-ai <group> override skip MESSAGE`, and `unskip MESSAGE` once the fault is mended | Bypass, rewrite |
+| An account shows as spent and is not. | `hgl-ai usage override rewrite ACCOUNT` | Rewrite |
+| A question that nothing will answer blocks a change. | `hgl-ai thread override close THREAD` | Rewrite |
+| A roll waits for a proof that cannot be given. | `hgl-ai deploy override roll UNIT VERSION` | Override |
+| A release waits for a step that cannot pass. | `hgl-ai release override publish COMMIT`, at the owner's tag | Override |
+| The picture is behind, or wrong. | `hgl-ai state override rebuild KEY` | Rewrite |
+| The hub lacks a fact of the forge. | `hgl-ai forge override read REPO N` | Rewrite |
+| A value of the rules document: a cap, an account order, a pin. | `hgl-ai rules set`, `revert` | No override |
+| A landing setting, an account on a host, a credential. | The owner's step, which the operator prepares | Out of reach |
+
+Every step takes `--reason`. The revision is the one that the listing showed. For a note it
+is that of the note's document, or `none` where the note was never moved.
+
+The three stalls of hgl-ai#2372, which had no way out or only a workaround on 2026-12-18
+([page 1](1-baseline.md#stalls-and-their-ways-out-today)):
+
+| The stall | By the rules of v3 | By a way out |
+| --- | --- | --- |
+| Trees of closed issues stay on a host whose seats are held. | The hold is unchanged: it keeps back the `closed` note. In v3 the tree goes in the turn that the note starts. Today the bridge removes it itself, with no agent turn. | `hgl-ai bridge override tree remove TREE`, from any host: the bridge of the tree's host runs it. |
+| A hold queues the clean-up notes. | Unchanged. | `hgl-ai bridge override deliver NOTE --at REVISION` starts that one turn under the hold. |
+| The cap counts the trees of closed issues. | Gone: a cap counts the open work in the picture, never trees. | Where a count is wrong all the same, `hgl-ai coordinator override step TASK assign --seat SEAT`. |
+
+Whether a hold should keep back a clean-up note at all is the question of hgl-ai#2372. v3
+leaves the rule as it is and gives the step.
+
+## What a feature looks like across these workflows
+
+A feature never adds a new crossing by itself. It is planned as: the contract that changes,
+the unit that provides it, the units that read it. Each is one change, gated alone, landed
+by workflow 5 and deployed by workflow 6. The contract lands first. The provider and the
+readers are then worked side by side, and the coordinator unblocks each change when what it
+waits on has landed. See [the build and change unit](5-build-and-change.md).
