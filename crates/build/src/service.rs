@@ -1966,6 +1966,8 @@ async fn execute_job(
         worktree: job.worktree.then(|| job.source.clone()).flatten(),
     };
     let mut retried = false;
+    // A census abort retries with serial steps, even if a probe passes meanwhile.
+    let mut serial_retry = false;
     // The first attempt's steps, while a retry waits for the remote.
     let mut started: Option<Summary> = None;
     loop {
@@ -2135,7 +2137,13 @@ async fn execute_job(
                 url: checkout.url.clone(),
                 active: job.recipe_rev.is_none(),
             }),
-            admission: lane.step_pool.as_ref().map(|pool| pool.build()),
+            admission: lane.step_pool.as_ref().map(|pool| {
+                if serial_retry {
+                    pool.retry_build()
+                } else {
+                    pool.build()
+                }
+            }),
             only: job.steps.clone(),
             keep_going: job.keep_going,
             // A full PR verdict still skips main/release-only steps while running every
@@ -2264,6 +2272,7 @@ async fn execute_job(
                 ));
             }
             retried = true;
+            serial_retry = true;
             if !wait_reachable(lane, cancel).await {
                 return stopped_at_deadline(lane, Some(driven.summary));
             }

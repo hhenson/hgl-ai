@@ -823,7 +823,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     census; an exit or PID reuse still can. Eight consecutive incomplete
     process or RSS samples stop the step and switch the lane to serial
     dispatch until a probe passes, as after a failed startup probe.
-    The affected build retries in a fresh checkout. Other builds finish
+    The affected build retries in a fresh checkout with serial steps, even
+    if a probe passes meanwhile. Other builds finish
     their admitted steps under the original watchdogs. Until cleanup
     finishes, the lane reserves the rest of the pool against new grants,
     including from its successor. The step worker keeps signalling and

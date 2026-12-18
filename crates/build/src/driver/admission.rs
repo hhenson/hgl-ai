@@ -475,13 +475,15 @@ impl Host {
             None if self.profiles => format!("distinct step trees verified{aborted}"),
             None => "serial steps (cannot distinguish process trees)".into(),
             Some(why) => {
-                let (wait, _, failed) = self.reprobe.lock().unwrap().clone();
+                // The backoff, not the countdown: the text changes only when a probe
+                // ends, which reports it.
+                let (_, every, failed) = self.reprobe.lock().unwrap().clone();
                 let next = match (self.probe.is_some(), failed) {
                     (false, _) => String::new(),
                     (true, None) => "; probing again".into(),
                     (true, Some(e)) => {
                         let e = brief(&e);
-                        format!("; probe failed again: {e}; next in {wait} heartbeats")
+                        format!("; probe failed again: {e}; probing every {every} heartbeats")
                     }
                 };
                 let why = brief(&why);
@@ -822,6 +824,15 @@ impl Host {
         BuildAdmission {
             host: self.clone(),
             serial: Arc::default(),
+        }
+    }
+
+    /// The retry of a build whose census was lost: serial to its end, whatever the
+    /// pool's mode by then, as the failed step promised (hgl-ai#2364).
+    pub fn retry_build(self: &Arc<Self>) -> BuildAdmission {
+        BuildAdmission {
+            host: self.clone(),
+            serial: Arc::new(AtomicBool::new(self.profiles)),
         }
     }
 }
@@ -1285,6 +1296,9 @@ impl SliceRegistration {
             let why = format!("census abort: {reason}");
             self.pause(reason);
             host.fall_back_for(&why, Some(self.id));
+            // Off the watchdog and outside the locks: the abort count changed
+            // even when the pool was already serial.
+            host.report_mode();
         }
         self.census.queued.store(false, Ordering::SeqCst);
     }
@@ -2110,18 +2124,26 @@ mod tests {
         host.state.lock().unwrap().draining = true;
         assert!(host.reprobe().is_none());
         host.state.lock().unwrap().draining = false;
-        // Failures back off: 2, then 4 heartbeats.
+        // Failures back off: 2, then 4 heartbeats. Only a probe changes the text,
+        // and each one reports it, so doctor's copy is never stale.
         let mut ran = Vec::new();
+        let mut shown = host.mode();
         for beat in 0..8 {
+            let before = reports.load(Ordering::SeqCst);
             if let Some(r) = host.reprobe() {
                 assert!(r.is_err());
+                assert_eq!(reports.load(Ordering::SeqCst), before + 1);
                 ran.push(beat);
+            } else {
+                assert_eq!(host.mode(), shown);
+                assert_eq!(reports.load(Ordering::SeqCst), before);
             }
+            shown = host.mode();
         }
         assert_eq!(ran, [0, 2, 6]);
         assert!(
             host.mode()
-                .contains("probe failed again: no profile; next in 7 heartbeats")
+                .contains("probe failed again: no profile; probing every 8 heartbeats")
         );
         *result.lock().unwrap() = Ok(());
         let mut beats = 0;
@@ -2183,6 +2205,33 @@ mod tests {
             }
             assert!(b.take(1, false).is_none());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_overlapping_census_loss_reports_its_count_while_already_serial() {
+        let mut host = Host::new(100, 4, false);
+        Arc::get_mut(&mut host).unwrap().profiles = true;
+        let reports = Arc::new(AtomicUsize::new(0));
+        let seen = reports.clone();
+        let _ = host.on_mode.set(Arc::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        let client = host.build().client(|| {});
+        let (a, b) = (
+            client.take(1, false).unwrap(),
+            client.take(2, false).unwrap(),
+        );
+        a.registration().census_lost(&Default::default());
+        host.flush_usage();
+        let first = reports.load(Ordering::SeqCst);
+        assert!(first >= 1);
+        assert!(host.mode().ends_with("; 1 census abort since start)"));
+        b.registration().census_lost(&Default::default());
+        host.flush_usage();
+        assert!(reports.load(Ordering::SeqCst) > first);
+        assert!(host.mode().ends_with("; 2 census aborts since start)"));
+        drop((a, b));
     }
 
     #[cfg(target_os = "macos")]

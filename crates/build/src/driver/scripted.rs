@@ -1627,6 +1627,51 @@ fn census_loss_serializes_queued_steps_without_stopping_a_peer_build() {
 }
 
 #[test]
+fn a_census_abort_retry_stays_serial_while_another_job_regains_parallel_steps() {
+    let mut host = super::admission::Host::new(9 << 30, 12, false);
+    let pool = std::sync::Arc::get_mut(&mut host).unwrap();
+    pool.profiles = true;
+    pool.probe = Some(Box::new(|| Ok(())));
+    host.fall_back("census abort: test");
+    // The probe passes between the abort and the job's retry.
+    assert!(host.reprobe().unwrap().is_ok());
+    let mut retry = pooled_build(&host, &[("one", 4, None), ("two", 4, Some("sdk"))]);
+    retry.opts.admission = Some(host.retry_build());
+    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+        assert!(!spec.track_profile);
+        pass()
+    });
+    let result = retry.run::<1>(&exec, &Cancel::default(), |s| {
+        assert!(
+            statuses(s)
+                .iter()
+                .filter(|s| **s == StepStatus::Running)
+                .count()
+                <= 1
+        );
+    });
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
+
+    let other = pooled_build(&host, &[("one", 4, None), ("two", 4, Some("sdk"))]);
+    let release = Gate::new();
+    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+        assert!(spec.track_profile);
+        release.wait();
+        pass()
+    });
+    let mut overlap = false;
+    let result = other.run::<1>(&exec, &Cancel::default(), |s| {
+        if !overlap && statuses(s) == [StepStatus::Running; 2] {
+            overlap = true;
+            release.open();
+            release.open();
+        }
+    });
+    assert!(overlap);
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
+}
+
+#[test]
 fn a_reprobed_pool_runs_new_builds_in_parallel_and_keeps_serial_builds_serial() {
     use StepStatus::{Fail, Pass, Stopped};
     let mut host = super::admission::Host::new(9 << 30, 12, false);
