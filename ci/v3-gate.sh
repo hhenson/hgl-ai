@@ -53,6 +53,22 @@ in_run() {
 step_of() { if listed "$1"; then echo v3-hub; else echo v3; fi; }
 # The units of the tree, by their tracked files.
 tree_units() { git ls-files units | sed -n 's|^units/\([^/]*\)/.*|\1|p' | sort -u; }
+# The area of each changed path on stdin: `units/<unit>`, `kit`, `contracts` or
+# `other`. A function, since bash 3.2 (macOS sh) cannot parse `case` inside `$(...)`.
+areas_of() {
+  while IFS= read -r path; do
+    case $path in
+      units/*/*)
+        unit=${path#units/}
+        echo "units/${unit%%/*}"
+        ;;
+      kit/*) echo kit ;;
+      contracts/*) echo contracts ;;
+      *) echo other ;;
+    esac
+  done
+}
+
 # Rule 3, read as `cargo_gaps` (crates/seatbelt/src/deps.rs) reads a lock: each
 # `[[package]]` needs a name and a version, and only one with a `source` is fetched.
 # Each such entry of the locks named must be in the root Cargo.lock, source and all.
@@ -209,17 +225,7 @@ else
     say "nothing changed against $base"
     exit 0
   fi
-  areas=$(printf '%s\n' "$changes" | while IFS= read -r path; do
-    case $path in
-      units/*/*)
-        unit=${path#units/}
-        echo "units/${unit%%/*}"
-        ;;
-      kit/*) echo kit ;;
-      contracts/*) echo contracts ;;
-      *) echo other ;;
-    esac
-  done | sort -u)
+  areas=$(printf '%s\n' "$changes" | areas_of | sort -u)
   say "base $base; the change touches: $(echo $areas)"
   added=0
   all=0
