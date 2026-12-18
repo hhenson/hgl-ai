@@ -39,6 +39,17 @@ pub(super) async fn run(
                     tracing::warn!(builder = %lane.label, "repairing the step pool ledger: {e}")
                 }
             }
+            // A serial pool probes again once nothing is left to clean up (hgl-ai#2364).
+            let probing = pool.clone();
+            match blocking(move || probing.reprobe()).await {
+                Some(Ok(())) => {
+                    tracing::info!(builder = %lane.label, "step profiles verified again: {}", lane.step_mode())
+                }
+                Some(Err(e)) => {
+                    tracing::warn!(builder = %lane.label, "step profile probe failed again: {e}")
+                }
+                None => {}
+            }
             if let Some(reason) = pool.fence.get() {
                 tracing::error!(builder = %lane.label, "step admission fenced: {reason}");
                 *lost.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.clone());

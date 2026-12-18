@@ -29,7 +29,8 @@ pub struct Builder {
     /// Upper bound on the native lane's step pool. Unset disables the pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_memory_gib: Option<u32>,
-    /// Leave this much MemAvailable for the host (Linux, default 24 GiB).
+    /// Leave this much memory for the host: of MemAvailable on Linux (default
+    /// 24 GiB), of physical memory on macOS (default an eighth of it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_reserve_gib: Option<u32>,
     /// Headroom above the largest of the last ten passing step peaks (default 10%).

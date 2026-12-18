@@ -710,6 +710,7 @@ async fn a_build_reads_as_the_gate_would_take_it() {
         outgoing: None,
         waiting: None,
         takeover_pending: false,
+        step_mode: None,
         remote_boot: None,
         restart_window: None,
     };
