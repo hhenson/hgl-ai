@@ -3,7 +3,77 @@ use crate::seats::usage::FallbackAccounts;
 use crate::turn::{Ending, Failure};
 use crate::*;
 
+// Planning and draining must agree on which notes can share a checkout.
+fn work_stream(target: &Target, created: i128) -> Option<i128> {
+    matches!(target, Target::Tree { review: false, .. }).then_some(created)
+}
+
 impl<B: BusApi> Bridge<B> {
+    pub(super) async fn finish_handoff(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        d: &B::Delivery,
+    ) -> Result<()> {
+        if d.note().kind == Kind::Sendback {
+            // Its checkout already records the handoff. Only Assign needs
+            // the local replay barrier and registry repair (#1613).
+            self.bus.assign_done_put(seat, task, d.stamp()).await?;
+            Ok(())
+        } else {
+            self.roles
+                .mark_assign_done(self, seat, task, d.stamp())
+                .await
+        }
+    }
+
+    /// A retired handoff may only start from an existing reservation.
+    async fn retain_reserved_handoffs(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+    ) -> bool {
+        if self.roles.reserves_work_slot(seat.config())
+            && let Some(bus) = self.bus.jetstream_hub()
+        {
+            // Validate before planning so a retired creator cannot supply
+            // a checkout to another delivery. A read error leaves it held.
+            let handoffs = st
+                .pending
+                .iter()
+                .filter(|d| matches!(d.note().kind, Kind::Assign | Kind::Sendback))
+                .filter_map(|d| Some((d.note().task()?, d.stamp())))
+                .collect::<Vec<_>>();
+            if handoffs.is_empty() {
+                return !st.pending.is_empty();
+            }
+            let checked = Box::pin(async {
+                let token = self.confirm_seat_lease(seat).await?;
+                let retired = bus.reserve_handoffs(seat.name(), &token, handoffs).await?;
+                self.confirm_seat_lease(seat).await?;
+                Ok::<_, BusError>(retired)
+            })
+            .await;
+            match checked {
+                Ok(retired) => {
+                    for (task, stamp) in retired {
+                        tracing::warn!(seat = %seat.name(), %task, seq = stamp.seq, "retired handoff has no capacity reservation");
+                        st.pending.retain(|d| d.stamp() != stamp);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(seat = %seat.name(), "checking handoff reservations: {e}");
+                    st.busy.insert(
+                        self.plan(seat, st.pending[0].note()).target,
+                        Instant::now() + self.opts.hub_retry,
+                    );
+                    return false;
+                }
+            }
+        }
+        !st.pending.is_empty()
+    }
+
     /// Start the next turn from `pending`: the first group of notes sharing a target that
     /// is not busy. A note of a task whose tree a queued `assign` or `review` makes joins
     /// that tree's turn. While the gate is closed (ROLE-18, ROLE-19) a note that would make
@@ -26,7 +96,9 @@ impl<B: BusApi> Bridge<B> {
             return None;
         }
         // Held: read again only once stale.
-        if st.hold.held() && self.hold_check(seat, st, false).await {
+        if (st.hold.held() && self.hold_check(seat, st, false).await)
+            || !self.retain_reserved_handoffs(seat, st).await
+        {
             return None;
         }
         let mut review_stream = None;
@@ -55,22 +127,41 @@ impl<B: BusApi> Bridge<B> {
             .map(|d| self.plan(seat, d.note()))
             .collect();
         // A note for no tree yet, of a task whose tree a queued note makes: into that turn.
-        let makers: Vec<(TaskKey, Target)> = plans
+        let makers: Vec<_> = plans
             .iter()
-            .filter(|p| p.create.is_some())
-            .filter_map(|p| Some((p.target.task()?.clone(), p.target.clone())))
+            .zip(&st.pending)
+            .filter(|(p, _)| p.create.is_some())
+            .map(|(p, d)| {
+                (
+                    p.target.clone(),
+                    work_stream(&p.target, d.stamp().stream_created),
+                )
+            })
             .collect();
-        for (d, p) in st.pending.iter().zip(plans.iter_mut()) {
+        let mut awaiting_tree = HashSet::new();
+        for (i, (d, p)) in st.pending.iter().zip(plans.iter_mut()).enumerate() {
             if p.target == Target::Inbox
                 && let Some(t) = d.note().task()
-                && let Some((_, target)) = makers.iter().find(|(k, _)| *k == t)
             {
-                p.target = target.clone();
+                let mut creators = makers
+                    .iter()
+                    .filter(|(target, _)| target.task() == Some(&t))
+                    .peekable();
+                if creators.peek().is_some() {
+                    if let Some((target, _)) = creators
+                        .find(|(_, stream)| stream.is_none_or(|s| s == d.stamp().stream_created))
+                    {
+                        p.target = target.clone();
+                    } else {
+                        // Replan after the other stream's creator has run.
+                        awaiting_tree.insert(i);
+                    }
+                }
             }
         }
         let mut gate = None;
         let mut held = Vec::with_capacity(plans.len());
-        for (d, p) in st.pending.iter().zip(&plans) {
+        for (i, (d, p)) in st.pending.iter().zip(&plans).enumerate() {
             let new_tree = match &p.target {
                 Target::Tree { task, review } => {
                     p.create.is_some()
@@ -91,19 +182,25 @@ impl<B: BusApi> Bridge<B> {
             // a registry-only completion before its local repair.
             held.push(
                 gated
+                    || awaiting_tree.contains(&i)
                     || matches!(&p.target, Target::Tree { task, review: false }
-                if st.finishing_assigns.contains_key(task)),
+                if st.finishing_assigns.iter().any(|(t, _)| t == task)),
             );
         }
         // A note that joins a held maker's tree is held with it.
-        let held_targets: HashSet<Target> = plans
+        let held_targets: HashSet<_> = plans
             .iter()
             .zip(&held)
-            .filter(|(p, h)| **h && p.create.is_some())
-            .map(|(p, _)| p.target.clone())
+            .zip(&st.pending)
+            .filter(|((p, h), _)| **h && p.create.is_some())
+            .map(|((p, _), d)| (&p.target, work_stream(&p.target, d.stamp().stream_created)))
             .collect();
-        for (p, h) in plans.iter().zip(held.iter_mut()) {
-            if !*h && p.create.is_none() && held_targets.contains(&p.target) {
+        for ((p, h), d) in plans.iter().zip(held.iter_mut()).zip(&st.pending) {
+            if !*h
+                && p.create.is_none()
+                && held_targets
+                    .contains(&(&p.target, work_stream(&p.target, d.stamp().stream_created)))
+            {
                 *h = true;
             }
         }
@@ -190,7 +287,11 @@ impl<B: BusApi> Bridge<B> {
             let mut high = false;
             let mut first = u64::MAX;
             for j in 0..plans.len() {
-                if held[j] || plans[j].target != plans[i].target {
+                if held[j]
+                    || plans[j].target != plans[i].target
+                    || work_stream(&plans[i].target, st.pending[i].stamp().stream_created)
+                        != work_stream(&plans[j].target, st.pending[j].stamp().stream_created)
+                {
                     continue;
                 }
                 let note = st.pending[j].note();
@@ -248,7 +349,7 @@ impl<B: BusApi> Bridge<B> {
                     let pr = st.pending[*j].note().issue;
                     (
                         listed.iter().position(|l| *l == pr).unwrap_or(usize::MAX),
-                        st.pending[*j].seq(),
+                        st.pending[*j].stamp(),
                     )
                 });
                 if let Some(first) = present.first() {
@@ -259,20 +360,30 @@ impl<B: BusApi> Bridge<B> {
             }
             None => Vec::new(),
         };
+        // The first listed review member owns the primary tree, even when
+        // another member was delivered first in a different stream.
+        let primary = members.first().copied().unwrap_or(idx);
+        let stream = st.pending[primary].stamp().stream_created;
         let mut group = Vec::new();
         let mut creates = Vec::new();
-        let mut set_trees = Vec::new();
+        let mut set_trees: Vec<(hgl_ai_bus::DeliveryStamp, TaskKey, Create)> = Vec::new();
         let mut set_targets = Vec::new();
         let mut rest = Vec::new();
         for (j, ((d, p), h)) in st.pending.drain(..).zip(plans).zip(held).enumerate() {
-            if p.target == target && !h {
-                creates.push((d.seq(), p.create));
+            if work_stream(&target, d.stamp().stream_created) != work_stream(&target, stream) {
+                rest.push(d);
+            } else if p.target == target && !h {
+                creates.push((d.stamp(), p.create));
                 group.push(d);
             } else if members.contains(&j)
                 && let (Target::Tree { task, .. }, Some(create)) = (&p.target, p.create)
             {
-                if !set_targets.contains(&p.target) {
-                    set_trees.push((d.seq(), task.clone(), create));
+                if let Some(index) = set_targets.iter().position(|t| *t == p.target) {
+                    if d.stamp() > set_trees[index].0 {
+                        set_trees[index] = (d.stamp(), task.clone(), create);
+                    }
+                } else {
+                    set_trees.push((d.stamp(), task.clone(), create));
                     set_targets.push(p.target.clone());
                 }
                 group.push(d);
@@ -282,7 +393,7 @@ impl<B: BusApi> Bridge<B> {
         }
         st.pending = rest;
         // A deferred or redelivered note may have arrived after a newer one.
-        group.sort_by_key(|d| d.seq());
+        group.sort_by_key(|d| d.stamp());
         if let Target::Tree { task, review } = &target {
             // A turn of the task after its end is a restart: the tree is its now, not a
             // removal still owed (older notes of the task are moot, so these are later).
@@ -294,6 +405,18 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         let create = self.roles.choose_create(creates);
+        // A plain follow-up may lead the group. Only the selected creator
+        // identifies the generation of the checkout and its running turn.
+        let creator = create.as_ref().map(|(stamp, _)| *stamp);
+        let stream = creator.map_or(stream, |stamp| stamp.stream_created);
+        let notes_stream = (stream > 0).then_some(stream);
+        // A Sendback can reuse a checkout without a creation plan. Protect
+        // that handoff even while the turn is still writing the task file.
+        let handoff = group
+            .iter()
+            .filter(|d| matches!(d.note().kind, Kind::Assign | Kind::Sendback))
+            .map(|d| d.stamp())
+            .max();
         let group_assign = group
             .iter()
             .filter(|d| d.note().kind == Kind::Assign)
@@ -310,21 +433,16 @@ impl<B: BusApi> Bridge<B> {
                         let file = self.roles.read_task(&dir);
                         let start = file
                             .as_ref()
-                            .and_then(|f| f.effective_seq())
-                            .max(create.as_ref().map(|(seq, _)| *seq));
-                        let file_assign = (!*review)
-                            .then(|| {
-                                file.as_ref().and_then(|f| {
-                                    f.assign_seq
-                                        .or(f.seq)
-                                        .filter(|a| f.assign_done_seq < Some(*a))
-                                })
-                            })
-                            .flatten();
+                            .and_then(|f| hgl_ai_bus::DeliveryStamp::checkout(f, stream))
+                            .max(creator)
+                            .max(handoff);
+                        let file_assign = file
+                            .as_ref()
+                            .and_then(|f| f.unfinished_assign(notes_stream));
                         (start, file_assign.max(group_assign))
                     }
                     _ => (
-                        create.as_ref().map(|(seq, _)| *seq),
+                        creator.max(handoff),
                         (!*review).then_some(group_assign).flatten(),
                     ),
                 }
@@ -337,27 +455,34 @@ impl<B: BusApi> Bridge<B> {
                 seat.cfg.headless
                     && d.note().kind == Kind::Tick
                     && d.note().sender == Seat::console()
+                    && st.release.state.notes_stream == Some(d.stamp().stream_created)
             })
-            .map(|d| d.seq())
+            .map(|d| d.stamp())
             .max();
-        let tick_notes: Vec<_> = tick
-            .into_iter()
-            .flat_map(|seq| st.tick_batch.range(..seq))
+        let held = tick.into_iter().flat_map(|tick| {
+            st.tick_batch
+                .range(..tick.seq)
+                .filter(move |(_, d)| d.stamp().stream_created == tick.stream_created)
+        });
+        let tick_batch: Vec<_> = held.clone().map(|(_, d)| d.stamp()).collect();
+        let tick_notes: Vec<_> = held
             .map(|(_, d)| (d.seq(), d.delivered(), d.note().clone()))
             .collect();
-        let tick_seqs: Vec<u64> = tick_notes.iter().map(|(seq, _, _)| *seq).collect();
         let notes = group
             .iter()
             .map(|d| (d.seq(), d.delivered(), d.note().clone()))
             .collect();
-        let resolved_receipts: HashMap<u64, hgl_ai_proto::build::Summary> = group
+        // A single inbox turn may contain two streams with the same sequence.
+        // Keep the exact delivery attached to its position in the prompt.
+        let resolved_receipts = group
             .iter()
-            .map(|d| d.seq())
-            .chain(tick_seqs.iter().copied())
-            .filter_map(|seq| {
+            .map(|d| d.stamp())
+            .chain(tick_batch.iter().copied())
+            .enumerate()
+            .filter_map(|(index, stamp)| {
                 st.resolved_receipts
-                    .get(&seq)
-                    .map(|r| (seq, r.summary.clone()))
+                    .get(&stamp)
+                    .map(|r| (index, (stamp, r.summary.clone())))
             })
             .collect();
         let (stop_tx, stop_rx) = watch::channel(Stop::None);
@@ -382,6 +507,7 @@ impl<B: BusApi> Bridge<B> {
             })
         });
         let job = turn::Job {
+            notes_stream,
             seat: seat.clone(),
             turn_id: turn_id.clone(),
             target: target.clone(),
@@ -404,11 +530,14 @@ impl<B: BusApi> Bridge<B> {
         drop(lost);
         drop(state);
         Some(Running {
-            tick_seqs,
+            tick_batch,
             turn_id,
             target,
             start,
-            assign,
+            assign: assign.map(|seq| hgl_ai_bus::DeliveryStamp {
+                stream_created: stream,
+                seq,
+            }),
             deliveries: Arc::new(Mutex::new(group)),
             stop: stop_tx,
             soft_limit_replies: soft_limit_tx,
@@ -417,7 +546,7 @@ impl<B: BusApi> Bridge<B> {
         })
     }
 
-    /// Settle the notes of an ended turn by its outcome; `end` is the stream sequence of
+    /// Settle the notes of an ended turn by its outcome. `end` is the delivery stamp of
     /// the ending note that stopped it, if one did. A real failure is counted and naked (or
     /// dead-lettered); an administrative hold keeps the notes in `pending`, alive, and spends
     /// no delivery (PROTO-8).
@@ -427,7 +556,7 @@ impl<B: BusApi> Bridge<B> {
         r: Running<B::Delivery>,
         out: std::result::Result<TurnOut, JoinError>,
         st: &mut SeatState<B::Delivery>,
-        end: Option<u64>,
+        end: Option<hgl_ai_bus::DeliveryStamp>,
         control: &SeatControl,
     ) {
         let ds: Vec<Arc<B::Delivery>> = lock(&r.deliveries).clone();
@@ -487,7 +616,7 @@ impl<B: BusApi> Bridge<B> {
             let mut keep = Vec::new();
             let mut moot = Vec::new();
             for d in ds {
-                if d.seq() < e {
+                if d.stamp() < e {
                     moot.push(PendingRelease::ack(d));
                 } else {
                     keep.push(d);
@@ -518,7 +647,7 @@ impl<B: BusApi> Bridge<B> {
                                 && n.sender.as_str() == self.cfg.github.coord_seat
                                 && n.task().as_ref() == Some(task)
                         })
-                        .max_by_key(|d| d.seq())
+                        .max_by_key(|d| d.stamp())
                 {
                     let seq = d.seq();
                     let recorded = match &out.audit_tree {
@@ -533,7 +662,8 @@ impl<B: BusApi> Bridge<B> {
                     if !recorded {
                         st.deferred
                             .push((d.clone(), Instant::now() + self.opts.hub_retry));
-                        ds.retain(|item| item.seq() != seq);
+                        let stamp = d.stamp();
+                        ds.retain(|item| item.stamp() != stamp);
                     }
                 }
                 if end.is_none()
@@ -541,28 +671,26 @@ impl<B: BusApi> Bridge<B> {
                         task,
                         review: false,
                     } = &r.target
-                    && let Some(d) = ds
-                        .iter()
-                        .filter(|d| d.note().kind == Kind::Assign)
-                        .max_by_key(|d| d.seq())
-                    && let Err(e) = self
-                        .roles
-                        .mark_assign_done(self, seat.name(), task, d.seq())
-                        .await
                 {
-                    let seq = d.seq();
-                    tracing::warn!(seat = %seat.name(), %task, seq, "recording completed assign: {e}; held for repair");
-                    st.finishing_assigns.insert(task.clone(), seq);
-                    st.deferred
-                        .push((d.clone(), Instant::now() + self.opts.hub_retry));
-                    ds.retain(|d| d.seq() != seq);
+                    for d in newest(ds.clone()).into_iter().filter(|d| {
+                        matches!(d.note().kind, Kind::Assign | Kind::Sendback)
+                            && d.note().task().as_ref() == Some(task)
+                            && d.note().recipient == *seat.name()
+                    }) {
+                        if let Err(e) = self.finish_handoff(seat.name(), task, &d).await {
+                            tracing::warn!(seat = %seat.name(), %task, seq = d.seq(), "recording completed handoff: {e}; held for repair");
+                            ds.retain(|item| !item.same_delivery(&d));
+                            st.finishing_assigns.insert((task.clone(), d.stamp()));
+                            st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                        }
+                    }
                 }
                 // Complete the batch before acknowledging the tick. A crash or a
                 // lost ack leaves the remaining originals and their tick replayable.
-                let complete = self.settle_tick_batch(seat, st, &r.tick_seqs, &ds).await;
+                let complete = self.settle_tick_batch(seat, st, &r.tick_batch, &ds).await;
                 if complete {
-                    for &seq in &r.tick_seqs {
-                        if let Some(resolved) = st.resolved_receipts.remove(&seq)
+                    for stamp in &r.tick_batch {
+                        if let Some(resolved) = st.resolved_receipts.remove(stamp)
                             && let Some(key) = resolved.dedup_key
                         {
                             st.record_completed_completion(key);
@@ -573,10 +701,16 @@ impl<B: BusApi> Bridge<B> {
                 // drops them.
                 let mut done = Vec::new();
                 for d in &ds {
+                    if seat.cfg.headless
+                        && st.release.state.notes_stream != Some(d.stamp().stream_created)
+                    {
+                        st.resolved_receipts.remove(&d.stamp());
+                        continue;
+                    }
                     if !complete && d.note().kind == Kind::Tick {
                         let _ = d.nak(self.opts.nak_delay).await;
                     } else {
-                        if let Some(resolved) = st.resolved_receipts.remove(&d.seq())
+                        if let Some(resolved) = st.resolved_receipts.remove(&d.stamp())
                             && let Some(key) = resolved.dedup_key
                         {
                             st.record_completed_completion(key);
@@ -591,8 +725,8 @@ impl<B: BusApi> Bridge<B> {
                 // later ones are newer intent and run again.
                 let mut moot = Vec::new();
                 for d in ds {
-                    if end.is_none_or(|e| d.seq() < e) {
-                        st.resolved_receipts.remove(&d.seq());
+                    if end.is_none_or(|e| d.stamp() < e) {
+                        st.resolved_receipts.remove(&d.stamp());
                         moot.push(PendingRelease::ack(d));
                     } else {
                         let _ = d.nak(self.opts.nak_delay).await;
@@ -651,13 +785,25 @@ impl<B: BusApi> Bridge<B> {
                 // `MAX_CANNOT_START_GROUP` deliveries so even huge batches always fit
                 // inside the first release index chunk. Ordinary seats have no durable
                 // release index and keep one cannot-start notice per failed turn.
-                let ds = newest(ds);
+                // A queued turn can span a Notes replacement. Once grouped,
+                // even a discarded handle would leave its bare sequence in
+                // the shared notice ID and durable TERM wait set.
+                let mut ds = ds;
+                if seat.cfg.headless {
+                    ds.retain(|d| {
+                        if st.release.state.notes_stream == Some(d.stamp().stream_created) {
+                            return true;
+                        }
+                        st.resolved_receipts.remove(&d.stamp());
+                        false
+                    });
+                }
                 let releases = cannot_start_releases(
                     &self.cfg.host,
                     seat.name(),
                     &r.target,
                     &msg,
-                    ds,
+                    newest(ds),
                     seat.cfg.headless.then_some(MAX_CANNOT_START_GROUP),
                 );
                 self.release(seat, st, releases).await;
@@ -671,7 +817,7 @@ impl<B: BusApi> Bridge<B> {
             }
             Outcome::Shutdown => {
                 for d in &ds {
-                    st.resolved_receipts.remove(&d.seq());
+                    st.resolved_receipts.remove(&d.stamp());
                 }
                 nak_all(&ds, self.opts.nak_delay).await;
             }
@@ -733,7 +879,7 @@ impl<B: BusApi> Bridge<B> {
                     );
                 }
                 for d in newest(ds.to_vec()) {
-                    st.resolved_receipts.remove(&d.seq());
+                    st.resolved_receipts.remove(&d.stamp());
                     if let Err(e) = d.nak(rule.wait()).await {
                         tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), seq = d.seq(), "holding the note for its retry: {e}");
                     }
@@ -782,16 +928,16 @@ impl<B: BusApi> Bridge<B> {
         let now = Instant::now();
         st.failed_acks.retain(|_, until| *until > now);
         for d in deliveries {
-            st.resolved_receipts.remove(&d.seq());
+            st.resolved_receipts.remove(&d.stamp());
             if *seat.lost.borrow() {
                 break;
             }
             if d.ack().await.is_ok() {
                 // The inbox can already contain later deliveries of this note.
-                st.watch.confirmed(d.seq());
+                st.watch.confirmed(d.stamp());
             } else {
                 st.failed_acks
-                    .insert(d.seq(), now + hgl_ai_bus::NOTES_MAX_AGE);
+                    .insert(d.stamp(), now + hgl_ai_bus::NOTES_MAX_AGE);
             }
         }
     }

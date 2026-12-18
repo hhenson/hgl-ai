@@ -1,5 +1,62 @@
 mod deploy_wire;
 use super::*;
+use hgl_ai_proto::capacity::{tree_id, turn_id};
+use std::collections::BTreeMap;
+
+/// Stored alongside the registration so a republish cannot make a surviving
+/// handoff look like a delivery from the replacement notes stream.
+#[derive(Serialize)]
+struct Registered<'a, T> {
+    #[serde(flatten)]
+    record: &'a T,
+    #[serde(flatten)]
+    origins: Origins,
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+struct Origins {
+    #[serde(default)]
+    notes_streams: BTreeMap<String, i128>,
+}
+
+impl Origins {
+    fn read(entry: &kv::Entry) -> Self {
+        serde_json::from_slice(&entry.value).unwrap_or_default()
+    }
+
+    fn register(&self, ids: Vec<(String, Option<i128>)>, start: i128) -> Self {
+        Self {
+            notes_streams: ids
+                .into_iter()
+                .map(|(id, delivery)| {
+                    let stream = delivery
+                        .or_else(|| self.notes_streams.get(&id).copied())
+                        .unwrap_or(start);
+                    (id, stream)
+                })
+                .collect(),
+        }
+    }
+
+    fn lookup(entry: &kv::Entry, id: &str, start: i128) -> i128 {
+        Self::read(entry)
+            .notes_streams
+            .get(id)
+            .copied()
+            .unwrap_or_else(|| {
+                if entry.created.unix_timestamp_nanos() < start {
+                    0
+                } else {
+                    start
+                }
+            })
+    }
+}
+
+pub(super) fn tree_origin(entry: &kv::Entry, tree: &TreeRecord, start: i128) -> i128 {
+    tree.notes_stream
+        .unwrap_or_else(|| Origins::lookup(entry, &tree_id(tree), start))
+}
 
 const BRIDGE_SEEN_PREFIX: &str = "bridge-seen.";
 
@@ -12,6 +69,7 @@ pub(crate) fn bridge_seen_key(host: &str) -> String {
 pub struct TreeEntry {
     pub record: TreeRecord,
     pub revision: u64,
+    origins: Origins,
 }
 
 impl Bus {
@@ -63,7 +121,36 @@ impl Bus {
                 "main node cannot declare sleep capability or park work".into(),
             ));
         }
-        self.put_heartbeat(&rec.key(), rec).await
+        let key = rec.key();
+        let ids: Vec<_> = rec
+            .seats
+            .iter()
+            .filter_map(|s| {
+                s.turn
+                    .as_ref()
+                    .filter(|t| !t.review && t.task.is_some())
+                    .map(|t| (turn_id(&key, &s.seat, t), t.notes_stream))
+            })
+            .collect();
+        if ids.is_empty() {
+            return self.put_heartbeat(&key, rec).await;
+        }
+        check_kv_key(&key)?;
+        let store = self.store(&self.hosts, KV_HOSTS).await?;
+        let previous = live_entry(store, &key)
+            .await?
+            .as_ref()
+            .map(Origins::read)
+            .unwrap_or_default();
+        let origins = previous.register(ids, self.notes_created().await?);
+        self.put_heartbeat(
+            &key,
+            &Registered {
+                record: rec,
+                origins,
+            },
+        )
+        .await
     }
 
     /// Remove a host record before it expires (a bridge shutting down).
@@ -201,6 +288,30 @@ impl Bus {
         live_entry(store, key).await
     }
 
+    /// The current notes generation, in nanoseconds since the epoch.
+    pub async fn notes_created(&self) -> Result<i128> {
+        self.notes_tail()
+            .await?
+            .0
+            .parse()
+            .map_err(|_| BusError::Nats("invalid notes stream identity".into()))
+    }
+
+    pub async fn tree_stream(&self, key: &str, id: &str, start: i128) -> Result<Option<i128>> {
+        Ok(self
+            .tree_value(key)
+            .await?
+            .map(|e| Origins::lookup(&e, id, start)))
+    }
+
+    pub async fn turn_stream(&self, key: &str, id: &str, start: i128) -> Result<Option<i128>> {
+        check_kv_key(key)?;
+        let store = self.store(&self.hosts, KV_HOSTS).await?;
+        Ok(live_entry(store, key)
+            .await?
+            .map(|e| Origins::lookup(&e, id, start)))
+    }
+
     /// A turn can replace malformed local data from its task file. A failed
     /// read must still defer the turn to preserve a registry-only completion.
     pub async fn tree_for_republish(&self, key: &str) -> Result<Option<TreeRecord>> {
@@ -223,40 +334,63 @@ impl Bus {
         };
         let record = serde_json::from_slice(&entry.value)
             .map_err(|error| BusError::Nats(format!("{key} is unreadable: {error}")))?;
+        let mut origins = Origins::read(&entry);
+        let id = tree_id(&record);
+        if let std::collections::btree_map::Entry::Vacant(slot) = origins.notes_streams.entry(id) {
+            slot.insert(tree_origin(&entry, &record, self.notes_created().await?));
+        }
         Ok(Some(TreeEntry {
             record,
             revision: entry.revision,
+            origins,
         }))
     }
 
     /// Write `HGL_TREES/<TreeRecord::key()>` (PROTO-13).
     pub async fn tree_put(&self, rec: &TreeRecord) -> Result<()> {
-        let store = self.store(&self.trees, KV_TREES).await?;
-        put_json(store, &rec.key(), rec).await
+        self.write_tree(rec, false).await.map(drop)
     }
 
     /// Register `rec` without losing a fresher record a concurrent writer put under its key
     /// (hgl-ai#51): a compare-and-set of `rec` merged with the record held
     /// ([`TreeRecord::merge_held`]), retried on a lost race. Returns the record now held.
     pub async fn tree_merge(&self, rec: &TreeRecord) -> Result<TreeRecord> {
+        self.write_tree(rec, true).await
+    }
+
+    async fn write_tree(&self, rec: &TreeRecord, merge: bool) -> Result<TreeRecord> {
+        let start = self.notes_created().await?;
         let key = rec.key();
         check_kv_key(&key)?;
         let store = self.store(&self.trees, KV_TREES).await?;
-        for attempt in 0..APPEND_ATTEMPTS {
+        for _ in 0..APPEND_ATTEMPTS {
             let entry = live_entry(store, &key).await?;
             let held = entry
                 .as_ref()
                 .and_then(|e| serde_json::from_slice::<TreeRecord>(&e.value).ok());
             let mut merged = rec.clone();
-            if let Some(h) = &held {
+            if merge && let Some(h) = &held {
                 merged.merge_held(h);
                 if &merged == h {
                     return Ok(merged);
                 }
             }
-            let value: bytes::Bytes = serde_json::to_vec(&merged)
-                .map_err(|e| nats(&format!("encoding tree {key}"), e))?
-                .into();
+            let id = tree_id(&merged);
+            // Only the same identity may inherit the previous KV timestamp.
+            // A fresh handoff under the same host key starts a new lifetime.
+            let previous = entry
+                .as_ref()
+                .zip(held.as_ref())
+                .filter(|(_, h)| tree_id(h) == id)
+                .map(|(entry, h)| tree_origin(entry, h, start));
+            let origins =
+                Origins::default().register(vec![(id, merged.notes_stream.or(previous))], start);
+            let value: bytes::Bytes = serde_json::to_vec(&Registered {
+                record: &merged,
+                origins,
+            })
+            .map_err(|e| nats(&format!("encoding tree {key}"), e))?
+            .into();
             let done = match &entry {
                 Some(e) => store
                     .update(&key, value, e.revision)
@@ -277,7 +411,9 @@ impl Bus {
             };
             match done {
                 Ok(()) => return Ok(merged),
-                Err((true, _)) => tokio::time::sleep(backoff(attempt)).await,
+                // Another writer advanced the key. Reread its revision and
+                // recompute both the merge and the registration origin.
+                Err((true, _)) => continue,
                 Err((false, e)) => return Err(nats(&format!("writing tree {key}"), e)),
             }
         }
@@ -295,12 +431,18 @@ impl Bus {
         if rec.key() != key
             || rec.seq != observed.seq
             || rec.created_at != observed.created_at
-            || rec.assign_done_seq >= Some(seq)
+            || rec.notes_stream != observed.notes_stream
+            || (rec.assign_done_stream, rec.assign_done_seq) >= (observed.notes_stream, Some(seq))
         {
             return Ok(());
         }
+        rec.assign_done_stream = observed.notes_stream;
         rec.assign_done_seq = Some(seq);
-        let value = serde_json::to_vec(rec).map_err(|e| nats("encoding assignment repair", e))?;
+        let value = serde_json::to_vec(&Registered {
+            record: rec,
+            origins: entry.origins,
+        })
+        .map_err(|e| nats("encoding assignment repair", e))?;
         self.store(&self.trees, KV_TREES)
             .await?
             .update(&key, value.into(), entry.revision)

@@ -32,7 +32,7 @@ impl<B: BusApi> Bridge<B> {
             }
         };
         if seat.cfg.headless {
-            inbox.allow_unknown_kinds();
+            inbox.configure_headless();
         }
         fetch_inbox(
             name.clone(),
@@ -58,16 +58,16 @@ impl<B: BusApi> Bridge<B> {
             return;
         }
         let seq = d.seq();
-        if st.failed_acks.contains_key(&seq) {
+        if st.failed_acks.contains_key(&d.stamp()) {
             if d.ack().await.is_ok() {
-                st.failed_acks.remove(&seq);
-                st.watch.confirmed(seq);
+                st.failed_acks.remove(&d.stamp());
+                st.watch.confirmed(d.stamp());
             }
             return;
         }
         // A handle buffered before this bridge's confirmed ack or term of the same note:
         // the note is done, and must not be held or run again (hgl-ai#731, #764).
-        if let Some(is_term) = st.watch.was_settled(seq) {
+        if let Some(is_term) = st.watch.was_settled(d.stamp()) {
             let _ = if is_term {
                 d.term().await
             } else {
@@ -76,11 +76,15 @@ impl<B: BusApi> Bridge<B> {
             return;
         }
         // A redelivery of a note already held: keep the newest handle, run it once.
-        if let Some(p) = st.pending.iter_mut().find(|p| p.seq() == seq) {
+        if let Some(p) = st.pending.iter_mut().find(|p| p.same_delivery(&d)) {
             *p = d;
             return;
         }
-        if let Some(r) = st.releasing.iter_mut().find(|r| r.delivery.seq() == seq) {
+        if let Some(r) = st
+            .releasing
+            .iter_mut()
+            .find(|r| r.delivery.same_delivery(&d))
+        {
             r.delivery = d;
             return;
         }
@@ -88,23 +92,23 @@ impl<B: BusApi> Bridge<B> {
             .failed_reports
             .iter_mut()
             .flat_map(|report| &mut report.deliveries)
-            .find(|p| p.seq() == seq)
+            .find(|p| p.same_delivery(&d))
         {
             *p = d;
             return;
         }
-        if let Some(p) = st.tick_batch.get_mut(&seq) {
+        if let Some(p) = st.tick_batch.get_mut(&seq).filter(|p| p.same_delivery(&d)) {
             // A settling entry stays: its ack may have been taken even so.
             *p = d;
             return;
         }
-        if let Some((p, _)) = st.deferred.iter_mut().find(|(p, _)| p.seq() == seq) {
+        if let Some((p, _)) = st.deferred.iter_mut().find(|(p, _)| p.same_delivery(&d)) {
             *p = d;
             return;
         }
         if let Some(r) = st.running.as_ref() {
             let mut ds = lock(&r.deliveries);
-            if ds.iter().any(|x| x.seq() == seq) {
+            if ds.iter().any(|x| x.same_delivery(&d)) {
                 ds.push(d);
                 return;
             }
@@ -115,24 +119,21 @@ impl<B: BusApi> Bridge<B> {
         }
         // A clean turn can only retry persistence. A later durable end
         // supersedes it even if cleanup already removed the tree.
-        if d.note().kind == Kind::Assign
+        if matches!(d.note().kind, Kind::Assign | Kind::Sendback)
             && let Some(task) = d.note().task()
-            && st.finishing_assigns.get(&task) == Some(&seq)
+            && st.finishing_assigns.contains(&(task.clone(), d.stamp()))
         {
+            let delivery = d.stamp();
             let result = match self.bus.ended_get(seat.name(), &task).await {
                 Ok(Some(end)) if end > seq => Ok(()),
-                Ok(_) => {
-                    self.roles
-                        .mark_assign_done(self, seat.name(), &task, seq)
-                        .await
-                }
+                Ok(_) => self.finish_handoff(seat.name(), &task, &d).await,
                 Err(e) => Err(e.into()),
             };
             if let Err(e) = result {
                 tracing::warn!(seat = %seat.name(), %task, seq, "repairing completed assign: {e}");
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
             } else {
-                st.finishing_assigns.remove(&task);
+                st.finishing_assigns.remove(&(task, delivery));
                 self.release(seat, st, [crate::inbox_record::PendingRelease::ack(d)])
                     .await;
             }
@@ -147,7 +148,12 @@ impl<B: BusApi> Bridge<B> {
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                 return;
             }
-            if let Some(decision) = st.release.state.decision_for(seq) {
+            if !st.observe_release_stream(d.stamp().stream_created) {
+                // A handle buffered from a retired consumer cannot authorize
+                // a turn or a settlement on its successor.
+                return;
+            }
+            if let Some(decision) = st.release.state.decision_for(d.stamp()) {
                 if self.adopt_watch_record(seat.name(), st).await.is_err() {
                     st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                     return;
@@ -276,7 +282,6 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         // Every note passes here before it can start a turn.
-        let mut known_end = None;
         if let Some(task) = d.note().task() {
             // Some legacy repository names (such as owner-qualified names) still
             // have a usable end key. They must go through normal end suppression.
@@ -287,7 +292,7 @@ impl<B: BusApi> Bridge<B> {
                 self.ack_ending(seat, st, d, &task).await;
                 return;
             }
-            match self.known_end(seat, &task, seq).await {
+            let known_end = match self.known_end(seat, &task, seq).await {
                 Ok(Some(end)) if seq < end => {
                     // Sent before its task ended, delivered after (hgl-ai#2): moot.
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, %task, "a note of an ended task sent before its end; acked");
@@ -309,15 +314,55 @@ impl<B: BusApi> Bridge<B> {
                     self.ack_ending(seat, st, d, &task).await;
                     return;
                 }
-                Ok(end) => {
-                    known_end = end;
-                }
+                Ok(end) => end,
                 Err(e) => {
                     // Without the hub's answer the note may be moot: no turn; held, kept
                     // alive, and looked at again (no delivery spent, PROTO-8).
                     tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), seq, %task, "reading {}: {e}; held, looked at again in {:?}", hgl_ai_proto::KV_ENDED, self.opts.hub_retry);
                     st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                     return;
+                }
+            };
+            // Reject duplicates before leaving evidence of a runnable buffer.
+            if d.note().kind == Kind::Assign {
+                let effective_end = known_end.max(lock(&seat.ended).get(&task));
+                match self
+                    .held_assign_reason(seat, &task, d.stamp(), effective_end, st)
+                    .await
+                {
+                    Ok(Some(why)) => {
+                        self.drop_assign(seat, d, &task, &why, st).await;
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), seq, %task, "checking assignment: {e}; held, looked at again in {:?}", self.opts.hub_retry);
+                        st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                        return;
+                    }
+                }
+            }
+            if matches!(d.note().kind, Kind::Assign | Kind::Sendback)
+                && self.roles.reserves_work_slot(seat.config())
+                && let Some(bus) = self.bus.jetstream_hub()
+            {
+                let buffered = Box::pin(async {
+                    let token = self.confirm_seat_lease(seat).await?;
+                    bus.buffer_handoff(seat.name(), &task, d.stamp(), &token)
+                        .await
+                })
+                .await;
+                match buffered {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(seat = %seat.name(), %task, seq, "handoff expired before buffering");
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(seat = %seat.name(), %task, seq, "recording buffered handoff: {e}");
+                        st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                        return;
+                    }
                 }
             }
             if wide_review {
@@ -356,38 +401,17 @@ impl<B: BusApi> Bridge<B> {
             }
             self.end_task(seat, d, st, control).await;
         } else if d.note().kind == Kind::Assign
-            && let Some(task) = d.note().task()
+            && (*control.borrow() != RunState::Serving || *seat.lost.borrow())
         {
-            let effective_end = known_end.max(lock(&seat.ended).get(&task));
-            match self
-                .held_assign_reason(seat, &task, seq, effective_end, st)
-                .await
-            {
-                Ok(Some(why)) => {
-                    self.drop_assign(seat, d, &task, &why, st).await;
-                }
-                Ok(None) => {
-                    if *control.borrow() != RunState::Serving || *seat.lost.borrow() {
-                        st.pending.push(d);
-                    } else if seat.cfg.headless && self.defer_delivery(st, &d).await {
-                        st.tick_batch.insert(seq, d);
-                    } else {
-                        st.pending.push(d);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), seq, %task, "checking assignment: {e}; held, looked at again in {:?}", self.opts.hub_retry);
-                    st.deferred.push((d, Instant::now() + self.opts.hub_retry));
-                }
-            }
+            st.pending.push(d);
         } else if seat.cfg.headless && self.defer_delivery(st, &d).await {
             if let Some(resolved) = resolved_receipt {
-                st.resolved_receipts.insert(seq, resolved);
+                st.resolved_receipts.insert(d.stamp(), resolved);
             }
             st.tick_batch.insert(seq, d);
         } else {
             if let Some(resolved) = resolved_receipt {
-                st.resolved_receipts.insert(seq, resolved);
+                st.resolved_receipts.insert(d.stamp(), resolved);
             }
             st.pending.push(d);
         }
@@ -446,24 +470,25 @@ impl<B: BusApi> Bridge<B> {
             return Ok(true);
         }
         let seq = d.seq();
-        let active_matches = |other_seq: u64| {
-            other_seq != seq
+        let active_matches = |stamp: hgl_ai_bus::DeliveryStamp| {
+            stamp != d.stamp()
                 && st
                     .resolved_receipts
-                    .get(&other_seq)
+                    .get(&stamp)
                     .and_then(|r| r.dedup_key.as_ref())
                     == Some(key)
         };
-        if st.pending.iter().any(|p| active_matches(p.seq()))
-            || st.tick_batch.keys().any(|s| active_matches(*s))
+        if st.pending.iter().any(|p| active_matches(p.stamp()))
+            || st.tick_batch.values().any(|s| active_matches(s.stamp()))
             || st
                 .releasing
                 .iter()
-                .any(|r| active_matches(r.delivery.seq()))
-            || st
-                .running
-                .as_ref()
-                .is_some_and(|r| lock(&r.deliveries).iter().any(|x| active_matches(x.seq())))
+                .any(|r| active_matches(r.delivery.stamp()))
+            || st.running.as_ref().is_some_and(|r| {
+                lock(&r.deliveries)
+                    .iter()
+                    .any(|x| active_matches(x.stamp()))
+            })
         {
             return Ok(true);
         }
@@ -507,18 +532,38 @@ impl<B: BusApi> Bridge<B> {
         &self,
         seat: &SeatRt,
         task: &TaskKey,
-        seq: u64,
+        delivery: hgl_ai_bus::DeliveryStamp,
         ended: Option<u64>,
         st: &SeatState<B::Delivery>,
     ) -> Result<Option<String>> {
+        let seq = delivery.seq;
         let live = |tree_seq: Option<u64>| ended.is_none_or(|e| tree_seq.is_some_and(|s| s > e));
-        if let Some(held) = st.finishing_assigns.get(task)
-            && live(Some(*held))
+        // Even a duplicate dropped for other work on this seat can advance
+        // the inbox floor. Finish any interrupted shared commit first.
+        let proven = self
+            .bus
+            .recover_assign_completion(seat.name(), task, delivery)
+            .await?;
+        let repairs = st
+            .finishing_assigns
+            .iter()
+            .filter(|(t, _)| t == task)
+            .map(|(_, d)| d);
+        if repairs
+            .clone()
+            .any(|d| d.stream_created != delivery.stream_created)
+        {
+            return Err(BridgeError::Invalid(
+                "waiting for earlier stream completion".into(),
+            ));
+        }
+        if let Some(held) = repairs.map(|d| d.seq).max()
+            && live(Some(held))
         {
             // A scoped landing may already have removed the old tree while
             // its completion receipt is still owed. Recheck newer intent
             // after repair, when the remaining trees can decide admission.
-            if seq > *held {
+            if seq > held {
                 return Err(BridgeError::Invalid(format!(
                     "waiting for completion of assign seq {held}"
                 )));
@@ -534,11 +579,11 @@ impl<B: BusApi> Bridge<B> {
                     task: task.clone(),
                     review: false,
                 })
-            && live(r.start.max(r.assign))
+            && live(r.start.max(r.assign).map(|s| s.seq))
         {
             // The same assignment in a running turn (or interrupted in this tree
             // while a follow-up runs ahead of its replay) must wait, not drop.
-            if r.start == Some(seq) || r.assign == Some(seq) {
+            if r.start == Some(delivery) || r.assign == Some(delivery) {
                 return Err(BridgeError::Invalid("assignment tree in use".into()));
             }
             return Ok(Some(format!(
@@ -558,54 +603,56 @@ impl<B: BusApi> Bridge<B> {
             )));
         }
         let recs = self.bus.trees().await?;
+        let stream = (delivery.stream_created > 0).then_some(delivery.stream_created);
+        let done = |r: &hgl_ai_proto::TreeRecord| {
+            r.assign_done_stream == stream && r.assign_done_seq == Some(seq)
+        };
         let records = recs.iter().filter(|r| {
             r.seat == *seat.name()
                 && r.task == *task
                 && !r.review
-                && live(r.handoff_seq.max(r.assign_seq).max(r.seq))
+                && live(r.handoff_seq.or(r.assign_seq).or(r.seq))
         });
-        let shared = self.bus.assign_done_get(seat.name(), task).await?;
         // A task file that exists but cannot be read may need its own
         // marker repaired. Don't turn a failed read into a foreign replay.
         let file = self.roles.task_file(seat.name(), task, false)?;
-        if shared == Some(seq) {
+        if proven {
             // The former host completed the turn but may have handed the
             // seat over before registering it. Repair only a matching tree.
             for rec in records.clone().filter(|r| {
                 r.host != self.cfg.host
-                    && r.assign_done_seq < Some(seq)
-                    && (r.seq == Some(seq)
-                        || r.assign_seq == Some(seq)
-                        || r.handoff_seq == Some(seq))
+                    && r.notes_stream == stream
+                    && !done(r)
+                    && (r.assign_seq.or(r.handoff_seq).or(r.seq) == Some(seq))
             }) {
                 self.bus.repair_tree_assignment(rec, seq).await?;
             }
         }
-        if let Some(file) = file.filter(|f| live(f.handoff_seq.max(f.assign_seq).max(f.seq))) {
-            let local = file.assign_done_seq.is_some_and(|done| done >= seq);
+        if let Some(file) = file.filter(|f| live(f.effective_seq())) {
+            let local = file.assign_done_stream == stream && file.assign_done_seq == Some(seq);
             let registered = records.clone().any(|r| {
                 r.host == self.cfg.host
                     && r.seq == file.seq
                     && r.created_at == file.created_at
-                    && r.assign_done_seq >= Some(seq)
+                    && done(r)
             });
             // A restart can find either half of the completion. An unfinished
             // local tree alone cannot authorize a rerun on this host (#1613).
-            let completed =
-                shared == Some(seq) || records.clone().any(|r| r.assign_done_seq >= Some(seq));
+            let completed = proven || records.clone().any(done);
             if local
                 || (completed
-                    && (file.seq == Some(seq)
-                        || file.assign_seq == Some(seq)
-                        || file.handoff_seq == Some(seq)))
+                    && file.notes_stream == stream
+                    && file.assign_seq.or(file.handoff_seq).or(file.seq) == Some(seq))
             {
-                if !local || !registered {
+                if !local || !registered || !proven {
                     self.roles
                         .mark_assign_done(
                             self,
                             seat.name(),
                             task,
-                            file.assign_done_seq.unwrap_or(seq).max(seq),
+                            // Only the redelivered sequence has this broker time.
+                            // finish_assign preserves any newer local completion.
+                            delivery,
                         )
                         .await?;
                 }
@@ -631,14 +678,29 @@ impl<B: BusApi> Bridge<B> {
                 )));
             }
         }
-        if shared >= Some(seq) {
+        // A newer Sendback can complete on its own while the assignment
+        // from an interrupted group is still waiting for redelivery. Only a
+        // completion on this delivery's stream counts: a replaced stream
+        // reuses sequences, so a bare sequence can name another note.
+        if proven
+            || self
+                .bus
+                .legacy_completion(seat.name(), task, delivery)
+                .await?
+        {
             return Ok(Some(format!(
                 "seat {} already completed assign seq {seq}",
                 seat.name()
             )));
         }
         for rec in records {
-            if rec.assign_done_seq.is_some_and(|done| done >= seq) {
+            if done(rec) {
+                // A handover during a marker outage can leave just the
+                // other host's registry proof. Bind only that exact delivery
+                // before settling it on the successor.
+                self.bus
+                    .assign_done_put(seat.name(), task, delivery)
+                    .await?;
                 return Ok(Some(format!(
                     "seat {} already completed assign seq {} on {}",
                     seat.name(),
@@ -809,7 +871,7 @@ impl<B: BusApi> Bridge<B> {
             if retry
                 && self
                     .bus
-                    .ended_put(seat.name(), &task, d.seq())
+                    .ended_delivery(seat.name(), &task, d.stamp())
                     .await
                     .is_err()
             {
@@ -819,15 +881,24 @@ impl<B: BusApi> Bridge<B> {
             self.ack_ending(seat, st, d, &task).await;
             return;
         }
-        let mut protected = [false, true].into_iter().any(|review| {
-            !matching[review as usize]
-                && self
-                    .roles
-                    .task_dir(seat.name(), &task, review)
-                    .is_some_and(|dir| dir.exists())
-        });
         let end = d.seq();
-        let ends = |start: Option<u64>| start.is_none_or(|s| s < end);
+        let stamp = d.stamp();
+        // A checkout in a successor stream is outside this end's scope.
+        // Do not cache a task-wide end over the successor's lower cursor.
+        let mut protected = [false, true].into_iter().any(|review| {
+            self.roles
+                .task_dir(seat.name(), &task, review)
+                .is_some_and(|dir| {
+                    if !matching[review as usize] {
+                        dir.exists()
+                    } else {
+                        self.roles
+                            .read_removal(&dir)
+                            .is_some_and(|f| f.notes_stream > Some(stamp.stream_created))
+                    }
+                })
+        });
+        let ends = |start: Option<hgl_ai_bus::DeliveryStamp>| start.is_none_or(|s| s < stamp);
         let mut stopped = false;
         let mut kept = None;
         if let Some(r) = st.running.as_mut()
@@ -841,9 +912,12 @@ impl<B: BusApi> Bridge<B> {
                 let _ = r.stop.send(Stop::Now);
                 let out = (&mut r.handle).await;
                 let r = st.running.take().expect("checked");
-                self.finish(seat, r, out, st, Some(end), control).await;
+                self.finish(seat, r, out, st, Some(stamp), control).await;
                 stopped = true;
             } else {
+                protected |= r
+                    .start
+                    .is_some_and(|start| start.stream_created > stamp.stream_created);
                 kept = Some(r.target.clone());
             }
         }
@@ -878,7 +952,7 @@ impl<B: BusApi> Bridge<B> {
             if retry
                 && self
                     .bus
-                    .ended_put(seat.name(), &task, d.seq())
+                    .ended_delivery(seat.name(), &task, d.stamp())
                     .await
                     .is_err()
             {
@@ -900,7 +974,7 @@ impl<B: BusApi> Bridge<B> {
         // (a later seq) are newer intent and stay.
         let (moot, rest): (Vec<_>, Vec<_>) =
             std::mem::take(&mut st.pending).into_iter().partition(|p| {
-                !protected && p.seq() < d.seq() && p.note().task().as_ref() == Some(&task)
+                !protected && p.stamp() < stamp && p.note().task().as_ref() == Some(&task)
             });
         st.pending = rest;
         for p in &moot {
@@ -938,7 +1012,8 @@ impl<B: BusApi> Bridge<B> {
                 let start = self
                     .roles
                     .read_removal(&dir)
-                    .and_then(|f| f.effective_seq());
+                    .as_ref()
+                    .and_then(|f| hgl_ai_bus::DeliveryStamp::checkout(f, stamp.stream_created));
                 if !ends(start) {
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, ?start, %target, "a tree made after this end; left alone");
                     continue;
@@ -971,7 +1046,7 @@ impl<B: BusApi> Bridge<B> {
             match failed {
                 // Owed apart from the end, which stands: tried again until it works.
                 Some(e) => {
-                    lock(&seat.cleanup).owe_scoped(&task, review, end, &e, expected.as_deref());
+                    lock(&seat.cleanup).owe_scoped(&task, review, stamp, &e, expected.as_deref());
                     errors.push(format!(
                         "{e} (the removal is tried again every {:?} until it works)",
                         self.opts.cleanup_retry
@@ -980,7 +1055,7 @@ impl<B: BusApi> Bridge<B> {
                 None => {
                     lock(&seat.cleanup).settle(&task, review);
                     if !review {
-                        self.retire_assignment(seat, st, &task, end).await;
+                        self.retire_assignment(seat, st, &task, stamp).await;
                     }
                 }
             }
@@ -994,7 +1069,7 @@ impl<B: BusApi> Bridge<B> {
         let recorded = if protected && !retry {
             Ok(())
         } else {
-            self.bus.ended_put(seat.name(), &task, d.seq()).await
+            self.bus.ended_delivery(seat.name(), &task, d.stamp()).await
         };
         if !removed.is_empty() || stopped || !errors.is_empty() {
             let body = service::cleanup_body(
@@ -1048,25 +1123,33 @@ impl<B: BusApi> Bridge<B> {
         seat: &Arc<SeatRt>,
         st: &mut SeatState<B::Delivery>,
         task: &TaskKey,
-        end: u64,
+        end: hgl_ai_bus::DeliveryStamp,
     ) {
-        let Some(&seq) = st.finishing_assigns.get(task) else {
-            return;
-        };
-        if seq >= end
-            || self
+        let repairs: Vec<_> = st
+            .finishing_assigns
+            .iter()
+            .filter(|(t, d)| t == task && *d < end)
+            .map(|(_, d)| *d)
+            .collect();
+        for delivery in repairs {
+            if self
                 .bus
-                .assign_done_put(seat.name(), task, seq)
+                .assign_done_put(seat.name(), task, delivery)
                 .await
                 .is_err()
-        {
-            return;
-        }
-        st.finishing_assigns.remove(task);
-        if let Some(i) = st.deferred.iter().position(|(d, _)| d.seq() == seq) {
-            let (d, _) = st.deferred.remove(i);
-            self.release(seat, st, [crate::inbox_record::PendingRelease::ack(d)])
-                .await;
+            {
+                continue;
+            }
+            st.finishing_assigns.remove(&(task.clone(), delivery));
+            if let Some(i) = st
+                .deferred
+                .iter()
+                .position(|(d, _)| d.stamp() == delivery && d.note().task().as_ref() == Some(task))
+            {
+                let (d, _) = st.deferred.remove(i);
+                self.release(seat, st, [crate::inbox_record::PendingRelease::ack(d)])
+                    .await;
+            }
         }
     }
 
@@ -1252,7 +1335,7 @@ impl<B: BusApi> Bridge<B> {
                 .chain(st.tick_batch.values())
                 .any(|d| {
                     d.note().task().as_ref() == Some(&task)
-                        && d.seq() > o.end
+                        && d.stamp() > o.stamp()
                         && match self.plan(seat, d.note()) {
                             turn::Plan {
                                 target: Target::Tree { review, .. },
@@ -1287,7 +1370,8 @@ impl<B: BusApi> Bridge<B> {
                     || file.as_ref().is_some_and(|f| {
                         // A tree a newer assignment reused keeps its own `seq`; its newer
                         // handoff or completed assign proves it (hgl-ai#872).
-                        f.effective_seq().is_some_and(|seq| seq > o.end)
+                        hgl_ai_bus::DeliveryStamp::checkout(f, o.stamp().stream_created)
+                            .is_some_and(|start| start >= o.stamp())
                     })
                 {
                     lock(&seat.cleanup).settle(&task, o.review);
@@ -1312,7 +1396,7 @@ impl<B: BusApi> Bridge<B> {
                 Ok(rm) => {
                     lock(&seat.cleanup).settle(&task, o.review);
                     if !o.review {
-                        self.retire_assignment(seat, st, &task, o.end).await;
+                        self.retire_assignment(seat, st, &task, o.stamp()).await;
                     }
                     let what = match &rm {
                         Some(rm) => {
@@ -1351,7 +1435,7 @@ impl<B: BusApi> Bridge<B> {
                 }
                 Err(e) => {
                     tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), %task, "the owed removal failed again: {e}");
-                    lock(&seat.cleanup).owe(&task, o.review, o.end, &e);
+                    lock(&seat.cleanup).owe(&task, o.review, o.stamp(), &e);
                 }
             }
         }

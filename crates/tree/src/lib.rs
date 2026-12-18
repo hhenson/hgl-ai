@@ -219,7 +219,7 @@ impl Trees {
         seq: u64,
         title: &dyn Fn() -> Option<String>,
     ) -> Result<Created> {
-        self.make(seat, task, what, Some(seq), title, &|_| Ok(true))
+        self.make(seat, task, what, Some((None, seq)), title, &|_| Ok(true))
     }
 
     /// Create with a fallible check on each candidate branch.
@@ -228,7 +228,7 @@ impl Trees {
         seat: &Seat,
         task: &TaskKey,
         what: &Create,
-        seq: u64,
+        seq: (Option<i128>, u64),
         title: &dyn Fn() -> Option<String>,
         branch_ok: &dyn Fn(&str) -> Result<bool>,
     ) -> Result<Created> {
@@ -240,7 +240,7 @@ impl Trees {
         seat: &Seat,
         task: &TaskKey,
         what: &Create,
-        seq: Option<u64>,
+        seq: Option<(Option<i128>, u64)>,
         issue_title: &dyn Fn() -> Option<String>,
         branch_ok: &dyn Fn(&str) -> Result<bool>,
     ) -> Result<Created> {
@@ -383,7 +383,9 @@ impl Trees {
                 return Err(e);
             }
         };
-        file.seq = seq;
+        file.seq = seq.map(|(_, n)| n);
+        file.notes_stream = seq.and_then(|(stream, _)| stream);
+        file.created_stream = file.notes_stream;
         write_task(&dir, &file)?;
         let record = self.record(&dir, &file, dir_size(&dir));
         Ok(Created {
@@ -503,8 +505,12 @@ impl Trees {
             families: Vec::new(),
             class: None,
             class_seq: None,
+            class_stream: None,
+            created_stream: None,
+            notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
+            assign_done_stream: None,
             assign_done_seq: None,
             sequence_start: None,
         })
@@ -733,8 +739,12 @@ impl Trees {
             families: Vec::new(),
             class: None,
             class_seq: None,
+            class_stream: None,
+            created_stream: None,
+            notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
+            assign_done_stream: None,
             assign_done_seq: None,
             sequence_start: None,
             local_branch: None,
@@ -1417,8 +1427,12 @@ impl Trees {
                     families: Vec::new(),
                     class: None,
                     class_seq: None,
+                    class_stream: None,
+                    created_stream: None,
+                    notes_stream: None,
                     handoff_seq: None,
                     assign_seq: None,
+                    assign_done_stream: None,
                     assign_done_seq: None,
                     sequence_start: None,
                     seq: None,
@@ -1444,9 +1458,13 @@ impl Trees {
             families: f.families.clone(),
             class: f.class,
             class_seq: f.class_seq,
+            class_stream: f.class_stream,
+            created_stream: f.created_stream,
             seq: f.seq,
+            notes_stream: f.notes_stream,
             handoff_seq: f.handoff_seq,
             assign_seq: f.assign_seq,
+            assign_done_stream: f.assign_done_stream,
             assign_done_seq: f.assign_done_seq,
             sequence_start: f.sequence_start.clone(),
         }

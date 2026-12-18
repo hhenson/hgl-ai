@@ -16,11 +16,12 @@ impl Service {
         host: &Bridge<B>,
         seat: &Seat,
         task: &TaskKey,
-        seq: u64,
+        delivery: hgl_ai_bus::DeliveryStamp,
     ) -> hgl_ai_bridge::Result<()> {
         // A successor cannot see the local file during a registry outage.
         // Record the clean sequence independently before touching the tree.
-        let shared = host.bus().assign_done_put(seat, task, seq).await;
+        let seq = delivery.seq;
+        let shared = host.bus().assign_done_put(seat, task, delivery).await;
         let tree_error = |e| BridgeError::Tree(Box::new(e));
         let dir = self
             .trees
@@ -46,12 +47,15 @@ impl Service {
         if f.seat != *seat || f.task() != *task || f.review {
             return Err(BridgeError::Invalid("assignment tree changed".into()));
         }
-        if f.seq.is_some_and(|s| s > seq) {
+        let stream = (delivery.stream_created > 0).then_some(delivery.stream_created);
+        if f.notes_stream != stream || (f.seq.is_some_and(|s| s > seq) && f.assign_seq != Some(seq))
+        {
             return shared.map_err(Into::into);
         }
         // Either marker can survive a restart. Try the registry even on a disk
         // failure, and publish again when only the local write succeeded (#1613).
-        let local = if f.assign_done_seq.is_none_or(|done| done < seq) {
+        let local = if (f.assign_done_stream, f.assign_done_seq) < (stream, Some(seq)) {
+            f.assign_done_stream = stream;
             f.assign_done_seq = Some(seq);
             hgl_ai_tree::write_task(&dir, &f)
         } else {
@@ -63,9 +67,9 @@ impl Service {
             .unwrap_or(0);
         let rec = self.trees.record(&dir, &f, size);
         host.bus().tree_put(&rec).await?;
-        if let Err(e) = shared {
-            tracing::warn!(%seat, %task, seq, "assignment registered in HGL_TREES only: {e}");
-        }
+        // A tree can disappear before the coordinator observes it. Only
+        // shared evidence survives that removal and an inbox settlement.
+        shared?;
         local.map_err(tree_error)
     }
 

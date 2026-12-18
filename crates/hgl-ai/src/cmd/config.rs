@@ -67,6 +67,19 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let Some(cfg) = check(ctx, &file, credential_role.map(|r| (r, seat)))? else {
                 return Ok(EXIT_FAIL);
             };
+            if cfg.github.implementor_pool.free_when != hgl_ai_config::FreeWhen::Closed {
+                eprintln!(
+                    "WARN [github.implementor_pool] early release ignored under ROLE-26. Use free_when = \"closed\"."
+                );
+            }
+            if cfg.fleet.prefer.iter().any(|p| {
+                p.outside_cap
+                    || p.note
+                        .as_deref()
+                        .is_some_and(|n| n.trim().eq_ignore_ascii_case("outside the cap"))
+            }) {
+                eprintln!("WARN [[fleet.prefer]] outside-cap exemptions ignored under ROLE-26.");
+            }
             for repo in hgl_ai_config::fleet::missing_review_routes(&cfg) {
                 eprintln!(
                     "WARN [github.review_pools.{repo}] no review pool or named hand route. Configure reviewer seats or manual = true."

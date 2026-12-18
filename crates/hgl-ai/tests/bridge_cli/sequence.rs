@@ -111,6 +111,16 @@ fn a_transferred_assign_runs_once_in_the_existing_tree() {
         },
     );
 
+    // The actual seat account registered the exact buffered handoff
+    // before the turn could start, independently of checkout publication.
+    let delivery = hgl_ai_bus::DeliveryStamp {
+        stream_created: rt.block_on(bus.notes_created()).unwrap(),
+        seq: first,
+    };
+    assert!(
+        rt.block_on(bus.buffered_handoff(&seat, &task, delivery))
+            .unwrap()
+    );
     let credential = d.0.join("forge.token");
     std::fs::write(&credential, "fixture").unwrap();
     std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(0o600)).unwrap();

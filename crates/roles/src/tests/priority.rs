@@ -237,6 +237,213 @@ async fn closed_drops_a_queued_high_priority_turn() {
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
+async fn replacement_stream_reuses_running_and_buffered_positions_without_stealing_handles() {
+    let h = harness();
+    let gate = h.calls.join("go");
+    let started = hgl_ai_test_hub::signal::Signal::new(&h.calls.join("go.started"));
+    let release = hgl_ai_test_hub::signal::Gate::new(&gate);
+    h.script("codex", &format!(
+        "if [ \"$n\" = 1 ]; then echo ready > '{0}.started'; read -r token < '{0}'; fi\ncat '{1}'",
+        gate.display(), fixture("codex-ok.jsonl")
+    ));
+    let (tx, j) = h.start(&["w1"]);
+    let deliver = |stream, seq, issue| {
+        h.bus.deliver_in_stream(
+            "w1",
+            stream,
+            seq,
+            1,
+            note(Kind::Assign, "w1", issue, "work"),
+        );
+    };
+    deliver(10, 4, 11);
+    assert_eq!(started.next().await, "ready");
+    deliver(10, 5, 12);
+    deliver(20, 4, 13);
+    deliver(20, 5, 14);
+    h.bus
+        .deliver_in_stream("w1", 20, 6, 1, note(Kind::Note, "w1", 14, "queued"));
+    h.bus
+        .until("all deliveries seen", || h.bus.admitted(6))
+        .await;
+    release.release();
+    h.bus
+        .until("both generations settled", || {
+            h.bus.events(4).len() == 2 && h.bus.events(5).len() == 2
+        })
+        .await;
+    assert_eq!(h.calls("codex").len(), 4);
+    for (issue, stream, seq) in [(11, 10, 4), (12, 10, 5), (13, 20, 4), (14, 20, 5)] {
+        let tree = h.bus.trees()[&format!("build-1.w1.demo-{issue}")].clone();
+        assert_eq!(tree.notes_stream, Some(stream));
+        assert_eq!(
+            h.bus.completed_assignment(&seat("w1"), &tree.task),
+            Some(seq)
+        );
+    }
+    stop_after_fetch(tx, j).await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(start_paused = true)]
+async fn other_stream_followup_waits_for_the_checkout_creator() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    h.bus
+        .deliver_in_stream("w1", 10, 4, 1, note(Kind::Note, "w1", 11, "followup"));
+    h.bus
+        .deliver_in_stream("w1", 20, 1, 1, note(Kind::Assign, "w1", 11, "creator"));
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .until("creator and followup acknowledged", || {
+            h.bus.events(1) == [Ev::Ack] && h.bus.events(4) == [Ev::Ack]
+        })
+        .await;
+    let calls = h.calls("codex");
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].stdin.contains("creator"));
+    assert!(calls[1].stdin.contains("followup"));
+    assert_eq!(calls[0].cwd, calls[1].cwd);
+    assert_eq!(h.bus.trees()["build-1.w1.demo-11"].notes_stream, Some(20));
+    stop_after_fetch(tx, j).await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(start_paused = true)]
+async fn sendback_does_not_rebind_an_old_completion_locally_or_on_handover() {
+    use hgl_ai_bridge::bus::TaskBus;
+    for moved in [true, false] {
+        let h = harness();
+        h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+        let (tx, j) = h.start(&["w1"]);
+        let assign = note(Kind::Assign, "w1", 11, "original");
+        let task = assign.task().unwrap();
+        h.bus.deliver_in_stream("w1", 10, 40, 1, assign);
+        h.bus
+            .until("original assignment", || h.bus.events(40) == [Ev::Ack])
+            .await;
+        h.bus
+            .deliver_in_stream("w1", 20, 1, 1, note(Kind::Sendback, "w1", 11, "reuse"));
+        h.bus
+            .until("newer sendback", || h.bus.events(1) == [Ev::Ack])
+            .await;
+        stop_after_fetch(tx, j).await;
+        let tree = &h.bus.trees()["build-1.w1.demo-11"];
+        assert_eq!((tree.notes_stream, tree.handoff_seq), (Some(20), Some(1)));
+        assert_eq!(
+            (tree.assign_done_stream, tree.assign_done_seq),
+            (Some(10), Some(40))
+        );
+        let file = hgl_ai_tree::read_task(&h.work().join("w1/demo-11")).unwrap();
+        assert_eq!(
+            (file.assign_done_stream, file.assign_done_seq),
+            (Some(10), Some(40))
+        );
+        assert_eq!(file.effective_seq(), Some(1));
+        assert_eq!(h.bus.completed_assignment(&seat("w1"), &task), Some(1));
+        h.bus.ended_put(&seat("w1"), &task, 10).await.unwrap();
+        let (tx, j) = if moved {
+            h.start_with(&h.other_host("build-2"), &["w1"])
+        } else {
+            h.start(&["w1"])
+        };
+        h.bus.deliver_in_stream(
+            "w1",
+            20,
+            40,
+            1,
+            note(Kind::Assign, "w1", 11, "fresh assignment"),
+        );
+        h.bus
+            .until("new assignment", || h.bus.events(40) == [Ev::Ack, Ev::Ack])
+            .await;
+        assert_eq!(h.calls("codex").len(), 3, "moved={moved}");
+        assert!(h.calls("codex")[2].stdin.contains("fresh assignment"));
+        assert_eq!(h.bus.completed_assignment(&seat("w1"), &task), Some(40));
+        let key = if moved {
+            "build-2.w1.demo-11"
+        } else {
+            "build-1.w1.demo-11"
+        };
+        assert_eq!(h.bus.trees()[key].assign_done_stream, Some(20));
+        stop_after_fetch(tx, j).await;
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(start_paused = true)]
+async fn successor_binds_matching_registry_completion_before_ack() {
+    use hgl_ai_tree::Registry;
+    let h = harness();
+    let note = note(Kind::Assign, "w1", 11, "handover");
+    let tree: hgl_ai_proto::TreeRecord = serde_json::from_value(serde_json::json!({
+        "host":"prior", "seat":"w1", "task":note.task(), "path":"unused",
+        "created_at":"20260401T080000Z", "seq":4, "assign_done_seq":4, "assign_done_stream":10, "notes_stream":10
+    }))
+    .unwrap();
+    h.bus.tree_put(&tree).await.unwrap();
+    h.bus.deliver_in_stream("w1", 10, 4, 2, note);
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .until("successor settled", || h.bus.events(4) == [Ev::Ack])
+        .await;
+    assert_eq!(h.bus.completed_assignment(&seat("w1"), &tree.task), Some(4));
+    assert!(h.calls("codex").is_empty());
+    stop_after_fetch(tx, j).await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(start_paused = true)]
+async fn deferred_completion_keeps_its_handle_until_shared_evidence_survives() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    h.bus.ended_down(false, true);
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .deliver_in_stream("w1", 10, 4, 1, note(Kind::Assign, "w1", 11, "first"));
+    h.bus
+        .until("tree completion", || {
+            h.bus
+                .trees()
+                .get("build-1.w1.demo-11")
+                .is_some_and(|t| t.assign_done_seq == Some(4))
+        })
+        .await;
+    h.bus
+        .deliver_in_stream("w1", 20, 4, 1, note(Kind::Assign, "w1", 12, "second"));
+    h.bus
+        .until("replacement completion", || {
+            h.bus
+                .trees()
+                .get("build-1.w1.demo-12")
+                .is_some_and(|t| t.assign_done_seq == Some(4))
+        })
+        .await;
+    assert!(h.bus.events(4).is_empty());
+    h.bus.ended_down(false, false);
+    h.bus
+        .until("both repairs confirmed", || {
+            h.bus.events(4) == [Ev::Ack, Ev::Ack]
+        })
+        .await;
+    for issue in [11, 12] {
+        assert_eq!(
+            h.bus.completed_assignment(
+                &seat("w1"),
+                &TaskKey {
+                    repo: "demo".into(),
+                    issue
+                }
+            ),
+            Some(4)
+        );
+    }
+    assert_eq!(h.calls("codex").len(), 2);
+    stop_after_fetch(tx, j).await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(start_paused = true)]
 async fn grouped_notes_keep_stream_order_after_late_delivery() {
     let h = harness();
     let gate = h.calls.join("go");

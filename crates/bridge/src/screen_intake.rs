@@ -41,7 +41,9 @@ impl<B: BusApi> Bridge<B> {
         if rule.is_none() {
             return false;
         }
-        if !st.room_for_hold(seq) {
+        // Exact redeliveries were coalesced on intake. A different stream's
+        // handle must not overwrite a batch item at the same sequence.
+        if st.tick_batch.contains_key(&seq) || !st.room_for_hold(seq) {
             // A restarted bridge must be able to rewrite the watchdog record.
             tracing::warn!(
                 seq,

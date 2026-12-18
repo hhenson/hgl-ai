@@ -1,4 +1,97 @@
 use super::*;
+use hgl_ai_proto::capacity::{self, Assignment};
+
+const STARTS: &str = "_dispatch.starts";
+
+fn completion_key(seat: &Seat, task: &TaskKey, stream: i128, seq: u64) -> String {
+    format!("{}.assign.{stream}.{seq}.done", ended_key(seat, task))
+}
+
+fn buffered_key(seat: &Seat, task: &TaskKey, stamp: DeliveryStamp, token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    // A delayed writer cannot replace a successor's marker. Keep the
+    // acquisition token itself out of keys, logs and watch subjects.
+    format!(
+        "{}.buffer.{}.{}.{:x}",
+        ended_key(seat, task).to_ascii_lowercase(),
+        stamp.stream_created,
+        stamp.seq,
+        Sha256::digest(token)
+    )
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredEnd {
+    #[serde(flatten)]
+    record: EndedRecord,
+    /// HGL_NOTES creation time, fixed before the first write attempt.
+    #[serde(default)]
+    stream: Option<i128>,
+}
+
+impl StoredEnd {
+    fn origin(&self, entry: &kv::Entry) -> i128 {
+        self.stream
+            .unwrap_or_else(|| entry.created.unix_timestamp_nanos())
+    }
+}
+
+/// A headerless completion is evidence only while we can still prove the
+/// stream interval. Read the marker first, then verify that the delivery's
+/// stream is still live. Bind just that revision before settling the inbox.
+pub(super) async fn bind_completion(
+    js: &jetstream::Context,
+    seat: &Seat,
+    task: &TaskKey,
+    delivery: DeliveryStamp,
+) -> Result<()> {
+    let key = format!("{}.assign", ended_key(seat, task));
+    let store = js
+        .get_key_value(KV_ENDED)
+        .await
+        .map_err(|e| missing(KV_ENDED, e))?;
+    let Some((entry, mut marker)) = unbound_completion(js, &store, &key, delivery).await? else {
+        return Ok(());
+    };
+    marker.stream = Some(delivery.stream_created);
+    let bytes = serde_json::to_vec(&marker).map_err(|e| nats("encoding completion", e))?;
+    match store.update(&key, bytes.into(), entry.revision).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => Ok(()),
+        Err(e) => Err(nats("binding assignment completion", e)),
+    }
+}
+
+/// An older bridge's marker without a stream, for `delivery`'s sequence,
+/// written after `delivery`'s stream was created while that stream is still
+/// the live one (PROTO §8). A timestamp alone cannot prove the generation.
+async fn unbound_completion(
+    js: &jetstream::Context,
+    store: &kv::Store,
+    key: &str,
+    delivery: DeliveryStamp,
+) -> Result<Option<(kv::Entry, StoredEnd)>> {
+    let Some(entry) = live_entry(store, key).await? else {
+        return Ok(None);
+    };
+    let Ok(marker) = serde_json::from_slice::<StoredEnd>(&entry.value) else {
+        return Ok(None);
+    };
+    if marker.stream.is_some()
+        || marker.record.seq != delivery.seq
+        || entry.created.unix_timestamp_nanos() < delivery.stream_created
+    {
+        return Ok(None);
+    }
+    let stream = js
+        .get_stream(STREAM_NOTES)
+        .await
+        .map_err(|e| missing(STREAM_NOTES, e))?;
+    if stream.cached_info().created.unix_timestamp_nanos() != delivery.stream_created {
+        return Ok(None);
+    }
+    Ok(Some((entry, marker)))
+}
 
 /// Seat and builder lease timing, from `HGL_LOCKS`' `max_age` (PROTO-6): written every `every`
 /// (the heartbeat, or a sixth of `max_age` when that is shorter), each attempt bounded by
@@ -309,24 +402,250 @@ impl Bus {
     /// The end of `task` for `seat` recorded in `HGL_ENDED`, if any (within the bucket's
     /// `max_age`).
     pub async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<EndedRecord>> {
-        self.end_record(ended_key(seat, task)).await
+        Ok(self
+            .end_record(ended_key(seat, task))
+            .await?
+            .map(|(r, _)| r.record))
+    }
+
+    /// Sequence and notes stream creation time (legacy markers use KV write time), for readers reconciling recreated notes streams.
+    pub async fn ended_marker(&self, seat: &Seat, task: &TaskKey) -> Result<Option<(u64, i128)>> {
+        Ok(self
+            .end_record(ended_key(seat, task))
+            .await?
+            .map(|(r, at)| (r.record.seq, at)))
+    }
+
+    /// Whether an older bridge's unstamped completion proves `delivery`: the
+    /// same sequence, written after its stream was created, which is still
+    /// live. A stamped completion counts only through `completed_in_stream`.
+    pub async fn legacy_completion(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: DeliveryStamp,
+    ) -> Result<bool> {
+        let key = format!("{}.assign", ended_key(seat, task));
+        check_kv_key(&key)?;
+        let store = self.store(&self.ended, KV_ENDED).await?;
+        Ok(unbound_completion(&self.js, store, &key, delivery)
+            .await?
+            .is_some())
     }
 
     /// Latest clean assignment, independent of the host and its tree. Task
     /// end keys always end in a numeric issue, so the namespaces are disjoint.
     pub async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
         Ok(self
-            .end_record(format!("{}.assign", ended_key(seat, task)))
+            .assign_done_marker(seat, task)
             .await?
-            .map(|r| r.seq))
+            .map(|(seq, _)| seq))
     }
 
-    async fn end_record(&self, key: String) -> Result<Option<EndedRecord>> {
+    /// As for `ended_marker`, but for a completed assignment.
+    pub async fn assign_done_marker(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+    ) -> Result<Option<(u64, i128)>> {
+        Ok(self
+            .end_record(format!("{}.assign", ended_key(seat, task)))
+            .await?
+            .map(|(r, at)| (r.record.seq, at)))
+    }
+
+    /// Leave evidence before buffering, then verify retention. A capacity
+    /// reader that sees the note disappear must already see the marker
+    /// for any delivery that became runnable.
+    pub async fn buffer_handoff(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        stamp: DeliveryStamp,
+        token: &str,
+    ) -> Result<bool> {
+        let key = buffered_key(seat, task, stamp, token);
+        self.advance_end_record(key.clone(), stamp.seq, Some(stamp.stream_created), None)
+            .await?;
+        if self
+            .handoff_at(seat, task, stamp.seq, stamp.stream_created)
+            .await?
+        {
+            return Ok(true);
+        }
+        self.store(&self.ended, KV_ENDED)
+            .await?
+            .purge(&key)
+            .await
+            .map_err(|e| nats("retiring unqueued handoff", e))?;
+        Ok(false)
+    }
+
+    pub async fn buffered_handoff(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        stamp: DeliveryStamp,
+    ) -> Result<bool> {
+        let Some(lease) = self.lock_get(&hgl_ai_proto::seat_lock_key(seat)).await? else {
+            return Ok(false);
+        };
+        Ok(!lease.token.is_empty()
+            && self
+                .end_record(buffered_key(seat, task, stamp, &lease.token))
+                .await?
+                .is_some())
+    }
+
+    /// Handoffs authorized since the last capacity checkpoint. A reader
+    /// must include these even if Notes has lost the original delivery.
+    pub async fn handoff_starts(&self) -> Result<(Vec<Assignment>, u64)> {
+        let store = self.store(&self.ended, KV_ENDED).await?;
+        let Some(entry) = live_entry(store, STARTS).await? else {
+            return Ok((Vec::new(), 0));
+        };
+        let starts =
+            serde_json::from_slice(&entry.value).map_err(|e| nats("reading handoff starts", e))?;
+        Ok((starts, entry.revision))
+    }
+
+    /// Only the coordinator calls this, after storing the checkpoint
+    /// containing this batch. A concurrent addition keeps the whole batch.
+    pub async fn checkpoint_handoff_starts(&self, revision: u64) -> Result<()> {
+        if revision == 0 {
+            return Ok(());
+        }
+        let store = self.store(&self.ended, KV_ENDED).await?;
+        match store.purge_expect_revision(STARTS, Some(revision)).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => Ok(()),
+            Err(e) => Err(nats("retiring checkpointed handoffs", e)),
+        }
+    }
+
+    /// A retained message can disappear during the remaining dispatch reads.
+    /// Reserve its exact position before planning. If the delivery has already
+    /// disappeared, only a prior reservation can authorize the live buffer.
+    pub async fn reserve_handoffs(
+        &self,
+        seat: &Seat,
+        token: &str,
+        handoffs: Vec<(TaskKey, DeliveryStamp)>,
+    ) -> Result<Vec<(TaskKey, DeliveryStamp)>> {
+        if token.is_empty()
+            || self
+                .lock_get(&hgl_ai_proto::seat_lock_key(seat))
+                .await?
+                .is_none_or(|lease| lease.token != token)
+        {
+            return Ok(handoffs);
+        }
+        let mut retired = Vec::new();
+        for (task, stamp) in handoffs {
+            let key = buffered_key(seat, &task, stamp, token);
+            if !Box::pin(self.admission_write(KV_ENDED, |commit| {
+                self.reserve_handoff(seat, &task, stamp, &key, commit)
+            }))
+            .await?
+            {
+                retired.push((task, stamp));
+            }
+        }
+        Ok(retired)
+    }
+
+    async fn reserve_handoff(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        stamp: DeliveryStamp,
+        key: &str,
+        commit: notes::AdmissionCommit,
+    ) -> Result<bool> {
+        if self.end_record(key.to_owned()).await?.is_none() {
+            return Ok(false);
+        }
+        let matches = |a: &Assignment, origin| {
+            a.seat == *seat
+                && a.task.issue == task.issue
+                && a.task.repo.eq_ignore_ascii_case(&task.repo)
+                && a.seq == stamp.seq
+                && a.stream.or(origin) == Some(stamp.stream_created)
+        };
+        // Read the starts first. A concurrent checkpoint can only remove
+        // them after its own durable write, never in the opposite order.
+        let (mut starts, _) = self.handoff_starts().await?;
+        if starts.iter().any(|a| matches(a, None)) {
+            return Ok(true);
+        }
+        if let Some(entry) = self.state_get(capacity::KEY).await? {
+            let snapshot: capacity::Snapshot = serde_json::from_str(&entry.value)
+                .map_err(|e| nats("reading buffered handoff reservation", e))?;
+            let origin = snapshot.stream.parse().ok();
+            if snapshot.pending.iter().any(|a| matches(a, origin)) {
+                return Ok(true);
+            }
+        }
+        let Some(note) = self
+            .retained_handoff(seat, task, stamp.seq, stamp.stream_created)
+            .await?
+        else {
+            // A scan may already have read this note. Remove only our own
+            // lease's evidence before discarding the last runnable copy.
+            commit.write(self, key, &[]).await?;
+            return Ok(false);
+        };
+        starts.push(Assignment {
+            stream: Some(stamp.stream_created),
+            task: TaskKey {
+                repo: hgl_ai_proto::repo_key(&task.repo),
+                issue: task.issue,
+            },
+            seat: seat.clone(),
+            seq: stamp.seq,
+            branch: note.branch,
+            class: note.class,
+            in_flight: true,
+        });
+        let bytes = serde_json::to_vec(&starts).map_err(|e| nats("encoding handoff starts", e))?;
+        commit.write(self, STARTS, &bytes).await?;
+        Ok(true)
+    }
+
+    /// Across replacement only an identified generation is evidence.
+    /// A timestamp between two observations can span unseen streams.
+    pub async fn completed_in_stream(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        seq: u64,
+        stream: i128,
+    ) -> Result<bool> {
+        let matches = |(r, _): (StoredEnd, i128)| r.record.seq == seq && r.stream == Some(stream);
+        // Older bridges wrote only the latest clean handoff. A later
+        // Sendback may have advanced it while tree repair was blocked.
+        if self
+            .end_record(format!("{}.assign", ended_key(seat, task)))
+            .await?
+            .is_some_and(matches)
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .end_record(completion_key(seat, task, stream, seq))
+            .await?
+            .is_some_and(matches))
+    }
+
+    async fn end_record(&self, key: String) -> Result<Option<(StoredEnd, i128)>> {
         check_kv_key(&key)?;
         let store = self.store(&self.ended, KV_ENDED).await?;
         match live_entry(store, &key).await? {
-            Some(e) => serde_json::from_slice(&e.value)
-                .map(Some)
+            Some(e) => serde_json::from_slice::<StoredEnd>(&e.value)
+                .map(|stored| {
+                    let origin = stored.origin(&e);
+                    Some((stored, origin))
+                })
                 .map_err(|e| nats(&format!("reading ended task {key}"), e)),
             None => Ok(None),
         }
@@ -336,33 +655,109 @@ impl Bus {
     /// `seq` (compare-and-set: an end at a later sequence already recorded stands). Returns
     /// the sequence recorded now.
     pub async fn ended_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<u64> {
-        self.advance_end_record(ended_key(seat, task), seq).await
+        Box::pin(self.admission_write(KV_ENDED, |commit| {
+            self.advance_end_record(ended_key(seat, task), seq, None, Some(commit))
+        }))
+        .await
     }
 
     /// A completion survives a handover during registry repair and expires
     /// with the same margin over note retention as a task end.
     pub async fn assign_done_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<u64> {
-        self.advance_end_record(format!("{}.assign", ended_key(seat, task)), seq)
+        self.advance_end_record(format!("{}.assign", ended_key(seat, task)), seq, None, None)
             .await
     }
 
-    async fn advance_end_record(&self, key: String, seq: u64) -> Result<u64> {
+    /// Record a delivery's end with its original JetStream generation.
+    pub async fn ended_delivery(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: DeliveryStamp,
+    ) -> Result<u64> {
+        Box::pin(self.admission_write(KV_ENDED, |commit| {
+            self.advance_end_record(
+                ended_key(seat, task),
+                delivery.seq,
+                Some(delivery.stream_created),
+                Some(commit),
+            )
+        }))
+        .await
+    }
+
+    /// Like `ended_delivery`, for a completed assign.
+    pub async fn assign_done_delivery(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: DeliveryStamp,
+    ) -> Result<u64> {
+        // Preserve the exact delivery first. Both writes are idempotent
+        // even when a newer handoff wins the shared cursor during repair.
+        self.advance_end_record(
+            completion_key(seat, task, delivery.stream_created, delivery.seq),
+            delivery.seq,
+            Some(delivery.stream_created),
+            None,
+        )
+        .await?;
+        self.advance_end_record(
+            format!("{}.assign", ended_key(seat, task)),
+            delivery.seq,
+            Some(delivery.stream_created),
+            None,
+        )
+        .await
+    }
+
+    async fn advance_end_record(
+        &self,
+        key: String,
+        seq: u64,
+        origin: Option<i128>,
+        commit: Option<notes::AdmissionCommit>,
+    ) -> Result<u64> {
         check_kv_key(&key)?;
         let store = self.store(&self.ended, KV_ENDED).await?;
-        let record = EndedRecord {
-            seq,
-            ended_at: utc_now_stamp(),
+        // A late first write still ends the original generation. Compare its
+        // immutable position with the stored one on every CAS attempt.
+        let start = match origin {
+            Some(start) => start,
+            None => self
+                .notes_tail()
+                .await?
+                .0
+                .parse::<i128>()
+                .map_err(|_| BusError::Nats("invalid notes stream identity".into()))?,
+        };
+        let record = StoredEnd {
+            record: EndedRecord {
+                seq,
+                ended_at: utc_now_stamp(),
+            },
+            stream: Some(start),
         };
         let value: bytes::Bytes = serde_json::to_vec(&record)
             .map_err(|e| nats(&format!("encoding ended task {key}"), e))?
             .into();
         for attempt in 0..APPEND_ATTEMPTS {
             let entry = live_entry(store, &key).await?;
-            let held = entry
-                .as_ref()
-                .and_then(|e| serde_json::from_slice::<EndedRecord>(&e.value).ok());
-            if let Some(h) = held.filter(|h| h.seq >= seq) {
-                return Ok(h.seq);
+            if let Some(e) = &entry
+                && let Ok(h) = serde_json::from_slice::<StoredEnd>(&e.value)
+            {
+                // Synthetic and legacy callers have no delivery proof. An
+                // identical write must remain idempotent across recreation.
+                if h.stream.is_some_and(|s| s > start)
+                    || (h.origin(e) >= start && h.record.seq >= seq)
+                    || (origin.is_none() && h.record.seq == seq)
+                {
+                    return Ok(h.record.seq);
+                }
+            }
+            if let Some(commit) = commit {
+                commit.write(self, &key, &value).await?;
+                return Ok(seq);
             }
             let done = match &entry {
                 Some(e) => store

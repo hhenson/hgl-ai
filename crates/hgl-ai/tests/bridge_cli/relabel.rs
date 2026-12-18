@@ -4,6 +4,76 @@ use hgl_ai_bus::{HOSTS_TTL, power::PowerEvent};
 use hgl_ai_proto::{HostRecord, TreeRecord, build::builder_key, utc_now_stamp};
 
 #[test]
+fn relabel_previews_and_counts_a_destination_only_origin_repair() {
+    let d = Scratch::new("relabel-repair");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let token = d.0.join("hub.token");
+    std::fs::write(&token, &hub.token).unwrap();
+    let (_, path) = seat_host(&d.0, &hub, &token, "old-host", "");
+    let init = hgl(&path, &["init"]).output().unwrap();
+    assert!(init.status.success(), "{}", err(&init));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = rt.block_on(async {
+        let client = async_nats::ConnectOptions::with_token(hub.token.clone())
+            .connect(&hub.url)
+            .await
+            .unwrap();
+        async_nats::jetstream::new(client)
+            .get_key_value(hgl_ai_proto::KV_TREES)
+            .await
+            .unwrap()
+    });
+    let mut tree: TreeRecord = serde_json::from_value(serde_json::json!({
+        "host":"old-host", "seat":"w1", "task":{"repo":"demo","issue":1},
+        "path":"unused", "branch":"work", "seq":4, "created_at":"20260401T080000Z"
+    }))
+    .unwrap();
+    let old = hgl_ai_proto::capacity::tree_id(&tree);
+    tree.host = "new-host".into();
+    let mut copy = serde_json::to_value(&tree).unwrap();
+    copy["notes_streams"][&old] = 123.into();
+    let revision = rt
+        .block_on(store.put(tree.key(), copy.to_string().into()))
+        .unwrap();
+    std::fs::write(
+        path.with_extension("toml.relabel"),
+        r#"{"old":"old-host","new":"new-host","builder_only":false}"#,
+    )
+    .unwrap();
+    let rename = |extra: &[&str]| {
+        hgl(&path, &[&["client", "relabel", "new-host"], extra].concat())
+            .output()
+            .unwrap()
+    };
+    let preview = rename(&["--dry-run"]);
+    assert!(preview.status.success(), "{}", err(&preview));
+    assert!(out(&preview).contains(&format!("would repair HGL_TREES/{}", tree.key())));
+    assert!(!out(&preview).contains("would move"));
+    assert!(out(&preview).contains("HGL_TREES moves 0 repairs 1"));
+    assert_eq!(
+        rt.block_on(store.entry(tree.key()))
+            .unwrap()
+            .unwrap()
+            .revision,
+        revision
+    );
+    let changed = rename(&[]);
+    assert!(changed.status.success(), "{}", err(&changed));
+    assert!(out(&changed).contains("moved 0 HGL_TREES records"));
+    assert!(out(&changed).contains("repaired 1 HGL_TREES records"));
+    let repaired: serde_json::Value =
+        serde_json::from_slice(&rt.block_on(store.get(tree.key())).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        repaired["notes_streams"][hgl_ai_proto::capacity::tree_id(&tree)],
+        123
+    );
+    assert!(repaired["notes_streams"].get(old).is_none());
+}
+
+#[test]
 fn relabel_keeps_existing_checkouts_and_refuses_busy_clients() {
     let d = Scratch::new("relabel");
     let Some(hub) = Hub::start(&d.0) else { return };

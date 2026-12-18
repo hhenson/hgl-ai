@@ -505,13 +505,67 @@ mod tests {
             families: vec![Family::Gpt],
             class: Some(TaskClass::Simple),
             class_seq: Some(3),
+            class_stream: None,
+            created_stream: None,
             seq: Some(3),
+            notes_stream: None,
             handoff_seq: Some(3),
             assign_seq: Some(3),
+            assign_done_stream: None,
             assign_done_seq: None,
             sequence_start: None,
         };
         let mut held = listed.clone();
+        let reused = TreeRecord {
+            seq: Some(40),
+            created_stream: Some(10),
+            notes_stream: Some(20),
+            handoff_seq: Some(1),
+            class_stream: Some(10),
+            class_seq: Some(40),
+            ..listed.clone()
+        };
+        let fresh = TreeRecord {
+            created_stream: Some(20),
+            notes_stream: Some(20),
+            ..listed.clone()
+        };
+        let escalated = TreeRecord {
+            handoff_seq: Some(2),
+            class: Some(TaskClass::Complex),
+            class_stream: Some(20),
+            class_seq: Some(2),
+            ..reused.clone()
+        };
+        let legacy = TreeRecord {
+            notes_stream: Some(10),
+            handoff_seq: Some(40),
+            class_stream: None,
+            ..reused.clone()
+        };
+        let delayed = TreeRecord {
+            class_stream: Some(10),
+            class_seq: Some(39),
+            class: Some(TaskClass::Complex),
+            ..legacy.clone()
+        };
+        for (mut a, b) in [(legacy.clone(), &delayed), (delayed.clone(), &legacy)] {
+            a.merge_held(b);
+            assert_eq!(
+                (a.class, a.class_stream, a.class_seq),
+                (Some(TaskClass::Simple), Some(10), Some(40))
+            );
+        }
+        for (earlier, later) in [
+            (&reused, &fresh),
+            (&reused, &escalated),
+            (&legacy, &escalated),
+        ] {
+            for (mut a, b) in [(earlier.clone(), later), (later.clone(), earlier)] {
+                a.merge_held(b);
+                assert_eq!(&a, later);
+            }
+        }
         held.families = vec![Family::Claude, Family::Gpt];
         held.class = Some(TaskClass::Standard);
         held.class_seq = Some(9);
@@ -532,6 +586,37 @@ mod tests {
         assert_eq!(m.assign_done_seq, Some(3));
         assert_eq!(m.sequence_start, held.sequence_start);
         assert_eq!(m.size_bytes, 7, "the listing measures the size");
+
+        // A higher sequence on a retired stream never inherits the new
+        // Sendback's origin, in either merge direction.
+        let mut prior = held.clone();
+        prior.notes_stream = Some(10);
+        prior.assign_done_stream = Some(10);
+        let mut next = held.clone();
+        next.notes_stream = Some(20);
+        next.handoff_seq = Some(1);
+        next.assign_seq = None;
+        next.assign_done_seq = None;
+        for (mut a, b) in [(prior.clone(), &next), (next.clone(), &prior)] {
+            a.merge_held(b);
+            assert_eq!(
+                (a.notes_stream, a.handoff_seq, a.assign_seq),
+                (Some(20), Some(1), None)
+            );
+            assert_eq!(
+                (a.assign_done_stream, a.assign_done_seq),
+                (Some(10), Some(3))
+            );
+        }
+        next.assign_done_stream = Some(20);
+        next.assign_done_seq = Some(2);
+        for (mut a, b) in [(prior.clone(), &next), (next.clone(), &prior)] {
+            a.merge_held(b);
+            assert_eq!(
+                (a.assign_done_stream, a.assign_done_seq),
+                (Some(20), Some(2))
+            );
+        }
 
         // A reused tree admits C on a replacement stream. B's delayed
         // report and a subsequent refresh must both preserve C.

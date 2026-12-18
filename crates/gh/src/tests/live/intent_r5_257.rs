@@ -92,7 +92,14 @@ async fn f1_a_fenced_discharge_stops_the_sync() {
         pins_current_gh(60, MERGE).on("hgl-project/contents/second-pin", &sub(&"c".repeat(40)));
     let mut gh = Interfere::new(gh, bus(&h).await, "hgl-compiler/compare/");
     gh.record = Some(("hgl-compiler", 9, Progress::intent(HEAD)));
-    let r = crate::pins::sync(&gh, &s, Some(&b), &Default::default(), false).await;
+    let r = Box::pin(crate::pins::sync(
+        &gh,
+        &s,
+        Some(&b),
+        &Default::default(),
+        false,
+    ))
+    .await;
     assert!(gh.fired());
     assert!(matches!(r, Err(Error::LeaseLost(_))), "{r:?}");
     assert_eq!(rec(&b, "hgl-compiler", 8).await, Some(p));
@@ -120,7 +127,14 @@ async fn f1_a_fenced_discharge_writes_no_other_source() {
         .on("beta/compare/", "{\"status\":\"ahead\"}");
     let mut gh = Interfere::new(gh, bus(&h).await, "hgl-compiler/compare/");
     gh.record = Some(("hgl-compiler", 9, Progress::intent(HEAD)));
-    let r = crate::pins::sync(&gh, &s, Some(&b), &Default::default(), false).await;
+    let r = Box::pin(crate::pins::sync(
+        &gh,
+        &s,
+        Some(&b),
+        &Default::default(),
+        false,
+    ))
+    .await;
     assert!(gh.fired());
     assert!(matches!(r, Err(Error::LeaseLost(_))), "{r:?}");
     assert_eq!(rec(&b, "hgl-compiler", 8).await, Some(p.clone()));
@@ -1088,7 +1102,14 @@ async fn f2_r2_a_fenced_delete_in_the_final_scan_is_the_error() {
         .on("hgl-project/pulls/61", &pr("closed"));
     let mut gh = NthCall::new(gh, bus(&h).await, "hgl-project/pulls/61", 2);
     gh.record = Some(("hgl-project", 62, Progress::intent(&head)));
-    let r = crate::pins::sync(&gh, &s, Some(&b), &Default::default(), false).await;
+    let r = Box::pin(crate::pins::sync(
+        &gh,
+        &s,
+        Some(&b),
+        &Default::default(),
+        false,
+    ))
+    .await;
     assert!(gh.fired());
     assert!(matches!(r, Err(Error::LeaseLost(_))), "{r:?}");
     assert_eq!(rec(&b, &s.wrapper, 61).await, Some(p));

@@ -1349,8 +1349,14 @@ notice, with a stable message ID) to `inbox.release.>`. Until both writes succee
 delivery waits where no turn can start it. Both acknowledgements and terminations wait
 for consumer confirmation before clearing their decision; a failed or unconfirmed
 settlement keeps its decision pending for redelivery, restart, or ongoing consumer
-`ack_floor` reconciliation without running the note again. A release record written before hgl-ai#1023
-may still name its former dead-letter reason: it is settled and its notice sent once.
+`ack_floor` reconciliation without running the note again. The signed index binds
+decisions and notice wait sets to the creation time of `HGL_NOTES`. Read the
+consumer floor within that generation. A replacement stream retires unresolved
+decisions and unconfirmed notice waits even when its floor is zero. On upgrade,
+an index without a stream stamp cannot prove which delivery was handled.
+Discard its decisions and waiting notices. Redelivery can run a turn again.
+Keep notices whose terminations were already confirmed. A stamped record
+with the former dead-letter reason still settles and sends its notice once.
 Cannot-start notices stay distinct; each pending notice stays persisted across termination and
 restart until publication is confirmed, reconciling prior publication against
 `HGL_NOTES` retention beyond the 24-hour duplicate window.
