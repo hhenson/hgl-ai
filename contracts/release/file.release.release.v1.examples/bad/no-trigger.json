@@ -69,7 +69,7 @@
         {
           "name": "tap",
           "kind": "homebrew-tap",
-          "repo": "homebrew-hgraph",
+          "repo": "homebrew-example",
           "formula": "hgl-ai",
           "flow": "workflow-pr",
           "checks": [
