@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "req.tester.run: test what was built (tester card). From v2's `BuildJob` (tests are steps of the same job in v2). Left out: what names the source (`head`, `base`, `issue`, `worktree`, `source`, `cold`, `train_base`, `measurement`: the build names them, and the tester compiles nothing), `recipe_rev`, `verdict`, `full` and `at_ready` (release tests follow the build), `v` and `reply_to` (the envelope's). Added: `kind`, `build`, `times`, `set`. A rehearsal is run for each request.",
+  "description": "req.tester.run: test what was built (tester card). From v2's `BuildJob` (tests are steps of the same job in v2). Left out: what names the source (`head`, `base`, `issue`, `worktree`, `source`, `cold`, `train_base`, `measurement`: the build names them, and the tester compiles nothing), `recipe_rev`, `verdict`, `full` and `at_ready` (release tests follow the build), `v` and `reply_to` (the envelope's). Added: `kind`, `purpose`, `build`, `times`, `set`. A rehearsal is run for each request.",
   "type": "object",
   "properties": {
     "id": {
@@ -35,8 +35,12 @@
     "notify": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
     "requester": {"type": "string", "minLength": 1},
     "kind": {
-      "description": "Added (card): `custom` (a role) or `rehearsal` (deploy). Release tests follow `evt.builder.built` with no request.",
-      "enum": ["custom", "rehearsal"]
+      "description": "Added (card): `custom` (a role) or `rehearsal` (deploy). Release tests follow `evt.builder.built` with no request; `release` is asked only for the night's run (`purpose` `nightly`).",
+      "enum": ["custom", "rehearsal", "release"]
+    },
+    "purpose": {
+      "description": "Added: the run's purpose, as in `evt.tester.verdict`. `nightly`: the night's run of the night-only lines of the build's `tests.toml` (#2405), which the scheduler's tick starts and this asks for again; `worktree_trigger` then selects those lines. Ready, a gate and a roll never read a `nightly` verdict. Where absent, the purpose of the build tested.",
+      "enum": ["iterate", "ready", "gate", "custom", "release", "artifact", "nightly"]
     },
     "build": {
       "description": "Added (card): the build whose artifacts carry the tests.",
@@ -88,6 +92,14 @@
   "required": ["id", "kind"],
   "oneOf": [
     {"properties": {"kind": {"const": "custom"}}, "required": ["build", "steps"]},
-    {"properties": {"kind": {"const": "rehearsal"}}, "required": ["set"]}
+    {"properties": {"kind": {"const": "rehearsal"}}, "required": ["set"]},
+    {
+      "properties": {
+        "kind": {"const": "release"},
+        "purpose": {"const": "nightly"},
+        "worktree_trigger": {"const": "nightly"}
+      },
+      "required": ["build", "purpose", "worktree_trigger"]
+    }
   ]
 }
