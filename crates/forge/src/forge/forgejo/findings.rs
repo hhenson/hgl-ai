@@ -66,6 +66,10 @@ pub struct Pending {
     /// [`CLAIM_TTL`] whose reply is not on the thread was abandoned before its post.
     #[serde(default)]
     pub at: i64,
+    /// The forge login the reply is posted as (hgl-ai#1017): only its comment can be the
+    /// claim's reply. An older claim without it is matched to this provider's login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

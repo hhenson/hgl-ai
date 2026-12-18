@@ -755,20 +755,130 @@ struct Conversation {
     /// A comment carries a reply marker and the login could not be read: no marker is
     /// trusted, and no reply is posted while a claim is pending.
     writer_unread: bool,
+    /// Comments of the same file outside this conversation whose last paragraph is a
+    /// reply marker: a claim's reply kept there cannot be verified as this thread's.
+    elsewhere: Vec<Value>,
+}
+
+/// Where [`ForgejoForge::code_comments`] keeps the commit of a comment's enclosing review.
+const REVIEW_COMMIT: &str = "hgl_ai_review_commit";
+
+/// The text and marker of a comment whose last paragraph is a reply marker.
+fn reply_footer(m: &Value) -> Option<(String, String)> {
+    let body = str_at(m, "/body")?;
+    let (said, last) = body.rsplit_once("\n\n")?;
+    (last.starts_with(findings::REPLY_MARKER) && last.ends_with(" -->"))
+        .then(|| (said.to_owned(), last.to_owned()))
+}
+
+#[derive(PartialEq, Eq)]
+enum Check {
+    Reply,
+    Indeterminate,
+    Other,
+}
+
+/// How a pending claim's reply stands on the pull request.
+pub(super) enum Claimed<'a> {
+    /// No comment is the claim's reply, nor may be.
+    None,
+    /// The claim's reply, verified.
+    Reply(&'a Value),
+    /// A comment has the claim's text and marker and cannot be verified as its reply (its
+    /// review is on another commit, or another or no login made it, or it is kept outside
+    /// the thread): the claim is kept and nothing is posted over it.
+    Unverified,
 }
 
 impl Conversation {
-    /// Whether `m` was made by this provider's login.
-    fn by_writer(&self, m: &Value) -> bool {
-        self.writer
-            .as_deref()
-            .zip(str_at(m, "/user/login"))
-            .is_some_and(|(w, l)| w.eq_ignore_ascii_case(&l))
+    /// A conversation at this one's file and line starting with `first`.
+    fn start(&self, first: Value) -> Self {
+        Self {
+            id: first.get("id").and_then(Value::as_u64).unwrap_or(0),
+            path: self.path.clone(),
+            signed: self.signed,
+            first: first.clone(),
+            comments: vec![first],
+            writer: self.writer.clone(),
+            writer_unread: self.writer_unread,
+            elsewhere: Vec::new(),
+        }
     }
 
-    /// Whether `m` is this provider's comment carrying `marker`.
-    fn carries(&self, m: &Value, marker: &str) -> bool {
-        self.by_writer(m) && str_at(m, "/body").is_some_and(|b| b.contains(marker))
+    /// What `m` (carrying the claim's marker as its footer) is to `record`'s claim `p`. Its
+    /// text must be the one the claim's digest binds, read from this conversation as it
+    /// stood before it; otherwise it is another comment (edited or quoted). With that text,
+    /// it is the claim's reply when its review was made on the claim's head and the claim's
+    /// login (an older claim: this provider's) made it; otherwise its authorship is
+    /// indeterminate (hgl-ai#1017).
+    fn check(&self, m: &Value, record: &findings::FindingRecord, p: &findings::Pending) -> Check {
+        let (Some(id), Some((said, _))) = (m.get("id").and_then(Value::as_u64), reply_footer(m))
+        else {
+            return Check::Other;
+        };
+        let mut own: BTreeSet<u64> = record.replies.iter().copied().collect();
+        own.insert(id);
+        let read = findings::Read {
+            version: self.version(&own, id),
+            publication: record.publication.as_ref().map(|q| {
+                (
+                    q.attempt.clone(),
+                    self.has_disposition(q.disposition.as_ref()),
+                )
+            }),
+            receipt: None,
+        };
+        let text = p.reply == findings::reply_digest(&said)
+            || read.encode().is_ok_and(|seen| {
+                p.reply == findings::reply_digest(&format!("resolution\n{seen}\n{said}"))
+            });
+        if !text {
+            return Check::Other;
+        }
+        let head = str_at(m, &format!("/{REVIEW_COMMIT}"))
+            .is_some_and(|c| c.eq_ignore_ascii_case(&p.head));
+        let login = p
+            .login
+            .as_deref()
+            .or(self.writer.as_deref())
+            .zip(str_at(m, "/user/login"))
+            .is_some_and(|(w, l)| w.eq_ignore_ascii_case(&l));
+        if head && login {
+            Check::Reply
+        } else {
+            Check::Indeterminate
+        }
+    }
+
+    /// Where the reply of `record`'s pending claim stands.
+    fn claimed(&self, record: Option<&findings::FindingRecord>) -> Claimed<'_> {
+        let Some((record, p)) = record.and_then(|r| r.pending.as_ref().map(|p| (r, p))) else {
+            return Claimed::None;
+        };
+        let marker = findings::reply_marker(record, &p.head, &p.reply);
+        let carries = |m: &Value| {
+            reply_footer(m).is_some_and(|(_, last)| last == marker)
+                && m.get("id")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|id| !record.replies.contains(&id))
+        };
+        let mut unverified = self
+            .elsewhere
+            .iter()
+            .filter(|m| carries(m))
+            .any(|m| self.check(m, record, p) != Check::Other);
+        for m in self.comments.iter().skip(1).filter(|m| carries(m)) {
+            match self.check(m, record, p) {
+                Check::Reply => return Claimed::Reply(m),
+                Check::Indeterminate => unverified = true,
+                Check::Other => {}
+            }
+        }
+        if unverified {
+            Claimed::Unverified
+        } else {
+            Claimed::None
+        }
     }
 
     /// The first comment after `covered`, and its author when every comment after `covered`
@@ -809,22 +919,15 @@ impl Conversation {
         )
     }
 
-    /// This provider's own replies in the conversation: those the record lists, and one its
-    /// login made carrying the marker of the record's pending claim (posted, not settled).
+    /// This provider's own replies in the conversation: those the record lists, and its
+    /// pending claim's reply once verified (posted, not settled).
     fn own_replies(&self, record: Option<&findings::FindingRecord>) -> BTreeSet<u64> {
         let Some(record) = record else {
             return BTreeSet::new();
         };
         let mut own: BTreeSet<_> = record.replies.iter().copied().collect();
-        if let Some(p) = &record.pending {
-            let marker = findings::reply_marker(record, &p.head, &p.reply);
-            own.extend(
-                self.comments
-                    .iter()
-                    .skip(1)
-                    .filter(|m| self.carries(m, &marker))
-                    .filter_map(|m| m.get("id").and_then(Value::as_u64)),
-            );
+        if let Claimed::Reply(m) = self.claimed(Some(record)) {
+            own.extend(m.get("id").and_then(Value::as_u64));
         }
         own
     }
@@ -887,6 +990,52 @@ impl Conversation {
             receipt: None,
         }
     }
+}
+
+/// Join each comment `owner` names to its thread (or the thread that thread's own starter
+/// joins); the other comments of a conversation an owned reply opened follow that reply.
+fn regroup(groups: Vec<Conversation>, owner: &BTreeMap<u64, u64>) -> Vec<Conversation> {
+    if owner.is_empty() {
+        return groups;
+    }
+    let id_of = |m: &Value| m.get("id").and_then(Value::as_u64);
+    let target = |id: u64| {
+        let mut to = owner[&id];
+        for _ in 0..owner.len() {
+            match owner.get(&to) {
+                Some(&up) if up != to => to = up,
+                _ => break,
+            }
+        }
+        to
+    };
+    let mut joining: BTreeMap<u64, Vec<Value>> = BTreeMap::new();
+    let mut kept = Vec::with_capacity(groups.len());
+    for mut h in groups {
+        let follow = owner.contains_key(&h.id).then(|| target(h.id));
+        let mut stay = Vec::new();
+        for m in std::mem::take(&mut h.comments) {
+            match id_of(&m)
+                .filter(|id| owner.contains_key(id))
+                .map(target)
+                .or(follow)
+            {
+                Some(to) => joining.entry(to).or_default().push(m),
+                None => stay.push(m),
+            }
+        }
+        if follow.is_none() {
+            h.comments = stay;
+            kept.push(h);
+        }
+    }
+    for c in &mut kept {
+        if let Some(mut more) = joining.remove(&c.id) {
+            c.comments.append(&mut more);
+            c.comments.sort_by_key(|m| id_of(m));
+        }
+    }
+    kept
 }
 
 /// Forgejo provider over a [`Transport`] (real HTTP or scripted).
@@ -1597,7 +1746,16 @@ impl<'a> ForgejoForge<'a> {
             if comments.len() as u64 != count {
                 return Err(resp(what, "review comments differ from comments_count"));
             }
-            for c in comments {
+            // The commit the enclosing review was made on (hgl-ai#1017): a comment's own
+            // `commit_id` is the line's blame, not the head the reply was posted at.
+            let commit = sha_at(review, "/commit_id").map(str::to_ascii_lowercase);
+            for mut c in comments {
+                if let Some(o) = c.as_object_mut() {
+                    o.insert(
+                        REVIEW_COMMIT.into(),
+                        commit.clone().map_or(Value::Null, Value::from),
+                    );
+                }
                 let cid = c
                     .get("id")
                     .and_then(Value::as_u64)
@@ -2142,12 +2300,11 @@ impl<'a> ForgejoForge<'a> {
     ///
     /// Forgejo's API names no comment a reply (a review comment has no parent link), and it
     /// may keep this provider's reply at another line than its starter's (hgl-ai#1017: reply
-    /// 81466 at line 1139 for starter 77938 at 1307). The thread's record is the link: a
-    /// comment it lists among its replies, or one this provider's login made carrying its
-    /// pending claim's marker (a secret only the record knows), is that thread's, on the same
-    /// file. A reply that opened a conversation at its own line brings the comments that
-    /// followed it there. Each reply goes to the thread whose record owns it, whatever
-    /// conversation it was kept in. Without the login, no marked comment joins a thread.
+    /// 81466 at line 1139 for starter 77938 at 1307). The thread's record is the link, on
+    /// the same file: a comment it lists among its replies, or its pending claim's reply
+    /// once verified ([`Conversation::claimed`]). A reply that opened a conversation at its
+    /// own line brings the comments that followed it there. A comment with a record of its
+    /// own (a thread's starter) keeps its conversation when it comes to share a line.
     async fn conversations(&self, repo: &str, number: u64) -> Result<Vec<Conversation>> {
         let mut groups = self.line_conversations(repo, number).await?;
         let marked = groups
@@ -2165,78 +2322,103 @@ impl<'a> ForgejoForge<'a> {
             return Ok(groups);
         };
         let id_of = |m: &Value| m.get("id").and_then(Value::as_u64);
-        // A reply's ID -> the thread whose record owns it.
-        let mut owner: BTreeMap<u64, u64> = BTreeMap::new();
-        for g in &groups {
-            // Only a later comment at another line of the same file can be one to join.
-            let later: Vec<(u64, &Value)> = groups
+        let mut records: BTreeMap<u64, Option<findings::FindingRecord>> = BTreeMap::new();
+        // A later comment at a line with a record of its own was a thread's starter: it and
+        // the comments after it keep a conversation of their own.
+        let mut split = Vec::with_capacity(groups.len());
+        for mut g in groups {
+            let mut rest = std::mem::take(&mut g.comments).into_iter();
+            let mut cur = g.start(rest.next().expect("a conversation has a comment"));
+            for m in rest {
+                let starter = match id_of(&m) {
+                    Some(id) if reply_footer(&m).is_none() => {
+                        let key = self.thread_key(repo, number, id);
+                        let record = findings::read(store, &key).await?.map(|(r, _)| r);
+                        let known = record.is_some();
+                        records.insert(id, record);
+                        known
+                    }
+                    _ => false,
+                };
+                if starter {
+                    let next = cur.start(m);
+                    split.push(std::mem::replace(&mut cur, next));
+                } else {
+                    cur.comments.push(m);
+                }
+            }
+            split.push(cur);
+        }
+        // Records of the threads whose file holds a later comment elsewhere.
+        for g in &split {
+            let later = split
                 .iter()
                 .filter(|h| h.id != g.id && h.path == g.path)
                 .flat_map(|h| &h.comments)
-                .filter_map(|m| id_of(m).filter(|id| *id > g.id).map(|id| (id, m)))
-                .collect();
-            if later.is_empty() {
-                continue;
+                .any(|m| id_of(m).is_some_and(|id| id > g.id));
+            if later && !records.contains_key(&g.id) {
+                let key = self.thread_key(repo, number, g.id);
+                let record = findings::read(store, &key).await?.map(|(r, _)| r);
+                records.insert(g.id, record);
             }
-            let key = self.thread_key(repo, number, g.id);
-            let Some((record, _)) = findings::read(store, &key).await? else {
+        }
+        let record_of = |id: u64| records.get(&id).and_then(Option::as_ref);
+        let elsewhere = |all: &[Conversation], g: &Conversation| -> Vec<(u64, Value)> {
+            all.iter()
+                .filter(|h| h.id != g.id && h.path == g.path)
+                .flat_map(|h| &h.comments)
+                .filter_map(|m| id_of(m).filter(|id| *id > g.id).map(|id| (id, m.clone())))
+                .collect()
+        };
+        // First the replies a record lists, then a pending claim's reply verified against
+        // its thread as joined so far.
+        let mut owner: BTreeMap<u64, u64> = BTreeMap::new();
+        for g in &split {
+            let Some(record) = record_of(g.id) else {
                 continue;
             };
-            let pending = record
-                .pending
-                .as_ref()
-                .map(|p| findings::reply_marker(&record, &p.head, &p.reply));
-            for (id, m) in later {
-                if record.replies.contains(&id)
-                    || pending.as_deref().is_some_and(|mark| g.carries(m, mark))
-                {
+            for (id, _) in elsewhere(&split, g) {
+                if record.replies.contains(&id) {
                     owner.entry(id).or_insert(g.id);
                 }
             }
         }
-        if owner.is_empty() {
-            return Ok(groups);
-        }
-        // The thread a reply joins: its owner, or the thread that owner's own starter joins.
-        let target = |id: u64| {
-            let mut to = owner[&id];
-            for _ in 0..owner.len() {
-                match owner.get(&to) {
-                    Some(&up) if up != to => to = up,
-                    _ => break,
-                }
-            }
-            to
-        };
-        // Each owned reply goes to the thread whose record owns it. The other comments of a
-        // conversation a reply opened follow that reply's thread.
-        let mut joining: BTreeMap<u64, Vec<Value>> = BTreeMap::new();
-        let mut kept = Vec::with_capacity(groups.len());
-        for mut h in groups {
-            let follow = owner.contains_key(&h.id).then(|| target(h.id));
-            let mut stay = Vec::new();
-            for m in std::mem::take(&mut h.comments) {
-                match id_of(&m)
-                    .filter(|id| owner.contains_key(id))
-                    .map(target)
-                    .or(follow)
+        let mut convs = regroup(split, &owner);
+        let mut claimed: BTreeMap<u64, u64> = BTreeMap::new();
+        for g in &convs {
+            let Some((record, p)) =
+                record_of(g.id).and_then(|r| r.pending.as_ref().map(|p| (r, p)))
+            else {
+                continue;
+            };
+            let marker = findings::reply_marker(record, &p.head, &p.reply);
+            for (id, m) in elsewhere(&convs, g) {
+                if !record.replies.contains(&id)
+                    && reply_footer(&m).is_some_and(|(_, last)| last == marker)
+                    && g.check(&m, record, p) == Check::Reply
                 {
-                    Some(to) => joining.entry(to).or_default().push(m),
-                    None => stay.push(m),
+                    claimed.entry(id).or_insert(g.id);
                 }
             }
-            if follow.is_none() {
-                h.comments = stay;
-                kept.push(h);
-            }
         }
-        for c in &mut kept {
-            if let Some(mut more) = joining.remove(&c.id) {
-                c.comments.append(&mut more);
-                c.comments.sort_by_key(|m| id_of(m));
-            }
+        if !claimed.is_empty() {
+            convs = regroup(convs, &claimed);
         }
-        Ok(kept)
+        // What a claim sees outside its thread.
+        let footers: Vec<(String, u64, Value)> = convs
+            .iter()
+            .flat_map(|c| c.comments.iter().map(move |m| (c.path.clone(), c.id, m)))
+            .filter(|(_, _, m)| reply_footer(m).is_some())
+            .map(|(p, id, m)| (p, id, m.clone()))
+            .collect();
+        for c in &mut convs {
+            c.elsewhere = footers
+                .iter()
+                .filter(|(p, id, _)| *p == c.path && *id != c.id)
+                .map(|(_, _, m)| m.clone())
+                .collect();
+        }
+        Ok(convs)
     }
 
     /// The code comments grouped by file and signed line, each keyed by its first comment.
@@ -2273,6 +2455,7 @@ impl<'a> ForgejoForge<'a> {
                 comments,
                 writer: None,
                 writer_unread: false,
+                elsewhere: Vec::new(),
             });
         }
         Ok(out)

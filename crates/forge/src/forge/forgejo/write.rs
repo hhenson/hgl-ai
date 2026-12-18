@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 
 use super::findings::{self, Coverage, Disposition, Read, Resolved};
 use super::{
-    Conversation, DRAFT_PREFIX, ForgejoForge, MAX_JSON, check_sha, parse_review, resp, sha_at,
-    str_at,
+    Claimed, Conversation, DRAFT_PREFIX, ForgejoForge, MAX_JSON, check_sha, parse_review, resp,
+    sha_at, str_at,
 };
 use crate::forge::Fence;
 use crate::forge::http::{Method, Reply, Request};
@@ -299,13 +299,18 @@ impl ForgejoForge<'_> {
                 }
                 // Retire an abandoned claim by CAS. Preserve its reply if
                 // it was posted but its acknowledgement was lost. Without the
-                // login that reply cannot be found, so the claim is kept.
+                // login, or with an unverifiable reply, the claim is kept.
                 if conversation.writer_unread {
                     return Err(login_unreadable());
                 }
-                let marker = findings::reply_marker(&record, &p.head, &p.reply);
-                if let Some(made) = unsettled_reply(conversation, &marker, &record) {
-                    record.add_reply(made["id"].as_u64().expect("validated comment id"));
+                match conversation.claimed(Some(&record)) {
+                    Claimed::Reply(made) => {
+                        record.add_reply(made["id"].as_u64().expect("validated comment id"));
+                    }
+                    Claimed::Unverified => {
+                        return Err(Error::FindingChanged("pending reply claim"));
+                    }
+                    Claimed::None => {}
                 }
             }
             record.pending = None;
@@ -541,34 +546,16 @@ fn login_unreadable() -> Error {
     )
 }
 
-/// A marker alone cannot vouch for a disposition whose text was edited. Only this
-/// provider's login makes its reply; one the record settled is its own without the login.
+/// A marker alone cannot vouch for a disposition whose text was edited. Only one of this
+/// provider's own replies (settled, or its pending claim's verified reply) is this reply.
 fn exact_reply<'a>(
     c: &'a Conversation,
     text: &str,
     record: &findings::FindingRecord,
 ) -> Option<&'a Value> {
+    let own = c.own_replies(Some(record));
     c.comments.iter().skip(1).find(|m| {
-        m["body"].as_str() == Some(text)
-            && (c.by_writer(m)
-                || m["id"]
-                    .as_u64()
-                    .is_some_and(|id| record.replies.contains(&id)))
-    })
-}
-
-/// A previously settled reply can still carry this marker after an edit.
-/// It cannot account for the current claim's POST.
-fn unsettled_reply<'a>(
-    c: &'a Conversation,
-    marker: &str,
-    record: &findings::FindingRecord,
-) -> Option<&'a Value> {
-    c.comments.iter().skip(1).find(|m| {
-        c.carries(m, marker)
-            && m["id"]
-                .as_u64()
-                .is_some_and(|id| !record.replies.contains(&id))
+        m["body"].as_str() == Some(text) && m["id"].as_u64().is_some_and(|id| own.contains(&id))
     })
 }
 
@@ -954,9 +941,21 @@ impl ForgeWrite for ForgejoForge<'_> {
         // before its post, whatever head it was made at); otherwise live, and never taken
         // over: this attempt writes nothing.
         if let Some(p) = record.pending.clone() {
-            let theirs = findings::reply_marker(&record, &p.head, &p.reply);
             let age = self.now().saturating_sub(p.at);
-            let on_thread = unsettled_reply(&c, &theirs, &record);
+            // Judged on the thread as it is now, not the snapshot taken before the record:
+            // a claim made and posted since then must be found, never retired.
+            let (fresh, _) = self
+                .conversation(repo, number, thread)
+                .await?
+                .ok_or(Error::FindingChanged("pending reply claim"))?;
+            if fresh.writer_unread {
+                return Err(login_unreadable());
+            }
+            let on_thread = match fresh.claimed(Some(&record)) {
+                Claimed::Reply(made) => Some(made),
+                Claimed::Unverified => return Err(Error::FindingChanged("pending reply claim")),
+                Claimed::None => None,
+            };
             if on_thread.is_none() && age <= findings::CLAIM_TTL {
                 return Err(Error::FindingChanged("pending reply claim"));
             }
@@ -974,7 +973,9 @@ impl ForgeWrite for ForgejoForge<'_> {
                 "reply history is full; nothing written",
             ));
         }
-        // Claim the reply at the revision read: one owner, this attempt, for its time to live.
+        // Claim the reply at the revision read: one owner, this attempt, for its time to live,
+        // posted as this provider's login (only its comment can be the claim's reply).
+        let login = self.read_account().await?;
         let owner = findings::nonce();
         let at = self.now();
         record.pending = Some(findings::Pending {
@@ -982,6 +983,7 @@ impl ForgeWrite for ForgejoForge<'_> {
             head: expected_head.clone(),
             reply: digest.clone(),
             at,
+            login: Some(login),
         });
         revision = findings::replace(store, &key, &record, revision)
             .await?
@@ -1010,6 +1012,14 @@ impl ForgeWrite for ForgejoForge<'_> {
         }
         if let Some(made) = exact_reply(&c, &text, &record) {
             return posted(&c, made).await.map_err(Error::after_thread_reply);
+        }
+        // Fresh identity status: without the login, or with a comment carrying this claim's
+        // marker that is not verified as its reply, nothing is posted and the claim is kept.
+        if c.writer_unread {
+            return Err(login_unreadable());
+        }
+        if matches!(c.claimed(Some(&record)), Claimed::Unverified) {
+            return Err(Error::FindingChanged("pending reply claim"));
         }
         if let Err(e) = fence.check("replying on the review thread").await {
             // Nothing was posted: the claim is released.
@@ -1047,9 +1057,24 @@ impl ForgeWrite for ForgejoForge<'_> {
             .await
             .map_err(Error::after_thread_reply)?
             .ok_or_else(|| resp("thread reply", "the thread is gone").after_thread_reply())?;
-        let made = unsettled_reply(&c, &marker, &record).ok_or_else(|| {
-            resp("thread reply", "the reply is not on the thread").after_thread_reply()
-        })?;
+        let made = match c.claimed(Some(&record)) {
+            Claimed::Reply(made) => made,
+            // Our marker on another text: the reply was changed after the POST.
+            Claimed::None
+                if c.comments.iter().chain(&c.elsewhere).any(|m| {
+                    m["body"]
+                        .as_str()
+                        .is_some_and(|b| b.ends_with(&format!("\n\n{marker}")))
+                }) =>
+            {
+                return Err(Error::FindingChanged("disposition check").after_thread_reply());
+            }
+            _ => {
+                return Err(
+                    resp("thread reply", "the reply is not on the thread").after_thread_reply()
+                );
+            }
+        };
         if made["body"].as_str() != Some(&text) {
             return Err(Error::FindingChanged("disposition check").after_thread_reply());
         }
