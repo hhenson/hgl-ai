@@ -385,7 +385,9 @@ fn exclusion(c: &Case) -> Option<&'static str> {
         ("hgl-ai-build", _)
             if c.target == "lib:hgl_ai_build"
                 && c.name
-                    == "exec::local::ccache::tests::cross_job_objects_follow_compiler_inputs" =>
+                    == "exec::local::ccache::tests::cross_job_objects_follow_compiler_inputs"
+                || c.target == "test:jobs"
+                    && c.name == "a_pinned_build_cannot_seed_the_next_active_build" =>
         {
             Some("pinned platform archive in HGL_AI_TEST_CCACHE_ARCHIVE and a C++ compiler")
         }
