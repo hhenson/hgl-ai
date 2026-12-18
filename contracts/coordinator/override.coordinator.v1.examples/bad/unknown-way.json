@@ -11,10 +11,10 @@
   "body": {
     "way": "skip-task",
     "item": {
-      "task": {
-        "repo": "hgl-ai",
-        "issue": 2385
-      },
+      "repo": "hgl-ai",
+      "issue": 2385
+    },
+    "value": {
       "step": "assign",
       "to": "impl-2",
       "over": "impl-1"

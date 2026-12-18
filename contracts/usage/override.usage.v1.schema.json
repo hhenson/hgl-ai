@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "override.usage: the body of req.usage.override for the way on usage's card. skip and unskip are every service's, in common's override.v1.",
   "properties": {
@@ -8,6 +9,7 @@
     },
     "item": {
       "type": "object",
+      "description": "The account: its runtime, and its fingerprint as common's item id.",
       "properties": {
         "runtime": {
           "type": "string",
@@ -19,11 +21,32 @@
           ],
           "description": "v2's Runtime."
         },
-        "account": {
+        "id": {
           "type": "string",
           "pattern": "^[0-9a-f]{12}$",
-          "description": "v2's 12-hex fingerprint of the runtime's account id."
-        },
+          "description": "v2's 12-hex fingerprint of the runtime's account id (common's item id)."
+        }
+      },
+      "required": [
+        "runtime",
+        "id"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The operator's reason (common's override.v1)."
+    },
+    "thread": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "The thread of the owner's direction, where there is one (common's override.v1)."
+    },
+    "value": {
+      "type": "object",
+      "description": "The rewrite's new value (common's override.v1 value): what is left and the reset time, marked as the operator's.",
+      "properties": {
         "buckets": {
           "type": "array",
           "items": {
@@ -36,8 +59,7 @@
               },
               "window": {
                 "type": "string",
-                "pattern": "^([0-9]+[hm]|week)$",
-                "description": "v2's window: 5h, week, or <minutes>m."
+                "description": "v2's window name, unchecked: 5h, week or <minutes>m from the vendors that have them, month (crates/usage/src/kimi.rs) and the free names that agy_window makes of a vendor's label (crates/usage/src/parse.rs)."
               },
               "used_pct": {
                 "type": "number",
@@ -61,26 +83,14 @@
         }
       },
       "required": [
-        "runtime",
-        "account",
         "buckets"
       ]
-    },
-    "reason": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 512,
-      "description": "A reason: one line."
-    },
-    "thread": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,64}$",
-      "description": "The thread of an owner's ruling."
     }
   },
   "required": [
-    "way",
     "item",
-    "reason"
+    "reason",
+    "value",
+    "way"
   ]
 }

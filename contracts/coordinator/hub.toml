@@ -1,13 +1,11 @@
-# The coordinator's rights on the hub (contracts/README.md, "Rights follow the names").
-# It publishes evt.coordinator.> and writes doc.coordinator.>.
+# The coordinator's rights on the hub (contracts/README.md, "Rights follow the names"),
+# read as file.hub.v1. It publishes evt.coordinator.> and writes doc.coordinator.>.
+# contracts/common/hub.toml names the senders of req.coordinator.health and .override.
 unit = "coordinator"
 identity = "coordinator"
 
-# Exception: its notes to seats (assign, review, signoff, sendback, landed, closed, pin, debug, write-tests).
-notes = true
-
-[requests."req.coordinator.override"]
-senders = ["operator"]
-
-[requests."req.coordinator.health"]
-senders = ["deploy", "operator"]
+# Exception: its notes to seats (assign, review, signoff, sendback, landed,
+# closed, pin, debug, write-tests).
+[[access]]
+target = { kind = "subjects", subject = "note.>" }
+access = "w"

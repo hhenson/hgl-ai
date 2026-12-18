@@ -11,10 +11,8 @@
   "body": {
     "way": "unblock",
     "item": {
-      "task": {
-        "repo": "hgl-ai",
-        "issue": 2391
-      }
+      "repo": "hgl-ai",
+      "issue": 2391
     },
     "reason": "#2410 was split; #2391 no longer needs it"
   }

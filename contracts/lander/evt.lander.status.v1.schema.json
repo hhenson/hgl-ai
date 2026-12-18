@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "evt.lander.status: where one land ask stands. v2's land check Report (crates/gh/src/land/check.rs), which v2 prints as the JSON output of `land check` and never publishes (kind gate has no publisher).",
   "properties": {

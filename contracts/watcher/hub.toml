@@ -1,10 +1,5 @@
-# The watcher's rights on the hub (contracts/README.md, "Rights follow the names").
-# It publishes evt.watcher.> and writes doc.watcher.>, and nothing else.
+# The watcher's rights on the hub (contracts/README.md, "Rights follow the names"),
+# read as file.hub.v1. It publishes evt.watcher.> and writes doc.watcher.>.
+# contracts/common/hub.toml names the senders of req.watcher.health and .override.
 unit = "watcher"
 identity = "watcher"
-
-[requests."req.watcher.override"]
-senders = ["operator"]
-
-[requests."req.watcher.health"]
-senders = ["deploy", "operator"]

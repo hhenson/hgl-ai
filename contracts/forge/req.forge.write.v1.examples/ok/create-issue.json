@@ -11,6 +11,7 @@
   "body": {
     "op": "create_issue",
     "key": "release:gh-issue-311",
+    "first_attempt": "2026-12-18T17:00:00Z",
     "repo": "hgl-ai",
     "title": "From GitHub: install fails on a fresh host",
     "body": "Opened on GitHub as #311.",

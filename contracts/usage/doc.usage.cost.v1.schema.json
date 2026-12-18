@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "doc.usage.cost.<repo>.<pr>: what a change cost. v2 has only the inputs (TurnRecord, ProviderTurnUsage); nothing sums by pull request.",
   "properties": {
@@ -38,7 +39,7 @@
         "type": "object",
         "description": "One turn's cost: v2's TurnRecord (crates/proto/src/turns.rs) with v2's ProviderTurnUsage tokens.",
         "properties": {
-          "turn": {
+          "id": {
             "type": "string",
             "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
             "description": "v2's TurnRecord id."
@@ -124,7 +125,7 @@
           }
         },
         "required": [
-          "turn",
+          "id",
           "seat",
           "outcome"
         ]

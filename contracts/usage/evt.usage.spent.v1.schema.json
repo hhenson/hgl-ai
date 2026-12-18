@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "evt.usage.spent: v2's QuotaRefusal (crates/proto/src/usage.rs), which v2 publishes as kind allowance-spent (Event::for_refusal). v2's ending {kind: allowance-spent} is left out: the kind says it.",
   "properties": {

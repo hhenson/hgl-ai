@@ -11,7 +11,7 @@
   "body": {
     "way": "put",
     "item": {
-      "key": "doc.state.pr.hgl-ai.2410"
+      "id": "doc.state.pr.hgl-ai.2410"
     },
     "reason": "the picture missed a receipt",
     "thread": "q-7a1b2c3d"

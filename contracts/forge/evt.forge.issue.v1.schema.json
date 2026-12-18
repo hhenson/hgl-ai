@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "evt.forge.issue: v2's ForgeFact issue variants (crates/proto/src/events/forge.rs), internally tagged by `kind`. The envelope's about carries v2's Event repo, pr and commit: repo always; no pr.",
   "oneOf": [
     {

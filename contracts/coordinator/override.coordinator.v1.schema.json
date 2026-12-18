@@ -1,5 +1,6 @@
 {
-  "description": "override.coordinator: the body of req.coordinator.override for the ways on the coordinator's card. v2 has no operator step: a decision is replaced only by a later one (supersedes), and nothing clears a Block by hand. skip and unskip are every service's, in common's override.v1.",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.coordinator: the body of req.coordinator.override for the ways on the coordinator's card. v2 has no operator step: a decision is replaced only by a later one (supersedes), and nothing clears a Block by hand. skip and unskip are every service's, in common's override.v1. The item and the value are named as common's override.v1 names them: the task is the item, by the envelope's repo and issue, and what a step takes is the value.",
   "oneOf": [
     {
       "type": "object",
@@ -10,27 +11,44 @@
         },
         "item": {
           "type": "object",
+          "description": "The task, by the envelope's names (about.repo, about.issue).",
           "properties": {
-            "task": {
-              "type": "object",
-              "description": "A task: its repository and issue.",
-              "properties": {
-                "repo": {
-                  "type": "string",
-                  "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-                  "description": "A repository name: v2's check_repo."
-                },
-                "issue": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "description": "An issue or pull request number."
-                }
-              },
-              "required": [
-                "repo",
-                "issue"
-              ]
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
             },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The task's issue."
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The head the step is for, where it acts on a change, as the operator read it."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The operator's reason (common's override.v1)."
+        },
+        "thread": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The thread of the owner's direction, where there is one (common's override.v1)."
+        },
+        "value": {
+          "type": "object",
+          "description": "What the step takes: the step, and the seat it goes to.",
+          "properties": {
             "step": {
               "type": "string",
               "enum": [
@@ -64,11 +82,6 @@
               "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
               "description": "The seat the step goes to (RoutingEvent's to)."
             },
-            "head": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{40}$",
-              "description": "The head the step is for, where it acts on a change."
-            },
             "over": {
               "type": "string",
               "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
@@ -76,26 +89,15 @@
             }
           },
           "required": [
-            "task",
             "step",
             "to"
           ]
-        },
-        "reason": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 512,
-          "description": "A reason: one line."
-        },
-        "thread": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{1,64}$",
-          "description": "The thread of an owner's ruling."
         }
       },
       "required": [
         "way",
         "item",
+        "value",
         "reason"
       ]
     },
@@ -108,26 +110,17 @@
         },
         "item": {
           "type": "object",
+          "description": "The task, by the envelope's names (about.repo, about.issue).",
           "properties": {
-            "task": {
-              "type": "object",
-              "description": "A task: its repository and issue.",
-              "properties": {
-                "repo": {
-                  "type": "string",
-                  "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-                  "description": "A repository name: v2's check_repo."
-                },
-                "issue": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "description": "An issue or pull request number."
-                }
-              },
-              "required": [
-                "repo",
-                "issue"
-              ]
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The task's issue."
             },
             "at": {
               "type": "integer",
@@ -136,20 +129,21 @@
             }
           },
           "required": [
-            "task",
+            "repo",
+            "issue",
             "at"
           ]
         },
         "reason": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 512,
-          "description": "A reason: one line."
+          "description": "The operator's reason (common's override.v1)."
         },
         "thread": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{1,64}$",
-          "description": "The thread of an owner's ruling."
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The thread of the owner's direction, where there is one (common's override.v1)."
         }
       },
       "required": [

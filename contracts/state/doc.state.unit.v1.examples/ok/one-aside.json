@@ -4,20 +4,61 @@
     {
       "request": "ov-20261218-010",
       "way": "skip",
-      "item": "merged-5bd2d98148f97c5a4ad2db72",
+      "item": {
+        "id": "merged-5bd2d98148f97c5a4ad2db72"
+      },
       "outcome": "done",
       "by": "operator",
       "reason": "the forge refuses the comment",
-      "place": 88500,
+      "place": {
+        "stream": "EVT",
+        "seq": 88500
+      },
       "time": "20261218T210000Z"
     }
   ],
   "aside": [
     {
-      "message": "merged-5bd2d98148f97c5a4ad2db72",
-      "kind": "evt.lander.landed",
-      "place": 87001,
-      "since": 88500
+      "message": {
+        "env": {
+          "id": "merged-5bd2d98148f97c5a4ad2db72",
+          "kind": "evt.lander.landed",
+          "v": 1,
+          "time": "20261205T041100Z",
+          "sender": "lander",
+          "about": {
+            "repo": "hgl-ai",
+            "issue": 1007,
+            "pr": 365,
+            "head": "f53393f1a64070639cdb34a8ad9ef0a752ce3101"
+          }
+        },
+        "body": {
+          "merge": {
+            "merge_commit": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            "resulting_main": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+          },
+          "units": [
+            {
+              "unit": "contracts",
+              "platforms": [
+                "linux",
+                "macos"
+              ]
+            }
+          ],
+          "mark": "rules"
+        }
+      },
+      "place": {
+        "stream": "EVT",
+        "seq": 87001
+      },
+      "since": {
+        "stream": "EVT",
+        "seq": 88500
+      },
+      "skip": "ov-20261218-010"
     }
   ],
   "folded": {

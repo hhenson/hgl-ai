@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "doc.state.host.<host>: one host, folded from events. v2's HostRecord (crates/proto/src/records.rs), which the bridge's heartbeat writes. memcap_gb, work_root_free_gb, updated_at and seats, required in v2, are optional here until a heartbeat is folded.",
   "properties": {

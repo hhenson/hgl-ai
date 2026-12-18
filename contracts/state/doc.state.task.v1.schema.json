@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "doc.state.task.<repo>.<n>: one task. v2 keeps every task in one text table, state key tasks (crates/gh/src/tasks.rs NotesIndex, render); this is one row of it, with its trees, folded from events.",
   "properties": {
@@ -146,7 +147,7 @@
             "type": "boolean",
             "description": "v2's implement|review column."
           },
-          "created": {
+          "created_at": {
             "type": "string",
             "pattern": "^[0-9]{8}T[0-9]{6}Z$",
             "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
@@ -211,7 +212,7 @@
           "host",
           "seat",
           "review",
-          "created"
+          "created_at"
         ]
       },
       "description": "v2's tree rows for the task."

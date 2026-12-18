@@ -1,10 +1,5 @@
-# The state unit's rights on the hub (contracts/README.md, "Rights follow the names").
-# It publishes evt.state.> and writes doc.state.>, and nothing else. It reads every event.
+# The state unit's rights on the hub (contracts/README.md, "Rights follow the names"),
+# read as file.hub.v1. It publishes evt.state.> and writes doc.state.>.
+# contracts/common/hub.toml names the senders of req.state.health and .override.
 unit = "state"
 identity = "state"
-
-[requests."req.state.override"]
-senders = ["operator"]
-
-[requests."req.state.health"]
-senders = ["deploy", "operator"]

@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "doc.state.pr.<repo>.<n>: one pull request. v2 keeps them in one text table, state key prs (crates/gh/src/table.rs Row and PrDetail); this is one row of it, folded from events.",
   "properties": {

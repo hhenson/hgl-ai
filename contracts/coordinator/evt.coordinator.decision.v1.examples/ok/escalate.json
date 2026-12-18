@@ -11,16 +11,9 @@
     }
   },
   "body": {
-    "id": "route-6e2d1b0f6e2d1b0f6e2d1b0f6e2d1b0f6e2d1b0f6e2d1b0f6e2d1b0f6e2d1b0f",
-    "at": "20261218T170000Z",
-    "task": {
-      "repo": "hgl-ai",
-      "issue": 2385
-    },
     "trigger": 88001,
     "candidates": [],
     "state": "applied",
-    "by": "coordinator",
     "to": null,
     "rule": "ready-at-capacity",
     "action": "escalate",

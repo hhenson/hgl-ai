@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "evt.scheduler.tick: v2's TickEvent (crates/proto/src/events.rs), unchanged. The scheduler does none of the work.",
   "properties": {

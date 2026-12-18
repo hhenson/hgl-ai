@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "cmd.coordinator.why: `hgl-ai coordinator why TASK`, read by the operator before an override. v2 has two commands: `route list` and `sequence status`; neither gives a revision. It takes no request file. An example is one run.",
   "properties": {

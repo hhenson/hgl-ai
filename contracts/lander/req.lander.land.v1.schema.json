@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "req.lander.land: v2's Land ask line, `Land: REPO#PR head SHA` (parse_land_ask_line, crates/proto/src/note.rs), with its citations. The reply says the ask is queued, or refuses it with the reason.",
   "properties": {

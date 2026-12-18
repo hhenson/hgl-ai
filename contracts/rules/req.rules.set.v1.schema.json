@@ -1,11 +1,12 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "req.rules.set: one change to doc.rules. v2 has a direct write for each key (caps_set, caps_unset and hold set/clear in crates/bus/src/caps.rs and crates/hgl-ai/src/cmd/hold.rs; state put/del). The reply carries v2's CapsWrite: changed at revision N, unchanged at N, or stale {expected, current}; or the refusal with its reason.",
+  "description": "req.rules.set: one change to doc.rules. v2 has a direct write for each key (caps_set, caps_unset and hold set/clear in crates/bus/src/caps.rs and crates/hgl-ai/src/cmd/hold.rs; state put/del). The reply carries v2's CapsWrite: changed at revision N, unchanged at N, or stale {expected, current}; or the refusal with its reason. It names exactly one of `key` (with `value`) and `revert`.",
   "properties": {
     "key": {
       "type": "string",
-      "pattern": "^[a-z][a-z_]{0,31}(\\.[A-Za-z0-9][A-Za-z0-9_.=-]{0,99})?$",
-      "description": "A key of doc.rules: a section (`fleet`), or for a map section a section and one key of it (`caps.impl-1.implementor`, `fleet.open_prs` is not a key: `fleet` is not a map), or `dispatch_hold.<id>` for one hold."
+      "pattern": "^[a-z][a-z_]{0,31}(\\.[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99})?$",
+      "description": "A key of doc.rules: a section (`fleet`), or for a map section a section and one key of it (`caps.impl-1.implementor`, `fleet.open_prs` is not a key: `fleet` is not a map), or `dispatch_hold.<id>` for one hold. The map key's part is v2's check_repo (crates/proto/src/build.rs), with `=` for a schedule's name (v2's timer names)."
     },
     "value": {
       "description": "The new value, checked against doc.rules before it is written: for a section, the section; for a key of a map section, its value; for a hold, the Hold, whose id must be the document's next (rules then raises next). null removes it (v2's state del, caps_unset, hold clear)."
@@ -41,5 +42,17 @@
   "required": [
     "reason",
     "by"
+  ],
+  "oneOf": [
+    {
+      "required": [
+        "key"
+      ]
+    },
+    {
+      "required": [
+        "revert"
+      ]
+    }
   ]
 }

@@ -6,7 +6,7 @@
   },
   "turns": [
     {
-      "turn": "20261218T163400Z-impl-1-115922",
+      "id": "20261218T163400Z-impl-1-115922",
       "seat": "impl-1",
       "role": "implementor",
       "runtime": "claude",
@@ -22,7 +22,7 @@
       "output_tokens": 95000
     },
     {
-      "turn": "20261218T190000Z-rev-1-116200",
+      "id": "20261218T190000Z-rev-1-116200",
       "seat": "rev-1",
       "role": "reviewer",
       "outcome": "clean",

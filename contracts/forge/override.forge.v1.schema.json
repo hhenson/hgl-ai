@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "override.forge: the body of req.forge.override for the way on the forge adaptor's card. skip and unskip are every service's, in common's override.v1. The command group is `hgl-ai forge`.",
   "properties": {
@@ -28,13 +29,13 @@
     "reason": {
       "type": "string",
       "minLength": 1,
-      "maxLength": 512,
-      "description": "A reason: one line."
+      "description": "The operator's reason (common's override.v1)."
     },
     "thread": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,64}$",
-      "description": "The thread of an owner's ruling."
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "The thread of the owner's direction, where there is one (common's override.v1)."
     }
   },
   "required": [

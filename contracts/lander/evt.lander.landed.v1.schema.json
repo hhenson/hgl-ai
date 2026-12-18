@@ -1,10 +1,11 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "evt.lander.landed: v2's merged event, EventMerge with MergeFact (crates/proto/src/events.rs). v2's Event repo, pr, commit (the head that landed) and task are the envelope's about. The id is v2's: merged- and SHA-256 of repo, pr and merge commit.",
   "properties": {
     "merge": {
       "type": "object",
-      "description": "v2's EventMerge; both are nonzero commits.",
+      "description": "v2's EventMerge; both are nonzero commits. Required: v2's Option is for events stored before the field existed, and v3's hub holds none.",
       "properties": {
         "merge_commit": {
           "type": "string",

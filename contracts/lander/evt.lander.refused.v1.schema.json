@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "evt.lander.refused: a land ask the rules refuse. v2's gate Outcome (crates/gh/src/gate.rs), which v2 returns and prints as its line; GateFailure names the prerequisite. merge_commit, landed, approved, waiting_after_merge and waiting_for_verdict are left out: they describe a merge, not a refusal. The envelope's about names the repository, pull request and head.",
   "properties": {

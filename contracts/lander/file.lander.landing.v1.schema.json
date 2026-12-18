@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "file.lander.landing: the root-owned landing settings (v2's /etc/hgl-ai/landing.toml), read as JSON. The lander and the coordinator read it; only the owner writes it.",
   "properties": {
@@ -207,7 +208,8 @@
           "type": "array",
           "items": {
             "type": "string",
-            "pattern": "^[a-z][a-z0-9.-]{0,62}$"
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+            "description": "A hub identity, as v2's check_publisher (crates/proto/src/events.rs) has it."
           },
           "description": "Who may override: the hub identities the lander obeys req.lander.override from."
         }

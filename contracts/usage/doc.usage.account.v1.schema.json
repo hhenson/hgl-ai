@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "doc.usage.account.<id>: v2's UsageRecord (crates/proto/src/usage.rs), key HGL_USAGE/<runtime>.<account>; the id is that key.",
   "properties": {
@@ -64,8 +65,7 @@
           },
           "window": {
             "type": "string",
-            "pattern": "^([0-9]+[hm]|week)$",
-            "description": "v2's window: 5h, week, or <minutes>m."
+            "description": "v2's window name, unchecked: 5h, week or <minutes>m from the vendors that have them, month (crates/usage/src/kimi.rs) and the free names that agy_window makes of a vendor's label (crates/usage/src/parse.rs)."
           },
           "used_pct": {
             "type": "number",
@@ -99,8 +99,7 @@
           },
           "window": {
             "type": "string",
-            "pattern": "^([0-9]+[hm]|week)$",
-            "description": "v2's window: 5h, week, or <minutes>m."
+            "description": "v2's window name, unchecked: 5h, week or <minutes>m from the vendors that have them, month (crates/usage/src/kimi.rs) and the free names that agy_window makes of a vendor's label (crates/usage/src/parse.rs)."
           },
           "observed_at": {
             "type": "string",
@@ -150,8 +149,7 @@
           },
           "window": {
             "type": "string",
-            "pattern": "^([0-9]+[hm]|week)$",
-            "description": "v2's window: 5h, week, or <minutes>m."
+            "description": "v2's window name, unchecked: 5h, week or <minutes>m from the vendors that have them, month (crates/usage/src/kimi.rs) and the free names that agy_window makes of a vendor's label (crates/usage/src/parse.rs)."
           },
           "spent_at": {
             "type": "string",

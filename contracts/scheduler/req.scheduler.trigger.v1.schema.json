@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "req.scheduler.trigger: v2's TriggerRequest (crates/proto/src/timer/wire.rs). v2's id is env.id and at is env.time; env.until is time plus TRIGGER_MAX_AGE (300 s), and a later request is refused as late. The reply is reply.v1: accepted, or refused (no such schedule; late). The manual tick (evt.scheduler.tick, manual true) is the event.",
   "properties": {

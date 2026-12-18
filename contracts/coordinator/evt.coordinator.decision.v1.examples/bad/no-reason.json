@@ -13,19 +13,11 @@
     }
   },
   "body": {
-    "id": "route-5d1c0a9e5d1c0a9e5d1c0a9e5d1c0a9e5d1c0a9e5d1c0a9e5d1c0a9e5d1c0a9e",
-    "at": "20261218T170000Z",
-    "task": {
-      "repo": "hgl-ai",
-      "issue": 2385
-    },
     "trigger": 88001,
     "candidates": [],
     "state": "applied",
-    "by": "coordinator",
     "to": "rev-1",
     "rule": "ready-review",
-    "action": "review",
-    "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
+    "action": "review"
   }
 }

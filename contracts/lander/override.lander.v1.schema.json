@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "override.lander: the body of req.lander.override for the ways on the lander's card. v2 has only the owner's own register, request and withdraw (crates/gh/src/land/owner.rs Target, Action). The lander obeys it only from a sender the landing settings name. skip and unskip are every service's, in common's override.v1.",
   "oneOf": [
     {
@@ -37,13 +38,13 @@
         "reason": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 512,
-          "description": "A reason: one line."
+          "description": "The operator's reason (common's override.v1)."
         },
         "thread": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{1,64}$",
-          "description": "The thread of an owner's ruling."
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The thread of the owner's direction, where there is one (common's override.v1)."
         }
       },
       "required": [
@@ -93,13 +94,13 @@
         "reason": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 512,
-          "description": "A reason: one line."
+          "description": "The operator's reason (common's override.v1)."
         },
         "thread": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{1,64}$",
-          "description": "The thread of an owner's ruling."
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The thread of the owner's direction, where there is one (common's override.v1)."
         }
       },
       "required": [

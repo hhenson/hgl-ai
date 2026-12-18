@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "doc.lander.queue.<repo>: the lander's queue. v2 has no document: the queue is folded from the notes stream (crates/gh/src/land/queue.rs fold, PendingLandAsk). stream, seq and body are left out: a v3 ask is a request, named by its id, with no note body. age_seconds and overdue are the command's, worked out when it is read.",
   "properties": {

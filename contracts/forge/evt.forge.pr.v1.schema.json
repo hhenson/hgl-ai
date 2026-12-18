@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "evt.forge.pr: v2's ForgeFact pull-request variants, internally tagged by `kind`. The envelope's about carries v2's Event repo, pr and commit: repo always, pr always, and head (v2's commit) where the forge gives one. pull-request-synchronized is the push that moves the head (v2's push to any other ref has no contract). Two variants are added for the card: pull-request-merged (v2's MergeFact, which v2 publishes as `merged`), and pull-request-labelled (the risk tier).",
   "oneOf": [
     {
@@ -7,6 +8,25 @@
       "properties": {
         "kind": {
           "const": "pull-request-opened"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Added (the designer's answer on hgl-ai#2409): the paths that the change touches against its base, v2's FileList.files (crates/forge/src/forge/types.rs), which the coordinator raises the tier by."
+        },
+        "whole": {
+          "type": "boolean",
+          "description": "Added with `files`: v2's FileList.whole, false where the forge reported the comparison incomplete."
+        },
+        "mergeable": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Added: v2's PullRequest.mergeable (crates/forge/src/forge/github.rs), whether the forge says the change merges; null while the forge has not computed it. Absent where the forge gives none."
         }
       },
       "required": [
@@ -57,6 +77,25 @@
           "type": "integer",
           "minimum": 1,
           "description": "The forge's timeline record of the push."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Added (the designer's answer on hgl-ai#2409): the paths that the change touches against its base, v2's FileList.files (crates/forge/src/forge/types.rs), which the coordinator raises the tier by."
+        },
+        "whole": {
+          "type": "boolean",
+          "description": "Added with `files`: v2's FileList.whole, false where the forge reported the comparison incomplete."
+        },
+        "mergeable": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Added: v2's PullRequest.mergeable (crates/forge/src/forge/github.rs), whether the forge says the change merges; null while the forge has not computed it. Absent where the forge gives none."
         }
       },
       "required": [

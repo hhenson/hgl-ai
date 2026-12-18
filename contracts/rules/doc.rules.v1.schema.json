@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional.",
   "properties": {
@@ -198,8 +199,7 @@
                   },
                   "required": [
                     "scope",
-                    "window",
-                    "stop_at_pct"
+                    "window"
                   ]
                 },
                 "description": "At least one."
@@ -313,8 +313,7 @@
               "runtime",
               "account",
               "seat",
-              "since",
-              "until"
+              "since"
             ]
           }
         }
@@ -565,7 +564,7 @@
     },
     "fleet": {
       "type": "object",
-      "description": "v2's Fleet ([fleet] of the fleet file, crates/config/src/fleet.rs). review_registry and review_coordinator_user are left out: they name a local path and a login.",
+      "description": "v2's Fleet ([fleet] of the fleet file, crates/config/src/fleet.rs).",
       "properties": {
         "nightly_repos": {
           "type": "array",
@@ -730,10 +729,20 @@
         "priority_idle_minutes": {
           "type": "integer",
           "minimum": 1
+        },
+        "review_registry": {
+          "type": "string",
+          "minLength": 1,
+          "description": "v2's Fleet.review_registry, a path: the trusted public view of the hub user registry for separate service accounts, which the forge reads to know who may publish a review (crates/forge/src/review_publishers.rs). Absent: v2's default under its data directory, where the hub has users."
+        },
+        "review_coordinator_user": {
+          "type": "string",
+          "minLength": 1,
+          "description": "v2's Fleet.review_coordinator_user: the registered hub user that may publish as the coordinator (crates/forge/src/review_publishers.rs)."
         }
       }
     },
-    "seats": {
+    "seat": {
       "type": "array",
       "items": {
         "type": "object",
@@ -874,7 +883,7 @@
           "runtime"
         ]
       },
-      "description": "v2's [[seat]] tables: the card's seats (model, account, role)."
+      "description": "v2's [[seat]] tables: the card's seats (model, account, role). v2's field `seats` is `seat` on the wire (#[serde(rename = \"seat\")], crates/config/src/lib.rs)."
     },
     "review_pools": {
       "type": "object",
@@ -1075,19 +1084,269 @@
     },
     "stall_limits": {
       "type": "object",
-      "additionalProperties": {
-        "type": "integer",
-        "minimum": 1
-      },
-      "description": "Seconds, by what the watcher looks for (evt.watcher.stall's kind). v2 holds these as constants in code."
+      "description": "The watcher's and the coordinator's limits, each a named row (the designer's read on hgl-ai#2385). A row that v2's configuration has keeps its name and its value type; a constant in v2's code is a row in the same duration form, its description naming the constant. A duration is v2's parse_duration form (crates/config/src/lib.rs): a number of s, m, h or d, bare seconds. evt.watcher.stall's limit.name is a row's name. The two idle limits of v2's fleet section stay there: fleet.idle_intake_minutes and fleet.priority_idle_minutes.",
+      "properties": {
+        "stale_after": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's [limits] stale_after (crates/config/src/lib.rs, Limits): a task tree unused this long is stale. v2's value: 3d."
+        },
+        "turn_timeout": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's [limits] turn_timeout (Limits): the hard limit of an agent turn. v2's value: 2h."
+        },
+        "disk_alert_every": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's [limits] disk_alert_every (Limits, default 1h): how often a low or critical disk alert repeats while it holds. v2's value: 1h."
+        },
+        "controller_inbox_overdue": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's [github] controller_inbox_overdue (crates/config/src/lib.rs, default 20m, longer than zero): how long the oldest unread controller note may wait before the coordinator alerts. v2's value: 20m."
+        },
+        "controller_inbox_alert_every": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant INBOX_ALERT_EVERY (crates/gh/src/tasks.rs): how often the overdue-inbox alert repeats. v2's value: 1h."
+        },
+        "operator_silent": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant SILENT_AFTER (crates/gh/src/coord/operator.rs): an operator ask unacknowledged this long is alerted. v2's value: 20m."
+        },
+        "idle_intake_controller": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant CONTROLLER_AFTER (crates/gh/src/coord/idle.rs): spare intake this long alerts the controller. v2's value: 30m."
+        },
+        "idle_intake_owner": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant OWNER_AFTER (crates/gh/src/coord/idle.rs): spare intake this long alerts the owner. v2's value: 60m."
+        },
+        "land_ask_overdue": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant OVERDUE_AFTER (crates/gh/src/land/queue.rs): a pending Land ask older than this is overdue. v2's value: 30m."
+        },
+        "table_stale": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant STALE_AFTER (crates/gh/src/table.rs): a state table older than this decides nothing. v2's value: 15m."
+        },
+        "build_request_grace": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant REQUEST_GRACE (crates/gh/src/coord/build_speed.rs): the slack around a build-speed window for its requests. v2's value: 5m."
+        },
+        "backlog_max_age": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant BACKLOG_MAX_AGE (crates/roles/src/screen/policy.rs): a backlog read older than this is not screened from. v2's value: 20m."
+        },
+        "stale_bridge": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant HEARTBEAT_LIMIT (crates/build-client/src/fleet_health.rs): a bridge heartbeat older than this. v2's value: 5m."
+        },
+        "stuck_bridge": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant DRAIN_LIMIT (crates/build-client/src/fleet_health.rs): a bridge draining longer than this. v2's value: 30m."
+        },
+        "queued_build": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant QUEUE_LIMIT (crates/build-client/src/fleet_health.rs): a build queued longer than this. v2's value: 15m."
+        },
+        "shutdown_requeues": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant REQUEUE_WINDOW (crates/build-client/src/fleet_health.rs): the window in which shutdown requeues are counted. v2's value: 1h."
+        },
+        "ready_stalled": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant READY_ALERT_AFTER (crates/gh/src/routing/watchdog.rs): a Ready with no review request this long. v2's value: 15m."
+        },
+        "nightly": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant DAY (crates/gh/src/coord/nightly.rs): a nightly batch with no result a day after it was due. v2's value: 1d."
+        },
+        "min_free_gb": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "v2's [limits] min_free_gb (Limits): decimal GB free under the work root; below it no new tree is made."
+        }
+      }
     },
     "urgent": {
       "type": "array",
+      "description": "Which events are urgent for the owner: the notifier sends a matching one at once. v2's source is where the console sets NPriority::Urgent (crates/console/src/service.rs): a p1 question (on_new_question), a critical disk alert, an operator alert (an unacknowledged Land ask, OperatorAlert) and the gate-speed lift (GateSpeedAlert) (on_status_from). The first two have a v3 event; the other two have none in v0 (the pull request names them). An event that matches no row goes to the digest.",
       "items": {
-        "type": "string",
-        "pattern": "^evt\\.[a-z][a-z0-9-]*\\.[a-z][a-z0-9_.-]*$"
-      },
-      "description": "No v2 source. Which events are urgent for the owner."
+        "type": "object",
+        "properties": {
+          "event": {
+            "type": "string",
+            "pattern": "^evt\\.[a-z][a-z0-9-]*\\.[a-z][a-z0-9_.-]*$",
+            "description": "The event's kind."
+          },
+          "when": {
+            "type": "object",
+            "description": "Body fields and the values that make the event urgent; every field must match one of its values. Absent: every such event.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "required": [
+          "event"
+        ]
+      }
+    },
+    "screen_rules": {
+      "type": "object",
+      "description": "v2's screen rules (crates/proto/src/screen.rs), the rule records of the HGL_SCREEN bucket that `screen_rules` lists, by rule id: each value is v2's ScreenRule, whose `id` is its key. Bounds and patterns are ScreenRule::validate's.",
+      "additionalProperties": {
+        "type": "object",
+        "description": "v2's ScreenRule.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+            "description": "v2's check_rule_id; the key it is held under."
+          },
+          "kinds": {
+            "type": "array",
+            "description": "The note kinds the rule reads (v2's Kind), each once, at least one.",
+            "items": {
+              "type": "string",
+              "enum": [
+                "assign",
+                "ready",
+                "blocked",
+                "question",
+                "answer",
+                "review",
+                "receipt",
+                "sendback",
+                "approved",
+                "landed",
+                "closed",
+                "done",
+                "note",
+                "build",
+                "tick",
+                "unknown"
+              ]
+            }
+          },
+          "roles": {
+            "type": "array",
+            "description": "The roles whose notes it reads (v2's Role), each once, at least one.",
+            "items": {
+              "type": "string",
+              "enum": [
+                "controller",
+                "architect",
+                "triage",
+                "implementor",
+                "reviewer"
+              ]
+            }
+          },
+          "when": {
+            "type": "string",
+            "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$",
+            "description": "One nonempty line."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "close",
+              "answer",
+              "review",
+              "sendback",
+              "land-ask",
+              "batch",
+              "wake",
+              "defer"
+            ],
+            "description": "v2's ScreenAction. `answer` has a reply; close, review, sendback, land-ask and batch have none."
+          },
+          "reply": {
+            "type": "string",
+            "description": "The answer's text; empty or absent unless `action` is answer."
+          },
+          "cites": {
+            "type": "string",
+            "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$",
+            "description": "One nonempty line: what the rule rests on."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "shadow",
+              "act"
+            ],
+            "description": "v2's ScreenMode; absent is shadow."
+          },
+          "expires": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          },
+          "retired_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          },
+          "checks": {
+            "type": "string",
+            "pattern": "^[^\\n\\r]*$",
+            "maxLength": 1024,
+            "description": "What code checks before the action; one line of at most MAX_TEXT (1024) bytes in v2."
+          },
+          "does": {
+            "type": "string",
+            "pattern": "^[^\\n\\r]*$",
+            "maxLength": 1024,
+            "description": "What is done, in a sentence; one line of at most MAX_TEXT (1024) bytes in v2."
+          },
+          "escalate": {
+            "type": "string",
+            "pattern": "^[^\\n\\r]*$",
+            "maxLength": 1024,
+            "description": "When the note goes to the main controller instead; one line of at most MAX_TEXT (1024) bytes in v2."
+          },
+          "act_thread": {
+            "type": "string",
+            "pattern": "^q-[0-9a-f]{8}$",
+            "description": "The owner thread whose answer put the rule in act; present exactly when `mode` is act (v2's check_thread_id)."
+          },
+          "shadow_reason": {
+            "type": "string",
+            "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$",
+            "maxLength": 200,
+            "description": "Why the rule was last moved back to shadow; one nonempty line of at most MAX_REASON (200) bytes in v2, on a rule in shadow."
+          }
+        },
+        "required": [
+          "id",
+          "kinds",
+          "roles",
+          "when",
+          "action",
+          "cites",
+          "expires"
+        ]
+      }
     }
   }
 }

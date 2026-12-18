@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "doc.coordinator.blocked.<repo>.<n>: the blocked state of a task (the card leaves it unnamed). v2's Dispatch with Verdict blocked, which v2 computes at each dispatch with no revision. Here it is a document: its revision is the bucket's, and unblock names it. The key is deleted when the task is unblocked.",
   "properties": {

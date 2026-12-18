@@ -28,7 +28,7 @@
     {
       "seat": "impl-1",
       "review": false,
-      "created": "20261218T163400Z",
+      "created_at": "20261218T163400Z",
       "last": {
         "seq": 115922,
         "kind": "assign",

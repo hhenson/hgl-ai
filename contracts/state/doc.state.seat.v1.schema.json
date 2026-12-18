@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "doc.state.seat.<seat>: one seat, folded from events. v2's SeatRecord, which v2 keeps inside its host's HostRecord, written by the bridge's heartbeat.",
   "properties": {

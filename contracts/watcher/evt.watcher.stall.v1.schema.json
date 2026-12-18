@@ -1,5 +1,6 @@
 {
-  "description": "evt.watcher.stall: one thing past its limit. v2 has no such message (kind stall has no publisher); each watcher reports by note. The kinds are v2's fleet-health Finding (crates/build-client/src/fleet_health.rs, tag kind, snake_case; an absent Option is null), the disk watcher's level (crates/watchers/src/host_disk.rs), the Ready watchdog (crates/gh/src/routing/watchdog.rs), and the card's cases that v2 lacks, marked added. `since` and `limit` are added to each.",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.watcher.stall: one thing past its limit. v2 has no such message (kind stall has no publisher); each watcher reports by note. The kinds are v2's fleet-health Finding (crates/build-client/src/fleet_health.rs, tag kind, snake_case; an absent Option is null), the disk watcher's level (crates/watchers/src/host_disk.rs), the Ready watchdog (crates/gh/src/routing/watchdog.rs), and the card's cases that v2 lacks, marked added. `limit` is added to each, and `since` to each but stuck_bridge, whose `since` is v2's.",
   "oneOf": [
     {
       "type": "object",
@@ -68,7 +69,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -120,7 +121,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -176,7 +177,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -197,7 +198,7 @@
     },
     {
       "type": "object",
-      "description": "v2: DRAIN_LIMIT. Its own `since` is v2's RFC 3339 time.",
+      "description": "v2: DRAIN_LIMIT.",
       "properties": {
         "kind": {
           "const": "stuck_bridge"
@@ -217,8 +218,9 @@
         },
         "since": {
           "type": "string",
-          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-          "description": "Added (the card: since when)."
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "v2's StuckBridge.since, a DateTime<Utc>: since when the bridge drains. RFC 3339, as chrono writes it, as last_heartbeat is. Not an added field."
         },
         "last_heartbeat": {
           "type": "string",
@@ -241,7 +243,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -259,7 +261,8 @@
         "instance",
         "upgrading",
         "last_heartbeat",
-        "unserved_seats"
+        "unserved_seats",
+        "since"
       ]
     },
     {
@@ -286,7 +289,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -332,7 +335,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -423,7 +426,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -473,7 +476,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -524,7 +527,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -580,7 +583,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -610,7 +613,8 @@
         "incident": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 128
+          "maxLength": 300,
+          "description": "v2's incident key, one line cut at 300 (single_line in crates/build-client/src/fleet_health.rs)."
         },
         "task": {
           "type": "object",
@@ -692,7 +696,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -727,7 +731,8 @@
         "incident": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 128
+          "maxLength": 300,
+          "description": "v2's incident key, one line cut at 300 (single_line in crates/build-client/src/fleet_health.rs)."
         },
         "task": {
           "type": "object",
@@ -801,7 +806,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -853,7 +858,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -910,7 +915,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -962,7 +967,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -1009,7 +1014,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -1050,7 +1055,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -1095,7 +1100,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -1142,7 +1147,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -1213,7 +1218,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",
@@ -1254,7 +1259,7 @@
             "name": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "Its key in doc.rules stall_limits."
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
             },
             "seconds": {
               "type": "integer",

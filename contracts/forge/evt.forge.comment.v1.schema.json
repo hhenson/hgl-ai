@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "evt.forge.comment: v2's ForgeFact comment variants, internally tagged by `kind`. The envelope's about carries v2's Event repo, pr and commit: repo always; pr, where present, equals number.",
   "oneOf": [
     {

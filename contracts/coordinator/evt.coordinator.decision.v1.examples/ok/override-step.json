@@ -11,16 +11,9 @@
     }
   },
   "body": {
-    "id": "route-7f3e2c1a7f3e2c1a7f3e2c1a7f3e2c1a7f3e2c1a7f3e2c1a7f3e2c1a7f3e2c1a",
-    "at": "20261218T170000Z",
-    "task": {
-      "repo": "hgl-ai",
-      "issue": 2385
-    },
     "trigger": 0,
     "candidates": [],
     "state": "applied",
-    "by": "coordinator",
     "to": "impl-2",
     "rule": "override",
     "action": "assign",

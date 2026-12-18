@@ -1,4 +1,5 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "description": "cmd.lander.pending: `hgl-ai land pending`, read by the operator before drop and by the controller role. It takes no request file. An example is one run.",
   "properties": {

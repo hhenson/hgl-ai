@@ -1,37 +1,8 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "evt.coordinator.decision: v2's RoutingEvent (crates/proto/src/routing.rs), which v2 publishes on its routing stream with a decision-routing sidecar. Nothing is taken from decision-controller and decision-owner: no code publishes them.",
+  "description": "evt.coordinator.decision: v2's RoutingEvent (crates/proto/src/routing.rs), which v2 publishes on its routing stream with a decision-routing sidecar. Nothing is taken from decision-controller and decision-owner: no code publishes them. v2's id, at and by are the envelope's id, time and sender, and its task is the envelope's about (repo, issue), with the head the decision is for in about.head (added: the card has one decision for each task, head and step); none is repeated in the body (#2382's mapping).",
   "properties": {
-    "id": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,160}$",
-      "description": "v2's id: route- and a SHA-256; the envelope's id."
-    },
-    "at": {
-      "type": "string",
-      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-      "description": "v2's at; the envelope's time."
-    },
-    "task": {
-      "type": "object",
-      "description": "A task: its repository and issue.",
-      "properties": {
-        "repo": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-          "description": "A repository name: v2's check_repo."
-        },
-        "issue": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "An issue or pull request number."
-        }
-      },
-      "required": [
-        "repo",
-        "issue"
-      ]
-    },
     "trigger": {
       "type": "integer",
       "minimum": 0,
@@ -101,20 +72,10 @@
       ],
       "description": "v2's state, applied. not-acted is added (the card): a new rule that runs without acting; its decision is not acted on."
     },
-    "by": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-      "description": "v2's by: the coordinator; the envelope's sender."
-    },
     "supersedes": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,160}$",
-      "description": "v2's supersedes: the decision this one replaces, which is in force no longer."
-    },
-    "head": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$",
-      "description": "Added (the card: one decision for each task, head and step)."
+      "description": "v2's supersedes: the envelope id of the earlier decision that this one replaces, which is in force no longer."
     },
     "override": {
       "type": "object",
@@ -137,16 +98,12 @@
     }
   },
   "required": [
-    "id",
-    "at",
-    "task",
     "trigger",
     "rule",
     "action",
     "to",
     "reason",
     "candidates",
-    "state",
-    "by"
+    "state"
   ]
 }
