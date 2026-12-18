@@ -5,6 +5,12 @@
 //! recent pass. Every change of a record is a compare-and-set on the revision read, so
 //! two builders racing on one identity run it once. Seats write nothing here: whatever
 //! client sent the job, the builder that claims it decides.
+//!
+//! A pull request head (hgl-ai#2354): an author job of a pull request's head with no
+//! base and a gate job whose own prepared checkout is that very head (its `base` an
+//! ancestor) test the same tree. Both take the head's [`Identity`], so either kind
+//! joins the other. Across kinds, and between gates, only a pass that ran every step
+//! the trigger allows answers ([`answers_any_plan`]): it covers any path selection.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -13,7 +19,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
-    ADMISSION_VERSION, Admission, BuildJob, BuildStatus, ReuseKind, Reused, Summary, admission_key,
+    ADMISSION_VERSION, Admission, BuildJob, BuildStatus, ReuseKind, Reused, StepStatus, Summary,
+    admission_key,
 };
 use serde::{Deserialize, Serialize};
 
@@ -86,9 +93,128 @@ pub struct LaneFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity(String);
 
+/// An author job of a pull request's exact head (hgl-ai#2354): no base, no explicit
+/// steps or trigger, no worktree, stopping at the first failure as a gate does. It runs
+/// every step the pull request trigger allows, each in full: with no base nothing is
+/// compared, so no step is left out or narrowed by path.
+fn pr_head_author(job: &BuildJob) -> bool {
+    job.verdict.is_none()
+        && !job.full
+        && job.base.is_none()
+        && job.issue > 0
+        && job.steps.is_none()
+        && job.worktree_trigger.is_none()
+        && !job.worktree
+        && job.source.is_none()
+        && !job.keep_going
+}
+
+/// A gate job that may join a pull request head's record (hgl-ai#2354): an ordinary
+/// path-selected verdict on a `base` commit, the current recipe, no projected train base.
+/// The caller proves its prepared checkout is the head itself ([`fast_forward_tree`]).
+pub fn shares_head(job: &BuildJob) -> bool {
+    job.verdict.is_some()
+        && !job.full
+        && !job.measurement
+        && job.train_base.is_empty()
+        && job.steps.is_none()
+        && job.recipe_rev.is_none()
+        && job.worktree_trigger.is_none()
+        && !job.worktree
+        && job.issue > 0
+        && job
+            .base
+            .as_deref()
+            .is_some_and(|b| hgl_ai_proto::check_head(b).is_ok())
+}
+
+/// The head's identity: everything a run of the exact head under the pull request
+/// trigger depends on, with no base, trigger or kind in it.
+fn pr_head(job: &BuildJob, recipe_rev: u64, plan: &[&str], lane: &LaneFacts) -> Option<Identity> {
+    hgl_ai_proto::check_head(&job.head).ok()?;
+    let text = serde_json::json!({
+        // A pull request head shared by author and gate jobs (hgl-ai#2354).
+        "v": 3,
+        "pr_head": true,
+        "repo": job.repo,
+        "head": job.head,
+        "recipe": recipe_rev,
+        "steps": plan,
+        "cold": job.cold,
+        "platform": lane.platform,
+        "arch": lane.arch,
+        "lane": lane.label,
+        "sdks": lane.sdks,
+        "sdk_commits": lane.sdk_commits,
+        "executor": lane.executor,
+        "image": lane.image_digest,
+        "tools": tools(lane),
+    })
+    .to_string();
+    Some(Identity(text))
+}
+
+fn tools(lane: &LaneFacts) -> Vec<String> {
+    lane.toolchains
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect()
+}
+
+/// The prepared checkout of a gate job is its head itself, so it tests the head's tree:
+/// `HEAD` (read as `<commit> <tree>`) is `head`, `base` is its ancestor and the checkout
+/// is clean. `git` runs one Git command in the checkout; `None` when it could not run.
+/// The tree, or `None` when any of that cannot be shown.
+pub fn fast_forward_tree(
+    head: &str,
+    base: &str,
+    prepared_base: Option<&str>,
+    mut git: impl FnMut(&[&str]) -> Option<(bool, String)>,
+) -> Option<String> {
+    hgl_ai_proto::check_head(head).ok()?;
+    hgl_ai_proto::check_head(base).ok()?;
+    if prepared_base != Some(base) {
+        return None;
+    }
+    let (ok, ids) = git(&[
+        "--no-replace-objects",
+        "show",
+        "-s",
+        "--no-show-signature",
+        "--format=%H %T",
+        "HEAD",
+        "--",
+    ])?;
+    let mut fields = ids.trim_start_matches('\u{feff}').split_whitespace();
+    let (Some(sha), Some(tree), None) = (fields.next(), fields.next(), fields.next()) else {
+        return None;
+    };
+    if !ok || sha != head || hgl_ai_proto::check_head(tree).is_err() {
+        return None;
+    }
+    let (ancestor, _) = git(&[
+        "--no-replace-objects",
+        "merge-base",
+        "--is-ancestor",
+        base,
+        head,
+    ])?;
+    let (listed, status) = git(&[
+        "--no-replace-objects",
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+        "--ignore-submodules=none",
+    ])?;
+    let (written, index) = git(&["--no-replace-objects", "write-tree"])?;
+    (ancestor && listed && status.trim().is_empty() && written && index.trim() == tree)
+        .then(|| tree.to_owned())
+}
+
 impl Identity {
     /// `None`: the job is not admitted (a gate build, which BUILD-15 dedupes by its
     /// verdict key, a fresh nightly or release suite, a train base, or a movable branch).
+    /// A pull request head's author job takes the head's identity ([`Identity::gate`]).
     pub fn of(job: &BuildJob, recipe_rev: u64, plan: &[&str], lane: &LaneFacts) -> Option<Self> {
         // A measurement must own its execution even when an identical
         // ordinary build is running and could be stopped on the next push.
@@ -113,14 +239,13 @@ impl Identity {
         if job.is_full_suite() {
             return None;
         }
+        if pr_head_author(job) {
+            return pr_head(job, recipe_rev, plan, lane);
+        }
         // One lane only (hgl-ai#1662 slice 1): what makes a pass on one lane true of
         // another (architecture, SDKs, tools known only as present) is not verified, so
         // the label is part of every identity. Sharing across lanes is hgl-ai#1747.
-        let tools: Vec<String> = lane
-            .toolchains
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
+        let tools = tools(lane);
         let text = serde_json::json!({
             // Earlier records did not verify the prepared tree.
             "v": 2,
@@ -144,6 +269,14 @@ impl Identity {
         })
         .to_string();
         Some(Identity(text))
+    }
+
+    /// A gate job's identity (hgl-ai#2354): its head's, once [`fast_forward_tree`] has
+    /// shown that its prepared checkout is that head. `None` for any other gate job.
+    pub fn gate(job: &BuildJob, recipe_rev: u64, plan: &[&str], lane: &LaneFacts) -> Option<Self> {
+        shares_head(job)
+            .then(|| pr_head(job, recipe_rev, plan, lane))
+            .flatten()
     }
 
     pub fn key(&self) -> String {
@@ -177,6 +310,8 @@ pub struct Me {
     pub budget: Duration,
     /// Only a job selected for execution may reserve or take over a record.
     pub has_slot: bool,
+    /// A gate job (hgl-ai#2354): only a pass that ran every step answers it.
+    pub gate: bool,
     pub(crate) handover: Option<HandoverCheck>,
 }
 
@@ -224,6 +359,41 @@ fn judged(s: &Summary) -> bool {
     matches!(s.status, BuildStatus::Pass | BuildStatus::Fail)
 }
 
+/// A gate's result (it merged onto a base).
+fn gate_result(s: &Summary) -> bool {
+    s.base.is_some() || s.base_sha.is_some()
+}
+
+/// Whether `s` is a pass of its exact head that answers any job of the head's identity
+/// whatever its path selection (hgl-ai#2354): the checkout was the head, every planned
+/// step ran in full and passed except those the trigger leaves out, and none chose its
+/// tests by path. A fail, a stop or a partial plan answers no other kind of job.
+pub fn answers_any_plan(s: &Summary) -> bool {
+    s.status == BuildStatus::Pass
+        && !s.narrowed()
+        && s.checkout_sha.is_some()
+        && s.checkout_sha == s.head
+        && s.total_steps
+            .is_some_and(|n| usize::try_from(n).is_ok_and(|n| n == s.steps.len()))
+        && s.steps.iter().all(|st| {
+            if st.trigger_skip.is_some() {
+                st.status == StepStatus::Skipped
+            } else {
+                st.status == StepStatus::Pass && st.changed_paths.is_none()
+            }
+        })
+}
+
+/// What `s`, the ended leader of the record, may answer `me` with: anything judged
+/// between author jobs (BUILD-26), only [`answers_any_plan`] when either is a gate.
+fn shareable(s: &Summary, me: &Me) -> bool {
+    if me.gate || gate_result(s) {
+        answers_any_plan(s)
+    } else {
+        judged(s)
+    }
+}
+
 fn decide(
     a: &Admission,
     me: &Me,
@@ -252,7 +422,7 @@ fn decide(
         {
             return Step::Lead;
         }
-        if judged(s) && attached {
+        if shareable(s, me) && attached {
             return Step::Answer(ReuseKind::Attached);
         }
         let ended = s.ended_at.as_deref().and_then(hgl_ai_proto::parse_stamp);
@@ -260,7 +430,7 @@ fn decide(
             (Some(w), Some(at)) => chrono::Duration::from_std(w).is_ok_and(|w| now < at + w),
             _ => false,
         };
-        return if s.status == BuildStatus::Pass && recent {
+        return if s.status == BuildStatus::Pass && shareable(s, me) && recent {
             Step::Answer(ReuseKind::Pass)
         } else {
             Step::Lead
@@ -354,8 +524,12 @@ pub async fn admit<H: Hub>(
         if let Some(leader) = followed.clone()
             && read.as_ref().is_none_or(|(a, _)| a.leader != leader)
         {
+            // Between author jobs only: a gate's failure, or a failure a gate would
+            // take, may lie outside the other's plan (hgl-ai#2354).
             if let Some(s) = hub.result(&result_key(&key, &leader)).await?
                 && s.status == BuildStatus::Fail
+                && !me.gate
+                && !gate_result(&s)
             {
                 return Ok(Some(Outcome::Answer(Box::new(s), ReuseKind::Attached)));
             }
@@ -476,6 +650,32 @@ pub fn answer(mut own: Summary, leader: &Summary, how: ReuseKind, now: DateTime<
         .unwrap_or(0);
     own.ended_at = Some(hgl_ai_proto::utc_stamp(now));
     own
+}
+
+/// A gate job answered from its head's leader (hgl-ai#2354): `own` (its running summary)
+/// takes the leader's steps and result, and keeps the merge it prepared itself: `base_sha`
+/// and the `tree` [`fast_forward_tree`] proved. `None` unless the leader's pass ran every
+/// step of that same head and tree: the gate then runs.
+pub fn gate_answer(
+    own: Summary,
+    leader: &Summary,
+    how: ReuseKind,
+    now: DateTime<Utc>,
+    base_sha: Option<String>,
+    tree: &str,
+) -> Option<Summary> {
+    if !answers_any_plan(leader)
+        || leader.head != own.head
+        || leader.tree.as_deref() != Some(tree)
+        || base_sha.is_none()
+        || base_sha != own.base
+    {
+        return None;
+    }
+    let mut s = answer(own, leader, how, now);
+    s.base_sha = base_sha;
+    s.tree = Some(tree.to_owned());
+    Some(s)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -648,5 +848,7 @@ fn expired(value: &[u8], created: i64, cutoff: i64, now_secs: i64) -> bool {
         _ => true,
     }
 }
+#[cfg(test)]
+mod head_tests;
 #[cfg(test)]
 pub(crate) mod tests;

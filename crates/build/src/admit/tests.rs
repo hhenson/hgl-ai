@@ -33,6 +33,8 @@ pub(crate) struct Fake {
     start: DateTime<Utc>,
     t0: tokio::time::Instant,
     followed: Rc<RefCell<Vec<String>>>,
+    /// Signalled when a job starts to follow a leader: a test waits on that event.
+    attached: Rc<tokio::sync::Notify>,
 }
 
 impl Fake {
@@ -48,7 +50,18 @@ impl Fake {
                 .with_timezone(&Utc),
             t0: tokio::time::Instant::now(),
             followed: Rc::default(),
+            attached: Rc::default(),
         }
+    }
+
+    /// Wait until a job follows a leader (one signal per follow).
+    pub(crate) async fn a_job_follows(&self) {
+        self.attached.notified().await;
+    }
+
+    /// How many times jobs started to follow a leader.
+    pub(crate) fn follows(&self) -> usize {
+        self.followed.borrow().len()
     }
 
     pub(crate) fn record(&self, key: &str) -> Option<Admission> {
@@ -103,6 +116,7 @@ impl Hub for Fake {
 
     async fn following(&mut self, leader: &Admission) {
         self.followed.borrow_mut().push(leader.leader.clone());
+        self.attached.notify_one();
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -157,6 +171,7 @@ fn me(id: &str, label: &str) -> Me {
     Me {
         handover: None,
         has_slot: true,
+        gate: false,
         id: id.into(),
         label: label.into(),
         budget: Duration::from_secs(3600),

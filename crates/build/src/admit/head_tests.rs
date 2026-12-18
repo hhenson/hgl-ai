@@ -1,0 +1,868 @@
+//! A pull request head shared by author and gate jobs (hgl-ai#2354), through the public
+//! admission entry points on a scripted hub and paused Tokio time: no wall clock, no
+//! sleep. A test that needs a leader to end waits for the follower's attachment event.
+
+use std::collections::BTreeMap;
+
+use hgl_ai_proto::build::{
+    BuildStatus, ReuseKind, StepSelection, StepStatus, StepSummary, TriggerSkip, VerdictValue,
+    VerdictWord,
+};
+
+use super::tests::{Fake, job, summary};
+use super::*;
+
+const HEAD: &str = "1111111111111111111111111111111111111111";
+const BASE: &str = "2222222222222222222222222222222222222222";
+const TREE: &str = "3333333333333333333333333333333333333333";
+const PLAN: [&str; 4] = ["fmt", "test", "integration", "package"];
+
+const POLICY: Policy = Policy {
+    dedupe: true,
+    reuse_pass: Some(Duration::from_secs(4 * 3600)),
+};
+
+fn lane(label: &str, platform: &str) -> LaneFacts {
+    LaneFacts {
+        label: label.into(),
+        sdks: BTreeMap::new(),
+        sdk_commits: BTreeMap::new(),
+        platform: platform.into(),
+        arch: "x86_64".into(),
+        executor: "local".into(),
+        image_digest: None,
+        toolchains: [("rustc".to_string(), "1.92.0".to_string())].into(),
+    }
+}
+
+/// An author job of the head (`build run --issue`), as a seat sends it.
+fn author(id: &str) -> BuildJob {
+    job(id)
+}
+
+/// The gate job of pull request 70 on `BASE`, as the gate sends it.
+fn gate(id: &str) -> BuildJob {
+    BuildJob {
+        verdict: Some("linux".into()),
+        base: Some(BASE.into()),
+        issue: 70,
+        requester: "hub, ahead".into(),
+        ..job(id)
+    }
+}
+
+fn author_identity(j: &BuildJob) -> Identity {
+    Identity::of(j, 5, &PLAN, &lane("lab1", "linux")).unwrap()
+}
+
+fn gate_identity(j: &BuildJob) -> Identity {
+    Identity::gate(j, 5, &PLAN, &lane("lab1", "linux")).unwrap()
+}
+
+fn me(id: &str, gate: bool) -> Me {
+    Me {
+        handover: None,
+        has_slot: true,
+        gate,
+        id: id.into(),
+        label: "lab1".into(),
+        budget: Duration::from_secs(3600),
+    }
+}
+
+fn step(name: &str, status: StepStatus, selection: Option<StepSelection>) -> StepSummary {
+    StepSummary {
+        selection,
+        ..StepSummary::new(name, status)
+    }
+}
+
+/// The trigger leaves `package` out of every pull request build.
+fn package() -> StepSummary {
+    StepSummary {
+        trigger_skip: Some(TriggerSkip::MainReleaseOnly),
+        ..StepSummary::new("package", StepStatus::Skipped)
+    }
+}
+
+/// An author pass: no base, so every path-filtered step ran in full (`unavailable`).
+fn author_pass(id: &str, at: DateTime<Utc>) -> Summary {
+    let mut s = summary(id, "lab1", BuildStatus::Pass, at);
+    s.tree = Some(TREE.into());
+    s.total_steps = Some(4);
+    s.steps = vec![
+        step("fmt", StepStatus::Pass, None),
+        step("test", StepStatus::Pass, Some(StepSelection::Unavailable)),
+        step(
+            "integration",
+            StepStatus::Pass,
+            Some(StepSelection::Unavailable),
+        ),
+        package(),
+    ];
+    s
+}
+
+/// A gate result on `BASE`: the checkout is the head itself, its steps chosen by path.
+fn gate_result(id: &str, at: DateTime<Utc>, integration: StepSelection) -> Summary {
+    let mut s = author_pass(id, at);
+    s.base = Some(BASE.into());
+    s.base_sha = Some(BASE.into());
+    s.issue = Some(70);
+    s.steps[1].selection = Some(StepSelection::Matched);
+    s.steps[2] = if integration == StepSelection::Unrelated {
+        step("integration", StepStatus::Skipped, Some(integration))
+    } else {
+        step("integration", StepStatus::Pass, Some(integration))
+    };
+    s
+}
+
+/// What a gate's prepared checkout shows: `HEAD` and its tree, whether `BASE` is its
+/// ancestor, the status and the index's tree.
+struct Checkout {
+    head: &'static str,
+    ancestor: bool,
+    status: &'static str,
+    index: &'static str,
+}
+
+impl Checkout {
+    fn fast_forward() -> Checkout {
+        Checkout {
+            head: HEAD,
+            ancestor: true,
+            status: "",
+            index: TREE,
+        }
+    }
+
+    fn tree(&self, prepared_base: Option<&str>) -> Option<String> {
+        fast_forward_tree(HEAD, BASE, prepared_base, |args| {
+            Some(match args {
+                [.., "show", _, _, _, "HEAD", "--"] => (true, format!("{} {TREE}\n", self.head)),
+                [.., "merge-base", "--is-ancestor", b, h] => {
+                    assert_eq!((*b, *h), (BASE, HEAD));
+                    (self.ancestor, String::new())
+                }
+                [.., "status", _, _, _] => (true, self.status.to_string()),
+                [.., "write-tree"] => (true, format!("{}\n", self.index)),
+                other => panic!("unexpected git {other:?}"),
+            })
+        })
+    }
+}
+
+/// The gate's running summary, as the builder has it after its checkout.
+fn gate_own(j: &BuildJob, at: DateTime<Utc>) -> Summary {
+    let mut s = summary(&j.id, "lab1", BuildStatus::Running, at);
+    s.base = j.base.clone();
+    s.issue = Some(j.issue);
+    s.requester = Some(j.requester.clone());
+    s.ended_at = None;
+    s.steps.clear();
+    s
+}
+
+/// Run `job` to its end. Once a job follows a leader, `ends` ends that leader and `job`
+/// then finishes. A job that never follows ends without `ends`: the test's assertions
+/// fail rather than wait for an event that never comes.
+async fn race<T, E>(
+    job: impl std::future::Future<Output = T>,
+    ends: impl std::future::Future<Output = E>,
+) -> (T, Option<E>) {
+    tokio::pin!(job);
+    tokio::select! {
+        biased;
+        r = &mut job => (r, None),
+        e = ends => (job.await, Some(e)),
+    }
+}
+
+#[test]
+fn an_author_job_and_a_fast_forward_gate_share_the_heads_identity() {
+    let facts = lane("lab1", "linux");
+    let head = author_identity(&author("a"));
+    // Neither the pull request, the base, the requester nor the verdict name is in it.
+    assert_eq!(head, gate_identity(&gate("g")));
+    let mut other_pr = gate("g2");
+    other_pr.issue = 71;
+    other_pr.base = Some("4".repeat(40));
+    other_pr.verdict = Some("linux-x".into());
+    assert_eq!(head, gate_identity(&other_pr));
+
+    // Mismatches: recipe revision, step plan, platform, lane, head, cold.
+    let g = gate("g");
+    let differ = [
+        Identity::gate(&g, 6, &PLAN, &facts),
+        Identity::gate(&g, 5, &PLAN[..2], &facts),
+        Identity::gate(&g, 5, &PLAN, &lane("lab1", "macos")),
+        Identity::gate(&g, 5, &PLAN, &lane("lab2", "linux")),
+        Identity::gate(
+            &BuildJob {
+                head: "5".repeat(40),
+                ..gate("g")
+            },
+            5,
+            &PLAN,
+            &facts,
+        ),
+        Identity::gate(
+            &BuildJob {
+                cold: true,
+                ..gate("g")
+            },
+            5,
+            &PLAN,
+            &facts,
+        ),
+    ];
+    for other in differ {
+        assert_ne!(other.unwrap().key(), head.key());
+    }
+
+    // Gates that never take the head's identity.
+    let refused = [
+        BuildJob {
+            full: true,
+            ..gate("g")
+        },
+        BuildJob {
+            train_base: vec!["6".repeat(40)],
+            ..gate("g")
+        },
+        BuildJob {
+            steps: Some(vec!["test".into()]),
+            ..gate("g")
+        },
+        BuildJob {
+            recipe_rev: Some(5),
+            ..gate("g")
+        },
+        BuildJob {
+            base: None,
+            ..gate("g")
+        },
+        BuildJob {
+            base: Some("main".into()),
+            ..gate("g")
+        },
+        BuildJob {
+            measurement: true,
+            ..gate("g")
+        },
+        author("a"),
+    ];
+    for j in refused {
+        assert_eq!(Identity::gate(&j, 5, &PLAN, &facts), None, "{j:?}");
+    }
+
+    // Author jobs that are not a plain run of the head keep an identity of their own.
+    let own = [
+        BuildJob {
+            base: Some(BASE.into()),
+            ..author("a")
+        },
+        BuildJob {
+            keep_going: true,
+            ..author("a")
+        },
+        BuildJob {
+            steps: Some(PLAN.map(String::from).to_vec()),
+            ..author("a")
+        },
+        BuildJob {
+            issue: 0,
+            ..author("a")
+        },
+    ];
+    for j in own {
+        let id = Identity::of(&j, 5, &PLAN, &facts).unwrap();
+        assert_ne!(id.key(), head.key(), "{j:?}");
+    }
+}
+
+#[test]
+fn only_a_fast_forward_checkout_of_the_head_proves_the_gates_tree() {
+    assert_eq!(
+        Checkout::fast_forward().tree(Some(BASE)).as_deref(),
+        Some(TREE)
+    );
+    // A merge commit: the base is not in the head, so the tree that lands differs.
+    let merged = Checkout {
+        head: "7777777777777777777777777777777777777777",
+        ..Checkout::fast_forward()
+    };
+    assert_eq!(merged.tree(Some(BASE)), None);
+    let unrelated = Checkout {
+        ancestor: false,
+        ..Checkout::fast_forward()
+    };
+    assert_eq!(unrelated.tree(Some(BASE)), None);
+    let dirty = Checkout {
+        status: " M src/lib.rs\n",
+        ..Checkout::fast_forward()
+    };
+    assert_eq!(dirty.tree(Some(BASE)), None);
+    let index = Checkout {
+        index: "8888888888888888888888888888888888888888",
+        ..Checkout::fast_forward()
+    };
+    assert_eq!(index.tree(Some(BASE)), None);
+    // Prepared on another base, or on none.
+    let f = Checkout::fast_forward();
+    assert_eq!(f.tree(Some(&"9".repeat(40))), None);
+    assert_eq!(f.tree(None), None);
+    // Git that cannot answer shows nothing.
+    assert_eq!(fast_forward_tree(HEAD, BASE, Some(BASE), |_| None), None);
+}
+
+/// Author first, then the gate admitted while the author build runs (a Ready race): the
+/// gate attaches and answers from the author's pass with its own base and tree. One
+/// execution, one durable leader id, and a verdict that judges the gate's own pair.
+#[tokio::test(start_paused = true)]
+async fn a_gate_attaches_to_the_running_author_build_of_its_head() {
+    let hub = Fake::new();
+    let (a, g) = (author("a"), gate("g"));
+    let key = author_identity(&a).key();
+    let led = admit(
+        &mut hub.clone(),
+        &me("a", false),
+        &author_identity(&a),
+        &POLICY,
+        None,
+        || false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(led, Some(Outcome::Run(Some(key.clone()))));
+    let follower = {
+        let mut hub = hub.clone();
+        let id = gate_identity(&g);
+        async move { admit(&mut hub, &me("g", true), &id, &POLICY, None, || false).await }
+    };
+    let ends = {
+        let mut hub = hub.clone();
+        let key = key.clone();
+        async move {
+            hub.a_job_follows().await;
+            let s = author_pass("a", hub.now());
+            conclude(&mut hub, &key, &s).await.unwrap();
+        }
+    };
+    let (answered, _) = race(follower, ends).await;
+    let Some(Outcome::Answer(leader, ReuseKind::Attached)) = answered.unwrap() else {
+        panic!("the gate attaches");
+    };
+    assert_eq!(hub.record(&key).unwrap().leader, "a");
+
+    let tree = Checkout::fast_forward().tree(Some(BASE)).unwrap();
+    let own = gate_own(&g, hub.now());
+    let s = gate_answer(
+        own,
+        &leader,
+        ReuseKind::Attached,
+        hub.now(),
+        Some(BASE.into()),
+        &tree,
+    )
+    .unwrap();
+    assert_eq!(s.id, "g");
+    assert_eq!(s.reused.as_ref().unwrap().from, "a");
+    let v = VerdictValue::of(&s).unwrap();
+    assert_eq!(v.word, VerdictWord::Pass);
+    assert_eq!((v.head.as_str(), v.main.as_str()), (HEAD, BASE));
+    assert_eq!(v.tree.as_deref(), Some(TREE));
+    assert_eq!(v.id.as_deref(), Some("g"));
+    // An answer is no execution: it never ends a record (BUILD-26).
+    assert!(s.reused.is_some());
+}
+
+/// Gate first, then the author: the author attaches, and takes the gate's pass only when
+/// the gate ran every step. A pass chosen by path leaves the author to run its own.
+#[tokio::test(start_paused = true)]
+async fn an_author_takes_a_running_gates_pass_only_when_it_ran_every_step() {
+    for (integration, covers) in [
+        (StepSelection::Matched, true),
+        (StepSelection::Unnamed, true),
+        (StepSelection::Unrelated, false),
+    ] {
+        let hub = Fake::new();
+        let (a, g) = (author("a"), gate("g"));
+        let key = gate_identity(&g).key();
+        let led = admit(
+            &mut hub.clone(),
+            &me("g", true),
+            &gate_identity(&g),
+            &POLICY,
+            None,
+            || false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(led, Some(Outcome::Run(Some(key.clone()))));
+        let follower = {
+            let mut hub = hub.clone();
+            let id = author_identity(&a);
+            async move { admit(&mut hub, &me("a", false), &id, &POLICY, None, || false).await }
+        };
+        let ends = {
+            let mut hub = hub.clone();
+            let key = key.clone();
+            async move {
+                hub.a_job_follows().await;
+                let s = gate_result("g", hub.now(), integration);
+                conclude(&mut hub, &key, &s).await.unwrap();
+            }
+        };
+        let (answered, _) = race(follower, ends).await;
+        match answered.unwrap().unwrap() {
+            Outcome::Answer(s, ReuseKind::Attached) => {
+                assert!(covers, "{integration:?}");
+                assert_eq!(s.id, "g");
+            }
+            Outcome::Run(Some(k)) => {
+                assert!(!covers, "{integration:?}");
+                assert_eq!((k, hub.record(&key).unwrap().leader), (key, "a".into()));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// A pass that ended just before the other kind was admitted answers it within the
+/// window, in either order; a gate's pass chosen by path answers only gates of its own
+/// verdict key, never another kind.
+#[tokio::test(start_paused = true)]
+async fn a_just_completed_pass_answers_the_other_kind() {
+    // Author ended, then the gate's Ready ask.
+    let mut hub = Fake::new();
+    let key = author_identity(&author("a")).key();
+    admit(
+        &mut hub,
+        &me("a", false),
+        &author_identity(&author("a")),
+        &POLICY,
+        None,
+        || false,
+    )
+    .await
+    .unwrap();
+    let s = author_pass("a", hub.now());
+    conclude(&mut hub, &key, &s).await.unwrap();
+    let g = gate_identity(&gate("g"));
+    assert!(matches!(
+        admit(&mut hub, &me("g", true), &g, &POLICY, None, || false).await,
+        Ok(Some(Outcome::Answer(s, ReuseKind::Pass))) if s.id == "a"
+    ));
+
+    // Gate ended with every step, then the author's run.
+    let mut hub = Fake::new();
+    admit(&mut hub, &me("g", true), &g, &POLICY, None, || false)
+        .await
+        .unwrap();
+    let full = gate_result("g", hub.now(), StepSelection::Matched);
+    conclude(&mut hub, &key, &full).await.unwrap();
+    let a = author_identity(&author("a"));
+    assert!(matches!(
+        admit(&mut hub, &me("a", false), &a, &POLICY, None, || false).await,
+        Ok(Some(Outcome::Answer(s, ReuseKind::Pass))) if s.id == "g"
+    ));
+
+    // Gate ended choosing by path: the author leads, and a second gate of the head then
+    // takes nothing from the first one's partial plan either.
+    let mut hub = Fake::new();
+    admit(&mut hub, &me("g", true), &g, &POLICY, None, || false)
+        .await
+        .unwrap();
+    let partial = gate_result("g", hub.now(), StepSelection::Unrelated);
+    conclude(&mut hub, &key, &partial).await.unwrap();
+    assert_eq!(
+        matching(&mut hub, &me("g2", true), &g, &POLICY)
+            .await
+            .unwrap(),
+        Match::Miss(Some("g".into()))
+    );
+    assert_eq!(
+        admit(&mut hub, &me("a", false), &a, &POLICY, None, || false)
+            .await
+            .unwrap(),
+        Some(Outcome::Run(Some(key)))
+    );
+}
+
+/// Both kinds admitted at the same instant: one leads, the other follows, one execution.
+#[tokio::test(start_paused = true)]
+async fn two_kinds_admitted_at_one_instant_run_once() {
+    let hub = Fake::new();
+    let key = author_identity(&author("a")).key();
+    let author_side = {
+        let mut hub = hub.clone();
+        let id = author_identity(&author("a"));
+        async move { admit(&mut hub, &me("a", false), &id, &POLICY, None, || false).await }
+    };
+    let gate_side = {
+        let mut hub = hub.clone();
+        let id = gate_identity(&gate("g"));
+        async move { admit(&mut hub, &me("g", true), &id, &POLICY, None, || false).await }
+    };
+    let ends = {
+        let mut hub = hub.clone();
+        let key = key.clone();
+        async move {
+            hub.a_job_follows().await;
+            let leader = hub.record(&key).unwrap().leader;
+            let s = if leader == "a" {
+                author_pass("a", hub.now())
+            } else {
+                gate_result("g", hub.now(), StepSelection::Matched)
+            };
+            conclude(&mut hub, &key, &s).await.unwrap();
+            leader
+        }
+    };
+    let ((x, y), leader) = race(async { tokio::join!(author_side, gate_side) }, ends).await;
+    let leader = leader.expect("one job follows the other");
+    let outcomes = [x.unwrap().unwrap(), y.unwrap().unwrap()];
+    let ran: Vec<_> = outcomes
+        .iter()
+        .filter(|o| matches!(o, Outcome::Run(Some(_))))
+        .collect();
+    assert_eq!(ran.len(), 1);
+    assert!(
+        outcomes
+            .iter()
+            .any(|o| matches!(o, Outcome::Answer(s, ReuseKind::Attached) if s.id == leader))
+    );
+    assert_eq!(hub.follows(), 1);
+}
+
+/// A failed, stopped or not-run leader answers no job of the other kind, attached or
+/// not, and a replaced leader's failure never reaches a gate.
+#[tokio::test(start_paused = true)]
+async fn a_failed_or_cancelled_leader_never_satisfies_the_other_kind() {
+    for status in [BuildStatus::Fail, BuildStatus::Stopped, BuildStatus::NotRun] {
+        // Author leads and ends so; the attached gate runs.
+        let hub = Fake::new();
+        let key = author_identity(&author("a")).key();
+        admit(
+            &mut hub.clone(),
+            &me("a", false),
+            &author_identity(&author("a")),
+            &POLICY,
+            None,
+            || false,
+        )
+        .await
+        .unwrap();
+        let follower = {
+            let mut hub = hub.clone();
+            let id = gate_identity(&gate("g"));
+            async move { admit(&mut hub, &me("g", true), &id, &POLICY, None, || false).await }
+        };
+        let ends = {
+            let mut hub = hub.clone();
+            let key = key.clone();
+            async move {
+                hub.a_job_follows().await;
+                let mut s = author_pass("a", hub.now());
+                s.status = status;
+                if status == BuildStatus::Fail {
+                    s.steps[2].status = StepStatus::Fail;
+                }
+                conclude(&mut hub, &key, &s).await.unwrap();
+            }
+        };
+        let (gate_side, _) = race(follower, ends).await;
+        assert_eq!(gate_side.unwrap(), Some(Outcome::Run(Some(key.clone()))));
+        assert_eq!(hub.record(&key).unwrap().leader, "g");
+
+        // The gate (now leader) ends so; a new author job runs.
+        let mut hub2 = hub.clone();
+        let mut s = gate_result("g", hub2.now(), StepSelection::Matched);
+        s.status = status;
+        conclude(&mut hub2, &key, &s).await.unwrap();
+        assert_eq!(
+            admit(
+                &mut hub2,
+                &me("b", false),
+                &author_identity(&author("b")),
+                &POLICY,
+                None,
+                || false
+            )
+            .await
+            .unwrap(),
+            Some(Outcome::Run(Some(key.clone())))
+        );
+    }
+
+    // A gate attached to an author that failed, after the record moved on.
+    let mut hub = Fake::new();
+    let key = author_identity(&author("a")).key();
+    admit(
+        &mut hub,
+        &me("a", false),
+        &author_identity(&author("a")),
+        &POLICY,
+        None,
+        || false,
+    )
+    .await
+    .unwrap();
+    let mut failed = author_pass("a", hub.now());
+    failed.status = BuildStatus::Fail;
+    conclude(&mut hub, &key, &failed).await.unwrap();
+    admit(
+        &mut hub,
+        &me("b", false),
+        &author_identity(&author("b")),
+        &POLICY,
+        None,
+        || false,
+    )
+    .await
+    .unwrap();
+    // b runs: the gate follows it, never a's failure, and leads once b's bound ends.
+    assert_eq!(
+        admit(
+            &mut hub,
+            &me("g", true),
+            &gate_identity(&gate("g")),
+            &POLICY,
+            Some("a".into()),
+            || false
+        )
+        .await
+        .unwrap(),
+        Some(Outcome::Run(Some(key.clone())))
+    );
+    assert_eq!(hub.record(&key).unwrap().leader, "g");
+}
+
+/// The leader's completion replayed (a redelivery, a lost reply) ends its record once,
+/// and an answered job, which ran nothing, never ends one.
+#[tokio::test(start_paused = true)]
+async fn a_replayed_completion_ends_the_record_once() {
+    let mut hub = Fake::new();
+    let key = author_identity(&author("a")).key();
+    admit(
+        &mut hub,
+        &me("a", false),
+        &author_identity(&author("a")),
+        &POLICY,
+        None,
+        || false,
+    )
+    .await
+    .unwrap();
+    let s = author_pass("a", hub.now());
+    conclude(&mut hub, &key, &s).await.unwrap();
+    let ended = hub.record(&key).unwrap();
+    // The same completion again, then a stale one with another result.
+    conclude(&mut hub, &key, &s).await.unwrap();
+    let mut stale = s.clone();
+    stale.status = BuildStatus::Fail;
+    conclude(&mut hub, &key, &stale).await.unwrap();
+    assert_eq!(hub.record(&key).unwrap(), ended);
+
+    // The gate answered from it binds no lead of its own.
+    let dir = tempfile::tempdir().unwrap();
+    let own = gate_own(&gate("g"), hub.now());
+    let answered =
+        gate_answer(own, &s, ReuseKind::Pass, hub.now(), Some(BASE.into()), TREE).unwrap();
+    save_lead(dir.path(), &key, 5).unwrap();
+    assert_eq!(bound_lead(dir.path(), &answered), None);
+}
+
+/// A leader's pass answers a gate only for the gate's own proved tree, base and head.
+#[test]
+fn a_gate_answer_needs_its_own_tree_and_base() {
+    let at = DateTime::parse_from_rfc3339("2026-12-18T05:48:10Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let g = gate("g");
+    let pass = author_pass("a", at);
+    let answer = |leader: &Summary, base: Option<&str>, tree: &str| {
+        gate_answer(
+            gate_own(&g, at),
+            leader,
+            ReuseKind::Attached,
+            at,
+            base.map(String::from),
+            tree,
+        )
+    };
+    assert!(answer(&pass, Some(BASE), TREE).is_some());
+    assert_eq!(answer(&pass, Some(BASE), &"4".repeat(40)), None);
+    assert_eq!(answer(&pass, Some(&"4".repeat(40)), TREE), None);
+    assert_eq!(answer(&pass, None, TREE), None);
+    let mut narrowed = pass.clone();
+    narrowed.steps[1].changed_paths = Some(3);
+    assert_eq!(answer(&narrowed, Some(BASE), TREE), None);
+    let mut partial = pass.clone();
+    partial.steps.pop();
+    assert_eq!(answer(&partial, Some(BASE), TREE), None);
+    let mut merged = pass.clone();
+    merged.checkout_sha = Some("7".repeat(40));
+    assert_eq!(answer(&merged, Some(BASE), TREE), None);
+    let mut other = pass;
+    other.head = Some("5".repeat(40));
+    other.checkout_sha = other.head.clone();
+    assert_eq!(answer(&other, Some(BASE), TREE), None);
+}
+
+/// hgl-ai#2351 at 24ff4038 (2026-12-18): author builds 20261218-054113-91363c (linux192)
+/// and 20261218-054112-6cacfb (mac192) ran beside the ahead gates 20261218-054810-2d91cd
+/// and 20261218-054810-dfa528 on the same lanes, same head, tree and recipe 474958.
+/// Now each gate attaches to its lane's author build. The Linux author build failed in
+/// `credential-isolation-integration`, a step the gate's path selection leaves out, so
+/// that gate runs its own plan; the macOS pass answers its gate.
+#[tokio::test(start_paused = true)]
+async fn the_observed_ready_race_pairs_share_one_execution() {
+    const HEAD: &str = "24ff4038d60bfc7d8c092791e32b5acea11585d6";
+    const MAIN: &str = "8e74b92d23d9b17abcbaae035c02c9cce6da0155";
+    const TREE: &str = "ed1d84aadb9bdcd6fd54555bce1fdf866d80bbc7";
+    const RECIPE: u64 = 474958;
+    let plan = [
+        "test",
+        "clippy",
+        "credential-isolation-integration",
+        "package",
+    ];
+    for (author_id, gate_id, label, platform, author_ends) in [
+        (
+            "20261218-054113-91363c",
+            "20261218-054810-2d91cd",
+            "linux192",
+            "linux",
+            BuildStatus::Fail,
+        ),
+        (
+            "20261218-054112-6cacfb",
+            "20261218-054810-dfa528",
+            "mac192",
+            "macos",
+            BuildStatus::Pass,
+        ),
+    ] {
+        let facts = lane(label, platform);
+        let a = BuildJob {
+            id: author_id.into(),
+            repo: "hgl-ai".into(),
+            head: HEAD.into(),
+            issue: 1017,
+            requester: "w72".into(),
+            ..author(author_id)
+        };
+        let g = BuildJob {
+            id: gate_id.into(),
+            repo: "hgl-ai".into(),
+            head: HEAD.into(),
+            base: Some(MAIN.into()),
+            issue: 2351,
+            verdict: Some(platform.into()),
+            at_ready: true,
+            requester: "hub, ahead".into(),
+            ..author(gate_id)
+        };
+        let ai = Identity::of(&a, RECIPE, &plan, &facts).unwrap();
+        let gi = Identity::gate(&g, RECIPE, &plan, &facts).unwrap();
+        assert_eq!(ai, gi);
+        let key = ai.key();
+        let me = |id: &str, gate: bool| Me {
+            label: label.into(),
+            ..me(id, gate)
+        };
+        let hub = Fake::new();
+        assert_eq!(
+            admit(
+                &mut hub.clone(),
+                &me(author_id, false),
+                &ai,
+                &POLICY,
+                None,
+                || false
+            )
+            .await
+            .unwrap(),
+            Some(Outcome::Run(Some(key.clone())))
+        );
+        let follower = {
+            let (mut hub, gi, me) = (hub.clone(), gi.clone(), me(gate_id, true));
+            async move { admit(&mut hub, &me, &gi, &POLICY, None, || false).await }
+        };
+        let ends = {
+            let (mut hub, key) = (hub.clone(), key.clone());
+            async move {
+                hub.a_job_follows().await;
+                let mut s = summary(author_id, label, author_ends, hub.now());
+                s.repo = "hgl-ai".into();
+                s.head = Some(HEAD.into());
+                s.checkout_sha = Some(HEAD.into());
+                s.tree = Some(TREE.into());
+                s.recipe_rev = Some(RECIPE);
+                s.issue = Some(1017);
+                s.total_steps = Some(4);
+                let integration = if author_ends == BuildStatus::Fail {
+                    StepStatus::Fail
+                } else {
+                    StepStatus::Pass
+                };
+                s.steps = vec![
+                    step("test", StepStatus::Pass, Some(StepSelection::Unavailable)),
+                    step("clippy", StepStatus::Pass, Some(StepSelection::Unavailable)),
+                    step(
+                        "credential-isolation-integration",
+                        integration,
+                        Some(StepSelection::Unavailable),
+                    ),
+                    package(),
+                ];
+                conclude(&mut hub, &key, &s).await.unwrap();
+                s
+            }
+        };
+        let (answered, leader) = race(follower, ends).await;
+        match (author_ends, answered.unwrap().unwrap()) {
+            (BuildStatus::Fail, Outcome::Run(Some(k))) => {
+                // The gate leads now; the author build stays the one execution so far.
+                assert_eq!(k, key);
+                assert_eq!(hub.record(&key).unwrap().leader, gate_id);
+            }
+            (BuildStatus::Pass, Outcome::Answer(s, ReuseKind::Attached)) => {
+                assert_eq!(
+                    Some(*s.clone()),
+                    leader.as_ref().map(crate::summary::bounded)
+                );
+                let mut own = gate_own(&g, hub.now());
+                own.repo = "hgl-ai".into();
+                own.head = Some(HEAD.into());
+                own.issue = Some(2351);
+                let v = gate_answer(
+                    own,
+                    &s,
+                    ReuseKind::Attached,
+                    hub.now(),
+                    Some(MAIN.into()),
+                    TREE,
+                )
+                .and_then(|s| VerdictValue::of(&s))
+                .unwrap();
+                assert_eq!(
+                    (
+                        v.word,
+                        v.head.as_str(),
+                        v.main.as_str(),
+                        v.tree.as_deref(),
+                        v.id.as_deref()
+                    ),
+                    (VerdictWord::Pass, HEAD, MAIN, Some(TREE), Some(gate_id))
+                );
+                assert_eq!(hub.record(&key).unwrap().leader, author_id);
+            }
+            (_, other) => panic!("{label}: {other:?}"),
+        }
+        assert_eq!(hub.follows(), 1);
+    }
+}

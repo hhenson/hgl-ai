@@ -1279,6 +1279,23 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   Once another job holds the record, the follower takes its leader's failure but never its
   pass (later runs may have been judged): it is admitted afresh, as a new job would be.
 
+  **A pull request head (hgl-ai#2354).** An author job of a pull request's head (an
+  issue, no `base`, no explicit steps or trigger, no worktree, no `keep_going`) and a
+  gate job (`verdict`, not `full`, a `base` commit, no train base, no steps or pinned
+  recipe) share one record. Its identity is the head's: repository, head, recipe revision,
+  step plan, `cold` and the lane, with no base, pull request or verdict name. The gate
+  admits only after its own checkout. The builder proves the checkout is the head
+  itself, with `base` an ancestor, a clean status and an index on the head's tree. A
+  merge commit, or any doubt, runs the gate as before. A gate holds its slot while it
+  follows; its `running` verdict is rewritten if it then runs. Between kinds, and
+  between gates, only a pass that ran every step answers. That means: checkout at the
+  head, every planned step passed, except those the trigger leaves out, and none
+  left out or narrowed by path. An author pass (no base, so no path selection) answers
+  a gate. A gate's pass answers an author only where its path selection kept every
+  step. A fail, a stop, a not-run or a partial plan answers no job of another kind,
+  attached or not. A gate answered so writes its own verdict: its id, the leader's
+  steps, `reused`, and the `base_sha` and `tree` of its own checkout.
+
   Guarantees:
   1. **Same work.** A job that did not run reports the result of an execution on its own
      lane with its own identity. An execution under another recipe revision never ends
@@ -1294,16 +1311,19 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   4. **Bounded wait.** A follower waits at most its leader's budget (its steps' time
      limits and 15 minutes); a leader whose builder is missing from three reads 5 s
      apart is taken over.
-  5. **Gates untouched.** Gate jobs (`verdict`, `full`), projected train bases and a
-     `base` that is not a commit are not admitted. An answered job writes no verdict;
-     its summary and receipt carry its own id and requester, the leader's steps and
-     result, and `reused` (`from`, `host`, `how`: `attached` or `pass`).
+  5. **Gates proved, never weakened.** Full verdicts, projected train bases, gate
+     reruns and a `base` that is not a commit are not admitted. A gate joins a head's
+     record only as above. An answered author job writes no verdict. Every answered
+     job's summary and receipt carry its own id and requester, the leader's steps and
+     result, and `reused` (`from`, `host`, `how`: `attached` or `pass`). An answer
+     never ends a record.
   6. **Proof.** The refusal and expiry paths are unit-tested on virtual time; an
      integration test shows a resubmit loop as one recipe run; `dedupe = false` turns
      admission off.
 
   Limits: one lane only (sharing across lanes, and a tool known only as "on PATH" that
-  is upgraded on the lane inside the window, are hgl-ai#1747). Each subscriber still uses one
+  is upgraded on the lane inside the window, are hgl-ai#1747). A gate sent to another
+  lane than its head's author job runs there. Each subscriber still uses one
   unacknowledged delivery within the inbox limit. After a leader is retried under another recipe revision, its old
   record stays running until its budget ends (hgl-ai#1748). Worktree snapshots are
   deterministic (fixed author, date and message), so the same worktree on the same HEAD

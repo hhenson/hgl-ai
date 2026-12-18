@@ -2059,27 +2059,31 @@ async fn execute_job(
             }),
             ..meta.clone()
         };
-        if job.verdict.is_some() && budget.holds(lane.await_wake(bus, cancel)).await {
-            let mut s = s0.clone();
-            s.base_sha = ws.base_sha.clone();
-            // Bounded: every step's two attempts and a margin. A builder not done by then
-            // is presumed gone, and the gate asks another (BUILD-15).
-            let until = running_until(&stored.recipe, lane.exec.platform(), chrono::Utc::now());
-            // Under the stop budget, as the job's other writes.
-            match budget
-                .run(store::verdict_put_claimed(bus, job, &s, Some(until), seq))
-                .await
-            {
-                Some(Ok(true)) => {}
-                Some(Ok(false)) => {
-                    tracing::info!(builder = %lane.label, "{}: a later gate build holds the verdict", job.id)
+        if job.verdict.is_some() {
+            write_running(bus, lane, job, &s0, &ws, &stored, seq, cancel, budget).await;
+        }
+        // hgl-ai#2354: a gate whose prepared checkout is its head shares that head's
+        // execution with its author jobs, after the proof and before any step.
+        if job.verdict.is_some() && !gate_rerun && !retried && crate::admit::shares_head(job) {
+            let shared = Box::pin(share_head(
+                bus, lane, settings, job, &stored, &s0, &ws, cancel, seq,
+            ))
+            .await;
+            let answered = match shared {
+                Shared::Run { followed } => {
+                    // The wait spent part of the bound the running verdict gave.
+                    if followed {
+                        write_running(bus, lane, job, &s0, &ws, &stored, seq, cancel, budget).await;
+                    }
+                    None
                 }
-                Some(Err(e)) => {
-                    tracing::warn!(builder = %lane.label, "writing the verdict of {}: {e}", job.id)
-                }
-                None => {
-                    tracing::warn!(builder = %lane.label, "writing the verdict of {}: no answer in time", job.id)
-                }
+                Shared::Answer(s) => Some(Some(*s)),
+                Shared::Retry => Some(None),
+            };
+            if let Some(answer) = answered {
+                let keep = answer.as_ref().is_some_and(ran_to_end);
+                lease_release(lane, job, ws, lease, keep).await;
+                return answer;
             }
         }
         let mut env = driver::build_env(&job.id, &ws);
@@ -2211,29 +2215,8 @@ async fn execute_job(
             driven.summary.reason = Some("ahead pull request landed or closed".into());
         }
         // Cleanup is part of done.
-        if let Some(j) = &ws.job {
-            lane.live
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(j);
-        }
-        let (ex, w) = (lane.exec.clone(), ws.clone());
         let keep = !driven.unreachable && ran_to_end(&driven.summary);
-        if let Err(stale) =
-            blocking(move || clean_and_release(|| ex.cleanup(&w), ex.as_ref(), lease, keep)).await
-        {
-            let (e, lease) = *stale;
-            tracing::warn!(builder = %lane.label, "cleaning up {}: {e:?}; retrying when the remote answers", job.id);
-            lane.stale
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(Stale {
-                    id: job.id.clone(),
-                    workspace: ws,
-                    slot: lease,
-                    keep,
-                });
-        }
+        lease_release(lane, job, ws, lease, keep).await;
         // Fail-fast interrupts siblings too. An ordinary shutdown preserves
         // the failure, but a sibling that lost local supervision needs takeover.
         let fenced = driven.unreachable && lane.step_fence().is_some();
@@ -2297,6 +2280,204 @@ async fn execute_job(
             return None;
         }
         return Some(driven.summary);
+    }
+}
+
+/// Remove a job's workspace and release (or keep warm) its build slot. A remote that
+/// does not answer leaves it for [`retry_stale`].
+async fn lease_release(
+    lane: &Lane,
+    job: &BuildJob,
+    ws: Workspace,
+    lease: Option<Lease>,
+    keep: bool,
+) {
+    if let Some(j) = &ws.job {
+        lane.live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(j);
+    }
+    let (ex, w) = (lane.exec.clone(), ws.clone());
+    if let Err(stale) =
+        blocking(move || clean_and_release(|| ex.cleanup(&w), ex.as_ref(), lease, keep)).await
+    {
+        let (e, lease) = *stale;
+        tracing::warn!(builder = %lane.label, "cleaning up {}: {e:?}; retrying when the remote answers", job.id);
+        lane.stale
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Stale {
+                id: job.id.clone(),
+                workspace: ws,
+                slot: lease,
+                keep,
+            });
+    }
+}
+
+/// Write a gate job's `running` verdict from now (BUILD-15).
+#[allow(clippy::too_many_arguments)]
+async fn write_running(
+    bus: &Bus,
+    lane: &Lane,
+    job: &BuildJob,
+    s0: &Summary,
+    ws: &Workspace,
+    stored: &store::Stored,
+    seq: u64,
+    cancel: &Cancel,
+    budget: &StopBudget,
+) {
+    if !budget.holds(lane.await_wake(bus, cancel)).await {
+        return;
+    }
+    let mut s = s0.clone();
+    s.base_sha = ws.base_sha.clone();
+    // Bounded: every step's two attempts and a margin. A builder not done by then
+    // is presumed gone, and the gate asks another (BUILD-15).
+    let until = running_until(&stored.recipe, lane.exec.platform(), chrono::Utc::now());
+    // Under the stop budget, as the job's other writes.
+    match budget
+        .run(store::verdict_put_claimed(bus, job, &s, Some(until), seq))
+        .await
+    {
+        Some(Ok(true)) => {}
+        Some(Ok(false)) => {
+            tracing::info!(builder = %lane.label, "{}: a later gate build holds the verdict", job.id)
+        }
+        Some(Err(e)) => {
+            tracing::warn!(builder = %lane.label, "writing the verdict of {}: {e}", job.id)
+        }
+        None => {
+            tracing::warn!(builder = %lane.label, "writing the verdict of {}: no answer in time", job.id)
+        }
+    }
+}
+
+/// What a gate job's head admission (hgl-ai#2354) made of it.
+enum Shared {
+    /// Run its steps: it leads the head's record, or nothing could be shared. `followed`:
+    /// it waited for a leader first.
+    Run { followed: bool },
+    /// The head's pass, verified against its own prepared checkout.
+    Answer(Box<Summary>),
+    /// Stopped or cancelled while waiting: back to the caller, as a claim's retry.
+    Retry,
+}
+
+/// Admit a gate job whose checkout is prepared under its head's identity
+/// (hgl-ai#2354). The proof comes first: the prepared checkout must be the head
+/// itself, `base` its ancestor, clean. Only then may it join an author job of the
+/// head, or another gate whose pass ran every step, on this lane. An answer takes
+/// the leader's steps and the merged base and tree the gate itself prepared. Any
+/// doubt runs it.
+#[allow(clippy::too_many_arguments)]
+async fn share_head(
+    bus: &Arc<Bus>,
+    lane: &Lane,
+    settings: &Settings,
+    job: &BuildJob,
+    stored: &store::Stored,
+    s0: &Summary,
+    ws: &Workspace,
+    cancel: &Cancel,
+    seq: u64,
+) -> Shared {
+    use crate::admit::{self, Outcome};
+    let run = Shared::Run { followed: false };
+    let Some(base) = job.base.clone() else {
+        return run;
+    };
+    let Some((identity, me)) = gate_identity(lane, settings, job, stored) else {
+        return run;
+    };
+    let (ex, w, head, prepared) = (
+        lane.exec.clone(),
+        ws.clone(),
+        job.head.clone(),
+        ws.base_sha.clone(),
+    );
+    let proof = blocking(move || {
+        admit::fast_forward_tree(&head, &base, prepared.as_deref(), |args| {
+            let out = ex.git(&w.src, args).ok()?;
+            // Exit 1 answers `merge-base --is-ancestor` (not an ancestor); any other
+            // failure, or a diagnostic, shows nothing.
+            matches!(out.code, Some(0 | 1))
+                .then_some(())
+                .filter(|()| out.stderr.trim().is_empty())
+                .map(|()| (out.ok, out.stdout))
+        })
+    })
+    .await;
+    let Some(tree) = proof else {
+        return run;
+    };
+    let dir = lane.logs.join(&job.id);
+    let key = identity.key();
+    let attached = admit::restore_attached(&dir, &key);
+    // A landed or closed ahead pull request stops its follower as it would its steps.
+    let closed = Arc::new(AtomicBool::new(false));
+    let watch = job.at_ready.then(|| {
+        let (bus, job, closed) = (bus.clone(), job.clone(), closed.clone());
+        tokio::spawn(async move {
+            if ahead_stop(&bus, &job).await.unwrap_or(false) {
+                closed.store(true, Ordering::SeqCst);
+            }
+        })
+    });
+    let followed = AtomicBool::new(false);
+    let mut hub = admit::BusHub {
+        bus,
+        show: |a: hgl_ai_proto::build::Admission| {
+            followed.store(true, Ordering::SeqCst);
+            if let Err(e) = admit::save_attached(&dir, &key, &a.leader) {
+                tracing::warn!("{}: recording its attachment: {e}", job.id);
+            }
+            let mut s = s0.clone();
+            s.base_sha = ws.base_sha.clone();
+            s.reason = Some(format!("attached to build {} on {}", a.leader, a.label));
+            async move {
+                if let Err(e) = store::run_put_claimed(bus, &s, job, seq).await {
+                    tracing::warn!("writing run {}: {e}", s.id);
+                }
+            }
+        },
+    };
+    let admitted = admit::admit(&mut hub, &me, &identity, &lane.admission, attached, || {
+        cancel.is_cancelled() || closed.load(Ordering::SeqCst)
+    })
+    .await;
+    if let Some(w) = watch {
+        w.abort();
+    }
+    let followed = followed.load(Ordering::SeqCst);
+    match admitted {
+        Ok(Some(Outcome::Run(Some(led)))) => {
+            if let Err(e) = admit::save_lead(&dir, &led, stored.revision) {
+                tracing::warn!("{}: recording its admission: {e}", job.id);
+            }
+            Shared::Run { followed }
+        }
+        Ok(Some(Outcome::Answer(leader, how))) => {
+            let now = chrono::Utc::now();
+            match admit::gate_answer(s0.clone(), &leader, how, now, ws.base_sha.clone(), &tree) {
+                Some(s) => {
+                    tracing::info!(builder = %lane.label, "{}: {} build {} of its head", job.id, how.as_str(), leader.id);
+                    Shared::Answer(Box::new(s))
+                }
+                None => Shared::Run { followed },
+            }
+        }
+        Ok(Some(Outcome::Run(None))) => Shared::Run { followed },
+        Ok(None) if closed.load(Ordering::SeqCst) && !cancel.is_cancelled() => {
+            Shared::Answer(Box::new(stopped_after_closure(s0.clone())))
+        }
+        Ok(None) => Shared::Retry,
+        Err(e) => {
+            tracing::warn!(builder = %lane.label, "admitting gate {} by its head: {e}; running it", job.id);
+            Shared::Run { followed }
+        }
     }
 }
 
@@ -2367,6 +2548,33 @@ fn identity(
     job: &BuildJob,
     stored: &store::Stored,
 ) -> Option<(crate::admit::Identity, crate::admit::Me)> {
+    admission_identity(lane, settings, job, stored, crate::admit::Identity::of)
+}
+
+/// A gate job's identity once its prepared checkout is its head (hgl-ai#2354): the
+/// head's, shared with the author jobs of that head. It holds its slot throughout.
+fn gate_identity(
+    lane: &Lane,
+    settings: &Settings,
+    job: &BuildJob,
+    stored: &store::Stored,
+) -> Option<(crate::admit::Identity, crate::admit::Me)> {
+    let (identity, mut me) =
+        admission_identity(lane, settings, job, stored, crate::admit::Identity::gate)?;
+    me.gate = true;
+    Some((identity, me))
+}
+
+type IdentityOf =
+    fn(&BuildJob, u64, &[&str], &crate::admit::LaneFacts) -> Option<crate::admit::Identity>;
+
+fn admission_identity(
+    lane: &Lane,
+    settings: &Settings,
+    job: &BuildJob,
+    stored: &store::Stored,
+    of: IdentityOf,
+) -> Option<(crate::admit::Identity, crate::admit::Me)> {
     use crate::admit;
     if !lane.admission.dedupe {
         return None;
@@ -2431,10 +2639,11 @@ fn identity(
         image_digest: r.image_digest,
         toolchains,
     };
-    let identity = admit::Identity::of(job, stored.revision, &names, &facts)?;
+    let identity = of(job, stored.revision, &names, &facts)?;
     let me = admit::Me {
         handover: None,
         has_slot: true,
+        gate: false,
         id: job.id.clone(),
         label: lane.label.clone(),
         budget: running_budget(&plan),
