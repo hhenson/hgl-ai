@@ -1,3 +1,6 @@
+#[path = "train_review.rs"]
+mod renewal;
+
 use super::*;
 use crate::train;
 use hgl_ai_proto::build::{BuilderRecord, Platform, builder_inbox};
@@ -8643,10 +8646,672 @@ async fn moved_gpt_car_drops_pending_handoff_after_coordinator_delivery() {
     moved_gpt_review("handoff concurrent").await;
 }
 
+#[tokio::test]
+async fn moved_gpt_car_renews_an_answered_request_after_main_moves() {
+    moved_gpt_review("stale").await;
+    moved_gpt_review("sleeping").await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_renews_when_an_answer_loses_its_live_binding() {
+    for case in [
+        "shared effort",
+        "shared model",
+        "pinned effort",
+        "pinned model",
+    ] {
+        Box::pin(moved_gpt_review(case)).await;
+    }
+}
+
+#[tokio::test]
+async fn moved_gpt_car_only_honors_identity_consistent_direct_findings() {
+    for case in ["direct finding", "direct mismatched finding"] {
+        Box::pin(moved_gpt_review(case)).await;
+    }
+}
+
+#[tokio::test]
+async fn moved_gpt_car_preserves_verified_independent_direct_coverage() {
+    for case in ["direct", "direct wrong key", "direct contributor"] {
+        Box::pin(moved_gpt_review(case)).await;
+    }
+}
+
+#[tokio::test]
+async fn moved_gpt_car_renews_a_resolved_objection_once_per_assigned_turn() {
+    Box::pin(renew_assigned_turn(false)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_requires_the_assigned_revision_for_legacy_handoff_completion() {
+    Box::pin(renew_assigned_turn(true)).await;
+}
+
+async fn renew_assigned_turn(legacy: bool) {
+    use crate::gate::policy::{StageReviewers, VerifiedReviews};
+    use hgl_ai_proto::{Family, Role, Verdict};
+
+    let (hub, bus) = review_hub().await;
+    let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
+    let mut s = fx.s.clone();
+    authorize_review_hub(&hub, &bus, &mut s);
+    s.gates
+        .entry("alpha".into())
+        .or_default()
+        .reviewer_keys
+        .insert("r1".into(), bus.nkey_public().unwrap());
+    let head = "b".repeat(40);
+    let main = "a".repeat(40);
+    fx.api.set(|r| {
+        r.commit(&"c".repeat(40), &main);
+        r.main.clone_from(&main);
+        r.pull(7, &head);
+    });
+    register_author(&bus, "alpha", Family::Gpt).await;
+    crate::authors::record(&bus, "alpha", 7, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    let first = "gpt-6.2-sol";
+    let next = "gpt-6.3-sol";
+    review_host(&bus, &[("r1", "reviewer", "gpt", first)]).await;
+    let mut body = state::parse_receipt(&fixture("receipt.json")).unwrap();
+    body.family = Family::Gpt;
+    body.head.clone_from(&head);
+    let reply = |verdict, revision: &str, model: &str, stamp: &str| {
+        let mut r = body.clone();
+        r.verdict = verdict;
+        r.main = revision.into();
+        r.model = model.into();
+        let mut n = Note::new(
+            r.reviewer.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&r).unwrap(),
+        );
+        n.head = Some(head.clone());
+        n.receipt_identity = Some((Role::Reviewer, "gpt".into(), stamp.into()));
+        n
+    };
+    let lock = LandLock::acquire(&bus, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&bus, "alpha").await.unwrap();
+    let mut car = test_car(7, &head);
+    car.own = HEAD.into();
+    car.merge = Some(train::MergeKind::Author);
+    car.review_asked = Some(head.clone());
+    snapshot.train.cars.push(car.clone());
+    train::write(&bus, "alpha", &lock, &mut snapshot)
+        .await
+        .unwrap();
+    let renew = async |revision: &str| {
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
+            train::stale_answer(
+                &forge,
+                &bus,
+                &s,
+                "alpha",
+                &car,
+                (revision, revision),
+                &mut train::CarGate::Wait,
+            )
+            .await
+            .unwrap()
+        })
+        .await
+    };
+    let proof = async |seq| {
+        VerifiedReviews::read(
+            &bus,
+            &s,
+            "alpha",
+            7,
+            (&head, &main),
+            std::iter::once((seq, "r1")),
+        )
+        .await
+        .unwrap()
+        .is_some()
+    };
+    let request = async || {
+        let mut saved = train::read(&bus, "alpha").await.unwrap();
+        fx.run(train::request_review(
+            &fx.gh, &s, &bus, "alpha", &lock, &mut saved, 0,
+        ))
+        .await
+        .unwrap();
+    };
+    bus.send(&reply(Verdict::Findings, &main, first, first))
+        .await
+        .unwrap();
+    assert!(!renew(&main).await);
+    bus.send(&reply(Verdict::Clean, &main, first, next))
+        .await
+        .unwrap();
+    assert!(!renew(&main).await);
+    let clean = bus
+        .send(&reply(Verdict::Clean, &main, first, first))
+        .await
+        .unwrap()
+        .seq;
+    assert!(proof(clean).await);
+    assert!(!renew(&main).await);
+    review_host(&bus, &[("r1", "reviewer", "gpt", next)]).await;
+    assert!(!proof(clean).await);
+    assert!(renew(&main).await);
+    request().await;
+
+    // Neither a stale direct original nor a conflicting current stamp
+    // completes the newly published handoff.
+    let old = "d".repeat(40);
+    let stale = bus
+        .send(&reply(Verdict::Clean, &old, next, next))
+        .await
+        .unwrap()
+        .seq;
+    assert!(!renew(&main).await);
+    request().await;
+    bus.send(&reply(Verdict::Clean, &main, next, first))
+        .await
+        .unwrap();
+    assert!(!renew(&main).await);
+    request().await;
+    let hosts = bus.hosts().await.unwrap();
+    let reviewers = StageReviewers {
+        settings: &s,
+        hosts: &hosts,
+        bus: Some(&bus),
+        repo: "alpha",
+    };
+    let turns = reviewers
+        .requests(
+            &bus,
+            7,
+            &head,
+            &Default::default(),
+            &crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap(),
+            &mut Some(main.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(turns.answered, stale);
+    assert!(turns.train_waiting());
+    let notes = bus
+        .read_page(std::slice::from_ref(&s.controller), 1, 100)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| n.note.body.contains("Review handoff:"))
+            .count(),
+        1
+    );
+
+    let mut ask = Note::new(
+        s.controller.clone(),
+        body.reviewer.clone(),
+        Kind::Review,
+        "renew",
+    );
+    ask.repo = Some("alpha".into());
+    ask.issue = 7;
+    ask.head = Some(head.clone());
+    crate::routing::stamp_review(&bus, &s, &mut ask)
+        .await
+        .unwrap();
+    let assigned = bus.send(&ask).await.unwrap().seq;
+    let older = "e".repeat(40);
+    bus.send(&reply(Verdict::Clean, &older, next, next))
+        .await
+        .unwrap();
+    assert!(!renew(&main).await);
+    request().await;
+    let notes = bus
+        .read_page(std::slice::from_ref(&s.controller), 1, 100)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| n.note.body.contains("Review handoff:"))
+            .count(),
+        1
+    );
+    let pending = reviewers
+        .requests(
+            &bus,
+            7,
+            &head,
+            &Default::default(),
+            &crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap(),
+            &mut Some(main.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(pending.blocked() && pending.train_waiting());
+    let mut fresh = reply(Verdict::Clean, &main, next, next);
+    if legacy {
+        fresh.receipt_identity = None;
+        let mut empty = fresh.clone();
+        let mut statement = state::parse_receipt(&empty.body).unwrap();
+        statement.evidence.clear();
+        empty.body = serde_json::to_string(&statement).unwrap();
+        let missing = bus.send(&empty).await.unwrap().seq;
+        assert!(!proof(missing).await);
+        assert!(!renew(&main).await);
+    } else {
+        fresh.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+            owner_approval: None,
+            stream: Some(bus.notes_tail().await.unwrap().0),
+            request: assigned,
+            base: "origin/main".into(),
+            main: main.clone(),
+        }));
+    }
+    let seq = bus.send(&fresh).await.unwrap().seq;
+    assert!(proof(seq).await);
+    assert!(!renew(&main).await);
+    assert!(renew(&"c".repeat(40)).await);
+    bus.send(&reply(Verdict::Findings, &main, next, next))
+        .await
+        .unwrap();
+    assert!(!renew(&"c".repeat(40)).await);
+    lock.release().await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_replays_a_legacy_answer_after_main_advances_before_assignment() {
+    Box::pin(replay_legacy_handoff(InitialHandoff::New)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_recovers_a_retained_handoff_without_a_base() {
+    Box::pin(replay_legacy_handoff(InitialHandoff::Controller)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_recovers_an_old_coordinator_handoff_in_the_controller_inbox() {
+    Box::pin(replay_legacy_handoff(InitialHandoff::OldCoordinator)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_keeps_the_assigned_path_when_the_bridge_key_is_also_pinned() {
+    Box::pin(replay_legacy_handoff(InitialHandoff::PinnedBridge)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_preserves_history_when_the_reviewer_leaves_the_host() {
+    Box::pin(replay_legacy_handoff(InitialHandoff::Offline)).await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_keeps_a_ready_assignment_pending_after_an_off_main_clean() {
+    Box::pin(replay_legacy_handoff(InitialHandoff::Ready)).await;
+}
+
+enum InitialHandoff {
+    New,
+    Controller,
+    OldCoordinator,
+    PinnedBridge,
+    Offline,
+    Ready,
+}
+
+async fn replay_legacy_handoff(source: InitialHandoff) {
+    use crate::gate::policy::VerifiedReviews;
+    use hgl_ai_install::{
+        nats::Auth,
+        users::{Registry, Role},
+    };
+    use hgl_ai_proto::{Family, Verdict};
+
+    struct Waiting;
+    impl train::Inspect for Waiting {
+        async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
+            Ok(train::CarGate::Wait)
+        }
+    }
+
+    // The car already contains all tips, so the pass can renew
+    // review without needing another merge first.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    git(path, &["init", "--quiet", "--template=", "-b", "main"]);
+    let commit = |name| {
+        git(path, &["commit", "--allow-empty", "-qm", name]);
+        git(path, &["rev-parse", "HEAD"])
+    };
+    let old = commit("before A");
+    let a = commit("A");
+    let b = commit("B");
+    let c = commit("C");
+    let d = commit("D");
+    let side = "f".repeat(40);
+    git(path, &["switch", "-c", "car"]);
+    let head = commit("car");
+    let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
+    let mut s = fx.s.clone();
+    let mut users = Registry::default();
+    let admin = users.issue("admin", Role::Admin, false).unwrap();
+    let coord = users.issue("coord", Role::Coord, false).unwrap();
+    let controller = users
+        .issue_for_seat("dispatch", Role::Controller, false, Some(&s.controller))
+        .unwrap();
+    let worker = users.issue("review", Role::Seat, false).unwrap();
+    let hub = hub_with_auth(&Auth::Users(&users)).unwrap();
+    let connect = async |c: &str| {
+        Bus::connect_with(&hub.url, hgl_ai_bus::parse_credential(c).unwrap())
+            .await
+            .unwrap()
+    };
+    let admin = connect(&admin).await;
+    admin.provision().await.unwrap();
+    let bus = connect(&coord).await;
+    let controller = connect(&controller).await;
+    let reviewer = connect(&worker).await;
+    // The controller control has only a direct pin. PinnedBridge
+    // independently registers the same key for the assigned path too.
+    review_registry(
+        &hub,
+        &users,
+        &mut s,
+        if matches!(source, InitialHandoff::Controller) {
+            &[]
+        } else {
+            &["r1"]
+        },
+    );
+    let revisionless = !matches!(source, InitialHandoff::New);
+    let pinned = matches!(
+        source,
+        InitialHandoff::Controller | InitialHandoff::PinnedBridge
+    );
+    if pinned {
+        s.gates
+            .entry("alpha".into())
+            .or_default()
+            .reviewer_keys
+            .insert("r1".into(), reviewer.nkey_public().unwrap());
+    }
+    register_author(&admin, "alpha", Family::Gpt).await;
+    crate::authors::record(&admin, "alpha", 7, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    let model = "gpt-6.2-sol";
+    review_host(&admin, &[("r1", "reviewer", "gpt", model)]).await;
+    fx.api.set(|r| {
+        r.main.clone_from(&a);
+        r.commit(&a, &old);
+        r.commit(&b, &a);
+        r.commit(&c, &b);
+        r.commit(&d, &c);
+        r.commit(&side, &a);
+        r.pull(7, &head).branch = Some("car".into());
+    });
+    let lock = LandLock::acquire(&bus, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&bus, "alpha").await.unwrap();
+    let mut car = test_car(7, &head);
+    car.own.clone_from(&old);
+    car.merge = Some(train::MergeKind::Author);
+    car.ahead = Some(a.clone());
+    let mut handoff = Note::new(
+        s.controller.clone(),
+        s.controller.clone(),
+        Kind::Note,
+        format!(
+            "[{}] Review handoff: alpha#7 at {head}\n\nSelect an eligible first reviewer for a full review at the new head.",
+            s.controller_runtime
+        ),
+    );
+    if matches!(source, InitialHandoff::OldCoordinator) {
+        s.controller_runtime = "claude".into();
+        handoff.body = format!(
+            "[codex] Review handoff: alpha#7 at {head}\n\nSelect an eligible first reviewer for a full review at the new head."
+        );
+    }
+    handoff.repo = Some("alpha".into());
+    handoff.issue = 7;
+    handoff.head = Some(head.clone());
+    car.review_asked = revisionless.then(|| head.clone());
+    snapshot.train.cars.push(car);
+    train::write(&bus, "alpha", &lock, &mut snapshot)
+        .await
+        .unwrap();
+    let pass = async |dry_run| {
+        let mut saved = train::read(&bus, "alpha").await.unwrap();
+        fx.run(Box::pin(train::step_existing(
+            &fx.gh,
+            &s,
+            &bus,
+            "alpha",
+            &lock,
+            &mut saved,
+            &Waiting,
+            &[],
+            path.to_str().unwrap(),
+            dry_run,
+        )))
+        .await
+        .unwrap()
+        .lines
+    };
+    let handoffs = async || {
+        bus.read_page(std::slice::from_ref(&s.controller), 1, 100)
+            .await
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|n| {
+                n.note.body.contains("Review handoff:")
+                    && !n.note.body.ends_with("Wrong signer.")
+                    && !n.note.body.starts_with("[unknown]")
+            })
+            .map(|n| (n.note.sender, n.note.base))
+            .collect::<Vec<_>>()
+    };
+    let mut r = state::parse_receipt(&fixture("receipt.json")).unwrap();
+    r.family = Family::Gpt;
+    r.model = model.into();
+    r.head.clone_from(&head);
+    r.verdict = Verdict::Clean;
+    let reply = async |revision: &str, direct: bool| {
+        let mut r = r.clone();
+        r.main = revision.into();
+        let mut n = Note::new(
+            r.reviewer.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&r).unwrap(),
+        );
+        n.head = Some(head.clone());
+        n.repo = Some("alpha".into());
+        n.issue = 7;
+        if direct && revision == old && matches!(source, InitialHandoff::PinnedBridge) {
+            n.repo = None;
+            n.issue = 0;
+        }
+        if direct {
+            n.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
+        }
+        reviewer.send(&n).await.unwrap().seq
+    };
+    let proof = async |seq, revision: &str| {
+        VerifiedReviews::read(
+            &bus,
+            &s,
+            "alpha",
+            7,
+            (&head, revision),
+            std::iter::once((seq, "r1")),
+        )
+        .await
+        .unwrap()
+        .is_some()
+    };
+    let replay = async || {
+        let hosts = bus.hosts().await.unwrap();
+        let reviewers = crate::gate::policy::StageReviewers {
+            settings: &s,
+            hosts: &hosts,
+            bus: Some(&bus),
+            repo: "alpha",
+        };
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
+            Box::pin(reviewers.requests(&bus, 7, &head, &Default::default(), &forge, &mut None))
+                .await
+                .unwrap()
+        })
+        .await
+    };
+    let preview = ["#7: would request merge-only review"];
+    let execute = ["#7: requested merge-only review"];
+    let wait = ["#7: gate waiting"];
+    // A reviewer signing either publisher's envelope cannot stall the train.
+    for sender in [&s.controller, &s.coord_seat] {
+        let mut wrong = handoff.clone();
+        wrong.sender = sender.clone();
+        wrong.body.push_str(" Wrong signer.");
+        reviewer.send(&wrong).await.unwrap();
+        assert!(!replay().await.train_waiting());
+    }
+    if matches!(source, InitialHandoff::OldCoordinator) {
+        let mut bad_tag = handoff.clone();
+        bad_tag.body = bad_tag.body.replace("[codex]", "[unknown]");
+        bus.send(&bad_tag).await.unwrap();
+        assert!(!replay().await.train_waiting());
+    }
+    let initial = if matches!(source, InitialHandoff::Ready) {
+        (s.controller.clone(), None)
+    } else if revisionless {
+        let publisher = if matches!(source, InitialHandoff::Controller) {
+            &controller
+        } else {
+            &bus
+        };
+        publisher.send(&handoff).await.unwrap();
+        (s.controller.clone(), None)
+    } else {
+        assert_eq!(pass(true).await, preview);
+        assert!(handoffs().await.is_empty());
+        assert_eq!(pass(false).await, execute);
+        (s.coord_seat.clone(), Some(a.clone()))
+    };
+    if !matches!(source, InitialHandoff::Ready) {
+        assert!(replay().await.train_waiting());
+        assert_eq!(handoffs().await, std::slice::from_ref(&initial));
+    }
+    fx.api.set(|r| r.main.clone_from(&b));
+    let mut ask = Note::new(
+        s.controller.clone(),
+        r.reviewer.clone(),
+        Kind::Review,
+        "full review",
+    );
+    ask.repo = Some("alpha".into());
+    ask.issue = 7;
+    ask.head = Some(head.clone());
+    crate::routing::stamp_review(&bus, &s, &mut ask)
+        .await
+        .unwrap();
+    controller.send(&ask).await.unwrap();
+    if !revisionless || pinned {
+        let stale = reply(&old, pinned).await;
+        assert!(!proof(stale, &b).await);
+        assert!(replay().await.blocked());
+    }
+    let off_main = reply(&side, false).await;
+    assert!(!proof(off_main, &b).await);
+    assert!(replay().await.blocked());
+    assert_eq!(pass(true).await, wait);
+    assert_eq!(pass(false).await, wait);
+    let answer = reply(&b, matches!(source, InitialHandoff::PinnedBridge)).await;
+    assert!(proof(answer, &b).await);
+    assert!(!replay().await.train_waiting());
+    assert_eq!(pass(true).await, wait);
+    assert_eq!(pass(false).await, wait);
+    fx.api.set(|r| r.main.clone_from(&c));
+    assert!(!proof(answer, &c).await);
+    if matches!(source, InitialHandoff::Offline) {
+        review_host(&admin, &[("r1", "implementor", "gpt", model)]).await;
+        assert!(!proof(answer, &b).await);
+        assert!(!replay().await.train_waiting());
+        admin.host_del("review").await.unwrap();
+        assert!(!proof(answer, &b).await);
+    }
+    assert!(!replay().await.train_waiting());
+    let preview = ["#7: would request review renewal"];
+    let execute = ["#7: requested review renewal"];
+    assert_eq!(pass(true).await, preview);
+    if matches!(source, InitialHandoff::Ready) {
+        assert!(handoffs().await.is_empty());
+        assert_eq!(pass(false).await, execute);
+        assert_eq!(handoffs().await, [(s.coord_seat.clone(), Some(c))]);
+        lock.release().await;
+        return;
+    }
+    assert_eq!(handoffs().await, std::slice::from_ref(&initial));
+    assert_eq!(pass(false).await, execute);
+    let replacement = replay().await;
+    assert!(replacement.train_waiting() && !replacement.blocked());
+    fx.api.set(|r| r.main.clone_from(&d));
+    if matches!(source, InitialHandoff::Offline) {
+        review_host(&admin, &[("r1", "reviewer", "gpt", model)]).await;
+    }
+    assert_eq!(pass(true).await, wait);
+    assert_eq!(pass(false).await, wait);
+    ask.body.push_str(" Renew.");
+    crate::routing::stamp_review(&bus, &s, &mut ask)
+        .await
+        .unwrap();
+    let renewed = controller.send(&ask).await.unwrap().seq;
+    reply(&a, true).await;
+    assert!(replay().await.blocked());
+    assert_eq!(pass(true).await, wait);
+    assert_eq!(pass(false).await, wait);
+    assert_eq!(handoffs().await, [initial, (s.coord_seat.clone(), Some(c))]);
+    let mut exact = r.clone();
+    exact.main.clone_from(&d);
+    let mut receipt = Note::new(
+        r.reviewer.clone(),
+        s.controller.clone(),
+        Kind::Receipt,
+        serde_json::to_string(&exact).unwrap(),
+    );
+    receipt.repo = Some("alpha".into());
+    receipt.issue = 7;
+    receipt.head = Some(head.clone());
+    receipt.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
+    receipt.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+        owner_approval: None,
+        stream: Some(bus.notes_tail().await.unwrap().0),
+        request: renewed,
+        base: "origin/main".into(),
+        main: d.clone(),
+    }));
+    let current = reviewer.send(&receipt).await.unwrap().seq;
+    assert!(proof(current, &d).await);
+    assert!(!replay().await.train_waiting());
+    assert_eq!(pass(false).await, wait);
+    lock.release().await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_waits_for_the_exact_delta_predecessor() {
+    Box::pin(moved_gpt_review("delta")).await;
+}
+
 async fn moved_gpt_review(case: &str) {
     use hgl_ai_proto::Family;
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
+    let (h, b) = review_hub().await;
     let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
     let head = "b".repeat(40);
     fx.api.set(|r| {
@@ -8657,6 +9322,7 @@ async fn moved_gpt_review(case: &str) {
         .await
         .unwrap();
     let mut s = fx.s.clone();
+    authorize_review_hub(&h, &b, &mut s);
     let sol = Seat::new("r1").unwrap();
     let neon = Seat::new("r2").unwrap();
     let mut prior = state::parse_receipt(&fixture("receipt.json")).unwrap();
@@ -8696,6 +9362,11 @@ async fn moved_gpt_review(case: &str) {
         .find(|h| h.host == "review")
         .unwrap();
     host.seats[1].runtime = hgl_ai_proto::Runtime::Agy;
+    let drift = case.starts_with("shared ") || case.starts_with("pinned ");
+    if drift {
+        host.seats[0].effort = Some("high".into());
+        receipt.receipt_effort = host.seats[0].effort.clone();
+    }
     b.host_put(&host).await.unwrap();
 
     let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
@@ -8715,7 +9386,10 @@ async fn moved_gpt_review(case: &str) {
     direct.repo = Some("alpha".into());
     direct.issue = 7;
     direct.head = Some(head.clone());
-    if case.starts_with("contributor") {
+    crate::routing::stamp_review(&b, &s, &mut direct)
+        .await
+        .unwrap();
+    if case.starts_with("contributor") || case == "direct contributor" {
         b.state_put(
             &crate::authors::key("alpha", 7),
             "task 980\nfamily gpt r1 old-model\n",
@@ -8726,17 +9400,227 @@ async fn moved_gpt_review(case: &str) {
     if matches!(case, "delivered" | "contributor request") {
         b.send(&direct).await.unwrap();
     }
-    if case == "contributor receipt" {
+    if case.starts_with("direct") || case.starts_with("pinned ") {
+        let pin = if case == "direct wrong key" {
+            "untrusted".to_owned()
+        } else {
+            b.nkey_public().unwrap()
+        };
+        s.gates
+            .entry("alpha".into())
+            .or_default()
+            .reviewer_keys
+            .insert(sol.to_string(), pin);
+    }
+    if case.starts_with("direct") {
+        fx.api.set(|r| r.main = "a".repeat(40));
+        prior.main = "a".repeat(40);
         prior.head = head.clone();
+        if case.ends_with("finding") {
+            prior.verdict = hgl_ai_proto::Verdict::Findings;
+        }
+        receipt.body = serde_json::to_string(&prior).unwrap();
+        receipt.head = Some(head.clone());
+        receipt.issue = 0;
+        receipt.repo = None;
+        receipt.receipt_identity = Some((
+            hgl_ai_proto::Role::Reviewer,
+            "gpt".into(),
+            prior.model.clone(),
+        ));
+        if case == "direct mismatched finding" {
+            receipt.receipt_identity.as_mut().unwrap().2 = "gpt-6.3-astra".into();
+        }
+        let seq = b.send(&receipt).await.unwrap().seq;
+        if case.ends_with("finding") {
+            let reviewers = crate::gate::policy::StageReviewers {
+                settings: &s,
+                hosts: std::slice::from_ref(&host),
+                bus: Some(&b),
+                repo: "alpha",
+            };
+            let turns = Box::pin(reviewers.requests(
+                &b,
+                7,
+                &head,
+                &Default::default(),
+                &crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap(),
+                &mut None,
+            ))
+            .await
+            .unwrap();
+            let valid = case == "direct finding";
+            assert_eq!(turns.answered, if valid { seq } else { 0 });
+            assert_eq!(turns.blocked(), valid);
+        }
+    }
+    let mut superseded = None;
+    if drift || matches!(case, "stale" | "sleeping") {
+        fx.api.set(|r| r.main = "c".repeat(40));
+        superseded = Some(b.send(&direct).await.unwrap().seq);
+        direct.body.push_str(" renewed");
+        let active = b.send(&direct).await.unwrap().seq;
+        receipt.receipt_identity = Some((
+            hgl_ai_proto::Role::Reviewer,
+            "gpt".into(),
+            prior.model.clone(),
+        ));
+        receipt.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+            owner_approval: None,
+            stream: Some(b.notes_tail().await.unwrap().0),
+            request: active,
+            base: "origin/main".into(),
+            main: "a".repeat(40),
+        }));
+        snapshot.train.cars[0].review_asked = Some(head.clone());
+        prior.main = "a".repeat(40);
+    }
+    if case == "delta" {
+        let base = "d".repeat(40);
+        let main = "a".repeat(40);
+        fx.api.set(|r| {
+            r.main.clone_from(&main);
+            r.pull(8, &base);
+            r.commit(&head, &base);
+        });
+        direct.review.as_mut().unwrap().review_base = Some(base.clone());
+        let active = b.send(&direct).await.unwrap().seq;
+        receipt.receipt_identity = Some((
+            hgl_ai_proto::Role::Reviewer,
+            "gpt".into(),
+            prior.model.clone(),
+        ));
+        receipt.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+            owner_approval: None,
+            stream: Some(b.notes_tail().await.unwrap().0),
+            request: active,
+            base: "origin/main".into(),
+            main: main.clone(),
+        }));
+        prior.review_base = Some(base.clone());
+        prior.main.clone_from(&main);
+        prior.head.clone_from(&head);
         receipt.head = Some(head.clone());
         receipt.body = serde_json::to_string(&prior).unwrap();
         b.send(&receipt).await.unwrap();
+        snapshot.train.cars[0].review_asked = Some(head.clone());
+        snapshot.train.cars.insert(0, test_car(8, &base));
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
+            let car = &snapshot.train.cars[1];
+            for (actual, ahead, renew) in [
+                (&main, &base, false),
+                (&main, &main, true),
+                (&base, &base, false),
+            ] {
+                assert_eq!(
+                    train::stale_answer(
+                        &forge,
+                        &b,
+                        &s,
+                        "alpha",
+                        car,
+                        (actual, ahead),
+                        &mut train::CarGate::Wait
+                    )
+                    .await
+                    .unwrap(),
+                    renew
+                );
+            }
+            assert!(
+                !crate::gate::receipts_on_main(&fx.gh, &s, &b, "alpha", 7)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.receipt.head == head)
+            );
+        })
+        .await;
+    }
+    if drift || matches!(case, "contributor receipt" | "stale" | "sleeping") {
+        prior.head = head.clone();
+        receipt.head = Some(head.clone());
+        receipt.body = serde_json::to_string(&prior).unwrap();
+        let seq = b.send(&receipt).await.unwrap().seq;
         assert!(
             crate::gate::receipts(&b, &s, "alpha", 7)
                 .await
                 .unwrap()
                 .iter()
                 .any(|r| r.receipt.head == head)
+        );
+        if drift {
+            for changed in [false, true] {
+                if changed {
+                    if case.ends_with("effort") {
+                        host.seats[0].effort = Some("medium".into());
+                    } else {
+                        host.seats[0].model = "gpt-6.3-astra".into();
+                    }
+                    b.host_put(&host).await.unwrap();
+                }
+                let proof = Box::pin(crate::gate::policy::VerifiedReviews::read(
+                    &b,
+                    &s,
+                    "alpha",
+                    7,
+                    (&head, &prior.main),
+                    std::iter::once((seq, "r1")),
+                ))
+                .await
+                .unwrap();
+                assert_eq!(proof.is_some(), !changed, "{case}");
+                let renew = fx
+                    .run(async {
+                        let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
+                        train::stale_answer(
+                            &forge,
+                            &b,
+                            &s,
+                            "alpha",
+                            &snapshot.train.cars[0],
+                            (&prior.main, &prior.main),
+                            &mut train::CarGate::Wait,
+                        )
+                        .await
+                        .unwrap()
+                    })
+                    .await;
+                assert_eq!(renew, changed, "{case}");
+            }
+        }
+    }
+    if case == "sleeping" {
+        host.power = hgl_ai_proto::Power::Sleeping {
+            since: 1,
+            grace_until: 3,
+        };
+        b.host_put(&host).await.unwrap();
+    }
+    if let Some(old) = superseded {
+        let checkout = receipt.receipt_checkout.as_mut().unwrap();
+        checkout.request = old;
+        checkout.main = "c".repeat(40);
+        prior.main.clone_from(&checkout.main);
+        receipt.body = serde_json::to_string(&prior).unwrap();
+        b.send(&receipt).await.unwrap();
+        assert!(
+            fx.run(async {
+                let forge = crate::forge::for_repo(&fx.gh, &s, "alpha").unwrap();
+                train::stale_answer(
+                    &forge,
+                    &b,
+                    &s,
+                    "alpha",
+                    &snapshot.train.cars[0],
+                    (&prior.main, &prior.main),
+                    &mut train::CarGate::Wait,
+                )
+                .await
+            })
+            .await
+            .unwrap()
         );
     }
     if matches!(case, "delivered" | "unsent") {
@@ -8746,12 +9630,13 @@ async fn moved_gpt_review(case: &str) {
         let mut handoff = direct.clone();
         handoff.recipient = s.controller.clone();
         handoff.kind = Kind::Note;
+        handoff.review = None;
         handoff.body = format!(
             "Review handoff: alpha#7 at {head}\n\nFull Sol review at the new head. Follow ROLE-11 for the Astra final unless simple or small."
         );
         snapshot.train.pending = Some(pending_review(HEAD.into(), &head, handoff.clone()));
         if case == "handoff concurrent" {
-            direct.sender = s.coord_seat.clone();
+            direct.sender = s.controller.clone();
             direct.recipient = neon.clone();
         } else {
             direct = handoff;
@@ -8763,6 +9648,7 @@ async fn moved_gpt_review(case: &str) {
     if matches!(case, "handoff delivered" | "handoff concurrent") {
         b.send(&direct).await.unwrap();
     }
+    let index = usize::from(case == "delta");
     for _ in 0..2 {
         snapshot = train::read(&b, "alpha").await.unwrap();
         fx.run(train::request_review(
@@ -8772,12 +9658,15 @@ async fn moved_gpt_review(case: &str) {
             "alpha",
             &lock,
             &mut snapshot,
-            0,
+            index,
         ))
         .await
         .unwrap();
         assert!(snapshot.train.pending.is_none());
-        assert_eq!(snapshot.train.cars[0].review_asked.as_ref(), Some(&head));
+        assert_eq!(
+            snapshot.train.cars[index].review_asked.as_ref(),
+            Some(&head)
+        );
     }
     let notes = b
         .read_page(&[s.controller.clone(), sol, neon], 1, 100)
@@ -8790,13 +9679,25 @@ async fn moved_gpt_review(case: &str) {
         .collect();
     assert_eq!(
         at_head.len(),
-        if case.starts_with("contributor") {
+        if drift || matches!(case, "stale" | "sleeping") {
+            5
+        } else if case.starts_with("contributor")
+            || matches!(
+                case,
+                "delta" | "direct wrong key" | "direct contributor" | "direct mismatched finding"
+            )
+        {
             2
         } else {
             1
         },
         "{case}"
     );
+    if matches!(case, "direct" | "delta" | "direct finding") {
+        assert_eq!(at_head.last().unwrap().note.kind, Kind::Receipt);
+        lock.release().await;
+        return;
+    }
     if matches!(
         case,
         "delivered" | "handoff delivered" | "handoff concurrent"
@@ -8819,9 +9720,8 @@ async fn moved_gpt_review(case: &str) {
 
 #[tokio::test]
 async fn moved_gpt_car_requests_neon_with_sol_fallback_even_with_a_legacy_clean() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
+    let (h, b) = review_hub().await;
+    let mut fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
     let head = "b".repeat(40);
     fx.api.set(|r| {
         r.pull(7, &head);
@@ -8835,6 +9735,25 @@ async fn moved_gpt_car_requests_neon_with_sol_fallback_even_with_a_legacy_clean(
     car.own = HEAD.to_string();
     car.merge = Some(train::MergeKind::Author);
     snapshot.train.cars.push(car);
+    let refused = fx
+        .run(train::request_review(
+            &fx.gh,
+            &fx.s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snapshot,
+            0,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("unverified train review publisher")
+    );
+    assert!(snapshot.train.pending.is_none() && snapshot.train.cars[0].review_asked.is_none());
+    authorize_review_hub(&h, &b, &mut fx.s);
     fx.run(train::request_review(
         &fx.gh,
         &fx.s,

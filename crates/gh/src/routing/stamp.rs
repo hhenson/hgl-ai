@@ -126,6 +126,9 @@ impl StampHistory {
         let latest = mine.max_by_key(|seen| (seen.seq, &seen.head));
         let Some(latest) = latest else {
             return ReviewStamp {
+                stream: None,
+                earlier_scope: None,
+                review_base: None,
                 round: 1,
                 earlier: None,
                 findings: Vec::new(),
@@ -139,6 +142,9 @@ impl StampHistory {
             .collect();
         findings.sort_by_key(|seen| (seen.seq, &seen.reviewer));
         ReviewStamp {
+            stream: None,
+            earlier_scope: None,
+            review_base: None,
             round: u32::try_from(heads.len() + 1).unwrap_or(u32::MAX),
             earlier: Some(latest.head.clone()),
             findings: findings
@@ -174,7 +180,42 @@ pub async fn stamp_review(bus: &Bus, settings: &Settings, note: &mut Note) -> Re
         from = last + 1;
     }
     apply(&history, settings, note);
+    if let (Some(key), Some(stamp)) = (note.task(), &mut note.review) {
+        history
+            .authenticate_scope(bus, settings, &key, &note.recipient, stamp)
+            .await?;
+    }
     Ok(())
+}
+
+impl StampHistory {
+    /// Round numbers and finding links are advisory. Only verified coverage
+    /// at the original sequence may narrow the next review to a fix diff.
+    pub(super) async fn authenticate_scope(
+        &self,
+        bus: &Bus,
+        s: &Settings,
+        key: &TaskKey,
+        seat: &Seat,
+        stamp: &mut ReviewStamp,
+    ) -> Result<()> {
+        if let Some(head) = stamp.earlier.as_deref()
+            && let Some(seq) = self
+                .pulls
+                .get(key)
+                .into_iter()
+                .flat_map(|p| p.receipts.values())
+                .filter(|r| &r.reviewer == seat && r.head == head)
+                .map(|r| r.seq)
+                .max()
+        {
+            stamp.earlier_scope = Box::pin(crate::gate::policy::VerifiedReviews::prior_scope(
+                bus, s, &key.repo, key.issue, head, seat, seq,
+            ))
+            .await?;
+        }
+        Ok(())
+    }
 }
 
 fn carries_round(note: &Note) -> bool {
@@ -323,6 +364,9 @@ mod tests {
         assert_eq!(
             stamp,
             ReviewStamp {
+                stream: None,
+                earlier_scope: None,
+                review_base: None,
                 round: 1,
                 earlier: None,
                 findings: vec![],
@@ -445,6 +489,9 @@ mod tests {
         let mut hand = request("controller", "Review alpha#7 please");
         // A claim in the sender's own hands is replaced.
         hand.review = Some(ReviewStamp {
+            stream: None,
+            earlier_scope: None,
+            review_base: None,
             round: 9,
             earlier: Some(h('f')),
             findings: vec![],

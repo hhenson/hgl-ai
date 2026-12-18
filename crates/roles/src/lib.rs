@@ -15,6 +15,8 @@ mod service;
 mod soft_limit;
 pub(crate) mod turn;
 
+#[cfg(feature = "test-util")]
+pub use note_send::publish_review_fixture;
 pub use note_send::{AssignmentPublisher, LandCheck, NotePublishers, ReviewImporter};
 pub use service::{Deps, Service};
 

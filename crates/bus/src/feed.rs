@@ -33,6 +33,19 @@ use crate::{
     missing, nats, publish_error, put_json, reader,
 };
 
+// Separate the receipt event signature from ordinary signed notes.
+fn approval_bytes(payload: &[u8]) -> Vec<u8> {
+    [b"hgl-ai receipt approval v1\0".as_slice(), payload].concat()
+}
+
+fn receipt_ref(note: &hgl_ai_proto::Note, seq: u64) -> hgl_ai_proto::EventNoteRef {
+    hgl_ai_proto::EventNoteRef {
+        seq,
+        kind: hgl_ai_proto::Kind::Receipt,
+        from: note.sender.clone(),
+    }
+}
+
 /// One message of a stream, as a feed or a history read returns it.
 pub struct StreamMsg {
     pub seq: u64,
@@ -456,6 +469,14 @@ impl Bus {
     /// is validated; the hub refuses a subject the connection's hub user may not
     /// publish (the access table, hgl-ai#1006).
     pub async fn publish_hub_event(&self, event: &hgl_ai_proto::Event) -> Result<SendReceipt> {
+        self.publish_checked_event(event, false).await
+    }
+
+    async fn publish_checked_event(
+        &self,
+        event: &hgl_ai_proto::Event,
+        corroborated: bool,
+    ) -> Result<SendReceipt> {
         event
             .check()
             .map_err(|e| BusError::Nats(format!("invalid event: {e}")))?;
@@ -469,15 +490,23 @@ impl Bus {
                 crate::MAX_VALUE_BYTES
             )));
         }
+        let mut publish = Publish::build().message_id(&event.id);
+        if corroborated && let Some(key) = &self.note_signer {
+            publish = publish.header(
+                crate::note_auth::SIGNATURE,
+                crate::note_auth::sign(
+                    key,
+                    &event.id,
+                    chrono::Utc::now().timestamp(),
+                    &approval_bytes(&payload),
+                    None,
+                )?,
+            );
+        }
         let ack = self
             .guarded(&subject, async {
                 self.js
-                    .send_publish(
-                        subject.clone(),
-                        Publish::build()
-                            .payload(payload.into())
-                            .message_id(&event.id),
-                    )
+                    .send_publish(subject.clone(), publish.payload(payload.into()))
                     .await
                     .map_err(|e| publish_error(&subject, e))?
                     .await
@@ -488,6 +517,99 @@ impl Bus {
             seq: ack.sequence,
             duplicate: ack.duplicate,
         })
+    }
+
+    /// Only the bridge's post-ack observation can sign a receipt event.
+    /// Ordinary event publishing never signs caller-supplied references.
+    pub async fn publish_receipt_event(
+        &self,
+        note: &hgl_ai_proto::Note,
+        sent: SendReceipt,
+        after: Option<(u64, i64)>,
+    ) -> Result<SendReceipt> {
+        let Some(mut event) = hgl_ai_proto::Event::for_note(note)
+            .filter(|e| e.kind == hgl_ai_proto::EventKind::Receipt)
+        else {
+            return Err(BusError::Nats("expected a receipt".into()));
+        };
+        if !sent.duplicate
+            && let Some((id, updated)) = after
+            && note.receipt_checkout.as_ref().and_then(|c| c.owner_approval) == Some(id)
+            && let Ok(Some(stored)) = self.retained_note_on(&note.subject(), sent.seq, &event.id).await
+            && stored.seq == sent.seq && stored.note == *note
+            // A restoration updates the decision even if its ID stays the same.
+            && stored.published_at.is_some_and(|at| updated < at)
+        {
+            event.note = Some(receipt_ref(note, sent.seq));
+        }
+        self.publish_checked_event(&event, event.note.is_some())
+            .await
+    }
+
+    /// Corroborate an already authenticated original, never a forwarded copy.
+    /// A missing or ordinary event provides no historical approval evidence.
+    pub async fn confirmed_owner_approval(
+        &self,
+        source: &crate::StreamNote,
+    ) -> Result<Option<u64>> {
+        let Some(id) = source
+            .note
+            .receipt_checkout
+            .as_ref()
+            .and_then(|c| c.owner_approval)
+        else {
+            return Ok(None);
+        };
+        let Some(since) = source
+            .published_at
+            .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        else {
+            return Ok(None);
+        };
+        let Some(mut expected) = hgl_ai_proto::Event::for_note(&source.note) else {
+            return Ok(None);
+        };
+        if expected.kind != hgl_ai_proto::EventKind::Receipt
+            || source.msg_id.as_ref() != Some(&expected.id)
+        {
+            return Ok(None);
+        }
+        let Some(key) = self.original_signer(source).await? else {
+            return Ok(None);
+        };
+        expected.note = Some(receipt_ref(&source.note, source.seq));
+        let name = hgl_ai_proto::STREAM_EVENTS;
+        let subject = expected.kind.subject();
+        let stream = self
+            .js
+            .get_stream(name)
+            .await
+            .map_err(|e| missing(name, e))?;
+        let mut confirmed = None;
+        self.scan_by_sequence(name, &stream, &[subject], since, |m| {
+            if m.headers
+                .get(async_nats::header::NATS_MESSAGE_ID)
+                .is_none_or(|v| v.as_str() != expected.id)
+            {
+                return true;
+            }
+            if serde_json::from_slice::<hgl_ai_proto::Event>(&m.payload)
+                .ok()
+                .as_ref()
+                == Some(&expected)
+                && crate::note_auth::signed_by(
+                    &key,
+                    &m.headers,
+                    &approval_bytes(&m.payload),
+                    m.time.unix_timestamp(),
+                )
+            {
+                confirmed = Some(id);
+            }
+            false
+        })
+        .await?;
+        Ok(confirmed)
     }
 
     /// Find a retained event by id, irrespective of its age.
@@ -841,7 +963,7 @@ impl Bus {
             .map_err(|e| missing(&format!("stream {stream}"), e))?;
         if stream == STREAM_OWNER || stream == hgl_ai_proto::STREAM_EVENTS {
             return self
-                .scan_by_sequence(stream, &s, &filters, since, visit)
+                .scan_by_sequence(stream, &s, &filters, since, |m| visit(raw_msg(m)))
                 .await;
         }
         let start = time::OffsetDateTime::from_unix_timestamp(since.timestamp())
@@ -894,7 +1016,7 @@ impl Bus {
         stream: &Stream,
         filters: &[String],
         since: chrono::DateTime<chrono::Utc>,
-        mut visit: impl FnMut(StreamMsg) -> bool,
+        mut visit: impl FnMut(StreamMessage) -> bool,
     ) -> Result<()> {
         let state = &stream.cached_info().state;
         if state.messages == 0 {
@@ -921,7 +1043,7 @@ impl Bus {
         while let Some(((seq, filter), message)) = pending.pop_first() {
             if seq != last
                 && (message.time.unix_timestamp(), message.time.nanosecond()) >= cutoff
-                && !visit(raw_msg(message))
+                && !visit(message)
             {
                 break;
             }

@@ -4,6 +4,8 @@ pub mod exec;
 pub mod forge;
 pub mod guard;
 pub mod meter;
+mod review_publishers;
+pub use review_publishers::ReviewPublishers;
 
 pub use forge::{Forge, ForgeProvider, ForgeWrite, ResolvedRepo, RoleCredential, http};
 
@@ -93,6 +95,15 @@ pub enum Error {
     /// A configured forge provider or operation cannot be satisfied (FORGE-2).
     #[error("forge cannot satisfy {0}")]
     Unsupported(String),
+    #[error("only the thread's opener, the owner or the controller may resolve this thread")]
+    ThreadForbidden,
+    /// The authorized conversation or a conditional finding write is stale.
+    #[error("finding changed during {0}; read the thread again")]
+    FindingChanged(&'static str),
+    #[error("thread reply outcome indeterminate, the disposition may have been posted")]
+    ThreadReplyIndeterminate,
+    #[error("thread reply acknowledged, subsequent verification failed: {0}")]
+    ThreadReplyAcknowledged(#[source] Box<Error>),
     /// The pull request moved after a thread write. The write was made; the check is not atomic.
     #[error("{operation} was written, but the pull request head moved to {head}")]
     ThreadWriteHeadMoved {
@@ -124,6 +135,16 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    /// Preserve a known write even if a later read or conditional update fails.
+    pub fn after_thread_reply(self) -> Self {
+        match self {
+            Self::ThreadWriteHeadMoved { .. } | Self::ThreadReplyAcknowledged(_) => self,
+            other => Self::ThreadReplyAcknowledged(Box::new(other)),
+        }
+    }
+}
 
 pub fn invalid(msg: impl Into<String>) -> Error {
     Error::Invalid(msg.into())
@@ -197,6 +218,7 @@ impl GateRules {
 /// What every command needs from the host configuration, checked once.
 #[derive(Debug, Clone)]
 pub struct Settings {
+    pub review_publishers: std::sync::Arc<ReviewPublishers>,
     /// This host's label: it names the holder of a landing lock.
     pub host: String,
     /// Local installation identity recorded by landing commands for stale recovery.
@@ -420,6 +442,7 @@ impl Settings {
             .unwrap_or_default();
         Ok(Settings {
             host: cfg.host.clone(),
+            review_publishers: std::sync::Arc::new(ReviewPublishers::new(cfg)),
             landing_host_id: None,
             owner: g.owner.clone(),
             resolved_repos,

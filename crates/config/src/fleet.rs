@@ -49,6 +49,12 @@ pub struct Fleet {
     /// Expected bridge hosts and their seats for the fleet health check.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub bridge_hosts: BTreeMap<String, BTreeSet<Seat>>,
+    /// Trusted public view of the hub user registry for separate service accounts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_registry: Option<std::path::PathBuf>,
+    /// Registered coordinator user allowed to publish as the configured coordinator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_coordinator_user: Option<String>,
     /// Use pinned recipe thresholds for scheduled foreground-build alerts
     /// after a retention-capable coordinator is available for rollback.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -74,6 +80,8 @@ impl Default for Fleet {
             owner_only: default_owner_only(),
             status_post_every: None,
             bridge_hosts: BTreeMap::new(),
+            review_registry: None,
+            review_coordinator_user: None,
             foreground_recipe_alerts: false,
             builder_drains: BTreeMap::new(),
             priority_idle_minutes: std::num::NonZeroU32::new(30).unwrap(),

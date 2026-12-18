@@ -299,6 +299,11 @@ fn bind_batch_receipt(
     .ok_or_else(|| invalid("batch review receipt has invalid or mismatched draft PR, repository, reviewer, tip, main, model or members"))
 }
 
+/// The `Nats-Msg-Id` of what the coordinator sends for the input at `seq`.
+pub(crate) fn routed_id(seq: u64) -> String {
+    format!("coord-routing-{seq}")
+}
+
 /// The source sequence a coordinator output names in its `Nats-Msg-Id`.
 pub(crate) fn forwarded_from(id: Option<&str>) -> Option<u64> {
     id?.strip_prefix("coord-routing-")?.parse().ok()

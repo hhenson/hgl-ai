@@ -16,9 +16,20 @@ impl Repo {
             (Method::Post, []) => {
                 let body = req.body.unwrap();
                 self.next += 1;
-                let review = json!({"id":self.next, "state":body["event"],"body":body["body"],
+                let mut review = json!({"id":self.next, "state":body["event"],"body":body["body"],
                     "user":{"login":login}, "comments_count":0,"commit_id":body["commit_id"]});
-                self.reviews.push((n, review.clone(), Value::Null));
+                let mut comment = Value::Null;
+                if let Some(inline) = body["comments"].as_array() {
+                    assert_eq!(inline.len(), 1);
+                    self.next += 1;
+                    review["comments_count"] = json!(1);
+                    let c = &inline[0];
+                    comment = json!({"id": self.next, "path": c["path"], "body": c["body"],
+                        "position": c["new_position"], "original_position": 0,
+                        "user":{"login":login}, "created_at":"2026-12-04T09:30:00Z",
+                        "original_commit_id":body["commit_id"], "commit_id":body["commit_id"]});
+                }
+                self.reviews.push((n, review.clone(), comment));
                 Reply::new(201, review.to_string())
             }
             (Method::Get, []) => {

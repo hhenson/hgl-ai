@@ -25,7 +25,7 @@ fn ordinary_neon_keeps_legacy_independent_review_compatibility() {
         &r.head,
         &policy::exclusions(&authors),
         &BTreeSet::new(),
-        policy::Rule::for_authors(&authors, false),
+        policy::Rule::for_authors(&authors),
         None,
     );
     assert_eq!(clean.unwrap().reviewer, r.reviewer.as_str());

@@ -470,8 +470,8 @@ pub struct ReviewThread {
     pub id: String,
     pub resolved: bool,
     pub first_comment: Option<ReviewThreadComment>,
-    /// What this read covered, opaque: on Forgejo the newest comment read other than the
-    /// provider's own replies. A resolve takes it back
+    /// Opaque provider version. Forgejo binds comment content (excluding
+    /// its own replies) and the observed publication. A resolve takes it back
     /// ([`ForgeWrite::resolve_review_thread_as_read`]) so it closes no comment read after it.
     /// `None` where the forge keeps resolution itself.
     pub seen: Option<String>,
@@ -562,14 +562,51 @@ pub enum ReviewState {
     Other,
 }
 
+/// The decision a dismissal affected. Forgejo reports the current flag
+/// separately and does not publish a corresponding restoration event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewDismissal {
+    pub decision: ReviewState,
+    /// First possible interruption of the decision, if it can be dated.
+    pub first_at: Option<i64>,
+}
+
 /// One pull request review returned by the forge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullReview {
     pub id: u64,
+    /// Evidence of publication of the decisive review, in RFC 3339 format.
+    pub published_at: Option<String>,
+    /// Last known update of the visible decision. Never dates an earlier transition.
+    pub updated_at: Option<i64>,
     pub author: String,
+    /// Live state, including any subsequent restoration.
     pub state: ReviewState,
+    pub dismissal: Option<ReviewDismissal>,
     pub commit: Option<String>,
     pub body: String,
+}
+
+impl PullReview {
+    pub fn publication_second(&self) -> Option<i64> {
+        DateTime::parse_from_rfc3339(self.published_at.as_deref()?)
+            .ok()
+            .map(|at| at.timestamp())
+    }
+
+    fn original_decision(&self) -> ReviewState {
+        self.dismissal.map_or(self.state, |d| d.decision)
+    }
+
+    /// A later restoration cannot date the end of a historical dismissal.
+    /// Only a cutoff strictly before the first possible interruption proves continuity.
+    pub fn decision_at(&self, cutoff: i64) -> ReviewState {
+        match self.dismissal {
+            None => self.state,
+            Some(d) if d.first_at.is_some_and(|at| at > cutoff) => d.decision,
+            Some(_) => ReviewState::Dismissed,
+        }
+    }
 }
 
 /// The PR read after both hosts confirmed the staged merge.
@@ -1510,14 +1547,23 @@ pub trait Forge: Sync {
         expected_head: &str,
     ) -> impl Future<Output = Result<()>> + Send;
 
-    /// The repository owner's latest genuine decisive review on `target`, if any.
+    /// The repository owner's genuine decisive reviews on `target`, newest first.
     ///
     /// Providers filter out any provider-internal landing-gate approval reviews so callers
     /// observe only genuine owner sign-offs and `ChangesRequested` blocks.
+    /// Historical replay requests publication times. Live approval does not need them.
+    fn owner_reviews(
+        &self,
+        target: &LandingTarget,
+        with_publication_times: bool,
+    ) -> impl Future<Output = Result<Vec<PullReview>>> + Send;
+
     fn latest_owner_review(
         &self,
         target: &LandingTarget,
-    ) -> impl Future<Output = Result<Option<PullReview>>> + Send;
+    ) -> impl Future<Output = Result<Option<PullReview>>> + Send {
+        async { Ok(self.owner_reviews(target, false).await?.into_iter().next()) }
+    }
 
     /// Bounded snapshot of `target`'s pull request right before a landing write.
     fn landing_pull(
@@ -1901,6 +1947,14 @@ impl<'a, G> Adapter<'a, G> {
         match (self, hub) {
             (Self::Forgejo(f), Some(hub)) => Self::Forgejo(f.with_findings(hub)),
             (adapter, _) => adapter,
+        }
+    }
+
+    /// Read through the hub without opening records as a side effect of inspection.
+    pub fn with_existing_findings(self, hub: &'a Bus) -> Self {
+        match self {
+            Self::Forgejo(f) => Self::Forgejo(f.with_existing_findings(hub)),
+            other => other,
         }
     }
 
@@ -2496,10 +2550,14 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         }
     }
 
-    async fn latest_owner_review(&self, target: &LandingTarget) -> Result<Option<PullReview>> {
+    async fn owner_reviews(
+        &self,
+        target: &LandingTarget,
+        with_publication_times: bool,
+    ) -> Result<Vec<PullReview>> {
         match self {
-            Self::Github(f) => f.latest_owner_review(target).await,
-            Self::Forgejo(f) => f.latest_owner_review(target).await,
+            Self::Github(f) => f.owner_reviews(target, with_publication_times).await,
+            Self::Forgejo(f) => f.owner_reviews(target, with_publication_times).await,
         }
     }
 
@@ -2925,9 +2983,15 @@ impl<F: Forge> Forge for Guarded<'_, F> {
         self.forge.update_branch(repo, number, expected_head).await
     }
 
-    async fn latest_owner_review(&self, target: &LandingTarget) -> Result<Option<PullReview>> {
+    async fn owner_reviews(
+        &self,
+        target: &LandingTarget,
+        with_publication_times: bool,
+    ) -> Result<Vec<PullReview>> {
         self.guard.check("reading the landing target").await?;
-        self.forge.latest_owner_review(target).await
+        self.forge
+            .owner_reviews(target, with_publication_times)
+            .await
     }
 
     async fn landing_pull(&self, target: &LandingTarget) -> Result<LandingPullSnapshot> {

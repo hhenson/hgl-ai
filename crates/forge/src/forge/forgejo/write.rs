@@ -14,12 +14,13 @@
 //! claimed in that record by one owner, posted on the head asked for, and carries a marker
 //! made from the record, so a retry finds it instead of posting another.
 
+use hgl_ai_proto::review_thread::{MAX_REPLY, REPLY_MARKER_BYTES};
 use serde_json::{Value, json};
 
-use super::findings::{self, Resolved};
+use super::findings::{self, Coverage, Disposition, Read, Resolved};
 use super::{
-    Conversation, DRAFT_PREFIX, ForgejoForge, MAX_JSON, check_sha, parse_review, resp, sha_at,
-    str_at,
+    Claimed, Conversation, DRAFT_PREFIX, ForgejoForge, MAX_JSON, check_sha, parse_review, resp,
+    reviewed_at, sha_at, str_at,
 };
 use crate::forge::Fence;
 use crate::forge::http::{Method, Reply, Request};
@@ -29,9 +30,6 @@ use crate::forge::{
     ReviewSubmission, ReviewVerdict, ThreadReply, ThreadResolution,
 };
 use crate::{Error, Result, invalid};
-
-/// Longest reply taken (Forgejo's own limit is larger).
-const MAX_REPLY: usize = 32 * 1024;
 
 /// A label name that is one safe path segment.
 fn label_name(label: &str) -> Result<&str> {
@@ -276,37 +274,52 @@ impl ForgejoForge<'_> {
         key: &findings::ThreadKey,
         head: &str,
         digest: &str,
-        reply: Option<u64>,
-    ) -> Result<()> {
+        conversation: &Conversation,
+        reply: u64,
+    ) -> Result<u64> {
         for _ in 0..3 {
             let Some((mut record, revision)) = findings::read(store, key).await? else {
-                return Ok(());
+                return Err(Error::FindingChanged("reply settlement"));
             };
             let ours = record
                 .pending
                 .as_ref()
                 .is_some_and(|p| p.head == head && p.reply == digest);
-            let known = reply.is_none_or(|id| record.replies.contains(&id));
-            if !ours && known {
-                return Ok(());
+            if !ours {
+                if !record.replies.contains(&reply) {
+                    return Err(Error::FindingChanged("reply ownership"));
+                }
+                // A settled ID proves an earlier POST. It cannot lend a
+                // competing writer's live claim revision to this closure.
+                let Some(p) = &record.pending else {
+                    return Ok(revision);
+                };
+                if self.now().saturating_sub(p.at) <= findings::CLAIM_TTL {
+                    return Err(Error::FindingChanged("pending reply claim"));
+                }
+                // Retire an abandoned claim by CAS. Preserve its reply if
+                // it was posted but its acknowledgement was lost. Without the
+                // login, or with an unverifiable reply, the claim is kept.
+                if conversation.writer_unread {
+                    return Err(login_unreadable());
+                }
+                match conversation.claimed(Some(&record)) {
+                    Claimed::Reply(made) => {
+                        record.add_reply(made["id"].as_u64().expect("validated comment id"));
+                    }
+                    Claimed::Unverified => {
+                        return Err(Error::FindingChanged("pending reply claim"));
+                    }
+                    Claimed::None => {}
+                }
             }
-            if ours {
-                record.pending = None;
-            }
-            if let Some(id) = reply {
-                record.add_reply(id);
-            }
-            if findings::replace(store, key, &record, revision)
-                .await?
-                .is_some()
-            {
-                return Ok(());
+            record.pending = None;
+            record.add_reply(reply);
+            if let Some(rev) = findings::replace(store, key, &record, revision).await? {
+                return Ok(rev);
             }
         }
-        Err(resp(
-            "thread reply",
-            "the reply is on the thread but the record kept changing; a retry settles it",
-        ))
+        Err(Error::FindingChanged("reply settlement"))
     }
 
     /// Resolve thread `thread` at `expected_head`, covering it as far as `seen` (the version
@@ -318,7 +331,7 @@ impl ForgejoForge<'_> {
         number: u64,
         expected_head: &str,
         thread: &str,
-        seen: Option<u64>,
+        seen: Option<Read>,
         fence: &Fence<'_>,
     ) -> Result<ThreadResolution> {
         input_head(expected_head)?;
@@ -328,52 +341,70 @@ impl ForgejoForge<'_> {
         let Some((c, _)) = self.conversation(repo, number, thread).await? else {
             return Ok(ThreadResolution::NotFound);
         };
-        let version = seen;
         let key = self.thread_key(repo, number, c.id);
-        // The closure covers the conversation as the caller read it (`seen`), never a
-        // comment that came after: a question asked between the caller's read and this
-        // closure stays open. Without `seen`, the conversation as it is now.
-        let covers_up_to = |record: Option<&findings::FindingRecord>| {
-            let now = c.newest_other(&c.own_replies(record));
-            version.map_or(now, |v| v.min(now))
-        };
         // One snapshot of the record decides both: first whether the caller's read is older
         // than the thread (a question came after what it authorized: refused, even when what
         // it read is already resolved), then whether this is a retry of a confirmed
-        // resolution (nothing written, whatever the head is now).
-        let snapshot = findings::read(store, &key).await?.map(|(r, _)| r);
-        if let Some(v) = version
-            && c.newest_other(&c.own_replies(snapshot.as_ref())) > v
-        {
-            return Err(resp(
-                "thread resolve",
-                "the thread holds a comment after the version read: read it again; nothing written",
-            ));
+        // resolution at the requested head (nothing written).
+        let snapshot = findings::read(store, &key).await?;
+        let read = snapshot.as_ref().map(|(record, _)| record);
+        let own = c.own_replies(read);
+        let target = c.newest_other(&own);
+        let current = c.read(read, &own);
+        let receipt = seen.as_ref().and_then(|s| s.receipt.as_ref());
+        let disposition = receipt.map(|(d, _)| d);
+        if seen.as_ref().is_some_and(|v| v.version != current.version) {
+            return Err(Error::FindingChanged("conversation check"));
         }
-        if let Some(record) = &snapshot
-            && record.covers(covers_up_to(Some(record)))
-        {
-            return Ok(ThreadResolution::AlreadyResolved);
+        if !c.has_disposition(disposition) {
+            return Err(Error::FindingChanged("disposition check"));
         }
-        let head = self.head_now(repo, number).await?;
+        let mut head = self.head_now(repo, number).await?;
         if !head.eq_ignore_ascii_case(expected_head) {
             return Ok(ThreadResolution::HeadMoved { head });
         }
-        let (mut record, revision) = findings::ensure_open(store, &key).await?;
-        let target = covers_up_to(Some(&record));
-        if record.covers(target) {
-            return Ok(ThreadResolution::AlreadyResolved);
-        }
-        // Two steps: a closure written as `closing` reads open, and becomes `resolved` only
-        // once the head is read again after it. A stop or a failed read in between leaves the
-        // finding open; the next resolve writes its own.
-        let covered = record
-            .resolved
+        // Keep the revision used for the conversation check through the closing CAS.
+        let (mut record, revision) = match snapshot {
+            Some(found) => found,
+            None => {
+                let found = findings::ensure_open(store, &key).await?;
+                // Another resolver may have published while we opened the record.
+                if found.0.resolved.is_some() {
+                    head = self.head_now(repo, number).await?;
+                    if !head.eq_ignore_ascii_case(expected_head) {
+                        return Ok(ThreadResolution::HeadMoved { head });
+                    }
+                }
+                found
+            }
+        };
+        let opened_after = match record.coverage_at(target, Some(&head), &c, &own) {
+            Coverage::Resolved => {
+                if disposition.is_some()
+                    && record
+                        .publication
+                        .as_ref()
+                        .and_then(|p| p.disposition.as_ref())
+                        != disposition
+                {
+                    return Err(Error::FindingChanged("concurrent disposition"));
+                }
+                return Ok(ThreadResolution::AlreadyResolved);
+            }
+            Coverage::Open { after } => after,
+        };
+        if seen
             .as_ref()
-            .map_or(target, |r| r.covered.max(target));
+            .is_some_and(|s| s.publication != current.publication)
+            || receipt.is_some_and(|(_, rev)| *rev != revision)
+        {
+            return Err(Error::FindingChanged("reply settlement"));
+        }
+        // Keep the proposal invisible throughout verification. An interruption
+        // can leave only a proposal: another resolver must do its own checks.
         record.closing = Some(Resolved {
             head: expected_head.to_ascii_lowercase(),
-            covered,
+            covered: target,
         });
         fence.check("resolving the review thread").await?;
         let head = self.head_now(repo, number).await?;
@@ -381,37 +412,70 @@ impl ForgejoForge<'_> {
             return Ok(ThreadResolution::HeadMoved { head });
         }
         let Some(closing) = findings::replace(store, &key, &record, revision).await? else {
-            return match findings::read(store, &key).await? {
-                Some((r, _)) if r.covers(target) => Ok(ThreadResolution::AlreadyResolved),
-                _ => Err(resp(
-                    "thread resolve",
-                    "the record changed; not resolved, nothing written",
-                )),
-            };
+            return Err(Error::FindingChanged("closure"));
         };
-        match self
+        if let Err(e) = self
             .check_thread_head_after(repo, number, expected_head, "resolve_review_thread")
             .await
         {
-            Ok(()) => {}
-            Err(e @ Error::ThreadWriteHeadMoved { .. }) => {
-                // Not confirmed: the closure is dropped and reads open, but it was written;
-                // the caller must not mistake that for nothing written.
+            if matches!(e, Error::ThreadWriteHeadMoved { .. }) {
                 record.closing = None;
-                findings::replace(store, &key, &record, closing).await?;
-                return Err(e);
+                let _ = findings::replace(store, &key, &record, closing).await;
             }
-            Err(e) => return Err(e),
+            return Err(e);
         }
+        if !matches!(findings::read(store, &key).await?, Some((_, rev)) if rev == closing) {
+            return Err(Error::FindingChanged("closure confirmation"));
+        }
+
+        // The hub revision cannot fence a new comment or a push. Verify the
+        // proposal before publishing, then sample both again for the result.
+        let verify = async |record: &findings::FindingRecord| {
+            let check = self.conversation(repo, number, thread).await;
+            self.check_thread_head_after(repo, number, expected_head, "resolve_review_thread")
+                .await?;
+            let (now, _) = check?.ok_or(Error::FindingChanged("conversation verification"))?;
+            let read = now.read(Some(record), &now.own_replies(Some(record)));
+            if read.version != current.version || !now.has_disposition(disposition) {
+                return Err(Error::FindingChanged("conversation verification"));
+            }
+            Ok(read.publication)
+        };
+        // The previous disposition determined which questions this caller
+        // could close. An edit or deletion can reopen an earlier question
+        // without changing the non-provider comments or the hub revision.
+        if verify(&record).await? != current.publication {
+            return Err(Error::FindingChanged("prior disposition"));
+        }
+        record.publication = Some(findings::Publication {
+            attempt: findings::nonce(),
+            opened_after,
+            version: current.version.clone(),
+            disposition: disposition.cloned(),
+        });
         record.resolved = record.closing.take();
         fence.check("confirming the thread's resolution").await?;
-        match findings::replace(store, &key, &record, closing).await? {
-            Some(_) => Ok(ThreadResolution::Resolved),
-            None => Err(resp(
-                "thread resolve",
-                "the record changed before the resolution was confirmed; the thread reads open",
-            )),
+        // Publication is irreversible. Readers apply the verified head and
+        // coverage themselves, even if this process stops during the CAS.
+        let write = findings::replace(store, &key, &record, closing).await;
+        if matches!(write, Ok(None)) {
+            return Err(Error::FindingChanged("closure verification"));
         }
+        let checked = verify(&record).await;
+        let observed = findings::read(store, &key).await;
+        checked?;
+        // Never identify another resolver's identical disposition as our
+        // write. The publication nonce survives a dropped acknowledgement.
+        let published = match (write, observed?) {
+            (Ok(Some(rev)), Some((_, current))) => rev == current,
+            (Err(_), Some((stored, rev))) if rev != closing && stored == record => true,
+            (Err(e), Some((_, rev))) if rev == closing => return Err(e),
+            _ => false,
+        };
+        if !published {
+            return Err(Error::FindingChanged("closure verification"));
+        }
+        Ok(ThreadResolution::Resolved)
     }
 
     /// Post `text` on the thread at `head`. No wait between the caller's last check and the
@@ -436,12 +500,33 @@ impl ForgejoForge<'_> {
             "event": "COMMENT", "body": "", "commit_id": head, "comments": [comment],
         });
         let api = self.repo_api(repo)?;
-        self.send(
-            Method::Post,
-            &format!("{api}/pulls/{number}/reviews"),
-            Some(&review),
-        )
-        .await
+        let token = self
+            .token
+            .as_deref()
+            .ok_or_else(|| Error::Auth("no forge write credential for this repository".into()))?;
+        let path = format!("{api}/pulls/{number}/reviews");
+        let sent = if self.findings.is_some() {
+            // The marker supplies the comment and timestamp. Once Forgejo
+            // acknowledges the POST, a broken body cannot undo that effect.
+            self.transport
+                .send_status(Request::write(
+                    Method::Post,
+                    &self.url(&path),
+                    Some(&review),
+                    Some(&format!("token {token}")),
+                    MAX_JSON,
+                ))
+                .await
+                .map(|status| Reply::new(status, ""))
+        } else {
+            self.send_as(token, Method::Post, &path, Some(&review))
+                .await
+        }
+        .map_err(|_| Error::ThreadReplyIndeterminate)?;
+        match sent.status {
+            200..=299 | 400..=499 => Ok(sent),
+            _ => Err(Error::ThreadReplyIndeterminate),
+        }
     }
 }
 
@@ -454,20 +539,38 @@ fn thread_id(thread: &str) -> Option<(u64, Option<u64>)> {
         .map(|n| (n, None))
 }
 
-/// The comment in `c` after its first that carries `marker`.
-fn carrying<'a>(c: &'a Conversation, marker: &str) -> Option<&'a Value> {
-    c.comments.iter().skip(1).find(|m| {
-        m.get("body")
-            .and_then(Value::as_str)
-            .is_some_and(|b| b.contains(marker))
-    })
+fn login_unreadable() -> Error {
+    resp(
+        "thread reply",
+        "the writer's login is unreadable; nothing written",
+    )
 }
 
-fn moved_away(what: &str) -> Error {
-    resp(
-        what,
-        "another reply to this thread owns the record now; nothing written",
-    )
+/// A marker alone cannot vouch for a disposition whose text was edited. Only one of this
+/// provider's own replies (settled, or its pending claim's verified reply) is this reply,
+/// and only under a review made on `head`. One of them with this text under a review on
+/// another commit is refused: it neither settles nor closes at `head`, and nothing is
+/// posted over it (hgl-ai#1017).
+fn exact_reply<'a>(
+    c: &'a Conversation,
+    text: &str,
+    record: &findings::FindingRecord,
+    head: &str,
+) -> Result<Option<&'a Value>> {
+    let own = c.own_replies(Some(record));
+    let same: Vec<&Value> = c
+        .comments
+        .iter()
+        .skip(1)
+        .filter(|m| {
+            m["body"].as_str() == Some(text) && m["id"].as_u64().is_some_and(|id| own.contains(&id))
+        })
+        .collect();
+    match same.iter().find(|m| reviewed_at(m, head)) {
+        Some(made) => Ok(Some(made)),
+        None if !same.is_empty() => Err(Error::FindingChanged("reply commit")),
+        None => Ok(None),
+    }
 }
 
 impl ForgeWrite for ForgejoForge<'_> {
@@ -705,31 +808,31 @@ impl ForgeWrite for ForgejoForge<'_> {
         seen: Option<&str>,
         fence: &Fence<'_>,
     ) -> Result<ThreadResolution> {
-        let seen = match seen {
-            None => None,
-            Some(v) => Some(
-                v.parse::<u64>()
-                    .ok()
-                    .filter(|n| *n != 0)
-                    .ok_or_else(|| invalid("not a version this provider read"))?,
-            ),
-        };
+        let seen = seen.map(Read::decode).transpose()?;
         self.resolve_at(repo, number, expected_head, thread, seen, fence)
             .await
     }
 
-    async fn reply_to_review_thread(
+    async fn reply_to_review_thread_as_read(
         &self,
         repo: &str,
         number: u64,
         expected_head: &str,
         thread: &str,
-        body: &str,
+        reply: crate::forge::write::ReviewReply<'_>,
         fence: &Fence<'_>,
     ) -> Result<ThreadReply> {
         input_head(expected_head)?;
-        if body.trim().is_empty() || body.len() > MAX_REPLY {
-            return Err(invalid("a reply of 1 byte to 32 KiB"));
+        let body = reply.body;
+        let marker_bytes = if self.findings.is_some() {
+            REPLY_MARKER_BYTES
+        } else {
+            0
+        };
+        if body.trim().is_empty() || body.len() > MAX_REPLY - marker_bytes {
+            return Err(invalid(
+                "a nonempty reply of at most 32 KiB including its marker",
+            ));
         }
         let expected_head = expected_head.to_ascii_lowercase();
         let head = self.head_now(repo, number).await?;
@@ -749,7 +852,8 @@ impl ForgeWrite for ForgejoForge<'_> {
                 return Err(refused("thread reply", sent.status));
             }
             self.check_thread_head_after(repo, number, &expected_head, "reply_to_review_thread")
-                .await?;
+                .await
+                .map_err(Error::after_thread_reply)?;
             let created_at = json_of("thread reply", &sent)
                 .ok()
                 .and_then(|v| str_at(&v, "/submitted_at"))
@@ -758,37 +862,116 @@ impl ForgeWrite for ForgejoForge<'_> {
         };
         let key = self.thread_key(repo, number, c.id);
         let (mut record, mut revision) = findings::ensure_open(store, &key).await?;
-        let digest = findings::reply_digest(body);
-        let marker = findings::reply_marker(&record, &expected_head, &digest);
-        let posted = |made: &Value| {
-            ThreadReply::Posted(PostedComment {
-                created_at: str_at(made, "/created_at").filter(|s| !s.is_empty()),
+        let authorized = reply.seen.map(Read::decode).transpose()?;
+        let changed = |c: &Conversation, r: &findings::FindingRecord| {
+            authorized.as_ref().is_some_and(|v| {
+                let now = c.read(Some(r), &c.own_replies(Some(r)));
+                v.version != now.version || v.publication != now.publication
             })
         };
+        // Bind retries to the entire authorized read, including the previous
+        // publication and whether its reply was intact. Reopening a finding
+        // must not resurrect a reply that lost to that publication.
+        let digest = match &authorized {
+            Some(seen) => {
+                findings::reply_digest(&format!("resolution\n{}\n{body}", seen.encode()?))
+            }
+            None => findings::reply_digest(body),
+        };
+        let marker = findings::reply_marker(&record, &expected_head, &digest);
+        let text = format!("{}\n\n{marker}", body.trim_end());
         let id_of = |made: &Value| made.get("id").and_then(Value::as_u64);
-        // This very reply is on the thread already (an earlier attempt's answer was lost).
-        if let Some(made) = carrying(&c, &marker) {
-            self.settle(store, &key, &expected_head, &digest, id_of(made))
+        let posted = async |c: &Conversation, made: &Value| -> Result<ThreadReply> {
+            let id = id_of(made).ok_or(Error::FindingChanged("disposition id"))?;
+            let rev = self
+                .settle(store, &key, &expected_head, &digest, c, id)
                 .await?;
-            return Ok(posted(made));
+            if let Some(mut read) = authorized.clone() {
+                let disposition = Disposition {
+                    id,
+                    digest: findings::reply_digest(&text),
+                };
+                read.receipt = Some((disposition, rev));
+                return Ok(ThreadReply::Disposition {
+                    seen: read.encode()?,
+                });
+            }
+            Ok(ThreadReply::Posted(PostedComment {
+                created_at: str_at(made, "/created_at").filter(|s| !s.is_empty()),
+            }))
+        };
+        // The publication may have changed between the authorized read and
+        // the revision we would claim. Only the exact winning reply is a retry.
+        let own = c.own_replies(Some(&record));
+        if let Some(read) = &authorized
+            && (read.publication.as_ref().map(|(id, _)| id)
+                != record.publication.as_ref().map(|p| &p.attempt)
+                || matches!(
+                    record.coverage_at(c.newest_other(&own), Some(&expected_head), &c, &own),
+                    Coverage::Resolved
+                ))
+        {
+            let winner = record
+                .publication
+                .as_ref()
+                .and_then(|p| p.disposition.as_ref())
+                .filter(|d| d.digest == findings::reply_digest(&text))
+                .ok_or(Error::FindingChanged("reply publication"))?;
+            let (now, _) = self
+                .conversation(repo, number, thread)
+                .await?
+                .ok_or(Error::FindingChanged("reply publication"))?;
+            let own = now.own_replies(Some(&record));
+            if now.version(&own, u64::MAX) != read.version || !now.has_disposition(Some(winner)) {
+                return Err(Error::FindingChanged("reply publication"));
+            }
+            let mut retry = read.clone();
+            retry.receipt = Some((winner.clone(), revision));
+            return Ok(ThreadReply::Disposition {
+                seen: retry.encode()?,
+            });
+        }
+        if changed(&c, &record) {
+            return Err(Error::FindingChanged("conversation check"));
+        }
+        // A pending claim's reply is known only by its marker on this provider's comment.
+        // Without the login it cannot be found: nothing may settle or retire the claim.
+        if c.writer_unread && record.pending.is_some() {
+            return Err(login_unreadable());
+        }
+        // This very reply is on the thread already (an earlier attempt's answer was lost).
+        if let Some(made) = exact_reply(&c, &text, &record, &expected_head)?
+            && id_of(made).is_some_and(|id| own.contains(&id))
+        {
+            return posted(&c, made).await.map_err(Error::after_thread_reply);
+        }
+        // An unsettled reply is known only by its marker on this provider's comment. Without
+        // the login no earlier reply can be ruled out, so nothing is posted.
+        if c.writer_unread {
+            return Err(login_unreadable());
         }
         // A claim already on the record, this reply's or another's: settled when its reply is
         // on the thread; dropped when it is older than the claim's time to live (abandoned
         // before its post, whatever head it was made at); otherwise live, and never taken
         // over: this attempt writes nothing.
         if let Some(p) = record.pending.clone() {
-            let theirs = findings::reply_marker(&record, &p.head, &p.reply);
             let age = self.now().saturating_sub(p.at);
-            let on_thread = carrying(&c, &theirs);
+            // Judged on the thread as it is now, not the snapshot taken before the record:
+            // a claim made and posted since then must be found, never retired.
+            let (fresh, _) = self
+                .conversation(repo, number, thread)
+                .await?
+                .ok_or(Error::FindingChanged("pending reply claim"))?;
+            if fresh.writer_unread {
+                return Err(login_unreadable());
+            }
+            let on_thread = match fresh.claimed(Some(&record)) {
+                Claimed::Reply(made) => Some(made),
+                Claimed::Unverified => return Err(Error::FindingChanged("pending reply claim")),
+                Claimed::None => None,
+            };
             if on_thread.is_none() && age <= findings::CLAIM_TTL {
-                return Err(resp(
-                    "thread reply",
-                    &format!(
-                        "a reply at {} was claimed {age}s ago and its outcome is not known yet; retry after {}s; nothing written",
-                        crate::short(&p.head),
-                        findings::CLAIM_TTL
-                    ),
-                ));
+                return Err(Error::FindingChanged("pending reply claim"));
             }
             // That reply is the provider's own: its comment is remembered in the same
             // revision-checked write that installs this claim, so it never reads as a later
@@ -798,7 +981,15 @@ impl ForgeWrite for ForgejoForge<'_> {
             }
             record.pending = None;
         }
-        // Claim the reply at the revision read: one owner, this attempt, for its time to live.
+        if record.replies.len() >= findings::MAX_REPLIES {
+            return Err(resp(
+                "thread reply",
+                "reply history is full; nothing written",
+            ));
+        }
+        // Claim the reply at the revision read: one owner, this attempt, for its time to live,
+        // posted as this provider's login (only its comment can be the claim's reply).
+        let login = self.read_account().await?;
         let owner = findings::nonce();
         let at = self.now();
         record.pending = Some(findings::Pending {
@@ -806,10 +997,12 @@ impl ForgeWrite for ForgejoForge<'_> {
             head: expected_head.clone(),
             reply: digest.clone(),
             at,
+            login: Some(login),
+            text: Some(findings::reply_digest(&text)),
         });
         revision = findings::replace(store, &key, &record, revision)
             .await?
-            .ok_or_else(|| moved_away("thread reply"))?;
+            .ok_or(Error::FindingChanged("reply claim"))?;
         let claimed = &key;
         let release = |mut record: findings::FindingRecord| async move {
             record.pending = None;
@@ -828,10 +1021,25 @@ impl ForgeWrite for ForgejoForge<'_> {
             release(record).await;
             return Ok(ThreadReply::NotFound);
         };
-        if let Some(made) = carrying(&c, &marker) {
-            self.settle(store, &key, &expected_head, &digest, id_of(made))
-                .await?;
-            return Ok(posted(made));
+        if changed(&c, &record) {
+            release(record).await;
+            return Err(Error::FindingChanged("conversation check"));
+        }
+        match exact_reply(&c, &text, &record, &expected_head) {
+            Ok(Some(made)) => return posted(&c, made).await.map_err(Error::after_thread_reply),
+            Ok(None) => {}
+            Err(e) => {
+                release(record).await;
+                return Err(e);
+            }
+        }
+        // Fresh identity status: without the login, or with a comment carrying this claim's
+        // marker that is not verified as its reply, nothing is posted and the claim is kept.
+        if c.writer_unread {
+            return Err(login_unreadable());
+        }
+        if matches!(c.claimed(Some(&record)), Claimed::Unverified) {
+            return Err(Error::FindingChanged("pending reply claim"));
         }
         if let Err(e) = fence.check("replying on the review thread").await {
             // Nothing was posted: the claim is released.
@@ -844,39 +1052,62 @@ impl ForgeWrite for ForgejoForge<'_> {
         match findings::read(store, &key).await? {
             Some((r, rev))
                 if rev == revision && r.pending.as_ref().is_some_and(|p| p.owner == owner) => {}
-            _ => return Err(moved_away("thread reply")),
+            _ => return Err(Error::FindingChanged("reply ownership")),
         }
         if self.now().saturating_sub(at) > findings::CLAIM_TTL / 2 {
-            return Err(resp(
-                "thread reply",
-                "the claim aged before the post; nothing written: retry after the claim expires",
-            ));
+            return Err(Error::FindingChanged("reply claim aged"));
         }
-        let text = format!("{}\n\n{marker}", body.trim_end());
         let sent = self
             .post_reply(repo, number, &expected_head, &c, &text)
             .await?;
-        if (400..500).contains(&sent.status) {
-            // Refused: nothing was written, so the claim is released.
-            release(record).await;
-        }
         if !(200..300).contains(&sent.status) {
+            if (400..500).contains(&sent.status) {
+                // Refused: nothing was written, so the claim is released.
+                release(record).await;
+            }
             return Err(refused("thread reply", sent.status));
         }
         self.check_thread_head_after(repo, number, &expected_head, "reply_to_review_thread")
-            .await?;
+            .await
+            .map_err(Error::after_thread_reply)?;
         // The reply is known by its marker on the thread, not by the write's answer. Not
         // found: the claim stays, and a retry of this reply settles it.
         let (c, _) = self
             .conversation(repo, number, thread)
-            .await?
-            .ok_or_else(|| resp("thread reply", "the thread is gone"))?;
-        let made = carrying(&c, &marker)
-            .ok_or_else(|| resp("thread reply", "the reply is not on the thread"))?;
-        let out = posted(made);
-        self.settle(store, &key, &expected_head, &digest, id_of(made))
-            .await?;
-        Ok(out)
+            .await
+            .map_err(Error::after_thread_reply)?
+            .ok_or_else(|| resp("thread reply", "the thread is gone").after_thread_reply())?;
+        let made = match c.claimed(Some(&record)) {
+            Claimed::Reply(made) => made,
+            // Our marker on another text: the reply was changed after the POST.
+            Claimed::None
+                if c.comments
+                    .iter()
+                    .chain(
+                        c.elsewhere
+                            .get(&marker)
+                            .into_iter()
+                            .flatten()
+                            .map(|(_, m)| m),
+                    )
+                    .any(|m| {
+                        m["body"]
+                            .as_str()
+                            .is_some_and(|b| b.ends_with(&format!("\n\n{marker}")))
+                    }) =>
+            {
+                return Err(Error::FindingChanged("disposition check").after_thread_reply());
+            }
+            _ => {
+                return Err(
+                    resp("thread reply", "the reply is not on the thread").after_thread_reply()
+                );
+            }
+        };
+        if made["body"].as_str() != Some(&text) {
+            return Err(Error::FindingChanged("disposition check").after_thread_reply());
+        }
+        posted(&c, made).await.map_err(Error::after_thread_reply)
     }
 
     async fn submit_review(

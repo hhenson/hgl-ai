@@ -88,6 +88,114 @@ pub(super) async fn bus(h: &Hub) -> Bus {
     b
 }
 
+pub(crate) async fn review_hub() -> (Hub, Bus) {
+    use hgl_ai_install::{
+        nats::Auth,
+        users::{Registry, Role},
+    };
+    let mut users = Registry::default();
+    let admin = users.issue("admin", Role::Admin, false).unwrap();
+    let h = hub_with_auth(&Auth::Users(&users)).unwrap();
+    let b = Bus::connect_with(&h.url, hgl_ai_bus::parse_credential(&admin).unwrap())
+        .await
+        .unwrap();
+    b.provision().await.unwrap();
+    (h, b)
+}
+
+// Single-signing-connection fixtures model one authorized shared bridge.
+pub(crate) fn authorize_review_hub(h: &Hub, b: &Bus, s: &mut crate::Settings) {
+    let mut users = hgl_ai_install::users::Registry::default();
+    users
+        .register(
+            "review",
+            hgl_ai_install::users::Role::Seat,
+            &b.nkey_public().unwrap(),
+            false,
+        )
+        .unwrap();
+    users
+        .issue("coord", hgl_ai_install::users::Role::Coord, false)
+        .unwrap();
+    review_registry(
+        h,
+        &users,
+        s,
+        &[
+            "w1",
+            "w2",
+            "w3",
+            "w4",
+            "r1",
+            "r2",
+            "r4",
+            "r5",
+            "r6",
+            "r7",
+            "r8",
+            s.controller.clone().as_str(),
+        ],
+    );
+}
+
+pub(crate) fn revoke_publisher(h: &Hub, name: &str) {
+    let path = hgl_ai_install::users::registry_path(h.inner.dir());
+    let mut users: hgl_ai_install::users::Registry =
+        toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(users.get(name).is_some());
+    users.users.retain(|u| u.name != name);
+    std::fs::write(path, toml::to_string(&users).unwrap()).unwrap();
+}
+
+pub(crate) fn review_registry(
+    h: &Hub,
+    users: &hgl_ai_install::users::Registry,
+    s: &mut crate::Settings,
+    seats: &[&str],
+) {
+    let mut cfg = hgl_ai_config::Config::new("hub");
+    cfg.server = Some(Default::default());
+    cfg.fleet.review_coordinator_user = Some("coord".into());
+    cfg.paths.data_dir = h.inner.dir().display().to_string();
+    cfg.fleet.bridge_hosts.insert(
+        "review".into(),
+        seats.iter().map(|name| Seat::new(*name).unwrap()).collect(),
+    );
+    std::fs::write(
+        hgl_ai_install::users::registry_path(h.inner.dir()),
+        toml::to_string(users).unwrap(),
+    )
+    .unwrap();
+    s.review_publishers = crate::Settings::from_config(&cfg)
+        .unwrap()
+        .review_publishers;
+}
+
+pub(crate) async fn assign_review(b: &Bus, s: &crate::Settings, receipt: &mut Note) {
+    let mut request = Note::new(
+        s.controller.clone(),
+        receipt.sender.clone(),
+        Kind::Review,
+        "Review",
+    );
+    request.repo.clone_from(&receipt.repo);
+    request.issue = receipt.issue;
+    request.head.clone_from(&receipt.head);
+    crate::routing::stamp_review(b, s, &mut request)
+        .await
+        .unwrap();
+    let seq = b.send(&request).await.unwrap().seq;
+    if receipt.receipt_identity.is_some() {
+        receipt.receipt_checkout = Some(Box::new(hgl_ai_proto::ReviewCheckout {
+            owner_approval: None,
+            stream: Some(b.notes_tail().await.unwrap().0),
+            request: seq,
+            base: "origin/main".into(),
+            main: crate::state::parse_receipt(&receipt.body).unwrap().main,
+        }));
+    }
+}
+
 /// Ordinary test hubs have no configured sender keys. Advertise the live
 /// identities used by the receipt checks there.
 pub(super) async fn review_host(bus: &Bus, seats: &[(&str, &str, &str, &str)]) {

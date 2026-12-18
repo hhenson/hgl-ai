@@ -224,7 +224,7 @@ async fn restart_after_primary_mirrors_the_old_head_and_releases_the_repository(
             .await
             .unwrap();
         for reviewer in [SOL, ASTRA] {
-            r.review_for(8, &r.head, reviewer).await;
+            r.review_at(8, &r.head, &main, reviewer).await;
         }
         r.verdict_for(8, &r.head, &main, "pass").await;
         r.ask_for(8).await;
@@ -340,7 +340,7 @@ async fn queue_peer(r: &mut Rig, main: &str) {
         .await
         .unwrap();
     for reviewer in [SOL, ASTRA] {
-        r.review_for(8, &r.head, reviewer).await;
+        r.review_at(8, &r.head, main, reviewer).await;
     }
     r.verdict_for(8, &r.head, main, "pass").await;
     r.ask_for(8).await;
@@ -558,7 +558,7 @@ async fn unread_carry_defers_a_target_or_batch_peer_until_a_healthy_read() {
             .unwrap();
         r.review_for(8, &parent, SOL).await;
         r.verdict_for(8, &merged, &main, "pass").await;
-        r.receipt(&r.head).await;
+        r.review_at(7, &r.head, &main, SOL).await;
         r.verdict(&main, "pass").await;
         if target == 8 {
             r.head = merged;

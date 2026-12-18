@@ -15,6 +15,7 @@ pub mod precheck;
 pub mod redact;
 pub mod render;
 pub mod review_stamp;
+pub mod review_thread;
 pub mod routing;
 pub mod runbook;
 pub mod screen;

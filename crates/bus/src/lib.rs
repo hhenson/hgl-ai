@@ -254,6 +254,9 @@ pub struct InboxInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamNote {
     pub seq: u64,
+    /// Broker publication time, in Unix seconds. Synthetic notes have no
+    /// broker timestamp. The sender's creation time cannot establish order.
+    pub published_at: Option<i64>,
     /// The actual JetStream subject the hub stored this note under.
     pub subject: String,
     /// The `Nats-Msg-Id` header stored with the note, if any.
@@ -276,6 +279,7 @@ impl StreamNote {
             subject,
             msg_id: None,
             note,
+            published_at: None,
             signed_sender: false,
         }
     }
@@ -286,6 +290,7 @@ impl StreamNote {
             subject,
             msg_id,
             note,
+            published_at: None,
             signed_sender: false,
         }
     }
@@ -693,6 +698,15 @@ impl Bus {
     /// never the authenticity of a particular note.
     pub fn permits_note_sender(&self, repo: &str, sender: &Seat) -> Option<bool> {
         self.intake.permits_sender(repo, sender)
+    }
+
+    /// Would restricted intake accept a direct note signed by this connection?
+    /// Shared intake requires the caller to verify its own publisher bindings.
+    pub fn permits_own_note_sender(&self, repo: &str, sender: &Seat) -> Option<bool> {
+        let Some(public) = self.nkey_public() else {
+            return Some(false);
+        };
+        self.intake.permits_signer(repo, sender, &public)
     }
 
     /// The public NKey of this connection's hub credential, if connected via NKey.
@@ -1365,6 +1379,7 @@ async fn take_read(
             Ok((note, signed_sender)) => out.push((
                 StreamNote {
                     seq,
+                    published_at: Some(info.published.unix_timestamp()),
                     subject,
                     msg_id: id.clone(),
                     note,

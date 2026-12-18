@@ -206,14 +206,7 @@ impl Evidence {
     ) -> impl Iterator<Item = (u64, &'a str)> {
         self.reviews
             .iter()
-            .filter(move |r| {
-                r.clean
-                    && r.head == head
-                    && matches!(
-                        policy::Model::receipt(r.family, &r.model),
-                        Some(policy::Model::Neon | policy::Model::Astra)
-                    )
-            })
+            .filter(move |r| r.clean && r.head == head)
             .map(|r| (r.seq, r.reviewer.as_str()))
     }
 }
@@ -262,22 +255,31 @@ impl Seats {
         self.review_identity(&item.note, r, item.signed_sender())
     }
 
+    /// Check the recorded identity without assuming the live model is unchanged.
+    pub(crate) fn review_stamp_matches(
+        note: &hgl_ai_proto::Note,
+        r: &hgl_ai_proto::ReviewReceipt,
+    ) -> bool {
+        r.kind == ReceiptKind::Review
+            && note
+                .receipt_identity
+                .as_ref()
+                .is_none_or(|(role, family, model)| {
+                    *role == Role::Reviewer && family == r.family.as_str() && model == &r.model
+                })
+    }
+
     fn review_identity(
         &self,
         note: &hgl_ai_proto::Note,
         r: &hgl_ai_proto::ReviewReceipt,
         signed_sender: bool,
     ) -> bool {
-        if r.kind != ReceiptKind::Review {
+        if !Self::review_stamp_matches(note, r) {
             return false;
         }
-        if let Some((role, family, model)) = &note.receipt_identity {
-            if *role != Role::Reviewer || family != r.family.as_str() || model != &r.model {
-                return false;
-            }
-            if signed_sender {
-                return true;
-            }
+        if note.receipt_identity.is_some() && signed_sender {
+            return true;
         }
         // Ordinary intake and legacy receipts cannot establish the historic
         // role after reassignment. Keep the bound objection until a later
@@ -605,7 +607,7 @@ pub struct Facts {
     pub comparison: Read<Vec<ChangedPath>>,
     pub merges: Read<Merge>,
     pub authors: Read<Vec<Family>>,
-    /// Matches the capacity snapshot field, including standard work.
+    /// Legacy capacity snapshot bit. Review eligibility no longer reads task class.
     pub simple: bool,
     pub(crate) verified: Option<policy::VerifiedReviews>,
     pub evidence: Evidence,
@@ -816,7 +818,7 @@ fn snapshot<'a>(
             &f.evidence,
             excluded,
             &f.bases_on_main,
-            policy::Rule::for_authors(f.authors.as_deref().unwrap_or_default(), f.simple),
+            policy::Rule::for_authors(f.authors.as_deref().unwrap_or_default()),
             f.verified.as_ref(),
         ),
         required: &rules.verdicts,
@@ -898,11 +900,17 @@ fn receipt_line<'a>(
         Some((r, source))
     };
     if let Some((r, source)) = clean(head).map(|r| (r, String::new())).or_else(carried) {
+        let confirmed = f
+            .verified
+            .as_ref()
+            .and_then(|proof| proof.confirmation(r.seq))
+            .map(|seq| format!("controller confirmation seq {seq} of "))
+            .unwrap_or_default();
         let line = Line::new(
             2,
             Status::Holds,
             format!(
-                "{}clean receipt from {} ({}) seq {}; excluded families {}",
+                "{}{confirmed}clean receipt from {} ({}) seq {}; excluded families {}",
                 source,
                 r.reviewer,
                 r.family,
@@ -1568,7 +1576,6 @@ fn report_with_owner(
                     owner_review = Some(review_digest(
                         pull,
                         authors,
-                        f.simple,
                         &f.evidence,
                         f.verified.as_ref(),
                     ));
@@ -1842,6 +1849,7 @@ struct Gather<'a, F> {
     /// The scratch repository holding `main` and the heads, or why there is none.
     git: Read<&'a std::path::Path>,
     trees: LandingTrees,
+    stack_ranges: stack::CommitRanges,
     evidence: &'a BTreeMap<(String, u64), Evidence>,
 }
 
@@ -1868,9 +1876,16 @@ impl<F: Forge> Gather<'_, F> {
                 let changes = signoff::changes_in(dir, main, head)
                     .await
                     .map_err(|e| reason(&e));
-                let merges = match history::merge_tree(dir, head, main).await {
-                    Ok(Prediction::Conflict(paths)) => Ok(Merge::Conflict(paths)),
-                    Ok(_) => Ok(Merge::Clean),
+                let merges = match history::merge_tree(dir, main, head).await {
+                    Ok(Prediction::Clean(tree)) => {
+                        self.trees.remember(head, main, Some(tree));
+                        Ok(Merge::Clean)
+                    }
+                    Ok(Prediction::Conflict(paths)) => {
+                        self.trees.remember(head, main, None);
+                        Ok(Merge::Conflict(paths))
+                    }
+                    Ok(Prediction::Contained) => Ok(Merge::Clean),
                     Err(e) => Err(reason(&e)),
                 };
                 (changes, merges, bases_on_main(dir, main, &evidence).await)
@@ -1892,7 +1907,7 @@ impl<F: Forge> Gather<'_, F> {
             evidence.objections.iter().any(|o| o.head == *head)
                 && evidence.reviews.iter().any(|r| r.head == *head && r.clean)
         });
-        let mut simple = false;
+        let simple = false;
         let mut verified = None;
         let authors = match &pull {
             _ if exempt && !needs_cutoff => Ok(Vec::new()),
@@ -1904,22 +1919,15 @@ impl<F: Forge> Gather<'_, F> {
                             .reviews
                             .retain(|r| !r.clean || !bound.seats.contains(&r.reviewer));
                         if policy::gpt(&bound.families)
-                            && let (Ok(_), Some(head)) = (&self.main, head.as_deref())
+                            && let (Ok(main), Some(head)) = (&self.main, head.as_deref())
                         {
                             verified = Box::pin(policy::VerifiedReviews::read(
                                 self.bus,
                                 self.s,
                                 repo,
                                 pr,
-                                head,
+                                (head, main),
                                 evidence.clean_at_head(head),
-                            ))
-                            .await?;
-                            simple = Box::pin(policy::non_complex(
-                                self.forge,
-                                self.s,
-                                repo,
-                                &bound.tasks,
                             ))
                             .await?;
                         }
@@ -1979,7 +1987,7 @@ impl<F: Forge> Gather<'_, F> {
             &evidence,
             &excluded,
             &bases_on_main,
-            policy::Rule::for_authors(authors.as_deref().unwrap_or_default(), simple),
+            policy::Rule::for_authors(authors.as_deref().unwrap_or_default()),
             verified.as_ref(),
         );
         let candidate = match (&self.git, &self.main, head.as_deref()) {
@@ -2204,11 +2212,20 @@ impl<F: Forge> Gather<'_, F> {
         };
         let predecessor = match &at {
             Err(e) => Err(e.clone()),
-            Ok((main, head)) => {
-                stack::predecessor(self.forge, self.repo, pr, head, main, None, self.preference)
-                    .await
-                    .map_err(|e| reason(&e))
-            }
+            Ok((main, head)) => stack::predecessor_with_ranges(
+                self.forge,
+                self.repo,
+                pr,
+                head,
+                main,
+                stack::PredecessorContext {
+                    position: None,
+                    order: self.preference,
+                },
+                Some(&self.stack_ranges),
+            )
+            .await
+            .map_err(|e| reason(&e)),
         };
         let tier = match (pull, &at) {
             (Ok(p), _) if !policy::tiered(self.repo, &p.branch) => None,
@@ -2355,6 +2372,7 @@ pub(crate) async fn current_facts(
         git: Err("Git facts verified by coordinator".into()),
         evidence: &BTreeMap::new(),
         trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
+        stack_ranges: stack::CommitRanges::default(),
     };
     let current = gather.pull(pull.number).await;
     let mut facts = Box::pin(gather.facts(
@@ -2416,6 +2434,7 @@ pub(crate) async fn round_facts(
         git,
         evidence,
         trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
+        stack_ranges: stack::CommitRanges::default(),
     };
     let mut facts = Vec::new();
     for p in pulls
@@ -2464,6 +2483,7 @@ pub(crate) mod dispatch_fixture {
 
     tokio::task_local! {
         pub(crate) static BEFORE_GUARD: Arc<Barrier>;
+        pub(crate) static BEFORE_APPROVAL_WRITE: Arc<Barrier>;
         pub(crate) static BEFORE_HOLDS: Arc<Barrier>;
         pub(crate) static AFTER_START_PUSH: Arc<Barrier>;
         pub(crate) static AFTER_DISPATCH_READS: Arc<Barrier>;
@@ -2493,12 +2513,11 @@ pub(crate) mod dispatch_fixture {
 fn review_digest(
     p: &LandPull,
     authors: &[Family],
-    simple: bool,
     evidence: &Evidence,
     verified: Option<&policy::VerifiedReviews>,
 ) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    let data = serde_json::to_vec(&(&p.branch, &p.labels, authors, simple, evidence, verified))
+    let data = serde_json::to_vec(&(&p.branch, &p.labels, authors, evidence, verified))
         .expect("review evidence encodes");
     Sha256::digest(data).into()
 }
@@ -2768,6 +2787,8 @@ pub(crate) async fn record_ask_review_at(
         // A retry without retained Sol evidence must not clear a newer approval either.
         return Err(crate::invalid("main changed after Land verification"));
     }
+    #[cfg(all(test, feature = "integration-tests"))]
+    dispatch_fixture::pause(&dispatch_fixture::BEFORE_APPROVAL_WRITE).await;
     policy::SolApproval::record(bus, repo, *pr, revision, approval).await
 }
 
@@ -2948,6 +2969,7 @@ async fn scan(
         main,
         git: git.as_ref().map(|d| d.path()).map_err(Clone::clone),
         trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
+        stack_ranges: stack::CommitRanges::default(),
         evidence: &evidence,
         rules,
     };

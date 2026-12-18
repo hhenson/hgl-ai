@@ -19,8 +19,10 @@
 use std::sync::LazyLock;
 
 use hgl_ai_proto::Seat;
+use hgl_ai_proto::review_thread::{Outcome, Resolve};
 use regex::Regex;
 
+use crate::forge::write::ReviewReply;
 use crate::forge::{ForgeWrite, ReviewThreadComment, ThreadReply, ThreadResolution};
 use crate::{Error, Result, Settings};
 
@@ -106,10 +108,7 @@ pub async fn resolve<F: ForgeWrite>(
         return Ok(ThreadResolution::NotFound);
     };
     if !may_resolve(s, asker, &opener(s, first)) {
-        return Err(Error::Invalid(format!(
-            "{repo}#{}: only the thread's opener, the owner or the controller may resolve this thread; nothing written",
-            request.number
-        )));
+        return Err(Error::ThreadForbidden);
     }
     if resolved {
         return Ok(ThreadResolution::AlreadyResolved);
@@ -120,16 +119,116 @@ pub async fn resolve<F: ForgeWrite>(
     };
     let body = format!("Resolved by {who}.\n\n{}", request.reply.trim());
     let (n, head, thread) = (request.number, &request.head, &request.thread);
-    match forge
-        .reply_to_review_thread(repo, n, head, thread, &body, fence)
+    let seen = match forge
+        .reply_to_review_thread_as_read(
+            repo,
+            n,
+            head,
+            thread,
+            ReviewReply {
+                body: &body,
+                seen: seen.as_deref(),
+            },
+            fence,
+        )
         .await?
     {
-        ThreadReply::Posted(_) => {}
+        ThreadReply::Posted(_) => seen,
+        ThreadReply::Disposition { seen } => Some(seen),
         ThreadReply::HeadMoved { head } => return Ok(ThreadResolution::HeadMoved { head }),
         ThreadReply::NotFound => return Ok(ThreadResolution::NotFound),
-    }
+    };
     // Closed as far as what was read and authorized here, never further.
-    forge
+    match forge
         .resolve_review_thread_as_read(repo, n, head, thread, seen.as_deref(), fence)
         .await
+        .map_err(Error::after_thread_reply)?
+    {
+        // A push between the two operations is already after the disposition.
+        ThreadResolution::HeadMoved { head } => Err(Error::ThreadWriteHeadMoved {
+            operation: "reply_to_review_thread",
+            head,
+        }),
+        ThreadResolution::NotFound => {
+            Err(Error::FindingChanged("closure lookup").after_thread_reply())
+        }
+        outcome => Ok(outcome),
+    }
+}
+
+/// Execute a private bridge request using only the service's settings and hub.
+pub async fn dispatch(
+    s: &Settings,
+    bus: &hgl_ai_bus::Bus,
+    seat: &Seat,
+    draft: Resolve,
+) -> Result<Outcome> {
+    use crate::forge::{self, Forge};
+    use crate::guard::Guard;
+
+    draft.validate().map_err(|e| Error::Invalid(e.into()))?;
+    let repo = hgl_ai_proto::repo_key(&draft.repo);
+    if !s.repos.iter().any(|r| r.eq_ignore_ascii_case(&repo)) || s.github_serves(&repo) {
+        return Err(Error::Invalid(
+            "expected a configured Forgejo repository".into(),
+        ));
+    }
+    let gh = crate::exec::GhCli::no_github();
+    let forge = forge::for_repo(&gh, s, &repo)?.with_existing_findings(bus);
+    let guard = Guard::new(Some(bus), None);
+    let forge = forge::Guarded::new(&forge, guard);
+    // Check even a no-op retry at the requested head. The provider checks again
+    // on both sides of each write.
+    let head = forge.land_pull(&repo, draft.pr).await?.head;
+    if !head.eq_ignore_ascii_case(&draft.head) {
+        return Ok(Outcome::StaleHead { head });
+    }
+    let request = Request {
+        number: draft.pr,
+        thread: draft.thread.to_string(),
+        head: draft.head,
+        reply: draft.reply,
+    };
+    outcome(
+        resolve(
+            &forge,
+            s,
+            &repo,
+            &Asker::Seat(seat.clone()),
+            &request,
+            &forge::Fence::none(),
+        )
+        .await,
+    )
+}
+
+pub(crate) fn outcome(result: Result<ThreadResolution>) -> Result<Outcome> {
+    Ok(match result {
+        Ok(ThreadResolution::Resolved) => Outcome::Resolved,
+        Ok(ThreadResolution::AlreadyResolved) => Outcome::AlreadyResolved,
+        Ok(ThreadResolution::NotFound) => Outcome::NotFound,
+        Ok(ThreadResolution::HeadMoved { head }) => Outcome::StaleHead { head },
+        Err(Error::ThreadForbidden) => Outcome::Forbidden,
+        Err(Error::ThreadWriteHeadMoved { operation, head }) => Outcome::HeadMovedAfterWrite {
+            operation: operation.into(),
+            head,
+        },
+        Err(Error::FindingChanged(during)) => Outcome::FindingChanged {
+            during: during.into(),
+            reply_acknowledged: false,
+        },
+        Err(Error::ThreadReplyIndeterminate) => Outcome::Indeterminate {
+            reply_acknowledged: false,
+        },
+        Err(Error::ThreadReplyAcknowledged(source)) => match *source {
+            Error::FindingChanged(during) => Outcome::FindingChanged {
+                during: during.into(),
+                reply_acknowledged: true,
+            },
+            _ => Outcome::Indeterminate {
+                reply_acknowledged: true,
+            },
+        },
+        Err(e) => return Err(e),
+    })
 }

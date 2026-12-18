@@ -136,8 +136,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let settings = Settings::from_config(&cfg)?;
             let bus = Bus::connect(&cfg).await?;
             let gh = super::gh::configured_gh(&cfg, GhLaunch::Operator)?;
-            let forge =
-                hgl_ai_gh::forge::for_repo(&gh, &settings, &repo).map_err(super::gh::lift)?;
+            let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, &repo)
+                .map_err(super::gh::lift)?
+                .with_existing_findings(&bus);
             let forge = hgl_ai_gh::forge::Guarded::new(
                 &forge,
                 hgl_ai_gh::guard::Guard::new(Some(&bus), None),

@@ -26,9 +26,11 @@ struct Rig {
     s: Settings,
     b: Bus,
     seat: Bus,
+    controller: Box<Bus>,
     lander: Bus,
     admin: hgl_ai_bus::Credential,
     coord: String,
+    alternate_coord: String,
     console: String,
     builder: String,
     _hub: Hub,
@@ -55,9 +57,18 @@ impl Rig {
     async fn without_verdict(repo: &'static str, accounts: bool) -> Self {
         let mut users = Registry::default();
         let admin = users.issue("admin", Role::Admin, false).unwrap();
-        let worker = users.issue("worker", Role::Seat, false).unwrap();
+        let worker = users.issue("review", Role::Seat, false).unwrap();
+        let controller = users
+            .issue_for_seat(
+                "dispatch",
+                Role::Controller,
+                false,
+                Some(&settings().controller),
+            )
+            .unwrap();
         let landing = users.issue("lander", Role::Lander, false).unwrap();
         let coord = users.issue("coord", Role::Coord, false).unwrap();
+        let alternate_coord = users.issue("other-router", Role::Coord, false).unwrap();
         let console = users.issue("console", Role::Console, false).unwrap();
         let builder = users.issue("builder", Role::Builder, false).unwrap();
         let auth = if accounts {
@@ -83,8 +94,10 @@ impl Rig {
         b.host_put(&host).await.unwrap();
         let seat = connect(&worker).await;
         let lander = connect(&landing).await;
+        let controller = Box::new(connect(&controller).await);
         let mut s = settings();
         let fx = Fx::for_repo(&s.owner, repo);
+        crate::live_tests::review_registry(&hub, &users, &mut s, &["r1", "r3", "r22"]);
         let head = fx.repos.head(7);
         s.repos = vec![repo.into()];
         s.pins.clear();
@@ -113,6 +126,8 @@ impl Rig {
         let g = s.gates.entry(repo.into()).or_default();
         g.reviewer_keys
             .insert(ASTRA.0.into(), b.nkey_public().unwrap());
+        g.reviewer_keys
+            .insert(SOL.0.into(), seat.nkey_public().unwrap());
         g.lander_serves = true;
         g.verdicts = vec!["linux".into()];
         let recipe = format!("repo = '{repo}'\n[[step]]\nname = 'test'\nrun = 'true'\n");
@@ -127,9 +142,11 @@ impl Rig {
             s,
             b,
             seat,
+            controller,
             lander,
             admin: hgl_ai_bus::parse_credential(&admin).unwrap().unwrap(),
             coord,
+            alternate_coord,
             console,
             builder,
             _hub: hub,
@@ -183,12 +200,12 @@ impl Rig {
         note.repo = Some(self.fx.repo.into());
         note.issue = pr;
         note.head = Some(head.into());
+        note.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
         if seat == ASTRA.0 {
-            note.receipt_identity =
-                Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
             note.receipt_effort = Some("high".into());
         }
-        self.b.send(&note).await.unwrap();
+        let publisher = if seat == ASTRA.0 { &self.b } else { &self.seat };
+        publisher.send(&note).await.unwrap();
     }
 
     async fn ask(&self) {
@@ -358,16 +375,15 @@ impl Rig {
 }
 
 #[tokio::test]
-async fn complex_gpt_ask_requires_an_astra_final_after_sol_on_this_head() {
+async fn complex_gpt_ask_accepts_verified_sol_alone_at_this_head() {
     let mut r = Rig::new().await;
     r.s.gates.get_mut("alpha").unwrap().small_lines = 0;
-    r.review(&r.head, SOL).await;
     r.review(&r.fx.repos.base, ASTRA).await;
     r.ask().await;
     r.round().await;
     assert_eq!(r.fx.repos.main(), r.fx.repos.base);
-    assert!(r.notices().await[0].contains("Astra final"));
-    r.review(&r.head, ASTRA).await;
+    assert!(r.notices().await[0].contains("verified independent review"));
+    r.review(&r.head, SOL).await;
     r.round().await;
     r.assert_once().await;
 }
@@ -532,6 +548,100 @@ async fn seat_claiming_controller_can_trigger_only_an_independently_landable_hea
     r.receipt(&r.head).await;
     r.round().await;
     r.assert_once().await;
+}
+
+#[tokio::test]
+async fn thread_resolution_changes_only_the_native_land_findings_check() {
+    use crate::land::check::{self, Status};
+    use hgl_ai_proto::review_thread::{Outcome, Resolve};
+
+    let r = Rig::without_verdict("alpha", true).await;
+    let thread = r.fx.fake.thread(7, &r.s.owner);
+    let draft = Resolve {
+        repo: "alpha".into(),
+        pr: 7,
+        thread,
+        head: r.head.clone(),
+        reply: "Fixed in this revision.".into(),
+    };
+    forge::test_transport::CURRENT
+        .scope(r.fx.fake.clone(), async {
+            let report = async || {
+                let gh = crate::exec::GhCli::no_github();
+                let reader = forge::for_repo(&gh, &r.s, "alpha")
+                    .unwrap()
+                    .with_existing_findings(&r.seat);
+                Box::pin(check::check(
+                    &reader,
+                    &r.s,
+                    &r.seat,
+                    "alpha",
+                    7,
+                    Some(&r.head),
+                ))
+                .await
+                .unwrap()
+            };
+            let before = report().await;
+            assert_eq!(before.lines[3].status, Status::Fails, "{}", before.text());
+            assert!(
+                before.lines[3].record.contains("unresolved review threads"),
+                "{}",
+                before.text()
+            );
+            let resolve = async |seat: &Seat, draft| {
+                Box::pin(crate::thread_resolve::dispatch(
+                    &r.s,
+                    &r.controller,
+                    seat,
+                    draft,
+                ))
+                .await
+                .unwrap()
+            };
+            let controller = &r.s.controller;
+            assert_eq!(
+                resolve(&Seat::new("w1").unwrap(), draft.clone()).await,
+                Outcome::Forbidden
+            );
+            let stale = Resolve {
+                head: r.fx.repos.base.clone(),
+                ..draft.clone()
+            };
+            assert_eq!(
+                resolve(controller, stale).await,
+                Outcome::StaleHead {
+                    head: r.head.clone()
+                }
+            );
+            assert_eq!(r.fx.fake.state().reviews.len(), 1);
+            assert_eq!(resolve(controller, draft.clone()).await, Outcome::Resolved);
+            assert_eq!(resolve(controller, draft).await, Outcome::AlreadyResolved);
+            r.fx.fake.set(|s| {
+                assert_eq!(s.reviews.len(), 2);
+                assert_eq!(s.reviews[1].1["commit_id"], r.head);
+                assert!(
+                    s.reviews[1].2["body"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Fixed in this revision.")
+                );
+            });
+            let after = report().await;
+            assert_eq!(after.lines[3].status, Status::Holds, "{}", after.text());
+            r.fx.fake.set(|s| {
+                s.reviews.pop().unwrap();
+            });
+            let removed = report().await;
+            assert_eq!(removed.lines[3], before.lines[3], "{}", removed.text());
+            for i in [1, 4] {
+                assert_ne!(before.lines[i].status, Status::Holds, "{}", before.text());
+                assert_eq!(before.lines[i], after.lines[i]);
+                assert_eq!(before.lines[i], removed.lines[i]);
+            }
+            assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -706,6 +816,7 @@ async fn service_waits_for_the_new_tree_after_main_advances() {
     r.ask().await;
     r.receipt(&r.head).await;
     let main = r.fx.repos.advance_main();
+    r.review_at(7, &r.head, &main, SOL).await;
     r.round().await;
     assert_eq!(r.records().await[0]["state"], "waiting");
     assert!(recovery_pending(&r.lander, &r.s, r.fx.repo).await.unwrap());

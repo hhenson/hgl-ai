@@ -1569,6 +1569,7 @@ dependencies = [
  "hgl-ai-owner",
  "hgl-ai-proto",
  "hgl-ai-release",
+ "hgl-ai-roles",
  "hgl-ai-test-hub",
  "hmac 0.12.1",
  "libc",
