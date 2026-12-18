@@ -3,6 +3,10 @@
 unit = "scheduler"
 identity = "scheduler"
 
+[requests."req.scheduler.trigger"]
+senders = ["console", "operator", "bridge.<host>"]
+note = "a bridge for its controller role only"
+
 [requests."req.scheduler.override"]
 senders = ["operator"]
 
