@@ -386,6 +386,7 @@ fixture cargo test --locked -p hgl-ai-build --features integration-tests --lib -
   orphan::tests::a_concurrent_run_update_wins orphan::tests::tree_cleanup_ \
   exec::ssh::tests::a_direct_connection exec::ssh::tests::a_stalled_artifact \
   exec::local::tests::a_cleanup_prunes exec::local::tests::confined_steps_drop \
+  exec::local::ccache::store::tests::private_fetch_ignores_side_parents \
   hgl_ai_shared_rust_inputs_select_the_test_step jetbrains_plugin_checks_the_jdk_banner \
   unnamed_files_are_listed a_clone_whose_core a_plain_directory_inside a_recipe_is_not_run \
   a_local_origin a_step_reads_the_sources concurrent_checkouts_share \
