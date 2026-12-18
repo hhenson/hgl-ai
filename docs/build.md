@@ -725,7 +725,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     and `tmp` (cleanup is part of done). One build at a time unless `[builder] concurrency = N`.
     On a native builder, `[builder] step_memory_gib` enables the step pool and
     bounds its size. Linux admission reads `MemAvailable` less `step_reserve_gib`
-    (default 24 GiB). Before launch the builder reserves the larger of
+    (default 24 GiB). On macOS the pool is at most physical memory less
+    `step_reserve_gib` (default an eighth of it), so a build-only Mac can set a
+    small reserve. Before launch the builder reserves the larger of
     the job count times `memory_per_job_mib` and the highest of the last ten
     passing peaks for this repository and step on the lane plus
     `step_peak_margin_percent` (default 10%). The history term stops at the

@@ -31,6 +31,17 @@ const REPROBE_MAX_HEARTBEATS: u32 = 32;
 #[cfg(test)]
 type Clock = Box<dyn Fn(&Host) -> Duration + Send + Sync>;
 
+/// Memory the host keeps outside the step pool: `step_reserve_gib` where set, so a
+/// build-only Mac can give steps nearly all of it (hgl-ai#2364); else 24 GiB on
+/// Linux and an eighth of RAM on macOS.
+fn host_reserve(ram: u64, configured: Option<u32>, linux: bool) -> u64 {
+    match configured {
+        Some(gib) => u64::from(gib) << 30,
+        None if linux => 24 << 30,
+        None => ram / 8,
+    }
+}
+
 pub(crate) fn cores_per_build(cores: usize, slots: u32) -> usize {
     (cores / slots as usize).max(1)
 }
@@ -272,11 +283,7 @@ impl Host {
             .ok_or_else(|| {
                 std::io::Error::other("cannot determine physical memory for step admission")
             })?;
-        let reserve = if cfg!(target_os = "linux") {
-            u64::from(cfg.step_reserve_gib.unwrap_or(24)) << 30
-        } else {
-            ram / 8
-        };
+        let reserve = host_reserve(ram, cfg.step_reserve_gib, cfg!(target_os = "linux"));
         let total = (u64::from(gib) << 30).min(ram.saturating_sub(reserve));
         if total == 0 {
             return Err(std::io::Error::other(
@@ -2084,6 +2091,16 @@ mod tests {
         assert_eq!(serial.jobs, 8);
         assert_eq!(policy.width(), 1);
         assert_eq!(serial.session_limit(step.memcap_bytes()), 40 << 30);
+    }
+
+    #[test]
+    fn a_configured_reserve_applies_on_macos_too() {
+        let ram = 192 << 30;
+        // mac192, build-only: 176 GiB of steps needs a 16 GiB reserve, not 24.
+        assert_eq!(host_reserve(ram, Some(16), false), 16 << 30);
+        assert_eq!(host_reserve(ram, None, false), 24 << 30);
+        assert_eq!(host_reserve(ram, None, true), 24 << 30);
+        assert_eq!(host_reserve(ram, Some(12), true), 12 << 30);
     }
 
     #[test]
