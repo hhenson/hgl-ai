@@ -676,6 +676,7 @@ impl hgl_ai_bridge::note_send::Handler for ControllerTurn {
             let sent = hgl_ai_roles::publish_land_fixture(
                 &self.bus,
                 self.controller.clone(),
+                ("claude", "claude-opus-5-5", "claude"),
                 self.guard.clone(),
                 draft,
             )

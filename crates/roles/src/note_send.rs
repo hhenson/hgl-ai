@@ -142,6 +142,7 @@ pub async fn publish_review_fixture(
 pub async fn publish_land_fixture(
     bus: &hgl_ai_bus::Bus,
     controller: Seat,
+    (family, model, runtime): (&str, &str, &str),
     land_check: std::sync::Arc<dyn LandCheck>,
     draft: Draft,
 ) -> Result<Sent, String> {
@@ -153,9 +154,9 @@ pub async fn publish_land_fixture(
         git: Git::default(),
         owner: String::new(),
         repo_owners: Default::default(),
-        family: "fixture".into(),
-        model: "fixture".into(),
-        runtime: "fixture".into(),
+        family: family.into(),
+        model: model.into(),
+        runtime: runtime.into(),
         effort: None,
         controller,
         ready_destination: None,
