@@ -43,8 +43,17 @@
               },
               "key": {
                 "type": "string",
-                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
-                "description": "Added (#2386): the row's key (cmd.tree.make, cmd.tree.copy). A tree's key names one checkout on one host, in fields that `=` parts (no host, repository or seat holds `=`), so the three forms never meet: a task's tree `<host>=<repo>=<issue>`, one per task and host, whoever its user (a seat, or the builder), so a handoff keeps it; a copy `<host>=<repo>=<issue>=<purpose>-<n>`, purpose review, debug, test or gate and n assigned by tree; a main tree `<host>=<repo>`. Absent only from a v2 row of a task's tree, whose name is v2's tree_key."
+                "description": "Added (#2386): the row's key (cmd.tree.make, cmd.tree.copy). A tree's key names one checkout on one host, in fields that `=` parts (no host, repository or seat holds `=`), so the three forms never meet: a task's tree `<host>=<repo>=<issue>`, one per task and host, whoever its user (a seat, or the builder), so a handoff keeps it; a copy `<host>=<repo>=<issue>=<purpose>-<n>`, purpose review, debug, test or gate and n assigned by tree; a main tree `<host>=<repo>`. Absent only from a v2 row of a task's tree, whose name is v2's tree_key. Each row kind narrows it to its own form. Reader check: the key names the row: its host is the row's `host`, and its repo and issue are the row's task (its repo, for a main row); for v2's form, also its seat is the row's `seat`, and `-review` is there exactly when `review` is true. A reader refuses a row whose key names another tree, so `tree remove KEY` acts on the row it read.",
+                "oneOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
+                    "description": "v3's key."
+                  },
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                    "description": "v2's tree_key, of a tree v2 made (also v2's review tree): a task row only."
+                  }
+                ]
               },
               "seat": {
                 "type": "string",
@@ -228,7 +237,7 @@
                         "description": "v2's tree_key, of a tree v2 made: also v2's review tree."
                       }
                     ],
-                    "description": "A task's tree's key, where the row has one."
+                    "description": "A task's tree's key, where the row has one: v3's or v2's form, naming this row (reader check above)."
                   }
                 },
                 "required": [
@@ -250,7 +259,7 @@
                   "key": {
                     "type": "string",
                     "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
-                    "description": "A copy's key; its purpose is the row's `purpose` (reader check)."
+                    "description": "A copy's key; reader check: its host, repo and issue are the row's, and its purpose is the row's `purpose`."
                   }
                 },
                 "required": [

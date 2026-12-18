@@ -1,0 +1,64 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261218T172000Z-host-a-seat-d-5151-3",
+    "seat": "seat-d",
+    "role": "debugger",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "opus"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12
+    },
+    "notes": [
+      {
+        "seq": 116090,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "note-0026-7c1e",
+            "kind": "note.said",
+            "v": 1,
+            "time": "20261218T172000Z",
+            "sender": "owner",
+            "about": {
+              "repo": "demo",
+              "issue": 12
+            },
+            "to": "seat-d"
+          },
+          "body": {
+            "text": "[owner] Hold the bridge work until Monday.\n",
+            "by": "HPH"
+          }
+        }
+      }
+    ],
+    "copies": [
+      {
+        "key": "host-a=demo=12=debug-1",
+        "purpose": "debug",
+        "note": "note-0019-7c1e"
+      },
+      {
+        "key": "host-a=demo=12=test-1",
+        "purpose": "test",
+        "note": "note-0024-7c1e"
+      }
+    ]
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": []
+  }
+}
