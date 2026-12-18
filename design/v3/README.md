@@ -55,7 +55,7 @@ From hgl-ai#2356, 2026-12-18.
 
 | Priority | How v3 answers | What it costs |
 | --- | --- | --- |
-| The operator only interacts; everything else is automated. | The operator's whole surface is the `hgl-ai` command: ask, answer, adjust a rule, look. Dispatch, review, gate, landing, deploy, recovery and unblocking are workflows with no person in them. | One owner step is left: the root-owned landing settings, by the owner's ruling. |
+| The operator only interacts; everything else is automated. | The operator's whole surface is the `hgl-ai` command: ask, answer, adjust a rule, look. Dispatch, review, gate, landing, deploy, recovery and unblocking are workflows with no person in them. | One owner step is left: the root-owned landing settings, by the owner's ruling. With it goes the owner's approval of a record that leaves out a platform no builder can build. |
 | Pragmatic, never so complicated that the system is hard to use. | One command. One status table. One rules document. Every unit is started, stopped and checked the same way. Each unit is small enough to read. | More services: 14 on the hub host, against seven running today and three more built and switched off. More, smaller changes for one feature. |
 | Flexible, so an adjustment is one easy step. | Every fleet rule is data in one document. One command changes it, with the reason. No code change, host file, restart or deploy. | A new kind of typed rule needs a contract change first. A text rule needs nothing. |
 

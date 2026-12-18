@@ -1,7 +1,8 @@
 # 6. The implementation language: Rust, decided 2026-12-18
 
-Status: decided by the owner on 2026-12-18. The record is on hgl-ai#2362. The rest of v3
-is proposed.
+Status: proposed. The language itself is the owner's decision of 2026-12-18, and the
+record is on hgl-ai#2362. The reasons, costs and expectations on this page are the
+proposal's, and none of them is proven.
 
 > Stick with rust for now, hopefully the smaller surface makes the compiler cost less
 > important.
@@ -10,28 +11,36 @@ Every unit of v3 and the kit are written in Rust. No unit is trialled in another
 The console's web page stays TypeScript, as today. This agrees with the repository's
 standing rule that farm code is Rust (hgl-ai#1444).
 
-## Why Rust holds
+## What is expected of Rust
 
 hgl-ai is glue. It passes messages over the hub, runs git, calls the forge and starts other
 programs. It computes almost nothing: on the hub host its 25 processes use 647 MB of memory
-in all. So speed at run time does not decide the language. Three things do.
+in all. So speed at run time is not expected to decide the language. Three things bear on
+it. Each is an expectation that is still to be measured.
 
-1. **The compiler is the first reviewer.** Agents write the code and no person reads most
-   of it. Rust checks before the code runs that a value is present, that every kind of
-   message is handled and that no data is raced. That check costs no tokens.
-2. **The defect record is clean of the faults Rust prevents.** Of 153 sampled defects, one
-   was of that kind: a lock held across a wait, found in review (hgl-ai#1887). Two came
-   from the Rust toolchain. The largest classes are the logic of a workflow across
-   processes (27.5%) and faults in tests only (24.8%). Their cure is the structure of v3:
-   one writer for each fact, contracts with examples, tests in the right tier.
-3. **The code and its tests stay.** 291,000 lines of code and 339,000 lines of tests, with
-   about 5,300 tests (a text count), move into their units as they are. v3 is one
-   migration, of structure, and not a second one of language.
+1. **The compiler is expected to review first, within limits.** Agents write the code and
+   no person reads most of it. Rust checks three things before the code runs: a `match` on
+   a typed value covers every variant, an optional value is not used as if it were there,
+   and safe code has no data race. It does not check that every message is handled, since
+   a catch-all arm compiles. It does not check that a value is there where the code
+   unwraps it, or that a lock is not held across a wait. How many defects the check stops
+   is not measured: a fault that the compiler refuses never becomes an issue.
+2. **The defect sample neither proves nor refutes that.** Of 153 sampled defects, one was
+   a concurrency fault: a mutex held while the code waits for a file lock, which stalls a
+   seat's loop (hgl-ai#1887). Rust compiled it, and review found it. Two came from the
+   Rust toolchain. The largest classes are the logic of a workflow across processes
+   (27.5%) and faults in tests only (24.8%). v3 expects its structure to reduce those: one
+   writer for each fact, contracts with examples, tests in the right tier. That is to be
+   measured too.
+3. **The code and its tests are expected to stay Rust.** Today there are 291,000 lines of
+   code and 339,000 lines of tests, with about 5,300 tests (a text count). v3 expects them
+   to move into their units in the language they are in, so that the migration is one of
+   structure and not also one of language. How much is written again at the boundaries
+   between units is not measured.
 
 The sample is every third of the 457 defect issues opened since 1 December, classed by root
 cause from the title and the start of the body. Its limits: one classifier, one pass, no
-check against the fixes. It cannot say how much of the clean record is owed to the
-language.
+check against the fixes. It cannot say what the language prevented.
 
 ## What Rust costs today
 

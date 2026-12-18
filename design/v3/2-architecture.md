@@ -164,7 +164,7 @@ That is the whole build-time graph. Its depth is two, for every unit.
 | **builder** | Runs a recipe on one commit and states the verdict. | Verdicts, build records, logs. | Every build host. |
 | **deploy** | Decides and applies which version of each unit runs on each host. | The release set. Installed versions. | Hub host, and an agent on every host. |
 | **install** | Sets a host up once, and runs `doctor`. | Accounts, service units and credentials on a host. | Every host. |
-| **release** | Keeps the public face on GitHub: a release goes out, and what the public opens there comes in. | The public face. | Hub host. |
+| **release** | Keeps the public face on GitHub: a release goes out, and what the public opens there comes in. | The public face. The release list. | Hub host. |
 | **cli** | Is the one command, `hgl-ai`. It hands each command group to the unit that owns it. | Nothing. | Every host. |
 
 The controller, triage, architect, implementor, reviewer and debugger are roles that

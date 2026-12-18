@@ -12,6 +12,7 @@ kit/                                       the kit
 units/<unit>/unit.toml                     what the unit is
 units/<unit>/recipe.toml                   how it is built and tested; any platform left out
 units/<unit>/...                           its manifest, lock file, source and tests
+units/release/release.toml                 what the release publishes
 ```
 
 `unit.toml` is the unit's own statement of its boundary. The unit writes it, in its own
@@ -20,8 +21,9 @@ changes. `checks`, the deploy and the command line read it.
 ```toml
 name      = "bridge"
 job       = "Delivers each note to its seat by starting a turn."
-platforms = ["linux", "macos", "windows"]
-provides  = ["bridge.seat.v1", "bridge.turn.v1", "bridge.account.v1", "bridge.run.v1"]
+platforms = ["linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64"]
+provides  = ["bridge.seat.v1", "bridge.turn.v1", "bridge.account.v1", "bridge.drain.v1",
+             "bridge.run.v1"]
 consumes  = ["roles.turn-request.v1", "roles.turn-result.v1", "rules.document.v1",
              "usage.account.v1", "scheduler.tick.v1"]
 commands  = ["bridge"]
@@ -63,6 +65,20 @@ of `unit.toml` says where the unit may be installed. It does not choose the gate
 request cannot lower its own gate. The owner decided on 2026-12-18 that a unit is gated
 only on the platforms it runs on.
 
+A platform is a target, as the release names it: an operating system and a processor.
+x86_64 Linux and arm64 Linux are two platforms, and a pass on one says nothing of the
+other. Where these pages say Linux or macOS for short, they mean x86_64 Linux and arm64
+macOS, the two that have builders today.
+
+**What the release publishes** is the release unit's list, `units/release/release.toml`:
+the platforms it publishes for, the units it carries on each, and its own packages, each
+with the platform it is made on. Today the release publishes for x86_64 Linux, arm64 Linux
+and arm64 macOS, and its packages are an archive for each platform and a Homebrew formula.
+The gate of a unit asks for every platform that the list carries the unit on as well, as
+requirement 6 has it. The list only adds platforms: it takes none away from what the
+settings ask. A platform that it adds is dropped only by leaving it out, in the way that
+follows.
+
 Leaving a platform out takes two things, as requirement 7 asks:
 
 1. **The record, in the repository.** The unit's `recipe.toml` names each platform it
@@ -70,12 +86,38 @@ Leaving a platform out takes two things, as requirement 7 asks:
 2. **The row, in the root-owned landing settings.** The owner sets it, with sudo, like
    every landing setting (hgl-ai#2356). It is the authority.
 
-A platform is left out of a unit's gate only where both say so. Where they disagree the
-gate asks for the platform, and the lander's status names the difference. So a change that
-adds a record lowers nothing by itself, and a change that removes one raises its own gate.
+A platform is left out of a unit's gate only where three things hold:
+
+- the row leaves it out;
+- the unit's recipe has the record, in the change's head merged onto current `main`;
+- the record is not new: current `main` has it too.
+
+The record at the head alone counts for nothing. Where one of the three fails, the gate
+asks for the platform, and the lander's status names what is missing. The lander works
+this out again for each gate it asks and once more before it merges. So:
+
+- When `main` has dropped a record, an older change that still has it at its head is gated
+  on that platform, because its merge no longer has the record.
+- A change that removes a record is gated on that platform.
+- A change that adds a record is itself gated on that platform, also where the row was set
+  first. The record counts from the next change on.
+- One exception. Where no builder can build the platform, as for arm64 Linux today, its
+  gate is not run for that reason and the change would wait for ever. There, and only
+  there, a new record counts on the owner's approval of that head. That is the choice
+  which requirement 7 gives the owner.
+
 A unit that runs only on the hub host is gated on Linux only once its record has landed
 and its row is set. Deploy installs a version on a host only where its gate passed on that
 host's platform.
+
+A package goes with its platform. The release unit's recipe makes each package on the
+platform it is for, from the artifacts that the builder keeps for the units; it builds no
+unit. So the list carries the release unit on every platform that has a package, and
+where a platform is left out for the release unit, its packages are left out with it. On
+a platform that is built, a package is left out by a record in that recipe, as
+requirement 7 writes it, and v3 adds no row. The record removes no step. The builder
+skips the package's step only where the recipe on current `main` has the record too, so
+the change that adds the record still builds the package.
 
 `checks` runs first, in seconds, before any compile:
 
@@ -84,8 +126,11 @@ host's platform.
   adds; a new major version is new files beside the old; a major version's files are
   removed only when no `unit.toml` names it;
 - the unit's `consumes` and `provides` name contracts that exist;
-- each platform that the unit's `unit.toml` names is built by its recipe or recorded there
-  as left out. Nothing is left out by omission.
+- each platform that the unit's `unit.toml` names, or that the release list carries the
+  unit on, is built by its recipe or recorded there as left out. A recipe that builds
+  x86_64 Linux does not cover arm64 Linux;
+- each package of the release list is built by the release unit's recipe, the way the
+  release builds it, or recorded there as left out. Nothing is left out by omission.
 
 ## The change unit
 
@@ -139,7 +184,7 @@ line, and a change to `proto` alone selects 47 of the 74 gate steps on Linux.
 | Workspaces | None over the units. No shared lock file, no shared version. |
 | Versioning | A unit's version is a commit of `main` that changed it. Nothing is bumped by hand. The kit is named by commit. A contract's major version is in its name. |
 | Contracts | Every boundary has a schema and examples. A contract only grows. Two major versions are served side by side while readers move, and the old one is served until no installed or kept version reads it. |
-| The gate | Finds the unit from the changed paths. Runs that unit's recipe, on the platforms the landing settings ask for it. States each verdict for the head and `main` in hand; uses the work of an earlier build only when all that the unit's build reads is the same. |
+| The gate | Finds the unit from the changed paths. Runs that unit's recipe, on each platform of its gate. States each verdict for the head and `main` in hand; uses the work of an earlier build only when all that the unit's build reads is the same. |
 | The builder | A compile cache shared across units, keyed by a build fingerprint. An artifact for each unit, kept by version. |
 | Tests | No test of one unit starts another unit. Fakes come from the contract examples, not from another unit's code. |
 | Review | A reviewer reads one unit's diff against its contracts. |

@@ -98,9 +98,13 @@ sequenceDiagram
   the same way. That build is `iterate`, of a commit or of the worktree as it stands. Its
   summary goes to the model, and a pass of it never publishes Ready. A worktree build and a
   probe give no verdict: their summary comes back in the note, to that seat only.
-- A build that cannot run is `evt.builder.not_run`, with its reason. It is not sent to the
-  author. The coordinator reads it and, where no rule gives the next step, passes it to the
-  controller seat. The watcher reports a seat that still waits.
+- A build that cannot run gives neither a `build` note nor a verdict. It ends in
+  `evt.builder.not_run`, with its reason. So nothing goes to the author (builder 8), and
+  the seat keeps waiting. The coordinator requeues it by rule. When the watcher reports
+  the wait as a stall, the coordinator asks the builder for the same build again
+  (`req.builder.again`), and that run's `build` note starts the seat's next turn. Where no
+  rule covers the reason, it passes the build to the controller seat, which can ask the
+  same.
 - The model sets nothing a tool can set. The role sets the task and the head, and the
   bridge stamps the seat and the role.
 - A spent allowance is a result of the seat adaptor, not a crash. The bridge marks the seat
@@ -165,7 +169,7 @@ sequenceDiagram
     participant Bu as builder (each platform)
     participant K as checks
     participant F as Forge
-    L->>Bu: req.builder.run (gate, head on main, the platforms the landing settings ask)
+    L->>Bu: req.builder.run (gate, head on main, each platform of the unit's gate)
     Bu->>F: git fetch
     Bu->>K: runs checks (one change one unit, contracts only grow)
     Bu->>Bu: finds the unit the change touches, runs that unit's recipe under cap
@@ -181,12 +185,19 @@ sequenceDiagram
   the toolchain. The builder then states a new verdict for the head and `main` asked
   about, in seconds. So the author's build before Ready is usually the gate's work, and
   the gate's verdict is still its own.
-- The platforms of a gate come from the root-owned landing settings, not from the change.
-  A platform is left out only where the settings leave it out and the unit's recipe
-  records that, with who decided, when and why (requirement 7). So a unit that runs only
-  on the Linux hub host is gated on Linux only once both say so.
+- The platforms of a gate come from the root-owned landing settings and from the release
+  list, not from the change. A platform is left out only where the settings leave it out
+  and the unit's recipe records that, with who decided, when and why (requirement 7). The
+  lander reads the record in the head merged onto current `main`, and counts it only if
+  `main` has it too. A new record counts only for a platform that no builder can build,
+  on the owner's approval of the head. So an older change cannot keep a record that
+  `main` has dropped, a change that adds a record does not lower its own gate, and a unit
+  that runs only on the Linux hub host is gated on Linux only once its record has landed
+  and its row is set. The release list only adds platforms to a gate.
 - A gate that was not run is `evt.builder.not_run`. The lander's status shows that gate as
-  missing, with the builder's reason.
+  missing, with the builder's reason. When the watcher reports the wait, the coordinator
+  asks the lander again by rule, and the lander asks for the missing gate with a new
+  reading of what the gate needs.
 
 ## 5. Landing
 
@@ -289,9 +300,9 @@ sequenceDiagram
     D->>R: req.rules.set (a restart hold on that host's seats, with no end)
     R->>B: doc.rules (the new revision)
     B->>B: starts no new turn, lets running turns finish
-    B->>D: evt.bridge.seat (held under that hold), for each seat when its turn has ended
-    R-->>D: doc.rules (the hold is still there)
-    D->>SM: reboots the host, when every seat of the host is held under that hold
+    B->>D: evt.bridge.drain (stopped, the host, that hold, this boot), when the last turn has ended
+    B->>B: starts no turn for the rest of this boot, whatever the rules say later
+    D->>SM: reboots the host, on that answer only
     SM->>X: starts every service
     X->>X: resumes its durable consumer where it stopped
     B->>B: reads doc.rules, finds the hold, starts no turn
@@ -305,19 +316,32 @@ sequenceDiagram
 - Crosses: deploy, rules, bridge, every unit, coordinator.
 - One command for a planned restart. A crash is the same picture from "starts every
   service", with no hold to clear.
-- The drain is acknowledged. Deploy reboots only when each seat of the host is reported
-  held under this hold and the rules document still carries the hold. The bridge reports a
-  seat held when its turn has ended. A turn that runs too long is the operator's to end or
-  to wait for.
+- The drain is answered by the one that starts turns. A host has one bridge. It reads the
+  revisions of the rules document in order and answers each restart hold on its host
+  once, with `evt.bridge.drain`. When the last turn of the host has ended and every seat
+  is held under the hold, the answer is stopped. In the same step the bridge stops for
+  the rest of that boot: it starts no turn there, whatever the rules document says later,
+  and also if the bridge itself restarts. A turn that runs too long is the operator's to
+  end or to wait for.
+- Deploy acts on that answer alone and never on its own reading of the hold. So a clear
+  of the hold by another hand has two possible orders, in the order the bridge reads
+  them, and no third. The clear first: the bridge answers not stopped and goes on as
+  before, deploy does not reboot, and `hgl-ai restart` says why. The stop first: the
+  clear changes the document and starts nothing on that host, and the reboot goes on. No
+  turn can start between a stopped answer and the reboot. After the reboot the bridge
+  finds no hold and dispatch opens, as the clear asked.
+- A host with no bridge has no turn to wait for, and deploy reboots it at once.
 - A restart hold has no end. A hold that ended by itself could open dispatch between the
-  last report and the reboot, and the host would go down under a new turn. If another hand
-  clears the hold before the reboot, deploy does not reboot and the command says why.
+  last report and the reboot, and the host would go down under a new turn.
 - The hold stays through the reboot. A bridge that starts reads the rules document, finds
   the hold and starts no turn. Deploy clears the hold when every service of the host has
   published `up` in the new boot. An `up` from before the reboot does not count. A command
   is not a service and publishes none.
 - A restart hold that deploy has not cleared inside its stall limit is a stall. The watcher
-  reports it, and `hgl-ai hold clear` lifts it in one step.
+  reports it, and `hgl-ai hold clear` lifts it in one step. A host that was stopped and
+  not rebooted stays stopped, also when its hold is cleared: the clear takes effect there
+  at the next boot. Its seats show as stopped and the watcher reports it. Running
+  `hgl-ai restart` again, or a reboot by hand, ends it.
 - One party runs a failed turn again: the coordinator, by rule, with a new note. The
   bridge acknowledges a note when it has published the turn's end, clean or failed. When
   it starts, it finds each note whose turn it had started and not ended, reports that turn

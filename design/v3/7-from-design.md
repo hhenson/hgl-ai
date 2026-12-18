@@ -91,8 +91,11 @@ silent change.
    on that host's platform. That leaves a platform out, so by requirement 7 it is the
    owner's recorded choice. The record is in the unit's recipe, with who decided, when and
    why. The authority is a row of the root-owned landing settings. A platform is left out
-   only where both say so, and `checks` refuses a platform that is neither built nor
-   recorded. The owner decided the principle on 2026-12-18
+   only where both say so, and a record counts only once `main` has it. For a platform
+   that no builder can build, the owner's approval of the change that adds the record
+   stands in for that. `checks` refuses a platform that the unit names or the release
+   carries it on, and a package of the release, that is neither built nor recorded. The
+   owner decided the principle on 2026-12-18
    ([README](README.md#decided-by-the-owner), 3).
 3. **O7 and the lander.** The lander merges with git, an established tool. It no longer
    uses the forge's own merge. See the features drawn again.
@@ -166,7 +169,13 @@ The events of the hub page keep their meaning under the names of
 The controller's exceptions (roles 11) are kept, by another road. `design/` has the
 controller subscribe to the `failed`, `soft-limit`, `allowance-spent` and `stall` events.
 In v3 the coordinator reads them and sends on, as a note, each one that no rule settles.
-The controller seat subscribes to nothing, and its bridge needs no right to read events.
+The controller seat subscribes to nothing, and its bridge needs no right to read those
+events. A bridge still reads `evt.scheduler.tick`, as its card says.
+
+A build that was not run goes the same road (builder 8). `design/` has the controller and
+the watcher pick it up. In v3 the watcher reports the wait, the coordinator asks for the
+build again by rule, and it passes on what no rule covers. It is still not sent to the
+author.
 
 ## The features v3 draws again
 
