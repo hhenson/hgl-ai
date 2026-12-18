@@ -74,6 +74,11 @@ impl Fake {
             .insert(id.to_string(), (to.to_string(), through));
     }
 
+    /// The next `n` record reads fail, as a hub that does not answer.
+    pub(crate) fn fail_next_reads(&self, n: u32) {
+        self.world.borrow_mut().fail_reads = n;
+    }
+
     pub(crate) fn record(&self, key: &str) -> Option<Admission> {
         self.world.borrow().records.get(key).map(|(a, _)| a.clone())
     }

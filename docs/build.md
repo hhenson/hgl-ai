@@ -1287,12 +1287,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   admits only after its own checkout. The builder proves the checkout is the head
   itself, with `base` an ancestor, a clean status, an index on the head's tree and
   every submodule present at its commit. A merge commit, or any doubt, runs the gate
-  as before. A leading gate's retry checkout proves the head again; if it cannot,
-  the record ends unjudged and that run binds no record. A gate holds its slot while
-  it follows. Its `running` verdict is renewed at each attachment and again if it
-  then runs. Before it publishes an answer, an ahead gate reads its stop once more
-  (a recorded stop wins; an unreadable one gives no answer). It also runs its own
-  offline Cargo preflight. The record names the leader's delivery (PC-11): only that
+  as before. A leading gate's retry checkout proves the head again. If it cannot,
+  the record ends unjudged or the run's binding is cleared; if neither can be done,
+  the retry ends `not-run`. A gate holds its slot while it follows. Its `running`
+  verdict is renewed at each attachment, with the leader's budget and 5 minutes, and
+  again if it then runs. An answered gate runs its own offline Cargo preflight. An
+  ahead gate then reads its stop once more: a recorded stop wins, and an unreadable
+  or undecodable queue gives no answer. The record names the leader's delivery (PC-11): only that
   delivery ends it, and only while no handoff has fenced it. A result from a fenced
   delivery answers no job. Between kinds, and
   between gates, only a pass that ran every step answers. That means: checkout at the

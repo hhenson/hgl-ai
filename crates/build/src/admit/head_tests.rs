@@ -986,3 +986,121 @@ fn an_author_answered_by_a_gate_keeps_no_base() {
     assert_eq!(s.reused.as_ref().unwrap().from, "g");
     assert_eq!(s.status, BuildStatus::Pass);
 }
+
+/// r23 round 2: a gate whose retry checkout no longer proves its head releases the
+/// record it leads. Clearing the local binding or ending the record unjudged is
+/// enough; when neither can be done the execution must not judge (`false`).
+#[tokio::test(start_paused = true)]
+async fn an_unproved_retry_judges_only_once_its_lead_is_released() {
+    let a = author_identity(&author("a"));
+    let key = a.key();
+    let at = DateTime::parse_from_rfc3339("2026-12-18T05:48:10Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let ended = || {
+        let mut s = author_pass("a", at);
+        s.status = BuildStatus::NotRun;
+        s.steps.clear();
+        s
+    };
+    let leader = Me {
+        delivery: Some(7),
+        ..me("a", false)
+    };
+    // A directory where the binding file cannot be removed.
+    let stuck = || {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(ADMISSION_FILE)).unwrap();
+        std::fs::write(dir.path().join(ADMISSION_FILE).join("x"), b"").unwrap();
+        dir
+    };
+    let bound = || {
+        let dir = tempfile::tempdir().unwrap();
+        save_lead(dir.path(), &key, 5).unwrap();
+        dir
+    };
+
+    // Neither: the binding stays and the hub does not answer.
+    let mut hub = Fake::new();
+    admit(&mut hub, &leader, &a, &POLICY, None, || false)
+        .await
+        .unwrap();
+    let dir = stuck();
+    hub.fail_next_reads(1);
+    assert!(!release_lead(&mut hub, dir.path(), &key, &ended(), Some(7)).await);
+    assert!(hub.record(&key).unwrap().ended.is_none());
+
+    // The binding cleared, the hub down: the later pass binds no record.
+    let dir = bound();
+    hub.fail_next_reads(1);
+    assert!(release_lead(&mut hub, dir.path(), &key, &ended(), Some(7)).await);
+    assert_eq!(bound_lead(dir.path(), &author_pass("a", hub.now())), None);
+
+    // The binding stuck, the record ended unjudged: its followers run, and a later
+    // pass of this execution ends nothing.
+    let dir = stuck();
+    assert!(release_lead(&mut hub, dir.path(), &key, &ended(), Some(7)).await);
+    let a_end = hub.record(&key).unwrap().ended.unwrap();
+    assert_eq!(a_end.status, BuildStatus::NotRun);
+    let late = author_pass("a", hub.now());
+    conclude_as(&mut hub, &key, &late, Some(7)).await.unwrap();
+    assert_eq!(
+        hub.record(&key).unwrap().ended.unwrap().status,
+        BuildStatus::NotRun
+    );
+    assert_eq!(
+        admit(
+            &mut hub,
+            &me("g", true),
+            &gate_identity(&gate("g")),
+            &POLICY,
+            None,
+            || false
+        )
+        .await
+        .unwrap(),
+        Some(Outcome::Run(Some(key)))
+    );
+}
+
+/// r23 round 2: the bound a following gate publishes outlasts its attachment. The
+/// leader never ends here; the gate leaves it at the first read past the leader's own
+/// bound, a poll at most, well inside the bound it published when it attached at the
+/// same instant as the leader's admission.
+#[tokio::test(start_paused = true)]
+async fn an_attached_gates_running_bound_outlasts_its_follow() {
+    let hub = Fake::new();
+    let a = author_identity(&author("a"));
+    let budget = Duration::from_secs(3600);
+    admit(&mut hub.clone(), &me("a", false), &a, &POLICY, None, || {
+        false
+    })
+    .await
+    .unwrap();
+    let follower = {
+        let mut hub = hub.clone();
+        let g = gate_identity(&gate("g"));
+        async move {
+            let out = admit(&mut hub, &me("g", true), &g, &POLICY, None, || false).await;
+            (out, hub.now())
+        }
+    };
+    let attached = {
+        let hub = hub.clone();
+        async move {
+            hub.a_job_follows().await;
+            hub.now()
+        }
+    };
+    let ((out, left), at) = race(follower, attached).await;
+    let at = at.expect("the gate follows");
+    assert_eq!(out.unwrap(), Some(Outcome::Run(Some(a.key()))));
+    let published = attached_until(budget, at);
+    assert!(left + chrono::Duration::from_std(FOLLOW_POLL).unwrap() < published);
+    // The margin leaves time to observe the end, then publish anew.
+    assert!(
+        published - left
+            >= chrono::Duration::from_std(ATTACHED_MARGIN).unwrap()
+                - chrono::Duration::from_std(FOLLOW_POLL).unwrap()
+    );
+}

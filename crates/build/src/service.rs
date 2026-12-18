@@ -1078,11 +1078,20 @@ fn running_until(
     platform: hgl_ai_proto::build::Platform,
     now: chrono::DateTime<chrono::Utc>,
 ) -> String {
-    let limit = recipe
+    let limit = plan_budget(recipe, platform);
+    hgl_ai_proto::utc_stamp(now + chrono::Duration::from_std(limit).unwrap_or_default())
+}
+
+/// The running budget of the platform's whole plan: what an admission record of it
+/// holds ([`running_budget`]).
+fn plan_budget(
+    recipe: &crate::recipe::Recipe,
+    platform: hgl_ai_proto::build::Platform,
+) -> Duration {
+    recipe
         .plan(platform, None)
         .map(|steps| running_budget(&steps))
-        .unwrap_or(RUNNING_MARGIN);
-    hgl_ai_proto::utc_stamp(now + chrono::Duration::from_std(limit).unwrap_or_default())
+        .unwrap_or(RUNNING_MARGIN)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2068,11 +2077,17 @@ async fn execute_job(
         // execution with its author jobs, after the proof and before any step.
         // A retry checkout of a gate leading its head's record proves the head again.
         if retried
-            && let Some(key) = &led_head
+            && led_head.is_some()
             && prove_head(lane, job, &ws).await.is_none()
+            && let Some(key) = led_head.take()
+            && !unbind_head(bus, &s0, &key, seq, &log_dir).await
         {
-            unbind_head(bus, job, &s0, key, seq, &log_dir).await;
-            led_head = None;
+            // Its pass could still end the record it leads: judge nothing.
+            lease_release(lane, job, ws, lease, false).await;
+            return Some(driver::not_run(
+                s0,
+                "retry checkout not proved as the head, and its admission could not be released",
+            ));
         }
         if job.verdict.is_some() && !gate_rerun && !retried && crate::admit::shares_head(job) {
             let shared = Box::pin(share_head(
@@ -2430,37 +2445,35 @@ async fn prove_head(lane: &Lane, job: &BuildJob, ws: &Workspace) -> Option<Strin
 
 /// A gate leading its head's record whose retry checkout no longer proves the head:
 /// the record ends unjudged, so its followers run, and this execution is bound to no
-/// record (hgl-ai#2354).
-async fn unbind_head(bus: &Bus, job: &BuildJob, s0: &Summary, key: &str, seq: u64, dir: &Path) {
-    if let Err(e) = crate::admit::begin_attempt(dir) {
-        tracing::warn!("{}: clearing its admission: {e}", job.id);
-    }
+/// record (hgl-ai#2354). `false`: neither could be done, and the retry must not judge.
+async fn unbind_head(bus: &Bus, s0: &Summary, key: &str, seq: u64, dir: &Path) -> bool {
     let ended = driver::not_run(s0.clone(), "retry checkout not proved as the head");
     let mut hub = crate::admit::BusHub {
         bus,
         show: |_| async {},
     };
-    if let Err(e) = crate::admit::conclude_as(&mut hub, key, &ended, Some(seq)).await {
-        tracing::warn!("{}: ending its head admission: {e}", job.id);
-    }
+    crate::admit::release_lead(&mut hub, dir, key, &ended, Some(seq)).await
 }
 
-/// `coord.ahead.<repo>` names `job` as stopping: one read.
-async fn ahead_stopping(bus: &Bus, job: &BuildJob) -> hgl_ai_bus::Result<bool> {
+/// `coord.ahead.<repo>` names `job` as stopping: one read. `None`: the queue cannot be
+/// decoded, which tells nothing.
+async fn ahead_stopping(bus: &Bus, job: &BuildJob) -> hgl_ai_bus::Result<Option<bool>> {
     let key = format!("coord.ahead.{}", job.repo);
-    Ok(bus
-        .state_get(&key)
-        .await?
-        .is_some_and(|entry| ahead_queue_stops(&entry.value, &job.id)))
+    Ok(match bus.state_get(&key).await? {
+        Some(entry) => ahead_queue_stops(&entry.value, &job.id),
+        None => Some(false),
+    })
 }
 
-fn ahead_queue_stops(value: &str, id: &str) -> bool {
+fn ahead_queue_stops(value: &str, id: &str) -> Option<bool> {
     #[derive(serde::Deserialize)]
     struct Queue {
         #[serde(default)]
         stopping: BTreeSet<String>,
     }
-    serde_json::from_str::<Queue>(value).is_ok_and(|q| q.stopping.contains(id))
+    serde_json::from_str::<Queue>(value)
+        .ok()
+        .map(|q| q.stopping.contains(id))
 }
 
 /// Admit a gate job whose checkout is prepared under its head's identity
@@ -2520,7 +2533,10 @@ async fn share_head(
             running.base_sha = ws.base_sha.clone();
             // Another leader may outlast the bound the verdict holds: renew it from now
             // at each attachment (BUILD-15).
-            let until = running_until(&stored.recipe, platform, chrono::Utc::now());
+            let until = hgl_ai_proto::utc_stamp(crate::admit::attached_until(
+                plan_budget(&stored.recipe, platform),
+                chrono::Utc::now(),
+            ));
             let mut s = running.clone();
             s.reason = Some(format!("attached to build {} on {}", a.leader, a.label));
             async move {
@@ -2573,14 +2589,30 @@ async fn share_head(
         }
         Ok(None) => None,
     };
-    // The stop as recorded now, after admission ended: a watch still subscribing, or a
-    // cached pass returned at once, never lets a pass past it.
+    // The gate's own prerequisite before any answer: the reused pass never checked the
+    // offline Cargo cache this gate needs (BUILD-15). It runs before the stop is read,
+    // so a stop recorded while it runs still wins.
+    let preflight = match &answer {
+        Some(Some(_)) if !cancel.is_cancelled() => {
+            let (ex, w, log, c) = (
+                lane.exec.clone(),
+                ws.clone(),
+                dir.join("cargo-preflight.log"),
+                cancel.clone(),
+            );
+            blocking(move || ex.gate_preflight(&w, &log, &c)).await
+        }
+        _ => None,
+    };
+    // The stop as recorded now, after admission and the preflight ended: a watch still
+    // subscribing, a cached pass returned at once or a long preflight never lets a pass
+    // past it. A queue that cannot be read or decoded authorises nothing.
     let stopping = if !job.at_ready {
         Some(false)
     } else if closed.load(Ordering::SeqCst) {
         Some(true)
     } else {
-        ahead_stopping(bus, job).await.ok()
+        ahead_stopping(bus, job).await.ok().flatten()
     };
     let answered = answer.as_ref().map(Option::is_some);
     match settle_head(answered, stopping, cancel.is_cancelled()) {
@@ -2591,20 +2623,12 @@ async fn share_head(
         Settle::Retry => Shared::Retry,
         Settle::Stopped => Shared::Answer(Box::new(stopped_after_closure(s0.clone()))),
         Settle::Answer => {
-            let s = answer.flatten().expect("a verified answer");
-            // The gate's own prerequisite before any step: the reused pass never checked
-            // the offline Cargo cache this gate needs (BUILD-15).
-            let (ex, w, log, c) = (
-                lane.exec.clone(),
-                ws.clone(),
-                dir.join("cargo-preflight.log"),
-                cancel.clone(),
-            );
-            if let Some(why) = blocking(move || ex.gate_preflight(&w, &log, &c)).await {
+            if let Some(why) = preflight {
                 let mut own = s0.clone();
                 own.base_sha = ws.base_sha.clone();
                 return Shared::Answer(Box::new(driver::not_run(own, why)));
             }
+            let s = answer.flatten().expect("a verified answer");
             if let Some(r) = &s.reused {
                 tracing::info!(builder = %lane.label, "{}: {} build {} of its head", job.id, r.how.as_str(), r.from);
             }
@@ -2648,7 +2672,7 @@ async fn ahead_stop(bus: &Bus, job: &BuildJob) -> hgl_ai_bus::Result<bool> {
     let key = format!("coord.ahead.{}", job.repo);
     let mut changes = bus.state_watch(&[&key]).await?;
     loop {
-        if ahead_stopping(bus, job).await? {
+        if ahead_stopping(bus, job).await? == Some(true) {
             return Ok(true);
         }
         if changes.next().await.transpose()?.is_none() {
@@ -5286,9 +5310,15 @@ mod head_share_tests {
     #[test]
     fn the_ahead_queue_names_the_stopping_job() {
         let queue = r#"{"stopping":["g","h"],"other":1}"#;
-        assert!(ahead_queue_stops(queue, "g"));
-        assert!(!ahead_queue_stops(queue, "a"));
-        assert!(!ahead_queue_stops("{}", "g"));
-        assert!(!ahead_queue_stops("not json", "g"));
+        assert_eq!(ahead_queue_stops(queue, "g"), Some(true));
+        assert_eq!(ahead_queue_stops(queue, "a"), Some(false));
+        assert_eq!(ahead_queue_stops("{}", "g"), Some(false));
+        // Undecodable: unreadable, so it authorises no answer.
+        assert_eq!(ahead_queue_stops("not json", "g"), None);
+        assert_eq!(ahead_queue_stops(r#"{"stopping":"g"}"#, "g"), None);
+        assert_eq!(
+            settle_head(Some(true), ahead_queue_stops("not json", "g"), false),
+            Settle::Retry
+        );
     }
 }

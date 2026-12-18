@@ -28,6 +28,11 @@ use crate::store::StoreError;
 
 /// How often a follower reads the record of the build it follows.
 pub const FOLLOW_POLL: Duration = Duration::from_secs(5);
+/// Beyond its leader's budget, how long the bound a following gate publishes on its
+/// `running` verdict lasts (hgl-ai#2354): time to read its leader's end, at most one
+/// [`FOLLOW_POLL`] after the leader's own bound, and to attach anew, answer or lead,
+/// each of which publishes a fresh bound.
+pub const ATTACHED_MARGIN: Duration = Duration::from_secs(5 * 60);
 /// A leader whose builder is missing from this many reads in a row is gone.
 pub const ABSENT_READS: u32 = 3;
 /// Compare-and-set conflicts one admission tolerates before it runs unrecorded.
@@ -679,6 +684,37 @@ pub async fn conclude_as<H: Hub>(
     Err(StoreError::Other(format!(
         "admission record {key} kept changing"
     )))
+}
+
+/// The bound a gate attached at `now` publishes on its `running` verdict: the
+/// execution `budget` the leader's record also holds, and [`ATTACHED_MARGIN`].
+pub fn attached_until(budget: Duration, now: DateTime<Utc>) -> DateTime<Utc> {
+    now + chrono::Duration::from_std(budget + ATTACHED_MARGIN).unwrap_or(chrono::Duration::days(1))
+}
+
+/// Release the record `key` that this execution led once it can no longer stand for it
+/// (a gate's retry checkout that is not its head, hgl-ai#2354): the binding in `dir` is
+/// cleared and the record ends with `ended`, unjudged, so its followers run. `true`
+/// when either happened, so this execution's later result ends no record with a
+/// judgement; `false` when neither did, and the execution must not judge.
+pub async fn release_lead<H: Hub>(
+    hub: &mut H,
+    dir: &Path,
+    key: &str,
+    ended: &Summary,
+    delivery: Option<u64>,
+) -> bool {
+    debug_assert!(!judged(ended));
+    let cleared = begin_attempt(dir)
+        .inspect_err(|e| tracing::warn!("{}: clearing its admission: {e}", ended.id))
+        .is_ok();
+    // `Ok` also when the record is not this delivery's any more: publication could not
+    // end it either.
+    let concluded = conclude_as(hub, key, ended, delivery)
+        .await
+        .inspect_err(|e| tracing::warn!("{}: ending admission {key}: {e}", ended.id))
+        .is_ok();
+    cleared || concluded
 }
 
 /// `own` (the claimed job's running summary) answered with `leader`'s result.
