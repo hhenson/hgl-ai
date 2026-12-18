@@ -24,7 +24,8 @@
       "about": {
         "repo": "demo",
         "issue": 12
-      }
+      },
+      "tree": "host-a=demo=12=debug-1"
     }
   },
   "reply": {

@@ -1,0 +1,38 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "send": {
+      "kind": "evt.roles.question",
+      "body": {
+        "type": "ask",
+        "title": "Drain wording",
+        "priority": "p2",
+        "issue": "demo#12",
+        "context": "",
+        "question": "Keep the v2 drain wording?",
+        "options": [
+          {
+            "label": "a",
+            "line": "Keep it"
+          },
+          {
+            "label": "b",
+            "line": "Use the card's"
+          }
+        ],
+        "suggested": "b"
+      },
+      "about": {
+        "repo": "demo",
+        "issue": 12,
+        "ask": "q-0042abcd"
+      },
+      "tree": "host-a=demo=12=debug-1"
+    }
+  },
+  "reply": {
+    "ok": {
+      "id": "evt-0040-7c1e"
+    }
+  }
+}

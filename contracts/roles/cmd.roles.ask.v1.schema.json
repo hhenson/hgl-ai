@@ -19,7 +19,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.roles.ask: `hgl-ai ask --title T --priority p1|p2|p3 --question Q [--issue R#N] [--context C | --context-file FILE] [--option LABEL:LINE]... [--suggest LABEL] [--json]` (v2 AskArgs, crates/hgl-ai/src/cmd/owner.rs). It sends evt.roles.question of type `ask`, whose env.about.ask is the id it prints. Left out: v2's `--from`, the seat the bridge stamps. v2's `hgl-ai thread reply ID` and `thread withdraw ID` send the question's other two types and stay as v2 has them; the task's table names no contract for them.",
+  "description": "cmd.roles.ask: `hgl-ai ask --title T --priority p1|p2|p3 --question Q [--issue R#N] [--context C | --context-file FILE] [--option LABEL:LINE]... [--suggest LABEL] [--json]` (v2 AskArgs, crates/hgl-ai/src/cmd/owner.rs). It sends evt.roles.question of type `ask`, whose env.about.ask is the id it prints. Left out: v2's `--from`, the seat the bridge stamps. v2's `hgl-ai thread reply ID` and `thread withdraw ID` send the question's other two types and stay as v2 has them; the task's table names no contract for them. Added (card): `--tree KEY`, in a turn given `copies` to choose from, the copy this message belongs to; otherwise roles sets the turn's copy itself (cmd.roles.turn).",
   "oneOf": [
     {
       "properties": {
