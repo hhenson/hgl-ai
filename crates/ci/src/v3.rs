@@ -28,9 +28,12 @@ pub(crate) fn contracts(root: &Path) -> Result<u8> {
 fn contract_errors(root: &Path) -> Result<Vec<String>> {
     let dir = root.join(CONTRACTS);
     let mut files = vec![];
-    if dir.is_dir() {
-        walk(&dir, &mut files)?;
+    // The check is asked for by name, so a tree without contracts/ fails it; the
+    // script leaves out an early tree that has none.
+    if !dir.is_dir() {
+        return Ok(vec![format!("{CONTRACTS}/: missing")]);
     }
+    walk(&dir, &mut files)?;
     let rel = |path: &Path| {
         path.strip_prefix(root)
             .unwrap_or(path)
@@ -230,10 +233,9 @@ mod tests {
             ("contracts/demo/hub.toml".into(), "unit = 'demo'"),
         ];
         assert!(contract_errors(tree(&complete).path()).unwrap().is_empty());
-        assert!(
-            contract_errors(tree::<&str>(&[]).path())
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            contract_errors(tree::<&str>(&[]).path()).unwrap(),
+            ["contracts/: missing"]
         );
         let errors = contract_errors(tree(&complete[..2]).path()).unwrap();
         assert_eq!(

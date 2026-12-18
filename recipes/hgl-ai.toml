@@ -186,24 +186,35 @@ needs = ["tool:cargo", "tool:git"]
 
 # The gate of a v3 change (hgl-ai#2382): `contracts/`, `kit/` and `units/<unit>/` are
 # packages beside the workspace, and no v2 step builds them. Pull requests only, so a
-# build of main, a nightly and a release run no v3. Skip only when the checkout, its own
-# recipe and its merge base all predate the script, as `structure` does: deleting the
-# script fails the step.
+# build of main, a nightly and a release run no v3. Skip only on proof that the checkout,
+# its own recipe and its base (a builder merge's first parent, else the merge base) all
+# predate the script: deleting the script, or a read that fails, fails the step.
 [[step]]
 name = "v3"
 # The contracts, the kit and every unit that ci/v3-hub-units.txt does not list.
 on = ["pull-request"]
 run = """
-if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
-  base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE" 2>/dev/null)
-else
-  base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null)
-fi
-if [ ! -f ci/v3-gate.sh ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'ci/v3-gate.sh' recipes/hgl-ai.toml &&
-  [ -n "$base" ] && ! git cat-file -e "$base:ci/v3-gate.sh" 2>/dev/null; then
-  echo 'skipped: no v3 gate script in this checkout or at its merge base'
-else
+if [ -f ci/v3-gate.sh ]; then
   sh ci/v3-gate.sh
+else
+  if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
+    base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE" 2>/dev/null)
+  else
+    case $(git log -1 --format=%s HEAD 2>/dev/null) in
+      "Build merge of "*" onto "*) base=$(git rev-parse --verify -q 'HEAD^1') ;;
+      *) base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null) ;;
+    esac
+  fi
+  named=2
+  [ ! -f recipes/hgl-ai.toml ] || { grep -Fq 'ci/v3-gate.sh' recipes/hgl-ai.toml; named=$?; }
+  at_base=unread
+  [ -z "$base" ] || at_base=$(git ls-tree --name-only "$base" -- ci/v3-gate.sh) || at_base=unread
+  if [ "$named" = 1 ] && [ -z "$at_base" ]; then
+    echo 'skipped: no v3 gate script in this checkout, its recipe or its base'
+  else
+    echo 'v3: FAIL no ci/v3-gate.sh here, and its recipe or base has it or could not be read' >&2
+    exit 1
+  fi
 fi
 """
 platforms = ["linux", "macos"]
@@ -220,16 +231,27 @@ name = "v3-hub"
 # The units of ci/v3-hub-units.txt, which run on the hub host only.
 on = ["pull-request"]
 run = """
-if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
-  base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE" 2>/dev/null)
-else
-  base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null)
-fi
-if [ ! -f ci/v3-gate.sh ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'ci/v3-gate.sh' recipes/hgl-ai.toml &&
-  [ -n "$base" ] && ! git cat-file -e "$base:ci/v3-gate.sh" 2>/dev/null; then
-  echo 'skipped: no v3 gate script in this checkout or at its merge base'
-else
+if [ -f ci/v3-gate.sh ]; then
   sh ci/v3-gate.sh --hub
+else
+  if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
+    base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE" 2>/dev/null)
+  else
+    case $(git log -1 --format=%s HEAD 2>/dev/null) in
+      "Build merge of "*" onto "*) base=$(git rev-parse --verify -q 'HEAD^1') ;;
+      *) base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null) ;;
+    esac
+  fi
+  named=2
+  [ ! -f recipes/hgl-ai.toml ] || { grep -Fq 'ci/v3-gate.sh' recipes/hgl-ai.toml; named=$?; }
+  at_base=unread
+  [ -z "$base" ] || at_base=$(git ls-tree --name-only "$base" -- ci/v3-gate.sh) || at_base=unread
+  if [ "$named" = 1 ] && [ -z "$at_base" ]; then
+    echo 'skipped: no v3 gate script in this checkout, its recipe or its base'
+  else
+    echo 'v3: FAIL no ci/v3-gate.sh here, and its recipe or base has it or could not be read' >&2
+    exit 1
+  fi
 fi
 """
 platforms = ["linux"]

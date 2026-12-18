@@ -14,6 +14,11 @@ use super::support::{Fixture, assert_output};
 
 const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
 const STUBS: &[&str] = &["cargo", "nats-server", "forgejo", "node", "npm"];
+/// What the script and git need; the tests take one away to show its failure is seen.
+const TOOLS: &[&str] = &[
+    "sh", "git", "grep", "sed", "sort", "tr", "wc", "mktemp", "rm", "cat",
+];
+const SKIPPED: &str = "skipped: no v3 gate script in this checkout, its recipe or its base";
 
 struct Gate {
     repo: Fixture,
@@ -66,7 +71,7 @@ impl Gate {
         // Only what the script and git need, so a missing stub is a missing tool.
         let tools = gate.bin.path().join("tools");
         fs::create_dir_all(&tools).unwrap();
-        for tool in ["sh", "git", "grep", "sed", "sort"] {
+        for tool in TOOLS {
             let found = Command::new("sh")
                 .args(["-c", &format!("command -v {tool}")])
                 .output()
@@ -94,6 +99,47 @@ impl Gate {
 
     fn unstub(&self, name: &str) {
         fs::remove_file(self.bin.path().join("stubs").join(name)).unwrap();
+    }
+
+    /// Takes a tool that the script itself needs off the path.
+    fn drop_tool(&self, name: &str) {
+        fs::remove_file(self.bin.path().join("tools").join(name)).unwrap();
+    }
+
+    /// Puts `tool` behind a wrapper that runs `case` (shell `case` arms on the
+    /// arguments) first and the real tool otherwise. It logs nothing.
+    fn wrap(&self, tool: &str, arms: &str) {
+        let real = fs::read_link(self.bin.path().join("tools").join(tool)).unwrap();
+        let file = self.bin.path().join("stubs").join(tool);
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n{arms}\nesac\nexec '{}' \"$@\"\n",
+            real.display()
+        );
+        fs::write(&file, script).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn rev(&self, rev: &str) -> String {
+        let out = Command::new("git")
+            .args(["rev-parse", rev])
+            .current_dir(&self.root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{rev}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// What a builder job checks out: a projected base of `main` and `ahead`, which is
+    /// not on `main`, with the change merged onto it under the builder's message.
+    fn builder_merge(&self, ahead: &[(&str, &str)]) {
+        let head = self.rev("HEAD");
+        self.repo.git(&["checkout", "-q", "-b", "train", "main"]);
+        self.change(ahead);
+        let base = self.rev("HEAD");
+        self.repo.git(&["checkout", "-q", "--detach", &base]);
+        let message = format!("Build merge of {} onto {}", &head[..12], &base[..12]);
+        self.repo
+            .git(&["merge", "-q", "--no-edit", "-m", &message, &head]);
     }
 
     fn change(&self, files: &[(&str, &str)]) {
@@ -136,6 +182,7 @@ impl Gate {
             .env_clear()
             .env("PATH", path)
             .env("HOME", self.bin.path())
+            .env("TMPDIR", self.bin.path())
             .env("ROOT", &self.root)
             .env("LOG", self.bin.path().join("log"))
             .env("HGL_AI_CI", env!("CARGO_BIN_EXE_hgl-ai-ci"))
@@ -455,7 +502,6 @@ fn the_checks_unit_needs_cargo_when_nothing_else_is_gated() {
 /// that deletes the script fails them.
 #[test]
 fn the_v3_steps_skip_only_a_checkout_older_than_the_gate() {
-    const SKIPPED: &str = "skipped: no v3 gate script in this checkout or at its merge base";
     let recipe = repo_file("recipes/hgl-ai.toml");
     for step in ["v3", "v3-hub"] {
         // Older than the gate everywhere: skipped.
@@ -511,5 +557,199 @@ fn the_gate_takes_its_base_as_the_structure_step_does() {
     assert!(
         lines.windows(base.len()).any(|w| w == base.as_slice()),
         "ci/v3-gate.sh lacks the structure step's base lines: {base:?}"
+    );
+}
+
+/// A builder job merges the change onto its prepared base, which can hold changes
+/// ahead of `origin/main` (a projected train): the change is judged against that
+/// base, so a change ahead of it is not counted (Astra r6, P2 1).
+#[test]
+fn a_builder_merge_is_judged_against_its_prepared_base() {
+    let gate = Gate::new();
+    gate.change(&[("units/tree/src/lib.rs", "// change\n")]);
+    gate.builder_merge(&[("units/cap/src/lib.rs", "// ahead\n")]);
+    assert_output(
+        gate.run(&[]),
+        0,
+        &["the builder's merge", "gates: units/tree", "v3-gate: pass"],
+    );
+    assert_eq!(gate.log(), gated("units/tree"));
+    for step in ["v3", "v3-hub"] {
+        assert_output(gate.run_step(step), 0, &["the builder's merge"]);
+    }
+    // The skip guard reads the same base: the script is there, so a change that
+    // deletes it with its recipe's steps is not skipped.
+    let gate = Gate::new();
+    gate.change(&[("recipes/hgl-ai.toml", "[[step]]\nname = \"structure\"\n")]);
+    gate.repo.git(&["rm", "-q", "ci/v3-gate.sh"]);
+    gate.repo.commit();
+    gate.builder_merge(&[("units/cap/src/lib.rs", "// ahead\n")]);
+    for step in ["v3", "v3-hub"] {
+        let (stdout, _) = assert_output(gate.run_step(step), 1, &["v3: FAIL"]);
+        assert!(!stdout.contains(SKIPPED), "{step}: {stdout}");
+    }
+}
+
+/// The builder's message is the one the script and the recipe read.
+#[test]
+fn the_gate_reads_the_builders_merge_message() {
+    let builder = repo_file("crates/build/src/exec/mod.rs");
+    assert!(builder.contains("\"Build merge of {} onto {}\""));
+    assert!(repo_file("ci/v3-gate.sh").contains("\"Build merge of \"*\" onto \"*)"));
+    let recipe = repo_file("recipes/hgl-ai.toml");
+    assert_eq!(
+        recipe.matches("\"Build merge of \"*\" onto \"*)").count(),
+        2
+    );
+}
+
+/// Git quotes a path with a quote, a backslash or a tab even with core.quotepath
+/// off; the script reads paths with -z, and refuses a path with a newline
+/// (Astra r6, P2 2).
+#[test]
+fn a_path_that_git_would_quote_is_read_as_it_is() {
+    let gate = Gate::new();
+    gate.change(&[
+        ("units/tree/src/a\"b.rs", "// change\n"),
+        ("units/cap/src/b\\c\td.rs", "// change\n"),
+    ]);
+    assert_output(gate.run(&[]), 1, &["FAIL refused", "units/cap units/tree"]);
+    assert_eq!(gate.log(), "");
+    let gate = Gate::new();
+    gate.change(&[("units/tree/src/a\"b.rs", "// change\n")]);
+    assert_output(gate.run(&[]), 0, &["gates: units/tree"]);
+    assert_eq!(gate.log(), gated("units/tree"));
+    let gate = Gate::new();
+    gate.change(&[("contracts/common/x\"y.schema.json", "{")]);
+    assert_output(gate.run(&[]), 1, &["gates: contracts", "does not parse"]);
+    let gate = Gate::new();
+    gate.change(&[("units/tree/src/a\nb.rs", "// change\n")]);
+    assert_output(gate.run(&[]), 1, &["FAIL a path holds a newline"]);
+    assert_eq!(gate.log(), "");
+    // A unit's directory is a unit name, so no list of units splits or globs.
+    let gate = Gate::new();
+    gate.change(&[("units/a b/src/lib.rs", "// change\n")]);
+    assert_output(gate.run(&[]), 1, &["units/a b: not a unit name"]);
+    assert_eq!(gate.log(), "");
+}
+
+/// A read that fails stops the run; it is never an empty list (Astra r6, P2 3).
+#[test]
+fn a_failed_inventory_fails_the_run() {
+    for (tool, arms, said) in [
+        (
+            "git",
+            "ls-files*) exit 128 ;;",
+            "cannot list the tracked files of units/",
+        ),
+        ("git", "diff*) exit 128 ;;", "cannot compare HEAD with"),
+        ("grep", "*hub-units*) exit 2 ;;", "failed (2)"),
+    ] {
+        let gate = Gate::new();
+        gate.change(&[("units/tree/src/lib.rs", "// change\n")]);
+        gate.wrap(tool, arms);
+        let output = gate.run(&[]);
+        assert_ne!(output.status.code(), Some(0), "{tool} {arms}");
+        assert_output(
+            output,
+            if tool == "git" && arms.starts_with("diff") {
+                2
+            } else {
+                1
+            },
+            &[said],
+        );
+        assert_eq!(gate.log(), "", "{tool} {arms}");
+    }
+    for tool in ["sort", "tr", "sed"] {
+        let gate = Gate::new();
+        gate.change(&[("units/tree/src/lib.rs", "// change\n")]);
+        gate.drop_tool(tool);
+        assert_output(gate.run(&[]), 1, &["FAIL cannot"]);
+        assert_eq!(gate.log(), "", "{tool}");
+    }
+}
+
+/// The script's absence at the base is read; a failed read grants no bootstrap, in
+/// the script or in either step's skip guard (Astra r6, P2 4).
+#[test]
+fn a_failed_read_grants_no_bootstrap_and_no_skip() {
+    let gate = Gate::new();
+    gate.change(&[
+        ("units/tree/src/lib.rs", "// change\n"),
+        ("units/cap/src/lib.rs", "// change\n"),
+    ]);
+    gate.wrap("git", "ls-tree*) exit 128 ;; cat-file*) exit 128 ;;");
+    let (stdout, _) = assert_output(gate.run(&[]), 1, &["FAIL cannot read the tree of"]);
+    assert!(!stdout.contains("adds the gate script"), "{stdout}");
+    assert_eq!(gate.log(), "");
+    for step in ["v3", "v3-hub"] {
+        // Older than the gate, but the tree of the base cannot be read.
+        let gate = Gate::with_base(false);
+        gate.change(&[("recipes/hgl-ai.toml", "[[step]]\nname = \"structure\"\n")]);
+        gate.wrap("git", "ls-tree*) exit 128 ;;");
+        let (stdout, _) = assert_output(gate.run_step(step), 1, &["v3: FAIL"]);
+        assert!(!stdout.contains(SKIPPED), "{step}: {stdout}");
+        // Older than the gate, but the recipe cannot be read.
+        let gate = Gate::with_base(false);
+        gate.change(&[("recipes/hgl-ai.toml", "[[step]]\nname = \"structure\"\n")]);
+        gate.wrap("grep", "*recipes/hgl-ai.toml*) exit 2 ;;");
+        let (stdout, _) = assert_output(gate.run_step(step), 1, &["v3: FAIL"]);
+        assert!(!stdout.contains(SKIPPED), "{step}: {stdout}");
+    }
+}
+
+/// The dependency exception is the kit's two dependency files with the units' lock
+/// files, and nothing else of the kit (Astra r6, P2 5).
+#[test]
+fn the_dependency_exception_takes_no_kit_source() {
+    let gate = Gate::new();
+    gate.change(&[
+        ("kit/Cargo.toml", "[package]\n[workspace]\n# a comment\n"),
+        ("kit/src/lib.rs", "// change\n"),
+        (
+            "units/tree/Cargo.lock",
+            &(lock(&[("serde", "1.0.0")]) + "\n"),
+        ),
+    ]);
+    for args in [&[][..], &["--hub"]] {
+        assert_output(gate.run(args), 1, &["FAIL refused"]);
+        assert_eq!(gate.log(), "");
+    }
+}
+
+/// A unit's directory without its own manifest is not built: cargo would find the
+/// root workspace and run v2's suite (Astra r6, P2 6).
+#[test]
+fn a_unit_without_its_manifest_fails_unbuilt() {
+    let gate = Gate::new();
+    gate.repo.git(&["rm", "-q", "units/tree/Cargo.toml"]);
+    gate.change(&[("units/tree/src/lib.rs", "// change\n")]);
+    assert_output(gate.run(&[]), 1, &["FAIL units/tree: no Cargo.toml"]);
+    assert_eq!(gate.log(), "");
+}
+
+/// A named target that the tree lacks is refused; a tree found without one is not
+/// (Astra r6, P3 7).
+#[test]
+fn an_absent_named_target_is_refused() {
+    let gate = Gate::new();
+    gate.repo.git(&["rm", "-rq", "kit"]);
+    gate.repo.commit();
+    assert_output(gate.run(&["kit"]), 2, &["no kit (no kit/Cargo.toml)"]);
+    assert_output(gate.run(&["contracts"]), 2, &["no contracts/ in this tree"]);
+    assert_eq!(gate.log(), "");
+    // The change that adds the gate to a tree with neither gates what there is.
+    let gate = Gate::with_base(false);
+    gate.repo.git(&["rm", "-rq", "kit"]);
+    gate.change(&[("ci/v3-gate.sh", &repo_file("ci/v3-gate.sh"))]);
+    assert_output(
+        gate.run(&[]),
+        0,
+        &[
+            "kit: none in this tree",
+            "contracts: none in this tree",
+            "gates: units/cap units/tree",
+        ],
     );
 }

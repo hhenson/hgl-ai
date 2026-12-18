@@ -53,15 +53,55 @@ stop_on_failure() {
     exit 1
   fi
 }
+die() {
+  fail "$@"
+  stop_on_failure
+}
 
-listed() { grep -v '^#' "$list" | grep -qxF "$1"; }
+# Each list the script reads is a file here, so that every command's status is
+# checked: a failed read never becomes an empty list.
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/v3-gate.XXXXXX") || usage "cannot make a scratch directory"
+trap 'rm -rf "$scratch"' EXIT
+trap 'exit 2' HUP INT TERM
+# grep's answer, 0 a match and 1 none; any other status stops the run.
+matches() {
+  grep "$@"
+  status=$?
+  [ "$status" -le 1 ] || die "grep $* failed ($status)"
+  return "$status"
+}
+# NUL-separated paths from git's -z output, one a line. Git quotes a path with a
+# quote, a backslash or a control character even with core.quotepath=false, and -z
+# does not. A path with a newline cannot be one line: it is refused.
+lines_of() {
+  newlines=$(tr -cd '\n' <"$1" | wc -c) || die "cannot read $1"
+  [ "$newlines" -eq 0 ] || die "a path holds a newline; rename it"
+  tr '\0' '\n' <"$1" >"$2" || die "cannot read $1"
+}
+sorted() { sort -u "$1" >"$2" || die "cannot sort $1"; }
+# A unit's directory name, as a named target takes it.
+unit_name() {
+  case $1 in
+    '' | [!a-z0-9]* | *[!a-z0-9_-]*) return 1 ;;
+  esac
+}
+
+matches -v '^#' "$list" >"$scratch/hub" || : # A list of comments only is empty.
+listed() { matches -qxF "$1" "$scratch/hub"; }
 # Whether this run gates a unit: --hub gates the listed units, no flag the rest.
 in_run() {
   if listed "$1"; then [ "$hub" = 1 ]; else [ "$hub" = 0 ]; fi
 }
 step_of() { if listed "$1"; then echo v3-hub; else echo v3; fi; }
-# The units of the tree, by their tracked files.
-tree_units() { git ls-files units | sed -n 's|^units/\([^/]*\)/.*|\1|p' | sort -u; }
+# The units of the tree, by their tracked files, into $scratch/units.
+git ls-files -z units >"$scratch/files.z" || die "cannot list the tracked files of units/"
+lines_of "$scratch/files.z" "$scratch/files"
+sed -n 's|^units/\([^/]*\)/.*|\1|p' "$scratch/files" >"$scratch/names" || die "cannot read the units"
+sorted "$scratch/names" "$scratch/units"
+while IFS= read -r unit; do
+  unit_name "$unit" || die "units/$unit: not a unit name ([a-z0-9][a-z0-9_-]*)"
+done <"$scratch/units"
+tree_units() { cat "$scratch/units"; }
 # The area of each changed path on stdin: `units/<unit>`, `kit`, `contracts` or
 # `other`. A function, since bash 3.2 (macOS sh) cannot parse `case` inside `$(...)`.
 areas_of() {
@@ -69,13 +109,36 @@ areas_of() {
     case $path in
       units/*/*)
         unit=${path#units/}
-        echo "units/${unit%%/*}"
+        unit=${unit%%/*}
+        unit_name "$unit" || die "units/$unit: not a unit name ([a-z0-9][a-z0-9_-]*)"
+        echo "units/$unit"
         ;;
       kit/*) echo kit ;;
       contracts/*) echo contracts ;;
       *) echo other ;;
     esac
   done
+}
+# A builder job checks out its prepared base (main, or the projected train ahead of
+# the change) and merges the head onto it as "Build merge of <head> onto <base>"
+# (crates/build/src/exec/mod.rs). origin/main can be behind that base, so the
+# merge's first parent is the base the change is judged against.
+prepared_base() {
+  subject=$(git log -1 --format=%s HEAD) || return 1
+  case $subject in
+    "Build merge of "*" onto "*) ;;
+    *) return 1 ;;
+  esac
+  of=${subject#Build merge of }
+  of=${of%% *}
+  onto=${subject##* onto }
+  first=$(git rev-parse --verify -q 'HEAD^1') || return 1
+  second=$(git rev-parse --verify -q 'HEAD^2') || return 1
+  case $of$onto in *[!0-9a-f]*) return 1 ;; esac
+  [ "${#of}" -ge 7 ] && [ "${#onto}" -ge 7 ] || return 1
+  case $first in "$onto"*) ;; *) return 1 ;; esac
+  case $second in "$of"*) ;; *) return 1 ;; esac
+  printf '%s\n' "$first"
 }
 
 ci() {
@@ -88,8 +151,8 @@ ci() {
 
 contracts=0
 kit=0
-units=
 base=
+: >"$scratch/selected"
 # Once units/checks exists, it holds the change and lock rules, for every run.
 checked=
 [ ! -f units/checks/Cargo.toml ] || checked=1
@@ -98,45 +161,64 @@ if [ -n "$name" ]; then
   case $name in
     contracts | kit)
       [ "$hub" = 0 ] || usage "$name is gated by the v3 step, without --hub"
-      if [ "$name" = kit ]; then kit=1; else contracts=1; fi
+      if [ "$name" = kit ]; then
+        [ -f kit/Cargo.toml ] || usage "no kit (no kit/Cargo.toml)"
+        kit=1
+      else
+        [ -d contracts ] || usage "no contracts/ in this tree"
+        contracts=1
+      fi
       ;;
     *)
-      printf '%s\n' "$name" | grep -qx '[a-z0-9][a-z0-9_-]*' || usage "no target $name"
+      unit_name "$name" || usage "no target $name"
       [ -f "units/$name/Cargo.toml" ] || usage "no unit units/$name (no Cargo.toml)"
       in_run "$name" || usage "units/$name is gated by the $(step_of "$name") step"
-      units=$name
+      echo "$name" >"$scratch/selected"
       ;;
   esac
   say "target $name; the change rule is not judged for a named target"
 else
-  if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
-    base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE" 2>/dev/null)
+  if [ -z "${HGL_AI_STRUCTURE_BASE:-}" ] && prepared=$(prepared_base); then
+    base=$prepared
+    say "the builder's merge: judged against its first parent"
   else
-    base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null)
+    if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
+      base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE" 2>/dev/null)
+    else
+      base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null)
+    fi
   fi
   [ -n "$base" ] || usage "no merge base with ${HGL_AI_STRUCTURE_BASE:-origin/main or main}; name a target"
-  changes=$(git -c core.quotepath=false diff --name-only --no-renames "$base" HEAD) ||
+  git diff --name-only -z --no-renames "$base" HEAD >"$scratch/changed.z" ||
     usage "cannot compare HEAD with $base"
-  if [ -z "$changes" ]; then
+  lines_of "$scratch/changed.z" "$scratch/changed"
+  if [ ! -s "$scratch/changed" ]; then
     say "nothing changed against $base"
     exit 0
   fi
-  areas=$(printf '%s\n' "$changes" | areas_of | sort -u)
+  areas_of <"$scratch/changed" >"$scratch/areas.all"
+  sorted "$scratch/areas.all" "$scratch/areas"
+  areas=$(cat "$scratch/areas") || die "cannot read the areas"
   say "base $base; the change touches: $(echo $areas)"
   added=0
   all=0
-  if ! git cat-file -e "$base:ci/v3-gate.sh" 2>/dev/null; then
+  # The script's absence at the base is read, never inferred from a failed read.
+  at_base=$(git ls-tree --name-only "$base" -- ci/v3-gate.sh) || die "cannot read the tree of $base"
+  if [ -z "$at_base" ]; then
     say "the change adds the gate script: the change rule does not apply; every target is gated"
     added=1
     all=1
-  elif printf '%s\n' "$changes" | grep -q '^ci/v3-'; then
+  elif matches -q '^ci/v3-' "$scratch/changed"; then
     say "the change edits the gate's list or script: every target is gated"
     all=1
   fi
-  if [ -z "$checked" ] && [ "$added" = 0 ] && [ "$(printf '%s\n' "$areas" | grep -c .)" -gt 1 ]; then
-    # The one stated exception: the kit's dependencies, with each unit's lock file.
-    if printf '%s\n' "$changes" | grep -Eqx 'kit/Cargo\.(toml|lock)' &&
-      ! printf '%s\n' "$changes" | grep -Evq '^kit/|^units/[^/]+/Cargo\.lock$'; then
+  # The arguments are parsed: they now hold the areas, which hold no glob characters.
+  # shellcheck disable=SC2086
+  set -- $areas
+  if [ -z "$checked" ] && [ "$added" = 0 ] && [ "$#" -gt 1 ]; then
+    # The one stated exception: the kit's dependency files, with each unit's lock file.
+    if matches -Eqx 'kit/Cargo\.(toml|lock)' "$scratch/changed" &&
+      ! matches -Evqx 'kit/Cargo\.(toml|lock)|units/[^/]+/Cargo\.lock' "$scratch/changed"; then
       say "a change to the kit's dependencies, with the units' lock files"
     else
       fail "refused: a v3 change touches one of one unit, the kit, the contracts or the rest; this one touches $(echo $areas)"
@@ -145,20 +227,19 @@ else
   if [ "$all" = 1 ]; then
     contracts=1
     kit=1
-    units=$(tree_units)
+    tree_units >"$scratch/selected" || die "cannot read the units"
   else
     for area in $areas; do
       case $area in
         contracts) contracts=1 ;;
         kit)
           kit=1
-          units=$(tree_units)
+          tree_units >"$scratch/selected" || die "cannot read the units"
           ;;
         units/*)
           unit=${area#units/}
-          if tree_units | grep -qxF "$unit"; then
-            units="$units
-$unit"
+          if matches -qxF "$unit" "$scratch/units"; then
+            echo "$unit" >>"$scratch/selected"
           else
             say "$area: removed; nothing to build"
           fi
@@ -166,8 +247,13 @@ $unit"
       esac
     done
   fi
-  units=$(printf '%s\n' "$units" | grep . | sort -u)
+  if [ "$contracts" = 1 ] && [ ! -d contracts ]; then
+    say "contracts: none in this tree"
+    contracts=0
+  fi
 fi
+sorted "$scratch/selected" "$scratch/selected.sorted"
+units=$(cat "$scratch/selected.sorted") || die "cannot read the selected units"
 
 if [ "$kit" = 1 ] && [ ! -f kit/Cargo.toml ]; then
   if [ -d kit ]; then fail "kit: no Cargo.toml"; else say "kit: none in this tree"; fi
@@ -182,10 +268,13 @@ if [ "$hub" = 1 ]; then
 fi
 gated=
 for unit in $units; do
-  if in_run "$unit"; then
-    gated="$gated $unit"
-  else
+  if ! in_run "$unit"; then
     say "units/$unit: gated by the $(step_of "$unit") step"
+  elif [ ! -f "units/$unit/Cargo.toml" ]; then
+    # Without its own manifest, cargo would find the root workspace and build v2.
+    fail "units/$unit: no Cargo.toml"
+  else
+    gated="$gated $unit"
   fi
 done
 targets=
