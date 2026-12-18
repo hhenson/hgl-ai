@@ -122,6 +122,9 @@ fn candidate(s: &mut Settings, repo: &str) -> Result<Check, Check> {
     gate.lander_serves = true;
     gate.train = false;
     gate.coordinator_lands = false;
+    // The switched configuration must pass the same gate rules a load applies.
+    hgl_ai_config::github::validate_gates(&s.gates, &s.spec_repos)
+        .map_err(|e| fail(name.clone(), &format!("the switch would be refused: {e}")))?;
     Ok(Check::ok(
         name,
         format!("switched off, checked as served{also}"),

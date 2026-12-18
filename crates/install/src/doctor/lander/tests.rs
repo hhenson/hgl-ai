@@ -407,3 +407,17 @@ async fn candidate_is_only_a_preflight_check() {
     let out = checks(&f, &cfg, "preflight", None).await;
     assert!(out[0].line().contains("no served repositories"));
 }
+
+/// hgl-ai#2371 r5: the simulated switch obeys the gate rules a load applies; a
+/// specification repository needs the owner bar before any runner serves it.
+#[test]
+fn candidate_refuses_a_switch_the_gate_rules_would_refuse() {
+    let mut cfg = config();
+    cfg.github.gate.get_mut("one").unwrap().lander_serves = false;
+    cfg.github.spec_repos = vec!["one".into()];
+    let mut s = Settings::from_config(&cfg).unwrap();
+    let refused = candidate(&mut s.clone(), "one").unwrap_err();
+    assert!(refused.line().contains("owner_bar"), "{}", refused.line());
+    s.gates.get_mut("one").unwrap().owner_bar = true;
+    assert!(candidate(&mut s, "one").is_ok());
+}

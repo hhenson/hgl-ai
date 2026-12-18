@@ -41,6 +41,23 @@ fn hub_bootstrap_plans_applies_once_and_names_a_failed_step() {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
+    // The landing configuration the bootstrap leaves: valid, hgl-ai listed and
+    // gated with every runner off, and the lander's Forge credential in place.
+    let landing = root.path().join("etc/hgl-ai/landing.toml");
+    let cfg = hgl_ai_config::Config::load(&landing).expect("the bootstrap's landing.toml loads");
+    cfg.validate()
+        .expect("the bootstrap's landing.toml is valid");
+    assert!(cfg.github.repos.iter().any(|r| r == "hgl-ai"));
+    let gate = &cfg.github.gate["hgl-ai"];
+    assert!(!gate.lander_serves && !gate.train && !gate.coordinator_lands);
+    let forge = cfg
+        .resolve_forge_install()
+        .expect("forge_install resolves")
+        .expect("forge_install is present");
+    let credential = forge.credential.expect("the lander's Forge credential");
+    assert_eq!(credential.role, hgl_ai_config::ForgeRole::Lander);
+    assert!(credential.file.ends_with("/.config/forge.token"));
+    assert!(forge.backup.is_some() && forge.attestation_key.is_some());
 }
 
 #[test]

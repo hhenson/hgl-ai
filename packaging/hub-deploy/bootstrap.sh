@@ -22,8 +22,10 @@ visudo=/usr/sbin/visudo
 sudo=/usr/bin/sudo
 setpriv=/usr/bin/setpriv
 deploy_installer=$here/install.sh
+deploy_common=$here/common.sh
 
 cd "$root"
+top=$(pwd)
 prefix=${root%/}
 etc=$prefix/etc/hgl-ai
 profile=$etc/bootstrap.conf
@@ -100,6 +102,23 @@ ensure_state() {
     protected "$state" d
 }
 
+# What this script made or replaced, for the way back: only these are undone.
+record() {
+    ensure_state
+    /usr/bin/grep -qxF -- "$1" "$state/created" 2>/dev/null || printf '%s\n' "$1" >> "$state/created"
+}
+
+# Keep a file this script replaces, once, under its path with / as _.
+keep() {
+    ensure_state
+    [ -d "$state/saved" ] || /usr/bin/mkdir -m 0700 "$state/saved"
+    saved=$state/saved/$(printf '%s' "${1#"$prefix"}" | /usr/bin/tr / _)
+    if [ -f "$1" ] && [ ! -e "$saved" ]; then
+        /usr/bin/cp -p "$1" "$saved"
+        say "  saved: $1"
+    fi
+}
+
 # A non-root account that exists.
 login() {
     account "$1"
@@ -125,7 +144,7 @@ lander_owned() {
 }
 
 # A private directory of the lander's under its home, every component checked
-# from the home down; missing ones are made 0700.
+# from the home down; the lander makes missing ones 0700, root writes nothing there.
 private_dir() {
     lander_owned "$lander_home" d
     [ "$1" != "$lander_home" ] || return 0
@@ -133,8 +152,7 @@ private_dir() {
     private_dir_parent=$(/usr/bin/dirname "$1")
     private_dir "$private_dir_parent"
     if [ ! -e "$1" ] && [ ! -L "$1" ]; then
-        /usr/bin/mkdir -m 0700 "$1"
-        /usr/bin/chown "$lander:" "$1"
+        as_user "$lander" /usr/bin/mkdir -m 0700 "$1"
     fi
     lander_owned "$1" d
 }
@@ -148,42 +166,108 @@ publish() {
     /usr/bin/mv -f "$tmp" "$1"
 }
 
-# The deploy rows go to deploy.conf as they are (packaging/hub-deploy/common.sh
-# checks them); the other rows are this script's.
+# Values that go into landing.toml as TOML strings: no quote, backslash,
+# space or control character can reach it.
+plain() {
+    case $2 in ''|-*|*[!a-zA-Z0-9@:/._~{}-]*) die "invalid $1" ;; esac
+}
+
+# The deploy rows go to deploy.conf as they are, after the deploy parser
+# (packaging/hub-deploy/common.sh) accepts them; the other rows are this script's.
 read_profile() {
-    deploy_rows= operator= controller= tables= token= mirror_host= admin_cred= server= server_config=
+    deploy_rows= operator= controller= token= mirror_host= admin_cred= server= server_config=
+    forge_product= forge_version= forge_binary= forge_profile= forge_url= forge_key= forge_user=
+    mirror_url= off_host_dir=
     while read -r key value arg extra || [ -n "$key" ]; do
         case $key in
             ''|'#'*) continue ;;
             deploy_user|home|stage|service|train|file)
                 deploy_rows="$deploy_rows$key $value${arg:+ $arg}${extra:+ $extra}
-" ;;
+"
+                continue ;;
+        esac
+        case $key in
+            server|forge|backup) ;;
+            *) [ -z "$arg" ] || die "extra argument after $key" ;;
+        esac
+        case $key in
+            forge) ;;
+            *) [ -z "$extra" ] || die "extra argument after $key" ;;
+        esac
+        case $key in
             operator)
-                [ -z "$arg" ] || die 'extra argument after operator'
                 login "$value" operator; operator=$value
                 deploy_rows="${deploy_rows}operator $value
 " ;;
             server)
-                [ -z "$extra" ] || die 'extra argument after server'
                 login "$value" server; absolute "$arg"; server=$value; server_config=$arg
                 deploy_rows="${deploy_rows}server $value $arg
 " ;;
             controller) login "$value" controller; controller=$value ;;
-            lander_tables) absolute "$value"; tables=$value ;;
             lander_token) absolute "$value"; token=$value ;;
             mirror_host)
                 case $value in ''|-*|*[!a-zA-Z0-9.:-]*) die 'invalid mirror_host' ;; esac
                 mirror_host=$value ;;
             admin_credential) absolute "$value"; admin_cred=$value ;;
+            forge)
+                case $value in ''|[.-]*|*[!a-z0-9._-]*) die 'invalid forge product' ;; esac
+                case $arg in *[!0-9.]*|.*|*.|*..*|*.*.*.*) die 'invalid forge version' ;; esac
+                case $arg in [0-9]*.[0-9]*.[0-9]*) ;; *) die 'invalid forge version' ;; esac
+                absolute "$extra"
+                forge_product=$value forge_version=$arg forge_binary=$extra ;;
+            forge_profile)
+                case $value in ''|[.-]*|*[!a-zA-Z0-9._-]*) die 'invalid forge_profile' ;; esac
+                forge_profile=$value ;;
+            forge_url)
+                case ${value%%:*} in http|https) ;; *) die 'invalid forge_url' ;; esac
+                case ${value#*:} in //?*) ;; *) die 'invalid forge_url' ;; esac
+                case $value in *@*|*[!a-zA-Z0-9:/._-]*) die 'invalid forge_url' ;; esac
+                forge_url=$value ;;
+            forge_attestation_key)
+                case $value in U*) ;; *) die 'invalid forge_attestation_key' ;; esac
+                case $value in *[!A-Z0-9]*) die 'invalid forge_attestation_key' ;; esac
+                forge_key=$value ;;
+            lander_forge_user)
+                case $value in ''|[.-]*|*[!a-z0-9._-]*) die 'invalid lander_forge_user' ;; esac
+                forge_user=$value ;;
+            backup)
+                plain mirror_url "$value"
+                case $value in *'{repo}'*) ;; *) die 'mirror_url needs {repo}' ;; esac
+                case $arg in *'{'*|*'}'*|*/../*) die 'invalid off_host_dir' ;; esac
+                plain off_host_dir "$arg"
+                mirror_url=$value off_host_dir=$arg ;;
             *) die "unknown profile key: $key" ;;
         esac
-        case $key in
-            controller|lander_tables|lander_token|mirror_host|admin_credential)
-                [ -z "$arg" ] || die "extra argument after $key" ;;
-        esac
     done < "$1"
-    [ -n "$operator" ] && [ -n "$controller" ] && [ -n "$tables" ] && [ -n "$token" ] &&
-        [ -n "$mirror_host" ] && [ -n "$server" ] || die 'incomplete profile'
+    [ -n "$operator" ] && [ -n "$controller" ] && [ -n "$token" ] && [ -n "$mirror_host" ] &&
+        [ -n "$server" ] && [ -n "$admin_cred" ] && [ -n "$forge_product" ] && [ -n "$forge_key" ] &&
+        [ -n "$forge_user" ] && [ -n "$mirror_url" ] || die 'incomplete profile'
+    if [ -n "$forge_profile" ] && [ -n "$forge_url" ] || [ -z "$forge_profile$forge_url" ]; then
+        die 'give exactly one of forge_profile and forge_url'
+    fi
+    # The deploy installer's own parser, on the rows deploy.conf will hold.
+    printf '%s' "$deploy_rows" | (
+        . "$deploy_common"
+        cd "$top"
+        protected() { :; }
+        profile=/dev/stdin
+        read_profile
+    ) || die 'the deploy rows are refused by the deploy parser'
+}
+
+# The three tables the lander needs, rendered from the typed profile rows: the
+# token file is lander_token, the role is the lander's, and nothing else.
+render_tables() {
+    printf '[forge_install]\nproduct = "%s"\nlts_line = "%s"\nversion = "%s"\n' \
+        "$forge_product" "${forge_version%%.*}" "$forge_version"
+    if [ -n "$forge_profile" ]; then
+        printf 'profile = "%s"\n' "$forge_profile"
+    else
+        printf 'url = "%s"\n' "$forge_url"
+    fi
+    printf 'binary = "%s"\nattestation_key = "%s"\n\n' "$forge_binary" "$forge_key"
+    printf '[forge_install.credential]\nuser = "%s"\nrole = "lander"\nfile = "%s"\n\n' "$forge_user" "$token"
+    printf '[forge_install.backup]\nmirror_url = "%s"\noff_host_dir = "%s"\n' "$mirror_url" "$off_host_dir"
 }
 
 # The lander's account comes from the installed binary's install profile,
@@ -196,15 +280,22 @@ lander_account() {
     lander_home=$prefix$(home_of "$lander")
 }
 
-# 1. The profile, kept root-owned; deploy.conf and the landing tables come from it.
-# Apply reads the root copy, never the operator's file again, and prints it.
-step_profile() {
-    step=profile
-    say "1. profile"
+# What every run and verify rely on: root-owned, unwritable by anyone else.
+check_paths() {
     for dir in "$etc" "$sudoers_d" "$units"; do protected "$dir" d; done
     protected "$hgl" f
     protected "$prefix$helper" f
+    protected "$deploy_installer" f
+    protected "$deploy_common" f
     [ ! -e "$state" ] || protected "$state" d
+}
+
+# 1. The profile, kept root-owned. Apply reads the root copy, never the
+# operator's file again, and prints it.
+step_profile() {
+    step=profile
+    say "1. profile"
+    check_paths
     if [ -f "$profile" ] || [ -L "$profile" ]; then
         protected "$profile" f
         /usr/bin/cmp -s "$1" "$profile" ||
@@ -222,26 +313,8 @@ step_profile() {
         lander_account
         /usr/bin/mv -f "$profile.new" "$profile"
         change "install $profile:"
+        record "created ${profile#"$prefix"}"
         /usr/bin/sed 's/^/    /' "$profile"
-    fi
-    tables_copy=$state/landing-tables.toml
-    if [ -f "$tables_copy" ] || [ -L "$tables_copy" ]; then
-        protected "$tables_copy" f
-        # A run on the installed profile trusts the root copy alone.
-        [ "$1" = "$profile" ] || /usr/bin/cmp -s "$tables" "$tables_copy" ||
-            die "the landing tables differ from the copy in $state; remove it to replace it"
-        same 'landing tables copy'
-        return
-    fi
-    # The end marker must start its own line, so the tables end with one.
-    [ -s "$tables" ] && [ -z "$(/usr/bin/tail -c 1 "$tables")" ] ||
-        die "$tables must be non-empty and end with a newline"
-    if change "copy $tables to $state:"; then
-        ensure_state
-        publish "$tables_copy" root:root 0600 < "$tables"
-        /usr/bin/sed 's/^/    /' "$tables_copy"
-    else
-        tables_copy=$tables
     fi
 }
 
@@ -272,6 +345,12 @@ install_policy() {
         ensure_state
         printf '%s\n' "$text" > "$state/$name.new"
         "$visudo" -cf "$state/$name.new" >/dev/null || die "visudo refused $name"
+        if [ -e "$dest" ] || [ -L "$dest" ]; then
+            keep "$dest"
+            record "replaced ${dest#"$prefix"}"
+        else
+            record "created ${dest#"$prefix"}"
+        fi
         publish "$dest" root:root 0440 < "$state/$name.new"
         /usr/bin/rm -f "$state/$name.new"
     fi
@@ -284,35 +363,49 @@ step_policies() {
     install_policy hgl-ai-units units_policy
 }
 
+# Append the tables to landing.toml once the lander's own check accepts the result.
+add_tables() {
+    ensure_state
+    [ -f "$state/landing.toml.before" ] || /usr/bin/cp -p "$landing" "$state/landing.toml.before"
+    # The lander checks the candidate as it will read it, from a directory
+    # it may only traverse.
+    [ -d "$state/check" ] || /usr/bin/mkdir -m 0711 "$state/check"
+    protected "$state/check" d
+    candidate=$state/check/landing.toml
+    owner=$(/usr/bin/stat -c %U:%G "$landing")
+    perms=$(/usr/bin/stat -c %a "$landing")
+    { /usr/bin/cat "$landing"; printf '\n%s\n%s\n%s\n' "$begin" "$tables" "$end"; } |
+        publish "$candidate" "$owner" "$perms"
+    # The existing text is kept byte for byte. The tables add only the three
+    # [forge_install] headers and quoted plain values, and TOML refuses a
+    # repeated table or key, so the gates, the repositories and every runner
+    # switch read as before.
+    /usr/bin/cmp -s -n "$(/usr/bin/stat -c %s "$landing")" "$landing" "$candidate" ||
+        die "the candidate does not keep $landing"
+    as_user "$lander" "$hgl" config check "$candidate" ||
+        die "the landing configuration with the new tables does not check"
+    publish "$landing" "$owner" "$perms" < "$candidate"
+    /usr/bin/rm -f "$candidate"
+    record "added the forge_install tables to ${landing#"$prefix"}"
+}
+
 # 3. The lander: landing tables, its Forge token, its mirror key, its unit.
 step_lander() {
     step=lander
     say "3. lander (switched off)"
     protected "$landing" f
+    tables=$(render_tables)
     if /usr/bin/grep -qxF "$begin" "$landing"; then
-        /usr/bin/sed -n "/^$begin\$/,/^$end\$/p" "$landing" | /usr/bin/sed '1d;$d' |
-            /usr/bin/cmp -s - "$tables_copy" ||
+        [ "$(/usr/bin/sed -n "/^$begin\$/,/^$end\$/p" "$landing" | /usr/bin/sed '1d;$d')" = "$tables" ] ||
             die "the bootstrap tables in $landing differ from the profile's; reconcile by hand"
         same "$landing tables"
-    elif /usr/bin/grep -q '^\[forge_install' "$landing"; then
+    elif /usr/bin/grep -q '^[[:space:]]*\[[[:space:]]*forge_install' "$landing"; then
         die "$landing already has [forge_install] tables; reconcile by hand"
-    elif change "add the forge_install tables to $landing"; then
-        ensure_state
-        [ -f "$state/landing.toml.before" ] || /usr/bin/cp -p "$landing" "$state/landing.toml.before"
-        # The lander checks the candidate as it will read it, from a directory
-        # it may only traverse.
-        [ -d "$state/check" ] || /usr/bin/mkdir -m 0711 "$state/check"
-        protected "$state/check" d
-        candidate=$state/check/landing.toml
-        owner=$(/usr/bin/stat -c %U:%G "$landing")
-        perms=$(/usr/bin/stat -c %a "$landing")
-        { /usr/bin/cat "$landing"; printf '\n%s\n' "$begin"
-          /usr/bin/cat "$tables_copy"; printf '%s\n' "$end"; } |
-            publish "$candidate" "$owner" "$perms"
-        as_user "$lander" "$hgl" config check "$candidate" ||
-            die "the landing configuration with the new tables does not check"
-        publish "$landing" "$owner" "$perms" < "$candidate"
-        /usr/bin/rm -f "$candidate"
+    else
+        rc=0
+        change "add the forge_install tables to $landing:" || rc=1
+        printf '%s\n' "$tables" | /usr/bin/sed 's/^/    /'
+        [ "$rc" = 1 ] || add_tables
     fi
 
     case $token in "$(home_of "$lander")"/*) ;; *) die 'lander_token must be in the lander home' ;; esac
@@ -334,8 +427,13 @@ step_lander() {
         echo_off=
         printf '\n' > /dev/tty
         [ -n "$secret" ] || die 'empty token'
-        printf '%s\n' "$secret" | publish "$file" "$lander:" 0600
+        # The lander writes it: a fresh private file, then a link that never
+        # replaces one.
+        printf '%s\n' "$secret" | as_user "$lander" /bin/sh -c \
+            'umask 077; t=$(mktemp "$1.XXXXXX") || exit 1; cat > "$t" && ln "$t" "$1"; rc=$?; rm -f "$t"; exit "$rc"' \
+            sh "$file" || die "could not write $token"
         secret=
+        record "created token $token"
     fi
 
     ssh=$lander_home/.ssh
@@ -347,6 +445,7 @@ step_lander() {
         private_dir "$ssh"
         as_user "$lander" /usr/bin/ssh-keygen -q -t ed25519 -N '' -C hgl-ai-lander-mirror \
             -f "$ssh/id_ed25519"
+        record "created key ${ssh#"$prefix"}/id_ed25519"
     fi
     known=$(/usr/bin/ssh-keygen -F "$mirror_host" -f "$prefix/root/.ssh/known_hosts" | /usr/bin/grep -v '^#' || true)
     [ -n "$known" ] || die "root knows no host key for $mirror_host"
@@ -355,44 +454,57 @@ step_lander() {
         same "lander known_hosts"
     elif change "lander known_hosts entry for $mirror_host"; then
         printf '%s\n' "$known" | as_user "$lander" /bin/sh -c 'cat >> "$1"' sh "$ssh/known_hosts"
+        record "added known_hosts entry for $mirror_host"
     fi
 
+    # A reload owed by an earlier run that stopped before it is still owed.
+    pending=$state/reload-pending
     if [ -L "$lander_unit" ]; then
         say "  kept: $lander_unit is a link (as a system install keeps it)"
     elif [ ! -e "$lander_unit" ]; then
         if change "$lander_unit, disabled"; then
+            ensure_state
+            : > "$pending"
             printf '%s\n' "$unit_text" | publish "$lander_unit" root:root 0644
-            "$systemctl" daemon-reload
+            record "created unit ${lander_unit#"$prefix"}"
         fi
     elif printf '%s\n' "$unit_text" | /usr/bin/cmp -s - "$lander_unit"; then
         same "$lander_unit"
     else
         say "  kept: $lander_unit differs from the rendered unit (hand edits are kept)"
     fi
+    loaded=$("$systemctl" show -p NeedDaemonReload --value hgl-ai-lander.service 2>/dev/null || true)
+    if [ -e "$pending" ] || [ "$loaded" = yes ]; then
+        if change "systemd daemon-reload"; then
+            "$systemctl" daemon-reload
+            /usr/bin/rm -f "$pending"
+        fi
+    fi
 }
 
-# 4. Grants reload and stream provisioning, as the server account.
+# 4. Grants reload and stream provisioning, as the server account. Done once
+# for each registry, binary and server configuration; a later run skips it.
+grants_inputs() {
+    for input in "$prefix$data/hub-users.toml" "$hgl" "$prefix$server_config"; do
+        if [ -f "$input" ]; then /usr/bin/sha256sum < "$input"; else echo absent; fi
+    done
+}
+
 step_grants() {
     step=grants
-    say "4. grants reload"
+    say "4. grants reload and streams"
     data=$(as_user "$server" env HGL_AI_CONFIG="$server_config" "$hgl" config path data-dir)
-    conf=$prefix$data/nats.conf
-    before=$(/usr/bin/sha256sum < "$conf")
-    if [ "$mode" = plan ]; then
-        say "  would run: server user apply and init as $server (changes only what is pending)"
+    absolute "$data"
+    inputs=$(grants_inputs)
+    if [ -f "$state/grants.done" ] && [ "$(/usr/bin/cat "$state/grants.done")" = "$inputs" ]; then
+        same "hub grants and streams (done for this registry, binary and configuration)"
         return
     fi
+    change "server user apply and init as $server" || return 0
     as_user "$server" env HGL_AI_CONFIG="$server_config" "$hgl" server user apply
-    if [ "$before" = "$(/usr/bin/sha256sum < "$conf")" ]; then
-        same "hub grants"
-    else
-        changed=$((changed + 1))
-        say "  changed: hub grants reloaded"
-    fi
-    if [ -n "$admin_cred" ]; then
-        as_user "$server" env HGL_AI_CONFIG="$server_config" HGL_AI_HUB_CREDENTIAL="$admin_cred" "$hgl" init
-        say "  checked: hub streams and buckets (init)"
-    fi
+    as_user "$server" env HGL_AI_CONFIG="$server_config" HGL_AI_HUB_CREDENTIAL="$admin_cred" "$hgl" init
+    ensure_state
+    printf '%s\n' "$inputs" > "$state/grants.done"
 }
 
 # 5. The deploy account, helper, sudoers and disabled unit (hgl-ai#2159).
@@ -406,48 +518,48 @@ step_deploy() {
     fi
     change "deploy installation" || return 0
     ensure_state
-    [ -d "$state/saved" ] || /usr/bin/mkdir -m 0700 "$state/saved"
     printf '%s' "$deploy_rows" > "$state/deploy.conf"
     # The hand-made helper and its sudoers fragment, kept for the way back.
     for old in "$prefix/usr/local/sbin/hgl-ai-deploy" "$sudoers_d/hgl-ai-deploy"; do
-        saved=$state/saved/$(printf '%s' "$old" | /usr/bin/tr / _)
-        if [ -f "$old" ] && [ ! -e "$saved" ] && ! /usr/bin/cmp -s "$old" "$here/hgl-ai-deploy"; then
-            /usr/bin/cp -p "$old" "$saved"
-            say "  saved: $old"
-        fi
+        /usr/bin/cmp -s "$old" "$here/hgl-ai-deploy" 2>/dev/null || keep "$old"
     done
+    record "deploy installation"
     "$deploy_installer" install "$state/deploy.conf"
     "$deploy_installer" configure
     "$deploy_installer" verify
 }
 
 # 6. The checks. The lander's own preflight reads the Forge and the mirror.
+check() {
+    if [ "$1" = 0 ]; then say "  pass: $2"; else say "  FAIL: $2"; failed=$((failed + 1)); fi
+}
+
 step_checks() {
     step=checks
     say "6. checks"
-    if "$sudo" -l -U "$controller" | /usr/bin/grep -qF -- "$helper --review-recipe"; then
-        say "  pass: review-recipe staging for $controller"
-    else
-        say "  FAIL: review-recipe staging for $controller"; failed=$((failed + 1))
-    fi
+    check_paths
+    protected "$profile" f
+    rc=0; printf '%s\n' "$(review_policy)" | /usr/bin/cmp -s - "$sudoers_d/hgl-ai-review-recipe" || rc=1
+    check "$rc" "review-recipe sudoers as rendered"
+    rc=0; printf '%s\n' "$(units_policy)" | /usr/bin/cmp -s - "$sudoers_d/hgl-ai-units" || rc=1
+    check "$rc" "unit control sudoers as rendered"
+    # The exact staging command, as the controller's bridge runs it, without a password.
+    rc=0; "$sudo" -n -l -U "$controller" -u "$lander" "$helper" --review-recipe "$first" 1 \
+        0000000000000000000000000000000000000000 "$controller" > /dev/null 2>&1 || rc=1
+    check "$rc" "$controller may stage review recipes as $lander"
+    rc=0; "$deploy_installer" verify > /dev/null 2>&1 || rc=1
+    check "$rc" "deploy installation"
     enabled=$("$systemctl" is-enabled hgl-ai-lander.service 2>/dev/null || true)
     active=$("$systemctl" is-active hgl-ai-lander.service 2>/dev/null || true)
-    if /usr/bin/grep -q '^[[:space:]]*lander_serves[[:space:]]*=[[:space:]]*true' "$landing"; then
-        say "  note: a repository is switched on; lander unit $enabled, $active"
-    elif [ "$enabled" = disabled ] && [ "$active" != active ]; then
-        say "  pass: lander unit disabled and inactive"
-    else
-        say "  FAIL: lander unit is $enabled and $active before the switch"; failed=$((failed + 1))
-    fi
+    rc=0; [ "$enabled" = disabled ] && [ "$active" = inactive ] || rc=1
+    check "$rc" "lander unit disabled and inactive (is ${enabled:-unknown}, ${active:-unknown})"
     # Before the switch the preflight checks $first as its switch would serve it.
-    if as_user "$lander" "$hgl" --config "${landing#"$prefix"}" doctor --landing preflight \
-        --landing-candidate "$first"; then
-        say "  pass: lander preflight for $first (Forge, hub and mirror read as the lander)"
-    else
-        say "  FAIL: lander preflight for $first; its lines above name the failed check."
+    rc=0; as_user "$lander" "$hgl" --config "${landing#"$prefix"}" doctor --landing preflight \
+        --landing-candidate "$first" || rc=1
+    check "$rc" "lander preflight for $first (Forge, hub and mirror read as the lander)"
+    if [ "$rc" != 0 ]; then
         say "  If the mirror read failed, authorize the lander's key on $mirror_host:"
         /usr/bin/cat "$lander_home/.ssh/id_ed25519.pub" 2>/dev/null || true
-        failed=$((failed + 1))
     fi
 }
 
@@ -455,18 +567,26 @@ summary() {
     step=
     say ''
     if [ "$mode" = plan ]; then
-        say "plan: $changed change(s) to make; nothing changed"
+        say "plan: $changed change(s) to make; nothing changed. apply runs the checks."
+        return
     elif [ "$changed" = 0 ]; then
         say "nothing changed"
     else
         say "$changed change(s) made"
     fi
+    if [ "$failed" != 0 ]; then
+        say "$failed check(s) failed; the lander is not ready for its switch"
+        exit 1
+    fi
     say "The lander is prepared and switched off. After hgl-ai#2275, #2313 and #2154 land,"
-    say "the one switch for hgl-ai is, in /etc/hgl-ai/landing.toml (root):"
+    say "follow docs/install-profiles.md \"Exclusive switch\" in order: stop new asks,"
+    say "drain the operator's forge-land.sh, stop every runner, and with the switch still"
+    say "off pass, as the lander:"
+    say "  hgl-ai --config /etc/hgl-ai/landing.toml doctor --landing-released hgl-ai"
+    say "Only then set the one switch in /etc/hgl-ai/landing.toml (root):"
     say "  [github.gate.hgl-ai] lander_serves = true   (train and coordinator_lands false)"
-    say "with the same gate in the coordinator's and controller's configurations, then the"
-    say "exclusive switch of docs/install-profiles.md \"Lander service\"."
-    [ "$failed" = 0 ] || { say "$failed check(s) failed"; exit 1; }
+    say "with the same gate in the coordinator's and controller's configurations, and"
+    say "start the unit."
 }
 
 [ "$(/usr/bin/id -u)" = 0 ] || die 'run as root'
@@ -481,7 +601,6 @@ plan|apply)
     else
         die "$1 PROFILE"
     fi
-    protected "$deploy_installer" f
     step_profile "$source"
     step_policies
     step_lander
@@ -493,6 +612,9 @@ plan|apply)
 verify)
     [ "$#" = 1 ] || die 'verify takes no arguments'
     mode=verify
+    step=checks
+    check_paths
+    protected "$profile" f
     read_profile "$profile"
     lander_account
     step_checks
