@@ -11,13 +11,11 @@
   "body": {
     "way": "move",
     "item": {
-      "note": "note-0011-7c1e",
+      "id": "note-0011-7c1e",
       "at": 3
     },
-    "options": {
-      "seat": "seat-d"
-    },
     "reason": "seat-c is gone",
-    "thread": "q-0123abcd"
+    "thread": "q-0123abcd",
+    "value": "seat-d"
   }
 }

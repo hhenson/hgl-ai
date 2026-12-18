@@ -1,9 +1,10 @@
-# The bridge on the hub. It publishes evt.bridge.> and writes doc.bridge.>. Each work host's
-# bridge is to hold an identity of its own, bridge.<host>, so the hub proves which bridge
-# published; file.hub.v1 admits no such form yet (asked on #2419), so this is the unit's.
+# The bridge on the hub. It publishes evt.bridge.> and writes doc.bridge.>. It runs on every
+# work host, each with an identity of its own, bridge.<host> (per_host), so the hub proves
+# which host's bridge published a drain answer or a role event.
 # The senders of req.bridge.health and req.bridge.override are contracts/common/hub.toml's.
 unit = "bridge"
 identity = "bridge"
+per_host = true
 
 # Exceptions: it publishes evt.roles.> for the roles it runs, and it writes notes: its
 # roles' (`report`) and its own `moved`.

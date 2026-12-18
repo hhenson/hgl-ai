@@ -1,0 +1,28 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "hosts": [],
+    "notes": [
+      {
+        "note": "note-0014-7c1e",
+        "seq": 115950,
+        "kind": "build",
+        "sender": "builder.host-a",
+        "seat": "seat-a",
+        "revision": null,
+        "waits": "released",
+        "text": "the task was taken from seat-a (step dec-311)",
+        "task": {
+          "repo": "demo",
+          "issue": 12
+        },
+        "released": {
+          "barred": true
+        }
+      }
+    ]
+  }
+}

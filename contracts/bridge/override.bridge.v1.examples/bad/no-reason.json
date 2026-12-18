@@ -11,8 +11,8 @@
   "body": {
     "way": "deliver",
     "item": {
-      "note": "note-0013-7c1e",
-      "at": null
+      "id": "note-0013-7c1e",
+      "at": "none"
     }
   }
 }

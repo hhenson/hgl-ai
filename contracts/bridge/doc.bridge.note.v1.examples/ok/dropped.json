@@ -1,0 +1,23 @@
+{
+  "note": "note-0012-7c1e",
+  "seq": 115931,
+  "seat": "seat-c",
+  "decision": {
+    "action": "cannot_start",
+    "notice_id": "n-17"
+  },
+  "decided_at": "2026-12-18T16:41:00Z",
+  "end": {
+    "kind": "drop",
+    "request": "req-0030-7c1e",
+    "aside": "note-0012-7c1e",
+    "at": "20261218T164500Z"
+  },
+  "overrides": [
+    {
+      "request": "req-0030-7c1e",
+      "way": "drop",
+      "outcome": "done"
+    }
+  ]
+}

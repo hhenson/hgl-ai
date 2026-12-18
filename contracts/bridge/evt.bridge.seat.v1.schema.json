@@ -125,7 +125,7 @@
         "id": {
           "type": "integer",
           "minimum": 0,
-          "description": "The hold's id; absent where it could not be read."
+          "description": "v2 SeatHeld.id: the hold's id; absent only where the hold could not be read (held to be safe)."
         },
         "reason": {
           "type": "string"
@@ -138,14 +138,32 @@
         "rules": {
           "type": "integer",
           "minimum": 1,
-          "description": "Added (card): the revision of the rules document the hold acts on."
+          "description": "Added (card): the revision of the rules document the hold acts on. Required where the hold was read."
         }
       },
       "required": [
         "reason",
         "queued"
       ],
-      "description": "v2 SeatHeld."
+      "description": "v2 SeatHeld. Either the hold was read, and it names the hold and the rules revision; or, v2's exception, it could not be read: no id, and no revision need be given.",
+      "oneOf": [
+        {
+          "required": [
+            "id",
+            "rules"
+          ],
+          "description": "The hold was read."
+        },
+        {
+          "properties": {
+            "id": {
+              "maximum": -1,
+              "description": "Absent: an id is at least 0, so none passes here."
+            }
+          },
+          "description": "The hold could not be read (v2's `the dispatch hold could not be read: ...`)."
+        }
+      ]
     },
     "activity": {
       "type": "object",
@@ -199,7 +217,7 @@
       "required": [
         "held"
       ],
-      "description": "held names the hold and the rules revision."
+      "description": "held names the hold: its id and rules revision, or that it could not be read."
     },
     {
       "properties": {

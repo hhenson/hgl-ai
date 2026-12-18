@@ -3,12 +3,26 @@
   "repo": "demo",
   "issue": 12,
   "taken": {
-    "step": "dec-311",
-    "request": "req-0120-7c1e",
-    "barred": [
-      "req-0100-7c1e"
-    ]
+    "step": "dec-340",
+    "request": "req-0130-7c1e",
+    "at": "20261218T190000Z"
   },
+  "releases": [
+    {
+      "step": "dec-311",
+      "request": "req-0120-7c1e",
+      "at": "20261218T170000Z"
+    },
+    {
+      "step": "dec-340",
+      "request": "req-0130-7c1e",
+      "at": "20261218T190000Z"
+    }
+  ],
+  "barred": [
+    "req-0100-7c1e",
+    "req-0110-7c1e"
+  ],
   "ended": {
     "seq": 116001,
     "ended_at": "20261218T180000Z"

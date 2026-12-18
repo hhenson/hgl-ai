@@ -23,6 +23,14 @@
     "started_at": "20261218T163300Z",
     "phase": "failed",
     "ended_at": "20261218T163300Z",
-    "outcome": "failed"
+    "outcome": "failed",
+    "notes": [
+      {
+        "id": "note-0007-7c1e",
+        "seq": 115923,
+        "kind": "assign",
+        "from": "coordinator"
+      }
+    ]
   }
 }

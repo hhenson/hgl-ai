@@ -1,0 +1,20 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "send": {
+      "kind": "evt.roles.blocked",
+      "body": {
+        "text": "the hub refuses the drain answer"
+      },
+      "about": {
+        "repo": "demo",
+        "issue": 12
+      }
+    }
+  },
+  "reply": {
+    "ok": {
+      "id": "evt-0030-7c1e"
+    }
+  }
+}

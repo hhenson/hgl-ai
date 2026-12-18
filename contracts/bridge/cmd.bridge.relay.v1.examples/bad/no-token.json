@@ -5,6 +5,9 @@
     }
   },
   "reply": {
-    "ok": {}
+    "ok": {
+      "value": {},
+      "revision": 40
+    }
   }
 }

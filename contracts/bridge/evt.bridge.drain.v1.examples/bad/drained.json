@@ -9,7 +9,7 @@
   "body": {
     "host": "host-a",
     "hold": 4,
-    "boot": "b",
+    "boot": "20261218T091500Z",
     "outcome": "drained"
   }
 }

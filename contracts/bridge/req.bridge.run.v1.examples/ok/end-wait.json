@@ -14,7 +14,8 @@
       "task": {
         "repo": "demo",
         "issue": 12
-      }
+      },
+      "ask": "req-0100-7c1e"
     },
     "decision": {
       "action": "end"

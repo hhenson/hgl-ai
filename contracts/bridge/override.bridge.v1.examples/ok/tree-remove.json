@@ -11,11 +11,9 @@
   "body": {
     "way": "tree-remove",
     "item": {
-      "host": "host-a",
-      "seat": "seat-a",
-      "repo": "demo",
-      "issue": 12
+      "id": "host-a.seat-a.demo-12-debug-1",
+      "host": "host-a"
     },
-    "reason": "the landed note started no turn"
+    "reason": "the debugger's copy outlived its turn"
   }
 }

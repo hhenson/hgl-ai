@@ -40,6 +40,17 @@
         "issue": 12,
         "at": "20261218T163300Z",
         "preview": "Read the issue body."
+      },
+      {
+        "seq": 115925,
+        "delivery": 1,
+        "kind": "said",
+        "from": "owner",
+        "to": "seat-a",
+        "repo": "demo",
+        "issue": 12,
+        "at": "20261218T163300Z",
+        "preview": "Mind the docs."
       }
     ],
     "actions": [
@@ -50,6 +61,20 @@
         "exit": 0
       }
     ],
-    "files_changed": 14
+    "files_changed": 14,
+    "notes": [
+      {
+        "id": "note-0007-7c1e",
+        "seq": 115923,
+        "kind": "assign",
+        "from": "coordinator"
+      },
+      {
+        "id": "note-0008-7c1e",
+        "seq": 115925,
+        "kind": "said",
+        "from": "owner"
+      }
+    ]
   }
 }

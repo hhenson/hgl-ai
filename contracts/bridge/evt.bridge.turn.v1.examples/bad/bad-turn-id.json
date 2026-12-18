@@ -21,6 +21,14 @@
       "review": false
     },
     "started_at": "20261218T163300Z",
-    "phase": "started"
+    "phase": "started",
+    "notes": [
+      {
+        "id": "note-0007-7c1e",
+        "seq": 115923,
+        "kind": "assign",
+        "from": "coordinator"
+      }
+    ]
   }
 }

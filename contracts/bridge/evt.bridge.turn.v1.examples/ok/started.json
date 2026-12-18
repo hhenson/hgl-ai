@@ -32,6 +32,14 @@
       "seq": 115923,
       "kind": "assign",
       "from": "coordinator"
-    }
+    },
+    "notes": [
+      {
+        "id": "note-0007-7c1e",
+        "seq": 115923,
+        "kind": "assign",
+        "from": "coordinator"
+      }
+    ]
   }
 }

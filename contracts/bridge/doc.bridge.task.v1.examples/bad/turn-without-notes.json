@@ -1,0 +1,10 @@
+{
+  "seat": "seat-a",
+  "repo": "demo",
+  "issue": 12,
+  "turn": {
+    "id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "started_at": "20261218T163300Z",
+    "through": 115923
+  }
+}

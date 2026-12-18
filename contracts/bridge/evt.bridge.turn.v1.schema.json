@@ -347,7 +347,39 @@
         "kind",
         "from"
       ],
-      "description": "v2 EventNoteRef: the note the run handled."
+      "description": "v2 EventNoteRef: the note the run handled, by stream sequence. `notes` names every admitted note durably."
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The note's envelope id: its key in doc.bridge.note."
+          },
+          "seq": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "A stream sequence."
+          },
+          "kind": {
+            "type": "string",
+            "description": "v2 Kind of a note."
+          },
+          "from": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat."
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "description": "v2 EventNoteRef, with the note's envelope id added."
+      },
+      "description": "Added (card): every note the turn admitted, by envelope id, in the order admitted: each note of a coalesced turn, and for a restart failure each note that doc.bridge.task's turn lists. Reader check: at least one, and each one's doc.bridge.note.<id> has this turn as its end. The coordinator holds a note over only when a turn's ended or failed names it."
     },
     "override": {
       "type": "string",
@@ -475,9 +507,10 @@
     "id",
     "host",
     "seat",
-    "started_at"
+    "started_at",
+    "notes"
   ],
-  "description": "evt.bridge.turn: a turn started, ended or failed, with its note and its ending. From v2 TurnRecord (crates/proto/src/turns.rs) and the `failed` Event: ending, note, progress, retry (crates/proto/src/events.rs). Left out of TurnRecord: v (the envelope's). Added: phase and override (card); ending, note, progress and retry (v2 Event).",
+  "description": "evt.bridge.turn: a turn started, ended or failed, with its note and its ending. From v2 TurnRecord (crates/proto/src/turns.rs) and the `failed` Event: ending, note, progress, retry (crates/proto/src/events.rs). Left out of TurnRecord: v (the envelope's). Added: phase, notes and override (card); ending, note, progress and retry (v2 Event).",
   "oneOf": [
     {
       "properties": {

@@ -8,7 +8,8 @@
     "notes": [
       {
         "note": "note-0011-7c1e",
-        "seat": "seat-c"
+        "seat": "seat-c",
+        "waits": "away"
       }
     ]
   }

@@ -11,10 +11,8 @@
   "body": {
     "way": "deliver",
     "item": {
-      "note": "note-0013-7c1e",
-      "at": null,
-      "seat": "seat-a",
-      "seq": 115940
+      "id": "note-0013-7c1e",
+      "at": "none"
     },
     "reason": "the landed note must clear the tree under the hold"
   }

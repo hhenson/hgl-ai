@@ -11,7 +11,7 @@
   "body": {
     "way": "move",
     "item": {
-      "note": "note-0011-7c1e",
+      "id": "note-0011-7c1e",
       "at": 3
     },
     "reason": "gone"

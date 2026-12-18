@@ -1,0 +1,57 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "hosts": [
+      {
+        "host": "host-a",
+        "updated_at": "20261218T163300Z",
+        "memcap_gb": 32,
+        "work_root_free_gb": 100,
+        "bridge": {
+          "id": "instance",
+          "pid": 1,
+          "upgrading": false
+        },
+        "seats": [
+          {
+            "seat": "seat-a",
+            "role": "implementor",
+            "runtime": "codex",
+            "family": "gpt",
+            "model": "test-model",
+            "turn": {
+              "through": 3,
+              "started_at": "20261218T163300Z"
+            }
+          },
+          {
+            "seat": "seat-b",
+            "role": "reviewer",
+            "runtime": "claude",
+            "family": "claude",
+            "model": "opus",
+            "state": "stopped",
+            "held": {
+              "id": 4,
+              "reason": "restart host-a",
+              "queued": 0,
+              "rules": 81
+            }
+          }
+        ]
+      },
+      {
+        "host": "host-b",
+        "down_since": "20261218T163300Z",
+        "updated_at": "20261218T163300Z",
+        "seats": [],
+        "memcap_gb": 0,
+        "work_root_free_gb": 0
+      }
+    ],
+    "notes": []
+  }
+}

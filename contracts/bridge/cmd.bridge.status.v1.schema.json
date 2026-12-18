@@ -19,7 +19,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.bridge.status: `hgl-ai bridge status --json`. From v2 bridge_status (crates/hgl-ai/src/cmd/state.rs), which prints one HostRecord per line; here the hosts are one list, and the notes that wait (card) are added. It reads the hub, so it lists the seats of a bridge that is away.",
+  "description": "cmd.bridge.status: `hgl-ai bridge status --json`. From v2 bridge_status (crates/hgl-ai/src/cmd/state.rs), which prints one HostRecord per line; here the hosts are one list, and the notes that wait (card) are added, each with why it waits; a seat row has the seat's v3 state, as evt.bridge.seat. It reads the hub, so it lists the seats of a bridge that is away.",
   "oneOf": [
     {
       "properties": {
@@ -201,7 +201,7 @@
                             "id": {
                               "type": "integer",
                               "minimum": 0,
-                              "description": "The hold's id; absent where it could not be read."
+                              "description": "v2 SeatHeld.id: the hold's id; absent only where the hold could not be read (held to be safe)."
                             },
                             "reason": {
                               "type": "string"
@@ -214,14 +214,32 @@
                             "rules": {
                               "type": "integer",
                               "minimum": 1,
-                              "description": "Added (card): the revision of the rules document the hold acts on."
+                              "description": "Added (card): the revision of the rules document the hold acts on. Required where the hold was read."
                             }
                           },
                           "required": [
                             "reason",
                             "queued"
                           ],
-                          "description": "v2 SeatHeld."
+                          "description": "v2 SeatHeld. Either the hold was read, and it names the hold and the rules revision; or, v2's exception, it could not be read: no id, and no revision need be given.",
+                          "oneOf": [
+                            {
+                              "required": [
+                                "id",
+                                "rules"
+                              ],
+                              "description": "The hold was read."
+                            },
+                            {
+                              "properties": {
+                                "id": {
+                                  "maximum": -1,
+                                  "description": "Absent: an id is at least 0, so none passes here."
+                                }
+                              },
+                              "description": "The hold could not be read (v2's `the dispatch hold could not be read: ...`)."
+                            }
+                          ]
                         },
                         "activity": {
                           "type": "object",
@@ -241,6 +259,18 @@
                             "observed_since"
                           ],
                           "description": "v2 SeatActivity."
+                        },
+                        "state": {
+                          "enum": [
+                            "idle",
+                            "busy",
+                            "waiting",
+                            "stopped",
+                            "limited",
+                            "off",
+                            "held"
+                          ],
+                          "description": "Added (card). v2 reads it from turn, held and activity. limited: the seat's account is spent; when it resets is the account's fact (evt.bridge.account, UsageRecord resets_at), not this event's, so the event gives no time."
                         }
                       },
                       "required": [
@@ -248,9 +278,37 @@
                         "role",
                         "runtime",
                         "family",
-                        "model"
+                        "model",
+                        "state"
                       ],
-                      "description": "v2 SeatRecord."
+                      "description": "v2 SeatRecord, with the v3 seat state of evt.bridge.seat (Added (card): state, held.rules).",
+                      "oneOf": [
+                        {
+                          "properties": {
+                            "state": {
+                              "const": "held"
+                            }
+                          },
+                          "required": [
+                            "held"
+                          ],
+                          "description": "held names the hold: its id and rules revision, or that it could not be read."
+                        },
+                        {
+                          "properties": {
+                            "state": {
+                              "enum": [
+                                "idle",
+                                "busy",
+                                "waiting",
+                                "stopped",
+                                "limited",
+                                "off"
+                              ]
+                            }
+                          }
+                        }
+                      ]
                     }
                   },
                   "memcap_gb": {
@@ -365,17 +423,113 @@
                     "description": "Its document's revision; null where it has none."
                   },
                   "waits": {
+                    "enum": [
+                      "busy",
+                      "held",
+                      "limited",
+                      "stopped",
+                      "off",
+                      "wait",
+                      "released",
+                      "away"
+                    ],
+                    "description": "Why it starts no turn: the seat runs a turn, is held, is limited, is stopped under a restart hold, is off; the seat waits on an ask of the task (`ask`); the task was taken from the seat (`released`); the seat's bridge is away."
+                  },
+                  "text": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Why it starts no turn: held, limited, a wait, a release."
+                    "description": "The reason, for a person."
+                  },
+                  "task": {
+                    "type": "object",
+                    "properties": {
+                      "repo": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                        "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+                      },
+                      "issue": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    },
+                    "required": [
+                      "repo",
+                      "issue"
+                    ],
+                    "description": "v2 TaskKey: the note's task, where it has one."
+                  },
+                  "ask": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                    "description": "wait: the ask the seat waits on (doc.bridge.task asks[].id)."
+                  },
+                  "released": {
+                    "type": "object",
+                    "properties": {
+                      "step": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                        "description": "The coordinator's step that took the task from the seat."
+                      },
+                      "barred": {
+                        "type": "boolean",
+                        "description": "The note answers an ask that the release bars: it never starts a turn at this seat."
+                      }
+                    },
+                    "required": [
+                      "step"
+                    ],
+                    "description": "released: the release in force (doc.bridge.task taken). The operator moves the note to the seat that has the task, or drops it."
                   }
                 },
                 "required": [
                   "note",
                   "seat",
-                  "revision"
+                  "revision",
+                  "waits"
                 ],
-                "description": "Added (card): a note that waits."
+                "description": "Added (card): a note that waits, with why.",
+                "oneOf": [
+                  {
+                    "properties": {
+                      "waits": {
+                        "const": "released"
+                      }
+                    },
+                    "required": [
+                      "task",
+                      "released"
+                    ],
+                    "description": "released names the task and the step."
+                  },
+                  {
+                    "properties": {
+                      "waits": {
+                        "const": "wait"
+                      }
+                    },
+                    "required": [
+                      "task",
+                      "ask"
+                    ],
+                    "description": "wait names the task and the ask."
+                  },
+                  {
+                    "properties": {
+                      "waits": {
+                        "enum": [
+                          "busy",
+                          "held",
+                          "limited",
+                          "stopped",
+                          "off",
+                          "away"
+                        ]
+                      }
+                    }
+                  }
+                ]
               }
             }
           },

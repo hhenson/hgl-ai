@@ -259,7 +259,7 @@
       "type": "object",
       "properties": {
         "ok": {
-          "description": "draft: Sent. resolve_thread: v2 review_thread Outcome. review_recipe: {repo, revision}. pr_review: an integer. send: reply.v1 for a request, or {id} for an event or a note. read: {value, revision}."
+          "description": "The command's result: see the branches."
         },
         "error": {
           "type": "string",
@@ -285,5 +285,497 @@
     "request",
     "reply"
   ],
-  "description": "cmd.bridge.relay: how a command that an agent types reaches the hub through its role and its bridge, one shape for every unit. From v2's per-turn note endpoint (crates/bridge/src/note_send.rs): loopback TCP at HGL_AI_NOTE_ENDPOINT, one JSON request line and one reply line. v2's four commands stay; `send` and `read` are added. The bridge checks that the seat's role may send the kind, and stamps the envelope."
+  "description": "cmd.bridge.relay: how a command that an agent types reaches the hub through its role and its bridge, one shape for every unit. From v2's per-turn note endpoint (crates/bridge/src/note_send.rs): loopback TCP at HGL_AI_NOTE_ENDPOINT, one JSON request line and one reply line. v2's four commands stay; `send` and `read` are added. The bridge checks that the seat's role may send the kind, and stamps the envelope. Each command's `ok` is its own (the branches); `error` is the bridge's refusal, as v2's `refusal` line. A request's refusal by its unit is a reply.v1 `refused` in `ok`.",
+  "oneOf": [
+    {
+      "properties": {
+        "request": {
+          "required": [
+            "draft"
+          ]
+        },
+        "reply": {
+          "properties": {
+            "ok": {
+              "type": "object",
+              "properties": {
+                "seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "v2 Sent.seq: the note's stream sequence."
+                },
+                "duplicate": {
+                  "type": "boolean",
+                  "description": "v2 Sent.duplicate: the hub had the note already."
+                },
+                "note": {
+                  "type": "object",
+                  "properties": {
+                    "env": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "description": "The message's id (v2 `Event::check`). A handler keys its work by it, and an id never names a second message.",
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+                        },
+                        "kind": {
+                          "description": "The hub name without its version: `evt.builder.built`, `req.rules.set`, `reply.rules.set`, `note.assign`.",
+                          "type": "string",
+                          "pattern": "^note\\.[a-z][a-z0-9_-]*$"
+                        },
+                        "v": {
+                          "description": "The major version of the body's contract.",
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "time": {
+                          "description": "UTC, `YYYYMMDDTHHMMSSZ` (v2 `check_stamp`), by the sender's clock. It is for a person to read and orders nothing: order is the hub's.",
+                          "type": "string",
+                          "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+                        },
+                        "sender": {
+                          "description": "The hub identity that published (v2 `check_publisher`). The hub checks it.",
+                          "type": "string",
+                          "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+                        },
+                        "about": {
+                          "description": "What the message is about.",
+                          "type": "object",
+                          "properties": {
+                            "repo": {
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+                            },
+                            "issue": {
+                              "description": "The issue.",
+                              "type": "integer",
+                              "minimum": 1
+                            },
+                            "pr": {
+                              "description": "The pull request.",
+                              "type": "integer",
+                              "minimum": 1
+                            },
+                            "head": {
+                              "description": "The head commit.",
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{40}$"
+                            },
+                            "note": {
+                              "description": "A `moved` note: the id of the note that it names.",
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+                            },
+                            "ask": {
+                              "description": "A note: the id of the ask that it answers (a build, a test run, a debug, tests, a question).",
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+                            },
+                            "step": {
+                              "description": "A note: the id of the coordinator's decision that it carries out.",
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+                            }
+                          }
+                        },
+                        "to": {
+                          "description": "A note: the seat it is for.",
+                          "type": "string",
+                          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+                        },
+                        "seat": {
+                          "description": "A role's message: the seat it is from. The bridge stamps it.",
+                          "type": "string",
+                          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+                        },
+                        "role": {
+                          "description": "A role's message: the role of that seat. The bridge stamps it.",
+                          "type": "string",
+                          "pattern": "^[a-z][a-z-]{0,31}$"
+                        },
+                        "until": {
+                          "description": "A request: the time until which its sender waits for the reply. A unit that takes the request later, before its first write for it, refuses it as late.",
+                          "type": "string",
+                          "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+                        },
+                        "reply": {
+                          "description": "A request: the subject that its reply returns on. hgl-ai#2384 settles its form.",
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 256
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "kind",
+                        "v",
+                        "time",
+                        "sender",
+                        "to",
+                        "seat",
+                        "role"
+                      ],
+                      "description": "envelope.v1 (contracts/common), whole, as the bridge stamped it: the note's event id, its kind (`note.<kind>`), the sender, the seat it is for, and the seat and role it is from. Inlined until #2419 lands; then a `$ref`."
+                    },
+                    "body": {
+                      "type": "object",
+                      "description": "The note's body, by its kind's contract (note.<kind>.v1); the draft's `body` is its `text`."
+                    }
+                  },
+                  "required": [
+                    "env",
+                    "body"
+                  ],
+                  "description": "v2 Sent.note: the note as sent, a whole message."
+                },
+                "main": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$",
+                  "description": "v2 Sent.main: `main` at send for a Ready, or the reviewed main for a receipt."
+                },
+                "family": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9-]{0,22}$",
+                  "description": "v2 Sent.family: the turn binding's model family."
+                },
+                "model": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "description": "v2 Sent.model."
+                },
+                "runtime": {
+                  "enum": [
+                    "claude",
+                    "codex",
+                    "agy",
+                    "kimi"
+                  ],
+                  "description": "v2 Sent.runtime."
+                }
+              },
+              "required": [
+                "seq",
+                "duplicate",
+                "note",
+                "family",
+                "model",
+                "runtime"
+              ],
+              "description": "v2 Sent (crates/bridge/src/note_send.rs): the stamped note and the turn binding that `hgl-ai note send` prints (`stamped`, `comment_head`)."
+            }
+          }
+        }
+      },
+      "description": "draft: v2 Sent."
+    },
+    {
+      "properties": {
+        "request": {
+          "required": [
+            "resolve_thread"
+          ]
+        },
+        "reply": {
+          "properties": {
+            "ok": {
+              "type": "object",
+              "properties": {
+                "outcome": {
+                  "enum": [
+                    "resolved",
+                    "already_resolved",
+                    "forbidden",
+                    "not_found",
+                    "stale_head",
+                    "head_moved_after_write",
+                    "finding_changed",
+                    "indeterminate"
+                  ]
+                },
+                "head": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$",
+                  "description": "A full commit."
+                },
+                "operation": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "during": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "reply_acknowledged": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "outcome"
+              ],
+              "description": "v2 review_thread Outcome (crates/proto/src/review_thread.rs), tagged by `outcome`.",
+              "oneOf": [
+                {
+                  "properties": {
+                    "outcome": {
+                      "enum": [
+                        "resolved",
+                        "already_resolved",
+                        "forbidden",
+                        "not_found"
+                      ]
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "outcome": {
+                      "const": "stale_head"
+                    }
+                  },
+                  "required": [
+                    "head"
+                  ]
+                },
+                {
+                  "properties": {
+                    "outcome": {
+                      "const": "head_moved_after_write"
+                    }
+                  },
+                  "required": [
+                    "operation",
+                    "head"
+                  ]
+                },
+                {
+                  "properties": {
+                    "outcome": {
+                      "const": "finding_changed"
+                    }
+                  },
+                  "required": [
+                    "during",
+                    "reply_acknowledged"
+                  ]
+                },
+                {
+                  "properties": {
+                    "outcome": {
+                      "const": "indeterminate"
+                    }
+                  },
+                  "required": [
+                    "reply_acknowledged"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      },
+      "description": "resolve_thread: v2 Outcome."
+    },
+    {
+      "properties": {
+        "request": {
+          "required": [
+            "review_recipe"
+          ]
+        },
+        "reply": {
+          "properties": {
+            "ok": {
+              "type": "object",
+              "properties": {
+                "repo": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                  "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+                },
+                "revision": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "repo",
+                "revision"
+              ],
+              "description": "v2 ImportedRecipe (crates/proto/src/build.rs)."
+            }
+          }
+        }
+      },
+      "description": "review_recipe: v2 ImportedRecipe."
+    },
+    {
+      "properties": {
+        "request": {
+          "required": [
+            "pr_review"
+          ]
+        },
+        "reply": {
+          "properties": {
+            "ok": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "v2: the staged review recipe's revision; 0 is no answer (indeterminate_review)."
+            }
+          }
+        }
+      },
+      "description": "pr_review: the revision."
+    },
+    {
+      "properties": {
+        "request": {
+          "required": [
+            "send"
+          ],
+          "properties": {
+            "send": {
+              "properties": {
+                "kind": {
+                  "pattern": "^req\\."
+                }
+              }
+            }
+          }
+        },
+        "reply": {
+          "properties": {
+            "ok": {
+              "description": "reply.v1 (contracts/common), whole: the unit's reply to the request, which the bridge waits for and hands back. `id` is the request's envelope id, which the bridge stamped. Inlined until #2419 lands; then a `$ref`.",
+              "type": "object",
+              "required": [
+                "id",
+                "state"
+              ],
+              "properties": {
+                "id": {
+                  "description": "The request's id: its envelope `id`.",
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,160}$"
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "accepted",
+                    "done",
+                    "refused"
+                  ]
+                },
+                "reason": {
+                  "description": "Why it was refused: for a person, and for the asker to act on.",
+                  "type": "string",
+                  "minLength": 1
+                },
+                "value": {
+                  "description": "The value asked for, as the request's contract says: for req.builder.run, accepted with `{\"id\": \"<build id>\"}`."
+                },
+                "repeated": {
+                  "description": "The request was asked again under the same id: this answers what was done the first time.",
+                  "type": "boolean"
+                }
+              },
+              "oneOf": [
+                {
+                  "properties": {
+                    "state": {
+                      "enum": [
+                        "accepted",
+                        "done"
+                      ]
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "refused"
+                    }
+                  },
+                  "required": [
+                    "reason"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      },
+      "description": "send of a request: the unit's reply.v1."
+    },
+    {
+      "properties": {
+        "request": {
+          "required": [
+            "send"
+          ],
+          "properties": {
+            "send": {
+              "properties": {
+                "kind": {
+                  "pattern": "^(evt|note)\\."
+                }
+              }
+            }
+          }
+        },
+        "reply": {
+          "properties": {
+            "ok": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                  "description": "The envelope id the bridge stamped."
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "description": "The event or note was published under this id."
+            }
+          }
+        }
+      },
+      "description": "send of an event or a note: its id."
+    },
+    {
+      "properties": {
+        "request": {
+          "required": [
+            "read"
+          ]
+        },
+        "reply": {
+          "properties": {
+            "ok": {
+              "type": "object",
+              "properties": {
+                "value": {
+                  "description": "The document."
+                },
+                "revision": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "A document's revision on the hub."
+                }
+              },
+              "required": [
+                "value",
+                "revision"
+              ]
+            }
+          }
+        }
+      },
+      "description": "read: the document and its revision."
+    }
+  ]
 }

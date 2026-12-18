@@ -6,7 +6,10 @@
     "id": "20261218T163300Z-host-a-seat-a-4242-7",
     "started_at": "20261218T163300Z",
     "ended_at": "20261218T171000Z",
-    "outcome": "clean"
+    "outcome": "clean",
+    "notes": [
+      "note-0007-7c1e"
+    ]
   },
   "asks": [
     {

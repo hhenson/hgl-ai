@@ -18,8 +18,8 @@
     },
     "boot": {
       "type": "string",
-      "minLength": 1,
-      "description": "Added (card): the boot the answer protects."
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "Added (card): the boot the answer protects: when the host last started, UTC, in the envelope's `time` shape, as up.v1 `boot` has it. Deploy compares it with the host's boot and later `up` records."
     },
     "outcome": {
       "enum": [

@@ -25,6 +25,21 @@
             "turn": {
               "through": 3,
               "started_at": "20261218T163300Z"
+            },
+            "state": "busy"
+          },
+          {
+            "seat": "seat-b",
+            "role": "reviewer",
+            "runtime": "claude",
+            "family": "claude",
+            "model": "opus",
+            "state": "stopped",
+            "held": {
+              "id": 4,
+              "reason": "restart host-a",
+              "queued": 0,
+              "rules": 81
             }
           }
         ]
@@ -46,7 +61,26 @@
         "sender": "bridge.host-b",
         "seat": "seat-c",
         "revision": null,
-        "waits": "the seat's bridge is away"
+        "waits": "away",
+        "text": "the seat's bridge is away"
+      },
+      {
+        "note": "note-0014-7c1e",
+        "seq": 115950,
+        "kind": "build",
+        "sender": "builder.host-a",
+        "seat": "seat-a",
+        "revision": null,
+        "waits": "released",
+        "text": "the task was taken from seat-a (step dec-311)",
+        "task": {
+          "repo": "demo",
+          "issue": 12
+        },
+        "released": {
+          "step": "dec-311",
+          "barred": true
+        }
       }
     ]
   }

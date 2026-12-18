@@ -1,0 +1,66 @@
+{
+  "env": {
+    "id": "evt-0020-7c1e",
+    "kind": "evt.bridge.turn",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    }
+  },
+  "body": {
+    "id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "host": "host-a",
+    "seat": "seat-a",
+    "role": "implementor",
+    "runtime": "claude",
+    "family": "claude",
+    "model": "opus",
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12,
+      "review": false
+    },
+    "started_at": "20261218T163300Z",
+    "phase": "ended",
+    "ended_at": "20261218T171000Z",
+    "duration_ms": 2220000,
+    "outcome": "clean",
+    "trigger": [
+      {
+        "seq": 115923,
+        "delivery": 1,
+        "kind": "assign",
+        "from": "coordinator",
+        "to": "seat-a",
+        "repo": "demo",
+        "issue": 12,
+        "at": "20261218T163300Z",
+        "preview": "Read the issue body."
+      },
+      {
+        "seq": 115925,
+        "delivery": 1,
+        "kind": "said",
+        "from": "owner",
+        "to": "seat-a",
+        "repo": "demo",
+        "issue": 12,
+        "at": "20261218T163300Z",
+        "preview": "Mind the docs."
+      }
+    ],
+    "actions": [
+      {
+        "kind": "command",
+        "at": "20261218T163300Z",
+        "argv": "hgl-ai build run",
+        "exit": 0
+      }
+    ],
+    "files_changed": 14
+  }
+}
