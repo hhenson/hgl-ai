@@ -1,10 +1,10 @@
 # 8. The rehearsal, v3's hub and the switch
 
 Status: the designer's design, 2026-12-18 (hgl-ai#2413), with the architect's read of it
-(hgl-ai#2417, reviews 10819 and 10843) and the answers to the reviewer's (reviews 10827
-and 10847). It rests on three decisions of the owner of the same day: v3 is built as a
-stack beside v2, it is built as fast as the fleet can, and its code is moved from v2 and
-not written again (hgl-ai#2379). Four choices on this page were the owner's.
+(hgl-ai#2417, reviews 10819, 10843 and 10861) and the answers to the reviewer's (reviews
+10827, 10847 and 10860). It rests on three decisions of the owner of the same day: v3 is
+built as a stack beside v2, it is built as fast as the fleet can, and its code is moved
+from v2 and not written again (hgl-ai#2379). Four choices on this page were the owner's.
 The owner decided them on 2026-12-18 (hgl-ai#2413, comment 85220), and they are
 [at the end](#the-owners-decisions).
 
@@ -324,21 +324,24 @@ Three facts shape it.
 - v3 is installed on every host, stopped, and its hub runs.
 - **Every repository that the fleet serves has v3's two recipe files.** v2 keeps one recipe
   for each repository, with build and test steps together. The one in force is the
-  revision on v2's hub (`hgl-ai build recipe export`). A file under `recipes/` of hgl-ai
-  can be a draft or be missing: v2's example lists ten repositories, and `recipes/` has
-  six files. v3's builder reads `recipe.toml` and its tester `tests.toml`, from the
-  repository itself. To v3 a repository with no `units/` directory is one unit, and the
-  two files are at its root. A converter makes them from the revision in force. For a
-  repository that has no recipe on v2's hub they are written by hand. The task lists
-  every served repository with the revision that its files came from. They are landed in
-  each repository through v2, which ignores them.
+  revision on v2's hub. `hgl-ai --json build recipe show REPO` gives its number and its
+  text from one read (`crates/hgl-ai/src/cmd/build.rs`). `hgl-ai build recipe export`
+  gives the text alone, and a number that is read apart can be a later revision's. A file
+  under `recipes/` of hgl-ai can be a draft or be missing: v2's example lists ten
+  repositories, and `recipes/` has six files. v3's builder reads `recipe.toml` and its
+  tester `tests.toml`, from the repository itself. To v3 a repository with no `units/`
+  directory is one unit, and the two files are at its root. A converter makes them from
+  the text of that read. For a repository that has no recipe on v2's hub they are written
+  by hand. The task lists every served repository with the number of the revision that
+  its files came from. They are landed in each repository through v2, which ignores them.
 - **The list is compared with v2's hub when a repository leaves v2.** v2 lands for days
   after the files are made, and its lander activates a recipe that a landing changed. A
   step that v2 gained since would be a test that v3 does not run. So at the pilot's step
   2 for the pilot repository, and before the switch's step 1 for every other, each
-  revision in force is read again (`hgl-ai build recipe export`) and compared with the
-  list. Where one has moved, the repository's files are converted again and landed, and
-  the move does not start before that. From the comparison on, a pull request that
+  revision in force is read again by the same command, and its number is compared with
+  the list's. Where one has moved, the repository's files are converted again from the
+  text of that same read and landed, and the move does not start before that. From the
+  comparison on, a pull request that
   changes that repository's recipe in v2 gets the label `hold`, and it waits for v3. v2's
   land check refuses that label in every repository, whatever its settings
   (`BLOCK_LABELS`, `crates/gh/src/land/check.rs`). The label is made first in a
@@ -423,7 +426,7 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
   `evt.lander.landed`, marked as another lander's on a followed repository, as it records
   a merge by the owner's own hand ([page 4](4-workflows.md), workflow 5). No contract of
   v3 names v2. In a followed repository the forge adaptor writes no event's record: no
-  landing, no build result and no verdict. What it writes there is text that the other
+  landing, no build result and no verdict. What it would write there is text that the other
   fleet reads, and that fleet has closed the issue and removed the branch. One write
   stays: a `req.forge.write` that opens an issue, which is how a fault that v3 finds in
   one of its own units reaches the fleet that serves the repository. From the lander's
@@ -461,8 +464,12 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
      serves unless it is forced, it prints ten notes unless it is told a number, it
      counts a note that it cannot read and does not print it, and it gives up after a
      second (`crates/hgl-ai/src/cmd/note.rs`, `crates/bus/src/lib.rs`). The script reads
-     as `note peek` does (`Bus::peek`, `crates/bus/src/notes.rs`). It adds the fixed end,
-     by the stream's sequence, and it names each note that it could not read.
+     as `note peek` does (`Bus::peek`, `crates/bus/src/notes.rs`), and it links no crate
+     of v2's: it is the install unit's, and code is moved and never linked (hgl-ai#2379).
+     It reads v2's hub by the hub's own protocol, with a credential of v2's, and it
+     writes nothing. Its task lists what it knows of v2: the streams, and the fields of a
+     note and of an owner event. That part goes when v2 does. The script adds the fixed
+     end, by the stream's sequence, and it names each note that it could not read.
    - Every tree of the two scopes has its tip on the forge (the check of the switch's
      step 3).
    - v2 has let go of the repository's landings, by v2's own hand-over of a landing
@@ -540,6 +547,27 @@ pilot is live on v3 by then, so each step covers both stacks.
    task is marked where its trees record more than one family, or a family other than its
    seat's. Its families go in a comment on its issue, and it is listed on the switch's
    issue as an exception.
+
+   **A task with a tree of its own that is an exception has no head that was read back.**
+   It is listed with none, and it goes to no seat: step 7 gives no step for it. v3 would
+   give it out by rule all the same, since to its coordinator a task that v2 claimed is a
+   ready one (the table below). A label is no lock there, since a role can write one. So
+   the script makes the task's issue wait on the switch's issue, in the form in which a
+   change waits on the one before it ([page 5](5-build-and-change.md)), with a comment
+   that names the tree, and reads the issue back. v3's coordinator then has the task as
+   `blocked`, whatever its labels, on an issue that no landing closes. A marked task
+   whose branch has no commit beyond `main` is kept the same way, since no pull request
+   can be opened for its thread (step 7).
+
+   The task stays so until the tree's work is pushed and read back, or the operator gives
+   the tree up by name on the task's issue, as [When v2 goes](#when-v2-goes) has it. Then
+   the operator gives the task's step, with the head that the forge has, and for a marked
+   task only after its pull request and its thread (step 7). The step goes first, though
+   the order stands against it, and the operator clears the `blocked` state after it
+   (`unblock TASK`; [page 3](3-contracts.md), coordinator, "Way out"). Cleared first, the
+   state would leave the rule free to give the task out before the step. Where a tree is
+   given up and the forge has no branch of the task, there is nothing to carry: the
+   operator clears the state, and the rule gives the task out.
 4. **The owner's words are read now,** after the last turn has ended and not before the
    hold: a turn that still ran could ask a question. A question is on v2's list only when
    v2's console has folded its event into the thread's record: `hgl-ai ask` returns when
@@ -587,24 +615,54 @@ pilot is live on v3 by then, so each step covers both stacks.
      the threads are there.
    - A carried task goes back to the seat that had it in v2, so that the family which
      wrote a change under v2 does not review it in v3. The coordinator is given one
-     `step TASK assign` for each task of step 3's list, with that seat and that head. A
-     hold stops the start of a turn and not a decision, so each note waits at its bridge
-     until the seat is released. By rule the coordinator gives a held seat no new task.
-     So each step is the task's first decision in v3: it replaces none, and no release or
-     drop comes first. Where the seat is not in v3's rules document, the operator names a
-     seat of the same family. v3 has no turn of v2's, so for a marked task its
-     coordinator knows one family only, and by rule it can ask a seat of another of the
-     task's families for the review. v3's lander would count that receipt. Two things
-     stand against it. The task's pull request has a blocking thread that names the
-     families, and the lander lands nothing under a blocking thread
-     ([page 3](3-contracts.md), lander). The script opens the thread in this step where
-     the pull request exists, and the operator opens it with a pull request that comes
-     later. And the operator gives the review of each head by `step TASK review`, to a
-     seat outside all of the families, once the note of the coordinator's own choice is
-     over or dropped. It resolves the thread when that seat's receipt is in. This part is
-     by hand. The architect accepts that for a few tasks: one task had two families on
-     2026-12-18. The count is made by this page's mark at the pilot's end, and more than
-     a few go back to the architect before the switch (hgl-ai#2420, comment 85606).
+     `step TASK assign` for each task of step 3's list that has a head, with that seat
+     and that head. Two kinds get none here: a task that is listed with no head (step 3),
+     and a marked task, whose step is the next point's. A hold stops the start of a turn
+     and not a decision, so each note waits at its bridge until the seat is released. By
+     rule the coordinator gives a held seat no new task. So each step is the task's first
+     decision in v3: it replaces none, and no release or drop comes first. Where the seat
+     is not in v3's rules document, the operator names a seat of the same family.
+   - **A marked task gets its step only under a block.** v3 has no turn of v2's, so for a
+     marked task its coordinator knows one family only, and by rule it can ask a seat of
+     another of the task's families for the review. v3's lander would count that receipt.
+     So the task's pull request has a blocking thread that names the families, and the
+     lander lands nothing under a blocking thread ([page 3](3-contracts.md), lander). The
+     script opens the thread first and gives the task's step after it, so no pull request
+     of a marked task is ever without the thread. A marked task with no pull request gets
+     one first, opened from the branch that step 3 read back. Where that branch has no
+     commit beyond `main`, none can be opened, and step 3 has kept the task from every
+     seat. The operator settles it by hand, as it does a marked task that had no head. It
+     gives the step when the task's work is on its branch and the pull request and its
+     thread are there. Or it takes the mark off, where every tree of the task passed step
+     3's check and no commit of the task is on the forge: then no family wrote a change
+     under v2, and the task is released as step 3 has it.
+
+     No receipt resolves the thread. It stays through a receipt with findings, a sendback
+     and each new head. The operator gives the review of each head by `step TASK review`,
+     to a seat outside all of the families, once the note of the coordinator's own choice
+     is over or dropped.
+
+     The thread is taken off only for a head that cannot move, in this order. The
+     operator holds the seat that has the task and waits until no turn of the task runs:
+     a branch moves only by a turn of its task, and a hold stops the start of one. A seat
+     that the task was taken from with `--over` can still push until its bridge answers
+     ([page 3](3-contracts.md), coordinator), and while there is such a seat the thread
+     stays. The operator reads the receipts at the head that the pull request stands at.
+     Those of seats outside all of the families must be, alone, the review that the
+     landing settings ask for the task's tier, each of them clean. Then the operator
+     resolves the thread, and the lander lands that head by its rules: the coordinator's
+     ask for it waits in the lander's queue for evidence (`hgl-ai land pending`). Where
+     the queue has no ask for that head, the operator asks the landing, at the owner's
+     word ([page 3](3-contracts.md), "Who may ask what"), and it goes through the same
+     gate. Where the head has not landed, because the lander refused it or the operator
+     will not wait, the operator opens the thread again. It clears the hold after that,
+     and not before. So a head that the outside seats have not approved is never without
+     the thread.
+
+     This part is by hand. The architect accepts that for a few tasks: one task had two
+     families on 2026-12-18. The count is made by this page's mark at the pilot's end,
+     and more than a few go back to the architect before the switch (hgl-ai#2420, comment
+     85606).
    - Deploy's picture must show every host at the one set.
 8. **Release.** The hold of step 7 is on seats, so the release is by seat. The operator
    clears it first for the controller, triage and architect seats, and for one
@@ -621,7 +679,7 @@ What v3 does not have after step 7, and what is done about each:
 | Only v2's hub held it | After the switch |
 | --- | --- |
 | A note that was not delivered | The coordinator decides again from the forge. An answer of the owner among them is on its task's issue (step 4), where the seat that takes the task up reads it. |
-| A Ready, a receipt, a sign-off, a build result or a verdict | v3 reads none of them from the forge. A pull request is not a role's Ready, and a review there is not a receipt ([page 4](4-workflows.md), workflow 3). So each open task starts in v3 at its `assign`, whatever it had in v2: to the coordinator a task that v2 claimed and that v3 has no decision for is a ready one. A task that had a tree of its own in v2 is not left to that rule: step 7 gives it back to its seat. The role makes the tree from the pushed branch. The agent finds the work as it stands, with v2's findings on the pull request, and says when it is done. Then come the `ready` build, Ready, a full review, the architect's sign-off where the owner's bar asks for it, and the gate. For a change in flight that is one more turn, build, round of review and gate. So step 1 lets the changes that are Ready land first. |
+| A Ready, a receipt, a sign-off, a build result or a verdict | v3 reads none of them from the forge. A pull request is not a role's Ready, and a review there is not a receipt ([page 4](4-workflows.md), workflow 3). So each open task starts in v3 at its `assign`, whatever it had in v2: to the coordinator a task that v2 claimed and that v3 has no decision for is a ready one. A task that had a tree of its own in v2 is not left to that rule: step 7 gives it back to its seat, and one whose tip is not on the forge goes to no seat until it is (step 3). The role makes the tree from the pushed branch. The agent finds the work as it stands, with v2's findings on the pull request, and says when it is done. Then come the `ready` build, Ready, a full review, the architect's sign-off where the owner's bar asks for it, and the gate. For a change in flight that is one more turn, build, round of review and gate. So step 1 lets the changes that are Ready land first. |
 | An open question to the owner | Read after the last turn, with v2's faces stopped (step 4), and opened in v3 before a seat is released (step 7), so v3's lander finds it on its own hub. Before the release nothing can land: v3 has no evidence for any change. |
 | What each account has left | The seat adaptors read the vendors again. |
 | A task's tree | v3 makes its own from the pushed branch, which step 3 read back. Work that step 3 pushed to a ref of its own is named on the task's issue. v2's tree stays on disk until v2 is removed. |
@@ -632,11 +690,33 @@ The same steps the other way. v3 stops intake and holds, every tip is read back 
 forge, and the owner's open questions are read after the last turn with v3's faces
 stopped. The owner unit makes a thread from a role's question, and the forge adaptor
 writes an answer on its issue. Either can be behind, and either can have set a message
-aside ([page 3](3-contracts.md)). So the questions are read only when neither has
-anything set aside (`hgl-ai status` lists that) and both have read to the end of what
-they consume. No agreed page gives a unit's place there, so the script reads it from v3's
-hub, as it reads the console's from v2's. Then an answer that v3 gave needs no list: it
-is on its issue. Then v3's services stop.
+aside ([page 3](3-contracts.md)). So the questions are read only when two things hold,
+checked in this order.
+
+1. **Both have read to the end of what they consume.** A unit's place is in its health
+   reply: for each stream that it consumes, the place that it has read to. The kit's card
+   gains that line (hgl-ai#2420, comment 85716). The script asks each of the two for its
+   health and reads the place there. Until the kit has the line, it reads the place from
+   v3's hub.
+2. **No question and no answer is set aside.** `hgl-ai status` does not show that here.
+   It lists what state has folded from the `skip` and `unskip` records, and state is a
+   third unit, which can be behind as well: a last question that was set aside would be
+   on no list. The two records are the fact ([page 3](3-contracts.md)). So the script
+   reads the override records of both units (`evt.<unit>.override`) from the hub, to the
+   last one that the hub has when both units are at their ends. A message is aside where
+   a `skip` of it was done and no later `unskip` of it was. At the owner unit every such
+   message is a role's question. At the forge adaptor only an answer counts here: another
+   record that it has aside is still owed, is listed on the switch's issue, and does not
+   hold the return. Between that read and the stop the operator asks neither unit for an
+   override. Where a question or an answer is aside, it is given again (`unskip`) once
+   what stopped it is mended, and both checks are made again from the first. Where that
+   cannot be done in time, a question is read where the kit keeps it whole
+   (`doc.<unit>.aside.<id>`) and goes on the list by hand. An answer is on its thread
+   (`doc.owner.thread.<id>`), and the script writes it on its issue once v3's services
+   have stopped.
+
+Then the questions are read. An answer that v3 gave needs no list: it is on its issue.
+Then v3's services stop.
 
 v2's hub is then as it was at its stop, and that is not yet what must run. Its list lacks
 the pilot repository. Its holds cover the pilot's host and every seat. And it has kept
@@ -649,6 +729,8 @@ a hold is cleared, in this order:
   pilot's step 2 for the pilot repository, and before the switch's step 2 for the others.
   v2's programs that land are started with its other services. The shared command name
   and the skills go back to v2.
+  The wait that the switch's step 3 put on a task's issue is taken off: its tree is v2's,
+  and the work is there.
 - **The recipes are activated.** v2 builds by the revision on its hub, and v2's lander
   activates a changed recipe when it lands it (`docs/build.md`). Nothing did so while v2
   was stopped. So each merge since the stop that changed a recipe file of v2's is
@@ -671,25 +753,55 @@ a hold is cleared, in this order:
   kept under a hold is read from its help and not from a run. The pilot's step 3 runs it,
   for an empty seat and for a note given back with a delay.
 - **The owner's questions are carried,** after that, so that an answer given now waits
-  for its seat and is not taken off. Each question that is open in v3 on a change that is
-  pushed is asked again in v2 before a hold is cleared, so the owner finds it in v2's
-  console. One that v2 still shows open and that v3 answered is answered in v2 with the
-  same words. Asking does not hold the change. v2's land check reads the questions of
-  v2's hub only for a repository whose settings set the owner's bar (`owner_bar`;
-  `read_question`, `crates/gh/src/land/check.rs`), and v2's example sets it for two. What
-  the check refuses in every repository, whatever its settings, is a pull request that
-  has the label `hold` (`BLOCK_LABELS`, `holds_status`, the same file). `needs-owner` is
-  refused only where the repository's settings name it. The coordinator's landing leaves
-  such a pull request alone too, by default (`auto_land_block_labels`,
+  for its seat and is not taken off. Each question that is open in v3 is asked again in
+  v2 before a hold is cleared, so the owner finds it in v2's console. It is asked from
+  v2's controller seat, as the switch's step 7 has it the other way: the answer goes
+  there, and the controller passes it to the seat that has the task. One that v2 still
+  shows open and that v3 answered is answered in v2 with the same words. Asking does not
+  hold the change. v2's land check reads the questions of v2's hub only for a repository
+  whose settings set the owner's bar (`owner_bar`; `read_question`,
+  `crates/gh/src/land/check.rs`), and v2's example sets it for two. What the check
+  refuses in every repository, whatever its settings, is a pull request that has the
+  label `hold` (`BLOCK_LABELS`, `holds_status`, the same file). `needs-owner` is refused
+  only where the repository's settings name it. The coordinator's landing leaves such a
+  pull request alone too, by default (`auto_land_block_labels`,
   `crates/config/src/github.rs`). So the pull request of each carried question's change
   gets `hold`, and the label is made first in a repository that lacks it. Where the
   change is pushed and has no pull request, one is opened from its branch for the label,
   by the account that v2's roles open theirs with: v2's land check refuses a pull request
-  that the owner's account wrote. Each label is read back from the forge before a hold is
-  cleared, and it goes when the answer is passed on. Where nothing is pushed there is no
-  change to hold, and the question is not carried. It is written on the task's issue with
-  its options. The seat that takes the task up in v2 asks it again where it still needs
-  it, and then waits for the answer as any asker in v2 does.
+  that the owner's account wrote.
+
+  **One label can stand for more than one thing.** Two questions on one change share it.
+  And a pull request can have `hold` for a reason of its own, from before the return or
+  after it: v2's controller puts it on a change that it withdraws
+  (`skill/controller-runbook.md`). So the script keeps a list on the switch's issue, with
+  one row for each such pull request and every carried question on its change, and it
+  writes the row in a comment on the pull request. The script takes no label off, and no
+  label goes at the first answer: v2 would then land the change with the second question
+  open. A row is closed when every question of it is answered and each answer is passed
+  on. Clearing a `hold` is v2's controller's, which clears one that it finds stale once a
+  thread is answered (the same runbook). So its text for the return says two things. The
+  `hold` of a listed pull request is not stale while its row is open. And the controller
+  marks a row closed in that comment when it has passed the last answer on. A label with
+  another reason then stays for that reason, as the runbook has it. Each label is read
+  back from the forge before a hold of v2's is cleared.
+
+  **Where nothing is pushed there is no pull request to hold,** and one that came later
+  would be open with no label. So the task itself waits. Its question is asked again as
+  the others are, and it has a row on the same list, with the label that its issue had.
+  The issue gets v2's label for a task that waits (`blocked` by default) in place of that
+  one, with the question and its options in a comment. Where it had that label already,
+  nothing changes. v2's assigners go by that label. Its skill has triage assign only a
+  claimable issue and pick the seat with `hgl-ai gh pick-worker`, the controller's
+  runbook picks with the same command, and the command refuses an issue that is not
+  claimable, which one with that label is not (`skill/SKILL.md`,
+  `skill/controller-runbook.md`, `crates/gh/src/routing/worker.rs`, `queue_class` in
+  `crates/config/src/work_labels.rs`). Nothing in v2's code binds an `assign` note to a
+  label, so this holds as v2's own assignment holds, and no more. The controller's text
+  for the return adds a second net, which is no lock: at each tick it looks for a pull
+  request of a listed task and puts `hold` on one that it finds. The issue's label is
+  read back as well. When the row is closed, the controller sets the issue's label back
+  to the one in the row.
 
 Then v2's holds are cleared, and v2 catches up from the forge as it does after an outage
 today. What landed under v3 is on `main`, so nothing is undone.
@@ -757,5 +869,5 @@ any unit is done.
 | The owner's open questions and undelivered answers carried from v2 | The owner unit | The owner unit |
 | A repository that v3 follows and does not serve | The forge adaptor, the coordinator and the lander, one task for each | Those units |
 | The role names a platform where its host cannot build the unit | roles | roles |
-| The pilot's start, the switch and the way back, as one reviewed script: the holds, the whole read of what waits at a seat, v2's landings let go, the recipes compared, the check of every tree's tip, the console's place on the owner stream, the carried tasks and questions, the forge's webhooks and protection, and what v2 kept | The install unit | The install unit |
+| The pilot's start, the switch and the way back, as one reviewed script: the holds, the whole read of what waits at a seat, v2's landings let go, the recipes compared, the check of every tree's tip, the console's place on the owner stream, the records of what a unit set aside, the carried tasks and questions with the list of their holds, the forge's webhooks and protection, and what v2 kept. Of v2 it links no crate, and its task lists what it knows of v2 | The install unit | The install unit |
 | The pilot | No code of its own | Every unit, and that script |
