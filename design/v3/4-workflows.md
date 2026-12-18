@@ -215,12 +215,13 @@ sequenceDiagram
 - A gate's pass on a platform is two statements about one head merged onto one `main`:
   the builder's, that it built, and the tester's verdict. The work under either can be
   used again, whoever asked first, when everything the unit's build reads is the same: the
-  unit's merged tree, the contracts it names, the kit commit, the recipe, the platform and
-  the toolchain. The builder then states a new result for the head and `main` asked
-  about, in seconds. The tester finds the same artifacts under the same test recipe and
-  states a new verdict from the work it has. A gate goes first to a builder that holds the
-  task's tree. So on the author's platform the gate's work is usually the work of the
-  `ready` build, and the gate's result is still its own.
+  unit's merged tree, the contracts it names, the kit commit, the recipe, the platform,
+  the toolchain and the steps that were skipped. For the release unit that takes in the
+  version of each artifact it packs. The builder then states a new result for the head and
+  `main` asked about, in seconds. The tester finds the same artifacts under the same test
+  recipe and states a new verdict from the work it has. A gate goes first to a builder
+  that holds the task's tree. So on the author's platform the gate's work is usually the
+  work of the `ready` build, and the gate's result is still its own.
 - A gate's build makes no checkout where it can avoid one. On a host where no seat has
   the task, the builder builds in the task's tree there and keeps it from gate to gate.
   On the author's host the work of the `ready` build answers the gate where the merge
@@ -386,7 +387,7 @@ sequenceDiagram
     B->>B: starts no new turn, lets running turns finish
     B->>D: evt.bridge.drain (stopped, the host, that hold, this boot), when the last turn has ended
     B->>B: starts no turn for the rest of this boot, whatever the rules say later
-    D->>SM: reboots the host, on that answer only
+    D->>SM: reboots the host, on that answer only, and only while the boot it names is still the host's
     SM->>X: starts every service
     X->>X: resumes its durable consumer where it stopped
     B->>B: reads doc.rules, finds the hold, starts no turn
@@ -414,6 +415,12 @@ sequenceDiagram
   clear changes the document and starts nothing on that host, and the reboot goes on. No
   turn can start between a stopped answer and the reboot. After the reboot the bridge
   finds no hold and dispatch opens, as the clear asked.
+- A stopped answer protects its own boot and no other. It names the boot, and deploy's
+  agent on the host reboots only while that boot is still the host's own. An answer can
+  be late: the hold is cleared and the host is rebooted by hand before deploy has it. The
+  bridge of the new boot may then have started turns, and a second reboot would go down
+  under them. So deploy treats a host in a later boot as restarted. It does not reboot,
+  and it waits for each service's `up` in the boot the host is in.
 - A host with no bridge has no turn to wait for, and deploy reboots it at once.
 - A restart hold has no end. A hold that ended by itself could open dispatch between the
   last report and the reboot, and the host would go down under a new turn.

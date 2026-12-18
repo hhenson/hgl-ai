@@ -99,15 +99,26 @@ of `unit.toml` says where the unit may be installed. It does not choose the gate
 request cannot lower its own gate. The owner decided on 2026-12-18 that a unit is gated
 only on the platforms it runs on.
 
-A platform is a target, as the release names it: an operating system and a processor.
-x86_64 Linux and arm64 Linux are two platforms, and a pass on one says nothing of the
-other. Where these pages say Linux or macOS for short, they mean x86_64 Linux and arm64
-macOS, the two that have builders today.
+A platform is an operating system and a processor. It is what a builder is. x86_64 Linux
+and arm64 Linux are two platforms, and a pass on one says nothing of the other. Where
+these pages say Linux or macOS for short, they mean x86_64 Linux and arm64 macOS, the two
+that have builders today.
+
+A platform does not say how the release is built. For each platform it publishes for, the
+release names a target and build options. Today both Linux platforms are built for musl
+(`.github/workflows/release.yml`), and a plain build on a Linux host is for the GNU
+library. So a unit that builds on x86_64 Linux has not thereby built what the release
+publishes. The platform chooses the builder. The target and the options are checked
+apart, as requirement 5 asks: "the same targets, the same options, the same packaging".
+A release target that the owner leaves out on a platform that is built is recorded in
+the unit's recipe, as a package is, and its step is skipped only where the recipe on
+current `main` has the record too.
 
 **What the release publishes** is the release unit's list, `units/release/release.toml`:
-the platforms it publishes for, the units it carries on each, and its own packages, each
-with the platform it is made on. Today the release publishes for x86_64 Linux, arm64 Linux
-and arm64 macOS, and its packages are an archive for each platform and a Homebrew formula.
+the platforms it publishes for, with the target and the build options of each, the units
+it carries on each, and its own packages, each with the platform it is made on. Today the
+release publishes for x86_64 Linux, arm64 Linux and arm64 macOS, and its packages are an
+archive for each platform and a Homebrew formula.
 The gate of a unit asks for every platform that the list carries the unit on as well, as
 requirement 6 has it. The list only adds platforms: it takes none away from what the
 settings ask. A platform that it adds is dropped only by leaving it out, in the way that
@@ -145,10 +156,18 @@ and its row is set. Deploy installs a version on a host only where it built and 
 release tests on that host's platform.
 
 A package goes with its platform. The release unit's recipe makes each package on the
-platform it is for, from the artifacts that the builder keeps for the units; it builds no
-unit. So the list carries the release unit on every platform that has a package, and
-where a platform is left out for the release unit, its packages are left out with it. On
-a platform that is built, a package is left out by a record in that recipe, as
+platform it is for. It builds no unit: it packs the artifact of each unit at the version
+that the candidate tree holds, which is the commit of `main` that last changed the unit
+as that tree has it. The builder keeps those artifacts by version. Where it does not yet
+hold one, the build is not run and says so, as any build that cannot run. Those versions
+are inputs of the build. Its result names each of them and the steps that were skipped,
+and the work is used again only when all of them are the same. When another unit lands
+while a change to the release unit waits, the package is made again from the new artifact
+and is never restated from the old one.
+
+The list carries the release unit on every platform that has a package, and where a
+platform is left out for the release unit, its packages are left out with it. On a
+platform that is built, a package is left out by a record in that recipe, as
 requirement 7 writes it, and v3 adds no row. The record removes no step. The builder
 skips the package's step only where the recipe on current `main` has the record too, so
 the change that adds the record still builds the package.
@@ -163,6 +182,10 @@ the change that adds the record still builds the package.
 - each platform that the unit's `unit.toml` names, or that the release list carries the
   unit on, is built by its recipe or recorded there as left out. A recipe that builds
   x86_64 Linux does not cover arm64 Linux;
+- for each platform that the release list carries the unit on, the unit's recipe builds
+  the release's target with the release's options, or records that as left out. A recipe
+  that builds x86_64 Linux for the GNU library does not cover the musl target that the
+  release publishes;
 - each package of the release list is built by the release unit's recipe, the way the
   release builds it, or recorded there as left out. Nothing is left out by omission.
 
