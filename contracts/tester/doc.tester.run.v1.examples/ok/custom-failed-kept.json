@@ -14,7 +14,13 @@
   "ended_at": "20261218T172419Z",
   "wall_ms": 106000,
   "log_dir": "",
-  "steps": [{"name": "integration", "status": "fail", "exit": 101}],
+  "steps": [
+    {
+      "name": "integration",
+      "status": "fail",
+      "exit": 101
+    }
+  ],
   "tests": {
     "passed": 19,
     "failed": 1,
@@ -40,5 +46,33 @@
   "unit": "builder",
   "times": 20,
   "kept": true,
-  "notify": "seat-a"
+  "notify": "seat-a",
+  "asked": {
+    "request": {
+      "env": {
+        "id": "01JFH000000000000000000081",
+        "kind": "req.tester.run",
+        "v": 1,
+        "time": "20261218T181400Z",
+        "sender": "bridge.host-a",
+        "seat": "seat-a",
+        "role": "implementor",
+        "about": {
+          "repo": "hgl-ai",
+          "issue": 2405
+        },
+        "until": "20261218T181900Z",
+        "reply": "_INBOX.bridge.host-a.81"
+      },
+      "body": {
+        "id": "20261218-181500-6e7f80",
+        "repo": "hgl-ai",
+        "kind": "custom",
+        "build": "20261127-083000-3fa9c1",
+        "steps": [
+          "integration"
+        ]
+      }
+    }
+  }
 }

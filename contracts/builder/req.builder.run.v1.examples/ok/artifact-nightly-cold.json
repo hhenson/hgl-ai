@@ -16,6 +16,8 @@
     "measurement": false,
     "worktree_trigger": "nightly",
     "purpose": "artifact",
-    "unit": "tester"
+    "unit": "tester",
+    "platform": "linux",
+    "arch": "x86_64"
   }
 }

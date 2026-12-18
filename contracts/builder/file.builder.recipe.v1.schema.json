@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "file.builder.recipe.v1: `units/<unit>/recipe.toml`, read as JSON: the unit's build recipe (builder card). v2's `Recipe` (crates/build-client/src/recipe.rs), each step `step.v1`; v2's recipes (`recipes/*.toml`) read as it. Added: `unit`, `left_out`. The build steps of v2's one file per repository come here; its test steps go to `tests.toml`.",
+  "description": "file.builder.recipe.v1: `units/<unit>/recipe.toml`, read as JSON: the unit's build recipe (builder card). v2's `Recipe` (crates/build-client/src/recipe.rs), each step `step.v1`; v2's recipes (`recipes/*.toml`) read as it. Added: `unit`, `left_out`. The build steps of v2's one file per repository come here; its test steps go to `tests.toml`. A reader keeps the rest of v2's `Recipe::validate`, which these words cannot say: at least one step, no step name twice, and each step's own checks (`step.v1`).",
   "type": "object",
   "properties": {
     "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"},
@@ -64,7 +64,7 @@
         "properties": {
           "what": {"enum": ["platform", "target", "package"]},
           "platform": {"enum": ["linux", "macos", "windows"]},
-          "arch": {"type": "string", "pattern": "^[a-z0-9_]+$"},
+          "arch": {"enum": ["x86_64", "aarch64"]},
           "target": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,80}$"},
           "package": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
           "by": {"description": "Who decided.", "type": "string", "minLength": 1, "maxLength": 200},

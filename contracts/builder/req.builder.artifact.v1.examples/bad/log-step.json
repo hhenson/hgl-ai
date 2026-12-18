@@ -1,7 +1,7 @@
 {
   "env": {
-    "id": "01JFH000000000000000000031",
-    "kind": "req.builder.log",
+    "id": "01JFH000000000000000000073",
+    "kind": "req.builder.artifact",
     "v": 1,
     "time": "20261218T164107Z",
     "sender": "tester",
@@ -10,7 +10,7 @@
   },
   "body": {
     "id": "20261127-083000-3fa9c1",
-    "step": "artifacts/pack/bin/hgl-ai-builder",
-    "bytes": "65536-131071"
+    "step": "pack",
+    "bytes": "65536-131072"
   }
 }

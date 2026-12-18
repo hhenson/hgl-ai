@@ -13,7 +13,7 @@
       "type": ["string", "null"]
     },
     "bytes": {
-      "description": "v2: the byte range `START-END`; the last 64 KiB where null or absent. At most 64 KiB is returned.",
+      "description": "v2 `byte_range`: `START-END`, half-open (byte END is not included), cut to the log's length and to 64 KiB; the last 64 KiB where null or absent.",
       "oneOf": [{"type": "string", "pattern": "^\\+?[0-9]+-\\+?[0-9]+$"}, {"type": "null"}]
     }
   },

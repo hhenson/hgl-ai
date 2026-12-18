@@ -39,9 +39,8 @@
       "enum": ["linux", "macos", "windows"]
     },
     "arch": {
-      "description": "Added (card: a platform is an operating system and a processor): v2 `BuilderRecord.arch`, `std::env::consts::ARCH` (`x86_64`, `aarch64`).",
-      "type": "string",
-      "pattern": "^[a-z0-9_]+$"
+      "description": "Added (card: a platform is an operating system and a processor): v2 `BuilderRecord.arch`, `std::env::consts::ARCH`. The card's platform id, as `file.unit.v1` writes it (`<os>-<processor>`), is `platform` and `arch` joined by `-`, with `aarch64` written `arm64` there: `linux` and `aarch64` are `linux-arm64`. The same in every builder and tester contract.",
+      "enum": ["x86_64", "aarch64"]
     },
     "executor": {"description": "v2 writes `local` or `ssh`.", "type": "string"},
     "proxy": {"type": "string", "pattern": "^[a-z0-9_-]{1,24}$"},
@@ -71,7 +70,10 @@
       "enum": ["queued", "paused", "running", "pass", "fail", "not-run", "stopped"]
     },
     "reason": {"type": "string"},
-    "not_run_cause": {"enum": ["invalid-request"]},
+    "not_run_cause": {
+      "description": "v2 `NotRunCause`: why it did not run, for a reader that acts on the cause. `invalid-request` (v2): the request is at fault. Added (cards): `no-builder`, no builder or tester of the platform asked (`platform` and `arch`) could take it, the lander's one ground for a new platform record (page 5); `ended`, `end` or a restart ended it. Absent: another cause, in `reason`.",
+      "enum": ["invalid-request", "no-builder", "ended"]
+    },
     "recipe_rev": {"type": "integer", "minimum": 0},
     "started_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
     "ended_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
@@ -160,7 +162,7 @@
           "errors": {"type": "integer", "minimum": 0},
           "warnings": {"type": "integer", "minimum": 0},
           "artifacts": {
-            "description": "The artifacts the step kept, each relative to the run's log directory: `artifacts/<step>/<path>`. This is how an artifact is laid out. It is fetched by `req.builder.log` with that path as `step`, or read by that path on the builder's own host.",
+            "description": "The artifacts the step kept, each relative to the run's log directory: `artifacts/<step>/<path>`. This is how an artifact is laid out. It is fetched by `req.builder.artifact` with that path, which also gives the file's mode, or read by that path on the builder's own host.",
             "type": "array",
             "items": {"type": "string"}
           }

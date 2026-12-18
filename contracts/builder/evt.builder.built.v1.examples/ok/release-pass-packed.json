@@ -1,0 +1,110 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000112",
+    "kind": "evt.builder.built",
+    "v": 1,
+    "time": "20261218T164107Z",
+    "sender": "builder",
+    "about": {
+      "repo": "hgl-ai",
+      "head": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261218-171920-5d1a08",
+    "repo": "hgl-ai",
+    "head": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+    "host": "lab1",
+    "platform": "linux",
+    "executor": "local",
+    "status": "pass",
+    "steps": [
+      {
+        "name": "fmt",
+        "status": "pass",
+        "wall_ms": 900
+      },
+      {
+        "name": "clippy",
+        "status": "pass",
+        "wall_ms": 61000
+      },
+      {
+        "name": "compile",
+        "status": "pass",
+        "wall_ms": 142000,
+        "time_limit_secs": 3600,
+        "log": "compile.log",
+        "log_bytes": 81920,
+        "errors": 0,
+        "warnings": 0,
+        "flaky": false,
+        "first_attempt": {
+          "exit": null,
+          "reason": "host out of memory",
+          "wall_ms": 50400,
+          "log_bytes": 40960,
+          "errors": 0,
+          "warnings": 0,
+          "artifacts": []
+        }
+      },
+      {
+        "name": "pack",
+        "status": "pass",
+        "wall_ms": 4000,
+        "artifacts": [
+          "artifacts/pack/bin/hgl-ai-builder",
+          "artifacts/pack/tests/contract"
+        ]
+      }
+    ],
+    "errors": [],
+    "errors_total": 0,
+    "warnings_total": 0,
+    "warnings": {},
+    "log_dir": "",
+    "started_at": "20261218T163737Z",
+    "arch": "x86_64",
+    "base": "main",
+    "base_sha": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+    "purpose": "release",
+    "unit": "release",
+    "builder_job": true,
+    "slot": "warm",
+    "recipe_rev": 41,
+    "ended_at": "20261218T164107Z",
+    "wall_ms": 210000,
+    "test": {
+      "release": true
+    },
+    "requester": "lander",
+    "version": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+    "reused": {
+      "from": "20261127-083000-3fa9c1",
+      "host": "lab1",
+      "how": "pass"
+    },
+    "replaces": "20261218-170511-b07e42",
+    "a_later_field": {
+      "readers": "ignore it"
+    },
+    "packed": [
+      {
+        "unit": "builder",
+        "version": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+        "platform": "linux",
+        "arch": "x86_64",
+        "build": "20261218-171920-5d1a08"
+      },
+      {
+        "unit": "tester",
+        "version": "dd89230b3cad6c215c3fa63ace259db25906413a",
+        "platform": "linux",
+        "arch": "x86_64",
+        "build": "20261218-150101-0a0b0c"
+      }
+    ]
+  }
+}

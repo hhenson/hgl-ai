@@ -1,0 +1,42 @@
+{
+  "repo": "hgl-ai",
+  "unit": "tree",
+  "step": [
+    {
+      "name": "test-schedule",
+      "on": [
+        "nightly",
+        "release"
+      ],
+      "run": "bin/hgl-ai-ci test-schedule",
+      "platforms": [
+        "linux",
+        "macos"
+      ],
+      "parallel_safe": true,
+      "memcap_gb": 40,
+      "time": "40m",
+      "parser": "lines"
+    },
+    {
+      "name": "git-fixtures-integration",
+      "run": "tests/hgl-ai-tree-integration --format=json tests:: --skip clean:: --skip layout::",
+      "platforms": [
+        "linux",
+        "macos"
+      ],
+      "env": {
+        "HGL_AI_TEST_SELECT": "changed-paths"
+      },
+      "parallel_safe": true,
+      "memcap_gb": 32,
+      "time": "40m",
+      "parser": "cargo",
+      "needs": [
+        "tool:git",
+        "tool:nats-server",
+        "step:test-schedule"
+      ]
+    }
+  ]
+}

@@ -50,6 +50,7 @@
     "kind": "release",
     "purpose": "nightly",
     "unit": "builder",
-    "word": "fail"
+    "word": "fail",
+    "worktree_trigger": "nightly"
   }
 }

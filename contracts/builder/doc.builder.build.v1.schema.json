@@ -4,6 +4,29 @@
   "$ref": "summary.v1.schema.json",
   "type": "object",
   "properties": {
+    "asked": {
+      "description": "Added (cards, `again` and `fresh`): what started it, written with the record's first write and never changed, so that `again` and `fresh` run the same work for the same asker after a restart. v2 keeps the job only in `handoff` and in its completion (`BuildCompletion.job`). `request`: the `req.builder.run` as taken, its envelope (the asker: `sender`, `seat`, `role`, `about`) and its body. `event`: the event that started it with no request (`evt.lander.landed` for an artifact), by kind and envelope id; the rest of the inputs are this record's.",
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "env": {"$ref": "../common/envelope.v1.schema.json"},
+            "body": {"$ref": "req.builder.run.v1.schema.json"}
+          },
+          "required": ["env", "body"]
+        },
+        "event": {
+          "type": "object",
+          "properties": {
+            "kind": {"type": "string", "pattern": "^evt(\\.[a-z][a-z0-9_-]*){2,}$"},
+            "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"}
+          },
+          "required": ["kind", "id"]
+        }
+      },
+      "oneOf": [{"required": ["request"]}, {"required": ["event"]}]
+    },
     "purpose": {
       "description": "Added (card): what the build is for. It stands in for v2's job flags `verdict` and `at_ready`; `worktree_trigger` still selects the steps.",
       "enum": ["iterate", "ready", "gate", "custom", "release", "artifact"]
@@ -50,7 +73,7 @@
           "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
           "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
           "platform": {"enum": ["linux", "macos", "windows"]},
-          "arch": {"type": "string", "pattern": "^[a-z0-9_]+$"},
+          "arch": {"enum": ["x86_64", "aarch64"]},
           "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
         },
         "required": ["unit", "build"]
@@ -105,5 +128,6 @@
       "type": "string",
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     }
-  }
+  },
+  "required": ["asked"]
 }

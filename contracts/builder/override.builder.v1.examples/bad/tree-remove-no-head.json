@@ -8,5 +8,14 @@
     "until": "20261218T164607Z",
     "reply": "_INBOX.operator.46"
   },
-  "body": {"way": "tree-remove", "item": {"repo": "hgl-ai"}, "reason": "names no change"}
+  "body": {
+    "way": "tree-remove",
+    "item": {
+      "host": "lab1",
+      "repo": "hgl-ai",
+      "issue": 2387,
+      "kind": "task"
+    },
+    "reason": "names no change"
+  }
 }

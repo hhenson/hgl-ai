@@ -5,7 +5,11 @@
     "v": 1,
     "time": "20261218T164107Z",
     "sender": "builder",
-    "about": {"repo": "hgl-ai", "pr": 2420, "head": "081758b904176822cd468d609fe391b124fd07d3"}
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2420,
+      "head": "081758b904176822cd468d609fe391b124fd07d3"
+    }
   },
   "body": {
     "v": 1,
@@ -24,6 +28,7 @@
     "steps": [],
     "purpose": "gate",
     "unit": "builder",
-    "requester": "lander"
+    "requester": "lander",
+    "not_run_cause": "ended"
   }
 }

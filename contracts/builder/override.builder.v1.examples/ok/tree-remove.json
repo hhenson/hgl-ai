@@ -10,7 +10,13 @@
   },
   "body": {
     "way": "tree-remove",
-    "item": {"repo": "hgl-ai", "pr": 2420},
+    "item": {
+      "host": "lab1",
+      "repo": "hgl-ai",
+      "issue": 2387,
+      "kind": "task",
+      "head": "081758b904176822cd468d609fe391b124fd07d3"
+    },
     "reason": "the task closed and no landed note cleared the tree"
   }
 }

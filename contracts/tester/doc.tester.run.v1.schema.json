@@ -4,6 +4,29 @@
   "$ref": "../builder/summary.v1.schema.json",
   "type": "object",
   "properties": {
+    "asked": {
+      "description": "Added (cards, `again` and `fresh`): what started it, written with the record's first write and never changed, so that `again` and `fresh` run the same work for the same asker after a restart. v2 keeps the job only in `handoff` and in its completion (`BuildCompletion.job`). `request`: the `req.tester.run` as taken, its envelope (the asker: `sender`, `seat`, `role`, `about`) and its body. `event`: the event that started it with no request (`evt.builder.built` for release tests, the scheduler's tick for the night's run), by kind and envelope id; the rest of the inputs are this record's.",
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "env": {"$ref": "../common/envelope.v1.schema.json"},
+            "body": {"$ref": "req.tester.run.v1.schema.json"}
+          },
+          "required": ["env", "body"]
+        },
+        "event": {
+          "type": "object",
+          "properties": {
+            "kind": {"type": "string", "pattern": "^evt(\\.[a-z][a-z0-9_-]*){2,}$"},
+            "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"}
+          },
+          "required": ["kind", "id"]
+        }
+      },
+      "oneOf": [{"required": ["request"]}, {"required": ["event"]}]
+    },
     "build": {
       "description": "v2 `VerdictValue.id`, renamed because `id` names the run: the build whose artifacts were tested.",
       "type": "string",
@@ -48,7 +71,7 @@
                   "type": "object",
                   "properties": {
                     "platform": {"enum": ["linux", "macos", "windows"]},
-                    "arch": {"type": "string", "pattern": "^[a-z0-9_]+$"},
+                    "arch": {"enum": ["x86_64", "aarch64"]},
                     "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
                   },
                   "required": ["platform", "arch", "build"]
@@ -110,5 +133,5 @@
       "type": "boolean"
     }
   },
-  "required": ["kind"]
+  "required": ["kind", "asked"]
 }

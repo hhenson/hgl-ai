@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "req.builder.run: build one unit (builder card). From v2's `BuildJob` (the body of a `build` note to a builder inbox). Left out: `v` (the envelope's), `reply_to` (the envelope's `reply`), `train_base` (a projected base; the card's gate is a head merged onto `main`), `verdict` and `at_ready` (`purpose` stands in for them) and `source` (a path on the builder's host; **tree** records the tree). Added: `purpose`, `unit`, `platform`, `arch`, `host`, `for`, `test`. The reply is `accepted` with `{\"id\"}`, or `refused` with the reason.",
+  "description": "req.builder.run: build one unit (builder card). From v2's `BuildJob` (the body of a `build` note to a builder inbox). Left out: `v` (the envelope's), `reply_to` (the envelope's `reply`), `train_base` (a projected base; the card's gate is a head merged onto `main`), `verdict` and `at_ready` (`purpose` stands in for them) and `source` (a path on the builder's host; **tree** records the tree). Added: `purpose`, `unit`, `platform`, `arch`, `host`, `for`, `test`. The reply is `accepted` with `{\"id\"}`, or `refused` with the reason. The builder also refuses, as v2 checks a job against its note, what the schema cannot say: a body whose `repo`, `issue` or `head` differs from the envelope's `about.repo`, `about.pr` or `about.head`; a purpose that the sender may not ask (a gate from the lander, a release from release, a role's build from its bridge, page 3); a role's request without the bridge's `seat` and `role` and the task's `about.issue` in the envelope, from which it takes the asker and the task's tree; and a gate, Ready, release or artifact build runs the recipe that the builder holds for the unit from current `main` (the `recipe` way).",
   "type": "object",
   "properties": {
     "measurement": {
@@ -79,9 +79,8 @@
       "enum": ["linux", "macos", "windows"]
     },
     "arch": {
-      "description": "Added (card): with `platform`, the processor.",
-      "type": "string",
-      "pattern": "^[a-z0-9_]+$"
+      "description": "Added (card): with `platform`, the processor, as `summary.v1`'s `arch`.",
+      "enum": ["x86_64", "aarch64"]
     },
     "host": {
       "description": "Added (card): the builder's host, where the asker wants one (v2 sends to `builder_inbox(label)`).",
@@ -115,10 +114,39 @@
   "required": ["id", "repo", "purpose", "unit"],
   "oneOf": [
     {
-      "properties": {"purpose": {"const": "gate"}, "base": {"pattern": "^[0-9a-f]{40}$"}},
-      "required": ["head", "base"]
+      "description": "A gate, as v2's verdict job (`BuildJob::check`): a pushed head merged onto a commit of `main`, for its pull request, on one platform, with every step that the recipe selects (no `worktree`, `steps`, `recipe_rev` or `worktree_trigger`).",
+      "properties": {
+        "purpose": {"const": "gate"},
+        "base": {"pattern": "^[0-9a-f]{40}$"},
+        "issue": {"minimum": 1},
+        "worktree": {"const": false},
+        "steps": {"type": "null"},
+        "recipe_rev": {"type": "null"},
+        "worktree_trigger": {"type": "null"}
+      },
+      "required": ["head", "base", "issue", "platform", "arch"]
     },
-    {"properties": {"purpose": {"enum": ["ready", "release", "artifact"]}}, "required": ["head"]},
+    {
+      "description": "Ready, as v2's `at_ready` gate job without the merge: the pushed head, every step, the current recipe.",
+      "properties": {
+        "purpose": {"const": "ready"},
+        "issue": {"minimum": 1},
+        "worktree": {"const": false},
+        "steps": {"type": "null"},
+        "recipe_rev": {"type": "null"},
+        "worktree_trigger": {"type": "null"}
+      },
+      "required": ["head", "issue"]
+    },
+    {
+      "description": "A release or an artifact: a commit, on one platform, every step (a step is left out only by `without`, the override).",
+      "properties": {
+        "purpose": {"enum": ["release", "artifact"]},
+        "worktree": {"const": false},
+        "steps": {"type": "null"}
+      },
+      "required": ["head", "platform", "arch"]
+    },
     {
       "properties": {"purpose": {"const": "iterate"}},
       "oneOf": [

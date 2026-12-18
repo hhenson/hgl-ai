@@ -33,10 +33,33 @@
   ],
   "errors_total": 1,
   "warnings_total": 4,
-  "warnings": {"unused_variables": 3, "dead_code": 1},
+  "warnings": {
+    "unused_variables": 3,
+    "dead_code": 1
+  },
   "log_dir": "",
   "started_at": "20261127T083000Z",
   "arch": "x86_64",
   "purpose": "iterate",
-  "unit": "compiler"
+  "unit": "compiler",
+  "asked": {
+    "request": {
+      "env": {
+        "id": "01JFH000000000000000000080",
+        "kind": "req.builder.run",
+        "v": 1,
+        "time": "20261218T164107Z",
+        "sender": "operator",
+        "until": "20261218T164607Z",
+        "reply": "_INBOX.operator.80"
+      },
+      "body": {
+        "id": "20261127-083000-3fa9c1",
+        "repo": "hgl-compiler",
+        "head": "8a5c58b904176822cd468d609fe391b124fd07d3",
+        "purpose": "iterate",
+        "unit": "compiler"
+      }
+    }
+  }
 }

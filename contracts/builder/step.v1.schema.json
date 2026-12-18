@@ -1,14 +1,14 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "step.v1: v2's `Step` (crates/build-client/src/recipe.rs), one `[[step]]` of `recipe.toml` or of `tests.toml`, read as JSON. A part of a file: an example is the value. Each pattern is v2's check. Added: `arch`, `target`, `package`.",
+  "description": "step.v1: v2's `Step` (crates/build-client/src/recipe.rs), one `[[step]]` of `recipe.toml` or of `tests.toml`, read as JSON. A part of a file: an example is the value. Each pattern is v2's check. A reader keeps the rest of v2's check of a step (`Recipe::validate`), which these words cannot say: a nonempty `on` and `paths`, paths and `cwd` that stay inside the checkout, `needs` that name an earlier step, `cxx_cache` with a declared source, and memory limits that fit. Added: `arch`, `target`, `package`.",
   "type": "object",
   "properties": {
     "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
     "run": {
-      "description": "v2 `Run`: one command, or a table of platform (or `default`) to command.",
+      "description": "v2 `Run`: one command, or a table of platform (or `default`) to command. As v2's check, no command is blank; the reader refuses an empty table and a key other than `linux`, `macos`, `windows` or `default`.",
       "oneOf": [
-        {"type": "string", "minLength": 1},
-        {"type": "object", "additionalProperties": {"type": "string", "minLength": 1}}
+        {"type": "string", "pattern": "\\S"},
+        {"type": "object", "additionalProperties": {"type": "string", "pattern": "\\S"}}
       ]
     },
     "cwd": {
@@ -24,7 +24,7 @@
     "arch": {
       "description": "Added (card): the processors it runs on; all where absent.",
       "type": "array",
-      "items": {"type": "string", "pattern": "^[a-z0-9_]+$"}
+      "items": {"enum": ["x86_64", "aarch64"]}
     },
     "on": {
       "description": "v2 `StepTrigger`: the triggers it runs for; all where absent.",
@@ -49,9 +49,9 @@
     "address_limit": {"type": "boolean"},
     "macos_debug": {"type": "boolean"},
     "time": {
-      "description": "v2 `parse_duration`: one number, with no unit or with `s`, `m`, `h` or `d`.",
+      "description": "v2 `parse_duration`: one number, with no unit or with `s`, `m`, `h` or `d`; not zero (v2's check).",
       "type": "string",
-      "pattern": "^\\s*[0-9]+[smhd]?\\s*$"
+      "pattern": "^\\s*0*[1-9][0-9]*[smhd]?\\s*$"
     },
     "parser": {
       "enum": ["cargo", "gcc", "clang", "msvc", "ctest", "catch2", "junit", "hgl-test", "lines"]

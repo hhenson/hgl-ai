@@ -5,8 +5,18 @@
     "v": 1,
     "time": "20261218T164107Z",
     "sender": "bridge.host-a",
+    "seat": "seat-a",
+    "role": "implementor",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2405
+    },
     "until": "20261218T164607Z",
     "reply": "_INBOX.bridge.host-a.64"
   },
-  "body": {"id": "20261218-172233-9c04ee", "kind": "custom", "build": "20261127-083000-3fa9c1"}
+  "body": {
+    "id": "20261218-172233-9c04ee",
+    "kind": "custom",
+    "build": "20261127-083000-3fa9c1"
+  }
 }

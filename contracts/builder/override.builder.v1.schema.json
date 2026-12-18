@@ -54,19 +54,27 @@
       }
     },
     {
-      "description": "`tree remove TREE` (rewrite a record), a tree the builder made. v2 names it as a `ChangeSlot`: `repo`, and `change` as `pr/<n>` (here `pr`) or `head/<sha>` (here `head`).",
+      "description": "`tree remove TREE` (rewrite a record): a tree that the builder made, named as `tree list` shows it (#2386's `cmd.tree.list`): the host, the task, the task's tree or the copy kept for its gates, and the head that the operator read. v2 names a slot by `ChangeSlot` (`repo`, and `change` as `pr/<n>` or `head/<sha>`); a v3 tree belongs to a task, so it is named by the task's `issue`. The builder on `host` removes only the tree that matches, and refuses where none does, where it does not stand at `head`, or where a build has it (**tree** saves work that is not on the forge first).",
       "properties": {
         "way": {"const": "tree-remove"},
         "item": {
           "type": "object",
           "properties": {
+            "host": {"type": "string", "pattern": "^[a-z0-9_-]{1,24}$"},
             "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"},
-            "pr": {"type": "integer", "minimum": 1},
-            "head": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+            "issue": {"type": "integer", "minimum": 1},
+            "kind": {"enum": ["task", "copy"]},
+            "purpose": {"description": "A copy's purpose: the builder makes only a gate's.", "const": "gate"},
+            "head": {"description": "The commit the tree stands at, as the operator read it.", "type": "string", "pattern": "^[0-9a-f]{40}$"}
           },
-          "oneOf": [{"required": ["repo", "pr"]}, {"required": ["repo", "head"]}]
+          "required": ["host", "repo", "issue", "kind", "head"],
+          "oneOf": [
+            {"properties": {"kind": {"const": "task"}, "purpose": {"type": "null"}}},
+            {"properties": {"kind": {"const": "copy"}}, "required": ["purpose"]}
+          ]
         }
-      }
+      },
+      "required": ["item"]
     },
     {
       "description": "`skip MESSAGE`, `unskip MESSAGE`: every service's, which the kit serves. The item is the message's envelope id.",

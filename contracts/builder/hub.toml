@@ -22,5 +22,9 @@ note = "the coordinator by rule; deploy for a build it waits for"
 
 [[request]]
 name = "req.builder.log"
-senders = ["bridge", "tester", "deploy", "release", "operator"]
-note = "tester, deploy and release fetch a build's artifacts by their paths (`artifacts/<step>/<path>`), which page 3's row does not name"
+senders = ["bridge", "operator"]
+
+[[request]]
+name = "req.builder.artifact"
+senders = ["tester", "deploy", "release", "operator"]
+note = "a build's artifacts, fetched by build (the tester, deploy and release cards); page 3 has no row for it"

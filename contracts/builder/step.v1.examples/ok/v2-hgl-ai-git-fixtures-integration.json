@@ -1,0 +1,38 @@
+{
+  "name": "git-fixtures-integration",
+  "run": "if [ ! -f ci/fixtures.sh ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'ci/fixtures.sh' recipes/hgl-ai.toml; then\n  fixture() { \"$@\"; }\nelse\n  . ./ci/fixtures.sh || exit 1\nfi\nfixture cargo test --locked -p hgl-ai-tree --features integration-tests --lib -- tests:: --skip clean:: --skip layout:: --skip remove:: --skip slug:: --skip stale:: --skip scripted:: --skip failed_lock_probe --skip a_staged_copy_keeps --skip added_lines_are_numbered --skip removal_uses_rootless_podman --skip deep_rename_retries --skip a_stale_index_lock_does_not_stop_the_removal --skip a_turn_end_registers_only_the_tasks_clean_pushed_branch --skip detached_recovery &&\nfixture cargo test --locked -p hgl-ai-roles --features integration-tests --lib -- note_send::tests::a_task_turn_stamps note_send::tests::an_event_publish_failure note_send::tests::confirmed_ready_requires_positive_pr_binding note_send::tests::ready_refuses &&\nfixture cargo test --locked -p hgl-ai-gh --features integration-tests --lib -- batch::draft_title_tests::a_forgejo_rebuild batch::tests::batch_open_names_each batch::tests::batch_small_count_follows batch::tests::batch_counts_deleted_lines sequence::dispatch::tests::publication_judges gate::tests::github_lagging_base gate::carry::tests:: train::history::tests:: batch::git::tests:: batch::tests::batch_orders_two_parent batch::tests::batch_rejects_stacked coord::tests::dry_run_once coord::tests::a_failed_backlog_round_fails_once no_gh::no_repository_on_github_means_no_gh_process precheck::tests::merge_shape_ forge::tests::real_cli_launches forge::tests::forgejo_land:: exec::controller_merge::tests::only_exact_head --skip gate::carry::tests::land_check_ --skip a_forge_git_read_carries --skip classifies_push_failures --skip conflict_paths_escape --skip a_change_lands_through_forgejo --skip a_second_host_failure_alerts --skip a_thread_its_record_resolved --skip an_owner_thread_without_a_record --skip the_landing_adapter_keeps --skip the_second_host_alert_is_one &&\nfixture cargo test --locked -p hgl-ai-forge --features integration-tests,test-util --lib -- forge::forgejo::land::tests:: forge::forgejo::numstat::tests::attribute_lines_agree forge::forgejo::numstat::tests::given_counts_equal exec::controller_merge::tests::controller_diagnostics exec::conditional::tests::rounds_over_ exec::conditional::tests::failures_are_classified &&\nfixture cargo test --locked -p hgl-ai-release --features integration-tests,test-util --lib -- release_back::tests:: bump::publish::tests::the_release_host_check --skip supersession_requires_both --skip resume_publication_ --skip api_profile_without --skip clone_url_override --skip expired_claim_fork_push --skip fence_before_transfer --skip fenced_inflight_record --skip forgejo_and_github_pagination --skip forgejo_fallback_after --skip fork_bound_lease --skip fork_identity_preserves --skip link_header_commas --skip live_nats_bus --skip live_release_lease --skip multiple_link_headers --skip per_repo_profile --skip release_git_and_public --skip release_back::tests::public:: --skip virtual_lease_clock --skip release_back::tests::live_scratch:: --skip release_back::tests::promote::live_\n",
+  "platforms": [
+    "linux",
+    "macos"
+  ],
+  "paths": [
+    "release.toml",
+    "containers/versions.toml",
+    "crates/**",
+    "**/*.rs",
+    "Cargo.*",
+    ".cargo/**",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    "web/**",
+    "recipes/**",
+    "ci/**",
+    "examples/**",
+    "packaging/**",
+    "skill/**",
+    "docs/roles.md",
+    ".github/workflows/release.yml"
+  ],
+  "env": {
+    "HGL_AI_TEST_SELECT": "changed-paths"
+  },
+  "parallel_safe": true,
+  "memcap_gb": 32,
+  "time": "40m",
+  "parser": "lines",
+  "needs": [
+    "tool:cargo",
+    "tool:git",
+    "tool:nats-server"
+  ]
+}

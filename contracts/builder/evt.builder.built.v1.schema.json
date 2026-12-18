@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.builder.built: a build that ran ended, built or failed (builder card). The body is v2's `Summary` (`summary.v1`) as `build_event` (crates/build-client/src/store.rs) publishes it, filled by the builder: the rows of build steps, and no `tests`. Narrowed: `status` is `pass` or `fail`; `head`, `purpose` and `unit` are required, and a gate's `base_sha`. Added beside it: `purpose`, `unit`, `notify`, `test`, `version`, `packed`, `without`, `for`, `replaces`. The envelope's `about` names the change.",
+  "description": "evt.builder.built: a build that ran ended, built or failed (builder card). The body is v2's `Summary` (`summary.v1`) as `build_event` (crates/build-client/src/store.rs) publishes it, filled by the builder: the rows of build steps, and no `tests`. Narrowed: `status` is `pass` or `fail`; `head`, `arch`, `purpose` and `unit` are required; a gate, a release and an artifact name `base_sha`, a release and an artifact `version`, a release `packed`; a gate, Ready, release or artifact build that built hands on `test` with `release` and no `steps`. Added beside it: `purpose`, `unit`, `notify`, `test`, `version`, `packed`, `without`, `for`, `replaces`. The envelope's `about` names the change.",
   "$ref": "summary.v1.schema.json",
   "type": "object",
   "properties": {
@@ -19,7 +19,7 @@
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },
     "test": {
-      "description": "Added (card): what is to be tested once it has built. Absent: nothing.",
+      "description": "Added (card): what is to be tested once it has built. Absent: nothing, which only an `iterate` or `custom` build, or a failed one, may say. After a gate, Ready, release or artifact build that built it is `release`, whole: the tester starts from this event.",
       "type": "object",
       "properties": {
         "release": {"description": "The unit's `tests.toml`, whole.", "type": "boolean"},
@@ -50,7 +50,7 @@
           "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
           "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
           "platform": {"enum": ["linux", "macos", "windows"]},
-          "arch": {"type": "string", "pattern": "^[a-z0-9_]+$"},
+          "arch": {"enum": ["x86_64", "aarch64"]},
           "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
         },
         "required": ["unit", "build"]
@@ -80,9 +80,67 @@
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     }
   },
-  "required": ["head", "purpose", "unit"],
+  "required": ["head", "arch", "purpose", "unit"],
   "oneOf": [
-    {"properties": {"purpose": {"const": "gate"}}, "required": ["base_sha"]},
-    {"properties": {"purpose": {"enum": ["iterate", "ready", "custom", "release", "artifact"]}}}
+    {
+      "description": "A gate: the head merged onto `base_sha`. Built, it hands on the unit's `tests.toml` whole.",
+      "properties": {"purpose": {"const": "gate"}},
+      "required": ["base_sha"],
+      "oneOf": [
+        {"properties": {"status": {"const": "fail"}}},
+        {
+          "properties": {
+            "status": {"const": "pass"},
+            "test": {"properties": {"release": {"const": true}, "steps": {"type": "null"}}, "required": ["release"]}
+          },
+          "required": ["test"]
+        }
+      ]
+    },
+    {
+      "description": "Ready: the pushed head. Built, it hands on the unit's `tests.toml` whole.",
+      "properties": {"purpose": {"const": "ready"}},
+      "oneOf": [
+        {"properties": {"status": {"const": "fail"}}},
+        {
+          "properties": {
+            "status": {"const": "pass"},
+            "test": {"properties": {"release": {"const": true}, "steps": {"type": "null"}}, "required": ["release"]}
+          },
+          "required": ["test"]
+        }
+      ]
+    },
+    {
+      "description": "A release: the commit on `base_sha`, the version, and each unit's artifact it packs by its build, which the release unit reads for a replacement. Built, it hands on the unit's `tests.toml` whole.",
+      "properties": {"purpose": {"const": "release"}},
+      "required": ["base_sha", "version", "packed"],
+      "oneOf": [
+        {"properties": {"status": {"const": "fail"}}},
+        {
+          "properties": {
+            "status": {"const": "pass"},
+            "test": {"properties": {"release": {"const": true}, "steps": {"type": "null"}}, "required": ["release"]}
+          },
+          "required": ["test"]
+        }
+      ]
+    },
+    {
+      "description": "An artifact: the landed commit (`head` and `base_sha` are that commit of `main`) and the version that deploy selects. Built, it hands on the unit's `tests.toml` whole.",
+      "properties": {"purpose": {"const": "artifact"}},
+      "required": ["base_sha", "version"],
+      "oneOf": [
+        {"properties": {"status": {"const": "fail"}}},
+        {
+          "properties": {
+            "status": {"const": "pass"},
+            "test": {"properties": {"release": {"const": true}, "steps": {"type": "null"}}, "required": ["release"]}
+          },
+          "required": ["test"]
+        }
+      ]
+    },
+    {"properties": {"purpose": {"enum": ["iterate", "custom"]}}}
   ]
 }

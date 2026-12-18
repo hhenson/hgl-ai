@@ -6,7 +6,13 @@
     "time": "20261218T164107Z",
     "sender": "bridge.host-b",
     "seat": "seat-b",
-    "about": {"repo": "hgl-ai", "pr": 2420, "head": "081758b904176822cd468d609fe391b124fd07d3"},
+    "role": "reviewer",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2406,
+      "pr": 2420,
+      "head": "081758b904176822cd468d609fe391b124fd07d3"
+    },
     "until": "20261218T164607Z",
     "reply": "_INBOX.bridge.host-b.17"
   },
@@ -17,6 +23,11 @@
     "purpose": "custom",
     "unit": "builder",
     "for": "20261127-083000-3fa9c1",
-    "test": {"steps": ["probe-recipe"], "times": 5}
+    "test": {
+      "steps": [
+        "probe-recipe"
+      ],
+      "times": 5
+    }
   }
 }

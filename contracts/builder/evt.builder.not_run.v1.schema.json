@@ -50,7 +50,7 @@
           "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
           "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
           "platform": {"enum": ["linux", "macos", "windows"]},
-          "arch": {"type": "string", "pattern": "^[a-z0-9_]+$"},
+          "arch": {"enum": ["x86_64", "aarch64"]},
           "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
         },
         "required": ["unit", "build"]
@@ -77,5 +77,13 @@
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     }
   },
-  "required": ["reason", "purpose", "unit"]
+  "required": ["reason", "purpose", "unit"],
+  "oneOf": [
+    {
+      "description": "No builder or tester of the platform asked could take it: `platform` and `arch` are the platform asked, not a host's.",
+      "properties": {"not_run_cause": {"const": "no-builder"}},
+      "required": ["not_run_cause", "arch"]
+    },
+    {"properties": {"not_run_cause": {"enum": ["invalid-request", "ended", null]}}}
+  ]
 }
