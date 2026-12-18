@@ -350,6 +350,9 @@ enum Bound<P> {
     Unbound,
 }
 
+/// The census listing and the binding of each PID [`settle`] tried to pin.
+type Settled<P> = (Vec<u32>, BTreeMap<u32, Bound<P>>);
+
 /// Bind every listed PID except the leader, then list again, until a listing
 /// holds only PIDs bound before it was taken: that listing is the census, and
 /// every identity it classifies was pinned before it, as with a single pin
@@ -361,7 +364,7 @@ fn settle<P>(
     leader: u32,
     mut list: impl FnMut() -> io::Result<Vec<u32>>,
     mut bind: impl FnMut(u32) -> Bound<P>,
-) -> io::Result<(Vec<u32>, BTreeMap<u32, Bound<P>>)> {
+) -> io::Result<Settled<P>> {
     let mut bound = BTreeMap::new();
     let ready = |bound: &BTreeMap<u32, Bound<P>>, pid: &u32| {
         *pid == leader || matches!(bound.get(pid), Some(Bound::Pinned(_) | Bound::Zombie(_)))
@@ -591,7 +594,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(next, 11 + MAX_INCOMPLETE as u32);
-        assert!(bound.get(&census[1]).is_none());
+        assert!(!bound.contains_key(&census[1]));
 
         let mut binds = 0;
         let (census, bound) = settle(
