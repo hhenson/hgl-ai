@@ -6,10 +6,11 @@ Status: proposed. Measured on 2026-12-18 at `main` `5e11af68`. Methods are at th
 
 - One repository, one Cargo workspace, one version (`2026.12.10`), one lock file with 452
   packages.
-- 26 crates, 629,504 lines of Rust, 5,335 test functions.
-- One 79 MB binary, `hgl-ai`, holds every service and every command. On linux192 it runs as
-  the hub, the coordinator, the bridges, the builder, the console, the Slack gateway and the
-  scheduler. A fix to one of them ships all of them.
+- 26 crates, 629,504 lines of Rust and about 5,300 test functions (5,335 by a text count,
+  which also matches a few attributes inside strings and comments).
+- One 79 MB binary, `hgl-ai`, holds every service and every command. On the hub host it
+  runs as the hub, the coordinator, the bridges, the builder, the console, the Slack
+  gateway and the scheduler. A fix to one of them ships all of them.
 - Four crates hold 62% of the code: `gh` 185,348 lines (29%), `install` 75,997, `build`
   68,887 and `hgl-ai` (the command line) 57,152.
 - One recipe, `recipes/hgl-ai.toml`, with 74 steps. 56 of them are integration steps.
@@ -133,7 +134,8 @@ the whole workspace (`recipes/hgl-ai.toml`, the `test` step, hgl-ai#1698).
 
 ## What a change touches today
 
-427 changes that touch a crate landed between 4 and 18 December.
+427 changes that touch a crate landed between 4 December (12:00, +04:00) and `main`
+`5e11af68` on 18 December.
 
 | Crates touched by one change | Changes | Share |
 | --- | ---: | ---: |
@@ -156,20 +158,28 @@ From the hub's build records for hgl-ai.
 | The same: 90th percentile | 24.4 min | 53.8 min |
 | Runs in that window | 25 | 23 |
 | Target | under 15 min | under 15 min |
-| Gate builds, 15 to 18 December | 105 | 104 |
-| Their wall time: median, 90th percentile | 21.3, 38.9 min | 43.9, 51.2 min |
-| Steps run by a gate build: median | 57 of 73 | 52 of 64 |
-| Sum of the step times of a gate build: median | 34.5 min | 43.7 min |
-| Share of that in integration and fixture steps | 86% | 89% |
-| Share in the workspace test, lint and format steps | 10% | 9% |
-| Processor time of a gate build: median | 7.3 hours | 2.1 hours |
-| Peak memory of the workspace test step: median | 19.1 GB | 8.6 GB |
+| Gate builds, 15 to 18 December (an estimate: see the methods) | 102 | 103 |
+| Their wall time: median, 90th percentile | 21.3, 38.9 min | 44.1, 51.2 min |
+| Of them, finished in under 15 minutes | 19 | 9 |
+| Steps run by a gate build: median | 57.5 of 73 | 52 of 64 |
+| Sum of the step times of a gate build: median | 34.6 min | 43.8 min |
+| Share of all step time in integration and fixture steps | 84% | 87% |
+| Share in the workspace test, lint and format steps | 13% | 11% |
+| Processor time of a gate build: median | 7.6 hours | 2.1 hours |
+| Peak memory of the workspace test step: median | 19.0 GB | 8.6 GB |
 
-- On Linux the steps overlap: 34.5 minutes of steps in 21.3 minutes of wall time. On macOS
+- The two shares are of step time, summed over all those builds. They are not shares of
+  wall time. The integration and fixture steps are the 56 steps named `-integration` and
+  five more that start real processes or build fixtures: `role-image-context`,
+  `build_cli`, `macos-client-handover-fixture`, `seatbelt-launch` and
+  `release-back-credentials`. The workspace steps are `test`, `clippy` and `fmt`.
+- The integration and fixture steps compile their own test binaries. So these shares do
+  not separate compiling from running, and no figure here is the compiler's share.
+- On Linux the steps overlap: 34.6 minutes of steps in 21.3 minutes of wall time. On macOS
   they do not: the wall time equals the sum of the steps. The Mac builders run a gate's
   steps one after another (hgl-ai#2364, filed on 2026-12-18 and being fixed apart from this
   proposal).
-- The 209 gate builds of those three days used 1,061 processor hours.
+- The 205 gate builds of those three days used 1,060 processor hours.
 - A seat's own build, between gates, has a median of 4.4 minutes on Linux, and its 90th
   percentile is 24.2 minutes.
 - Across all repositories on 17 December, the time from the gate's start to its end, summed
@@ -178,14 +188,15 @@ From the hub's build records for hgl-ai.
 
 ## What the baseline says
 
-1. **The time is in integration steps, not in the compiler.** Compiling, linting and unit
-   testing the whole workspace is a tenth of a gate. The rest is steps that start real
-   processes, real hubs and real git, and nearly every change selects most of them.
+1. **Most of a gate is integration and fixture steps.** They are 84% to 87% of the step
+   time, against 11% to 13% for the workspace's own test, lint and format steps. They
+   start real processes, real hubs and real git, and nearly every change selects most of
+   them. How much of a gate is the compiler is not measured.
 2. **The path filters are already fine-grained, and they do not help,** because the code
    under them is not. A change to `config` or `proto` is a change to everything, and 43% of
-   changes touch three crates or more.
-3. **macOS is the long pole**: 44 to 49 minutes at the median, for every change, including
-   changes to services that run only on the Linux hub host. Running its steps side by side
+   the changes that touch a crate touch three or more.
+3. **macOS is the long pole**: 44 to 49 minutes at the median, also for changes to
+   services that run only on the Linux hub host. Running its steps side by side
    (hgl-ai#2364) will shorten it. It will not change which steps a change selects.
 4. **One binary means one unit of build, test and deploy.** Nothing can be built, proven or
    shipped alone.
@@ -195,14 +206,17 @@ From the hub's build records for hgl-ai.
 - Graph: `cargo metadata --no-deps`. Rebuild sets are the crates that reach the changed
   crate through normal dependencies. Relink sets add the test-only dependencies.
 - Lines are all `.rs` files under each crate, tests included. Test functions are counted by
-  their `#[test]` and `#[tokio::test]` attributes.
+  a text search for their `#[test]` and `#[tokio::test]` attributes, so the count includes
+  a few matches inside strings and comments.
 - Gate steps selected: the recipe's `paths` globs matched against `crates/<name>/src/lib.rs`
   (or `main.rs`). Step times are medians over the gate builds of 15 to 18 December.
-- Changes: `git log --first-parent --since=2026-12-04` on `main`, by the crate directories
-  each commit touches.
+- Changes: `git log --first-parent --since='2026-12-04 12:00 +0400' 5e11af68`, by the crate
+  directories each commit touches.
 - Build records: `hgl-ai build list --repo hgl-ai --limit 600` (13 to 18 December). A gate
-  build is one asked for by the hub or the controller. Running, stopped and not-run builds
-  are left out.
+  build is one asked for by the hub or the controller and not limited to named steps: four
+  such builds of one or two steps are left out. This filters on the requester. It is not
+  the join of gate requests that `hgl-ai build speed` makes, so the three-day figures are
+  estimates. Running, stopped and not-run builds are left out.
 - Boundaries: counted from the source by a reader under my direction; I recounted the
   streams and buckets, the settings tables, the forge methods, the commands and the schema
   files.

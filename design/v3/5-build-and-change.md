@@ -14,7 +14,8 @@ units/<unit>/recipe.toml                   how it is built and tested
 units/<unit>/...                           its manifest, lock file, source and tests
 ```
 
-`unit.toml` is the unit's own statement of its boundary. The gate and the deploy read it.
+`unit.toml` is the unit's own statement of its boundary. The unit writes it, in its own
+changes. `checks`, the deploy and the command line read it.
 
 ```toml
 name      = "bridge"
@@ -22,8 +23,8 @@ job       = "Delivers each note to its seat by starting a turn."
 language  = "rust"
 platforms = ["linux", "macos", "windows"]
 provides  = ["bridge.seat.v1", "bridge.turn.v1", "bridge.account.v1", "bridge.run.v1"]
-consumes  = ["roles.turn-request.v1", "roles.turn-result.v1", "rules.document.v1", "usage.account.v1",
-             "builder.verdict.v1", "scheduler.tick.v1"]
+consumes  = ["roles.turn-request.v1", "roles.turn-result.v1", "rules.document.v1",
+             "usage.account.v1", "builder.verdict.v1", "scheduler.tick.v1"]
 commands  = ["bridge"]
 ```
 
@@ -35,11 +36,13 @@ commands  = ["bridge"]
    proven at, in its lock file. A change to the kit changes no unit until that unit takes
    the new commit, in a change of its own.
 3. **Contracts are read from the same commit.** That is safe because a contract only grows
-   (V5), and `checks` refuses a contract change that does anything else. A unit names the
-   major version it uses, such as `builder.verdict.v1`, and nothing finer.
+   inside a major version (V5), and `checks` refuses a change to one that does anything
+   else. A unit names the major version it uses, such as `builder.verdict.v1`, and nothing
+   finer.
 4. **Third-party packages are compiled once for each builder,** through a shared compile
-   cache keyed by package and version. `checks` reports a unit whose third-party versions
-   lag the others. They are brought level one unit at a time.
+   cache. Its key is a fingerprint of all that changes the output: package, version,
+   features, target, profile and compiler. `checks` reports a unit whose third-party
+   versions lag the others. They are brought level one unit at a time.
 
 ## What a unit's gate runs
 
@@ -55,14 +58,20 @@ The gate never builds, links or starts another unit. A unit's integration tier r
 that unit changes, which is requirement 3 of `design/4-non-functional.md` with nothing left
 to choose by path.
 
-The gate runs on the platforms in `unit.toml`. A unit that runs only on the hub host is
-gated on Linux only. That leaves a platform out, so it is the owner's choice, recorded
-beside the unit's `platforms` line with who decided, when and why, as requirement 7 asks.
+The gate runs on the platforms that the root-owned landing settings ask for the unit. With
+no row for a unit, that is every platform the repository is gated on. The `platforms` line
+of `unit.toml` says where the unit may be installed. It does not choose the gate, so a pull
+request cannot lower its own gate. A unit that runs only on the hub host is gated on Linux
+only once the owner has set that row, with who decided, when and why, as requirement 7
+asks. That is an owner step with sudo, like every landing setting (hgl-ai#2356). Deploy
+installs a version on a host only where its gate passed on that host's platform.
 
 `checks` runs first, in seconds, before any compile:
 
 - the change touches one unit, or the contracts, or the kit, or documents;
-- a contract change only adds, and adds an example for what it adds;
+- a contract change inside a major version only adds, and adds an example for what it
+  adds; a new major version is new files beside the old; a major version's files are
+  removed only when no `unit.toml` names it;
 - the unit's `consumes` and `provides` name contracts that exist.
 
 ## The change unit
@@ -77,8 +86,11 @@ request opens.
 2. The unit that provides it, and each unit that reads it. These do not wait on each other:
    each is written and tested against the examples, so they proceed side by side once the
    contract has landed.
-3. A removal, if the feature retires something, last: an old major version goes when
-   `unit.toml` of no unit names it.
+3. A removal, if the feature retires something, last and in three steps. Each reader moves
+   to the new major version. The provider then stops serving the old one: deploy rolls
+   that version only when no installed version of a reader, and none kept for roll-back,
+   still consumes the old one, so a pinned host holds the retirement back. Last, the old
+   version's files leave `contracts/`, which `checks` allows when no `unit.toml` names it.
 
 A change to the kit follows the same shape: the kit, then each unit that needs the new
 commit.
@@ -95,14 +107,15 @@ Step 6 of the order the owner approved on hgl-ai#2356 on 2026-12-18.
 | Order | Unit | The change | Gate |
 | --- | --- | --- | --- |
 | 1 | contracts | `rules.document.v1`: a hold gains an optional `until`. Two examples. | `checks` |
-| 2 | rules | Accepts and checks `until`. `hgl-ai hold set --until`. | rules: Linux |
-| 2 | bridge | Treats a hold whose `until` has passed as no hold. | bridge: Linux, macOS, Windows |
+| 2 | rules | Accepts and checks `until`. `hgl-ai hold set --until`. Removes a hold at its end, as a new revision. | rules: Linux |
 | 2 | console | Shows when each hold ends. | console: Linux |
 
-Four small changes. The three at order 2 run side by side. None of them builds or tests
-the coordinator, the lander, the builder or the installer. Today the same feature would be
-one change to at least `proto`, `bus`, `bridge` and the command line, and a change to
-`proto` alone selects 47 of the 74 gate steps on Linux.
+Three small changes. The two at order 2 run side by side. The bridge and the coordinator
+do not change: each acts on the holds that the document has, and a hold that has ended is
+no longer in it. None of the three builds or tests the coordinator, the lander, the
+builder or the installer. The gates shown are those of open choice 3 (a). Today the same
+feature would be one change to at least `proto`, `bus`, `bridge` and the command line, and
+a change to `proto` alone selects 47 of the 74 gate steps on Linux.
 
 ## What "each item builds and tests itself" requires
 
@@ -111,12 +124,12 @@ one change to at least `proto`, `bus`, `bridge` and the command line, and a chan
 | Repositories | One repository can stay: a unit is a directory, not a repository. See the open choice in the [README](README.md#open-choices-for-the-owner). |
 | Workspaces | None over the units. No shared lock file, no shared version. |
 | Versioning | A unit's version is a commit of `main` that changed it. Nothing is bumped by hand. The kit is named by commit. A contract's major version is in its name. |
-| Contracts | Every boundary has a schema and examples. A contract only grows. Two major versions are served side by side while readers move. |
-| The gate | Finds the unit from the changed paths. Runs that unit's recipe, on that unit's platforms. Reuses a verdict for the same unit tree. |
-| The builder | A compile cache shared across units. An artifact for each unit, kept by version. |
+| Contracts | Every boundary has a schema and examples. A contract only grows. Two major versions are served side by side while readers move, and the old one is served until no installed or kept version reads it. |
+| The gate | Finds the unit from the changed paths. Runs that unit's recipe, on the platforms the landing settings ask for it. States each verdict for the head and `main` in hand; uses the work of an earlier build only when all that the unit's build reads is the same. |
+| The builder | A compile cache shared across units, keyed by a build fingerprint. An artifact for each unit, kept by version. |
 | Tests | No test of one unit starts another unit. Fakes come from the contract examples, not from another unit's code. |
 | Review | A reviewer reads one unit's diff against its contracts. |
-| Deploy | Rolls one unit. Keeps the version before. Runs the rehearsal first. |
+| Deploy | Rolls one unit. Keeps the version before. Runs the rehearsal first. Knows what each installed and kept version consumes. |
 | The rehearsal | Runs the release set together, with fake seats, before each roll and every night (V11). It is the only cross-unit test. |
 
 ## What it costs
@@ -130,16 +143,16 @@ one change to at least `proto`, `bus`, `bridge` and the command line, and a chan
    uses, instead of sharing `proto`.
 4. **Third-party packages are held level by a check,** not by one lock file.
 5. **One hub identity for each unit that is a service,** and one for the operator, so the
-   hub can enforce one writer (V2). The installer
-   creates them.
+   hub can enforce one writer (V2). The installer creates them.
 
 ## Targets
 
 To be measured on the first units; none of this is measured yet.
 
 - Every unit's gate is under 15 minutes on each of its platforms. That is today's target,
-  met by no hgl-ai gate today.
+  which the median gate misses: 19 of 102 Linux gates and 9 of 103 macOS gates finished
+  inside it (page 1).
 - A unit owns a few of today's steps, not 57 of them. No single step of today's recipe has
   a median over 4.6 minutes on Linux or 7.9 on macOS.
-- The 13 units that run only on the hub host have no macOS gate. Today every change waits
-  44 to 49 minutes for it.
+- The 13 units that run only on the hub host have no macOS gate, once the owner has set
+  that (open choice 3). Today the median change waits 44 to 49 minutes for it.

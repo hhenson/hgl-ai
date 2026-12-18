@@ -6,7 +6,7 @@ is the owner's.
 ## What kind of program this is
 
 hgl-ai is glue. It passes messages over the hub, runs git, calls the forge and starts other
-programs: vendor CLIs, compilers, tests. It computes almost nothing. On linux192 its 25
+programs: vendor CLIs, compilers, tests. It computes almost nothing. On the hub host its 25
 processes use 647 MB of memory in all. Speed at run time is not a constraint, and any
 language below is fast enough.
 
@@ -19,7 +19,7 @@ prove and change this glue fastest, with the fewest faults reaching `main`.
 | --- | --- | --- |
 | Size | 629,504 lines of Rust. 54% is test code. | `main` `5e11af68`; the split is by a script, not the compiler |
 | Growth | 12% in four days (14 to 18 December). | hgl-ai#2356 |
-| Where a gate's time goes | 10% in compiling, linting and unit tests. 86% (Linux) and 89% (macOS) in integration steps. | [Baseline](1-baseline.md) |
+| Where a gate's step time goes | 13% (Linux) and 11% (macOS) in the workspace's test, lint and format steps. 84% and 87% in integration and fixture steps, which also compile their own test binaries. | [Baseline](1-baseline.md) |
 | Processor time of the workspace test step, cache partly warm | 49 minutes, median | Build records, 146 runs |
 | Its peak memory | 19.1 GB median, 21.0 GB highest, under a 40 GB cap | The same |
 | Issues that name a memory cap or waiting for memory | 23 | Issue search, all 1,505 issues |
@@ -28,7 +28,7 @@ prove and change this glue fastest, with the fewest faults reaching `main`.
 | Windows | The binary does not build there. | `recipes/hgl-ai.toml:2` |
 | Faults in production code of the kind Rust exists to prevent | 1 of 153 sampled defects: a lock held across a wait, found in review. One issue reports a panic in production code. | hgl-ai#1887, #1318 |
 | Faults from the Rust toolchain | 2 of 153, or 8 counting borderline cases. | The sample below |
-| Rewrite at stake | 291,000 lines of code and 339,000 of tests, with 5,335 tests. | The same script |
+| Rewrite at stake | 291,000 lines of code and 339,000 of tests, with about 5,300 tests (a text count). | The same script |
 
 ### The defects, sampled
 
@@ -109,8 +109,9 @@ it. The console's web page is already TypeScript and stays outside that count.
 
 **The case for staying with Rust.**
 
-- The loop is slow because of structure, not the compiler: a tenth of a gate is compile,
-  lint and unit tests. v3 fixes the loop in any language.
+- The loop is slow because every change selects most of the integration steps: they are
+  84% to 87% of a gate's step time. How much of that is compiling is not measured. v3
+  shortens the loop in any language.
 - When agents write the code and no person reads most of it, the compiler is the first
   reviewer, and it costs no tokens. A weaker one moves that work to tests and model review.
 - The record may be clean because of the language. Go would add nil faults, ignored errors

@@ -16,7 +16,7 @@ Every other page follows from these. Each is short enough to check by looking.
 | Rule | Statement |
 | --- | --- |
 | **V1. One job, one unit.** | A unit is one directory with its own manifest, lock file, recipe, version and artifact. It does one job. |
-| **V2. One writer for each fact.** | Every subject, document and file has exactly one unit that writes it. The hub's permissions enforce it. |
+| **V2. One writer for each fact.** | Every event, document and file has exactly one unit that writes it. A request or a note is addressed to one unit or seat, whose contract lists who may send it. The hub's permissions enforce both. |
 | **V3. Units meet only at contracts.** | A contract is a message, a document, a command or a file, with a schema and examples. No unit links another unit's code. |
 | **V4. Two layers under a unit, no more.** | A unit builds against the contracts and the kit, at published versions. Nothing else of ours is under it. |
 | **V5. A contract grows, it does not change.** | Inside a major version a contract only gains optional parts, and a reader ignores what it does not know. A break is a new major version, served beside the old one until the last reader has moved. |
@@ -145,7 +145,7 @@ That is the whole build-time graph. Its depth is two, for every unit.
 | **kit** | Connects a unit to the hub, its settings and its health check. | Nothing. | Inside each unit. |
 | **checks** | Checks the repository's own rules: one change, one unit; a contract only grows. | Nothing. | The builder. |
 | **rules** | Holds what the owner adjusts, and changes it in one step. | The rules document. | Hub host. |
-| **state** | Builds the shared picture from events. | The picture: tasks, pull requests, seats, builds. | Hub host. |
+| **state** | Builds the shared picture from events. | The picture: tasks, pull requests, seats, hosts. | Hub host. |
 | **coordinator** | Decides the next step of each task, by rule, with no model. | Assignments, review requests, send-backs, land requests. | Hub host. |
 | **lander** | Moves `main`, one proven change at a time. | `main`. The landing record. | Hub host. |
 | **forge adaptor** | Translates between the hub and the forge. | Everything written through the forge API. Forge events on the hub. | Hub host. |
@@ -227,7 +227,7 @@ This table is against the code, not against `design/`. The code has not converge
 | Every command lives in one crate that links 23 others. | Each unit owns its command group. |
 | One recipe of 74 steps. | One short recipe for each unit. |
 | A feature is one change across 3.1 crates on average. | A feature is one change for each unit, in order. |
-| Every change is gated on Linux and macOS. | A unit is gated on the platforms it runs on. |
+| Every change is gated on Linux and macOS. | A unit is gated on the platforms it runs on, where the owner has set that. |
 
 Where today's code falls, for orientation only. Migration is planned after the owner agrees
 the architecture.

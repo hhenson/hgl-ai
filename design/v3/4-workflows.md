@@ -82,8 +82,9 @@ sequenceDiagram
 ```
 
 - Crosses: bridge, roles, tree, cap, seat adaptor, builder, forge adaptor.
-- The bridge acknowledges the note only when the turn result is in. A turn that dies leaves
-  the note in place.
+- The bridge acknowledges the note when it has published the turn's end, clean or failed.
+  A turn that dies is a failed turn. The coordinator decides, by rule, whether it runs
+  again, and nothing else retries it (workflow 7).
 - No turn waits on a build. The role pushes, asks for the build and ends the turn. The
   verdict starts the next turn. On a pass the role publishes Ready with no model run; on a
   failure the model gets the builder's summary.
@@ -107,6 +108,7 @@ sequenceDiagram
     participant A as forge adaptor
     participant L as lander
     Ro->>C: evt.roles.ready (head)
+    A->>C: evt.forge.pr (the pull request, at that head)
     R-->>C: doc.rules (who may review what)
     C->>B: note.REVIEWER review (pull request, head, full or delta)
     B->>Rv: runs roles turn
@@ -121,6 +123,9 @@ sequenceDiagram
 ```
 
 - Crosses: roles, coordinator, bridge, forge adaptor, lander. Reads: rules.
+- The coordinator asks for the review when it has both the Ready and the pull request at
+  that head. If the adaptor is slow the review waits. It is never asked without a pull
+  request to name.
 - A receipt names one head. A push makes `evt.forge.pr` (head moved), and every unit that
   holds a receipt or a verdict for the old head drops it. One exception, as in `design/`: a
   receipt carries over a merge of `main` that touches none of the reviewed code. The lander
@@ -145,7 +150,7 @@ sequenceDiagram
     participant Bu as builder (each platform)
     participant K as checks
     participant F as Forge
-    L->>Bu: req.builder.run (gate, head on main, the unit's platforms)
+    L->>Bu: req.builder.run (gate, head on main, the platforms the landing settings ask)
     Bu->>F: git fetch
     Bu->>K: runs checks (one change one unit, contracts only grow)
     Bu->>Bu: finds the unit the change touches, runs that unit's recipe under cap
@@ -155,9 +160,15 @@ sequenceDiagram
 - Crosses: lander, builder, checks, cap.
 - The builder runs one unit's recipe: its unit tests, its contract tests and its own
   integration tier. Nothing of another unit is built or run.
-- A verdict for the same tree, recipe and platform is reused, whoever asked first. So the
-  author's build before Ready is usually the gate's build.
-- A unit that runs only on the Linux hub host is gated on Linux only.
+- A verdict is evidence about one head merged onto one `main`. The work under it can be
+  used again, whoever asked first, when everything the unit's build reads is the same: the
+  unit's merged tree, the contracts it names, the kit commit, the recipe, the platform and
+  the toolchain. The builder then states a new verdict for the head and `main` asked
+  about, in seconds. So the author's build before Ready is usually the gate's work, and
+  the gate's verdict is still its own.
+- The platforms of a gate come from the root-owned landing settings, not from the change.
+  A unit that runs only on the Linux hub host is gated on Linux only once the owner has
+  set that.
 
 ## 5. Landing
 
@@ -176,7 +187,7 @@ sequenceDiagram
         L->>Bu: req.builder.run (gate, head on the new main)
         Bu-->>L: evt.builder.verdict
     end
-    L->>F: git merge to main, only if main is still the one proven
+    L->>F: git merge to main, only if the head and main are still the two proven
     L->>A: evt.lander.landed (head, main before, main after)
     A->>F: closes the issue, one comment
     L->>C: evt.lander.landed
@@ -190,6 +201,10 @@ sequenceDiagram
 - The lander merges the reviewed head and never pushes to an author's branch. So the head
   that a receipt names is the head that lands, and an author does not chase `main`. Only a
   real conflict goes back to the author.
+- When `main` moves, the receipt stands: it is about the head, and the head has not
+  changed. The verdict does not stand, so the gate is asked again for the head on the new
+  `main`. Where the move touched nothing that the unit's build reads, the builder answers
+  from the work it has.
 - The lander's job ends at the merge. What follows is done by the units that read
   `evt.lander.landed`. The builder takes the landed recipe. The coordinator closes the
   task and, where another repository pins the landed one, sends a `pin` note. The role
@@ -232,6 +247,11 @@ sequenceDiagram
 - After a roll-back the unit stays pinned at the version before. The pin is a row of the
   rules document: the owner sees it with its reason and lifts it in one command.
 - One unit is rolled at a time, and only it restarts.
+- Deploy rolls what runs: services and commands. A change to **contracts** or the **kit**
+  has nothing to roll. It reaches a host inside the next unit built with it.
+- A version that stops providing a contract is rolled only when no installed version of
+  another unit, and none kept for roll-back, still consumes it. So a pin or a kept version
+  holds a retirement back.
 - The rehearsal is the one place where units run together (V11). A failure there means a
   contract lacks an example. The fix adds the example, then fixes the unit.
 - A change to the rules document is not a deploy.
@@ -248,21 +268,34 @@ sequenceDiagram
     participant X as each unit
     participant C as coordinator
     O->>D: hgl-ai restart HOST
-    D->>R: req.rules.set (a hold on that host's seats, which lifts by itself)
+    D->>R: req.rules.set (a hold on that host's seats, with an end)
     R->>B: doc.rules (the new revision)
     B->>B: starts no new turn, lets running turns finish
-    D->>SM: reboots the host when its turns have ended (doc.state.seat)
+    B->>D: evt.bridge.seat (held, at that revision), for each seat when its turn has ended
+    D->>SM: reboots the host, when every seat of the host is held
     SM->>X: starts every unit
     X->>X: resumes its durable consumer where it stopped
-    X->>C: evt.UNIT.up (version)
+    X->>D: evt.UNIT.up (version)
+    D->>R: req.rules.set (clears its hold, when the host's units are up)
+    R->>B: doc.rules (the hold is gone)
     B->>C: evt.bridge.turn (failed, restart) for a turn that did not survive
-    B->>B: the hold is over, because this bridge started after it was set
     C->>B: note.SEAT again for a turn that failed, by rule
 ```
 
 - Crosses: deploy, rules, bridge, every unit, coordinator.
-- One command for a planned restart. A crash is the same picture without the first five
-  lines.
+- One command for a planned restart. A crash is the same picture from "starts every
+  unit", with no hold to clear.
+- The drain is acknowledged. Deploy reboots only when each seat of the host is reported
+  held under this hold, and the bridge reports that when the seat's turn has ended. A
+  turn that runs too long is the operator's to end or to wait for.
+- The hold is deploy's, and deploy clears it when the host's units are up. A bridge that
+  restarts does not lift it. The hold's end is a backstop: rules removes a hold that
+  deploy never cleared.
+- One party runs a failed turn again: the coordinator, by rule, with a new note. The
+  bridge acknowledges a note when it has published the turn's end, clean or failed. When
+  it starts, it finds each note whose turn it had started and not ended, reports that turn
+  as failed (restart), and does not start it again. So the hub's redelivery and the
+  coordinator cannot both run a turn.
 - Nothing is lost, because a unit acknowledges a message only after it has published the
   result. Nothing is done twice, because every handler keys its work by the message's id.
 - A unit keeps nothing only in memory that another unit needs. **state** can be deleted and
@@ -293,6 +326,10 @@ sequenceDiagram
   is recorded just after. `design/` has it the other way round: see page 7.
 - A typed value (a cap, a pool, an account order, a hold, a schedule) is checked before it
   is written. A text rule is read by the controller seat at its next turn.
+- The reason is the asker's own text, kept with the change. It is not the owner's words.
+  Only the **owner** unit states those, from a face that proved who the owner is or from
+  the operator, marked as relayed. A change that rests on an owner's ruling names the
+  thread of that ruling.
 - `hgl-ai rules revert N` puts back revision N. `hgl-ai rules log` shows every change with
   its reason.
 - One exception, by the owner's ruling of 2026-12-18 on hgl-ai#2356 ("OK for now"): landing
@@ -304,5 +341,6 @@ sequenceDiagram
 
 A feature never adds a new crossing by itself. It is planned as: the contract that changes,
 the unit that provides it, the units that read it. Each is one change, gated alone, landed
-by workflow 5 and deployed by workflow 6, and the coordinator starts the next when the one
-before has landed. See [the build and change unit](5-build-and-change.md).
+by workflow 5 and deployed by workflow 6. The contract lands first. The provider and the
+readers are then worked side by side, and the coordinator unblocks each change when what it
+waits on has landed. See [the build and change unit](5-build-and-change.md).

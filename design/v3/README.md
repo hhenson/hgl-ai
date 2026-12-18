@@ -20,10 +20,11 @@ The owner asked for this on 2026-12-18:
 ## The proposal in six lines
 
 1. **Today everything is one unit.** 26 crates, one binary, one recipe. The median gate
-   takes 21 minutes on Linux and 44 to 49 on macOS, and 43% of changes touch three crates
-   or more.
-2. **The time is in integration steps, not in the compiler:** 86% to 89% of a gate, against
-   10% for compiling, linting and unit tests.
+   takes 21 minutes on Linux and 44 to 49 on macOS, and 43% of the changes that touch a
+   crate touch three or more.
+2. **Most of a gate is integration and fixture steps:** 84% to 87% of its step time, against
+   11% to 13% for the workspace's own test, lint and format steps. How much of either is
+   compiling is not measured.
 3. **v3 keeps the thirteen parts that `design/` draws and adds twelve.** 25 units, each
    with one job, its own build, its own version and its own artifact. Each fact has one
    writer.
@@ -110,7 +111,8 @@ Recommended: **(a)**. The contract change gates in seconds, and readers can star
 as it lands.
 
 **3. Platforms by unit.** Example: the coordinator runs only on the Linux hub host.
-- (a) A unit is gated on the platforms it runs on, recorded in its `unit.toml`.
+- (a) A unit is gated on the platforms it runs on. The owner sets them for each unit in
+  the root-owned landing settings, so a change cannot lower its own gate.
 - (b) Every unit is gated on every platform, as today.
 
 Recommended: **(a)**. It removes the 44 to 49 minute macOS gate from 13 units.

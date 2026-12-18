@@ -88,7 +88,8 @@ change.
    proven before a deploy and every night, not for each change. Open choice 4.
 2. **O3, O6 and the platforms of a unit.** A unit that runs only on the hub host is gated
    on that host's platform. That leaves a platform out, so by requirement 7 it is the
-   owner's recorded choice. Open choice 3.
+   owner's recorded choice: a row of the root-owned landing settings, not a line of the
+   unit's own files. Open choice 3.
 3. **O7 and the lander.** The lander merges with git, an established tool. It no longer
    uses the forge's own merge. See the features drawn again.
 4. **O1 and V6.** One feature is more changes, so more reviews. A contract change is a
@@ -287,7 +288,7 @@ v3 keeps the words of `design/README.md`. These change or are new.
 | --- | --- | --- |
 | Component | A part, described by what it does. | Unit: a part that is also built, tested, versioned and deployed alone. |
 | Note | A typed message to a seat or a service. | A typed message to a seat. To a unit it is a request. |
-| Request | "A direct request stays direct." | A named contract that asks one unit for one thing. The answer is an event. |
+| Request | "A direct request stays direct." | A named contract that asks one unit for one thing. It gets a reply, and what the unit then did is an event. |
 | Lander | Runs the train and publishes the gate status. The forge merges. | Moves `main`: checks the evidence and merges. |
 | Train | The ordered line of approved changes, each built on those ahead. | Not used. A queue, one landing at a time. |
 | Gate | The forge's checks, and one status from the lander for the rest. | The lander's check of the evidence. |
