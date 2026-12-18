@@ -7,9 +7,9 @@
     "sender": "tester",
     "about": {
       "repo": "demo",
-      "issue": 40,
+      "issue": 12,
       "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-      "ask": "20261218-163500-4c2a19"
+      "ask": "req-0104-7c1e"
     },
     "to": "seat-a"
   },

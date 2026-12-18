@@ -35,6 +35,7 @@
     "method": "scope",
     "memory_limit": false,
     "time_limit": false,
+    "stopped": false,
     "peak_bytes": 53687091200,
     "mem_bytes": 68719476736,
     "started": true

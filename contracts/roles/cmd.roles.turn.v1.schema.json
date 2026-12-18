@@ -94,6 +94,11 @@
             },
             "review": {
               "type": "boolean"
+            },
+            "tree": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
+              "description": "Added (card): the key of the checkout the turn runs in (cmd.tree.make, cmd.tree.copy), a copy's for a debugger or a reviewer; absent, the task's tree. A role's build of a copy: the turn's `target.tree` (cmd.roles.turn) is the copy's key; the role's req.builder.run names it in its body's `tree`; the bridge refuses a `tree` that is not one of the seat's own trees for that task; the builder runs `tree record TREE --build ID` with it. Absent: the task's tree, `<host>=<repo>=<issue>`."
             }
           },
           "required": [
@@ -512,7 +517,7 @@
               "warning": {
                 "type": "string",
                 "pattern": "^soft-limit-[A-Za-z0-9_-]{1,149}$",
-                "description": "The warning: its evt.roles.limit envelope id (v2 Event::for_soft_limit_warning)."
+                "description": "A warning-scoped answer: the warning's evt.roles.limit envelope id (v2 Event::for_soft_limit_warning). Absent: a turn-level end."
               },
               "decision": {
                 "type": "object",
@@ -557,17 +562,45 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 512
+              },
+              "by": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+                "description": "Added (card): the hub identity that sent the req.bridge.run, as the hub checked it: the coordinator, the controller's bridge (bridge.<host>) or the operator."
               }
             },
             "required": [
               "turn",
-              "warning",
               "decision",
               "reason"
             ],
-            "description": "v2 SoftLimitAnswer (crates/proto/src/soft_limit.rs): the controller's decision, which req.bridge.run carried to the bridge."
+            "description": "v2 SoftLimitAnswer (crates/proto/src/soft_limit.rs), `warning` optional for an end: the decision that req.bridge.run carried to the bridge.",
+            "oneOf": [
+              {
+                "required": [
+                  "warning"
+                ],
+                "description": "A warning-scoped answer, go-on or end (v2 SoftLimitAnswer): applied only where `warning` is the turn's newest warning, not yet answered, before the hard limit."
+              },
+              {
+                "properties": {
+                  "warning": {
+                    "maxLength": 0,
+                    "description": "Absent: a present warning is never empty."
+                  },
+                  "decision": {
+                    "properties": {
+                      "action": {
+                        "const": "end"
+                      }
+                    }
+                  }
+                },
+                "description": "A turn-level end (req.bridge.run `end` with `turn` and no `warning`): applied whenever the turn runs, before its first warning or after any, from any sender that req.bridge.run admits. Added (card): v2 ends a turn only from a warning."
+              }
+            ]
           },
-          "description": "Lines on stdin, one JSON object each: the bridge writes a req.bridge.run decision whose sender the hub checked as the controller to the one running `roles turn` whose request has that turn_id, and to no other. Roles applies an answer only where `turn` is its turn_id and `warning` its newest warning, not yet answered, before the hard limit; it ignores any other, as v2 does. go-on moves only the next soft deadline; end stops the run, which fails with the ending controller-ended and the reason."
+          "description": "Lines on stdin, one JSON object each: the bridge writes each req.bridge.run decision for a turn, after the hub checked its sender (req.bridge.run's senders), to the one running `roles turn` whose request has that turn_id, and to no other. Roles ignores a line whose `turn` is not its turn_id. A warning-scoped answer applies only to its newest warning, not yet answered, before the hard limit, and is otherwise ignored, as v2 does; go-on moves only the next soft deadline. A turn-level end applies at once. An applied end stops the run, which fails with the ending controller-ended and the reason."
         }
       },
       "description": "Added (card): the live control exchange of a running turn, on the command's stdio and keyed by the turn id: v2 Job.soft_limit_replies and the soft-limit events beside the run. It ends with the result."

@@ -43,8 +43,8 @@
               },
               "key": {
                 "type": "string",
-                "pattern": "^[A-Za-z0-9._-]{1,256}$",
-                "description": "Added (#2386): the tree's key (cmd.tree.make, cmd.tree.copy). Absent from v2's rows of a task's tree, where it is v2 tree_key(host, seat, task, review); required of a copy and a main tree."
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
+                "description": "Added (#2386): the row's key (cmd.tree.make, cmd.tree.copy). A tree's key names one checkout on one host, in fields that `=` parts (no host, repository or seat holds `=`), so the three forms never meet: a task's tree `<host>=<repo>=<issue>`, one per task and host, whoever its user (a seat, or the builder), so a handoff keeps it; a copy `<host>=<repo>=<issue>=<purpose>-<n>`, purpose review, debug, test or gate and n assigned by tree; a main tree `<host>=<repo>`. Absent only from a v2 row of a task's tree, whose name is v2's tree_key."
               },
               "seat": {
                 "type": "string",

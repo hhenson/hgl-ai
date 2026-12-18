@@ -11,6 +11,7 @@
     "status": 137,
     "command_status": 137,
     "memory_limit": true,
-    "time_limit": false
+    "time_limit": false,
+    "stopped": false
   }
 }

@@ -78,8 +78,7 @@
           "issue": 12
         },
         "released": {
-          "step": "dec-311",
-          "barred": true
+          "step": "dec-311"
         }
       }
     ]

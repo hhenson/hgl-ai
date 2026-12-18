@@ -125,9 +125,11 @@
                     "kind",
                     "v",
                     "time",
-                    "sender"
+                    "sender",
+                    "seat",
+                    "role"
                   ],
-                  "description": "envelope.v1 (contracts/common), whole, as the bridge stamped it: `id` is the event id a requester correlates with the answer to it, and `seat` and `role` are the sender's."
+                  "description": "envelope.v1 (contracts/common), whole, as the bridge stamped it: `id` is the event id a requester correlates with the answer to it, and `seat` and `role` (required: every message sent here is a role's) are the sender's."
                 },
                 "body": {
                   "description": "The body, by that kind's contract."
@@ -137,7 +139,49 @@
                 "env",
                 "body"
               ],
-              "description": "v2 Sent.note: the complete stamped message that went to the hub, {env, body}. Added to what v2 prints."
+              "description": "v2 Sent.note: the complete stamped message that went to the hub, {env, body}. Added to what v2 prints.",
+              "oneOf": [
+                {
+                  "properties": {
+                    "env": {
+                      "properties": {
+                        "kind": {
+                          "const": "note.report"
+                        },
+                        "about": {
+                          "required": [
+                            "ask"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "to",
+                        "about"
+                      ]
+                    },
+                    "body": {
+                      "type": "object",
+                      "required": [
+                        "ask"
+                      ]
+                    }
+                  },
+                  "description": "A report: the seat it is for (`to`) and the ask it answers in `about.ask`, by which the bridge resumes that seat's wait. Reader check: `about.ask` equals the body's `ask`; the bridge refuses a report whose two differ, or whose ask is not one that `to` waits on."
+                },
+                {
+                  "properties": {
+                    "env": {
+                      "properties": {
+                        "kind": {
+                          "pattern": "^(evt\\.[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+|note\\.(r|re|rep|repo|repor|[a-qs-z][a-z0-9_-]*|r[a-df-z0-9_-][a-z0-9_-]*|re[a-oq-z0-9_-][a-z0-9_-]*|rep[a-np-z0-9_-][a-z0-9_-]*|repo[a-qs-z0-9_-][a-z0-9_-]*|repor[a-su-z0-9_-][a-z0-9_-]*|report[a-z0-9_-]+))$",
+                          "description": "Any kind but note.report."
+                        }
+                      }
+                    }
+                  },
+                  "description": "Any other message."
+                }
+              ]
             },
             "repo": {
               "type": [

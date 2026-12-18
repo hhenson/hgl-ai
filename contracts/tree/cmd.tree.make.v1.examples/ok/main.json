@@ -11,7 +11,7 @@
     "user": "builder"
   },
   "result": {
-    "key": "host-b.main.demo",
+    "key": "host-b=demo",
     "dir": "main/demo",
     "reused": true
   }

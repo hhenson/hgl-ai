@@ -1,0 +1,44 @@
+{
+  "env": {
+    "id": "evt-0031-7c1e",
+    "kind": "evt.bridge.turn",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    }
+  },
+  "body": {
+    "id": "20261218T190000Z-host-a-seat-a-4242-11",
+    "host": "host-a",
+    "seat": "seat-a",
+    "role": "implementor",
+    "runtime": "claude",
+    "family": "claude",
+    "model": "opus",
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12,
+      "review": false
+    },
+    "started_at": "20261218T190000Z",
+    "phase": "ended",
+    "ended_at": "20261218T190900Z",
+    "duration_ms": 540000,
+    "outcome": "clean",
+    "actions": [
+      {
+        "kind": "command",
+        "at": "20261218T190500Z",
+        "argv": "hgl-ai note send --kind ready",
+        "exit": 0
+      }
+    ],
+    "files_changed": 0,
+    "notes": [],
+    "override": "req-0095-7c1e"
+  }
+}

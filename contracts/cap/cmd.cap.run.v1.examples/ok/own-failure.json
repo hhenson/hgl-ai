@@ -13,6 +13,7 @@
     "command_status": 101,
     "method": "rlimit",
     "memory_limit": false,
-    "time_limit": false
+    "time_limit": false,
+    "stopped": false
   }
 }

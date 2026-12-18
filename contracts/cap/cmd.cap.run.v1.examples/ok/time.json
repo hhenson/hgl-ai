@@ -19,6 +19,7 @@
     "method": "rlimit",
     "memory_limit": false,
     "time_limit": true,
+    "stopped": false,
     "killed": false,
     "text": "hgl-ai cap: the 30m time limit was reached; sent TERM to the command (exit status 143)"
   }

@@ -101,7 +101,7 @@
         },
         "stopped": {
           "type": "boolean",
-          "description": "Ended by a stop from outside."
+          "description": "v2 CapOutcome.stopped: ended by a stop from outside. Always written, so the cases do not overlap."
         },
         "killed": {
           "type": "boolean",
@@ -140,7 +140,8 @@
         "status",
         "command_status",
         "memory_limit",
-        "time_limit"
+        "time_limit",
+        "stopped"
       ],
       "description": "The result line on stderr, last and once, where the command ran: v2 CapOutcome (crates/cap/src/lib.rs), every field under its name; left out of it: none. Added: `cap`, `text` (v2's printed line), `mem_bytes` (CapSpec). It tells the command's own exit from a hard limit: memory_limit, else time_limit, else stopped, with status 137 or 143; otherwise none of them, and status is command_status (reader check). Reader check (beyond the schema): stderr holds at most one result line; two are a failed run.",
       "oneOf": [
@@ -227,7 +228,7 @@
     "exit",
     "lines"
   ],
-  "description": "cmd.cap.run: `hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit] [--profile NAME] [--soft SIZE] [--soft-time DUR] -- CMD...` (v2 Args, crates/hgl-ai/src/cmd/cap.rs). Added: the two soft flags (card) and `--profile NAME`, the sandbox profile the command runs in (#2404). SIZE, as v2 parse_size: a number (digits, a fraction allowed, `1.5`, `.5`) and a unit, any case: B, K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB, P/PB/PiB, all powers of 1024 (`16G`, `64GiB`, `512mb`); surrounding blanks are trimmed; pattern ^\\s*([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([Bb]|[KkMmGgTtPp]([Ii]?[Bb])?)\\s*$; reader check: not zero, not over u64. DUR, as v2 parse_duration: an integer and s, m, h or d, lower case, or a bare integer of seconds (`240`); pattern ^\\s*[0-9]+[smhd]?\\s*$. One `soft` line each time a soft limit passes, and the run goes on; once the command ran, one `result` line with v2 CapOutcome: the limit hit and the peak. Exit, as v2 final_status, and equal to result.status (reader check): the memory limit gives the command's 137 or 143, else 137; the time limit or a stop gives 137 where KILL was needed, else 143; otherwise the command's own status. No result, an `error` instead: 127, the command was not found; 126, it could not be started; 1, cap itself failed; 2, a usage error. The schema ties the exit to the result: exit 0 only with a result of status 0 and no limit hit, and a result or an error on every exit; both is refused.",
+  "description": "cmd.cap.run: `hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit] [--profile NAME] [--soft SIZE] [--soft-time DUR] -- CMD...` (v2 Args, crates/hgl-ai/src/cmd/cap.rs). Added: the two soft flags (card) and `--profile NAME`, the sandbox profile the command runs in (#2404). SIZE, as v2 parse_size: a number (digits, a fraction allowed, `1.5`, `.5`) and a unit, any case: B, K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB, P/PB/PiB, all powers of 1024 (`16G`, `64GiB`, `512mb`); surrounding blanks are trimmed; pattern ^\\s*([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([Bb]|[KkMmGgTtPp]([Ii]?[Bb])?)\\s*$; reader check: not zero, not over u64. DUR, as v2 parse_duration: an integer and s, m, h or d, lower case, or a bare integer of seconds (`240`); pattern ^\\s*[0-9]+[smhd]?\\s*$. One `soft` line each time a soft limit passes, and the run goes on; once the command ran, one `result` line with v2 CapOutcome: the limit hit and the peak. Exit, as v2 final_status, and equal to result.status (reader check): the memory limit gives the command's 137 or 143, else 137; the time limit or a stop gives 137 where KILL was needed, else 143; otherwise the command's own status. No result, an `error` instead: 127, the command was not found; 126, it could not be started; 1, cap itself failed; 2, a usage error. The schema ties the exit to the result: exit 0 only with a result of status 0 and no limit hit, and a result or an error on every exit, never both.",
   "oneOf": [
     {
       "properties": {
@@ -245,6 +246,10 @@
               "const": 0
             }
           }
+        },
+        "error": {
+          "maxLength": 0,
+          "description": "No error line where a result is written: a present error is never empty."
         }
       },
       "required": [
@@ -269,6 +274,10 @@
               ]
             }
           }
+        },
+        "error": {
+          "maxLength": 0,
+          "description": "No error line where a result is written: a present error is never empty."
         }
       },
       "required": [
@@ -795,6 +804,10 @@
               ]
             }
           }
+        },
+        "error": {
+          "maxLength": 0,
+          "description": "No error line where a result is written: a present error is never empty."
         }
       },
       "required": [
@@ -811,12 +824,16 @@
             126,
             127
           ]
+        },
+        "result": {
+          "type": "null",
+          "description": "No result where an error line is written."
         }
       },
       "required": [
         "error"
       ],
-      "description": "No result: the command did not run, or cap failed."
+      "description": "No result, an error line instead: the command did not run, or cap failed."
     }
   ]
 }

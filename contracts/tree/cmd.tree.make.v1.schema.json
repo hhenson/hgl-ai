@@ -209,8 +209,8 @@
           "properties": {
             "key": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9._-]{1,256}$",
-              "description": "Added (#2386): the tree's key, the name every tree command takes for this one checkout: a task's tree v2 tree_key `<host>.<seat>.<repo>-<issue>` (`builder` in the seat's place for the builder's), v2's review tree `<host>.<seat>.<repo>-<issue>-review`; any other copy `<host>.<seat-or-builder>.<repo>-<issue>-<purpose>-<n>`, n assigned by tree; a repository's main tree `<host>.main.<repo>`."
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
+              "description": "Added (#2386): the key, which remove, set-branch and record take for this one checkout. A tree's key names one checkout on one host, in fields that `=` parts (no host, repository or seat holds `=`), so the three forms never meet: a task's tree `<host>=<repo>=<issue>`, one per task and host, whoever its user (a seat, or the builder), so a handoff keeps it; a copy `<host>=<repo>=<issue>=<purpose>-<n>`, purpose review, debug, test or gate and n assigned by tree; a main tree `<host>=<repo>`."
             },
             "dir": {
               "type": "string",
@@ -448,8 +448,8 @@
           "properties": {
             "key": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9._-]{1,256}$",
-              "description": "Added (#2386): the tree's key, the name every tree command takes for this one checkout: a task's tree v2 tree_key `<host>.<seat>.<repo>-<issue>` (`builder` in the seat's place for the builder's), v2's review tree `<host>.<seat>.<repo>-<issue>-review`; any other copy `<host>.<seat-or-builder>.<repo>-<issue>-<purpose>-<n>`, n assigned by tree; a repository's main tree `<host>.main.<repo>`."
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
+              "description": "Added (#2386): the key, which remove, set-branch and record take for this one checkout. A tree's key names one checkout on one host, in fields that `=` parts (no host, repository or seat holds `=`), so the three forms never meet: a task's tree `<host>=<repo>=<issue>`, one per task and host, whoever its user (a seat, or the builder), so a handoff keeps it; a copy `<host>=<repo>=<issue>=<purpose>-<n>`, purpose review, debug, test or gate and n assigned by tree; a main tree `<host>=<repo>`."
             },
             "dir": {
               "type": "string",

@@ -57,6 +57,7 @@
         "body": {
           "id": "20261218-163500-4c2a19",
           "repo": "demo",
+          "issue": 12,
           "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
           "purpose": "ready",
           "unit": "demo",

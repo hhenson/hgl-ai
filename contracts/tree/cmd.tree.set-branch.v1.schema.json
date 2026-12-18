@@ -19,7 +19,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.set-branch: `hgl-ai tree set-branch TREE BRANCH --json` (v2 SetBranchArgs): TREE is a tree's key as make and list print it (v2 `<host>.<seat>.<repo>-<issue>`). Refused (code `not-clean`) on a tree that is not clean, with v2 Refresh::Blocked's reason.",
+  "description": "cmd.tree.set-branch: `hgl-ai tree set-branch TREE BRANCH --json` (v2 SetBranchArgs): TREE is a tree's key as make and list print it (or v2's tree_key `<host>.<seat>.<repo>-<issue>`, of a tree v2 made). Refused (code `not-clean`) on a tree that is not clean, with v2 Refresh::Blocked's reason.",
   "oneOf": [
     {
       "properties": {
@@ -33,8 +33,17 @@
           "properties": {
             "key": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9._-]{1,256}$",
-              "description": "The tree's key."
+              "oneOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
+                  "description": "v3's key."
+                },
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                  "description": "v2's tree_key, of a tree v2 made."
+                }
+              ],
+              "description": "The tree's key. A tree's key names one checkout on one host, in fields that `=` parts (no host, repository or seat holds `=`), so the three forms never meet: a task's tree `<host>=<repo>=<issue>`, one per task and host, whoever its user (a seat, or the builder), so a handoff keeps it; a copy `<host>=<repo>=<issue>=<purpose>-<n>`, purpose review, debug, test or gate and n assigned by tree; a main tree `<host>=<repo>`. v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]`, of a tree v2 made, has no `=` and is taken too."
             },
             "branch": {
               "type": "string",

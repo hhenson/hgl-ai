@@ -20,7 +20,7 @@
     "from_build": "20261218-164657-83181b"
   },
   "result": {
-    "key": "host-a.seat-d.demo-12-debug-1",
+    "key": "host-a=demo=12=debug-1",
     "dir": "work/demo-12.debug-1",
     "reused": false,
     "file": {

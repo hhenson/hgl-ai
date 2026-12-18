@@ -1,6 +1,6 @@
 {
   "args": [
-    "host-a.seat-a.demo-12",
+    "host-a=demo=12",
     "q12-fix",
     "--json"
   ],

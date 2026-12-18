@@ -11,7 +11,7 @@
   "body": {
     "way": "tree-remove",
     "item": {
-      "id": "host-a.seat-a.demo-12"
+      "id": "host-a=demo=12"
     },
     "reason": "stale"
   }

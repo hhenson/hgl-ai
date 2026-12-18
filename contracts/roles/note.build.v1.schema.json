@@ -552,5 +552,5 @@
     "log_dir",
     "steps"
   ],
-  "description": "note.build: the builder's: the summary of a build the seat asked for. From v2 Summary as receipt_body writes it (crates/build-client/src/store.rs, crates/proto/src/build.rs): in v2 the summary comes back as a `receipt` note from `builder-<label>`. The request is req.builder.run (#2387); env.about.ask names it, and `id` stays the build's. Its fields and patterns are those of #2387's evt.builder.built, which is the same Summary: one definition, and whichever of #2386 and #2387 lands second takes the other's by $ref. Left out: none of Summary. Added: `arch` (#2387, card)."
+  "description": "note.build: the builder's: the summary of a build the seat asked for. From v2 Summary as receipt_body writes it (crates/build-client/src/store.rs, crates/proto/src/build.rs): in v2 the summary comes back as a `receipt` note from `builder-<label>`. The request is req.builder.run (#2387); env.about.ask is its envelope id (doc.bridge.task asks[].id), which the builder carries from the request to evt.builder.built and this note, and `id` stays the build's. Its fields and patterns are those of #2387's evt.builder.built, which is the same Summary: one definition, and whichever of #2386 and #2387 lands second takes the other's by $ref. Left out: none of Summary. Added: `arch` (#2387, card)."
 }

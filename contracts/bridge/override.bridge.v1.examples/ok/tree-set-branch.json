@@ -11,7 +11,7 @@
   "body": {
     "way": "tree-set-branch",
     "item": {
-      "id": "host-a.seat-a.demo-12",
+      "id": "host-a=demo=12",
       "host": "host-a"
     },
     "reason": "the tree stands at the wrong branch",

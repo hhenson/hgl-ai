@@ -7,7 +7,7 @@
   ],
   "exit": 0,
   "result": {
-    "key": "host-a.seat-a.demo-12",
+    "key": "host-a=demo=12",
     "dir": "work/demo-12",
     "branch": null,
     "local_branch": null,

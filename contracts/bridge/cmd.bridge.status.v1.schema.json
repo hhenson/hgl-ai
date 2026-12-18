@@ -431,9 +431,10 @@
                       "off",
                       "wait",
                       "released",
+                      "barred",
                       "away"
                     ],
-                    "description": "Why it starts no turn: the seat runs a turn, is held, is limited, is stopped under a restart hold, is off; the seat waits on an ask of the task (`ask`); the task was taken from the seat (`released`); the seat's bridge is away."
+                    "description": "Why it starts no turn: the seat runs a turn, is held, is limited, is stopped under a restart hold, is off; the seat waits on an ask of the task (`ask`); the task was taken from the seat (`released`); the note answers an ask that the task document bars (`barred`), whether or not a release is in force; the seat's bridge is away."
                   },
                   "text": {
                     "type": "string",
@@ -462,7 +463,7 @@
                   "ask": {
                     "type": "string",
                     "pattern": "^[A-Za-z0-9_-]{1,160}$",
-                    "description": "wait: the ask the seat waits on (doc.bridge.task asks[].id)."
+                    "description": "wait: the ask the seat waits on (doc.bridge.task asks[].id). barred: the barred ask the note answers (doc.bridge.task barred[])."
                   },
                   "released": {
                     "type": "object",
@@ -471,16 +472,12 @@
                         "type": "string",
                         "pattern": "^[A-Za-z0-9_-]{1,160}$",
                         "description": "The coordinator's step that took the task from the seat."
-                      },
-                      "barred": {
-                        "type": "boolean",
-                        "description": "The note answers an ask that the release bars: it never starts a turn at this seat."
                       }
                     },
                     "required": [
                       "step"
                     ],
-                    "description": "released: the release in force (doc.bridge.task taken). The operator moves the note to the seat that has the task, or drops it."
+                    "description": "released: the release in force (doc.bridge.task taken); the operator moves the note to the seat that has the task, or drops it. barred: the release that barred the ask (an entry of doc.bridge.task releases), where the reader names it; it need not be in force."
                   }
                 },
                 "required": [
@@ -514,6 +511,18 @@
                       "ask"
                     ],
                     "description": "wait names the task and the ask."
+                  },
+                  {
+                    "properties": {
+                      "waits": {
+                        "const": "barred"
+                      }
+                    },
+                    "required": [
+                      "task",
+                      "ask"
+                    ],
+                    "description": "barred names the task and the barred ask. It never starts a turn at this seat, also after the seat gets the task again; the operator drops it."
                   },
                   {
                     "properties": {

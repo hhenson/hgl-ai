@@ -93,12 +93,12 @@
             "pattern": "^[A-Za-z0-9_-]{1,160}$",
             "description": "A note's envelope id."
           },
-          "description": "Added: every note the turn admitted, written before it starts, so a restart failure names them (evt.bridge.turn notes)."
+          "description": "Added: every note the turn admitted, written before it starts, so a restart failure names them (evt.bridge.turn notes). Empty only for a turn that the `ready` override started; `override` then names its request."
         },
         "override": {
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{1,160}$",
-          "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+          "description": "Added (card): the envelope id of the `ready` override request that started the turn, where it has no note."
         },
         "ended_at": {
           "type": "string",

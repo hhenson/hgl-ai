@@ -19,7 +19,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.record: `hgl-ai tree record TREE --build ID --json`, TREE a tree's key as make, copy and list print it: the tree as it stands, as a commit kept under the build's id; no branch moves and no file changes. From v2 the builder's stage(src, dir, id), which takes the directory; the key is added (#2386).",
+  "description": "cmd.tree.record: `hgl-ai tree record TREE --build ID --json`, TREE a tree's key as make, copy and list print it: the tree as it stands, as a commit kept under the build's id; no branch moves and no file changes. From v2 the builder's stage(src, dir, id), which takes the directory; the key is added (#2386). TREE, for a role's build of a copy: the turn's `target.tree` (cmd.roles.turn) is the copy's key; the role's req.builder.run names it in its body's `tree`; the bridge refuses a `tree` that is not one of the seat's own trees for that task; the builder runs `tree record TREE --build ID` with it. Absent: the task's tree, `<host>=<repo>=<issue>`.",
   "oneOf": [
     {
       "properties": {

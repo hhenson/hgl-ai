@@ -170,8 +170,8 @@
           "properties": {
             "key": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9._-]{1,256}$",
-              "description": "Added (#2386): the copy's key, which remove, set-branch and record take for this copy alone: `<host>.<seat-or-builder>.<repo>-<issue>-<purpose>-<n>`, n assigned by tree; v2's review tree `<host>.<seat>.<repo>-<issue>-review` stays valid for a review copy."
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
+              "description": "Added (#2386): the key, which remove, set-branch and record take for this one checkout. A tree's key names one checkout on one host, in fields that `=` parts (no host, repository or seat holds `=`), so the three forms never meet: a task's tree `<host>=<repo>=<issue>`, one per task and host, whoever its user (a seat, or the builder), so a handoff keeps it; a copy `<host>=<repo>=<issue>=<purpose>-<n>`, purpose review, debug, test or gate and n assigned by tree; a main tree `<host>=<repo>`."
             },
             "dir": {
               "type": "string",

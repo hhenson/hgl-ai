@@ -6,7 +6,7 @@
   "result": [
     {
       "host": "host-b",
-      "key": "host-b.main.demo",
+      "key": "host-b=demo",
       "repo": "demo",
       "path": "main/demo",
       "branch": "main",
@@ -18,7 +18,7 @@
     },
     {
       "host": "host-a",
-      "key": "host-a.seat-d.demo-12-debug-1",
+      "key": "host-a=demo=12=debug-1",
       "seat": "seat-d",
       "task": {
         "repo": "demo",
@@ -35,7 +35,7 @@
     },
     {
       "host": "host-a",
-      "key": "host-a.builder.demo-12-gate-1",
+      "key": "host-a=demo=12=gate-1",
       "seat": "builder",
       "task": {
         "repo": "demo",

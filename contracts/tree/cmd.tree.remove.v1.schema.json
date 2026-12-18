@@ -33,8 +33,17 @@
           "properties": {
             "key": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9._-]{1,256}$",
-              "description": "The removed tree's key."
+              "oneOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
+                  "description": "v3's key."
+                },
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                  "description": "v2's tree_key, of a tree v2 made."
+                }
+              ],
+              "description": "The removed tree's key. A tree's key names one checkout on one host, in fields that `=` parts (no host, repository or seat holds `=`), so the three forms never meet: a task's tree `<host>=<repo>=<issue>`, one per task and host, whoever its user (a seat, or the builder), so a handoff keeps it; a copy `<host>=<repo>=<issue>=<purpose>-<n>`, purpose review, debug, test or gate and n assigned by tree; a main tree `<host>=<repo>`. v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]`, of a tree v2 made, has no `=` and is taken too."
             },
             "dir": {
               "type": "string",
@@ -71,7 +80,17 @@
               "type": "array",
               "items": {
                 "type": "string",
-                "pattern": "^[A-Za-z0-9._-]{1,256}$"
+                "oneOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
+                    "description": "v3's key."
+                  },
+                  {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                    "description": "v2's tree_key, of a tree v2 made."
+                  }
+                ],
+                "description": "A tree's key names one checkout on one host, in fields that `=` parts (no host, repository or seat holds `=`), so the three forms never meet: a task's tree `<host>=<repo>=<issue>`, one per task and host, whoever its user (a seat, or the builder), so a handoff keeps it; a copy `<host>=<repo>=<issue>=<purpose>-<n>`, purpose review, debug, test or gate and n assigned by tree; a main tree `<host>=<repo>`. v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]`, of a tree v2 made, has no `=` and is taken too."
               },
               "description": "Added (card): removing a task's tree, the keys of its copies on this host removed with it."
             }

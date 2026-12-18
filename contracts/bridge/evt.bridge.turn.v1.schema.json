@@ -379,12 +379,12 @@
         ],
         "description": "v2 EventNoteRef, with the note's envelope id added."
       },
-      "description": "Added (card): every note the turn admitted, by envelope id, in the order admitted: each note of a coalesced turn, and for a restart failure each note that doc.bridge.task's turn lists. Reader check: at least one, and each one's doc.bridge.note.<id> has this turn as its end. The coordinator holds a note over only when a turn's ended or failed names it."
+      "description": "Added (card): every note the turn admitted, by envelope id, in the order admitted: each note of a coalesced turn, and for a restart failure each note that doc.bridge.task's turn lists. Empty only for a turn that the `ready` override started with no note; `override` then names it. Reader check: a turn without `override` names at least one note, and each named note's doc.bridge.note.<id> has this turn as its end; a turn with `override` and no note is over by its ended or failed alone. The coordinator holds a note over only when a turn's ended or failed names it."
     },
     "override": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,160}$",
-      "description": "Added (card): a turn that the bridge's `ready` override started."
+      "description": "Added (card): the envelope id of the `ready` override request (req.bridge.override) that started the turn. It is the turn's cause where `notes` is empty: its ended or failed answers that request, also after a restart."
     },
     "ending": {
       "type": "object",

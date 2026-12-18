@@ -9,8 +9,8 @@
     },
     "by": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.'\\u0080-\\uffff-]([A-Za-z0-9 _.'\\u0080-\\uffff-]{0,29}[A-Za-z0-9_.'\\u0080-\\uffff-])?$",
-      "description": "v2 Note.by: the owner's handle (check_handle, crates/proto/src/note.rs): 1 to 31 letters, digits, spaces or -_.' with no space at either end, Unicode letters and digits among them (Rust char::is_alphanumeric); only an owner note has it. The pattern admits any character beyond U+007F; that it is a letter or a digit is a reader check, as v2's."
+      "pattern": "^([A-Za-z0-9_.'-]|[^\\x00-\\x7F])(([A-Za-z0-9 _.'-]|[^\\x00-\\x7F]){0,29}([A-Za-z0-9_.'-]|[^\\x00-\\x7F]))?$",
+      "description": "v2 Note.by: the owner's handle (check_handle, crates/proto/src/note.rs): 1 to 31 letters, digits, spaces or -_.' with no space at either end, Unicode letters and digits among them (Rust char::is_alphanumeric); only an owner note has it. The pattern admits any character beyond U+007F, in every plane (`𐐀`, U+10400, as Rust's is_alphanumeric does); that it is a letter or a digit is a reader check, as v2's."
     },
     "priority": {
       "enum": [

@@ -6,7 +6,7 @@
   ],
   "exit": 0,
   "result": {
-    "key": "host-a.seat-r.demo-40-review",
+    "key": "host-a=demo=40=review-1",
     "dir": "work/demo-40.review",
     "reused": false,
     "file": {

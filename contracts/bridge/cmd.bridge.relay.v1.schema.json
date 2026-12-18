@@ -427,7 +427,48 @@
                     "env",
                     "body"
                   ],
-                  "description": "v2 Sent.note: the note as sent, a whole message."
+                  "description": "v2 Sent.note: the note as sent, a whole message.",
+                  "oneOf": [
+                    {
+                      "properties": {
+                        "env": {
+                          "properties": {
+                            "kind": {
+                              "const": "note.report"
+                            },
+                            "about": {
+                              "required": [
+                                "ask"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "about"
+                          ]
+                        },
+                        "body": {
+                          "type": "object",
+                          "required": [
+                            "ask"
+                          ]
+                        }
+                      },
+                      "description": "A report: the ask it answers in `about.ask`. Reader check: equal to the body's `ask` (cmd.roles.note-send)."
+                    },
+                    {
+                      "properties": {
+                        "env": {
+                          "properties": {
+                            "kind": {
+                              "pattern": "^note\\.(r|re|rep|repo|repor|[a-qs-z][a-z0-9_-]*|r[a-df-z0-9_-][a-z0-9_-]*|re[a-oq-z0-9_-][a-z0-9_-]*|rep[a-np-z0-9_-][a-z0-9_-]*|repo[a-qs-z0-9_-][a-z0-9_-]*|repor[a-su-z0-9_-][a-z0-9_-]*|report[a-z0-9_-]+)$",
+                              "description": "Any note but note.report."
+                            }
+                          }
+                        }
+                      },
+                      "description": "Any other note."
+                    }
+                  ]
                 },
                 "main": {
                   "type": "string",
@@ -639,7 +680,99 @@
             "send": {
               "properties": {
                 "kind": {
-                  "pattern": "^req\\."
+                  "const": "req.builder.run"
+                }
+              }
+            }
+          }
+        },
+        "reply": {
+          "properties": {
+            "ok": {
+              "description": "reply.v1 (contracts/common) of req.builder.run: accepted with `value.id`, the build id, or refused with the reason. The bridge hands the client no accepted result without the id. Inlined until #2419 lands; then a `$ref` with this restriction.",
+              "type": "object",
+              "required": [
+                "id",
+                "state"
+              ],
+              "properties": {
+                "id": {
+                  "description": "The request's id: its envelope `id`.",
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,160}$"
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "accepted",
+                    "refused"
+                  ],
+                  "description": "The builder answers accepted or refused (req.builder.run)."
+                },
+                "reason": {
+                  "description": "Why it was refused: for a person, and for the asker to act on.",
+                  "type": "string",
+                  "minLength": 1
+                },
+                "value": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+                      "description": "The build id, as the request's body `id` (v2 check_build_id). Reader check: equal to it."
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ],
+                  "description": "accepted: the build id (req.builder.run)."
+                },
+                "repeated": {
+                  "description": "The request was asked again under the same id: this answers what was done the first time.",
+                  "type": "boolean"
+                }
+              },
+              "oneOf": [
+                {
+                  "properties": {
+                    "state": {
+                      "const": "accepted"
+                    }
+                  },
+                  "required": [
+                    "value"
+                  ]
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "refused"
+                    }
+                  },
+                  "required": [
+                    "reason"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      },
+      "description": "send of req.builder.run: the builder's reply.v1, accepted with the build id or refused. The body's `tree` names the copy a build is of (cmd.tree.record): the bridge refuses one that is not a key of the seat's own trees for the task, and fills none in."
+    },
+    {
+      "properties": {
+        "request": {
+          "required": [
+            "send"
+          ],
+          "properties": {
+            "send": {
+              "properties": {
+                "kind": {
+                  "pattern": "^req\\.((b|bu|bui|buil|build|builde|[ac-z][a-z0-9-]*|b[a-tv-z0-9-][a-z0-9-]*|bu[a-hj-z0-9-][a-z0-9-]*|bui[a-km-z0-9-][a-z0-9-]*|buil[a-ce-z0-9-][a-z0-9-]*|build[a-df-z0-9-][a-z0-9-]*|builde[a-qs-z0-9-][a-z0-9-]*|builder[a-z0-9-]+)\\.[a-z][a-z0-9_-]*|builder\\.(r|ru|[a-qs-z][a-z0-9_-]*|r[a-tv-z0-9_-][a-z0-9_-]*|ru[a-mo-z0-9_-][a-z0-9_-]*|run[a-z0-9_-]+))$",
+                  "description": "Any request but req.builder.run, which has its own branch."
                 }
               }
             }
@@ -674,7 +807,7 @@
                   "minLength": 1
                 },
                 "value": {
-                  "description": "The value asked for, as the request's contract says: for req.builder.run, accepted with `{\"id\": \"<build id>\"}`."
+                  "description": "The value asked for, as the request's contract says."
                 },
                 "repeated": {
                   "description": "The request was asked again under the same id: this answers what was done the first time.",
@@ -707,7 +840,7 @@
           }
         }
       },
-      "description": "send of a request: the unit's reply.v1."
+      "description": "send of a request other than req.builder.run: the unit's reply.v1."
     },
     {
       "properties": {

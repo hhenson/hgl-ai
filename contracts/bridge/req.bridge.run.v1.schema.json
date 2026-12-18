@@ -102,7 +102,7 @@
     "decision",
     "reason"
   ],
-  "description": "req.bridge.run: end a run or a wait, or let a run go on to a new soft limit. From v2 SoftLimitAnswer (crates/proto/src/soft_limit.rs), sent today as a control note to the seat; `wait` is added. The reply is reply.v1.",
+  "description": "req.bridge.run: end a run or a wait, or let a run go on to a new soft limit. From v2 SoftLimitAnswer (crates/proto/src/soft_limit.rs), sent today as a control note to the seat; `wait` is added. The reply is reply.v1. An `end` with `turn` and no `warning` ends that turn at once, before its first warning or after any; roles' `control.in` carries it (cmd.roles.turn).",
   "oneOf": [
     {
       "properties": {

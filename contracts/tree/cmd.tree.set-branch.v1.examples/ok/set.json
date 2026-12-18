@@ -1,12 +1,12 @@
 {
   "args": [
-    "host-a.seat-a.demo-12",
+    "host-a=demo=12",
     "q12-fix",
     "--json"
   ],
   "exit": 0,
   "result": {
-    "key": "host-a.seat-a.demo-12",
+    "key": "host-a=demo=12",
     "branch": "q12-fix"
   }
 }

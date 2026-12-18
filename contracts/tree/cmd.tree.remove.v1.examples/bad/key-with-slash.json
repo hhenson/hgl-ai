@@ -1,6 +1,6 @@
 {
   "args": [
-    "host-a.seat-d.demo-12-debug-1",
+    "host-a=demo=12=debug-1",
     "--json"
   ],
   "exit": 0,

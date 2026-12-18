@@ -198,8 +198,17 @@
           "properties": {
             "id": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9._-]{1,256}$",
-              "description": "The tree's key, as `tree list` prints it (cmd.tree.list): `<host>.<seat>.<repo>-<issue>`, a review copy's `...-review`, another copy's `<host>.<seat-or-builder>.<repo>-<issue>-<purpose>-<n>`, a main tree's `<host>.main.<repo>`."
+              "oneOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
+                  "description": "v3's key."
+                },
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                  "description": "v2's tree_key, of a tree v2 made."
+                }
+              ],
+              "description": "The tree's key, as `tree list` prints it (cmd.tree.list). A tree's key names one checkout on one host, in fields that `=` parts (no host, repository or seat holds `=`), so the three forms never meet: a task's tree `<host>=<repo>=<issue>`, one per task and host, whoever its user (a seat, or the builder), so a handoff keeps it; a copy `<host>=<repo>=<issue>=<purpose>-<n>`, purpose review, debug, test or gate and n assigned by tree; a main tree `<host>=<repo>`. v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]`, of a tree v2 made, has no `=` and is taken too."
             },
             "host": {
               "type": "string",
@@ -227,8 +236,17 @@
           "properties": {
             "id": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9._-]{1,256}$",
-              "description": "v2 SetBranchArgs.TREE: the tree's key, as `tree list` prints it."
+              "oneOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
+                  "description": "v3's key."
+                },
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                  "description": "v2's tree_key, of a tree v2 made."
+                }
+              ],
+              "description": "v2 SetBranchArgs.TREE: the tree's key, as `tree list` prints it. A tree's key names one checkout on one host, in fields that `=` parts (no host, repository or seat holds `=`), so the three forms never meet: a task's tree `<host>=<repo>=<issue>`, one per task and host, whoever its user (a seat, or the builder), so a handoff keeps it; a copy `<host>=<repo>=<issue>=<purpose>-<n>`, purpose review, debug, test or gate and n assigned by tree; a main tree `<host>=<repo>`. v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]`, of a tree v2 made, has no `=` and is taken too."
             },
             "host": {
               "type": "string",

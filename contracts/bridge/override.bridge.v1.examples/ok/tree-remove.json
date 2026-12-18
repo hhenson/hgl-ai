@@ -11,7 +11,7 @@
   "body": {
     "way": "tree-remove",
     "item": {
-      "id": "host-a.seat-a.demo-12-debug-1",
+      "id": "host-a=demo=12=debug-1",
       "host": "host-a"
     },
     "reason": "the debugger's copy outlived its turn"
