@@ -1,6 +1,50 @@
 {
-  "args": [],
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
   "exit": 0,
+  "request": {
+    "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "seat": "seat-a",
+    "role": "implementor",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "opus"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12
+    },
+    "notes": [
+      {
+        "seq": 115923,
+        "delivery": 2,
+        "note": {
+          "env": {
+            "id": "note-0007-7c1e",
+            "kind": "note.assign",
+            "v": 1,
+            "time": "20261218T163000Z",
+            "sender": "coordinator",
+            "to": "seat-a",
+            "about": {
+              "repo": "demo",
+              "issue": 12
+            }
+          },
+          "body": {
+            "text": "Read the issue body in full.\n",
+            "class": "complex"
+          }
+        }
+      }
+    ]
+  },
   "result": {
     "outcome": "failed",
     "messages": []

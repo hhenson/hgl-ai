@@ -16,6 +16,7 @@
   "body": {
     "text": "Tests for build 20261218-164657-83181b.\n",
     "build": "20261218-164657-83181b",
+    "times": 5,
     "asker": "seat-a",
     "ask": "evt-0023-7c1e"
   }

@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "note-0012-7c1e",
+    "kind": "note.sendback",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 40,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+    },
+    "to": "seat-a"
+  },
+  "body": {
+    "text": "[coord] Sendback demo#40: the pre-check failed.\n",
+    "branch": "q12-fix",
+    "sendback_class": "precheck"
+  }
+}

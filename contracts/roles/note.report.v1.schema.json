@@ -16,7 +16,7 @@
     "ask": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,160}$",
-      "description": "The evt.roles.asked it answers."
+      "description": "The ask it answers: the evt.roles.asked envelope id, as the debug or write-tests note's `ask` and env.about.ask carry it. The bridge resumes the asking seat's wait by it."
     },
     "build": {
       "type": "string",
@@ -31,17 +31,38 @@
     "branch": {
       "type": "string",
       "minLength": 1,
-      "description": "The probe branch."
+      "description": "The probe branch: a test writer's tests, on top of the exact commit tested; a debugger's proposed change, where it pushed one."
     },
     "head": {
       "type": "string",
       "pattern": "^[0-9a-f]{40}$",
-      "description": "A full commit."
+      "description": "The probe branch's head commit."
     }
   },
   "required": [
     "text",
-    "of"
+    "of",
+    "ask"
   ],
-  "description": "note.report: a role's: a debugger's cause and proposed change, or a test writer's tests and what they showed, to the seat that asked. No v2 source. The text is v2's Note.body."
+  "description": "note.report: a role's: a debugger's cause and proposed change, or a test writer's tests and what they showed, to the seat that asked. No v2 source. The text is v2's Note.body. env.about.ask is the ask it answers, as the body's `ask`; the bridge stamps env.seat and env.role, the reporting seat and its role (debugger, test-writer).",
+  "oneOf": [
+    {
+      "properties": {
+        "of": {
+          "const": "debug"
+        }
+      }
+    },
+    {
+      "properties": {
+        "of": {
+          "const": "tests"
+        }
+      },
+      "required": [
+        "branch",
+        "head"
+      ]
+    }
+  ]
 }

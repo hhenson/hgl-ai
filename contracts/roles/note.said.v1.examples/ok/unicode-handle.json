@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "note-0028-7c1e",
+    "kind": "note.said",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "owner",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "to": "seat-ctl"
+  },
+  "body": {
+    "text": "[owner] Hold the bridge work until Monday.\n",
+    "by": "Élodie Ngô"
+  }
+}

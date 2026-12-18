@@ -9,6 +9,12 @@
     "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
     "seat": "seat-a",
     "role": "implementor",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "opus"
+    },
     "target": {
       "kind": "tree",
       "repo": "demo",

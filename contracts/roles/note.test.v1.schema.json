@@ -12,13 +12,33 @@
       "type": "string",
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
+    "kind": {
+      "enum": [
+        "release",
+        "custom"
+      ],
+      "description": "Added (card), as #2387's req.tester.run and evt.tester.verdict name it: `release`, the unit's `tests.toml` that follows a build; `custom`, a role's own run (workflow 9), which gives no verdict."
+    },
+    "purpose": {
+      "enum": [
+        "iterate",
+        "ready",
+        "gate",
+        "custom",
+        "release",
+        "artifact",
+        "nightly"
+      ],
+      "description": "Added, as #2387's evt.tester.verdict has it: the purpose of the build tested, or `nightly`."
+    },
     "repo": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
     },
     "head": {
       "type": "string",
-      "pattern": "^[0-9a-f]{40}$"
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "The head the build tested. A pass names it."
     },
     "platform": {
       "description": "v2 `Platform`: the operating system. With `arch` it is the card's platform.",
@@ -393,8 +413,36 @@
   "required": [
     "id",
     "build",
+    "kind",
+    "purpose",
     "status",
     "tests"
   ],
-  "description": "note.test: the tester's: the summary of a test run the seat asked for, or that followed a build it asked for. From the tests part of v2 Summary (Tests, TestFailure, StepSummary of the steps that ran them, status): v2 has no kind `test`. `id` is the run and `build` the build tested, as #2387's evt.tester.verdict has them (v2 VerdictValue); its fields and patterns are #2387's, one definition, and whichever of #2386 and #2387 lands second takes the other's by $ref. env.about.ask names the request. Added: `build`, `main`, `arch`."
+  "description": "note.test: the tester's: the summary of a test run the seat asked for, or that followed a build it asked for. From the tests part of v2 Summary (Tests, TestFailure, StepSummary of the steps that ran them, status): v2 has no kind `test`. `id` is the run and `build` the build tested, as #2387's evt.tester.verdict has them (v2 VerdictValue); its fields and patterns are #2387's, one definition, and whichever of #2386 and #2387 lands second takes the other's by $ref. env.about.ask names the request. Added: `build`, `kind`, `purpose`, `main`, `arch`. Roles publishes Ready only on a note whose `kind` is release, `purpose` ready and `status` pass, with `head` the tree's pushed head (a reader check); any other summary goes to the model and publishes nothing (workflows 2 and 9).",
+  "oneOf": [
+    {
+      "properties": {
+        "status": {
+          "const": "pass"
+        }
+      },
+      "required": [
+        "head"
+      ]
+    },
+    {
+      "properties": {
+        "status": {
+          "enum": [
+            "queued",
+            "paused",
+            "running",
+            "fail",
+            "not-run",
+            "stopped"
+          ]
+        }
+      }
+    }
+  ]
 }

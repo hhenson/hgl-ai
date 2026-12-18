@@ -7,11 +7,15 @@
     "sender": "bridge.host-b",
     "about": {
       "repo": "demo",
-      "issue": 12
+      "issue": 12,
+      "ask": "evt-0021-7c1e"
     },
-    "to": "seat-a"
+    "to": "seat-a",
+    "seat": "seat-d",
+    "role": "debugger"
   },
   "body": {
+    "ask": "evt-0021-7c1e",
     "text": "x"
   }
 }

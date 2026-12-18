@@ -10,7 +10,9 @@
       "issue": 12,
       "ask": "evt-0021-7c1e"
     },
-    "to": "seat-a"
+    "to": "seat-a",
+    "seat": "seat-d",
+    "role": "debugger"
   },
   "body": {
     "of": "debug",

@@ -19,7 +19,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.roles.note-send: `hgl-ai note send --to SEAT --kind KIND (--body TEXT | --body-file FILE) [--priority normal|high] [--repo R] [--issue N] [--head SHA] [--branch B] [--base B] [--review-base SHA] [--class C] [--over-cap REASON] [--second-task REASON] [--json]` (v2 SendArgs, crates/hgl-ai/src/cmd/note.rs). Inside a turn the bridge sets the sender, the task and the head. v2's kinds stay as arguments: ready, blocked, question, receipt and done go out as evt.roles.<kind>. `--kind debug` and `--kind write-tests` are added: they name a build (`--build`) or a run (`--run`) and no seat, and go out as evt.roles.asked.",
+  "description": "cmd.roles.note-send: `hgl-ai note send --to SEAT --kind KIND (--body TEXT | --body-file FILE) [--priority normal|high] [--repo R] [--issue N] [--head SHA] [--branch B] [--base B] [--review-base SHA] [--class C] [--over-cap REASON] [--second-task REASON] [--json]` (v2 SendArgs, crates/hgl-ai/src/cmd/note.rs). Inside a turn the bridge sets the sender, the task and the head. v2's kinds stay as arguments: ready, blocked, question, receipt and done go out as evt.roles.<kind>. Added: `--kind debug` and `--kind write-tests` name a build (`--build ID`) or, for a debug, a run (`--run ID`), and no seat, and go out as evt.roles.asked; write-tests takes `--times N`, how many times each test is run. `--kind report` takes `--ask ID`, the ask it answers (the debug or write-tests note's `ask`), which goes in env.about.ask and the body's `ask`; a test writer's also `--branch` and `--head`, its probe branch and commit.",
   "oneOf": [
     {
       "properties": {
@@ -41,33 +41,162 @@
             },
             "note": {
               "type": "object",
-              "description": "What went to the hub, {env, body}."
+              "properties": {
+                "env": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+                    },
+                    "kind": {
+                      "type": "string",
+                      "pattern": "^((evt|req|reply)(\\.[a-z][a-z0-9_-]*){2,}|note\\.[a-z][a-z0-9_-]*)$"
+                    },
+                    "v": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "time": {
+                      "type": "string",
+                      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+                    },
+                    "sender": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+                    },
+                    "about": {
+                      "type": "object",
+                      "properties": {
+                        "repo": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+                        },
+                        "issue": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "pr": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "head": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{40}$"
+                        },
+                        "note": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+                        },
+                        "ask": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+                        },
+                        "step": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+                        }
+                      }
+                    },
+                    "to": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+                    },
+                    "seat": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+                    },
+                    "role": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z-]{0,31}$"
+                    },
+                    "until": {
+                      "type": "string",
+                      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+                    },
+                    "reply": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "kind",
+                    "v",
+                    "time",
+                    "sender"
+                  ],
+                  "description": "envelope.v1 (contracts/common), whole, as the bridge stamped it: `id` is the event id a requester correlates with the answer to it, and `seat` and `role` are the sender's."
+                },
+                "body": {
+                  "description": "The body, by that kind's contract."
+                }
+              },
+              "required": [
+                "env",
+                "body"
+              ],
+              "description": "v2 Sent.note: the complete stamped message that went to the hub, {env, body}. Added to what v2 prints."
+            },
+            "repo": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "v2 Sent.note.repo, as v2 prints it."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "v2 Sent.note.issue, as v2 prints it; 0 for none."
+            },
+            "head": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "v2 Sent.note.head, as v2 prints it."
             },
             "main": {
               "type": "string",
               "pattern": "^[0-9a-f]{40}$",
-              "description": "A full commit."
+              "description": "v2 Sent.main: `main` at send for a Ready, or the reviewed main for a Receipt."
             },
             "family": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9-]{0,22}$",
-              "description": "A model family."
+              "description": "A model family: v2 Sent.family, the turn's binding."
             },
             "model": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "description": "v2 Sent.model, the turn's binding."
             },
             "runtime": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "description": "v2 Sent.runtime, the turn's binding."
+            },
+            "comment_head": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "v2 Sent::comment_head: the first lines of a Ready or Blocked comment on the pull request, as printed; null for another kind."
             }
           },
           "required": [
             "seq",
             "duplicate",
-            "note"
+            "note",
+            "family",
+            "model",
+            "runtime"
           ],
-          "description": "v2 Sent (crates/bridge/src/note_send.rs)."
+          "description": "v2 Sent (crates/bridge/src/note_send.rs), as `note send --json` prints it (crates/hgl-ai/src/cmd/note.rs): `seq`, `duplicate`, `repo`, `issue`, `head`, `main`, `family`, `model`, `runtime`, `comment_head`. Added: `note`, v2 Sent.note whole."
         }
       },
       "required": [

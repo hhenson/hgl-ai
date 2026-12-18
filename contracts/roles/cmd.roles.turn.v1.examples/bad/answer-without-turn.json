@@ -1,0 +1,97 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "seat": "seat-a",
+    "role": "implementor",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "opus"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12
+    },
+    "notes": [
+      {
+        "seq": 115923,
+        "delivery": 2,
+        "note": {
+          "env": {
+            "id": "note-0007-7c1e",
+            "kind": "note.assign",
+            "v": 1,
+            "time": "20261218T163000Z",
+            "sender": "coordinator",
+            "to": "seat-a",
+            "about": {
+              "repo": "demo",
+              "issue": 12
+            }
+          },
+          "body": {
+            "text": "Read the issue body in full.\n",
+            "class": "complex"
+          }
+        }
+      }
+    ]
+  },
+  "control": {
+    "out": [
+      {
+        "warning": {
+          "id": "soft-limit-3b6f0c2d9e8a7f1b4c5d6e7f",
+          "kind": "evt.roles.limit",
+          "body": {
+            "turn": "20261218T163300Z-host-a-seat-a-4242-7",
+            "note": {
+              "seq": 115923,
+              "kind": "assign",
+              "from": "coordinator"
+            },
+            "progress": "soft 1800s; tests written, build asked"
+          },
+          "about": {
+            "repo": "demo",
+            "issue": 12
+          }
+        }
+      }
+    ],
+    "in": [
+      {
+        "v": 1,
+        "warning": "soft-limit-3b6f0c2d9e8a7f1b4c5d6e7f",
+        "decision": {
+          "action": "end"
+        },
+        "reason": "the build is stuck; ask again tomorrow"
+      }
+    ]
+  },
+  "result": {
+    "outcome": "failed",
+    "messages": [],
+    "failure": {
+      "why": "controller ended: the build is stuck; ask again tomorrow",
+      "ending": {
+        "kind": "controller-ended",
+        "reason": "the build is stuck; ask again tomorrow"
+      },
+      "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      }
+    }
+  }
+}

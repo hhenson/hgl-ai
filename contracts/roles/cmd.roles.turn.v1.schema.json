@@ -30,6 +30,50 @@
           "type": "string",
           "description": "Added (card): the seat's role, from the rules document."
         },
+        "binding": {
+          "type": "object",
+          "properties": {
+            "index": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "v2 Job.binding_idx: 0 the seat's primary binding, i its fallback[i - 1] (PROTO-17)."
+            },
+            "runtime": {
+              "enum": [
+                "claude",
+                "codex",
+                "agy",
+                "kimi"
+              ],
+              "description": "v2 Runtime: the seat adaptor that runs."
+            },
+            "profile": {
+              "type": "string",
+              "minLength": 1,
+              "description": "v2 Binding.profile: the account (login profile) the run uses; absent, the runtime's own login."
+            },
+            "family": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,22}$",
+              "description": "A model family."
+            },
+            "model": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "effort": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "runtime",
+            "family",
+            "model"
+          ],
+          "description": "v2 Resolved (crates/config/src/lib.rs) of the binding the bridge selected, Job.seat's binding at Job.binding_idx, after any failover. Roles runs this binding and chooses none."
+        },
         "target": {
           "type": "object",
           "properties": {
@@ -55,7 +99,27 @@
           "required": [
             "kind"
           ],
-          "description": "v2 Target / TurnTarget."
+          "description": "v2 Target / TurnTarget. A tree target names its task (v2 Target::Tree's TaskKey).",
+          "oneOf": [
+            {
+              "properties": {
+                "kind": {
+                  "const": "inbox"
+                }
+              }
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "tree"
+                }
+              },
+              "required": [
+                "repo",
+                "issue"
+              ]
+            }
+          ]
         },
         "create": {
           "type": "object",
@@ -375,9 +439,10 @@
         "turn_id",
         "seat",
         "role",
+        "binding",
         "target"
       ],
-      "description": "The turn request: v2 Job (crates/bridge/src/turn.rs), less its in-process handles.",
+      "description": "The turn request: v2 Job (crates/bridge/src/turn.rs), less its in-process handles. Added: `binding`, as v2 Job.seat and Job.binding_idx resolve it; `role`; `rules`; `override`. Left out: `stop`, `stop_control`, `soft_limit_replies` (the control exchange below), `slot`, `tick_notes` and `resolved_receipts`.",
       "oneOf": [
         {
           "required": [
@@ -391,6 +456,122 @@
         }
       ]
     },
+    "control": {
+      "type": "object",
+      "properties": {
+        "out": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "warning": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^soft-limit-[A-Za-z0-9_-]{1,149}$",
+                    "description": "The warning: its evt.roles.limit envelope id (v2 Event::for_soft_limit_warning)."
+                  },
+                  "kind": {
+                    "const": "evt.roles.limit"
+                  },
+                  "body": {
+                    "$ref": "evt.roles.limit.v1.schema.json"
+                  },
+                  "about": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind",
+                  "body"
+                ],
+                "description": "A checked evt.roles.limit for the bridge to stamp under this `id` and publish at once."
+              }
+            },
+            "required": [
+              "warning"
+            ]
+          },
+          "description": "Lines on stdout before the result, `{\"warning\": ...}`: one per soft limit the run passes (v2 soft_limit::beside, crates/roles/src/soft_limit.rs). A go-on that is applied makes the next warning a new id."
+        },
+        "in": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "v": {
+                "const": 1
+              },
+              "turn": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._@-]{1,256}$",
+                "description": "The request's turn_id (v2 SoftLimitAnswer.turn)."
+              },
+              "warning": {
+                "type": "string",
+                "pattern": "^soft-limit-[A-Za-z0-9_-]{1,149}$",
+                "description": "The warning: its evt.roles.limit envelope id (v2 Event::for_soft_limit_warning)."
+              },
+              "decision": {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "enum": [
+                      "go-on",
+                      "end"
+                    ]
+                  },
+                  "after_secs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "go-on: the next soft deadline, this many seconds after the answer is applied."
+                  }
+                },
+                "required": [
+                  "action"
+                ],
+                "description": "v2 SoftLimitDecision.",
+                "oneOf": [
+                  {
+                    "properties": {
+                      "action": {
+                        "const": "go-on"
+                      }
+                    },
+                    "required": [
+                      "after_secs"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "action": {
+                        "const": "end"
+                      }
+                    }
+                  }
+                ]
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              }
+            },
+            "required": [
+              "turn",
+              "warning",
+              "decision",
+              "reason"
+            ],
+            "description": "v2 SoftLimitAnswer (crates/proto/src/soft_limit.rs): the controller's decision, which req.bridge.run carried to the bridge."
+          },
+          "description": "Lines on stdin, one JSON object each: the bridge writes a req.bridge.run decision whose sender the hub checked as the controller to the one running `roles turn` whose request has that turn_id, and to no other. Roles applies an answer only where `turn` is its turn_id and `warning` its newest warning, not yet answered, before the hard limit; it ignores any other, as v2 does. go-on moves only the next soft deadline; end stops the run, which fails with the ending controller-ended and the reason."
+        }
+      },
+      "description": "Added (card): the live control exchange of a running turn, on the command's stdio and keyed by the turn id: v2 Job.soft_limit_replies and the soft-limit events beside the run. It ends with the result."
+    },
     "exit": {
       "type": "integer",
       "minimum": 0,
@@ -401,7 +582,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.roles.turn: `roles turn --request FILE --json`: one turn. The turn request in; the checked messages and the turn result out. Exit 0 where the turn ran, whatever its outcome. From v2 RoleService::turn (crates/bridge/src/role_service.rs), an in-process call today.",
+  "description": "cmd.roles.turn: `roles turn --request FILE --json`: one turn. The turn request in (`request`, the file's contents); soft-limit warnings out and the controller's answers in while it runs (`control`); the checked messages and the turn result out last. Exit 0 where the turn ran, whatever its outcome; exit 1 where the request is missing or bad, with no turn. From v2 RoleService::turn (crates/bridge/src/role_service.rs), an in-process call today.",
   "oneOf": [
     {
       "properties": {
@@ -583,6 +764,7 @@
         }
       },
       "required": [
+        "request",
         "result"
       ]
     },

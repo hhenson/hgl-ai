@@ -4,6 +4,8 @@
     "seat-a",
     "--kind",
     "report",
+    "--ask",
+    "evt-0034-7c1e",
     "--body-file",
     "report.md",
     "--json"
@@ -19,15 +21,28 @@
         "v": 1,
         "time": "20261218T170000Z",
         "sender": "bridge.host-b",
-        "to": "seat-a"
+        "about": {
+          "repo": "demo",
+          "issue": 12,
+          "ask": "evt-0034-7c1e"
+        },
+        "to": "seat-a",
+        "seat": "seat-d",
+        "role": "debugger"
       },
       "body": {
         "of": "debug",
+        "ask": "evt-0034-7c1e",
+        "run": "20261218-170500-9c2e41",
         "text": "the clear is read late"
       }
     },
+    "repo": "demo",
+    "issue": 12,
+    "head": null,
     "family": "claude",
     "model": "opus",
-    "runtime": "claude"
+    "runtime": "claude",
+    "comment_head": null
   }
 }
