@@ -108,6 +108,22 @@ impl Gate {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.sh(&[&["ci/v3-gate.sh"][..], args].concat())
+    }
+
+    /// The `run` text of a step of this repository's recipe, in the fixture.
+    fn run_step(&self, name: &str) -> Output {
+        let recipe: toml::Table = toml::from_str(&repo_file("recipes/hgl-ai.toml")).unwrap();
+        let step = recipe["step"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("no {name} step"));
+        self.sh(&["-c", step["run"].as_str().unwrap()])
+    }
+
+    fn sh(&self, args: &[&str]) -> Output {
         let _ = fs::remove_file(self.bin.path().join("log"));
         let path = format!(
             "{}:{}",
@@ -115,7 +131,6 @@ impl Gate {
             self.bin.path().join("tools").display()
         );
         Command::new(self.bin.path().join("tools/sh"))
-            .arg("ci/v3-gate.sh")
             .args(args)
             .current_dir(&self.root)
             .env_clear()
@@ -380,21 +395,95 @@ fn the_checks_unit_takes_over_the_change_and_lock_rules() {
             .stdout,
     )
     .unwrap();
-    assert_output(gate.run(&[]), 0, &["units/checks: change, units"]);
+    assert_output(
+        gate.run(&[]),
+        0,
+        &["units/checks: change", "units/checks: units"],
+    );
     let checks = "cargo run --quiet --locked --manifest-path units/checks/Cargo.toml --";
+    let change = format!(".: {checks} change --base {}\n", base.trim());
+    let units = format!(".: {checks} units\n");
     assert_eq!(
         gate.log(),
         [
-            format!(".: {checks} change --base {}\n", base.trim()),
-            format!(".: {checks} units\n"),
+            change.clone(),
+            units.clone(),
             gated("units/cap"),
             gated("units/checks"),
             gated("units/tree"),
         ]
         .concat()
     );
+    // A named target has no change to judge, and units/checks still holds the lock
+    // rule: v2's `hgl-ai-ci v3-locks` never runs once the unit exists.
+    for (args, gates) in [
+        (&["tree"][..], gated("units/tree")),
+        (&["checks"], gated("units/checks")),
+        (&["--hub", "rules"], gated("units/rules")),
+        (&["kit"], [gated("kit")].concat()),
+    ] {
+        let (stdout, _) = assert_output(gate.run(args), 0, &["units/checks: units"]);
+        assert!(!stdout.contains("lock files"), "{args:?}: {stdout}");
+        assert_eq!(gate.log(), [units.clone(), gates].concat(), "{args:?}");
+    }
+    // A refused change builds nothing, as with the script's own change rule.
     gate.stub("cargo", "case \"$*\" in *' change '*) exit 1;; esac");
-    assert_output(gate.run(&[]), 1, &["FAIL units/checks: change"]);
+    let (_, stderr) = assert_output(gate.run(&[]), 1, &["FAIL units/checks: change"]);
+    assert!(!stderr.contains("FAIL units/checks: units"), "{stderr}");
+    assert_eq!(gate.log(), change);
+}
+
+/// With units/checks, a run that gates no package still runs cargo for the unit's
+/// checks, so a missing cargo fails by name before anything runs.
+#[test]
+fn the_checks_unit_needs_cargo_when_nothing_else_is_gated() {
+    let gate = Gate::new();
+    gate.change(&[("units/checks/Cargo.toml", "[package]\n[workspace]\n")]);
+    gate.change(&[("units/tree/src/lib.rs", "// change\n")]);
+    gate.unstub("cargo");
+    // The hub run of a change to units that are not on the hub gates no package.
+    let (stdout, _) = assert_output(
+        gate.run(&["--hub"]),
+        1,
+        &["gates: nothing", "FAIL missing tool cargo"],
+    );
+    assert!(!stdout.contains("units/checks: change"), "{stdout}");
+}
+
+/// The two steps skip only a checkout that, with its own recipe and its merge base,
+/// predates the gate script, as the `structure` step does (hgl-ai#2382): a change
+/// that deletes the script fails them.
+#[test]
+fn the_v3_steps_skip_only_a_checkout_older_than_the_gate() {
+    const SKIPPED: &str = "skipped: no v3 gate script in this checkout or at its merge base";
+    let recipe = repo_file("recipes/hgl-ai.toml");
+    for step in ["v3", "v3-hub"] {
+        // Older than the gate everywhere: skipped.
+        let gate = Gate::with_base(false);
+        gate.change(&[("recipes/hgl-ai.toml", "[[step]]\nname = \"structure\"\n")]);
+        let (stdout, _) = assert_output(gate.run_step(step), 0, &[SKIPPED]);
+        assert!(!stdout.contains("v3-gate:"), "{step}: {stdout}");
+        // The script deleted, the recipe still naming it: fails.
+        let gate = Gate::new();
+        gate.change(&[("recipes/hgl-ai.toml", &recipe)]);
+        gate.repo.git(&["rm", "-q", "ci/v3-gate.sh"]);
+        gate.repo.commit();
+        let output = gate.run_step(step);
+        assert_ne!(output.status.code(), Some(0), "{step}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(SKIPPED));
+        // The script and the steps deleted, the merge base still with them: fails.
+        let gate = Gate::new();
+        gate.change(&[("recipes/hgl-ai.toml", "[[step]]\nname = \"structure\"\n")]);
+        gate.repo.git(&["rm", "-q", "ci/v3-gate.sh"]);
+        gate.repo.commit();
+        let output = gate.run_step(step);
+        assert_ne!(output.status.code(), Some(0), "{step}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(SKIPPED));
+        // A checkout with the script runs it.
+        let gate = Gate::new();
+        gate.change(&[("units/tree/src/lib.rs", "// change\n")]);
+        assert_output(gate.run_step(step), 0, &["v3-gate: pass"]);
+    }
 }
 
 /// The script finds its base as the `structure` step does: its merge-base lines are

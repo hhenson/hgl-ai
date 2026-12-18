@@ -186,14 +186,22 @@ needs = ["tool:cargo", "tool:git"]
 
 # The gate of a v3 change (hgl-ai#2382): `contracts/`, `kit/` and `units/<unit>/` are
 # packages beside the workspace, and no v2 step builds them. Pull requests only, so a
-# build of main, a nightly and a release run no v3. Skip on a checkout with no script.
+# build of main, a nightly and a release run no v3. Skip only when the checkout, its own
+# recipe and its merge base all predate the script, as `structure` does: deleting the
+# script fails the step.
 [[step]]
 name = "v3"
 # The contracts, the kit and every unit that ci/v3-hub-units.txt does not list.
 on = ["pull-request"]
 run = """
-if [ ! -f ci/v3-gate.sh ]; then
-  echo 'skipped: no v3 gate script in this checkout'
+if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
+  base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE" 2>/dev/null)
+else
+  base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null)
+fi
+if [ ! -f ci/v3-gate.sh ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'ci/v3-gate.sh' recipes/hgl-ai.toml &&
+  [ -n "$base" ] && ! git cat-file -e "$base:ci/v3-gate.sh" 2>/dev/null; then
+  echo 'skipped: no v3 gate script in this checkout or at its merge base'
 else
   sh ci/v3-gate.sh
 fi
@@ -212,8 +220,14 @@ name = "v3-hub"
 # The units of ci/v3-hub-units.txt, which run on the hub host only.
 on = ["pull-request"]
 run = """
-if [ ! -f ci/v3-gate.sh ]; then
-  echo 'skipped: no v3 gate script in this checkout'
+if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
+  base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE" 2>/dev/null)
+else
+  base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null)
+fi
+if [ ! -f ci/v3-gate.sh ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'ci/v3-gate.sh' recipes/hgl-ai.toml &&
+  [ -n "$base" ] && ! git cat-file -e "$base:ci/v3-gate.sh" 2>/dev/null; then
+  echo 'skipped: no v3 gate script in this checkout or at its merge base'
 else
   sh ci/v3-gate.sh --hub
 fi

@@ -46,6 +46,13 @@ fail() {
   failed="$failed
   $*"
 }
+# Stop if anything failed so far, naming each failure.
+stop_on_failure() {
+  if [ -n "$failed" ]; then
+    printf 'v3-gate: failed:%s\n' "$failed" >&2
+    exit 1
+  fi
+}
 
 listed() { grep -v '^#' "$list" | grep -qxF "$1"; }
 # Whether this run gates a unit: --hub gates the listed units, no flag the rest.
@@ -82,8 +89,10 @@ ci() {
 contracts=0
 kit=0
 units=
-checked=
 base=
+# Once units/checks exists, it holds the change and lock rules, for every run.
+checked=
+[ ! -f units/checks/Cargo.toml ] || checked=1
 
 if [ -n "$name" ]; then
   case $name in
@@ -124,9 +133,7 @@ else
     say "the change edits the gate's list or script: every target is gated"
     all=1
   fi
-  if [ -f units/checks/Cargo.toml ]; then
-    checked=1
-  elif [ "$added" = 0 ] && [ "$(printf '%s\n' "$areas" | grep -c .)" -gt 1 ]; then
+  if [ -z "$checked" ] && [ "$added" = 0 ] && [ "$(printf '%s\n' "$areas" | grep -c .)" -gt 1 ]; then
     # The one stated exception: the kit's dependencies, with each unit's lock file.
     if printf '%s\n' "$changes" | grep -Eqx 'kit/Cargo\.(toml|lock)' &&
       ! printf '%s\n' "$changes" | grep -Evq '^kit/|^units/[^/]+/Cargo\.lock$'; then
@@ -189,22 +196,25 @@ say "gates:${targets:- nothing}"
 
 # A tool that a test needs and the builder lacks fails by name.
 tools=
-[ -z "$targets" ] || tools=cargo
+[ -z "$targets" ] && [ -z "$checked" ] || tools=cargo
 [ "$kit" = 0 ] && [ -z "$gated" ] || tools="$tools nats-server"
 [ "$hub" = 0 ] || [ -z "$gated" ] || tools="$tools forgejo node npm"
 for tool in $tools; do
   command -v "$tool" >/dev/null 2>&1 || fail "missing tool $tool, which the v3 targets need"
 done
-if [ -n "$failed" ]; then
-  printf 'v3-gate: failed:%s\n' "$failed" >&2
-  exit 1
-fi
+stop_on_failure
 
 # Rule 3: a lock file takes third-party packages only at the root lock's versions.
 if [ -n "$checked" ]; then
-  say "units/checks: change, units"
-  cargo run --quiet --locked --manifest-path units/checks/Cargo.toml -- change --base "$base" ||
-    fail "units/checks: change"
+  # A named target has no base and no change to judge; its units are still checked.
+  if [ -n "$base" ]; then
+    say "units/checks: change"
+    cargo run --quiet --locked --manifest-path units/checks/Cargo.toml -- change --base "$base" ||
+      fail "units/checks: change"
+    # A refused change builds nothing, as with the script's own change rule.
+    stop_on_failure
+  fi
+  say "units/checks: units"
   cargo run --quiet --locked --manifest-path units/checks/Cargo.toml -- units ||
     fail "units/checks: units"
 else
@@ -242,8 +252,5 @@ fi
 [ "$kit" = 0 ] || gate kit
 for unit in $gated; do gate "units/$unit"; done
 
-if [ -n "$failed" ]; then
-  printf 'v3-gate: failed:%s\n' "$failed" >&2
-  exit 1
-fi
+stop_on_failure
 say "pass:${targets:- nothing to gate}"
