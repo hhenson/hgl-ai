@@ -46,6 +46,28 @@ fn a_bad_contract_is_found() {
         r#"{"type":"object","required":["n"]}"#,
     );
     put("u/doc.u.v2.examples/bad/1.json", r#"{"n":1}"#);
+    // A message: whole, and of the contract's kind and major version.
+    put("u/evt.u.x.v1.schema.json", r#"{"type":"object"}"#);
+    put("u/envelope.v1.schema.json", r#"{"type":"object"}"#);
+    let env = |kind: &str, v: u32| {
+        format!(r#"{{"id":"a","kind":"{kind}","v":{v},"time":"20261218T000000Z","sender":"u"}}"#)
+    };
+    put(
+        "u/evt.u.x.v1.examples/ok/kind.json",
+        &format!(r#"{{"env":{},"body":{{}}}}"#, env("evt.u.y", 1)),
+    );
+    put(
+        "u/evt.u.x.v1.examples/ok/major.json",
+        &format!(r#"{{"env":{},"body":{{}}}}"#, env("evt.u.x", 2)),
+    );
+    put(
+        "u/evt.u.x.v1.examples/ok/three.json",
+        &format!(r#"{{"env":{},"body":{{}},"also":1}}"#, env("evt.u.x", 1)),
+    );
+    put(
+        "u/evt.u.x.v1.examples/bad/whole.json",
+        &format!(r#"{{"env":{},"body":{{}}}}"#, env("evt.u.x", 1)),
+    );
     let report = contract::examples(std::slice::from_ref(&dir));
     let all = report.findings.join("\n");
     assert!(all.contains("\"title\" is not an allowed word"), "{all}");
@@ -59,5 +81,15 @@ fn a_bad_contract_is_found() {
     );
     assert!(all.contains("ok/1.json: /: not of type"), "{all}");
     assert!(all.contains("bad/1.json: passes"), "{all}");
+    assert!(
+        all.contains("ok/kind.json: env.kind \"evt.u.y\" is not evt.u.x"),
+        "{all}"
+    );
+    assert!(all.contains("ok/major.json: env.v is not 1"), "{all}");
+    assert!(
+        all.contains("ok/three.json: a message of evt.u.x.v1 is"),
+        "{all}"
+    );
+    assert!(all.contains("bad/whole.json: passes"), "{all}");
     std::fs::remove_dir_all(dir).unwrap();
 }

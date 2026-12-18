@@ -25,8 +25,8 @@ use tokio::sync::watch;
 use crate::clock::{Clock, ScriptedClock, Time};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, Hub, HubError, Malformed, Message,
-    NOTES, Place, Result, Revision, Revisions, SendReceipt, check_kv_key, check_name, matches,
-    reply_kind, unit_of,
+    NOTES, Place, Result, Revision, Revisions, SendReceipt, check_kv_key, check_name, is_seat,
+    matches, reply_kind, unit_of,
 };
 
 /// The stream that keeps requests until their unit takes them.
@@ -546,7 +546,8 @@ impl Hub for MemoryClient {
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
         let subject = format!("note.{seat}");
-        if note.kind.strip_prefix("note.").is_none_or(str::is_empty) || seat.contains('.') {
+        // `envelope.v1`: a kind `note.<word>`, to a seat.
+        if !crate::hub::is_kind(&note.kind) || !note.kind.starts_with("note.") || !is_seat(seat) {
             return Err(HubError::Invalid(format!(
                 "a note of kind {:?} to seat {seat:?}",
                 note.kind
@@ -591,6 +592,10 @@ impl Hub for MemoryClient {
 
     async fn requests(&self, unit: &str) -> Result<Deliveries> {
         let filter = format!("req.{unit}.>");
+        // One unit: a single token, as `request_consumer` reads it.
+        if unit.contains('.') {
+            return Err(HubError::Invalid(format!("{unit:?} is not a unit")));
+        }
         check_name("req", &format!("req.{unit}.x"))?;
         let consumer = request_consumer(&filter);
         Ok(self.hub.deliveries(consumer, vec![REQUESTS], vec![filter]))

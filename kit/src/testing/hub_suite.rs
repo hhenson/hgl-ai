@@ -162,6 +162,24 @@ pub async fn delivers_a_note_to_its_seat(f: &dyn Fixture) {
     assert_eq!(m.env.sender, "noter");
     assert_eq!(m.place, p.place);
     got.ack().await.unwrap();
+    // A seat and a kind of `envelope.v1`'s form only.
+    for (to, kind) in [
+        ("", "note.assign"),
+        ("*", "note.assign"),
+        (">", "note.assign"),
+        ("a b", "note.assign"),
+        ("s.1", "note.assign"),
+        ("s1", "note.a.b"),
+        ("s1", "note."),
+        ("s1", "evt.x.y"),
+    ] {
+        let r = sender.send_note(to, Draft::new(kind, json!({}))).await;
+        assert!(matches!(r, Err(HubError::Invalid(_))), "{to:?} {kind:?}");
+    }
+    assert!(matches!(
+        seat.requests("a.b").await,
+        Err(HubError::Invalid(_))
+    ));
 }
 
 pub async fn answers_a_request(f: &dyn Fixture) {
@@ -176,7 +194,7 @@ pub async fn answers_a_request(f: &dyn Fixture) {
         assert_eq!(m.env.until, Some(until));
         assert_eq!(m.env.sender, "asker");
         let sum = m.body["a"].as_u64().unwrap() + 1;
-        let body = json!({ "request": m.env.id, "outcome": "value", "value": sum });
+        let body = json!({ "id": m.env.id, "state": "done", "value": sum });
         unit.answer(&m, body).await.unwrap();
         got.ack().await.unwrap();
         m.env.id
@@ -186,10 +204,7 @@ pub async fn answers_a_request(f: &dyn Fixture) {
         panic!("no reply")
     };
     assert_eq!(reply.env.kind, "reply.answerer.add");
-    assert_eq!(
-        reply.body,
-        json!({ "request": id, "outcome": "value", "value": 3 })
-    );
+    assert_eq!(reply.body, json!({ "id": id, "state": "done", "value": 3 }));
     assert_eq!(reply.env.sender, "answerer");
 }
 
@@ -210,13 +225,13 @@ pub async fn a_request_with_no_answer_is_asked_again(f: &dyn Fixture) {
         let got = next(&mut taken).await;
         let m = got.message.as_ref().unwrap().clone();
         assert_eq!(m.env.id, "r1");
-        unit.answer(&m, json!({ "request": "r1", "outcome": "accepted" }))
+        unit.answer(&m, json!({ "id": "r1", "state": "accepted" }))
             .await
             .unwrap();
         got.ack().await.unwrap();
     };
     let (answer, ()) = tokio::join!(ask, serve);
-    assert!(matches!(answer.unwrap(), Answer::Reply(r) if r.body["outcome"] == "accepted"));
+    assert!(matches!(answer.unwrap(), Answer::Reply(r) if r.body["state"] == "accepted"));
 }
 
 pub async fn fetches_a_message_by_id(f: &dyn Fixture) {

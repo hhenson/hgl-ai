@@ -86,6 +86,66 @@ pub struct Override {
     pub extra: Map<String, Value>,
 }
 
+impl Override {
+    /// `override.v1`'s rules, which serde's types do not hold: each pattern, length and
+    /// minimum. An override that breaks one is refused before anything is done or kept.
+    pub fn check(&self) -> Result<(), String> {
+        let word = |s: &str| {
+            s.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && s.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        };
+        if !word(&self.way) {
+            return Err(format!("the way {:?} is not a way's name", self.way));
+        }
+        if self.reason.is_empty() {
+            return Err("it gives no reason".into());
+        }
+        if let Some(t) = &self.thread
+            && !(1..=128).contains(&t.chars().count())
+        {
+            return Err("its thread is 1 to 128 characters".into());
+        }
+        self.item.check()
+    }
+}
+
+impl Item {
+    /// `override.v1`'s rules for `item`.
+    pub fn check(&self) -> Result<(), String> {
+        if let Some(id) = &self.id
+            && !(1..=256).contains(&id.chars().count())
+        {
+            return Err("its item's id is 1 to 256 characters".into());
+        }
+        if let Some(repo) = &self.repo
+            && !crate::hub::is_repo(repo)
+        {
+            return Err(format!("its item's repo {repo:?} is not a repository"));
+        }
+        if self.pr == Some(0) {
+            return Err("its item's pr is 1 or more".into());
+        }
+        if let Some(head) = &self.head
+            && !crate::hub::is_head(head)
+        {
+            return Err(format!("its item's head {head:?} is not 40 hex digits"));
+        }
+        Ok(())
+    }
+}
+
+/// `doc.<unit>.override-claim.<id>`: the first write for an override, made before the
+/// unit acts. From it on the override is finished, also where it comes again after its
+/// `until`. The kit's own document, which no other unit reads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Claim {
+    /// The id of the override request.
+    pub request: String,
+    pub by: String,
+    pub way: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Outcome {
@@ -169,6 +229,9 @@ pub enum State {
     Refused,
 }
 
+/// The reason of a refusal that gave none.
+pub const NO_REASON: &str = "refused, with no reason given";
+
 /// A request's answer: the body of `reply.v1` without its id, which the kit adds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Reply {
@@ -213,6 +276,14 @@ impl Reply {
             reason: Some(reason.into()),
             ..Self::of_state(State::Refused)
         }
+    }
+
+    /// A refusal always says why (`reply.v1`): one with no reason gets [`NO_REASON`].
+    pub fn with_reason(mut self) -> Self {
+        if self.state == State::Refused && self.reason.as_deref().is_none_or(str::is_empty) {
+            self.reason = Some(NO_REASON.into());
+        }
+        self
     }
 
     pub fn repeated(self) -> Self {

@@ -81,12 +81,17 @@ impl Schemas {
     }
 
     fn words_of_file(&mut self, file: &Path, problems: &mut Vec<String>, seen: &mut Vec<PathBuf>) {
-        if seen.iter().any(|s| s == file) {
+        // By its canonical path, so that files that refer to each other end.
+        let file = match std::fs::canonicalize(file) {
+            Ok(f) => f,
+            Err(e) => return problems.push(format!("{}: {e}", file.display())),
+        };
+        if seen.contains(&file) {
             return;
         }
-        seen.push(file.to_owned());
-        match self.load(file) {
-            Ok(schema) => self.words(&schema, file, "", problems, seen),
+        seen.push(file.clone());
+        match self.load(&file) {
+            Ok(schema) => self.words(&schema, &file, "", problems, seen),
             Err(e) => problems.push(e),
         }
     }
@@ -173,12 +178,17 @@ impl Schemas {
                 "minLength" | "maxLength" if !v.is_u64() => {
                     problems.push(format!("{}: {word} is a count", here()));
                 }
-                "$ref" => match v.as_str().map(|r| self.target(file, r)) {
-                    Some(Ok((target, _))) if target != file => {
-                        self.words_of_file(&target, problems, seen);
+                "$ref" => match v.as_str().map(|r| (r, self.target(file, r))) {
+                    Some((r, Ok((target, pointer)))) => {
+                        let whole = self.load(&target).unwrap_or(Value::Null);
+                        if whole.pointer(&pointer).is_none() {
+                            problems.push(format!("{}: $ref {r} names nothing", here()));
+                        }
+                        if target != file {
+                            self.words_of_file(&target, problems, seen);
+                        }
                     }
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => problems.push(format!("{}: {e}", here())),
+                    Some((_, Err(e))) => problems.push(format!("{}: {e}", here())),
                     None => problems.push(format!("{}: $ref is a string", here())),
                 },
                 _ => {}
@@ -193,13 +203,16 @@ impl Schemas {
             .clone()
     }
 
-    /// The file and the JSON pointer that `$ref` names, from the schema in `file`.
+    /// The file, by its canonical path, and the JSON pointer that `$ref` names, from the
+    /// schema in `file`.
     fn target(&mut self, file: &Path, r: &str) -> Result<(PathBuf, String), String> {
         let (path, pointer) = r.split_once('#').unwrap_or((r, ""));
         let target = match path {
             "" => file.to_owned(),
             p => file.parent().unwrap_or(Path::new(".")).join(p),
         };
+        let target =
+            std::fs::canonicalize(&target).map_err(|e| format!("{}: {e}", target.display()))?;
         self.load(&target)?;
         Ok((target, pointer.to_owned()))
     }
@@ -421,6 +434,20 @@ mod tests {
                 "u/out.v1.schema.json",
                 json!({ "$ref": "../../outside.json" }),
             ),
+            // Two that refer to each other by relative paths, and a pointer that names
+            // nothing.
+            (
+                "u/a.v1.schema.json",
+                json!({ "properties": { "b": { "$ref": "../u/b.v1.schema.json" } } }),
+            ),
+            (
+                "u/b.v1.schema.json",
+                json!({ "properties": { "a": { "$ref": "../u/a.v1.schema.json#/properties" } } }),
+            ),
+            (
+                "u/lost.v1.schema.json",
+                json!({ "$ref": "a.v1.schema.json#/properties/c" }),
+            ),
         ]);
         let mut s = Schemas::new(std::slice::from_ref(&root));
         let thing = root.join("u/thing.v1.schema.json");
@@ -451,6 +478,13 @@ mod tests {
         assert_eq!(s.validate(&map, &json!({ "n": "x", "a": "1" })).len(), 1);
         assert_eq!(s.validate(&map, &json!({ "n": 1 })).len(), 1);
         assert_eq!(s.check_words(&root.join("u/out.v1.schema.json")).len(), 1);
+        assert_eq!(
+            s.check_words(&root.join("u/a.v1.schema.json")),
+            Vec::<String>::new()
+        );
+        let lost = s.check_words(&root.join("u/lost.v1.schema.json"));
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert!(lost[0].ends_with("$ref a.v1.schema.json#/properties/c names nothing"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

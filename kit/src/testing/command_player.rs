@@ -154,6 +154,7 @@ impl std::fmt::Display for Cmd {
 fn serving(exe: &Path) -> Cmd {
     Cmd::new(exe.display().to_string()).args([
         TEST,
+        "--exact",
         "--quiet",
         "--nocapture",
         "--test-threads",
@@ -190,9 +191,11 @@ fn launcher(dir: &Path, exe: &Path) -> Result<PathBuf, String> {
     let script = format!(
         "@echo off\r\nsetlocal\r\nset /a i=0\r\n:args\r\nif \"%~1\"==\"\" goto run\r\n\
          set \"{ARG_ENV}%i%=%~1\"\r\nset /a i+=1\r\nshift\r\ngoto args\r\n:run\r\n\
-         set {ARGC_ENV}=%i%\r\nset \"{DIR_ENV}={dir}\"\r\nset \"{OUT_ENV}={dir}\\out.txt\"\r\n\
-         \"{exe}\" {TEST} --quiet --nocapture --test-threads 1 >nul\r\nset code=%errorlevel%\r\n\
-         if exist \"%{OUT_ENV}%\" type \"%{OUT_ENV}%\" & del \"%{OUT_ENV}%\"\r\nexit /b %code%\r\n",
+         set {ARGC_ENV}=%i%\r\nset \"{DIR_ENV}={dir}\"\r\n\
+         set \"{OUT_ENV}={dir}\\out.%RANDOM%%RANDOM%.txt\"\r\n\
+         \"{exe}\" {TEST} --exact --quiet --nocapture --test-threads 1 >nul\r\n\
+         set code=%errorlevel%\r\n\
+         if exist \"%{OUT_ENV}%\" (type \"%{OUT_ENV}%\" & del \"%{OUT_ENV}%\")\r\nexit /b %code%\r\n",
         dir = dir.display(),
         exe = exe.display(),
     );
@@ -254,7 +257,8 @@ fn serve(dir: &Path) -> Result<(i32, String), String> {
     Ok((code, out))
 }
 
-/// The arguments without `--json` and `--request FILE`, and the request read.
+/// The arguments without `--json`, `--host-file FILE` and `--request FILE`, as
+/// [`crate::command::parse`] takes them out, and the request read.
 fn split(args: &[String]) -> Result<(Vec<String>, Value), String> {
     let mut plain = Vec::new();
     let mut request = Value::Null;
@@ -262,6 +266,11 @@ fn split(args: &[String]) -> Result<(Vec<String>, Value), String> {
     while let Some(a) = it.next() {
         let file = match a.as_str() {
             "--json" => continue,
+            "--host-file" => {
+                it.next().ok_or("--host-file needs a file")?;
+                continue;
+            }
+            h if h.starts_with("--host-file=") => continue,
             "--request" => it.next().cloned().ok_or("--request needs a file")?,
             other => match other.strip_prefix("--request=") {
                 Some(f) => f.to_owned(),
@@ -300,5 +309,23 @@ mod tests {
             .arg("a b");
         assert_eq!(c.to_string(), "tmux new-session -s hgl-w1 'a b'");
         assert_eq!(c.line(), "tmux new-session -s hgl-w1 a b");
+    }
+
+    #[test]
+    fn the_kit_options_are_taken_out() {
+        let args = [
+            "say",
+            "--json",
+            "--host-file",
+            "h.toml",
+            "--host-file=g.toml",
+            "--loud",
+        ];
+        let args: Vec<String> = args.map(String::from).to_vec();
+        assert_eq!(
+            split(&args).unwrap(),
+            (vec!["say".into(), "--loud".into()], Value::Null)
+        );
+        assert!(split(&["--host-file".into()]).is_err());
     }
 }

@@ -82,6 +82,23 @@ impl Done {
 pub struct WithValue {
     pub error: anyhow::Error,
     pub value: Value,
+    /// What a person reads without `--json`, such as the checks of a failed health.
+    pub text: String,
+}
+
+impl WithValue {
+    pub fn new(error: impl Into<anyhow::Error>, value: Value) -> Self {
+        Self {
+            error: error.into(),
+            value,
+            text: String::new(),
+        }
+    }
+
+    pub fn text(mut self, text: impl Into<String>) -> Self {
+        self.text = text.into();
+        self
+    }
 }
 
 /// A unit's command.
@@ -163,16 +180,16 @@ pub fn run(
         Ok(done) => (EXIT_OK, done.value, done.text),
         Err(e) => {
             let code = exit_code_for(&e);
-            let mut value = match e.downcast_ref::<WithValue>() {
-                Some(w) => w.value.clone(),
-                None => serde_json::json!({}),
+            let (mut value, text) = match e.downcast_ref::<WithValue>() {
+                Some(w) => (w.value.clone(), w.text.clone()),
+                None => (serde_json::json!({}), String::new()),
             };
             if let Value::Object(map) = &mut value {
                 map.entry("error")
                     .or_insert_with(|| format!("{e:#}").into());
             }
             drop(writeln!(err, "{}: {e:#}", cmd.unit()));
-            (code, value, String::new())
+            (code, value, text)
         }
     };
     let printed = if json {
@@ -194,14 +211,12 @@ fn health(cmd: &dyn Command, ctx: &Ctx) -> anyhow::Result<Done> {
     let checks = cmd.checks(ctx);
     let value = way::health(cmd.unit(), cmd.version(), &checks);
     let lines: Vec<String> = checks.iter().map(Check::line).collect();
-    if way::any_fail(&checks) {
-        return Err(WithValue {
-            error: anyhow::anyhow!("a check failed"),
-            value,
-        }
-        .into());
-    }
     let text = format!("{} {}\n{}", cmd.unit(), cmd.version(), lines.join("\n"));
+    if way::any_fail(&checks) {
+        return Err(WithValue::new(anyhow::anyhow!("a check failed"), value)
+            .text(text)
+            .into());
+    }
     Ok(Done::new(value, text))
 }
 
@@ -315,10 +330,10 @@ mod tests {
         fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
             match ctx.args.first().map(String::as_str) {
                 Some("say") => Ok(Done::new(json!({ "said": ctx.request.clone() }), "said it")),
-                Some("gate") => Err(WithValue {
-                    error: NotReady("not met".into()).into(),
-                    value: json!({ "missing": ["linux"] }),
-                }
+                Some("gate") => Err(WithValue::new(
+                    NotReady("not met".into()),
+                    json!({ "missing": ["linux"] }),
+                )
                 .into()),
                 Some("hub") => Err(HubError::Unreachable {
                     url: "nats://hub".into(),
@@ -381,6 +396,11 @@ mod tests {
                 "checks": [{ "name": "store", "level": "ok", "detail": "here" }] })
         );
         assert_eq!(call(&["health"], "").1, "echo v1\nok   store: here\n");
+        // Without `--json`, a failed health still shows which check failed and its fix.
+        let (code, out, err) = call(&["health", "broken"], "");
+        assert_eq!(code, EXIT_FAIL);
+        assert_eq!(out, "echo v1\nFAIL store: gone; fix: make it\n");
+        assert_eq!(err, "echo: a check failed\n");
         let (code, out, _) = call(&["health", "broken", "--json"], "");
         assert_eq!(code, EXIT_FAIL);
         assert_eq!(

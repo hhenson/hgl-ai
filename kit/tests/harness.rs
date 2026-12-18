@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use hgl_ai_kit::command::{self, Command, Done};
 use hgl_ai_kit::testing::contract;
-use hgl_ai_kit::{Ctx, Draft, Handled, Message, Service, Unit};
+use hgl_ai_kit::testing::player::{OPERATOR, Player};
+use hgl_ai_kit::{Changed, Ctx, Draft, Handled, Message, Override, Service, Unit, WayOutcome};
 use serde_json::json;
 
 hgl_ai_kit::command_player_test!();
@@ -19,11 +20,29 @@ fn contracts() -> Vec<PathBuf> {
     vec![manifest().join("tests/fixtures/contracts")]
 }
 
-fn unit_toml(text: &str) -> PathBuf {
+/// A `unit.toml` in a directory of its own, which goes when the test is done with it.
+struct UnitTomlFile(PathBuf);
+
+impl std::ops::Deref for UnitTomlFile {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for UnitTomlFile {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.parent() {
+            drop(std::fs::remove_dir_all(dir));
+        }
+    }
+}
+
+fn unit_toml(text: &str) -> UnitTomlFile {
     let dir = std::env::temp_dir().join(format!("kit-harness-{}", hgl_ai_kit::hub::new_id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("unit.toml"), text).unwrap();
-    dir.join("unit.toml")
+    UnitTomlFile(dir.join("unit.toml"))
 }
 
 /// Accepts everything, and publishes what it has no contract for.
@@ -62,6 +81,55 @@ async fn a_unit_that_breaks_its_contracts_is_found() {
     assert!(all.contains("no contract evt.careless.said.v1"), "{all}");
 }
 
+/// Keeps a record for itself, and one that another unit reads.
+struct Keeper;
+
+#[async_trait]
+impl Unit for Keeper {
+    async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
+        let id = &m.env.id;
+        for name in [
+            format!("doc.keeper.mine.{id}"),
+            format!("doc.keeper.shelf.{id}"),
+        ] {
+            ctx.hub
+                .doc_create(&name, json!({ "of": id }))
+                .await
+                .unwrap();
+        }
+        Handled::Done
+    }
+}
+
+/// units/README.md, rule 8: a record that a unit keeps for itself needs no contract; one
+/// that a contract names is in `provides`.
+#[tokio::test]
+async fn a_record_of_its_own_needs_no_contract() {
+    let toml = unit_toml("name = \"keeper\"\nconsumes = [\"evt.feed.say.v1\"]\n");
+    let start = |hub| {
+        Service::new("keeper", "v1", hub)
+            .boot(chrono::DateTime::UNIX_EPOCH, None)
+            .consume(&["evt.feed.>"])
+            .start(Keeper)
+    };
+    let report = contract::service(&contracts(), &toml, start).await;
+    let all = report.findings.join("\n");
+    assert!(
+        all.contains(", of doc.keeper.shelf.v1, which unit.toml does not provide"),
+        "{all}"
+    );
+    assert!(!all.contains("doc.keeper.mine"), "{all}");
+    let toml = unit_toml(
+        "name = \"keeper\"\nconsumes = [\"evt.feed.say.v1\"]\nprovides = [\"doc.keeper.shelf.v1\"]\n",
+    );
+    let report = contract::service(&contracts(), &toml, start).await;
+    assert!(
+        report.findings.iter().all(|f| f.contains("bad/")),
+        "{:?}",
+        report.findings
+    );
+}
+
 #[tokio::test]
 async fn a_unit_that_reads_none_of_what_it_consumes_is_found() {
     let toml = unit_toml("name = \"deaf\"\nconsumes = [\"evt.feed.say.v1\"]\n");
@@ -75,6 +143,48 @@ async fn a_unit_that_reads_none_of_what_it_consumes_is_found() {
         report.findings,
         ["deaf consumes evt.feed.say.v1 but reads no subject of it"]
     );
+}
+
+/// A unit with a way of its own, which names the request in what it changed.
+struct Marker;
+
+#[async_trait]
+impl Unit for Marker {
+    async fn way(&self, _: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
+        let mark = format!("{} from {} for {}", req.env.id, req.env.sender, ov.reason);
+        WayOutcome::Done(Changed {
+            set_aside: vec![mark],
+            ..Changed::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_way_of_the_unit_is_given_the_request() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let mut running = Service::new("marker", "v1", player.connect("marker"))
+        .boot(chrono::DateTime::UNIX_EPOCH, None)
+        .ways(&["mark"])
+        .start(Marker)
+        .await
+        .unwrap();
+    let body = json!({ "way": "mark", "item": { "id": "x" }, "reason": "why" });
+    let id = player.ask("marker", "override", body).unwrap();
+    running.wait(|s| s.answered.contains(&id)).await;
+    let record = player
+        .hub
+        .stored()
+        .into_iter()
+        .find(|s| s.subject == "evt.marker.override")
+        .unwrap()
+        .decode()
+        .unwrap()
+        .body;
+    assert_eq!(
+        record["set_aside"],
+        json!([format!("{id} from {OPERATOR} for why")])
+    );
+    running.stop().await.unwrap();
 }
 
 struct Echo;

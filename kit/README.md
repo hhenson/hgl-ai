@@ -13,11 +13,14 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `hub::nats`, `hub::cred` | The hub on NATS: hgl-ai#2384. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`. |
-| `service` | `up`, `health`, `override` with `skip` and `unskip`, the aside documents. |
+| `service` | `up`, `health`, `override` with `skip` and `unskip`, the aside documents; an override's claim (`doc.<unit>.override-claim.<id>`, its first write) and record. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 3, 10. |
 | `way` | The override, its record, a message set aside, the reply, health, up. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
 | `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`. |
+
+The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
+`env` and `body`; one it cannot read is acknowledged and stops nothing.
 
 A unit's contract tests are one call: `testing::contract::service` or
 `testing::contract::command`, from its `unit.toml`. `tests/sample_unit` shows both

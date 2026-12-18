@@ -84,8 +84,150 @@ pub struct About {
     pub head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// A note: the id of the ask that it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<String>,
+    /// A note: the id of the coordinator's decision that it carries out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl Envelope {
+    /// `envelope.v1`'s rules, which serde's types do not hold: each pattern and minimum.
+    pub fn check(&self) -> Result<(), String> {
+        let bad = |field: &str, value: &dyn fmt::Debug| Err(format!("env.{field} {value:?}"));
+        if !is_id(&self.id) {
+            return bad("id", &self.id);
+        }
+        if !is_kind(&self.kind) {
+            return bad("kind", &self.kind);
+        }
+        if self.v < 1 {
+            return bad("v", &self.v);
+        }
+        if !is_sender(&self.sender) {
+            return bad("sender", &self.sender);
+        }
+        for (field, value) in [("to", &self.to), ("seat", &self.seat)] {
+            if let Some(v) = value
+                && !is_seat(v)
+            {
+                return bad(field, v);
+            }
+        }
+        if let Some(role) = &self.role
+            && !(token(role, 32, |c, first| {
+                c.is_ascii_lowercase() || (!first && c == '-')
+            }))
+        {
+            return bad("role", role);
+        }
+        if let Some(reply) = &self.reply
+            && !(1..=256).contains(&reply.len())
+        {
+            return bad("reply", reply);
+        }
+        if let Some(about) = &self.about {
+            about.check()?;
+        }
+        Ok(())
+    }
+}
+
+impl About {
+    /// `envelope.v1`'s rules for `about`.
+    pub fn check(&self) -> Result<(), String> {
+        let bad = |field: &str, value: &dyn fmt::Debug| Err(format!("env.about.{field} {value:?}"));
+        if let Some(repo) = &self.repo
+            && !is_repo(repo)
+        {
+            return bad("repo", repo);
+        }
+        for (field, n) in [("issue", self.issue), ("pr", self.pr)] {
+            if n == Some(0) {
+                return bad(field, &0);
+            }
+        }
+        if let Some(head) = &self.head
+            && !is_head(head)
+        {
+            return bad("head", head);
+        }
+        for (field, id) in [
+            ("note", &self.note),
+            ("ask", &self.ask),
+            ("step", &self.step),
+        ] {
+            if let Some(id) = id
+                && !is_id(id)
+            {
+                return bad(field, id);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `s` is 1 to `max` characters, each of which `ok(c, first)` accepts.
+fn token(s: &str, max: usize, ok: impl Fn(char, bool) -> bool) -> bool {
+    !s.is_empty() && s.len() <= max && s.chars().enumerate().all(|(i, c)| ok(c, i == 0))
+}
+
+/// A message id: `^[A-Za-z0-9_-]{1,160}$`.
+pub fn is_id(s: &str) -> bool {
+    token(s, 160, |c, _| {
+        c.is_ascii_alphanumeric() || c == '_' || c == '-'
+    })
+}
+
+/// A hub identity: `^[a-z0-9][a-z0-9._-]{0,62}$`.
+pub fn is_sender(s: &str) -> bool {
+    token(s, 63, |c, first| {
+        c.is_ascii_lowercase() || c.is_ascii_digit() || (!first && "._-".contains(c))
+    })
+}
+
+/// A seat: `^[a-z0-9][a-z0-9_-]{0,31}$`.
+pub fn is_seat(s: &str) -> bool {
+    token(s, 32, |c, first| {
+        c.is_ascii_lowercase() || c.is_ascii_digit() || (!first && "_-".contains(c))
+    })
+}
+
+/// A repository: `^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$`.
+pub fn is_repo(s: &str) -> bool {
+    token(s, 100, |c, first| {
+        c.is_ascii_alphanumeric() || "_-".contains(c) || (!first && c == '.')
+    })
+}
+
+/// A head: 40 lower-case hex digits.
+pub fn is_head(s: &str) -> bool {
+    s.len() == 40
+        && s.chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+/// One token of a kind: `[a-z][a-z0-9_-]*`.
+fn is_word(s: &str) -> bool {
+    token(s, usize::MAX, |c, first| {
+        c.is_ascii_lowercase() || (!first && (c.is_ascii_digit() || "_-".contains(c)))
+    })
+}
+
+/// A kind: `evt|req|reply` and two words or more, or `note` and one.
+pub fn is_kind(s: &str) -> bool {
+    let mut parts = s.split('.');
+    let first = parts.next().unwrap_or_default();
+    let rest: Vec<&str> = parts.collect();
+    let words = rest.iter().all(|w| is_word(w));
+    match first {
+        "evt" | "req" | "reply" => rest.len() >= 2 && words,
+        "note" => rest.len() == 1 && words,
+        _ => false,
+    }
 }
 
 /// A message's place: its stream and a number there that only rises and that no two
@@ -130,17 +272,21 @@ pub struct Message {
     pub place: Place,
 }
 
-/// The form on the hub: the place is the hub's and is not in the bytes.
+/// The form on the hub: the place is the hub's and is not in the bytes. A message is
+/// exactly `env` and `body` (`contracts/README.md`).
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Wire {
     env: Envelope,
     body: Value,
 }
 
 impl Message {
-    /// Decode the bytes of one message at its place.
+    /// Decode the bytes of one message at its place. An envelope that `envelope.v1`
+    /// refuses is not read.
     pub fn decode(bytes: &[u8], place: Place) -> Result<Self, String> {
         let Wire { env, body } = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        env.check()?;
         Ok(Self { env, body, place })
     }
 
@@ -562,6 +708,34 @@ mod tests {
         assert_eq!(again, m);
         assert!(m.to_json()["env"]["time"] == "20261218T000000Z");
         assert!(Message::decode(b"{\"env\":{}}", Place::new(EVENTS, 1)).is_err());
+        let mut three = m.to_json();
+        three["also"] = Value::Null;
+        let three = serde_json::to_vec(&three).unwrap();
+        assert!(Message::decode(&three, Place::new(EVENTS, 4)).is_err());
+    }
+
+    /// `envelope.v1`'s examples: each `ok` one is read, and no `bad` one.
+    #[test]
+    fn an_envelope_that_envelope_v1_refuses_is_not_read() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/contracts/common/envelope.v1.examples"
+        );
+        let mut seen = 0;
+        for (kind, good) in [("ok", true), ("bad", false)] {
+            for entry in std::fs::read_dir(format!("{dir}/{kind}")).unwrap() {
+                let path = entry.unwrap().path();
+                let env: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                let bytes = serde_json::to_vec(&serde_json::json!({ "env": env, "body": {} }));
+                let read = Message::decode(&bytes.unwrap(), Place::new(EVENTS, 1));
+                assert_eq!(read.is_ok(), good, "{}: {read:?}", path.display());
+                seen += 1;
+            }
+        }
+        assert!(seen >= 2);
+        let ok = |kind: &str| is_kind(kind);
+        assert!(ok("evt.builder.not_run") && ok("note.assign") && ok("reply.rules.set"));
+        assert!(!ok("evt.built") && !ok("note.a.b") && !ok("evt.Builder.x") && !ok("x.y.z"));
     }
 
     // From `crates/bus/src/lib.rs`.

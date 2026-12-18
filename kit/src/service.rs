@@ -1,7 +1,8 @@
 //! Runs a unit that is a service: connect, `evt.<unit>.up`, `req.<unit>.health` and
 //! `req.<unit>.override` with the unit's own ways and the two that every service has
 //! (`skip`, `unskip`). Keeps `doc.<unit>.aside.<id>`, publishes `evt.<unit>.override`
-//! and records each override once for its id in `doc.<unit>.override.<id>`.
+//! and records each override once for its id in `doc.<unit>.override.<id>`. Its first
+//! write for an override, before anything is done, is `doc.<unit>.override-claim.<id>`.
 //!
 //! A message that the unit cannot get past stays where it is and is tried again on the
 //! hub's clock, so nothing behind it is lost; `skip` sets it aside (v2's dead-letter
@@ -18,9 +19,12 @@ use serde_json::Value;
 use tokio::sync::{oneshot, watch};
 
 use crate::clock::{Clock, UtcClock, utc_stamp};
-use crate::hub::{Deliveries, Delivery, Draft, Hub, HubError, Message, Place, Result, new_id};
+use crate::hub::{
+    Deliveries, Delivery, Draft, Hub, HubError, Message, Place, Result, is_id, new_id,
+};
 use crate::way::{
-    self, Aside, Changed, Check, Outcome, Override, Record, Reply, SKIP, UNSKIP, Up, WayOutcome,
+    self, Aside, Changed, Check, Claim, NO_REASON, Outcome, Override, Record, Reply, SKIP, UNSKIP,
+    Up, WayOutcome,
 };
 
 /// Deploy builds supply the full commit. Cargo tracks this input without consulting Git.
@@ -130,9 +134,12 @@ pub trait Unit: Send + Sync + 'static {
         Reply::refused(format!("{} is not a request of this unit", msg.env.kind))
     }
 
-    /// One of the unit's own ways out, as its card lists them. It may run twice for one
-    /// request id.
-    async fn way(&self, _ctx: &Ctx, ov: &Override) -> WayOutcome {
+    /// One of the unit's own ways out, as its card lists them, for the override request
+    /// `req`: its envelope's `id` and `sender`, and `ov`, its body, checked. It may run
+    /// twice for one request id, so a way that writes names `req.env.id` in its write, by
+    /// the kit's put-if-revision; a way that obeys only some senders checks
+    /// `req.env.sender`.
+    async fn way(&self, _ctx: &Ctx, _req: &Message, ov: &Override) -> WayOutcome {
         WayOutcome::Refused(format!("{} is not a way of this unit", ov.way))
     }
 }
@@ -146,6 +153,8 @@ pub struct Status {
     pub stuck: Option<(String, String)>,
     /// The ids of the requests answered.
     pub answered: Vec<String>,
+    /// The places of the requests that the kit cannot read: acknowledged, unanswered.
+    pub unread: Vec<Place>,
 }
 
 /// A service, before it starts.
@@ -405,23 +414,29 @@ impl<U: Unit> Runner<U> {
     }
 
     async fn request(&mut self, d: Delivery) -> Result<()> {
-        let Ok(m) = d.message.clone() else {
-            tracing::warn!(unit = %self.ctx.unit, "a request the kit cannot read");
-            return d.ack().await;
+        let m = match d.message.clone() {
+            Ok(m) => m,
+            Err(bad) => {
+                tracing::warn!(unit = %self.ctx.unit, subject = %bad.subject, why = %bad.reason,
+                    "a request the kit cannot read");
+                self.status.send_modify(|s| s.unread.push(bad.place));
+                return d.ack().await;
+            }
         };
         let id = m.env.id.clone();
-        let name = m.env.kind.rsplit('.').next().unwrap_or_default().to_owned();
+        let own = format!("req.{}.", self.ctx.unit);
+        let name = m.env.kind.strip_prefix(&own).unwrap_or_default();
         let late = m.env.until.is_some_and(|t| t < self.ctx.hub.clock().now());
-        let reply = if name == "override" {
-            self.override_(&m, late).await?
-        } else if late {
-            Reply::refused(LATE)
-        } else if name == "health" {
-            let checks = self.checks().await;
-            Reply::value(way::health(&self.ctx.unit, &self.version, &checks))
-        } else {
-            self.unit.request(&self.ctx, &m).await
-        };
+        let reply = match name {
+            "override" => self.override_(&m, late).await?,
+            _ if late => Reply::refused(LATE),
+            "health" => {
+                let checks = self.checks().await;
+                Reply::value(way::health(&self.ctx.unit, &self.version, &checks))
+            }
+            _ => self.unit.request(&self.ctx, &m).await,
+        }
+        .with_reason();
         if m.env.reply.is_some() {
             self.ctx.hub.answer(&m, reply.body(&id)).await?;
         }
@@ -446,36 +461,78 @@ impl<U: Unit> Runner<U> {
         format!("doc.{}.override.{id}", self.ctx.unit)
     }
 
-    async fn recorded(&self, name: &str) -> Result<Option<Reply>> {
+    fn claim_name(&self, id: &str) -> String {
+        format!("doc.{}.override-claim.{id}", self.ctx.unit)
+    }
+
+    async fn recorded(&self, name: &str) -> Result<Option<Record>> {
         let Some(doc) = self.ctx.hub.doc_get(name).await? else {
             return Ok(None);
         };
-        let record: Record = serde_json::from_value(doc.value)
-            .map_err(|e| HubError::Invalid(format!("{name}: {e}")))?;
-        Ok(Some(answer_of(&record).repeated()))
+        serde_json::from_value(doc.value)
+            .map(Some)
+            .map_err(|e| HubError::Invalid(format!("{name}: {e}")))
     }
 
-    /// One override. Asked again under its id, it answers what was done.
+    /// `evt.<unit>.override`, from the record and under the request's id: published once
+    /// however often it is published again.
+    async fn publish_record(&self, record: &Record) -> Result<()> {
+        let event = Draft::new(format!("evt.{}.override", self.ctx.unit), to_value(record));
+        self.ctx
+            .hub
+            .publish(event.id(record.request.clone()))
+            .await
+            .map(drop)
+    }
+
+    /// One override, recorded once for its id. Its first write is the claim, before the
+    /// way runs; the record follows, written once, and the event is published from the
+    /// record, so the two never differ. Asked again under its id it answers what was
+    /// done, and one cut short after its claim is finished, also when it comes late. A
+    /// way that is run again for the id finds its own write: `skip` and `unskip` by the
+    /// request that the aside names, a unit's way by `req.env.id` in its own write.
     async fn override_(&mut self, m: &Message, late: bool) -> Result<Reply> {
-        let name = self.record_name(&m.env.id);
-        if let Some(reply) = self.recorded(&name).await? {
-            return Ok(reply);
+        // The envelope's id is checked as it is read: it is a key.
+        let (name, claim) = (self.record_name(&m.env.id), self.claim_name(&m.env.id));
+        if let Some(record) = self.recorded(&name).await? {
+            self.publish_record(&record).await?;
+            return Ok(answer_of(&record).repeated());
         }
-        if late {
+        let claimed = self.ctx.hub.doc_get(&claim).await?.is_some();
+        if late && !claimed {
             return Ok(Reply::refused(LATE));
         }
         let ov: Override = match serde_json::from_value(m.body.clone()) {
             Ok(ov) => ov,
             Err(e) => return Ok(Reply::refused(format!("not an override: {e}"))),
         };
+        if let Err(why) = ov.check() {
+            return Ok(Reply::refused(format!("not an override: {why}")));
+        }
+        if !claimed {
+            let value = to_value(&Claim {
+                request: m.env.id.clone(),
+                by: m.env.sender.clone(),
+                way: ov.way.clone(),
+            });
+            match self.ctx.hub.doc_create(&claim, value).await {
+                // Another instance claimed it first. Each way is keyed by the request id,
+                // and the record below is written once.
+                Ok(_) | Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
         let outcome = match ov.way.as_str() {
             SKIP => self.skip(&ov, &m.env.id).await?,
             UNSKIP => self.unskip(&ov, &m.env.id).await?,
-            w if self.ways.iter().any(|own| own == w) => self.unit.way(&self.ctx, &ov).await,
+            w if self.ways.iter().any(|own| own == w) => self.unit.way(&self.ctx, m, &ov).await,
             w => WayOutcome::Refused(format!("{w} is not a way of {}", self.ctx.unit)),
         };
         let (outcome, refusal, changed) = match outcome {
             WayOutcome::Done(changed) => (Outcome::Done, None, changed),
+            WayOutcome::Refused(why) if why.is_empty() => {
+                (Outcome::Refused, Some(NO_REASON.into()), Changed::default())
+            }
             WayOutcome::Refused(why) => (Outcome::Refused, Some(why), Changed::default()),
         };
         let record = Record {
@@ -489,23 +546,20 @@ impl<U: Unit> Runner<U> {
             refusal,
             changed,
         };
-        let hub = &self.ctx.hub;
-        let event = Draft::new(format!("evt.{}.override", self.ctx.unit), to_value(&record));
-        hub.publish(event.id(m.env.id.clone())).await?;
-        match hub.doc_create(&name, to_value(&record)).await {
-            Ok(_) => {}
+        let (record, repeated) = match self.ctx.hub.doc_create(&name, to_value(&record)).await {
+            Ok(_) => (record, false),
             // Another instance recorded it first: answer what it did.
-            Err(HubError::Conflict { .. }) => {
-                return Ok(self
-                    .recorded(&name)
-                    .await?
-                    .unwrap_or_else(|| answer_of(&record)));
-            }
+            Err(HubError::Conflict { .. }) => match self.recorded(&name).await? {
+                Some(theirs) => (theirs, true),
+                None => (record, false),
+            },
             Err(e) => return Err(e),
-        }
+        };
+        self.publish_record(&record).await?;
         tracing::info!(unit = %self.ctx.unit, request = %record.request, way = %record.way,
             outcome = ?record.outcome, "override");
-        Ok(answer_of(&record))
+        let reply = answer_of(&record);
+        Ok(if repeated { reply.repeated() } else { reply })
     }
 
     fn aside_name(&self, id: &str) -> String {
@@ -513,13 +567,24 @@ impl<U: Unit> Runner<U> {
     }
 
     async fn skip(&mut self, ov: &Override, request: &str) -> Result<WayOutcome> {
-        let Some(id) = ov.item.id.clone() else {
+        let Some(id) = ov.item.id.clone().filter(|id| is_id(id)) else {
             return Ok(WayOutcome::Refused(
                 "skip names the message by its id".into(),
             ));
         };
         let name = self.aside_name(&id);
         if self.stuck.as_ref().map(|s| s.message.env.id.as_str()) != Some(id.as_str()) {
+            // This request set it aside already, and was cut short before its record.
+            if let Some(doc) = self.ctx.hub.doc_get(&name).await?
+                && let Ok(aside) = serde_json::from_value::<Aside>(doc.value)
+                && aside.skip.as_deref() == Some(request)
+                && aside.unskip.is_none()
+            {
+                return Ok(WayOutcome::Done(Changed {
+                    aside: Some(id),
+                    ..Changed::default()
+                }));
+            }
             return Ok(WayOutcome::Refused(format!(
                 "{id} is not the message that {} cannot get past",
                 self.ctx.unit
@@ -554,7 +619,7 @@ impl<U: Unit> Runner<U> {
     }
 
     async fn unskip(&mut self, ov: &Override, request: &str) -> Result<WayOutcome> {
-        let Some(id) = ov.item.id.clone() else {
+        let Some(id) = ov.item.id.clone().filter(|id| is_id(id)) else {
             return Ok(WayOutcome::Refused(
                 "unskip names the message by its id".into(),
             ));
@@ -567,8 +632,16 @@ impl<U: Unit> Runner<U> {
             Ok(a) => a,
             Err(e) => return Ok(WayOutcome::Refused(format!("{name}: {e}"))),
         };
-        if aside.unskip.is_some() {
-            return Ok(WayOutcome::Refused(format!("{id} is not set aside")));
+        match aside.unskip.as_deref() {
+            // This request gave it again, and was cut short before its record.
+            Some(done) if done == request => {
+                return Ok(WayOutcome::Done(Changed {
+                    aside: Some(id),
+                    ..Changed::default()
+                }));
+            }
+            Some(_) => return Ok(WayOutcome::Refused(format!("{id} is not set aside"))),
+            None => {}
         }
         let message = match aside.message() {
             Ok(m) => m,
@@ -599,7 +672,9 @@ impl<U: Unit> Runner<U> {
 
 fn answer_of(record: &Record) -> Reply {
     match record.outcome {
-        Outcome::Refused => Reply::refused(record.refusal.clone().unwrap_or_default()),
+        Outcome::Refused => {
+            Reply::refused(record.refusal.clone().unwrap_or_default()).with_reason()
+        }
         Outcome::Done => Reply::done(),
     }
 }

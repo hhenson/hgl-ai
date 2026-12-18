@@ -131,24 +131,38 @@ impl Contracts {
         Ok((read("ok")?, read("bad")?))
     }
 
-    /// Check one value as an example of `id`: a message's envelope against
-    /// `envelope.v1` and its body against the schema; anything else whole.
+    /// Check one value as an example of `id`, by `contracts/README.md`'s rule: one whose
+    /// top level has exactly the keys `env` and `body` is a whole message, its `env` an
+    /// `envelope.v1` of the contract's kind and major version and its `body` checked
+    /// against the schema; any other is the value itself. A contract of a message has
+    /// whole messages only.
     pub fn check(&mut self, id: &str, v: &Value) -> Vec<String> {
         let Some(schema) = self.schema(id).map(Path::to_owned) else {
             return vec![format!("no contract {id}")];
         };
-        if !is_message(id, v) {
-            return self.schemas.validate(&schema, v);
-        }
-        let (Some(env), Some(body)) = (v.get("env"), v.get("body")) else {
-            return vec![format!(
-                "a message of {id} is {{\"env\": ..., \"body\": ...}}"
-            )];
+        let message = message_of(id);
+        let (env, body) = match (is_whole(v), &message) {
+            (Some(whole), _) => whole,
+            (None, Some(_)) => {
+                return vec![format!(
+                    "a message of {id} is {{\"env\": ..., \"body\": ...}}"
+                )];
+            }
+            (None, None) => return self.schemas.validate(&schema, v),
         };
         let mut errors = match self.schema("envelope.v1").map(Path::to_owned) {
             Some(e) => self.schemas.validate(&e, env),
             None => vec!["no contract envelope.v1".to_owned()],
         };
+        if let Some((kind, major)) = &message {
+            let got = env.get("kind").and_then(Value::as_str).unwrap_or_default();
+            if !kind.fits(got) {
+                errors.push(format!("env.kind {got:?} is not {kind}"));
+            }
+            if env.get("v").and_then(Value::as_u64) != Some(u64::from(*major)) {
+                errors.push(format!("env.v is not {major}, the major version of {id}"));
+            }
+        }
         errors.extend(
             self.schemas
                 .validate(&schema, body)
@@ -157,12 +171,94 @@ impl Contracts {
         );
         errors
     }
+
+    /// Check a value against the schema of `id` itself: a document's value, or the body
+    /// of a message that a unit keeps for itself.
+    pub fn check_value(&mut self, id: &str, v: &Value) -> Vec<String> {
+        match self.schema(id).map(Path::to_owned) {
+            Some(schema) => self.schemas.validate(&schema, v),
+            None => vec![format!("no contract {id}")],
+        }
+    }
+
+    /// The `doc.` contract under `contracts/`, of any unit, whose name `name` falls under.
+    pub fn doc_contract(&self, name: &str) -> Option<String> {
+        longest_stem(self.ids(), name)
+    }
 }
 
-/// A message on the hub is `{"env": ..., "body": ...}`; its schema describes `body`.
-fn is_message(id: &str, v: &Value) -> bool {
-    ["evt.", "req.", "note."].iter().any(|p| id.starts_with(p))
-        || (id != "envelope.v1" && v.get("env").is_some() && v.get("body").is_some())
+/// The kind that a contract's messages carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KindOf {
+    /// `evt.feed.say.v1`: `evt.feed.say`.
+    Exact(String),
+    /// `reply.v1`: any `reply.<unit>.<name>`.
+    Prefix(&'static str),
+    /// `up.v1`: `evt.<unit>.up`, of any one unit.
+    Common(&'static str, &'static str),
+}
+
+impl KindOf {
+    pub fn fits(&self, kind: &str) -> bool {
+        match self {
+            Self::Exact(k) => kind == k,
+            Self::Prefix(p) => kind.strip_prefix(p).is_some_and(|r| r.starts_with('.')),
+            Self::Common(p, name) => kind
+                .strip_prefix(p)
+                .and_then(|r| r.strip_prefix('.'))
+                .and_then(|r| r.strip_suffix(name))
+                .and_then(|r| r.strip_suffix('.'))
+                .is_some_and(|unit| !unit.is_empty() && !unit.contains('.')),
+        }
+    }
+}
+
+impl std::fmt::Display for KindOf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exact(k) => f.write_str(k),
+            Self::Prefix(p) => write!(f, "{p}.<unit>.<name>"),
+            Self::Common(p, name) => write!(f, "{p}.<unit>.{name}"),
+        }
+    }
+}
+
+/// A contract id's stem and major version: `evt.feed.say.v1` is `evt.feed.say` and 1.
+pub fn split_version(id: &str) -> Option<(&str, u32)> {
+    let (stem, v) = id.rsplit_once(".v")?;
+    Some((stem, v.parse().ok()?))
+}
+
+/// The kind and major version of the messages of `id`, where its examples are messages.
+pub fn message_of(id: &str) -> Option<(KindOf, u32)> {
+    let (stem, v) = split_version(id)?;
+    let kind = match stem {
+        "reply" => KindOf::Prefix("reply"),
+        "override" => KindOf::Common("req", "override"),
+        "override-record" => KindOf::Common("evt", "override"),
+        "up" => KindOf::Common("evt", "up"),
+        s if ["evt.", "req.", "note."].iter().any(|p| s.starts_with(p)) => {
+            KindOf::Exact(s.to_owned())
+        }
+        _ => return None,
+    };
+    Some((kind, v))
+}
+
+/// A whole message: an object of exactly the two keys `env` and `body`.
+fn is_whole(v: &Value) -> Option<(&Value, &Value)> {
+    let o = v.as_object().filter(|o| o.len() == 2)?;
+    Some((o.get("env")?, o.get("body")?))
+}
+
+/// Of the `doc.` ids, the one with the longest stem that `name` is or falls under:
+/// `doc.rules.v1` names every key of the unit, `doc.tester.run.v1` those of a run.
+fn longest_stem<'a>(ids: impl Iterator<Item = &'a str>, name: &str) -> Option<String> {
+    ids.filter(|id| id.starts_with("doc."))
+        .filter_map(|id| Some((id, split_version(id)?.0)))
+        .filter(|(_, stem)| name == *stem || name.starts_with(&format!("{stem}.")))
+        .max_by_key(|(_, stem)| stem.len())
+        .map(|(id, _)| id.to_owned())
 }
 
 /// The contract of a message that `unit` published, by its kind and version. The kit's
@@ -175,7 +271,8 @@ pub fn contract_of(unit: &str, kind: &str, v: u32) -> String {
     }
 }
 
-/// The contract of a document that `unit` wrote, from those it provides.
+/// The contract of a document that `unit` wrote, from those it provides. The kit's
+/// own: `aside.v1`, and `override-record.v1` for the record of an override.
 pub fn doc_contract_of(unit: &UnitToml, name: &str) -> Option<String> {
     let own = format!("doc.{}.", unit.name);
     match name.strip_prefix(&own)?.split('.').next()? {
@@ -183,14 +280,7 @@ pub fn doc_contract_of(unit: &UnitToml, name: &str) -> Option<String> {
         "override" => return Some("override-record.v1".into()),
         _ => {}
     }
-    unit.provides
-        .iter()
-        .filter(|id| id.starts_with("doc."))
-        .filter_map(|id| Some((id, id.rsplit_once(".v")?.0)))
-        // `doc.rules.v1` names every key of the unit, `doc.tester.run.v1` those of a run.
-        .filter(|(_, stem)| name == *stem || name.starts_with(&format!("{stem}.")))
-        .max_by_key(|(_, stem)| stem.len())
-        .map(|(id, _)| id.clone())
+    longest_stem(unit.provides.iter().map(String::as_str), name)
 }
 
 /// The hub in memory with the contracts at hand.
@@ -265,6 +355,19 @@ impl Player {
         Ok((id, self.hub.inject(&subject, bytes)))
     }
 
+    /// Give the bytes of an example as they are, on the subject of the contract `id`: a
+    /// `bad` example with no envelope to stamp. Returns the place.
+    pub fn give_raw(&mut self, id: &str, example: &Value) -> Result<Place, String> {
+        let kind = split_version(id).map_or(id, |(stem, _)| stem);
+        let subject = match kind.split('.').next() {
+            Some("note") => format!("note.{}", self.seat),
+            Some("req" | "evt") => kind.to_owned(),
+            _ => return Err(format!("{id} is not given on the hub")),
+        };
+        let bytes = serde_json::to_vec(example).map_err(|e| e.to_string())?;
+        Ok(self.hub.inject(&subject, bytes))
+    }
+
     /// Ask `unit` a request in the operator's name: `req.<unit>.<name>` with `body`.
     pub fn ask(&mut self, unit: &str, name: &str, body: Value) -> Result<String, String> {
         let example = json!({
@@ -328,11 +431,8 @@ impl Player {
                 .and_then(Value::as_str)
                 .and_then(|id| requests.get(id));
             let value = m.body.get("value");
-            let shape = match asked.map(|k| k.rsplit('.').next().unwrap_or_default()) {
-                Some("health") => Some("health.v1"),
-                Some("override") => Some("override-record.v1"),
-                _ => None,
-            };
+            let health = format!("req.{}.health", unit.name);
+            let shape = (asked == Some(&health)).then_some("health.v1");
             if let (Some(shape), Some(value)) = (shape, value) {
                 for e in self.contracts.check(shape, value) {
                     findings.push(format!(
@@ -346,16 +446,27 @@ impl Player {
             if w.writer != unit.name {
                 continue;
             }
+            let own = w.name.starts_with(&format!("doc.{}.", unit.name));
             match doc_contract_of(unit, &w.name) {
                 Some(id) => {
-                    for e in self.contracts.check(&id, &w.value) {
+                    for e in self.contracts.check_value(&id, &w.value) {
                         findings.push(format!("{} at {}: {id}: {e}", w.name, w.revision));
                     }
                 }
-                None => findings.push(format!(
-                    "{} writes {}, which no contract it provides names",
-                    unit.name, w.name
+                None if !own => findings.push(format!(
+                    "{} writes {}, which is not under doc.{}.",
+                    unit.name, w.name, unit.name
                 )),
+                // A record that another unit reads is named in `provides`; one that no
+                // contract names the unit keeps for itself (units/README.md, rule 8).
+                None => {
+                    if let Some(id) = self.contracts.doc_contract(&w.name) {
+                        findings.push(format!(
+                            "{} writes {}, of {id}, which unit.toml does not provide",
+                            unit.name, w.name
+                        ));
+                    }
+                }
             }
         }
         findings

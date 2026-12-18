@@ -20,12 +20,30 @@ fn contracts() -> Vec<PathBuf> {
     vec![manifest().join("tests/fixtures/contracts")]
 }
 
-fn host_file(text: &str) -> PathBuf {
+/// A host file in a directory of its own, which goes when the test is done with it.
+struct HostFile(PathBuf);
+
+impl std::ops::Deref for HostFile {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for HostFile {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.parent() {
+            drop(std::fs::remove_dir_all(dir));
+        }
+    }
+}
+
+fn host_file(text: &str) -> HostFile {
     let dir = std::env::temp_dir().join(format!("kit-sample-{}", hgl_ai_kit::hub::new_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("host.toml");
     std::fs::write(&file, text).unwrap();
-    file
+    HostFile(file)
 }
 
 const HOST: &str = "[sample]\ngreeting = \"hello\"\n\n[other]\nkey = 1\n";
@@ -234,8 +252,148 @@ async fn an_override_is_answered_once_for_its_id() {
         .await;
     let late = reply_of(&player.reply("late-1").unwrap().body);
     assert!(late.reason.unwrap().starts_with("late"));
+    // The first write is the claim, before the way runs.
     let writes: Vec<_> = player.hub.writes().into_iter().map(|w| w.name).collect();
-    assert_eq!(writes, [format!("doc.sample.override.{id}")]);
+    assert_eq!(
+        writes,
+        [
+            format!("doc.sample.override-claim.{id}"),
+            format!("doc.sample.override.{id}")
+        ]
+    );
+}
+
+fn override_request(id: &str, until: &str, body: Value) -> Vec<u8> {
+    let request = json!({
+        "env": { "id": id, "kind": "req.sample.override", "v": 1, "time": "20261218T000000Z",
+                 "sender": "operator", "until": until, "reply": format!("_INBOX.operator.{id}") },
+        "body": body,
+    });
+    serde_json::to_vec(&request).unwrap()
+}
+
+fn records(player: &Player) -> Vec<Value> {
+    player
+        .hub
+        .stored()
+        .into_iter()
+        .filter(|s| s.subject == "evt.sample.override")
+        .map(|s| s.decode().unwrap().body)
+        .collect()
+}
+
+/// PC-10: an override whose claim was written and that was cut short before its record
+/// is finished when it comes again, also after its `until`; the event is the record.
+#[tokio::test]
+async fn an_override_cut_short_after_its_claim_is_finished_though_late() {
+    let player = Player::new(&contracts()).unwrap();
+    let mut running = sample::start(
+        player.connect("sample"),
+        &host_file(HOST),
+        Sample::default(),
+    )
+    .await
+    .unwrap();
+    let claim = json!({ "request": "cut-1", "by": "operator", "way": "loosen" });
+    player
+        .connect("sample")
+        .doc_create("doc.sample.override-claim.cut-1", claim)
+        .await
+        .unwrap();
+    player.clock.advance(chrono::Duration::hours(2));
+    let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+    player.hub.inject(
+        "req.sample.override",
+        override_request("cut-1", "20261218T000001Z", body),
+    );
+    running
+        .wait(|s| s.answered.iter().any(|a| a == "cut-1"))
+        .await;
+    let reply = reply_of(&player.reply("cut-1").unwrap().body);
+    assert_eq!(reply.state, State::Refused);
+    assert!(reply.reason.unwrap().contains("loosen is not a way"));
+    let record = player
+        .connect("x")
+        .doc_get("doc.sample.override.cut-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(records(&player), [record.value]);
+}
+
+/// A record whose event was cut short is published when the override is asked again.
+#[tokio::test]
+async fn an_override_asked_again_publishes_its_record() {
+    let player = Player::new(&contracts()).unwrap();
+    let mut running = sample::start(
+        player.connect("sample"),
+        &host_file(HOST),
+        Sample::default(),
+    )
+    .await
+    .unwrap();
+    let record = json!({ "request": "again-1", "by": "operator", "way": "loosen",
+        "item": { "id": "m9" }, "reason": "r", "outcome": "refused", "refusal": "no" });
+    player
+        .connect("sample")
+        .doc_create("doc.sample.override.again-1", record.clone())
+        .await
+        .unwrap();
+    let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+    player.hub.inject(
+        "req.sample.override",
+        override_request("again-1", "20261218T010000Z", body),
+    );
+    running
+        .wait(|s| s.answered.iter().any(|a| a == "again-1"))
+        .await;
+    let reply = reply_of(&player.reply("again-1").unwrap().body);
+    assert_eq!(reply, Reply::refused("no").repeated());
+    assert_eq!(records(&player), [record]);
+}
+
+/// An override that `override.v1` refuses is refused before anything is done or kept,
+/// and a request whose envelope the kit cannot read is acknowledged and stops nothing.
+#[tokio::test]
+async fn a_bad_override_or_envelope_is_refused_and_kept_nowhere() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let mut running = sample::start(
+        player.connect("sample"),
+        &host_file(HOST),
+        Sample::default(),
+    )
+    .await
+    .unwrap();
+    for (n, body) in [
+        json!({ "way": "skip", "item": { "id": "m9" }, "reason": "" }),
+        json!({ "way": "SKIP", "item": { "id": "m9" }, "reason": "r" }),
+        json!({ "way": "skip", "item": { "id": "m9", "head": "abc" }, "reason": "r" }),
+        json!({ "way": "skip", "item": { "id": "" }, "reason": "r" }),
+        json!({ "way": "skip", "item": { "id": "m9", "pr": 0 }, "reason": "r" }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = player.ask("sample", "override", body).unwrap();
+        running.wait(|s| s.answered.contains(&id)).await;
+        let reply = reply_of(&player.reply(&id).unwrap().body);
+        assert_eq!(reply.state, State::Refused, "{n}");
+        assert!(reply.reason.unwrap().starts_with("not an override"), "{n}");
+    }
+    assert!(player.hub.writes().is_empty());
+    assert!(records(&player).is_empty());
+    // An id that is no key, and a version of 0: neither is read.
+    let mut bad = override_request("a b", "20261218T010000Z", json!({}));
+    let place = player.hub.inject("req.sample.override", bad.clone());
+    running.wait(|s| s.unread.contains(&place)).await;
+    bad = override_request("v0", "20261218T010000Z", json!({}));
+    let text = String::from_utf8(bad)
+        .unwrap()
+        .replace("\"v\":1", "\"v\":0");
+    let place = player.hub.inject("req.sample.override", text.into_bytes());
+    running.wait(|s| s.unread.contains(&place)).await;
+    let health = ask_health(&mut player, &mut running).await;
+    assert_eq!(health["unit"], "sample");
 }
 
 #[tokio::test]
@@ -252,4 +410,47 @@ async fn contract_tests() {
         "{:?}",
         report.played
     );
+}
+
+/// A `skip` cut short after it set the message aside and before its record: asked
+/// again, the aside names this request, so it is done and nothing is set aside twice.
+#[tokio::test]
+async fn a_skip_cut_short_before_its_record_is_done_when_asked_again() {
+    let player = Player::new(&contracts()).unwrap();
+    let mut running = sample::start(
+        player.connect("sample"),
+        &host_file(HOST),
+        Sample::default(),
+    )
+    .await
+    .unwrap();
+    let hub = player.connect("sample");
+    let message = json!({
+        "env": { "id": "m7", "kind": "evt.feed.say", "v": 1, "time": "20261218T000000Z", "sender": "feed" },
+        "body": { "text": "jam" },
+    });
+    let aside =
+        json!({ "message": message, "place": { "stream": "EVT", "seq": 1 }, "skip": "cut-2" });
+    hub.doc_create("doc.sample.aside.m7", aside.clone())
+        .await
+        .unwrap();
+    let claim = json!({ "request": "cut-2", "by": "operator", "way": "skip" });
+    hub.doc_create("doc.sample.override-claim.cut-2", claim)
+        .await
+        .unwrap();
+    let body = json!({ "way": "skip", "item": { "id": "m7" }, "reason": "jammed" });
+    player.hub.inject(
+        "req.sample.override",
+        override_request("cut-2", "20261218T010000Z", body),
+    );
+    running
+        .wait(|s| s.answered.iter().any(|a| a == "cut-2"))
+        .await;
+    assert_eq!(
+        reply_of(&player.reply("cut-2").unwrap().body),
+        Reply::done()
+    );
+    assert_eq!(records(&player)[0]["aside"], "m7");
+    let kept = hub.doc_get("doc.sample.aside.m7").await.unwrap().unwrap();
+    assert_eq!((kept.value, kept.revision.0), (aside, 1));
 }
