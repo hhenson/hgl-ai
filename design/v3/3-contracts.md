@@ -18,6 +18,12 @@ what it guarantees. A unit may depend on nothing that its card does not list.
 A file that one unit writes and another reads is a document kept on disk, and is listed as
 one.
 
+These are the kinds of `design/` with two more names. Its note "addressed to a seat or a
+service" is a note when it goes to a seat and a request when it goes to a unit. Its direct
+requests, a role running its seat and a role or the lander asking a builder, are a command
+and a request. An event is as `design/` has it: the unit that publishes it knows nothing of
+who listens.
+
 ## What holds for every contract
 
 1. **It is a schema with examples**, under `contracts/<unit>/`. The examples are messages a
@@ -27,16 +33,23 @@ one.
 3. **Every message carries the envelope:** an id, the kind, the time, the sender, the major
    version, and what it is about (repository, issue or pull request, head). The kit stamps
    it. The hub checks the sender against the identity that published.
-4. **One writer** (V2). The hub refuses a publish to a subject the sender does not own.
+4. **One writer** (V2). The hub refuses a publish to a subject the sender does not own. A
+   role's messages are written by **roles** and published by the bridge that ran the turn:
+   the bridge holds the host's one hub identity for turns.
 5. **A handler may run twice.** A unit acknowledges a message after it has published the
    result, and keys its work by the message's id.
 
 ## What holds for every unit
 
 - It builds against **contracts** and **kit** only.
-- It reads its own table of the host file, `[<unit>]`, and no other.
+- It reads its own table of the host file, `[<unit>]`, and no other. The one shared file is
+  the root-owned landing settings, which the lander and the coordinator read.
 - It answers `req.<unit>.health` with its version and a list of checks, and publishes
-  `evt.<unit>.up` when it starts. The kit does both.
+  `evt.<unit>.up` when it starts. The kit does both. A unit that is a command and not a
+  service (roles, a seat adaptor, tree, cap, checks, cli) answers `<command> health`
+  instead and holds no hub identity. A command typed by the operator runs under the
+  operator's own hub identity. A command typed by an agent reaches the hub through its
+  role and that role's bridge.
 - Its commands take `--json` and use the same exit codes: 0 done, 1 failed, 3 a gate is
   not met, 10 the hub cannot be reached.
 
@@ -84,10 +97,10 @@ These are not repeated in the cards.
 | | |
 | --- | --- |
 | **Job** | Holds what the owner adjusts, and changes it in one step. |
-| **Owns** | `doc.rules`, one document: caps; seats (model, account, role); capabilities; account order and stops; holds, each with a reason and an end; freezes; who may review what; schedules; the controller's standing rules as text. `evt.rules.changed`. |
+| **Owns** | `doc.rules`, one document: caps; seats (model, account, role); capabilities; account order and stops; holds, each with a reason and an end; freezes; who reviews what; priorities; schedules; stall limits; which events are urgent for the owner; version pins; the controller's standing rules as text. `evt.rules.changed`. |
 | **Offers** | `req.rules.set` (key, value, reason, by). Commands: `hgl-ai rules show`, `set`, `log`, `revert`; `hgl-ai hold set`, `clear`, `list`. |
 | **Reads** | Nothing. |
-| **Guarantees** | A typed value is checked before it is written. A change takes effect at each reader's next decision: no restart, no deploy. Every revision is kept with who and why. A replaced rule is gone, not marked. `revert` is one command. Only the owner channel and the controller seat may ask for a change, and each key says which. |
+| **Guarantees** | A typed value is checked before it is written. A change takes effect at each reader's next decision: no restart, no deploy. Every revision is kept with who asked and why. The forge adaptor then records each one on the forge as a commit of the whole document, so a lost hub loses no rule; a record that fails is tried again and reported. A replaced rule is gone, not marked. `revert` is one command. Only the owner channel and the controller seat may ask for a change, and each key says which; deploy may set its own restart hold and roll-back pin. |
 | **Never** | Holds a landing or gate setting. Those stay in a root-owned file (owner, 2026-12-18, hgl-ai#2356). |
 
 ### state
@@ -106,10 +119,10 @@ These are not repeated in the cards.
 | | |
 | --- | --- |
 | **Job** | Decides the next step of each task, by rule, with no model. |
-| **Owns** | Notes to seats: assign, review, sendback, landed, closed. `evt.coordinator.decision` (task, step, reason). The `blocked` state of a task. |
+| **Owns** | Notes to seats: assign, review (full, or a delta with the findings to check), sendback, landed, closed, pin. `evt.coordinator.decision` (task, step, reason). The `blocked` state of a task. |
 | **Offers** | Nothing to call: it acts on events. Command: `hgl-ai coordinator why TASK`. |
-| **Reads** | `evt.forge.*`, `evt.roles.*`, `evt.builder.verdict`, `evt.lander.*`, `evt.bridge.turn`, `evt.scheduler.*`, `doc.rules`, `doc.state.*`, `doc.usage.account.*`. Asks: `req.lander.land`. |
-| **Guarantees** | The same events and rules give the same decision, published with its reason. One decision for each task, head and step. What no rule covers goes to the controller seat, once, with what could not be decided. When a change lands, the changes blocked on it are unblocked. |
+| **Reads** | `evt.forge.*`, `evt.roles.*`, `evt.builder.verdict`, `evt.lander.*`, `evt.bridge.turn`, `evt.watcher.stall`, `doc.rules`, `doc.state.*`, `doc.usage.account.*`. The landing settings (what each risk tier needs), which it can read and cannot write. Asks: `req.lander.land`, `req.bridge.run`. |
+| **Guarantees** | The same events and rules give the same decision, published with its reason. Landings are asked in Ready order, the owner's priorities first. One decision for each task, head and step. What no rule covers goes to the controller seat, once, with what could not be decided. When a change lands, the changes blocked on it are unblocked. A new rule first runs without acting: its decisions are published, marked as not acted on, until it is switched on. |
 | **Never** | Calls the forge or git. Keeps a rule in code: a model name, a repository name, a cap. |
 
 ### lander
@@ -119,9 +132,9 @@ These are not repeated in the cards.
 | **Job** | Moves `main`, one proven change at a time. |
 | **Owns** | `main` of every repository. `evt.lander.status`, `evt.lander.landed`, `evt.lander.refused`. `doc.lander.queue.<repo>`. |
 | **Offers** | `req.lander.land` (pull request, head). Commands: `hgl-ai land check`, `hgl-ai land pending`. |
-| **Reads** | `evt.roles.receipt`, `evt.builder.verdict`, `evt.forge.pr`. The root-owned landing settings. Git. Asks: `req.builder.run` (gate). |
-| **Guarantees** | A change lands only with a clean receipt from a family other than its author's, and a pass on each platform of its unit, all for this head on this `main`. One landing at a time for each repository. A landing cut short finishes once after a restart. A refusal names the prerequisite that is missing or fails. |
-| **Never** | Lands on evidence about another commit. Reads a setting from a place an agent can write. |
+| **Reads** | `evt.roles.receipt`, `evt.builder.verdict`, `evt.forge.pr` (the head, the risk tier, a merge by the owner's hand), `evt.forge.review` (the owner's approval, a blocking thread), `doc.owner.thread.*` (a question open on the change). The root-owned landing settings: what each risk tier needs, and the owner's bar. Git. Asks: `req.builder.run` (gate). |
+| **Guarantees** | A change lands only with the review that the landing settings ask for its risk tier, a pass on each platform of its unit for this head merged onto this `main`, no blocking thread, the owner's bar for the repository met, and no question to the owner open on the change. Where a review is asked, it is a clean receipt at this head from a family other than its author's; a receipt carries over a merge of `main` that touches none of the reviewed code. It merges the reviewed head and never pushes to an author's branch. One landing at a time for each repository. A landing cut short finishes once after a restart. A refusal names the prerequisite that is missing or fails. The tier is the one triage set, raised to what the landing settings ask for the paths the change touches. A merge by the owner's own hand is not its to refuse: it records it as `evt.lander.landed`, marked as the owner's. |
+| **Never** | Lands on evidence about another commit. Reads a setting from a place an agent can write. Does what follows a landing. |
 
 ### forge adaptor
 
@@ -129,30 +142,41 @@ These are not repeated in the cards.
 | --- | --- |
 | **Job** | Translates between the hub and the forge. |
 | **Owns** | Every write through the forge API. `evt.forge.issue`, `evt.forge.pr`, `evt.forge.comment`, `evt.forge.review`. |
-| **Offers** | `req.forge.write` (open an issue, open a pull request, comment, label), each with a key so it happens once. |
-| **Reads** | The events it records: `evt.roles.*`, `evt.coordinator.decision`, `evt.lander.*`, `evt.builder.verdict`, `evt.owner.answer`, `evt.rules.changed`. The forge's webhooks. |
-| **Guarantees** | Each event is recorded once. Forge events arrive in order for each issue and pull request, at least once. No contract of its names a forge product. |
+| **Offers** | `req.forge.write` (open an issue, comment, label), each with a key so it happens once. It is for a write that records no event. |
+| **Reads** | The events it records: `evt.roles.*` (on `ready` it opens or updates the pull request), `evt.coordinator.decision`, `evt.lander.*`, `evt.builder.verdict`, `evt.owner.answer`, `evt.rules.changed` (a commit of the rules document). The forge's webhooks. |
+| **Guarantees** | Each event is recorded once. Forge events arrive in order for each issue and pull request, at least once. No contract of its names a forge product. When a task lands or closes, its branch and its probe branches are deleted. A label that lowers a change's risk tier is written only at the owner's word. |
 | **Never** | Decides. Lets another unit hold a forge API credential. |
 
 ### scheduler
 
 | | |
 | --- | --- |
-| **Job** | Says when. |
-| **Owns** | `evt.scheduler.tick` (job), `evt.scheduler.stall` (what, how long). |
-| **Offers** | `req.scheduler.deadline` (set, cancel). Command: `hgl-ai schedule list`, `trigger`. |
+| **Job** | Says when each timed job is due, and does none of the work. |
+| **Owns** | `evt.scheduler.tick` (job). |
+| **Offers** | Nothing to call. Command: `hgl-ai schedule list`, `trigger`. |
 | **Reads** | `doc.rules` (the schedules). |
-| **Guarantees** | A tick missed while it was down fires once. A deadline not cancelled becomes exactly one stall. |
+| **Guarantees** | Every timer in the fleet is a schedule here. A tick missed while it was down fires once. |
 | **Never** | Does the work a tick stands for. |
+
+### watcher
+
+| | |
+| --- | --- |
+| **Job** | Looks for what is stuck and says so. |
+| **Owns** | `evt.watcher.stall` (what, since when, which limit). |
+| **Offers** | Nothing to call: no unit knows of it. |
+| **Reads** | `evt.scheduler.tick`, `doc.state.*`, `doc.rules` (the stall limits). |
+| **Guarantees** | On each tick of its schedule, one stall for each thing that is past its limit: a pull request that waits, an idle seat beside ready work, an unread inbox, a disk that is filling, a schedule that did not run. So the scheduler is watched too. |
+| **Never** | Acts on a stall. Keeps a limit in its code. |
 
 ### usage
 
 | | |
 | --- | --- |
 | **Job** | Counts what each account has left and what work costs. |
-| **Owns** | `doc.usage.account.<id>` (left, reset time, forecast). `doc.usage.cost.<repo>.<pr>`. `evt.usage.spent`. |
+| **Owns** | `doc.usage.account.<id>` (left, reset time, forecast). `doc.usage.cost.<repo>.<pr>`. `doc.usage.seat.<seat>` (a seat's record). `evt.usage.spent`. |
 | **Offers** | The documents. Command: `hgl-ai usage`. |
-| **Reads** | `evt.roles.run` (a run's usage), `evt.lander.landed`. |
+| **Reads** | `evt.roles.run` (a run's usage), `evt.bridge.account` (what a login has left), `evt.roles.receipt` (rounds of review), `evt.roles.escaped`, `evt.bridge.turn` (failures, a spent allowance), `evt.lander.landed`. |
 | **Guarantees** | Every figure is counted from events. |
 | **Never** | Stops a turn. The bridge and the coordinator read its documents and apply the rules. |
 
@@ -162,12 +186,23 @@ These are not repeated in the cards.
 
 | | |
 | --- | --- |
-| **Job** | Holds the owner's words, and gets the fleet's words to the owner. |
-| **Owns** | `doc.owner.thread.<id>`. `evt.owner.answer`, `evt.owner.said`. The delivery of alerts, the digest and the status report by push and email. |
-| **Offers** | `req.owner.ask` (question, options, suggestion), `req.owner.tell` (alert or report), `req.owner.answer` (from a face only). Commands: `hgl-ai ask`, `hgl-ai thread`. |
-| **Reads** | `evt.scheduler.tick` (digest, report). |
-| **Guarantees** | Only this unit states the owner's words, and only when they came through a face that proved who the owner is. An answer is recorded once, on its thread. An urgent item reaches the owner, or shows as not delivered. |
+| **Job** | Holds the owner's words: questions, answers and threads. |
+| **Owns** | `doc.owner.thread.<id>`. `evt.owner.answer`, `evt.owner.said`. The notes that carry the owner's words to a seat. |
+| **Offers** | `req.owner.answer` (from a face, or from the operator's command line, marked as relayed). Command: `hgl-ai thread`. |
+| **Reads** | `evt.roles.question`. `doc.rules` (which seat a conversation goes to). |
+| **Guarantees** | Only this unit states the owner's words, and only when they came through a face that proved who the owner is, or through the operator, marked as relayed by the operator. A question becomes one thread, with its options and its suggestion. An answer is recorded once, on its thread. |
 | **Never** | Decides for the owner. |
+
+### notifier
+
+| | |
+| --- | --- |
+| **Job** | Tells the owner what happened. |
+| **Owns** | `doc.notifier.item.<id>` (what was sent, and whether it arrived). `doc.notifier.report` (the latest status report). The delivery by push and email. |
+| **Offers** | Nothing to call: no unit that publishes knows of it. |
+| **Reads** | `evt.roles.question`, `evt.watcher.stall`, `evt.lander.landed`, `evt.deploy.rolled_back`, `evt.scheduler.tick` (digest, report), `doc.state.*`, `doc.rules` (which events are urgent). |
+| **Guarantees** | An urgent item reaches the owner at once, or shows as not delivered and is tried again. A stall is pushed when it is still there on a later tick. The rest arrive in the digest. |
+| **Never** | Decides. Sends because a publisher asked it to. |
 
 ### console and slack
 
@@ -178,7 +213,7 @@ Two units, one card: each is a face of the owner channel.
 | **Job** | Shows the fleet to the owner and takes the owner's input: on the web, in Slack. |
 | **Owns** | Nothing. |
 | **Offers** | Pages and messages to a person. |
-| **Reads** | Documents only: `doc.state.*`, `doc.rules`, `doc.usage.*`, `doc.builder.build.*`, `doc.owner.thread.*`, `doc.deploy.*`. Asks: `req.owner.answer`, `req.rules.set`, `req.lander.land`, `req.deploy.pin`. |
+| **Reads** | Documents only: `doc.state.*`, `doc.rules`, `doc.usage.*`, `doc.builder.build.*`, `doc.owner.thread.*`, `doc.notifier.*`, `doc.lander.queue.*`, `doc.deploy.*`. Asks: `req.owner.answer`, `req.rules.set`, `req.lander.land`, `req.deploy.roll`. |
 | **Guarantees** | Shows what the documents say and nothing else. Every owner action is one of the requests above, so it does what the command line does. |
 | **Never** | Holds state of its own. |
 
@@ -189,22 +224,22 @@ Two units, one card: each is a face of the owner channel.
 | | |
 | --- | --- |
 | **Job** | Delivers each note to its seat by starting a turn. Starts, stops and hands over seats. |
-| **Owns** | `evt.bridge.seat` (idle, busy, held, limited, off). `evt.bridge.turn` (started, ended, failed, with the ending). `doc.bridge.host.<host>`. |
-| **Offers** | Takes `note.<seat>` for its seats. Command: `hgl-ai bridge status`. |
-| **Reads** | `doc.rules` (seats, holds, account order), `doc.usage.account.*`. Runs: `roles turn`. |
-| **Guarantees** | A note goes to one turn, or stays. It is acknowledged only when the turn's result is published. A turn that dies is reported with its ending. A hand-over to a new version loses no note and no running turn. |
-| **Never** | Reads a note's body. Decides who does what. |
+| **Owns** | `evt.bridge.seat` (idle, busy, waiting, held, limited, off). `evt.bridge.turn` (started, ended, failed, with the ending). `evt.bridge.account` (what each login on the host has left). |
+| **Offers** | Takes `note.<seat>` for its seats, and the verdict of a build one of them asked for. `req.bridge.run` (end a run, or let it go on to a new soft limit). Command: `hgl-ai bridge status`. |
+| **Reads** | `doc.rules` (seats, holds, account order), `doc.usage.account.*`, `evt.builder.verdict`, `evt.scheduler.tick`. Runs: `roles turn`; a seat adaptor's `usage`. |
+| **Guarantees** | A note goes to one turn, or stays. It is acknowledged only when the turn's result is published. A turn that dies is reported with its ending. A hand-over to a new version loses no note and no running turn. It sends on what a role hands it and nothing else, stamped with the seat and the role, which the model cannot set. It refuses a kind that the role's contract does not allow. |
+| **Never** | Reads a note's body. Decides who does what. Holds role logic: no branches, no prompts, no forge work. |
 
 ### roles
 
 | | |
 | --- | --- |
 | **Job** | Runs one turn: prepares the task, runs the seat, checks and files the result. |
-| **Owns** | `evt.roles.ready`, `evt.roles.receipt`, `evt.roles.blocked`, `evt.roles.done`, `evt.roles.run`. The note kinds and their bodies. The skill text the agents read. |
-| **Offers** | Command: `roles turn` (turn request in, turn result out). The agents' commands: `hgl-ai note send`, `hgl-ai build run`, `hgl-ai ask`. |
-| **Reads** | Runs: **tree**, **cap**, a **seat adaptor**. Asks: `req.builder.run`, `req.forge.write`, `req.owner.ask`. Git push to the forge. |
-| **Guarantees** | What a tool can set, the tool sets: sender, task, head. Ready is refused unless the tree is clean, the head is pushed and the builder's verdict passes at that head. A receipt names one head. The agent holds no forge credential. |
-| **Never** | Merges. Builds or tests code itself. |
+| **Owns** | `evt.roles.ready`, `evt.roles.receipt`, `evt.roles.blocked`, `evt.roles.done`, `evt.roles.run`, `evt.roles.question`, `evt.roles.limit` (a run passed its soft limit), `evt.roles.escaped` (triage traced a defect to a landed change). The note kinds and their bodies. The skill text the agents read. |
+| **Offers** | Command: `roles turn` (turn request in; checked messages and a turn result out). The agents' commands: `hgl-ai note send`, `hgl-ai ask`. A command of another unit that an agent types, such as `hgl-ai build run`, reaches the hub through the role and its bridge. |
+| **Reads** | Runs: **tree**, **cap**, a **seat adaptor**. Through its bridge: `req.builder.run`, `req.builder.log`, `req.forge.write`; for the controller role also `req.rules.set` and `req.bridge.run`. Git push to the forge. |
+| **Guarantees** | What a tool can set, the tool sets: sender, task, head. Only a checked message goes to the bridge. Ready is published only when the tree is clean, the head is pushed and the builder's verdict passes at that head. No turn waits on a build: the verdict starts the next turn. A receipt names one head. The agent holds no forge credential and no hub credential. |
+| **Never** | Merges. Builds or tests code itself. Speaks to the hub. |
 
 ### seat adaptors
 
@@ -214,7 +249,7 @@ One unit for each vendor, one card.
 | --- | --- |
 | **Job** | Runs one vendor's model once, behind one interface. |
 | **Owns** | Nothing on the hub. |
-| **Offers** | Commands: `run` (run request in; lines out: started, usage, limit, result) and `usage` (what the account has left). |
+| **Offers** | Commands: `run` (a prompt in a worktree, in a new or a continued session; lines out: started, usage, limit, and the result with its session) and `usage` (what the account has left). |
 | **Reads** | The vendor's CLI. |
 | **Guarantees** | Every vendor gives the same shapes. A spent allowance, a refusal and a crash are told apart. |
 | **Never** | Touches the hub or the forge. |
@@ -236,10 +271,10 @@ One unit for each vendor, one card.
 | --- | --- |
 | **Job** | Runs a command under memory and time limits and a sandbox. |
 | **Owns** | Nothing. |
-| **Offers** | Command: `hgl-ai cap SIZE --time DUR -- CMD`. One result line that names the limit hit and the peak. |
+| **Offers** | Command: `hgl-ai cap SIZE --time DUR -- CMD`. One line when a soft limit is passed. One result line that names the limit hit and the peak. |
 | **Reads** | The operating system's limits and sandbox. |
-| **Guarantees** | The whole process tree stops at the limit. |
-| **Never** | Raises a limit. |
+| **Guarantees** | A soft limit warns and the run goes on. The whole process tree stops at the hard limit. |
+| **Never** | Raises a limit by itself. |
 
 ### builder
 
@@ -247,9 +282,9 @@ One unit for each vendor, one card.
 | --- | --- |
 | **Job** | Runs a recipe on one commit and states the verdict. |
 | **Owns** | `evt.builder.verdict`. `doc.builder.build.<id>`. Logs. Artifacts, by unit and version. |
-| **Offers** | `req.builder.run` (commit, purpose: iterate, gate, probe, rehearsal, artifact), `req.builder.log` (a byte range). Commands: `hgl-ai build run`, `status`, `log`, `list`, `speed`. The recipe file, `units/<unit>/recipe.toml`. |
-| **Reads** | Git fetch from the forge. `evt.lander.landed` (to build a landed unit's artifact). Runs: **checks**, **cap**. |
-| **Guarantees** | A verdict names one commit, one `main`, one tree, one recipe and one platform. Every step runs under a cap. The same tree, recipe and platform are built once. A build ends in a verdict or in "not run", never in silence. The summary is a few lines. |
+| **Offers** | `req.builder.run` (a commit, or for a role on the builder's own host its worktree as it stands, which gives no verdict; purpose: iterate, gate, probe, rehearsal, release, artifact), `req.builder.log` (a byte range). Commands: `hgl-ai build run`, `status`, `log`, `list`, `speed`. The recipe file, `units/<unit>/recipe.toml`. |
+| **Reads** | Git fetch from the forge. `evt.lander.landed` (to build a landed unit's artifact, and to take the landed recipe). Runs: **checks**, **cap**. |
+| **Guarantees** | A verdict names one commit, one `main`, one tree, one recipe and one platform. Every step runs under a cap. The same tree, recipe and platform are built once. A build ends in a verdict or in "not run", never in silence. The summary is a few lines. A failed build's tree and log are kept while a debug of it is asked. A probe starts from a copy of the cache of the build under it. |
 | **Never** | Decides a landing. Is run by a model. |
 
 ## Fleet operations
@@ -260,10 +295,10 @@ One unit for each vendor, one card.
 | --- | --- |
 | **Job** | Decides and applies which version of each unit runs on each host. |
 | **Owns** | `doc.deploy.set` (the release set). `doc.deploy.host.<host>` (what is installed). `evt.deploy.rolled`, `evt.deploy.rolled_back`. |
-| **Offers** | `req.deploy.roll`, `req.deploy.pin`. Commands: `hgl-ai deploy status`, `pin`, `rollback`; `hgl-ai restart HOST`. |
-| **Reads** | `evt.lander.landed`, `evt.builder.verdict` (artifact, rehearsal), each unit's health. Asks: `req.builder.run` (rehearsal), `req.rules.set` (a restart hold), `req.owner.tell`. |
-| **Guarantees** | Only a landed, gated and rehearsed version is installed. One unit at a time, and only it restarts. The version before is kept and put back when health fails. A pin is one command. |
-| **Never** | Changes a rule other than its own restart hold. |
+| **Offers** | `req.deploy.roll`. Commands: `hgl-ai deploy status`, `rollback`; `hgl-ai restart HOST`. |
+| **Reads** | `evt.lander.landed`, `evt.builder.verdict` (artifact, rehearsal), each unit's health, `doc.rules` (version pins), `evt.scheduler.tick` (the nightly rehearsal), `doc.state.seat.*` (the turns still running on a host). Asks: `req.builder.run` (rehearsal), `req.rules.set` (a restart hold; the pin a roll-back leaves). |
+| **Guarantees** | Only a landed, gated and rehearsed version is installed. One unit at a time, and only it restarts. The version before is kept and put back when health fails, and the unit is then pinned there, with the reason. A pin is a row of the rules document, so setting or lifting one is one command. |
+| **Never** | Changes a rule other than its own restart hold and roll-back pin. |
 
 ### install
 
@@ -273,18 +308,18 @@ One unit for each vendor, one card.
 | **Owns** | A host's accounts, service definitions and credentials. The hub's identities and streams, applied from **contracts**. The forge's configuration. |
 | **Offers** | Commands: `hgl-ai install`, `hgl-ai doctor`. Root steps as one script to review and run. |
 | **Reads** | Every unit's health. |
-| **Guarantees** | Running it twice changes nothing. `doctor` knows nothing of a unit's insides: it sums up the health each unit reports. |
+| **Guarantees** | Running it twice changes nothing. `doctor` knows nothing of a unit's insides: it sums up the health each unit reports. The forge and the hub are backed up off their host, and a restore is practised. |
 | **Never** | Takes part in the routine flow. |
 
 ### release
 
 | | |
 | --- | --- |
-| **Job** | Publishes a release to GitHub. |
+| **Job** | Keeps the public face on GitHub: a release goes out, and what the public opens there comes in. |
 | **Owns** | The public face. `evt.release.published`. |
 | **Offers** | Command: `hgl-ai release`. |
-| **Reads** | `evt.lander.landed`, the builder's artifacts and verdicts. |
-| **Guarantees** | Publishes only what `main` holds and every integration step passed for. |
+| **Reads** | `evt.lander.landed`, the builder's artifacts and verdicts. Asks: `req.builder.run` (release: every unit's whole recipe at the commit to release), `req.forge.write` (an issue for what the public opened on GitHub). |
+| **Guarantees** | Publishes only a commit that `main` holds and at which every integration step of every unit passed. What it published is checked against what was built. What the public opens on GitHub reaches triage as an issue. |
 | **Never** | Publishes without the owner's tag. |
 
 ### cli
@@ -303,7 +338,7 @@ One unit for each vendor, one card.
 | Tool | Its own contract | What is ours |
 | --- | --- | --- |
 | Hub: NATS JetStream | Subjects, streams, key-value buckets, identities with publish and subscribe rights. | The layout, in **contracts**. Applied by **install**. |
-| Forge: Forgejo | Git, the API, webhooks, branch protection, the package registry. | Its configuration, in **install**. Only the **forge adaptor** uses the API. Only the **lander** may push `main`. |
+| Forge: Forgejo | Git, the API, webhooks, branch protection, the package registry. | Its configuration, in **install**. Only the **forge adaptor** uses the API. Only the **lander**'s identity and the owner may push `main`. |
 | Vendor CLIs | Each vendor's own. | One **seat adaptor** each. |
 | systemd, launchd | Service definitions. | Written by **install**, one for each unit. |
 
@@ -311,11 +346,11 @@ One unit for each vendor, one card.
 
 | Request | Allowed senders |
 | --- | --- |
-| `req.rules.set` | console, slack, the operator's and the controller's command line; deploy for its restart hold only |
-| `req.lander.land` | coordinator; console and slack for the owner's own merge |
-| `req.builder.run` | roles, lander, deploy, the operator's command line |
-| `req.forge.write` | roles, coordinator, owner |
-| `req.owner.ask`, `req.owner.tell` | any unit and any role |
-| `req.owner.answer` | console, slack |
-| `req.deploy.roll`, `req.deploy.pin` | deploy itself, console, slack, the operator's command line |
-| `req.scheduler.deadline` | any unit |
+| `req.rules.set` | console, slack, the operator's command line; a bridge for its controller role; deploy for its restart hold and its roll-back pin only |
+| `req.lander.land` | coordinator; console, slack and the operator's command line at the owner's word. Every one goes through the same gate |
+| `req.builder.run` | a bridge for its roles, lander, deploy, release, the operator's command line |
+| `req.builder.log` | a bridge for its roles, the operator's command line |
+| `req.forge.write` | a bridge for its roles, release |
+| `req.bridge.run` | coordinator, by rule; a bridge for its controller role; the operator's command line |
+| `req.owner.answer` | console, slack; the operator's command line, marked as relayed |
+| `req.deploy.roll` | deploy itself, console, slack, the operator's command line |

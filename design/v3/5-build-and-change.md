@@ -21,8 +21,9 @@ name      = "bridge"
 job       = "Delivers each note to its seat by starting a turn."
 language  = "rust"
 platforms = ["linux", "macos", "windows"]
-provides  = ["bridge.seat.v1", "bridge.turn.v1"]
-consumes  = ["roles.turn-request.v1", "roles.turn-result.v1", "rules.document.v1", "usage.account.v1"]
+provides  = ["bridge.seat.v1", "bridge.turn.v1", "bridge.account.v1", "bridge.run.v1"]
+consumes  = ["roles.turn-request.v1", "roles.turn-result.v1", "rules.document.v1", "usage.account.v1",
+             "builder.verdict.v1", "scheduler.tick.v1"]
 commands  = ["bridge"]
 ```
 
@@ -55,7 +56,8 @@ that unit changes, which is requirement 3 of `design/4-non-functional.md` with n
 to choose by path.
 
 The gate runs on the platforms in `unit.toml`. A unit that runs only on the hub host is
-gated on Linux only. That is a recorded choice for each unit, as requirement 7 asks.
+gated on Linux only. That leaves a platform out, so it is the owner's choice, recorded
+beside the unit's `platforms` line with who decided, when and why, as requirement 7 asks.
 
 `checks` runs first, in seconds, before any compile:
 
@@ -127,7 +129,8 @@ one change to at least `proto`, `bus`, `bridge` and the command line, and a chan
 3. **Some types are written twice.** Each unit keeps its own types for the messages it
    uses, instead of sharing `proto`.
 4. **Third-party packages are held level by a check,** not by one lock file.
-5. **One hub identity for each unit,** so the hub can enforce one writer (V2). The installer
+5. **One hub identity for each unit that is a service,** and one for the operator, so the
+   hub can enforce one writer (V2). The installer
    creates them.
 
 ## Targets
@@ -138,5 +141,5 @@ To be measured on the first units; none of this is measured yet.
   met by no hgl-ai gate today.
 - A unit owns a few of today's steps, not 57 of them. No single step of today's recipe has
   a median over 4.6 minutes on Linux or 7.9 on macOS.
-- The 11 units that run only on the hub host have no macOS gate. Today every change waits
+- The 13 units that run only on the hub host have no macOS gate. Today every change waits
   44 to 49 minutes for it.

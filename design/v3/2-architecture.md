@@ -2,6 +2,13 @@
 
 Status: proposed.
 
+v3 starts from [`design/`](../README.md). The picture below is the system diagram of
+`design/3-architecture.md` drawn again. Its thirteen boxes of ours are all here, each as a
+unit, and twelve units are added. Eleven boxes keep the job `design/` gives them; the
+landing box and the seats box change within. Ten of the twelve added units are work that
+`design/` describes inside a component page; only **kit** and **checks** are new.
+[Page 7](7-from-design.md) reads every feature of `design/` against v3.
+
 ## The rules of v3
 
 Every other page follows from these. Each is short enough to check by looking.
@@ -32,7 +39,8 @@ flowchart TB
     subgraph OC["Owner channel"]
         Console[console]
         Slack[slack]
-        OwnerU[owner<br/>threads, alerts, reports]
+        OwnerU[owner<br/>questions, answers, threads]
+        Notifier[notifier<br/>alerts, digest, report]
     end
 
     subgraph Flow["Flow services, hub host"]
@@ -40,7 +48,8 @@ flowchart TB
         Coord[coordinator<br/>decides the next step]
         State[state<br/>the shared picture]
         Lander[lander<br/>moves main]
-        Sched[scheduler<br/>ticks and stalls]
+        Sched[scheduler<br/>ticks]
+        Watcher[watcher<br/>stalls]
         Usage[usage<br/>accounts and cost]
         Adaptor[forge adaptor<br/>the only forge API caller]
     end
@@ -61,7 +70,7 @@ flowchart TB
     subgraph Ops["Fleet operations"]
         Deploy[deploy<br/>which version runs where]
         Install[install<br/>host set-up and doctor]
-        Release[release<br/>publishes to GitHub]
+        Release[release<br/>the public face]
         Cli[cli<br/>the hgl-ai command]
     end
 
@@ -70,34 +79,37 @@ flowchart TB
     Owner <--> Operator
     SlackApp <--> Slack
     Operator --> Cli
-    Cli <--> Hub
+    Cli <-- "commands, as the operator" --> Hub
     Release <--> Hub
     Install -- "sets up hosts, applies the hub's layout" --> Hub
     Console <--> Hub
     Slack <--> Hub
     OwnerU <--> Hub
+    Notifier <--> Hub
+    Notifier -- "push, digest, report" --> Owner
     Rules <--> Hub
     Coord <--> Hub
     State <--> Hub
     Lander <--> Hub
     Sched <--> Hub
+    Watcher <--> Hub
     Usage <--> Hub
     Adaptor <--> Hub
     Hub <--> Bridge
     Hub <--> Builder
     Hub <--> Deploy
-    Bridge -- "runs" --> Roles
+    Bridge -- "runs, and sends on its checked messages" --> Roles
     Roles -- "runs" --> Seats
     Seats -- "runs" --> CLIs
+    Bridge -- "runs, for a login's usage" --> Seats
     Roles -- "runs" --> Tree
     Roles -- "runs" --> Cap
     Builder -- "runs" --> Cap
-    Roles -- "events" --> Hub
     Adaptor <-->|"API, webhooks"| Forge
     Roles -- "git push" --> Forge
     Builder -- "git fetch" --> Forge
     Lander -- "git: merge to main" --> Forge
-    Release -- "release" --> GitHub
+    Release <-- "a release out, issues in" --> GitHub
     Deploy -- "installs a unit's version" --> Work
     Deploy -- "installs a unit's version" --> Flow
 
@@ -107,6 +119,11 @@ flowchart TB
 Solid boxes are our units. Dashed boxes are established tools. An arrow to the hub is a
 contract of messages and documents. "runs" is a contract of a command: one program starts
 another and reads its result. Git and the forge API are the forge's own contracts.
+
+A role does not speak to the hub. It hands its checked messages to the bridge that ran it,
+and the bridge stamps and sends them, as in `design/`. **cli** holds no hub identity of its
+own: a command typed by the operator runs as the operator. Not drawn: the builder runs
+**checks** before any compile.
 
 What every unit builds against:
 
@@ -132,28 +149,33 @@ That is the whole build-time graph. Its depth is two, for every unit.
 | **coordinator** | Decides the next step of each task, by rule, with no model. | Assignments, review requests, send-backs, land requests. | Hub host. |
 | **lander** | Moves `main`, one proven change at a time. | `main`. The landing record. | Hub host. |
 | **forge adaptor** | Translates between the hub and the forge. | Everything written through the forge API. Forge events on the hub. | Hub host. |
-| **scheduler** | Says when: ticks for timed jobs, stalls for missed deadlines. | Ticks and stalls. | Hub host. |
+| **scheduler** | Says when each timed job is due, by a tick. It does none of the work. | Ticks. | Hub host. |
+| **watcher** | Looks for what is stuck and says so. | Stalls. | Hub host. |
 | **usage** | Counts what each account has left and what work costs. | The usage record. | Hub host. |
-| **owner** | Holds the owner's words and gets the fleet's words to the owner. | Threads, answers, alerts, reports. | Hub host. |
-| **console** | Shows the fleet to the owner and takes the owner's input, on the web. | Nothing: it asks **owner** and **rules**. | Hub host. |
+| **owner** | Holds the owner's words: questions, answers and threads. | Threads and answers. | Hub host. |
+| **notifier** | Tells the owner what happened: what is urgent at once, the rest in a digest and a report. | What was sent, and whether it arrived. | Hub host. |
+| **console** | Shows the fleet to the owner and takes the owner's input, on the web. | Nothing: it reads documents and sends requests. | Hub host. |
 | **slack** | The same, in Slack. | Nothing. | Hub host. |
 | **bridge** | Delivers each note to its seat by starting a turn. Starts, stops and hands over seats. | A host's seat states. Turn starts and ends. | Every work host. |
-| **roles** | Runs one turn: prepares the task, runs the seat, checks and files the result. | Ready, receipt, blocked, done. | Every work host. |
+| **roles** | Runs one turn: prepares the task, runs the seat, checks and files the result. | Ready, receipt, blocked, done, question. | Every work host. |
 | **seat adaptors** | Run one vendor's model once, behind one interface. One unit for each vendor. | A run's result and usage. | Every work host. |
 | **tree** | Makes, lists and removes task checkouts. | A host's worktrees. | Every work host. |
 | **cap** | Runs a command under memory and time limits and a sandbox. | Nothing. | Every work and build host. |
 | **builder** | Runs a recipe on one commit and states the verdict. | Verdicts, build records, logs. | Every build host. |
 | **deploy** | Decides and applies which version of each unit runs on each host. | The release set. Installed versions. | Hub host, and an agent on every host. |
 | **install** | Sets a host up once, and runs `doctor`. | Accounts, service units and credentials on a host. | Every host. |
-| **release** | Publishes a release to GitHub. | The public face. | Hub host. |
+| **release** | Keeps the public face on GitHub: a release goes out, and what the public opens there comes in. | The public face. | Hub host. |
 | **cli** | Is the one command, `hgl-ai`. It hands each command group to the unit that owns it. | Nothing. | Every host. |
 
-The controller, triage, architect, implementor and reviewer are roles that **roles** runs in
-a seat. They are not units. The coordinator is a unit and uses no model.
+The controller, triage, architect, implementor, reviewer and debugger are roles that
+**roles** runs in a seat. They are not units. The coordinator is a unit and uses no model.
+The pin updater of `design/` is a role as well, one that runs no model: its change goes
+through the gate like any other.
 
 Review is a workflow, not a unit. The coordinator chooses the reviewer. The reviewer role
-in **roles** makes the receipt. The lander decides which receipt counts. The rules document
-holds what the owner adjusts: who may review what.
+in **roles** makes the receipt. The lander decides which receipt counts, from the
+root-owned landing settings. The rules document holds what the owner adjusts in one step:
+who reviews what.
 
 ## Dependencies
 
@@ -165,8 +187,8 @@ The kit depends on the contracts for one thing, the envelope every message carri
 | Chain | Why it must be this deep |
 | --- | --- |
 | Every unit needs the hub. | It is the only transport. |
-| coordinator and lander read **state** and **rules**. | A decision needs the picture and the rules. Each reads documents; neither calls the other. |
-| lander needs the builder's verdict and a reviewer's receipt. | `main` moves only on proof. |
+| coordinator and watcher read **state** and **rules**. | A decision needs the picture and the rules. Each reads documents; neither calls the other. |
+| lander needs the builder's verdict and, where the risk tier asks for one, a reviewer's receipt. | `main` moves only on proof. |
 | bridge runs roles, roles runs a seat adaptor, the adaptor runs a vendor CLI. | A turn is three jobs: deliver, do the role's work, run the model. Each is a command contract, so each can change alone. |
 | deploy needs the builder's artifact. | Only a built and gated version is installed. |
 
@@ -175,19 +197,28 @@ until it is back.
 
 ## What does not change
 
-- The mission, the objectives O1 to O8 and the non-functional requirements of `design/`.
-- The lines that always hold in `design/3-architecture.md`: an agent holds no forge
-  credential, only a builder states a build result, `main` moves only through the gate.
+- The mission and the objectives O1 to O8 of `design/`.
+- The thirteen boxes of its system diagram. Eleven keep their job as written.
+- All seven lines that always hold in `design/3-architecture.md`, the sixth with one gap
+  that page 7 states. Among them: an agent holds
+  no forge credential, only a builder states a build result, `main` moves only through the
+  landing gate or by the owner's own hand, and nothing that decides a matter lives only on
+  the hub.
+- 121 of the 133 numbered features and requirements of `design/`. The twelve that v3 draws
+  again are listed, each with its reason, on [page 7](7-from-design.md).
 - The established tools: NATS JetStream, Forgejo, git, systemd and launchd, the vendors'
   agent CLIs.
 - The roles, and the commands the agents and the operator type. `hgl-ai note send` stays
   `hgl-ai note send`.
 
-## What changes
+## What changes, against today's code
+
+This table is against the code, not against `design/`. The code has not converged on
+`design/`: [page 7](7-from-design.md#where-the-code-has-not-converged-on-design) says where.
 
 | Today | v3 |
 | --- | --- |
-| 26 crates in one workspace, one lock file, one version. | 23 units, counting the seat adaptors as one, each with its own manifest, lock file and version. No workspace over them. |
+| 26 crates in one workspace, one lock file, one version. | 25 units, counting the seat adaptors as one, each with its own manifest, lock file and version. No workspace over them. |
 | One binary holds every service and command. | One artifact for each unit. `hgl-ai` is a small front that hands over to them. |
 | Units meet in Rust types: `proto`, `config`, `bus`. | Units meet in contracts: schemas with examples. Each unit keeps its own types for the messages it uses. |
 | Every service's settings are in one crate, and fleet rules are in host files and in code. | A unit reads its own settings table. Fleet rules are in the rules document. |
@@ -204,9 +235,9 @@ the architecture.
 | Unit | Today's crates |
 | --- | --- |
 | contracts, kit | `proto`, `config`, `bus`, `output`, `test-hub` |
-| coordinator, lander, forge adaptor, state | `gh`, `forge`, `watchers` |
+| coordinator, lander, forge adaptor, state | `gh`, `forge` |
 | rules | New. Today: host files, the controller's rules file, `gh` policy code. |
-| scheduler, usage, owner, console, slack | `bus` (scheduler), `usage`, `owner`, `notify`, `console`, `slack` |
+| scheduler, watcher, usage, owner, notifier, console, slack | `bus` (scheduler), `watchers`, `usage`, `owner`, `notify`, `console`, `slack` |
 | bridge, roles, seat adaptors, tree, cap | `bridge`, `roles`, `seats`, `tree`, `cap`, `seatbelt` |
 | builder | `build`, `build-client`, `lan` |
 | deploy, install, release | `install`, `release`, `packaging/` |
