@@ -51,7 +51,17 @@
                 "steps": {"type": "null"},
                 "times": {"type": "null"}
               },
-              "required": ["worktree_trigger"]
+              "required": ["worktree_trigger"],
+              "oneOf": [
+                {
+                  "description": "No seat asked (a gate, a release, an artifact).",
+                  "properties": {"notify": {"type": "null"}, "ask": {"type": "null"}}
+                },
+                {
+                  "description": "A seat asked (a role's Ready build): the seat and its ask, together.",
+                  "required": ["notify", "ask"]
+                }
+              ]
             },
             {
               "description": "Custom tests that `evt.builder.built` handed on after an `iterate` or `custom` build: the named tests, each run `times`, for the seat that asked.",
@@ -70,7 +80,8 @@
                 "worktree_trigger": {"const": "nightly"},
                 "steps": {"type": "null"},
                 "times": {"type": "null"},
-                "notify": {"type": "null"}
+                "notify": {"type": "null"},
+                "ask": {"type": "null"}
               },
               "required": ["worktree_trigger"]
             }

@@ -1,0 +1,66 @@
+{
+  "v": 1,
+  "id": "20261218-221000-3d4e5f",
+  "repo": "hgl-ai",
+  "head": "081758b904176822cd468d609fe391b124fd07d3",
+  "base_sha": "dd89230b3cad6c215c3fa63ace259db25906413a",
+  "tree": "ccbf88defa6735783eca30df2ca7b5c14d2f6401",
+  "host": "test-a",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "recipe_rev": 7,
+  "started_at": "20261218T172233Z",
+  "ended_at": "20261218T172419Z",
+  "wall_ms": 106000,
+  "log_dir": "",
+  "steps": [
+    {
+      "name": "unit",
+      "status": "pass",
+      "wall_ms": 8000
+    },
+    {
+      "name": "contract",
+      "status": "pass",
+      "wall_ms": 3000
+    },
+    {
+      "name": "integration",
+      "status": "pass",
+      "wall_ms": 95000,
+      "peak_bytes": 1073741824,
+      "cap_bytes": 8589934592
+    }
+  ],
+  "tests": {
+    "passed": 496,
+    "failed": 0,
+    "skipped": 0
+  },
+  "errors_total": 0,
+  "warnings_total": 0,
+  "status": "pass",
+  "build": "20261127-083000-3fa9c1",
+  "builder": "lab1",
+  "full": true,
+  "kind": "release",
+  "purpose": "ready",
+  "unit": "builder",
+  "completion": {
+    "delivery": 90011,
+    "completion_rev": 77,
+    "digest": "cec2f15bc8c9311de6681a7819c315f7d0c3e33508f9a0305ce40331366a9514"
+  },
+  "asked": {
+    "event": {
+      "kind": "evt.builder.built",
+      "id": "01JFH000000000000000000046",
+      "build": "20261127-083000-3fa9c1",
+      "purpose": "ready",
+      "worktree_trigger": "full",
+      "unit": "builder",
+      "notify": "seat-a"
+    }
+  }
+}
