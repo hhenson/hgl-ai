@@ -84,6 +84,8 @@ struct State {
     ids: HashMap<(Stream, String), (Place, u64)>,
     consumers: HashMap<String, Consumer>,
     replies: HashMap<String, Message>,
+    /// Every reply sent, with its subject, taken or not.
+    answered: Vec<(String, Message)>,
     reply_place: u64,
     /// Bucket (unit) → its last revision.
     buckets: HashMap<String, u64>,
@@ -193,9 +195,9 @@ impl MemoryHub {
         self.lock().messages.clone()
     }
 
-    /// Every reply sent, by its subject, that no asker has taken yet.
-    pub fn replies(&self) -> Vec<Message> {
-        self.lock().replies.values().cloned().collect()
+    /// Every reply sent, with its subject, in order, taken by its asker or not.
+    pub fn replies(&self) -> Vec<(String, Message)> {
+        self.lock().answered.clone()
     }
 
     /// Every write of a document, in order.
@@ -467,6 +469,7 @@ impl Hub for MemoryClient {
             let mut state = self.hub.lock();
             state.reply_place += 1;
             reply.place = Place(state.reply_place);
+            state.answered.push((subject.clone(), reply.clone()));
             state.replies.insert(subject, reply);
         }
         self.hub.bump();

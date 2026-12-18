@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.<unit>.aside.<id>: a message set aside, whole.",
+  "type": "object",
+  "required": [
+    "message",
+    "subject",
+    "place",
+    "stuck",
+    "skip"
+  ],
+  "properties": {
+    "message": {
+      "type": "object",
+      "required": [
+        "env",
+        "body"
+      ],
+      "properties": {
+        "env": {
+          "$ref": "envelope.v1.schema.json"
+        }
+      }
+    },
+    "subject": {
+      "type": "string"
+    },
+    "place": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "stuck": {
+      "type": "string"
+    },
+    "skip": {
+      "type": "string"
+    },
+    "unskip": {
+      "type": "string"
+    }
+  }
+}

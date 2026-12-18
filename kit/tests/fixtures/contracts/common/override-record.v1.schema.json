@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.<unit>.override and doc.<unit>.override.<id>.",
+  "type": "object",
+  "required": [
+    "request",
+    "by",
+    "way",
+    "item",
+    "reason",
+    "outcome"
+  ],
+  "properties": {
+    "request": {
+      "type": "string"
+    },
+    "by": {
+      "type": "string"
+    },
+    "way": {
+      "type": "string"
+    },
+    "item": {
+      "type": "string"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "thread": {
+      "type": "string"
+    },
+    "outcome": {
+      "enum": [
+        "working",
+        "done",
+        "refused"
+      ]
+    },
+    "why": {
+      "type": "string"
+    },
+    "changed": {
+      "description": "What it set aside, or the record before and after."
+    }
+  }
+}

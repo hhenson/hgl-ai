@@ -1,0 +1,10 @@
+{
+  "message": {
+    "env": {},
+    "body": {}
+  },
+  "subject": "evt.feed.say",
+  "place": 3,
+  "stuck": "jammed",
+  "skip": "o1"
+}

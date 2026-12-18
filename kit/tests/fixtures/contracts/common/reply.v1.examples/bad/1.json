@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "e1",
+    "kind": "reply",
+    "v": 1,
+    "time": "2026-12-18T00:00:00Z",
+    "sender": "sample"
+  },
+  "body": {
+    "id": "r1"
+  }
+}

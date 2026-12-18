@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What every message carries.",
+  "type": "object",
+  "required": [
+    "id",
+    "kind",
+    "v",
+    "time",
+    "sender"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "kind": {
+      "type": "string",
+      "pattern": "^((evt|req|note)(\\.[a-z0-9_-]+)+|reply)$"
+    },
+    "v": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "time": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d+)?(Z|[+-]\\d\\d:\\d\\d)$"
+    },
+    "sender": {
+      "type": "string",
+      "minLength": 1
+    },
+    "about": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    },
+    "to": {
+      "type": "string"
+    },
+    "seat": {
+      "type": "string"
+    },
+    "role": {
+      "type": "string"
+    },
+    "until": {
+      "type": "string"
+    },
+    "reply": {
+      "type": "string"
+    }
+  }
+}

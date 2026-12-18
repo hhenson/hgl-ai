@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.<unit>.up.",
+  "type": "object",
+  "required": [
+    "version",
+    "boot"
+  ],
+  "properties": {
+    "version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "boot": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "version": "abc",
+  "checks": [
+    {
+      "name": "messages",
+      "ok": true
+    }
+  ]
+}

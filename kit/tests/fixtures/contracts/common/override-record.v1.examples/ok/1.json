@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "e1",
+    "kind": "evt.sample.override",
+    "v": 1,
+    "time": "2026-12-18T00:00:00Z",
+    "sender": "sample"
+  },
+  "body": {
+    "request": "o1",
+    "by": "operator",
+    "way": "skip",
+    "item": "m1",
+    "reason": "stuck",
+    "outcome": "done",
+    "changed": {
+      "aside": "doc.sample.aside.m1"
+    }
+  }
+}

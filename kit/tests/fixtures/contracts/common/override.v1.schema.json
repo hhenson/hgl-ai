@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.<unit>.override: one named item past one stall.",
+  "type": "object",
+  "required": [
+    "way",
+    "item",
+    "reason"
+  ],
+  "properties": {
+    "way": {
+      "type": "string",
+      "minLength": 1
+    },
+    "item": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "thread": {
+      "type": "string"
+    },
+    "at": {
+      "type": "string"
+    },
+    "value": {
+      "description": "What the way writes."
+    }
+  }
+}

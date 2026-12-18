@@ -1,0 +1,13 @@
+{
+  "args": [
+    "say",
+    "--loud"
+  ],
+  "request": {
+    "text": "hi"
+  },
+  "result": {
+    "said": "HI"
+  },
+  "exit": 0
+}

@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The answer to a request.",
+  "type": "object",
+  "required": [
+    "id"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "accepted": {
+      "const": true
+    },
+    "refused": {
+      "type": "string",
+      "minLength": 1
+    },
+    "value": {
+      "description": "The value asked for."
+    }
+  },
+  "oneOf": [
+    {
+      "required": [
+        "accepted"
+      ]
+    },
+    {
+      "required": [
+        "refused"
+      ]
+    },
+    {
+      "required": [
+        "value"
+      ]
+    }
+  ]
+}

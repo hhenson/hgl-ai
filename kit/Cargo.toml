@@ -18,6 +18,8 @@ integration = []
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 futures = "0.3"
+libc = "0.2"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -41,3 +43,7 @@ path = "tests/sample_unit/main.rs"
 
 [lints.clippy]
 large_futures = "deny"
+
+[[test]]
+name = "harness"
+path = "tests/harness.rs"
