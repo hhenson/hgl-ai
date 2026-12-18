@@ -88,6 +88,11 @@ pub(super) async fn serve(fixture: Arc<Fixture>) -> String {
                             .unwrap();
                     }
                     Some(fixture.parent.lock().unwrap().clone())
+                } else if let Some(number) = path
+                    .strip_prefix("/api/v1/repos/example/alpha/issues/")
+                    .and_then(|n| n.parse::<u64>().ok())
+                {
+                    Some(json!({"number":number, "state":"open","labels":[]}))
                 } else if path.starts_with("/api/v1/repos/example/alpha/pulls?state=open") {
                     let pulls = fixture.pulls.lock().unwrap();
                     Some(json!(

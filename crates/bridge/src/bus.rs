@@ -97,6 +97,16 @@ pub trait InboxBus: Send + Sync {
         slot: u64,
         expected_revision: u64,
     ) -> impl Future<Output = Result<u64>> + Send;
+    /// Current generation for deferred acknowledgements, even before any
+    /// delivery from a replacement consumer has reached this bridge.
+    fn inbox_stream(&self, seat: &Seat) -> impl Future<Output = Result<i128>> + Send {
+        async move { Ok(self.inbox_progress(seat).await?.stream_created) }
+    }
+    /// Consumer floor bound to its notes stream, including a zero floor.
+    fn inbox_progress(
+        &self,
+        seat: &Seat,
+    ) -> impl Future<Output = Result<hgl_ai_bus::DeliveryStamp>> + Send;
     /// Highest stream sequence guaranteed already settled on `seat`'s inbox consumer.
     fn inbox_settled_through(
         &self,
@@ -238,22 +248,58 @@ pub trait CompletionBus: StateRead + Registry {
 }
 
 pub trait TaskBus: Send + Sync {
+    /// The exact receipt may have committed just before the bridge lost the
+    /// shared cursor write. Capacity relies on that cursor after settlement.
+    fn recover_assign_completion(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> impl Future<Output = Result<bool>> + Send {
+        async move {
+            if !self.completed_in_stream(seat, task, delivery).await? {
+                return Ok(false);
+            }
+            // Replay the idempotent writes. The CAS keeps any later handoff.
+            self.assign_done_put(seat, task, delivery).await?;
+            Ok(true)
+        }
+    }
+
+    /// Exact proof: the same stream and sequence.
+    fn completed_in_stream(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> impl Future<Output = Result<bool>> + Send;
     fn repair_tree_assignment(
         &self,
         rec: &TreeRecord,
         seq: u64,
     ) -> impl Future<Output = Result<()>> + Send;
-    fn assign_done_get(
+    /// An older bridge's unstamped completion of this sequence, written
+    /// on the delivery's stream while it is still live (PROTO §8).
+    fn legacy_completion(
         &self,
         seat: &Seat,
         task: &TaskKey,
-    ) -> impl Future<Output = Result<Option<u64>>> + Send;
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> impl Future<Output = Result<bool>> + Send;
     fn assign_done_put(
         &self,
         seat: &Seat,
         task: &TaskKey,
-        seq: u64,
+        delivery: hgl_ai_bus::DeliveryStamp,
     ) -> impl Future<Output = Result<()>> + Send;
+    fn ended_delivery(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> impl Future<Output = Result<()>> + Send {
+        self.ended_put(seat, task, delivery.seq)
+    }
     /// The stream sequence of the note that ended `task` for `seat` (`HGL_ENDED`), if any.
     fn ended_get(
         &self,
@@ -362,7 +408,7 @@ pub trait LeaseApi: Send + Sync + 'static {
 
 pub trait InboxApi: Send + 'static {
     type Delivery: DeliveryApi;
-    fn allow_unknown_kinds(&mut self) {}
+    fn configure_headless(&mut self) {}
     /// Pre-existing unacknowledged deliveries still awaiting redelivery.
     fn startup_pending(&self) -> usize {
         0
@@ -390,6 +436,13 @@ pub trait DeliveryApi: Send + Sync + 'static {
     /// When the hub stored it; an in-memory delivery says now.
     fn published_at(&self) -> chrono::DateTime<chrono::Utc> {
         chrono::Utc::now()
+    }
+    fn stamp(&self) -> hgl_ai_bus::DeliveryStamp;
+    fn same_delivery(&self, other: &Self) -> bool {
+        self.stamp() == other.stamp()
+            && self.note().kind == other.note().kind
+            && self.note().recipient == other.note().recipient
+            && self.note().task() == other.note().task()
     }
     fn ack(&self) -> impl Future<Output = Result<()>> + Send;
     fn nak(&self, delay: Duration) -> impl Future<Output = Result<()>> + Send;
@@ -472,6 +525,12 @@ impl InboxBus for hgl_ai_bus::Bus {
     }
     async fn inbox_settled_through(&self, seat: &Seat) -> Result<Option<u64>> {
         hgl_ai_bus::Bus::inbox_settled_through(self, seat).await
+    }
+    async fn inbox_stream(&self, _seat: &Seat) -> Result<i128> {
+        self.notes_created().await
+    }
+    async fn inbox_progress(&self, seat: &Seat) -> Result<hgl_ai_bus::DeliveryStamp> {
+        hgl_ai_bus::Bus::inbox_progress(self, seat).await
     }
     async fn retained_note(
         &self,
@@ -605,14 +664,43 @@ impl CompletionBus for hgl_ai_bus::Bus {
 }
 
 impl TaskBus for hgl_ai_bus::Bus {
+    async fn completed_in_stream(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> Result<bool> {
+        self.completed_in_stream(seat, task, delivery.seq, delivery.stream_created)
+            .await
+    }
     async fn repair_tree_assignment(&self, rec: &TreeRecord, seq: u64) -> Result<()> {
         hgl_ai_bus::Bus::repair_tree_assignment(self, rec, seq).await
     }
-    async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
-        hgl_ai_bus::Bus::assign_done_get(self, seat, task).await
+    async fn legacy_completion(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> Result<bool> {
+        hgl_ai_bus::Bus::legacy_completion(self, seat, task, delivery).await
     }
-    async fn assign_done_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
-        hgl_ai_bus::Bus::assign_done_put(self, seat, task, seq)
+    async fn ended_delivery(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> Result<()> {
+        hgl_ai_bus::Bus::ended_delivery(self, seat, task, delivery)
+            .await
+            .map(drop)
+    }
+    async fn assign_done_put(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        delivery: hgl_ai_bus::DeliveryStamp,
+    ) -> Result<()> {
+        hgl_ai_bus::Bus::assign_done_delivery(self, seat, task, delivery)
             .await
             .map(drop)
     }
@@ -770,8 +858,9 @@ impl LeaseApi for hgl_ai_bus::Lease {
 }
 
 impl InboxApi for hgl_ai_bus::Inbox {
-    fn allow_unknown_kinds(&mut self) {
+    fn configure_headless(&mut self) {
         self.allow_unknown_kinds();
+        self.bind_release_decisions();
     }
     type Delivery = hgl_ai_bus::Delivery;
     fn startup_pending(&self) -> usize {
@@ -786,6 +875,9 @@ impl InboxApi for hgl_ai_bus::Inbox {
 }
 
 impl DeliveryApi for hgl_ai_bus::Delivery {
+    fn stamp(&self) -> hgl_ai_bus::DeliveryStamp {
+        self.stamp()
+    }
     fn note(&self) -> &Note {
         &self.note
     }

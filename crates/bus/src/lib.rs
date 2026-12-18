@@ -1155,27 +1155,31 @@ impl Bus {
         cell: &'a OnceCell<Box<kv::Store>>,
         bucket: &str,
     ) -> Result<&'a kv::Store> {
-        cell.get_or_try_init(|| async {
-            self.guarded(
-                &self.api_subject(&format!("STREAM.INFO.KV_{bucket}")),
-                async {
-                    self.js
-                        .get_key_value(bucket)
-                        .await
-                        .map(Box::new)
-                        .map_err(|e| {
-                            if is_unreachable_kv_open(&e) {
-                                BusError::Unreachable {
-                                    url: self.url.clone(),
-                                    reason: format!("opening bucket {bucket}: {e}"),
+        // Every bucket read and write awaits this. Boxing the one-time open
+        // keeps its ~3.6 KiB out of each caller's future and debug poll frame.
+        cell.get_or_try_init(|| {
+            Box::pin(async {
+                self.guarded(
+                    &self.api_subject(&format!("STREAM.INFO.KV_{bucket}")),
+                    async {
+                        self.js
+                            .get_key_value(bucket)
+                            .await
+                            .map(Box::new)
+                            .map_err(|e| {
+                                if is_unreachable_kv_open(&e) {
+                                    BusError::Unreachable {
+                                        url: self.url.clone(),
+                                        reason: format!("opening bucket {bucket}: {e}"),
+                                    }
+                                } else {
+                                    missing(&format!("bucket {bucket}"), e)
                                 }
-                            } else {
-                                missing(&format!("bucket {bucket}"), e)
-                            }
-                        })
-                },
-            )
-            .await
+                            })
+                    },
+                )
+                .await
+            })
         })
         .await
         .map(Box::as_ref)
@@ -1216,6 +1220,7 @@ pub struct Inbox {
     /// Deliveries outstanding when the inbox opened (hgl-ai#1530).
     opened_pending: u64,
     allow_unknown: bool,
+    bind_releases: bool,
 }
 
 fn shadow_start(config: &jetstream::consumer::Config) -> Option<u64> {
@@ -1223,12 +1228,21 @@ fn shadow_start(config: &jetstream::consumer::Config) -> Option<u64> {
 }
 
 impl Inbox {
+    /// A headless controller persists release decisions even for taskless notes.
+    pub fn bind_release_decisions(&mut self) {
+        self.bind_releases = true;
+    }
+
     pub fn allow_unknown_kinds(&mut self) {
         self.allow_unknown = true;
     }
 
     /// Turn one message into a delivery, skipping old broadcasts and terminating malformed notes.
-    async fn accept(&self, msg: jetstream::Message) -> Result<Option<Delivery>> {
+    async fn accept(
+        &self,
+        msg: jetstream::Message,
+        generation: &mut Option<i128>,
+    ) -> Result<Option<Delivery>> {
         let info = msg
             .info()
             .map_err(|e| nats("reading message metadata", e))?;
@@ -1262,22 +1276,48 @@ impl Inbox {
             msg.headers.as_ref(),
             info.published.unix_timestamp(),
         ) {
-            Ok(note) => Ok(Some(Delivery {
-                seq,
-                delivered,
-                subject,
-                msg_id,
-                note,
-                published_at: chrono::DateTime::from_timestamp(
-                    info.published.unix_timestamp(),
-                    info.published.nanosecond(),
-                )
-                .expect("JetStream timestamp is in range"),
-                handle: Some(Handle {
-                    msg,
-                    client: self.client.clone(),
-                }),
-            })),
+            Ok(note) => {
+                // Even taskless controller deliveries can acquire durable ACK
+                // decisions. The screen uses a shadow inbox without stream info.
+                let mut stream_created = 0;
+                if !self.seat.is_screen()
+                    && (self.bind_releases || note.task().is_some() || note.kind.ends_task())
+                {
+                    // One pull batch belongs to one consumer on one stream.
+                    if generation.is_none() {
+                        let stream = self
+                            .js
+                            .get_stream(STREAM_NOTES)
+                            .await
+                            .map_err(|e| missing(STREAM_NOTES, e))?;
+                        *generation = Some(stream.cached_info().created.unix_timestamp_nanos());
+                    }
+                    stream_created = generation.unwrap();
+                    if info.published.unix_timestamp_nanos() < stream_created {
+                        return Err(BusError::Nats(
+                            "notes stream changed during delivery".into(),
+                        ));
+                    }
+                }
+                Ok(Some(Delivery {
+                    stream_created,
+                    seq,
+                    delivered,
+                    subject,
+                    msg_id,
+                    note,
+                    published_at: chrono::DateTime::from_timestamp(
+                        info.published.unix_timestamp(),
+                        info.published.nanosecond(),
+                    )
+                    .expect("JetStream timestamp is in range"),
+                    handle: Some(Handle {
+                        js: self.js.clone(),
+                        msg,
+                        client: self.client.clone(),
+                    }),
+                }))
+            }
             Err(reason) => {
                 if self.seat.is_screen() {
                     tracing::warn!(seq, "terminating malformed screen intake");
@@ -1535,12 +1575,37 @@ fn parse_delivery_note(
 }
 
 struct Handle {
+    js: jetstream::Context,
     msg: jetstream::Message,
     client: async_nats::Client,
 }
 
+/// JetStream's immutable position for a delivery. Retries keep its broker time
+/// even when a replacement stream reuses the same sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DeliveryStamp {
+    // Field order defines chronological order across stream recreation.
+    pub stream_created: i128,
+    pub seq: u64,
+}
+
+impl DeliveryStamp {
+    /// A legacy checkout has only a sequence. Compare it in the caller's
+    /// stream without persisting a guessed generation on the checkout.
+    pub fn checkout(
+        file: &hgl_ai_proto::task_tree::TaskFile,
+        comparison_stream: i128,
+    ) -> Option<Self> {
+        Some(Self {
+            stream_created: file.notes_stream.unwrap_or(comparison_stream),
+            seq: file.effective_seq()?,
+        })
+    }
+}
+
 /// One delivered note. The receiver must `ack`, `nak` or let it time out.
 pub struct Delivery {
+    stream_created: i128,
     pub seq: u64,
     /// How many times JetStream has delivered it, this one included.
     pub delivered: u64,

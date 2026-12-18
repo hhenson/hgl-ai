@@ -504,9 +504,13 @@ async fn register(bus: &Bus, repo: &Repo) {
             families: vec![Family::Kimi],
             class: None,
             class_seq: None,
+            class_stream: None,
+            created_stream: None,
             seq: None,
+            notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
+            assign_done_stream: None,
             assign_done_seq: None,
             sequence_start: None,
         })

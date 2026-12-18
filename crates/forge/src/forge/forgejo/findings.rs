@@ -66,6 +66,15 @@ pub struct Pending {
     /// [`CLAIM_TTL`] whose reply is not on the thread was abandoned before its post.
     #[serde(default)]
     pub at: i64,
+    /// The forge login the reply is posted as (hgl-ai#1017): only its comment can be the
+    /// claim's reply. An older claim without it is matched to this provider's login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+    /// The digest of the exact text posted, marker included (hgl-ai#1017): the claim's
+    /// reply is the comment with this text, whatever is edited around it. An older claim
+    /// without it is matched by re-deriving `reply` from the conversation before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,8 +278,11 @@ pub fn reply_marker(record: &FindingRecord, head: &str, reply: &str) -> String {
         record.marker,
         head.to_ascii_lowercase()
     ));
-    format!("<!-- hgl-ai reply {mark} -->")
+    format!("{REPLY_MARKER}{mark} -->")
 }
+
+/// How every reply marker begins.
+pub const REPLY_MARKER: &str = "<!-- hgl-ai reply ";
 
 /// Where the records are kept: the hub's state bucket, or memory in tests.
 pub trait FindingStore: Send + Sync {

@@ -549,7 +549,17 @@ async fn a_retried_landing_records_its_end_before_ack_with_a_different_restart()
     .await;
     assert!(h.bus.events(l).is_empty());
     let again = h.bus.push("w1", assign);
-    eventually("restart assigned", || h.bus.events(again) == [Ev::Ack]).await;
+    // The same outage also blocks the shared assignment receipt. The
+    // checkout can finish locally, but neither delivery can ACK yet.
+    h.bus
+        .until("restart registered", || {
+            h.bus
+                .trees()
+                .get("build-1.w1.demo-632")
+                .is_some_and(|r| r.assign_done_seq == Some(again))
+        })
+        .await;
+    assert!(h.bus.events(again).is_empty());
     let src = dir.join("src");
     h.git
         .run(&src, ["checkout", "-b", "claude/other-pr"])
@@ -571,6 +581,11 @@ async fn a_retried_landing_records_its_end_before_ack_with_a_different_restart()
     assert!(dir.exists());
     h.bus.ended_down(false, false);
     eventually("end recorded and acked", || h.bus.events(l) == [Ev::Ack]).await;
+    h.bus
+        .until("restart receipt recovered", || {
+            h.bus.events(again) == [Ev::Ack]
+        })
+        .await;
     assert_eq!(h.bus.ended("w1", "demo", 632), Some(l));
     assert_eq!(
         hgl_ai_tree::read_task(&dir).unwrap().branch.as_deref(),
@@ -1168,6 +1183,221 @@ async fn a_cleanup_retry_replayed_across_a_restart_keeps_the_reassigned_tree() {
     );
     paused_until("the owed removal retired", || owed(&h, 90).is_none()).await;
     stop_paused(tx, j).await;
+}
+
+fn legacy_checkout(h: &H) -> PathBuf {
+    let created = trees_of(&h.cfg, h.git.clone())
+        .create_for(
+            &seat("w1"),
+            &TaskKey {
+                repo: "demo".into(),
+                issue: 90,
+            },
+            &hgl_ai_tree::Create::Implement {
+                title: "legacy".into(),
+                base: None,
+            },
+            40,
+            &|| None,
+        )
+        .unwrap();
+    let mut file = created.file;
+    assert_eq!(file.notes_stream, None);
+    file.handoff_seq = Some(40);
+    file.assign_seq = Some(40);
+    hgl_ai_tree::write_task(&created.dir, &file).unwrap();
+    created.dir
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_checkout_survives_older_end_and_cleanup_retry() {
+    for journal in [false, true] {
+        let h = harness();
+        let dir = legacy_checkout(&h);
+        let sentinel = dir.join("src/local.txt");
+        std::fs::write(&sentinel, "keep").unwrap();
+        let end = note(Kind::Closed, "w1", 90, "closed");
+        if journal {
+            let p = h.root.join("data/bridge/cleanup/w1.json");
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, r#"[{"repo":"demo","issue":90,"review":false,"end":35,"end_stream":10,"error":"retry","tries":1}]"#).unwrap();
+        } else {
+            h.bus.deliver_in_stream("w1", 10, 35, 2, end.clone());
+        }
+        let (tx, j) = h.start(&["w1"]);
+        if journal {
+            paused_until("old removal retired", || owed(&h, 90).is_none()).await;
+        } else {
+            h.bus
+                .until("old end settled", || h.bus.events(35) == [Ev::Ack])
+                .await;
+        }
+        assert!(sentinel.exists(), "journal={journal}");
+        h.bus.deliver_in_stream("w1", 10, 42, 1, end);
+        h.bus
+            .until("later end settled", || h.bus.events(42) == [Ev::Ack])
+            .await;
+        stop_after_fetch(tx, j).await;
+        assert!(!dir.exists());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn older_sendback_cannot_roll_back_a_legacy_handoff_before_cleanup() {
+    for prior in [Some(10), Some(20), None] {
+        let h = harness();
+        let dir = legacy_checkout(&h);
+        let mut file = hgl_ai_tree::read_task(&dir).unwrap();
+        file.notes_stream = prior;
+        hgl_ai_tree::write_task(&dir, &file).unwrap();
+        h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .deliver_in_stream("w1", 20, 35, 2, note(Kind::Sendback, "w1", 90, "delayed"));
+        assert_eq!(h.bus.wait_settled(35).await, [Ev::Ack]);
+        let replacement = prior == Some(10);
+        let file = hgl_ai_tree::read_task(&dir).unwrap();
+        assert_eq!(file.notes_stream, prior.map(|_| 20));
+        let expected = if replacement {
+            (Some(35), None)
+        } else {
+            (Some(40), Some(40))
+        };
+        assert_eq!(
+            (file.handoff_seq, file.unfinished_assign(Some(20))),
+            expected,
+            "{prior:?}"
+        );
+        let rec = &h.bus.trees()["build-1.w1.demo-90"];
+        assert_eq!((rec.handoff_seq, rec.assign_seq), expected);
+        h.bus
+            .deliver_in_stream("w1", 20, 37, 2, note(Kind::Closed, "w1", 90, "closed"));
+        assert_eq!(h.bus.wait_settled(37).await, [Ev::Ack]);
+        assert_eq!(dir.exists(), !replacement);
+        if !replacement {
+            h.bus
+                .deliver_in_stream("w1", 20, 40, 2, note(Kind::Assign, "w1", 90, "unfinished"));
+            assert_eq!(h.bus.wait_settled(40).await, [Ev::Ack]);
+            assert!(
+                h.calls("codex")
+                    .last()
+                    .unwrap()
+                    .stdin
+                    .contains("unfinished")
+            );
+            let file = hgl_ai_tree::read_task(&dir).unwrap();
+            assert_eq!(
+                (file.assign_done_stream, file.assign_done_seq),
+                (Some(20), Some(40))
+            );
+        }
+        stop_after_fetch(tx, j).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_assign_replays_after_the_running_followup() {
+    for kind in [Kind::Note, Kind::Sendback] {
+        let h = harness();
+        let dir = legacy_checkout(&h);
+        if kind == Kind::Sendback {
+            // A retained tree has a distinct creation sequence and a later
+            // handoff. Neither of them identifies the interrupted Assign.
+            let mut file = hgl_ai_tree::read_task(&dir).unwrap();
+            file.seq = Some(30);
+            file.handoff_seq = Some(41);
+            hgl_ai_tree::write_task(&dir, &file).unwrap();
+        }
+        let (started, gate) = h.gate_first_turn();
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .deliver_in_stream("w1", 10, 42, 1, note(kind, "w1", 90, "followup"));
+        assert_eq!(started.next().await, "ready");
+        h.bus
+            .deliver_in_stream("w1", 10, 40, 2, note(Kind::Assign, "w1", 90, "interrupted"));
+        // The next delivery settling proves the bridge handled the replay
+        // before the follow-up can exit.
+        h.bus
+            .deliver_in_stream("w1", 10, 43, 1, note(Kind::Closed, "w1", 91, "other task"));
+        assert_eq!(h.bus.wait_settled(43).await, [Ev::Ack]);
+        let early = h.bus.events(40);
+        gate.release();
+        assert_eq!(h.bus.wait_settled(42).await, [Ev::Ack]);
+        tokio::time::advance(h.opts.hub_retry).await;
+        assert_eq!(h.bus.wait_settled(40).await, [Ev::Ack]);
+        stop_after_fetch(tx, j).await;
+        assert!(early.is_empty(), "{early:?}");
+        assert_eq!(h.calls("codex").len(), 2, "{kind:?}");
+        assert!(h.calls("codex")[1].stdin.contains("interrupted"));
+        let file = hgl_ai_tree::read_task(&dir).unwrap();
+        assert_eq!(
+            (file.assign_done_stream, file.assign_done_seq),
+            (Some(10), Some(40))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_orders_end_and_reused_checkout_by_stream_across_restart() {
+    for journal in [false, true] {
+        let mut h = harness();
+        h.opts.cleanup_retry = Duration::from_millis(150);
+        h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .deliver_in_stream("w1", 10, 40, 1, note(Kind::Assign, "w1", 90, "original"));
+        h.bus
+            .until("original assignment", || h.bus.events(40) == [Ev::Ack])
+            .await;
+        h.bus
+            .deliver_in_stream("w1", 20, 1, 1, note(Kind::Sendback, "w1", 90, "new stream"));
+        h.bus
+            .until("checkout reused", || h.bus.events(1) == [Ev::Ack])
+            .await;
+        stop_after_fetch(tx, j).await;
+        let dir = h.work().join("w1/demo-90");
+        let sentinel = dir.join("src/local.txt");
+        std::fs::write(&sentinel, "keep").unwrap();
+        let end = note(Kind::Closed, "w1", 90, "closed");
+        if journal {
+            let p = h.root.join("data/bridge/cleanup/w1.json");
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, r#"[{"repo":"demo","issue":90,"review":false,"end":35,"end_stream":10,"error":"retry","tries":1}]"#).unwrap();
+        } else {
+            h.bus.deliver_in_stream("w1", 10, 35, 2, end.clone());
+        }
+        let (tx, j) = h.start(&["w1"]);
+        if journal {
+            paused_until("old removal retired", || owed(&h, 90).is_none()).await;
+        } else {
+            h.bus
+                .until("delayed end settled", || h.bus.events(35) == [Ev::Ack])
+                .await;
+        }
+        assert!(sentinel.exists(), "journal={journal}");
+        assert!(h.bus.trees().contains_key("build-1.w1.demo-90"));
+        let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
+        if journal {
+            std::fs::create_dir_all(obstruction.join("x")).unwrap();
+        }
+        h.bus.deliver_in_stream("w1", 20, 2, 1, end);
+        h.bus
+            .until("current end settled", || h.bus.events(2) == [Ev::Ack])
+            .await;
+        stop_after_fetch(tx, j).await;
+        if journal {
+            let entry = owed(&h, 90).unwrap();
+            assert_eq!(entry["end_stream"], 20);
+            assert_eq!(entry["end"], 2);
+            std::fs::remove_dir_all(obstruction).unwrap();
+            let (tx, j) = h.start(&["w1"]);
+            h.bus
+                .until("current removal retried", || owed(&h, 90).is_none())
+                .await;
+            stop_after_fetch(tx, j).await;
+        }
+        assert!(!dir.exists());
+    }
 }
 
 /// hgl-ai#872: an owed removal whose settle failed to save survives a restart even though

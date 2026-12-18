@@ -70,7 +70,7 @@ pub struct Context<'a> {
     /// An implementor tree whose branch the bridge commits and pushes (`[bridge] work`).
     pub work: Option<Work<'a>>,
     /// Resolved build summaries for protected build receipts and coordinator recovery notices.
-    pub resolved_receipts: &'a std::collections::HashMap<u64, hgl_ai_proto::build::Summary>,
+    pub resolved_receipts: &'a hgl_ai_bridge::turn::ResolvedSummaries,
     /// This host's `[builder] worktree`: an implementor's `hgl-ai build run` goes to the
     /// host's builder and returns (hgl-ai#1797).
     pub builder_worktree: bool,
@@ -284,9 +284,10 @@ fn annotate_caps(text: &mut String, snapshot: Option<&hgl_ai_proto::capacity::Sn
             });
             match row {
                 Some(r) => format!(
-                    "{entry} ({} counted, {} clean at coordinator observation)",
+                    "{entry} ({} held, {} clean, {} owner PRs separate at coordinator observation)",
                     r.count,
-                    r.pulls.iter().filter(|p| p.clean).count()
+                    r.pulls.iter().filter(|p| !p.owner && p.clean).count(),
+                    r.pulls.iter().filter(|p| p.owner).count()
                 ),
                 None => format!("{entry} (cap not read)"),
             }
@@ -796,8 +797,9 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
         }
         let rendered = c
             .resolved_receipts
-            .get(seq)
-            .map(hgl_ai_proto::render::render)
+            .get(&i)
+            .filter(|(stamp, _)| stamp.seq == *seq)
+            .map(|(_, summary)| hgl_ai_proto::render::render(summary))
             .or_else(|| render_receipt(n));
         s.push_str(&truncate(
             rendered.as_deref().unwrap_or_else(|| n.body.trim_end()),
@@ -856,21 +858,24 @@ mod tests {
             set: Vec::new(),
             sessions: BTreeMap::new(),
             seq: None,
+            notes_stream: None,
             handoff_seq: None,
             assign_seq: None,
+            assign_done_stream: None,
             assign_done_seq: None,
             sequence_start: None,
             families: Vec::new(),
             class: None,
             class_seq: None,
+            class_stream: None,
+            created_stream: None,
             local_branch: None,
         }
     }
 
-    fn empty_receipts() -> &'static std::collections::HashMap<u64, hgl_ai_proto::build::Summary> {
-        static EMPTY: std::sync::LazyLock<
-            std::collections::HashMap<u64, hgl_ai_proto::build::Summary>,
-        > = std::sync::LazyLock::new(std::collections::HashMap::new);
+    fn empty_receipts() -> &'static hgl_ai_bridge::turn::ResolvedSummaries {
+        static EMPTY: std::sync::LazyLock<hgl_ai_bridge::turn::ResolvedSummaries> =
+            std::sync::LazyLock::new(std::collections::HashMap::new);
         &EMPTY
     }
 
@@ -1262,7 +1267,7 @@ note = "console phases"
         let mut text = fleet_policy(&policy_config());
         annotate_caps(&mut text, Some(&snapshot));
         assert!(
-            text.contains("Open-PR caps: demo 4 (1 counted, 0 clean at coordinator observation)")
+            text.contains("Open-PR caps: demo 4 (1 held, 0 clean, 0 owner PRs separate at coordinator observation)")
         );
         let mut published =
             String::from("step 5\n- Open-PR caps: demo 3; other repositories uncapped.\n");

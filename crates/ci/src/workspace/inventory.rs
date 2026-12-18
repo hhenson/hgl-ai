@@ -385,9 +385,17 @@ fn exclusion(c: &Case) -> Option<&'static str> {
         ("hgl-ai-build", _)
             if c.target == "lib:hgl_ai_build"
                 && c.name
-                    == "exec::local::ccache::tests::cross_job_objects_follow_compiler_inputs" =>
+                    == "exec::local::ccache::tests::cross_job_objects_follow_compiler_inputs"
+                || c.target == "test:jobs"
+                    && c.name == "a_pinned_build_cannot_seed_the_next_active_build" =>
         {
             Some("pinned platform archive in HGL_AI_TEST_CCACHE_ARCHIVE and a C++ compiler")
+        }
+        (
+            "hgl-ai-build",
+            "apple_paths_depfiles_and_forced_includes" | "apple_forwarding_and_response_files",
+        ) if c.platform == "macos" && c.name.starts_with("exec::local::ccache::tests::") => {
+            Some("Apple Clang at /usr/bin/clang++")
         }
         (
             "hgl-ai-build",
@@ -441,7 +449,8 @@ fn exclusion(c: &Case) -> Option<&'static str> {
             | "a_cut_off_fetch_leaves_its_late_write_in_the_replaced_root"
             | "a_configured_default_serves_without_a_host_default"
             | "a_profiled_lane_that_builds_no_rust_serves"
-            | "fetch_profile_contains_hostile_npm_config_and_git_prepare",
+            | "fetch_profile_contains_hostile_npm_config_and_git_prepare"
+            | "profiled_step_reads_only_its_seed",
         ) => Some("native builder account outside Seatbelt"),
         (
             "hgl-ai-cap",
@@ -664,6 +673,18 @@ fn check_filters(step: &str, platform: &str, args: &[&str], expected: &Cases) ->
         {
             continue;
         }
+        // The real git and service-socket cases are Linux-only in the shared install fixtures.
+        if platform == "macos"
+            && step == "process-fixtures-integration"
+            && args.windows(2).any(|p| p == ["-p", "hgl-ai-install"])
+            && matches!(
+                arg,
+                "host::deploy::tests::git_refuses_a_redirect"
+                    | "service::standby::only_the_configured_uid"
+            )
+        {
+            continue;
+        }
         ensure!(
             expected.keys().any(|c| if args.contains(&"--exact") {
                 c.name == arg
@@ -820,6 +841,7 @@ fn census(integration: bool, ignored: bool) -> Result<Cases> {
 fn account(rows: &mut Vec<Row>, compiled: Cases, baseline: bool) -> Result<()> {
     let selected: BTreeSet<_> = rows.iter().map(|r| r.case.identity()).collect();
     let mut missing = vec![];
+    let mut unscheduled = vec![];
     for (mut case, _) in compiled {
         if selected.contains(&case.identity()) {
             continue;
@@ -828,7 +850,9 @@ fn account(rows: &mut Vec<Row>, compiled: Cases, baseline: bool) -> Result<()> {
         if reason.is_some() {
             case.step = "manual".into();
         } else if !baseline {
-            bail!("unscheduled compiled case {case:?}");
+            // Name every miss so one run lists the whole repair.
+            unscheduled.push(format!("unscheduled compiled case {case:?}"));
+            continue;
         }
         missing.push(Row {
             case,
@@ -846,6 +870,13 @@ fn account(rows: &mut Vec<Row>, compiled: Cases, baseline: bool) -> Result<()> {
             .into(),
             reason: reason.map(str::to_owned),
         });
+    }
+    if !unscheduled.is_empty() {
+        bail!(
+            "{} unscheduled compiled cases:\n{}",
+            unscheduled.len(),
+            unscheduled.join("\n")
+        );
     }
     rows.extend(missing);
     Ok(())
@@ -867,14 +898,25 @@ fn mark_ignored(rows: &mut [Row], ignored: &Cases, integration: bool) -> Result<
     Ok(())
 }
 
-fn steps() -> Result<Vec<Step>> {
-    let recipe: Recipe = toml::from_str(&fs::read_to_string("recipes/hgl-ai.toml")?)?;
+/// Steps of the recipe that are not Rust test steps (hgl-ai#2169). The audit
+/// stops here: a test command written inside one of them is not read. Every
+/// other step of the platform must pass `Step::invocations()`. `web` and `test`
+/// are not listed: they keep their own branches.
+const NOT_TEST_STEPS: &[&str] = &[
+    "test-schedule",
+    "clippy",
+    "fmt",
+    "role-image-sources",
+    "package-x86_64-unknown-linux-musl",
+];
+
+fn audited(recipe: &str, platform: &str) -> Result<Vec<Step>> {
+    let recipe: Recipe = toml::from_str(recipe)?;
     let steps = recipe
         .step
         .into_iter()
         .filter(|s| {
-            s.platforms.iter().any(|p| p == env::consts::OS)
-                && (cargo_test(&s.run).is_some() || matches!(s.name.as_str(), "web" | "test"))
+            s.platforms.iter().any(|p| p == platform) && !NOT_TEST_STEPS.contains(&s.name.as_str())
         })
         .collect::<Vec<_>>();
     ensure!(
@@ -882,6 +924,10 @@ fn steps() -> Result<Vec<Step>> {
         "missing workspace or web step"
     );
     Ok(steps)
+}
+
+fn steps() -> Result<Vec<Step>> {
+    audited(&fs::read_to_string("recipes/hgl-ai.toml")?, env::consts::OS)
 }
 
 pub(crate) fn run(options: Options) -> Result<u8> {
@@ -991,6 +1037,27 @@ mod tests {
     }
 
     #[test]
+    fn the_macos_only_ccache_ignores_are_manual_on_macos() {
+        for name in [
+            "exec::local::ccache::tests::apple_paths_depfiles_and_forced_includes",
+            "exec::local::ccache::tests::apple_forwarding_and_response_files",
+            "exec::local::ccache::store::tests::profiled_step_reads_only_its_seed",
+        ] {
+            let mut c = case();
+            c.platform = "macos".into();
+            c.package = "hgl-ai-build".into();
+            c.target = "lib:hgl_ai_build".into();
+            c.features = vec!["integration-tests".into()];
+            c.name = name.into();
+            assert!(exclusion(&c).is_some(), "{name}");
+            if name.contains("::apple_") {
+                c.platform = "linux".into();
+                assert!(exclusion(&c).is_none(), "{name}");
+            }
+        }
+    }
+
+    #[test]
     fn rejects_empty_filters_truncation_missing_results_and_skips() {
         let header = concat!(
             "{\"reason\":\"compiler-artifact\",\"package_id\":\"path#demo@1\",\"executable\":\"demo-bin\",",
@@ -1054,10 +1121,23 @@ mod tests {
         manual.package = "hgl-ai-tree".into();
         manual.name = "tests::deep_rename_retries_for_subordinate_parent_or_child".into();
         let mut rows = vec![];
-        let compiled = Cases::from([(case(), "listed".into())]);
-        assert!(account(&mut rows, compiled.clone(), false).is_err());
+        let mut other = case();
+        other.name = "other".into();
+        let compiled = Cases::from([(case(), "listed".into()), (other, "listed".into())]);
+        let error = account(&mut rows, compiled.clone(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("2 unscheduled compiled cases:"),
+            "{error}"
+        );
+        for name in ["name: \"works\"", "name: \"other\""] {
+            assert!(error.contains(name), "{error}");
+        }
+        assert!(rows.is_empty());
         account(&mut rows, compiled, true).unwrap();
         assert_eq!(rows[0].outcome, "unscheduled");
+        rows.truncate(1);
         let selected = Cases::from([(manual.clone(), "listed".into())]);
         account(&mut rows, selected.clone(), false).unwrap();
         assert_eq!(rows[1].outcome, "excluded");

@@ -680,6 +680,10 @@ pub struct Admission {
     /// The leader's final summary (bounded), once it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Box<Summary>>,
+    /// The leader's builder delivery (hgl-ai#2354): only that delivery, while a
+    /// handoff has not fenced it, ends the record or supplies its result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<u64>,
 }
 
 /// Maximum number of source commits in one projected build base.
@@ -890,6 +894,10 @@ pub struct BuilderRecord {
     /// (hgl-ai#1712). Not [`Self::ready`], though reachable: a job sent to it waits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub takeover_pending: bool,
+    /// How a local lane runs a build's steps: in parallel, or serial and why
+    /// (hgl-ai#2364). Absent for remote lanes and older builders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1142,6 +1142,96 @@ pub async fn read_recorded(
     Ok((raw, v))
 }
 
+/// The verdicts of a gate's pull request and verdict name, for BUILD-15's same-tree
+/// veto (hgl-ai#600) as a builder applies it before a gate takes another execution's
+/// pass (hgl-ai#2354).
+pub struct SameTree<'a> {
+    pub repo: &'a str,
+    pub pr: u64,
+    pub name: &'a str,
+    pub recipe: u64,
+    pub tree: &'a str,
+}
+
+impl SameTree<'_> {
+    /// The failures that can veto, before rerun replacements, as BUILD-15 reads them
+    /// (`crates/gh` `tree_verdicts`): each a `fail` of `tree` under `recipe` in its own
+    /// ordinary pair key. A cold or full key's failure judges another kind of build.
+    pub fn failures<'v>(
+        &self,
+        found: &'v [(String, VerdictValue)],
+    ) -> Vec<&'v (String, VerdictValue)> {
+        found
+            .iter()
+            .filter(|(key, v)| {
+                v.word == VerdictWord::Fail
+                    && v.recipe == Some(self.recipe)
+                    && v.tree.as_deref() == Some(self.tree)
+                    && *key
+                        == hgl_ai_proto::build::verdict_key(
+                            self.repo,
+                            self.pr,
+                            self.name,
+                            &v.head,
+                            &v.main,
+                            self.recipe,
+                        )
+            })
+            .collect()
+    }
+
+    /// Whether a failure of the tree vetoes reuse, read now: every ordinary key of the
+    /// pull request and verdict name, each as its current writer's
+    /// ([`effective_verdict`]). A failure a verified rerun replaced vetoes nothing, as
+    /// for BUILD-15 (`crates/gh` `rerun::replacement`).
+    pub async fn failed(&self, bus: &Bus) -> Result<bool, StoreError> {
+        let prefix = format!(
+            "{}{}.",
+            hgl_ai_proto::build::verdict_prefix(self.repo, self.pr),
+            self.name
+        );
+        let mut found = Vec::new();
+        for key in bus.verdict_keys(&prefix).await? {
+            if key[prefix.len()..].contains('.') {
+                continue;
+            }
+            let Some(e) = bus.verdict_get(&key).await? else {
+                continue;
+            };
+            if let Some(v) = Box::pin(effective_verdict(bus, e.value.trim())).await? {
+                found.push((key, v));
+            }
+        }
+        for (key, fail) in self.failures(&found) {
+            if !Box::pin(self.replaced(bus, key, fail)).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn replaced(
+        &self,
+        bus: &Bus,
+        key: &str,
+        fail: &VerdictValue,
+    ) -> Result<bool, StoreError> {
+        let (Some(id), Some(_)) = (&fail.id, fail.delivery) else {
+            return Ok(false);
+        };
+        if hgl_ai_proto::build::check_build_id(id).is_err() {
+            return Ok(false);
+        }
+        let Some(hint) = bus.verdict_get(&rerun::key(self.repo, self.pr, id)).await? else {
+            return Ok(false);
+        };
+        let Some(failure) = rerun::verified_failure(bus, key, fail).await? else {
+            return Ok(false);
+        };
+        Ok(failure.winner(bus, &hint.value).await?.is_some())
+    }
+}
+
 /// Whether a gate job already has a pass or fail for its exact pair and recipe.
 pub async fn verdict_exists(bus: &Bus, job: &BuildJob, recipe: u64) -> Result<bool, StoreError> {
     let (Some(key), Some(base)) = (job.verdict_key(recipe), &job.base) else {
@@ -1881,6 +1971,51 @@ pub fn parse_receipt(n: &Note, id: &str) -> Result<Summary, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// hgl-ai#2354 r5: BUILD-15's same-tree veto as the builder applies it. A pass of
+    /// the tree on one base and a failure of it on another vetoes reuse. Only a failure
+    /// in its own ordinary pair key counts, as BUILD-15 reads them: a cold or full
+    /// key's failure, another tree's or another recipe's vetoes nothing.
+    #[test]
+    fn only_an_ordinary_failure_of_the_same_tree_vetoes_reuse() {
+        use hgl_ai_proto::build::{cold_verdict_key, full_verdict_key, verdict_key};
+        let (head, tree) = ("1".repeat(40), "3".repeat(40));
+        let same = SameTree {
+            repo: "demo",
+            pr: 70,
+            name: "linux",
+            recipe: 5,
+            tree: &tree,
+        };
+        let value = |word: &str, main: &str, recipe: u64, tree: &str| {
+            VerdictValue::parse(&format!(
+                "{head} {main} {word} b-1 lab1 r{recipe}@7 tree={tree}"
+            ))
+            .unwrap()
+        };
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let key = |main: &str, recipe| verdict_key("demo", 70, "linux", &head, main, recipe);
+        let pass = (key(&a, 5), value("pass", &a, 5, &tree));
+        let fail = (key(&b, 5), value("fail", &b, 5, &tree));
+        assert_eq!(same.failures(&[pass.clone(), fail.clone()]), [&fail]);
+        assert!(same.failures(std::slice::from_ref(&pass)).is_empty());
+        let others = [
+            pass,
+            (
+                cold_verdict_key("demo", 70, "linux", &head, &b, 5),
+                fail.1.clone(),
+            ),
+            (
+                full_verdict_key("demo", 70, "linux", &head, &b, 5),
+                fail.1.clone(),
+            ),
+            (key(&b, 5), value("fail", &b, 5, &"4".repeat(40))),
+            (key(&b, 4), value("fail", &b, 4, &tree)),
+            // A value in a key that is not its own pair's.
+            (key(&a, 5), fail.1.clone()),
+        ];
+        assert!(same.failures(&others).is_empty());
+    }
 
     #[test]
     fn a_review_blob_parses_as_stored_and_never_keeps_a_foreign_record() {

@@ -5,6 +5,12 @@
 //! recent pass. Every change of a record is a compare-and-set on the revision read, so
 //! two builders racing on one identity run it once. Seats write nothing here: whatever
 //! client sent the job, the builder that claims it decides.
+//!
+//! A pull request head (hgl-ai#2354): an author job of a pull request's head with no
+//! base and a gate job whose own prepared checkout is that very head (its `base` an
+//! ancestor) test the same tree. Both take the head's [`Identity`], so either kind
+//! joins the other. Across kinds, and between gates, only a pass that ran every step
+//! the trigger allows answers ([`answers_any_plan`]): it covers any path selection.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -13,7 +19,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
-    ADMISSION_VERSION, Admission, BuildJob, BuildStatus, ReuseKind, Reused, Summary, admission_key,
+    ADMISSION_VERSION, Admission, BuildJob, BuildStatus, ReuseKind, Reused, StepStatus, Summary,
+    admission_key,
 };
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +28,11 @@ use crate::store::StoreError;
 
 /// How often a follower reads the record of the build it follows.
 pub const FOLLOW_POLL: Duration = Duration::from_secs(5);
+/// Beyond its leader's budget, how long the bound a following gate publishes on its
+/// `running` verdict lasts (hgl-ai#2354): time to read its leader's end, at most one
+/// [`FOLLOW_POLL`] after the leader's own bound, and to attach anew, answer or lead,
+/// each of which publishes a fresh bound.
+pub const ATTACHED_MARGIN: Duration = Duration::from_secs(5 * 60);
 /// A leader whose builder is missing from this many reads in a row is gone.
 pub const ABSENT_READS: u32 = 3;
 /// Compare-and-set conflicts one admission tolerates before it runs unrecorded.
@@ -84,11 +96,150 @@ pub struct LaneFacts {
 /// Everything a builder job's result depends on, in canonical text. Requester, seat,
 /// issue number, build id and note time are left out: they do not change the result.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Identity(String);
+pub struct Identity {
+    text: String,
+    /// A pull request head's identity, shared by author and gate jobs (hgl-ai#2354):
+    /// only there does a result answer the other kind, by [`answers_any_plan`].
+    head: bool,
+}
+
+/// An author job of a pull request's exact head (hgl-ai#2354): no base, no explicit
+/// steps or trigger, no worktree, stopping at the first failure as a gate does. It runs
+/// every step the pull request trigger allows, each in full: with no base nothing is
+/// compared, so no step is left out or narrowed by path.
+fn pr_head_author(job: &BuildJob) -> bool {
+    job.verdict.is_none()
+        && !job.full
+        && job.base.is_none()
+        && job.issue > 0
+        && job.steps.is_none()
+        && job.worktree_trigger.is_none()
+        && !job.worktree
+        && job.source.is_none()
+        && !job.keep_going
+}
+
+/// A gate job that may join a pull request head's record (hgl-ai#2354): an ordinary
+/// path-selected verdict on a `base` commit, the current recipe, no projected train base.
+/// The caller proves its prepared checkout is the head itself ([`fast_forward_tree`]).
+pub fn shares_head(job: &BuildJob) -> bool {
+    job.verdict.is_some()
+        && !job.full
+        && !job.measurement
+        && job.train_base.is_empty()
+        && job.steps.is_none()
+        && job.recipe_rev.is_none()
+        && job.worktree_trigger.is_none()
+        && !job.worktree
+        && job.issue > 0
+        && job
+            .base
+            .as_deref()
+            .is_some_and(|b| hgl_ai_proto::check_head(b).is_ok())
+}
+
+/// The head's identity: everything a run of the exact head under the pull request
+/// trigger depends on, with no base, trigger or kind in it.
+fn pr_head(job: &BuildJob, recipe_rev: u64, plan: &[&str], lane: &LaneFacts) -> Option<Identity> {
+    hgl_ai_proto::check_head(&job.head).ok()?;
+    let text = serde_json::json!({
+        // A pull request head shared by author and gate jobs (hgl-ai#2354).
+        "v": 3,
+        "pr_head": true,
+        "repo": job.repo,
+        "head": job.head,
+        "recipe": recipe_rev,
+        "steps": plan,
+        "cold": job.cold,
+        "platform": lane.platform,
+        "arch": lane.arch,
+        "lane": lane.label,
+        "sdks": lane.sdks,
+        "sdk_commits": lane.sdk_commits,
+        "executor": lane.executor,
+        "image": lane.image_digest,
+        "tools": tools(lane),
+    })
+    .to_string();
+    Some(Identity { text, head: true })
+}
+
+fn tools(lane: &LaneFacts) -> Vec<String> {
+    lane.toolchains
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect()
+}
+
+/// The prepared checkout of a gate job is its head itself, so it tests the head's tree:
+/// `HEAD` (read as `<commit> <tree>`) is `head`, `base` is its ancestor, the checkout
+/// is clean, its index is that tree and every submodule is present at its commit. `git`
+/// runs one Git command in the checkout; `None` when it could not run. The tree, or
+/// `None` when any of that cannot be shown.
+pub fn fast_forward_tree(
+    head: &str,
+    base: &str,
+    prepared_base: Option<&str>,
+    mut git: impl FnMut(&[&str]) -> Option<(bool, String)>,
+) -> Option<String> {
+    hgl_ai_proto::check_head(head).ok()?;
+    hgl_ai_proto::check_head(base).ok()?;
+    if prepared_base != Some(base) {
+        return None;
+    }
+    let (ok, ids) = git(&[
+        "--no-replace-objects",
+        "show",
+        "-s",
+        "--no-show-signature",
+        "--format=%H %T",
+        "HEAD",
+        "--",
+    ])?;
+    let mut fields = ids.trim_start_matches('\u{feff}').split_whitespace();
+    let (Some(sha), Some(tree), None) = (fields.next(), fields.next(), fields.next()) else {
+        return None;
+    };
+    if !ok || sha != head || hgl_ai_proto::check_head(tree).is_err() {
+        return None;
+    }
+    let (ancestor, _) = git(&[
+        "--no-replace-objects",
+        "merge-base",
+        "--is-ancestor",
+        base,
+        head,
+    ])?;
+    let (listed, status) = git(&[
+        "--no-replace-objects",
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+        "--ignore-submodules=none",
+    ])?;
+    let (written, index) = git(&["--no-replace-objects", "write-tree"])?;
+    // A clean superproject may have skipped a submodule (update=none), as the
+    // driver's input check knows: each must be present at its index commit.
+    let (initialised, modules) =
+        git(&["--no-replace-objects", "submodule", "status", "--recursive"])?;
+    let modules_present = initialised
+        && modules
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .all(|line| line.starts_with(' '));
+    (ancestor
+        && listed
+        && status.trim().is_empty()
+        && written
+        && index.trim() == tree
+        && modules_present)
+        .then(|| tree.to_owned())
+}
 
 impl Identity {
     /// `None`: the job is not admitted (a gate build, which BUILD-15 dedupes by its
     /// verdict key, a fresh nightly or release suite, a train base, or a movable branch).
+    /// A pull request head's author job takes the head's identity ([`Identity::gate`]).
     pub fn of(job: &BuildJob, recipe_rev: u64, plan: &[&str], lane: &LaneFacts) -> Option<Self> {
         // A measurement must own its execution even when an identical
         // ordinary build is running and could be stopped on the next push.
@@ -113,14 +264,13 @@ impl Identity {
         if job.is_full_suite() {
             return None;
         }
+        if pr_head_author(job) {
+            return pr_head(job, recipe_rev, plan, lane);
+        }
         // One lane only (hgl-ai#1662 slice 1): what makes a pass on one lane true of
         // another (architecture, SDKs, tools known only as present) is not verified, so
         // the label is part of every identity. Sharing across lanes is hgl-ai#1747.
-        let tools: Vec<String> = lane
-            .toolchains
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
+        let tools = tools(lane);
         let text = serde_json::json!({
             // Earlier records did not verify the prepared tree.
             "v": 2,
@@ -143,15 +293,28 @@ impl Identity {
             "tools": tools,
         })
         .to_string();
-        Some(Identity(text))
+        Some(Identity { text, head: false })
+    }
+
+    /// A gate job's identity (hgl-ai#2354): its head's, once [`fast_forward_tree`] has
+    /// shown that its prepared checkout is that head. `None` for any other gate job.
+    pub fn gate(job: &BuildJob, recipe_rev: u64, plan: &[&str], lane: &LaneFacts) -> Option<Self> {
+        shares_head(job)
+            .then(|| pr_head(job, recipe_rev, plan, lane))
+            .flatten()
     }
 
     pub fn key(&self) -> String {
-        admission_key(&self.0)
+        admission_key(&self.text)
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.text
+    }
+
+    /// A pull request head's identity (hgl-ai#2354).
+    pub fn is_head(&self) -> bool {
+        self.head
     }
 }
 
@@ -177,6 +340,18 @@ pub struct Me {
     pub budget: Duration,
     /// Only a job selected for execution may reserve or take over a record.
     pub has_slot: bool,
+    /// A gate job (hgl-ai#2354): only a pass that ran every step answers it.
+    pub gate: bool,
+    /// Its builder delivery: recorded when it leads, so only this delivery, unfenced by
+    /// a handoff, ends the record (hgl-ai#2354).
+    pub delivery: Option<u64>,
+    /// A gate BUILD-15 vetoed (hgl-ai#2354): a failure of its tree is recorded, so it
+    /// neither follows nor takes an answer. It leads, taking the record over by its
+    /// revision, so its own result replaces whatever evidence the record held.
+    pub fresh: bool,
+    /// The `running` bound a gate last confirmed publishing before admission: it leaves
+    /// before that lapses unless a later attachment confirms a new one (hgl-ai#2354).
+    pub bound: Option<DateTime<Utc>>,
     pub(crate) handover: Option<HandoverCheck>,
 }
 
@@ -200,10 +375,37 @@ pub trait Hub {
     async fn put_result(&mut self, key: &str, s: &Summary) -> Result<(), StoreError>;
     /// The builder `label` is on the hub and serving.
     async fn live(&mut self, label: &str) -> Result<bool, StoreError>;
-    /// The job now follows `leader`: keep that across its attempts ([`save_attached`])
-    /// and show it.
-    async fn following(&mut self, leader: &Admission);
+    /// No handoff has fenced build `leader`'s `delivery` on `label` (PC-11): the build
+    /// was never moved, or moved to this very delivery. With no delivery known, only a
+    /// build never moved.
+    async fn owns(
+        &mut self,
+        leader: &str,
+        label: &str,
+        delivery: Option<u64>,
+    ) -> Result<bool, StoreError>;
+    /// The job now follows `leader` (a new leader, or its record renewed): keep that
+    /// across its attempts ([`save_attached`]) and show it. A gate also publishes its
+    /// `running` bound; a failed publication is tried again at the next read.
+    async fn following(&mut self, leader: &Admission) -> Renewal;
     fn now(&self) -> DateTime<Utc>;
+}
+
+/// What a follower's attachment published (hgl-ai#2354).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renewal {
+    /// Nothing that expires (an author job).
+    Unbounded,
+    /// A gate's `running` verdict, valid until then: it must leave its leader before.
+    Until(DateTime<Utc>),
+    /// Not published: tried again at the next read.
+    Failed,
+}
+
+impl From<()> for Renewal {
+    fn from((): ()) -> Renewal {
+        Renewal::Unbounded
+    }
 }
 
 /// One reading of the record.
@@ -224,9 +426,52 @@ fn judged(s: &Summary) -> bool {
     matches!(s.status, BuildStatus::Pass | BuildStatus::Fail)
 }
 
+/// A gate's result (it merged onto a base).
+fn gate_result(s: &Summary) -> bool {
+    s.base.is_some() || s.base_sha.is_some()
+}
+
+/// Whether `s` is a pass of its exact head that answers any job of the head's identity
+/// whatever its path selection (hgl-ai#2354): the checkout was the head, every planned
+/// step ran in full and passed except those the trigger leaves out, and none chose its
+/// tests by path. A fail, a stop or a partial plan answers no other kind of job.
+pub fn answers_any_plan(s: &Summary) -> bool {
+    s.status == BuildStatus::Pass
+        && !s.narrowed()
+        && s.checkout_sha.is_some()
+        && s.checkout_sha == s.head
+        && s.total_steps
+            .is_some_and(|n| usize::try_from(n).is_ok_and(|n| n == s.steps.len()))
+        && s.steps.iter().all(|st| {
+            if st.trigger_skip.is_some() {
+                st.status == StepStatus::Skipped
+            } else {
+                st.status == StepStatus::Pass && st.changed_paths.is_none()
+            }
+        })
+}
+
+/// Whether a result shared under a pull request head's identity crosses kinds: either
+/// side is a gate (hgl-ai#2354). Other identities hold one kind of job (a `build run
+/// --base` is no gate), and BUILD-26 applies as it is.
+fn crosses(head: bool, s: &Summary, me: &Me) -> bool {
+    head && (me.gate || gate_result(s))
+}
+
+/// What `s`, the ended leader of the record, may answer `me` with: anything judged
+/// within one kind (BUILD-26), only [`answers_any_plan`] across kinds.
+fn shareable(s: &Summary, me: &Me, head: bool) -> bool {
+    if crosses(head, s, me) {
+        answers_any_plan(s)
+    } else {
+        judged(s)
+    }
+}
+
 fn decide(
     a: &Admission,
     me: &Me,
+    head: bool,
     policy: &Policy,
     now: DateTime<Utc>,
     attached: bool,
@@ -252,7 +497,7 @@ fn decide(
         {
             return Step::Lead;
         }
-        if judged(s) && attached {
+        if shareable(s, me, head) && attached {
             return Step::Answer(ReuseKind::Attached);
         }
         let ended = s.ended_at.as_deref().and_then(hgl_ai_proto::parse_stamp);
@@ -260,7 +505,7 @@ fn decide(
             (Some(w), Some(at)) => chrono::Duration::from_std(w).is_ok_and(|w| now < at + w),
             _ => false,
         };
-        return if s.status == BuildStatus::Pass && recent {
+        return if s.status == BuildStatus::Pass && shareable(s, me, head) && recent {
             Step::Answer(ReuseKind::Pass)
         } else {
             Step::Lead
@@ -298,7 +543,13 @@ pub(crate) async fn matching<H: Hub>(
     if a.identity != identity.as_str() || a.v != ADMISSION_VERSION {
         return Ok(Match::Miss(Some(a.leader)));
     }
-    Ok(match decide(&a, me, policy, hub.now(), false, false) {
+    let step = decide(&a, me, identity.is_head(), policy, hub.now(), false, false);
+    // Neither a fenced delivery's result nor a fenced delivery still running is a
+    // leader (PC-11).
+    if step != Step::Lead && !hub.owns(&a.leader, &a.label, a.delivery).await? {
+        return Ok(Match::Miss(Some(a.leader)));
+    }
+    Ok(match step {
         Step::Lead => Match::Miss(Some(a.leader)),
         Step::Follow => Match::Hit(a.leader, ReuseKind::Attached),
         Step::Answer(how) => Match::Hit(a.leader, how),
@@ -315,6 +566,7 @@ fn lead(identity: &Identity, me: &Me, now: DateTime<Utc>) -> Admission {
         admitted_at: hgl_ai_proto::utc_stamp(now),
         until: hgl_ai_proto::utc_stamp(until),
         ended: None,
+        delivery: me.delivery,
     }
 }
 
@@ -336,8 +588,15 @@ pub async fn admit<H: Hub>(
     // its builder was missing.
     let mut followed: Option<String> = attached;
     let mut handover = me.handover.as_ref();
-    let mut shown = false;
+    // The leader and bound of the record last shown with a confirmed publication, and
+    // the last bound a gate confirmed publishing.
+    let mut shown: Option<(String, String)> = None;
+    let mut bound: Option<DateTime<Utc>> = me.bound;
     let mut absent = 0;
+    // When a following gate must leave its waits on the hub. A vetoed gate follows
+    // nothing: its bound never cuts its takeover short, which would leave the record's
+    // pass answering beside its own judgement.
+    let leave = |bound: Option<DateTime<Utc>>| leave_by(bound).filter(|_| !me.fresh);
     loop {
         // Following a leader consumes the intake observation, including
         // when the attachment came from the queue or a previous attempt.
@@ -345,7 +604,11 @@ pub async fn admit<H: Hub>(
         if followed.is_some() {
             handover = None;
         }
-        let read = hub.read(&key).await?;
+        // A gate's waits on the hub end where its confirmed bound requires it to leave.
+        let Some(read) = before(hub.now(), leave(bound), hub.read(&key)).await else {
+            return Ok(lapsing(&key));
+        };
+        let read = read?;
         // The leader it attached to is no longer the record's (it ended and another job
         // leads now, or the record was swept). Its failure still answers the job. Its
         // pass never does: how many runs of the identity followed it, and whether one of
@@ -354,15 +617,28 @@ pub async fn admit<H: Hub>(
         if let Some(leader) = followed.clone()
             && read.as_ref().is_none_or(|(a, _)| a.leader != leader)
         {
-            if let Some(s) = hub.result(&result_key(&key, &leader)).await?
+            // Between author jobs only: a gate's failure, or a failure a gate would
+            // take, may lie outside the other's plan (hgl-ai#2354).
+            let Some(result) = before(
+                hub.now(),
+                leave(bound),
+                hub.result(&result_key(&key, &leader)),
+            )
+            .await
+            else {
+                return Ok(lapsing(&key));
+            };
+            if let Some(s) = result?
                 && s.status == BuildStatus::Fail
+                && !crosses(identity.is_head(), &s, me)
+                && hub.owns(&leader, &s.host, None).await?
             {
                 return Ok(Some(Outcome::Answer(Box::new(s), ReuseKind::Attached)));
             }
             followed = None;
         }
         let now = hub.now();
-        let (step, revision) = match &read {
+        let (mut step, revision) = match &read {
             None => (Step::Lead, 0),
             Some((a, _)) if a.identity != identity.as_str() || a.v != ADMISSION_VERSION => {
                 tracing::warn!("admission record {key} holds another identity; not recorded");
@@ -378,11 +654,34 @@ pub async fn admit<H: Hub>(
                 // and ended between queue polls on the read fencing the CAS.
                 let late = handover.is_some_and(|h| h.newer(&a.leader));
                 (
-                    decide(a, me, policy, now, following || late, gone),
+                    decide(
+                        a,
+                        me,
+                        identity.is_head(),
+                        policy,
+                        now,
+                        following || late,
+                        gone,
+                    ),
                     *revision,
                 )
             }
         };
+        // A delivery a handoff fenced leads nothing (PC-11): its result is no evidence,
+        // and while it still runs nobody follows it. The record is taken over by its
+        // revision.
+        if let (Step::Answer(_) | Step::Follow, Some((a, _))) = (&step, &read)
+            && !hub.owns(&a.leader, &a.label, a.delivery).await?
+        {
+            tracing::warn!(
+                "admission record {key}: leader {} was moved; taken over",
+                a.leader
+            );
+            step = Step::Lead;
+        }
+        if me.fresh {
+            step = Step::Lead;
+        }
         match step {
             Step::Lead if !me.has_slot => return Ok(None),
             Step::Lead => {
@@ -391,6 +690,12 @@ pub async fn admit<H: Hub>(
                 }
                 conflicts += 1;
                 if conflicts >= CONFLICTS {
+                    // A vetoed gate that could not take the record over is retried: run
+                    // unrecorded, it would leave the record's pass answering.
+                    if me.fresh {
+                        tracing::warn!("admission record {key} kept changing; retrying");
+                        return Ok(None);
+                    }
                     tracing::warn!("admission record {key} kept changing; not recorded");
                     return Ok(Some(Outcome::Run(None)));
                 }
@@ -402,20 +707,46 @@ pub async fn admit<H: Hub>(
             }
             Step::Follow => {
                 let (a, _) = read.as_ref().expect("a leader to follow");
-                if followed.as_deref() != Some(a.leader.as_str()) || !shown {
-                    followed = Some(a.leader.clone());
-                    shown = true;
-                    hub.following(a).await;
+                followed = Some(a.leader.clone());
+                // A new leader, or the same one renewed (a redelivery re-leads its
+                // record): show and publish again until that is confirmed.
+                let current = (a.leader.clone(), a.until.clone());
+                if shown.as_ref() != Some(&current) {
+                    // A renewal that does not return in time carries the gate no further.
+                    let Some(renewal) = before(hub.now(), leave(bound), hub.following(a)).await
+                    else {
+                        return Ok(lapsing(&key));
+                    };
+                    match renewal {
+                        Renewal::Failed => {}
+                        Renewal::Unbounded => shown = Some(current),
+                        Renewal::Until(b) => {
+                            shown = Some(current);
+                            bound = Some(b);
+                        }
+                    }
                 }
-                absent = if hub.live(&a.label).await.unwrap_or(true) {
-                    0
-                } else {
-                    absent + 1
-                };
+                // A gate leaves before the bound it last confirmed could lapse unseen:
+                // the next read comes a poll later (hgl-ai#2354). It then runs itself.
+                // Read the time anew: the renewal may have waited.
+                if leave(bound).is_some_and(|by| hub.now() >= by) {
+                    return Ok(lapsing(&key));
+                }
+                // A stopped job starts no further hub read (hgl-ai#1699).
                 if cancelled() {
                     return Ok(None);
                 }
-                tokio::time::sleep(FOLLOW_POLL).await;
+                let Some(live) = before(hub.now(), leave(bound), hub.live(&a.label)).await else {
+                    return Ok(lapsing(&key));
+                };
+                absent = if live.unwrap_or(true) { 0 } else { absent + 1 };
+                if cancelled() {
+                    return Ok(None);
+                }
+                let polled = before(hub.now(), leave(bound), tokio::time::sleep(FOLLOW_POLL));
+                if polled.await.is_none() {
+                    return Ok(lapsing(&key));
+                }
                 if cancelled() {
                     return Ok(None);
                 }
@@ -424,14 +755,56 @@ pub async fn admit<H: Hub>(
     }
 }
 
+/// When a gate whose `running` verdict holds `bound` must have left its admission
+/// (hgl-ai#2354): two polls before, time to run and publish a new bound.
+fn leave_by(bound: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    bound.map(|b| b - chrono::Duration::from_std(FOLLOW_POLL * 2).unwrap_or_default())
+}
+
+/// `fut`, unless the hub's clock (`now` as it starts) reaches `by` first: no hub read,
+/// renewal or poll carries a following gate past the bound its verdict holds
+/// (hgl-ai#2354). `None`: it must leave.
+async fn before<T>(
+    now: DateTime<Utc>,
+    by: Option<DateTime<Utc>>,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let Some(by) = by else {
+        return Some(fut.await);
+    };
+    let left = (by - now).to_std().ok().filter(|d| !d.is_zero())?;
+    tokio::time::timeout(left, fut).await.ok()
+}
+
+/// A gate leaving its admission before its `running` bound lapses: it runs itself.
+fn lapsing(key: &str) -> Option<Outcome> {
+    tracing::warn!("admission record {key}: its running bound would lapse; leaving");
+    Some(Outcome::Run(None))
+}
+
 /// Record the leader's final summary in the record it leads (`key`). Nothing when
 /// another job has taken the record over. `Err`: try again.
 pub async fn conclude<H: Hub>(hub: &mut H, key: &str, s: &Summary) -> Result<(), StoreError> {
+    conclude_as(hub, key, s, None).await
+}
+
+/// [`conclude`] by builder delivery `delivery`: only the delivery the record names,
+/// while no handoff has fenced it (PC-11). A fenced writer's result ends nothing.
+pub async fn conclude_as<H: Hub>(
+    hub: &mut H,
+    key: &str,
+    s: &Summary,
+    delivery: Option<u64>,
+) -> Result<(), StoreError> {
     for _ in 0..CONFLICTS {
         let Some((mut a, revision)) = hub.read(key).await? else {
             return Ok(());
         };
-        if a.leader != s.id || a.ended.is_some() {
+        if a.leader != s.id || a.ended.is_some() || a.delivery != delivery {
+            return Ok(());
+        }
+        if !hub.owns(&a.leader, &a.label, delivery).await? {
+            tracing::warn!("admission record {key}: {} was moved; not concluded", s.id);
             return Ok(());
         }
         let bounded = crate::summary::bounded(s);
@@ -447,6 +820,37 @@ pub async fn conclude<H: Hub>(hub: &mut H, key: &str, s: &Summary) -> Result<(),
     )))
 }
 
+/// The bound a gate attached at `now` publishes on its `running` verdict: the
+/// execution `budget` the leader's record also holds, and [`ATTACHED_MARGIN`].
+pub fn attached_until(budget: Duration, now: DateTime<Utc>) -> DateTime<Utc> {
+    now + chrono::Duration::from_std(budget + ATTACHED_MARGIN).unwrap_or(chrono::Duration::days(1))
+}
+
+/// Release the record `key` that this execution led once it can no longer stand for it
+/// (a gate's retry checkout that is not its head, hgl-ai#2354): the binding in `dir` is
+/// cleared and the record ends with `ended`, unjudged, so its followers run. `true`
+/// when either happened, so this execution's later result ends no record with a
+/// judgement; `false` when neither did, and the execution must not judge.
+pub async fn release_lead<H: Hub>(
+    hub: &mut H,
+    dir: &Path,
+    key: &str,
+    ended: &Summary,
+    delivery: Option<u64>,
+) -> bool {
+    debug_assert!(!judged(ended));
+    let cleared = begin_attempt(dir)
+        .inspect_err(|e| tracing::warn!("{}: clearing its admission: {e}", ended.id))
+        .is_ok();
+    // `Ok` also when the record is not this delivery's any more: publication could not
+    // end it either.
+    let concluded = conclude_as(hub, key, ended, delivery)
+        .await
+        .inspect_err(|e| tracing::warn!("{}: ending admission {key}: {e}", ended.id))
+        .is_ok();
+    cleared || concluded
+}
+
 /// `own` (the claimed job's running summary) answered with `leader`'s result.
 pub fn answer(mut own: Summary, leader: &Summary, how: ReuseKind, now: DateTime<Utc>) -> Summary {
     own.status = leader.status;
@@ -456,7 +860,11 @@ pub fn answer(mut own: Summary, leader: &Summary, how: ReuseKind, now: DateTime<
     own.checkout_sha = leader.checkout_sha.clone();
     own.tree = leader.tree.clone();
     own.source_head = leader.source_head.clone();
-    own.base_sha = leader.base_sha.clone();
+    // The base this job asked for is its own: a gate's merge base never describes an
+    // author job with none (`reused.from` names the gate).
+    if own.base == leader.base {
+        own.base_sha = leader.base_sha.clone();
+    }
     own.slot = leader.slot;
     own.log_dir = leader.log_dir.clone();
     own.steps = leader.steps.clone();
@@ -476,6 +884,32 @@ pub fn answer(mut own: Summary, leader: &Summary, how: ReuseKind, now: DateTime<
         .unwrap_or(0);
     own.ended_at = Some(hgl_ai_proto::utc_stamp(now));
     own
+}
+
+/// A gate job answered from its head's leader (hgl-ai#2354): `own` (its running summary)
+/// takes the leader's steps and result, and keeps the merge it prepared itself: `base_sha`
+/// and the `tree` [`fast_forward_tree`] proved. `None` unless the leader's pass ran every
+/// step of that same head and tree: the gate then runs.
+pub fn gate_answer(
+    own: Summary,
+    leader: &Summary,
+    how: ReuseKind,
+    now: DateTime<Utc>,
+    base_sha: Option<String>,
+    tree: &str,
+) -> Option<Summary> {
+    if !answers_any_plan(leader)
+        || leader.head != own.head
+        || leader.tree.as_deref() != Some(tree)
+        || base_sha.is_none()
+        || base_sha != own.base
+    {
+        return None;
+    }
+    let mut s = answer(own, leader, how, now);
+    s.base_sha = base_sha;
+    s.tree = Some(tree.to_owned());
+    Some(s)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -552,7 +986,8 @@ pub struct BusHub<'a, F> {
 impl<F, Fut> Hub for BusHub<'_, F>
 where
     F: FnMut(Admission) -> Fut,
-    Fut: std::future::Future<Output = ()>,
+    Fut: std::future::Future,
+    Fut::Output: Into<Renewal>,
 {
     async fn read(&mut self, key: &str) -> Result<Option<(Admission, u64)>, StoreError> {
         let Some(e) = self.bus.build_get(key).await? else {
@@ -593,6 +1028,17 @@ where
         Ok(())
     }
 
+    async fn owns(
+        &mut self,
+        leader: &str,
+        label: &str,
+        delivery: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        Ok(crate::request::movement(self.bus, leader)
+            .await?
+            .is_none_or(|m| delivery.is_some_and(|seq| m.owns_generation(label, seq))))
+    }
+
     async fn live(&mut self, label: &str) -> Result<bool, StoreError> {
         Ok(self
             .bus
@@ -602,8 +1048,8 @@ where
             .any(|b| b.label == label && b.power.awake() && b.state != "retired"))
     }
 
-    async fn following(&mut self, leader: &Admission) {
-        (self.show)(leader.clone()).await;
+    async fn following(&mut self, leader: &Admission) -> Renewal {
+        (self.show)(leader.clone()).await.into()
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -648,5 +1094,7 @@ fn expired(value: &[u8], created: i64, cutoff: i64, now_secs: i64) -> bool {
         _ => true,
     }
 }
+#[cfg(test)]
+mod head_tests;
 #[cfg(test)]
 pub(crate) mod tests;

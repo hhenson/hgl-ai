@@ -127,8 +127,10 @@ fn require_release(rows: &[Row]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn run() -> Result<u8> {
-    let steps = steps()?;
+/// Read every audited step without building a test: the closed list, the
+/// recognised `cargo test` commands, their guards and options, and the path
+/// contract of the workspace step. `run` and the gate's unit test share it.
+fn read_steps(steps: &[Step]) -> Result<Vec<(&Step, &str)>> {
     let mut commands = vec![];
     for step in steps.iter().filter(|s| s.name != "web") {
         if step.name == "test" {
@@ -139,6 +141,12 @@ pub(crate) fn run() -> Result<u8> {
             commands.push((step, line));
         }
     }
+    Ok(commands)
+}
+
+pub(crate) fn run() -> Result<u8> {
+    let steps = steps()?;
+    let commands = read_steps(&steps)?;
     let dirs = crate::select::package_dirs(Path::new("."))?;
     let default = census(false, false)?;
     let ignored = census(false, true)?;
@@ -248,5 +256,125 @@ mod tests {
         check_filters("build-signal-integration", "macos", &args, &expected).unwrap();
         assert!(check_filters("other", "macos", &args, &expected).is_err());
         assert!(check_filters("build-signal-integration", "linux", &args, &expected).is_err());
+    }
+
+    #[test]
+    fn only_the_macos_install_fixtures_can_omit_linux_only_cases() {
+        let mut c = template("process-fixtures-integration");
+        c.package = "hgl-ai-install".into();
+        c.name = "sys::tests::exec_runs".into();
+        let expected = Cases::from([(c, "listed".into())]);
+        for linux_only in [
+            "host::deploy::tests::git_refuses_a_redirect",
+            "service::standby::only_the_configured_uid",
+        ] {
+            let args = [
+                "-p",
+                "hgl-ai-install",
+                "--lib",
+                "--",
+                "sys::tests::exec_",
+                linux_only,
+            ];
+            check_filters("process-fixtures-integration", "macos", &args, &expected).unwrap();
+            assert!(
+                check_filters("process-fixtures-integration", "linux", &args, &expected).is_err()
+            );
+            assert!(check_filters("other", "macos", &args, &expected).is_err());
+            let other = [
+                "-p",
+                "hgl-ai",
+                "--lib",
+                "--",
+                "sys::tests::exec_",
+                linux_only,
+            ];
+            assert!(
+                check_filters("process-fixtures-integration", "macos", &other, &expected).is_err()
+            );
+        }
+        let args = ["-p", "hgl-ai-install", "--lib", "--", "sys::tests::stale"];
+        assert!(check_filters("process-fixtures-integration", "macos", &args, &expected).is_err());
+    }
+
+    const RUNNER: &str = "cargo run --locked -p hgl-ai-ci -- test-workspace --message-format=json --verify-test-list";
+
+    // A recipe with the two required steps and one more, whose script is `run`.
+    fn recipe_with(name: &str, run: &str, extra: &str) -> String {
+        format!(
+            "[[step]]\nname = \"test\"\nrun = \"{RUNNER}\"\nplatforms = [\"linux\"]\n\n\
+             [[step]]\nname = \"web\"\nrun = \"true\"\nplatforms = [\"linux\"]\n\n\
+             [[step]]\nname = \"{name}\"\nrun = '''\n{run}\n'''\nplatforms = [\"linux\"]\n{extra}"
+        )
+    }
+
+    fn read(name: &str, run: &str, extra: &str) -> Result<usize> {
+        let steps = audited(&recipe_with(name, run, extra), "linux")?;
+        read_steps(&steps).map(|commands| commands.len())
+    }
+
+    const SUPPORTED: &str =
+        "cargo test --locked -p demo --features integration-tests --lib -- works";
+
+    #[test]
+    fn a_step_outside_the_list_needs_a_recognised_test_command() {
+        assert_eq!(read("demo-integration", SUPPORTED, "").unwrap(), 1);
+        let misses = [
+            // A line continuation and a literal tab are not read as `cargo test`.
+            "cargo \\\ntest --locked -p demo --features integration-tests --lib",
+            "cargo --locked test -p demo --features integration-tests --lib",
+            "echo no cargo here",
+            "cargo build --locked",
+            "true || cargo test -p demo --features integration-tests --lib",
+            "# cargo test -p demo --features integration-tests --lib",
+            "cargo clippy --locked && cargo test -p demo --features integration-tests --lib &&\nfoo",
+        ];
+        for run in misses {
+            assert!(read("demo-integration", run, "").is_err(), "{run}");
+        }
+    }
+
+    #[test]
+    fn a_new_step_that_is_not_a_test_step_fails_until_its_name_is_listed() {
+        assert!(read("lint-docs", "echo ok", "").is_err());
+        for listed in NOT_TEST_STEPS {
+            assert_eq!(read(listed, "echo ok", "").unwrap(), 0, "{listed}");
+        }
+    }
+
+    #[test]
+    fn an_unsupported_guard_or_option_fails_the_read() {
+        let guarded = format!("if [ -f x ]; then\n  {SUPPORTED}\nfi");
+        assert!(read("demo-integration", &guarded, "").is_err());
+        let option = SUPPORTED.replace("--lib", "--nocapture-all");
+        assert!(read("demo-integration", &option, "").is_err());
+        let unselected = "cargo test --locked --lib -- works";
+        assert!(read("demo-integration", unselected, "").is_err());
+    }
+
+    #[test]
+    fn a_restricted_workspace_step_fails_the_read() {
+        let steps = audited(
+            &recipe_with("demo-integration", SUPPORTED, "").replace(
+                "name = \"test\"\n",
+                "name = \"test\"\npaths = [\"docs/**\"]\n",
+            ),
+            "linux",
+        )
+        .unwrap();
+        assert!(read_steps(&steps).is_err());
+    }
+
+    // The gate runs this on every pull request, on Linux and macOS, with no
+    // Cargo test build: a step the nightly audit could not read fails here.
+    #[test]
+    fn the_recipe_reads_without_a_test_build() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl-ai.toml");
+        let recipe = fs::read_to_string(path).unwrap();
+        for platform in ["linux", "macos"] {
+            let steps = audited(&recipe, platform).unwrap();
+            let commands = read_steps(&steps).unwrap();
+            assert!(!commands.is_empty(), "{platform}");
+        }
     }
 }

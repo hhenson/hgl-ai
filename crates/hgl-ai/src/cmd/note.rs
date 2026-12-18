@@ -89,10 +89,11 @@ struct SendArgs {
     /// a `sendback` moves the task up to (ROLE-15).
     #[arg(long, value_name = "CLASS")]
     class: Option<TaskClass>,
-    /// Assign above the repository cap and record the reason in decisions.log.
+    /// Record a repository exception in decisions.log for a landing fix only.
+    /// Use 'landing general | current fault | concrete fix' or 'landing #N | current blocker | concrete fix'.
     #[arg(long, value_name = "REASON")]
     over_cap: Option<String>,
-    /// Assign over the seat's task limit and record why in decisions.log.
+    /// Record a seat exception for a landing fix. Same reason format as --over-cap.
     #[arg(long, value_name = "REASON")]
     second_task: Option<String>,
     /// Markdown body.
@@ -537,7 +538,14 @@ async fn send_assignment(
 ) -> anyhow::Result<hgl_ai_bus::SendReceipt> {
     let settings = hgl_ai_gh::Settings::from_config(cfg)?;
     let dispatch = hgl_ai_gh::cap::Dispatch::new(&settings, bus, launch);
-    match Box::pin(dispatch.send(note, over_cap, second_task, bus.send(note))).await? {
+    match Box::pin(
+        dispatch.send(note, over_cap, second_task, async |position| {
+            bus.send_with_id_after(note, &note.msg_id(), &position)
+                .await
+        }),
+    )
+    .await?
+    {
         hgl_ai_gh::cap::Admission::Sent(receipt) => Ok(receipt),
         hgl_ai_gh::cap::Admission::Refused(why) => Err(NotReady(why).into()),
     }

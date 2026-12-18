@@ -446,10 +446,15 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                 };
                 let pid = std::process::id();
                 let path = cfg.data_dir()?.join(format!("builder-steps-{slot}"));
+                let staged = path.with_extension("new");
+                // Readers see the whole previous or next mode, never a partial write.
                 local.report_step_mode(move |mode| {
                     if let Err(e) = hgl_ai_cap::procs::Process::open(pid)
                         .and_then(|p| p.start_token())
-                        .and_then(|token| std::fs::write(&path, format!("{pid} {token} {mode}\n")))
+                        .and_then(|token| {
+                            std::fs::write(&staged, format!("{pid} {token} {mode}\n"))
+                        })
+                        .and_then(|()| std::fs::rename(&staged, &path))
                     {
                         tracing::warn!("cannot report serving step mode: {e}");
                     }
@@ -670,8 +675,14 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                             .join("; ")
                     )
                 };
+                // Serial or parallel steps, and why, without root (hgl-ai#2364).
+                let steps = b
+                    .step_mode
+                    .as_deref()
+                    .map(|m| format!("; steps: {m}"))
+                    .unwrap_or_default();
                 println!(
-                    "{} {} {}{via} {}{power} {health} busy {}/{}{waiting}{free}{queue}{handover}{restart}{boot}; hgl-ai {}{}{missing}",
+                    "{} {} {}{via} {}{power} {health} busy {}/{}{waiting}{free}{queue}{handover}{restart}{boot}{steps}; hgl-ai {}{}{missing}",
                     b.label,
                     b.platform,
                     b.executor,

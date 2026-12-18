@@ -204,11 +204,18 @@ impl<B: BusApi> RoleService<B> for Service {
         self.salvage(host, seat, record).boxed()
     }
 
+    fn reserves_work_slot(&self, seat: &SeatConfig) -> bool {
+        seat.role == Role::Implementor
+    }
+
     fn plan(&self, seat: &SeatConfig, note: &Note) -> Plan {
         Service::plan(self, seat, note)
     }
 
-    fn choose_create(&self, creates: Vec<(u64, Option<Create>)>) -> Option<(u64, Create)> {
+    fn choose_create(
+        &self,
+        creates: Vec<(hgl_ai_bus::DeliveryStamp, Option<Create>)>,
+    ) -> Option<(hgl_ai_bus::DeliveryStamp, Create)> {
         turn::choose_create(creates)
     }
 
@@ -238,9 +245,9 @@ impl<B: BusApi> RoleService<B> for Service {
         host: &'a Bridge<B>,
         seat: &'a Seat,
         task: &'a TaskKey,
-        seq: u64,
+        delivery: hgl_ai_bus::DeliveryStamp,
     ) -> BoxFuture<'a, hgl_ai_bridge::Result<()>> {
-        self.finish_assign(host, seat, task, seq).boxed()
+        self.finish_assign(host, seat, task, delivery).boxed()
     }
 
     fn role9_block<'a>(

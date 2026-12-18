@@ -3910,6 +3910,7 @@ mod tests {
             outgoing: None,
             waiting: None,
             takeover_pending: false,
+            step_mode: None,
             remote_boot: None,
             restart_window: None,
         }

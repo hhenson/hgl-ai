@@ -416,6 +416,7 @@ pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
         outgoing: None,
         waiting: None,
         takeover_pending: false,
+        step_mode: None,
         remote_boot: None,
         restart_window: None,
     };
@@ -7510,9 +7511,13 @@ async fn stacked_car_failing_reset_records_classified_error_alerts_and_recovers_
         families: vec![hgl_ai_proto::Family::Kimi],
         class: None,
         class_seq: None,
+        class_stream: None,
+        created_stream: None,
         seq: Some(1),
+        notes_stream: None,
         handoff_seq: None,
         assign_seq: None,
+        assign_done_stream: None,
         assign_done_seq: None,
         sequence_start: None,
     })

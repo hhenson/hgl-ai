@@ -25,6 +25,16 @@ struct World {
     fail_reads: u32,
     writes: u32,
     lose_result_reply: bool,
+    /// Handoffs: a moved build's new owner label and the last delivery it fenced.
+    moved: BTreeMap<String, (String, u64)>,
+    /// What the next attachments publish; then [`Renewal::Unbounded`].
+    renewals: std::collections::VecDeque<Renewal>,
+    /// How much virtual time each attachment's publication takes.
+    renewal_takes: Duration,
+    /// Liveness reads never answer (a partitioned hub).
+    stall_live: bool,
+    /// Record writes that find the record changed by another writer first.
+    conflicts: u32,
 }
 
 #[derive(Clone)]
@@ -33,6 +43,8 @@ pub(crate) struct Fake {
     start: DateTime<Utc>,
     t0: tokio::time::Instant,
     followed: Rc<RefCell<Vec<String>>>,
+    /// Signalled when a job starts to follow a leader: a test waits on that event.
+    attached: Rc<tokio::sync::Notify>,
 }
 
 impl Fake {
@@ -48,7 +60,64 @@ impl Fake {
                 .with_timezone(&Utc),
             t0: tokio::time::Instant::now(),
             followed: Rc::default(),
+            attached: Rc::default(),
         }
+    }
+
+    /// Wait until a job follows a leader (one signal per follow).
+    pub(crate) async fn a_job_follows(&self) {
+        self.attached.notified().await;
+    }
+
+    /// How many times jobs started to follow a leader.
+    pub(crate) fn follows(&self) -> usize {
+        self.followed.borrow().len()
+    }
+
+    /// A handoff moves build `id` to `to`, fencing its deliveries through `through`.
+    pub(crate) fn move_build(&self, id: &str, to: &str, through: u64) {
+        self.world
+            .borrow_mut()
+            .moved
+            .insert(id.to_string(), (to.to_string(), through));
+    }
+
+    /// The next attachments publish these, in order (a gate's `running` bound).
+    pub(crate) fn renew(&self, renewals: impl IntoIterator<Item = Renewal>) {
+        self.world.borrow_mut().renewals.extend(renewals);
+    }
+
+    /// Each attachment's publication takes `d` of virtual time.
+    pub(crate) fn renewals_take(&self, d: Duration) {
+        self.world.borrow_mut().renewal_takes = d;
+    }
+
+    /// The next `n` record writes find the record just changed by another writer.
+    pub(crate) fn conflict_next_writes(&self, n: u32) {
+        self.world.borrow_mut().conflicts = n;
+    }
+
+    /// Liveness reads never answer from now on.
+    pub(crate) fn stall_live(&self) {
+        self.world.borrow_mut().stall_live = true;
+    }
+
+    /// The leaders attached to, in order.
+    pub(crate) fn attachments(&self) -> Vec<String> {
+        self.followed.borrow().clone()
+    }
+
+    /// Replace record `key` as another writer would.
+    pub(crate) fn put_record(&self, key: &str, a: Admission) {
+        let mut w = self.world.borrow_mut();
+        w.writes += 1;
+        let next = u64::from(w.writes) + 100;
+        w.records.insert(key.to_string(), (a, next));
+    }
+
+    /// The next `n` record reads fail, as a hub that does not answer.
+    pub(crate) fn fail_next_reads(&self, n: u32) {
+        self.world.borrow_mut().fail_reads = n;
     }
 
     pub(crate) fn record(&self, key: &str) -> Option<Admission> {
@@ -68,6 +137,15 @@ impl Hub for Fake {
 
     async fn write(&mut self, key: &str, a: &Admission, revision: u64) -> Result<bool, StoreError> {
         let mut w = self.world.borrow_mut();
+        if w.conflicts > 0
+            && let Some((a, _)) = w.records.get(key).cloned()
+        {
+            w.conflicts -= 1;
+            w.writes += 1;
+            let next = u64::from(w.writes) + 100;
+            w.records.insert(key.to_string(), (a, next));
+            return Ok(false);
+        }
         let current = w.records.get(key).map_or(0, |(_, r)| *r);
         if current != revision {
             return Ok(false);
@@ -98,11 +176,36 @@ impl Hub for Fake {
     }
 
     async fn live(&mut self, label: &str) -> Result<bool, StoreError> {
+        if self.world.borrow().stall_live {
+            std::future::pending::<()>().await;
+        }
         Ok(self.world.borrow().live.contains(label))
     }
 
-    async fn following(&mut self, leader: &Admission) {
+    async fn owns(
+        &mut self,
+        leader: &str,
+        label: &str,
+        delivery: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        Ok(match self.world.borrow().moved.get(leader) {
+            None => true,
+            Some((to, through)) => delivery.is_some_and(|seq| *through < seq && to == label),
+        })
+    }
+
+    async fn following(&mut self, leader: &Admission) -> Renewal {
         self.followed.borrow_mut().push(leader.leader.clone());
+        self.attached.notify_one();
+        let (next, takes) = {
+            let mut w = self.world.borrow_mut();
+            (w.renewals.pop_front(), w.renewal_takes)
+        };
+        // Virtual time passes a second at a time, so a deadline can end the wait.
+        for _ in 0..takes.as_secs() {
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        next.unwrap_or(Renewal::Unbounded)
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -157,6 +260,10 @@ fn me(id: &str, label: &str) -> Me {
     Me {
         handover: None,
         has_slot: true,
+        gate: false,
+        delivery: None,
+        fresh: false,
+        bound: None,
         id: id.into(),
         label: label.into(),
         budget: Duration::from_secs(3600),
@@ -1018,9 +1125,17 @@ impl Hub for Saving<'_> {
     async fn live(&mut self, label: &str) -> Result<bool, StoreError> {
         self.hub.live(label).await
     }
-    async fn following(&mut self, leader: &Admission) {
+    async fn owns(
+        &mut self,
+        leader: &str,
+        label: &str,
+        delivery: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        self.hub.owns(leader, label, delivery).await
+    }
+    async fn following(&mut self, leader: &Admission) -> Renewal {
         save_attached(self.dir, &self.key, &leader.leader).unwrap();
-        self.hub.following(leader).await;
+        self.hub.following(leader).await
     }
     fn now(&self) -> DateTime<Utc> {
         self.hub.now()
