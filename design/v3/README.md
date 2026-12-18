@@ -75,7 +75,7 @@ From hgl-ai#2356, 2026-12-18.
 | `design/` | v3 | Why |
 | --- | --- | --- |
 | One program: one `hgl-ai` binary is every service and command. | One artifact for each unit, behind the one command `hgl-ai`. | One binary is one unit of build, test and deploy. That is the loop the owner asked to shorten. |
-| The forge merges. The lander runs a train and builds ahead. | The lander merges with git, one change at a time. No train. The forge still enforces who may push `main`; it no longer checks the statuses at the merge. | One owner of `main`. The order approved on hgl-ai#2356 has this as step 8, and its forge-merge slices (hgl-ai#1045, hgl-ai#1047) are closed. A unit's gate is short and a landing in one unit leaves another unit's verdict standing, which is what the train was for. |
+| The forge merges. The lander runs a train and builds ahead. | The lander merges with git, one change at a time. No train. The forge still enforces who may push `main`; it no longer checks the statuses at the merge. | One owner of `main`. The order approved on hgl-ai#2356 has this as step 8, and its forge-merge slices (hgl-ai#1045, hgl-ai#1047) are closed. A unit's gate is short. When a landing in another unit moves `main`, a waiting change needs a new verdict on the new `main`, and the builder states it from the work it has. That is what the train was for. |
 | The changed paths choose a recipe's steps. One recipe for each repository. | The changed unit chooses. One short recipe for each unit of hgl-ai. | Path lists miss tests and select most steps anyway (page 1). |
 | The operator lands what the rules have cleared and deploys at the owner's word. | The coordinator asks the lander; deploy rolls. The operator relays the owner's words, and asks for a landing at the owner's word through the same gate. | The owner's priority of 2026-12-18: the operator only interacts. |
 | On a spent allowance the controller moves the work. | The bridge and the coordinator move it by the account order in the rules document. | No model turn for a rule. The owner approved cutting hgl-ai#1028 on 2026-12-18. |
@@ -100,7 +100,7 @@ record is on hgl-ai#2362.
 | --- | --- | --- | --- |
 | 1 | Repositories | One repository, hgl-ai. Each unit is a directory. `checks` enforces the boundary. | A fix to the bridge is a change under `units/bridge/`. |
 | 2 | One change, one unit | Strict. A contract change and its provider are two changes. | A new optional field is one change. The unit that fills it is another. |
-| 3 | Platforms | A unit is gated only on the platforms it runs on. Each unit's platforms are rows of the root-owned landing settings, so a change cannot lower its own gate. | The coordinator runs only on the Linux hub host. Its gate has no macOS build. |
+| 3 | Platforms | A unit is gated only on the platforms it runs on. A platform is left out of a unit's gate only where the root-owned landing settings and the record in the unit's recipe both say so, so a change cannot lower its own gate. | The coordinator runs only on the Linux hub host. Its gate has no macOS build. |
 | 4 | Where the whole is proven | At a rehearsal before each roll, and every night. | A builder change passes its own gate and breaks the lander's reading of a verdict. The rehearsal stops it before it is deployed, not before it lands. The fix adds the missing contract example. |
 | 5 | Language | Rust, with no trial of another language. See [page 6](6-language.md). | A unit cut out of today's code stays Rust. A new unit is written in Rust. |
 

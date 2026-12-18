@@ -10,7 +10,7 @@ contracts/<unit>/<name>.v1.examples/ok/    messages every reader must accept
 contracts/<unit>/<name>.v1.examples/bad/   messages every reader must refuse
 kit/                                       the kit
 units/<unit>/unit.toml                     what the unit is
-units/<unit>/recipe.toml                   how it is built and tested
+units/<unit>/recipe.toml                   how it is built and tested; any platform left out
 units/<unit>/...                           its manifest, lock file, source and tests
 ```
 
@@ -23,7 +23,7 @@ job       = "Delivers each note to its seat by starting a turn."
 platforms = ["linux", "macos", "windows"]
 provides  = ["bridge.seat.v1", "bridge.turn.v1", "bridge.account.v1", "bridge.run.v1"]
 consumes  = ["roles.turn-request.v1", "roles.turn-result.v1", "rules.document.v1",
-             "usage.account.v1", "builder.verdict.v1", "scheduler.tick.v1"]
+             "usage.account.v1", "scheduler.tick.v1"]
 commands  = ["bridge"]
 ```
 
@@ -61,10 +61,21 @@ The gate runs on the platforms that the root-owned landing settings ask for the 
 no row for a unit, that is every platform the repository is gated on. The `platforms` line
 of `unit.toml` says where the unit may be installed. It does not choose the gate, so a pull
 request cannot lower its own gate. The owner decided on 2026-12-18 that a unit is gated
-only on the platforms it runs on. So a unit that runs only on the hub host is gated on
-Linux only, from the time its row is set, with who decided, when and why, as requirement 7
-asks. Setting a row is an owner step with sudo, like every landing setting (hgl-ai#2356).
-Deploy installs a version on a host only where its gate passed on that host's platform.
+only on the platforms it runs on.
+
+Leaving a platform out takes two things, as requirement 7 asks:
+
+1. **The record, in the repository.** The unit's `recipe.toml` names each platform it
+   leaves out, with who decided, when and why. It lands as a change to that unit.
+2. **The row, in the root-owned landing settings.** The owner sets it, with sudo, like
+   every landing setting (hgl-ai#2356). It is the authority.
+
+A platform is left out of a unit's gate only where both say so. Where they disagree the
+gate asks for the platform, and the lander's status names the difference. So a change that
+adds a record lowers nothing by itself, and a change that removes one raises its own gate.
+A unit that runs only on the hub host is gated on Linux only once its record has landed
+and its row is set. Deploy installs a version on a host only where its gate passed on that
+host's platform.
 
 `checks` runs first, in seconds, before any compile:
 
@@ -72,7 +83,9 @@ Deploy installs a version on a host only where its gate passed on that host's pl
 - a contract change inside a major version only adds, and adds an example for what it
   adds; a new major version is new files beside the old; a major version's files are
   removed only when no `unit.toml` names it;
-- the unit's `consumes` and `provides` name contracts that exist.
+- the unit's `consumes` and `provides` name contracts that exist;
+- each platform that the unit's `unit.toml` names is built by its recipe or recorded there
+  as left out. Nothing is left out by omission.
 
 ## The change unit
 
@@ -155,5 +168,6 @@ To be measured on the first units; none of this is measured yet.
   inside it (page 1).
 - A unit owns a few of today's steps, not 57 of them. No single step of today's recipe has
   a median over 4.6 minutes on Linux or 7.9 on macOS.
-- The 13 units that run only on the hub host have no macOS gate, once their rows are set
-  in the landing settings. Today the median change waits 44 to 49 minutes for it.
+- The 13 units that run only on the hub host have no macOS gate, once their records have
+  landed and their rows are set in the landing settings. Today the median change waits 44
+  to 49 minutes for it.

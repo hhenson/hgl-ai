@@ -48,7 +48,10 @@ sequenceDiagram
 - The coordinator decides from three documents and one event. The same inputs give the same
   decision.
 - No rule fits: the coordinator sends the task to the controller seat as a note, with what
-  it could not decide.
+  it could not decide. Every exception reaches that seat the same way: a failed turn, a
+  passed soft limit, a spent allowance, a stall, a build that was not run. The controller
+  seat subscribes to no event. It reads the picture as any agent does, through its bridge,
+  with `hgl-ai status`.
 
 ## 2. A turn
 
@@ -67,11 +70,11 @@ sequenceDiagram
     Ro->>Se: runs the seat adaptor (run request, under cap)
     Se-->>Ro: started, usage, result
     Ro->>F: git push
-    Ro-->>B: turn result (the pushed head, a build to ask for)
-    B->>Bu: req.builder.run (iterate, head)
-    B->>B: publishes evt.bridge.turn (ended), the seat waits on the verdict
-    Bu->>B: evt.builder.verdict (head)
-    B->>Ro: runs roles turn (the verdict)
+    Ro-->>B: turn result (the pushed head, a build to ask for and its purpose)
+    B->>Bu: req.builder.run (ready, head)
+    B->>B: publishes evt.bridge.turn (ended), the seat waits on the build
+    Bu->>B: note.SEAT build (ready, head, pass or fail, the summary)
+    B->>Ro: runs roles turn (the build note)
     alt pass
         Ro->>Ro: checks the tree is clean and the head is the one that passed, runs no model
         Ro->>A: evt.roles.ready (head)
@@ -86,10 +89,18 @@ sequenceDiagram
   A turn that dies is a failed turn. The coordinator decides, by rule, whether it runs
   again, and nothing else retries it (workflow 7).
 - No turn waits on a build. The role pushes, asks for the build and ends the turn. The
-  verdict starts the next turn. On a pass the role publishes Ready with no model run; on a
-  failure the model gets the builder's summary.
+  builder's `build` note starts the next turn, as `design/` has it (builder 4). The
+  verdict is published as well, for the lander and the record.
+- A build has a purpose. The role asks for a `ready` build when the agent says the work is
+  done. On a pass of that build the role publishes Ready with no model run; on a failure
+  the model gets the builder's summary.
 - An agent that wants a build before it is done types `hgl-ai build run` and ends its turn
-  the same way.
+  the same way. That build is `iterate`, of a commit or of the worktree as it stands. Its
+  summary goes to the model, and a pass of it never publishes Ready. A worktree build and a
+  probe give no verdict: their summary comes back in the note, to that seat only.
+- A build that cannot run is `evt.builder.not_run`, with its reason. It is not sent to the
+  author. The coordinator reads it and, where no rule gives the next step, passes it to the
+  controller seat. The watcher reports a seat that still waits.
 - The model sets nothing a tool can set. The role sets the task and the head, and the
   bridge stamps the seat and the role.
 - A spent allowance is a result of the seat adaptor, not a crash. The bridge marks the seat
@@ -141,6 +152,10 @@ sequenceDiagram
 - Which family reviews which author, and when a second review is asked, are rows of the
   rules document. Changing them is workflow 8. What a landing needs for each risk tier is
   a landing setting, which the owner sets and the coordinator and the lander both read.
+- Where the owner's bar for a repository is the architect's (landing 7), the coordinator
+  also sends the architect seat a `signoff` note. The sign-off is `evt.roles.signoff` at
+  that head. The bridge publishes it only for a seat whose role is architect. The lander
+  needs it and a clean receipt, both at the head it lands.
 
 ## 4. Build and gate
 
@@ -167,8 +182,11 @@ sequenceDiagram
   about, in seconds. So the author's build before Ready is usually the gate's work, and
   the gate's verdict is still its own.
 - The platforms of a gate come from the root-owned landing settings, not from the change.
-  A unit that runs only on the Linux hub host is gated on Linux only once the owner has
-  set that.
+  A platform is left out only where the settings leave it out and the unit's recipe
+  records that, with who decided, when and why (requirement 7). So a unit that runs only
+  on the Linux hub host is gated on Linux only once both say so.
+- A gate that was not run is `evt.builder.not_run`. The lander's status shows that gate as
+  missing, with the builder's reason.
 
 ## 5. Landing
 
@@ -265,18 +283,20 @@ sequenceDiagram
     participant R as rules
     participant B as bridge
     participant SM as systemd or launchd
-    participant X as each unit
+    participant X as each service
     participant C as coordinator
     O->>D: hgl-ai restart HOST
-    D->>R: req.rules.set (a hold on that host's seats, with an end)
+    D->>R: req.rules.set (a restart hold on that host's seats, with no end)
     R->>B: doc.rules (the new revision)
     B->>B: starts no new turn, lets running turns finish
-    B->>D: evt.bridge.seat (held, at that revision), for each seat when its turn has ended
-    D->>SM: reboots the host, when every seat of the host is held
-    SM->>X: starts every unit
+    B->>D: evt.bridge.seat (held under that hold), for each seat when its turn has ended
+    R-->>D: doc.rules (the hold is still there)
+    D->>SM: reboots the host, when every seat of the host is held under that hold
+    SM->>X: starts every service
     X->>X: resumes its durable consumer where it stopped
-    X->>D: evt.UNIT.up (version)
-    D->>R: req.rules.set (clears its hold, when the host's units are up)
+    B->>B: reads doc.rules, finds the hold, starts no turn
+    X->>D: evt.UNIT.up (version, the new boot)
+    D->>R: req.rules.set (clears its hold, when every service of the host is up in the new boot)
     R->>B: doc.rules (the hold is gone)
     B->>C: evt.bridge.turn (failed, restart) for a turn that did not survive
     C->>B: note.SEAT again for a turn that failed, by rule
@@ -284,13 +304,20 @@ sequenceDiagram
 
 - Crosses: deploy, rules, bridge, every unit, coordinator.
 - One command for a planned restart. A crash is the same picture from "starts every
-  unit", with no hold to clear.
+  service", with no hold to clear.
 - The drain is acknowledged. Deploy reboots only when each seat of the host is reported
-  held under this hold, and the bridge reports that when the seat's turn has ended. A
-  turn that runs too long is the operator's to end or to wait for.
-- The hold is deploy's, and deploy clears it when the host's units are up. A bridge that
-  restarts does not lift it. The hold's end is a backstop: rules removes a hold that
-  deploy never cleared.
+  held under this hold and the rules document still carries the hold. The bridge reports a
+  seat held when its turn has ended. A turn that runs too long is the operator's to end or
+  to wait for.
+- A restart hold has no end. A hold that ended by itself could open dispatch between the
+  last report and the reboot, and the host would go down under a new turn. If another hand
+  clears the hold before the reboot, deploy does not reboot and the command says why.
+- The hold stays through the reboot. A bridge that starts reads the rules document, finds
+  the hold and starts no turn. Deploy clears the hold when every service of the host has
+  published `up` in the new boot. An `up` from before the reboot does not count. A command
+  is not a service and publishes none.
+- A restart hold that deploy has not cleared inside its stall limit is a stall. The watcher
+  reports it, and `hgl-ai hold clear` lifts it in one step.
 - One party runs a failed turn again: the coordinator, by rule, with a new note. The
   bridge acknowledges a note when it has published the turn's end, clean or failed. When
   it starts, it finds each note whose turn it had started and not ended, reports that turn
@@ -316,16 +343,21 @@ sequenceDiagram
     R->>C: doc.rules (the new revision)
     C->>C: uses the new value at its next decision
     R->>A: evt.rules.changed (key, revision, by, reason)
+    R-->>A: doc.rules at that revision
     A->>A: records the revision as a commit of the document, with who asked and why
 ```
 
 - Crosses: owner channel, rules, every reader of the rules document.
 - One command. No code change, no host file, no restart, no deploy.
-- The current document is on the hub and every revision is on the forge. So the hub stays
-  transport, as in `design/`: losing it loses no rule. The change takes effect first and
-  is recorded just after. `design/` has it the other way round: see page 7.
+- The current document is on the hub and every revision is recorded on the forge. The
+  adaptor reads the document at the revision that the event names, so two changes made
+  while the forge is away become two commits. So the hub stays transport, as in `design/`:
+  losing it loses no rule that was recorded. The change takes effect first and is recorded
+  just after, so a hub lost in between loses that revision. `design/` has it the other way
+  round: see page 7.
 - A typed value (a cap, a pool, an account order, a hold, a schedule) is checked before it
-  is written. A text rule is read by the controller seat at its next turn.
+  is written. A text rule reaches the controller seat with its next turn: the bridge reads
+  the rules document and passes the controller's text rules in the turn request.
 - The reason is the asker's own text, kept with the change. It is not the owner's words.
   Only the **owner** unit states those, from a face that proved who the owner is or from
   the operator, marked as relayed. A change that rests on an owner's ruling names the

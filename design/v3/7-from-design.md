@@ -89,8 +89,10 @@ silent change.
    2026-12-18 ([README](README.md#decided-by-the-owner), 4).
 2. **O3, O6 and the platforms of a unit.** A unit that runs only on the hub host is gated
    on that host's platform. That leaves a platform out, so by requirement 7 it is the
-   owner's recorded choice: a row of the root-owned landing settings, not a line of the
-   unit's own files. The owner decided the principle on 2026-12-18
+   owner's recorded choice. The record is in the unit's recipe, with who decided, when and
+   why. The authority is a row of the root-owned landing settings. A platform is left out
+   only where both say so, and `checks` refuses a platform that is neither built nor
+   recorded. The owner decided the principle on 2026-12-18
    ([README](README.md#decided-by-the-owner), 3).
 3. **O7 and the lander.** The lander merges with git, an established tool. It no longer
    uses the forge's own merge. See the features drawn again.
@@ -159,6 +161,12 @@ The events of the hub page keep their meaning under the names of
 | escaped | `evt.roles.escaped` |
 | stall | `evt.watcher.stall` |
 | tick | `evt.scheduler.tick` |
+| not run | `evt.builder.not_run` |
+
+The controller's exceptions (roles 11) are kept, by another road. `design/` has the
+controller subscribe to the `failed`, `soft-limit`, `allowance-spent` and `stall` events.
+In v3 the coordinator reads them and sends on, as a note, each one that no rule settles.
+The controller seat subscribes to nothing, and its bridge needs no right to read events.
 
 ## The features v3 draws again
 
@@ -184,7 +192,9 @@ branch.
 Given up: the forge's own check of the statuses at the merge, so a fault in the lander's
 check is not caught by a second tool. And building ahead: a repository that is one unit
 lands one change for each gate run when `main` moves under it. In hgl-ai a landing in one
-unit leaves the verdicts of the other units standing.
+unit still asks a waiting change of another unit for a new verdict on the new `main`. Only
+the build work carries over: the builder states that verdict from the work it has, where
+nothing that the unit's build reads has changed.
 
 **A release (landing 10, in part).** `design/`: "A release is a landing." The version
 change goes through the same gate, with every integration step run.
@@ -236,12 +246,12 @@ The first draft of v3 was drawn from the code. Read against `design/`, it had le
 | Scheduler 2, coordinator 15: the scheduler only ticks; the watcher reads the picture and publishes stalls. | Stalls were the scheduler's, from deadlines that each unit set. | **watcher** is a unit. No unit asks for a deadline. |
 | Owner channel 16: no part that publishes knows of the notifier. | Any unit could ask the owner unit to send an alert. | **notifier** is a unit that reads events. No unit asks it. |
 | Bridge 5 and 6: the bridge sends on what a role gives it and stamps the seat and role. | **roles** published to the hub itself. | A role speaks to the hub only through its bridge. |
-| Builder 4, roles 5: no agent waits on a build; Ready follows the pass. | A turn waited for its verdict. | The verdict starts the next turn. On a pass Ready is published with no model run. |
+| Builder 4, roles 5: no agent waits on a build; Ready follows the pass. | A turn waited for its verdict. | The builder's note starts the next turn. On a pass of the build asked for Ready, Ready is published with no model run. |
 | Roles 5: the forge adaptor opens or updates the pull request. | The role asked for it, then published Ready. | The adaptor opens it when it records Ready. |
 | Hub, events: a question is an event. | A request to the owner unit. | `evt.roles.question`. |
 | Owner channel 12: the operator relays the owner's answers, marked. | Only the console and Slack could. | The operator's command line may, marked as relayed. |
 | Hub 5 and the sixth line: the hub is transport, not record. | The rules document and a version pin lived on the hub only. | Each revision is recorded on the forge. A pin is a row of the rules document. |
-| Landing 4 and 7: the review the risk needs, no blocking thread, the owner's bar. | The lander asked for a receipt for every change and named no bar. | They are the lander's prerequisites, from the root-owned landing settings. |
+| Landing 4 and 7: the review the risk needs, no blocking thread, the owner's bar. | The lander asked for a receipt for every change and named no bar. | They are the lander's prerequisites, from the root-owned landing settings. The architect's bar is a sign-off at the head, `evt.roles.signoff`, and a clean receipt there. |
 | Landing 9: a pin updater and a recipe refresher act after a merge. | Not drawn. | The builder takes the landed recipe. The coordinator sends a `pin` note, and the role that takes it runs no model. |
 | Review 1 and 2: the pre-checks. Builder 11: the debugger. Coordinator 8: a new rule first runs without acting. | Not drawn. | Drawn: workflow 3, the builder's card and the list of roles, the coordinator's card. |
 | Seats 5, usage 1, review 10: soft limit, a login's usage, an escaped defect. | No contract carried them. | `evt.roles.limit` and `req.bridge.run`, `evt.bridge.account`, `evt.roles.escaped`. |
@@ -275,7 +285,7 @@ The plan to bring the code to `design/` is hgl-ai#999. 53 of its slices were ope
 | The usage service is the one part that counts (usage 1 to 3). | Not built (hgl-ai#1008 and hgl-ai#1009, open). | Kept. |
 | A rule is set once (install 4). | A cap is in two host files. Eight places say who does what (hgl-ai#2356). The one document is planned (hgl-ai#1056, open). | Kept, as **rules**. |
 | Every timer is a registered schedule (scheduler 1). | The scheduler runs. The train keeps a timer of its own. | Kept. |
-| "Forgejo and GitHub are both supported" (forge 12). | The fleet has left GitHub for its own work. Whether to delete that provider is undecided (hgl-ai#1739, open). | Kept: one interface, and no contract names a forge product. v3 does not decide whether GitHub stays a provider. |
+| "Forgejo and GitHub are both supported" (forge 12). | The fleet has left GitHub for its own work. Whether to delete that provider is undecided (hgl-ai#1739, open). | Kept as written: one interface, no contract names a forge product, and Forgejo and GitHub are both providers, chosen for each repository in the forge adaptor's settings. hgl-ai#1739 would change `design/` and v3 together. |
 | The forge merges; one train (landing 1 and 2). | Three switches in the settings and nine ways to land. One was used: the operator's script made all 490 landings of 11 to 18 December (hgl-ai#2356). | Drawn again. |
 | One program (install 1). | Converged: one binary of 79 MB (page 1). | Drawn again. |
 | The changed paths choose the steps (builder 9). | Converged: the changed paths choose among 74 steps, 56 of them integration steps (page 1). | Drawn again. |
