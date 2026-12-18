@@ -279,35 +279,9 @@ pub(super) async fn check_note(
     let gh = super::gh::repo_gh(cfg, &settings, &parsed.ask.repo, GhLaunch::Operator)?;
     let forge =
         hgl_ai_gh::forge::for_repo(&gh, &settings, &parsed.ask.repo).map_err(super::gh::lift)?;
-    let forge =
-        hgl_ai_gh::forge::Guarded::new(&forge, hgl_ai_gh::guard::Guard::new(Some(bus), None));
-    // The bridge bounds this check (hgl-ai#2275); log where its time went.
-    let started = tokio::time::Instant::now();
-    let verified = Box::pin(citations::verify_ask(&forge, &settings, bus, &parsed))
+    Box::pin(citations::guard_ask(&forge, &settings, bus, &parsed))
         .await
-        .map_err(super::gh::lift)?;
-    if let Some(report) = &verified {
-        tracing::info!("{}", report.text());
-    }
-    let cited = started.elapsed();
-    let recorded = Box::pin(land_check::record_ask_review(
-        &forge,
-        &settings,
-        bus,
-        &parsed.ask,
-        verified.as_ref().map(|v| v.main.as_str()),
-    ))
-    .await;
-    tracing::info!(
-        "Land ask {}#{} checked in {:.2}s: citations {:.2}s, review record {:.2}s",
-        parsed.ask.repo,
-        parsed.ask.pr,
-        started.elapsed().as_secs_f64(),
-        cited.as_secs_f64(),
-        (started.elapsed() - cited).as_secs_f64(),
-    );
-    recorded.map_err(super::gh::lift)?;
-    Ok(())
+        .map_err(super::gh::lift)
 }
 
 async fn verify(

@@ -136,6 +136,39 @@ pub async fn publish_review_fixture(
     .await
 }
 
+/// Publish `draft` as a controller turn would, with the Land ask guard `land_check`
+/// (hgl-ai#2275): a service fixture drives the real guard through this publisher.
+#[cfg(feature = "test-util")]
+pub async fn publish_land_fixture(
+    bus: &hgl_ai_bus::Bus,
+    controller: Seat,
+    land_check: std::sync::Arc<dyn LandCheck>,
+    draft: Draft,
+) -> Result<Sent, String> {
+    TurnContext {
+        seat: controller.clone(),
+        task: None,
+        set: Vec::new(),
+        checkout: PathBuf::new(),
+        git: Git::default(),
+        owner: String::new(),
+        repo_owners: Default::default(),
+        family: "fixture".into(),
+        model: "fixture".into(),
+        runtime: "fixture".into(),
+        effort: None,
+        controller,
+        ready_destination: None,
+        coord: None,
+        role: hgl_ai_proto::Role::Controller,
+        land_check: Some(land_check),
+        handed_on: AtomicBool::default(),
+        ready_sent: Mutex::default(),
+    }
+    .publish(bus, draft, None)
+    .await
+}
+
 impl TurnContext {
     /// Stamp `draft` and publish it; the error is the refusal shown to the turn.
     #[cfg(test)]
@@ -311,10 +344,22 @@ impl TurnContext {
             let (cfg, policy) = publishers.ok_or("assignment dispatch unavailable")?;
             (policy.assign)(cfg, hub, &note, &draft).await?
         } else {
-            bus.send_receipt(&note)
-                .boxed()
-                .await
-                .map_err(|e| refusal(format!("the hub refused the note: {e}")))?
+            bus.send_receipt(&note).boxed().await.map_err(|e| match e {
+                // The hub may hold the note: never present that as a refusal.
+                hgl_ai_bus::NoteSendError::Unconfirmed(e) => {
+                    refusal(hgl_ai_bridge::note_send::indeterminate_note(
+                        hgl_ai_bridge::note_send::is_land_ask(
+                            note.kind,
+                            &note.recipient,
+                            &note.body,
+                        ),
+                        format!("the hub did not confirm the note: {e}"),
+                    ))
+                }
+                hgl_ai_bus::NoteSendError::Rejected(e) => {
+                    refusal(format!("the hub refused the note: {e}"))
+                }
+            })?
         };
         let handoff = match (note.kind, &self.ready_destination) {
             (Kind::Ready, Some(destination)) => destination.as_ref() == Ok(&note.recipient),
@@ -1412,6 +1457,59 @@ mod tests {
             error.contains(&LAND_CHECK_TIMEOUT.as_secs().to_string()),
             "{error}"
         );
+        assert_eq!(bus.sent().len(), 1);
+    }
+
+    /// hgl-ai#2275 r1: a hub that stored the ask but lost its acknowledgement is an
+    /// unknown outcome, never a refusal. An explicit rejection stays a refusal.
+    #[tokio::test]
+    async fn a_lost_hub_ack_is_an_unknown_outcome_and_a_rejection_a_refusal() {
+        struct Passes;
+        impl LandCheck for Passes {
+            fn check<'a>(
+                &'a self,
+                _: &'a Note,
+            ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let ctx = TurnContext {
+            seat: seat("controller"),
+            task: None,
+            set: Vec::new(),
+            checkout: PathBuf::new(),
+            git: Git::default(),
+            owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
+            family: "gpt".into(),
+            model: "model".into(),
+            runtime: "codex".into(),
+            effort: None,
+            controller: seat("controller"),
+            coord: None,
+            role: hgl_ai_proto::Role::Controller,
+            ready_destination: None,
+            land_check: Some(std::sync::Arc::new(Passes)),
+            handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
+        };
+        let mut draft = ready_draft();
+        draft.kind = Kind::Note;
+        draft.to = seat("operator");
+        draft.repo = Some("demo".into());
+        draft.issue = Some(7);
+        draft.body = format!("Land: demo#7 head {}", "f".repeat(40));
+        let bus = FakeBus::default();
+        bus.unconfirm_sends(Kind::Note, 1);
+        let unknown = ctx.send(&bus, draft.clone()).await.unwrap_err();
+        assert!(unknown.contains("outcome unknown"), "{unknown}");
+        assert!(unknown.contains("hgl-ai land pending"), "{unknown}");
+        assert!(!unknown.contains("refused"), "{unknown}");
+        assert_eq!(bus.sent().len(), 1, "the hub stored the ask");
+
+        bus.fail_sends(Kind::Note, 1);
+        let refused = ctx.send(&bus, draft).await.unwrap_err();
+        assert!(refused.starts_with("the hub refused the note"), "{refused}");
         assert_eq!(bus.sent().len(), 1);
     }
 

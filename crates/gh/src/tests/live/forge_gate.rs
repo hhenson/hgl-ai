@@ -1076,6 +1076,74 @@ async fn land_check_shares_ancestry_across_target_and_peers() {
     r.stop().await;
 }
 
+/// hgl-ai#2275 r1: candidates rank against the listed heads, so a peer whose pull read
+/// shows another head moved during the check. Here #4 moves from an unrelated tip onto
+/// an unlanded ancestor of the target, under an unchanged order. The check scans again
+/// and finds the target stacked on #4.
+#[tokio::test]
+async fn land_check_rescans_when_a_peer_moves_between_the_list_and_its_read() {
+    use crate::testutil::forgejo::{Fixture, Hook};
+
+    let r = GateRig::start_with_slots(0).await.unwrap();
+    let bare = r._tmp.path().join("origin.git");
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let mut fx = Fixture::new(&["demo"]);
+    let owner = fx.s.owner_for("demo").to_owned();
+    let header = crate::forge::git_read_header(&fx.s, "demo").unwrap();
+    let remote = GitHttp::serve(&bare, &format!("{owner}/demo.git"), header).await;
+    fx.s.resolved_repos.get_mut("demo").unwrap().clone_url = remote.url.clone();
+
+    let ancestor = commit_on(&r.seed, "ancestor", &r.m1, "ancestor.txt", "a\n");
+    let head = commit_on(&r.seed, "target", &ancestor, "target.txt", "target\n");
+    let unrelated = commit_on(&r.seed, "peer", &r.m1, "peer.txt", "peer\n");
+    fx.api.set(|repo| {
+        repo.main = r.m1.clone();
+        repo.commit(&ancestor, &r.m1);
+        repo.commit(&head, &ancestor);
+        repo.commit(&unrelated, &r.m1);
+        repo.pull(9, &head);
+        repo.pull(4, &unrelated);
+    });
+    r.b.state_put("train.order.demo", "9 4").await.unwrap();
+    let (arrived, held) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    fx.api
+        .on(Method::Get, "pulls/4", 1, Hook::Hold(arrived, wait));
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+        let mut check = Box::pin(crate::land::check::check(
+            &forge,
+            &fx.s,
+            &r.b,
+            "demo",
+            9,
+            Some(&head),
+        ));
+        tokio::select! {
+            result = &mut check => panic!("missed the peer read: {:?}", result.err()),
+            arrived = held => arrived.unwrap(),
+        }
+        fx.api.set(|repo| {
+            repo.pull(4, &ancestor);
+        });
+        resume.send(()).unwrap();
+        let report = check.await.unwrap();
+        let gate = report.lines.iter().find(|l| l.name == "gate").unwrap();
+        assert!(gate.record.contains("stacked on #4"), "{}", report.text());
+    })
+    .await;
+    assert_eq!(
+        fx.api
+            .calls()
+            .iter()
+            .filter(|c| c.url.contains("pulls?state=open"))
+            .count(),
+        2,
+        "the moved head made the check list and scan again"
+    );
+    r.stop().await;
+}
+
 /// PR #1957 round 4 P2: `RECEIPT_CARRY_REPO` (`hgl-ai`) uses `receipt_carry_url` for
 /// same-tree verdict reuse during Trial E; remote fetches must carry repository-scoped
 /// credentials instead of using the credential-free local reader.

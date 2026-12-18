@@ -2781,7 +2781,7 @@ pub(crate) async fn record_ask_review_at(
             .map_err(|_| crate::invalid("invalid Sol approval"))?,
         None => None,
     };
-    let phases = Phases::default();
+    let phases = Phases::labelled(format!("land ask {repo}#{pr} review record"));
     let result = Box::pin(record_ask_decision(
         forge,
         s,
@@ -2797,6 +2797,7 @@ pub(crate) async fn record_ask_review_at(
         "land ask {repo}#{pr} review record: {}",
         phases.summary()
     );
+    phases.finish();
     result
 }
 
@@ -2928,12 +2929,13 @@ async fn check_with_asks(
     asked: Option<&str>,
     inputs: (Vec<LandAsk>, Option<LandPull>),
 ) -> Result<(Report, Option<&'static str>)> {
-    // A target and its peers must never be judged under different orders.
-    // Retry a concurrent edit once, then fail closed under continued churn.
+    // A target and its peers must never be judged under different orders or
+    // against heads other than the ones listed (hgl-ai#2275). Retry a concurrent
+    // edit or a moved head once, then fail closed under continued churn.
     let train = s.train_allowed(repo);
     let mut preference = Preference::for_gate(bus, repo, train).await?;
     for _ in 0..2 {
-        let report = Box::pin(scan(
+        let (report, moved) = Box::pin(scan(
             forge,
             s,
             bus,
@@ -2945,13 +2947,13 @@ async fn check_with_asks(
         ))
         .await?;
         let current = Preference::for_gate(bus, repo, train).await?;
-        if current == preference {
+        if current == preference && !moved {
             return Ok(report);
         }
         preference = current;
     }
     Err(Error::Locked(format!(
-        "{repo}: landing order changed during land check"
+        "{repo}: landing order or an open head changed during land check"
     )))
 }
 
@@ -2965,11 +2967,11 @@ async fn scan(
     asked: Option<&str>,
     (asks, target): (Vec<LandAsk>, Option<LandPull>),
     preference: &Preference,
-) -> Result<(Report, Option<&'static str>)> {
+) -> Result<((Report, Option<&'static str>), bool)> {
     let asked = asked.map(str::to_ascii_lowercase);
     let rules = s.gate_rules(repo);
     let owner = target.as_ref().and_then(|_| asks.first()?.owner.clone());
-    let phases = Phases::default();
+    let phases = Phases::labelled(format!("land check {repo}#{pr}"));
     let started = tokio::time::Instant::now();
     let hosts = bus.hosts().await?;
     let shared = shared_facts(bus, s, repo, &rules, &hosts, asks).await?;
@@ -3065,6 +3067,12 @@ async fn scan(
     } else {
         None
     };
+    // Every candidate ranks against the listed heads, so each pull read must
+    // show its listed head. A difference means a PR moved during the check.
+    let moved = std::sync::atomic::AtomicBool::new(
+        open.as_ref()
+            .is_ok_and(|open| open.iter().any(|o| o.number == pr && o.head != target.head)),
+    );
     let gather = Gather {
         preference,
         forge,
@@ -3080,7 +3088,7 @@ async fn scan(
             open.as_deref().ok(),
             git.as_ref().ok().map(|d| d.path()),
         ),
-        phases: Phases::default(),
+        phases: Phases::labelled(format!("land check {repo}#{pr} per call")),
         registry: Default::default(),
         evidence: &evidence,
         rules,
@@ -3099,13 +3107,16 @@ async fn scan(
             Ok(open) => {
                 // Each peer waits on its own forge, Git and hub reads. Read several
                 // at once so the whole check stays within the bridge exchange.
-                let gather = &gather;
+                let (gather, moved) = (&gather, &moved);
                 let peers: Vec<_> = open
                     .iter()
-                    .map(|o| o.number)
-                    .filter(|number| *number != pr)
-                    .map(|number| async move {
+                    .filter(|o| o.number != pr)
+                    .map(|o| (o.number, o.head.clone()))
+                    .map(|(number, listed)| async move {
                         let pull = gather.pull(number).await;
+                        if pull.as_ref().is_ok_and(|p| p.head != listed) {
+                            moved.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         Box::pin(gather.facts(number, None, pull, FactsScope::Land)).await
                     })
                     .collect();
@@ -3121,15 +3132,22 @@ async fn scan(
     });
     let (facts, others) = futures::join!(Box::pin(target), Box::pin(others));
     let (facts, others) = (facts?, others?);
-    let (range_reads, list_reads) = gather.stack_ranges.forge_reads();
+    let moved = moved.into_inner();
+    let (ranges, list_reads) = gather.stack_ranges.reads();
     tracing::info!(
         target: "hgl_ai_gh::land",
-        "land check {repo}#{pr}: {:.2}s with {} peers; {}; per call: {}; forge range reads {range_reads}, further open-list reads {list_reads}",
+        "land check {repo}#{pr}: {:.2}s with {} peers{}; {}; per call: {}; range reads {} local, {} forge in {:.2}s; further open-list reads {list_reads}",
         started.elapsed().as_secs_f64(),
         others.as_ref().map_or(0, Vec::len),
+        if moved { ", a head moved" } else { "" },
         phases.summary(),
         gather.phases.summary(),
+        ranges.local,
+        ranges.forge,
+        ranges.spent.as_secs_f64(),
     );
+    phases.finish();
+    gather.phases.finish();
     let unread = std::iter::once(&facts)
         .chain(others.iter().flatten())
         .find_map(|f| {
@@ -3167,8 +3185,11 @@ async fn scan(
         .or_else(|| others.is_err().then_some("forge pull list"))
         .or_else(|| shared.holds.is_err().then_some("hub"));
     Ok((
-        report_with_owner(&facts, &others, &shared, validation),
-        unread,
+        (
+            report_with_owner(&facts, &others, &shared, validation),
+            unread,
+        ),
+        moved,
     ))
 }
 

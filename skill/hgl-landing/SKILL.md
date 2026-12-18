@@ -126,9 +126,11 @@ Runbook publication remains a separate owner action.
    verdicts. For configured verdicts include `Builds: PLATFORM ID, ...` or
    use `Builds: none` only if every changed path matches `verdicts_skip_paths`.
    The bridge checks the ask for up to 120 s before publishing it; a refusal
-   publishes nothing. "Outcome unknown" means the reply was lost after
-   submission. Verify the exact retained ask via `hgl-ai land pending --json`,
-   including before retry after a lost reply. Reconcile any merge first.
+   publishes nothing. "Outcome unknown" means the reply or the hub's
+   acknowledgement was lost after submission; a retry publishes another copy,
+   which the open queue folds into the first ask at that head. Verify the exact
+   retained ask via `hgl-ai land pending --json`, including before retry after a
+   lost reply. Reconcile any merge first.
 4. Recheck live main, head, order, holds and recipe. Run
    `hgl-ai land verify-builds REPO PR HEAD --tree TREE` without build IDs
    even when the retained ask has no citations. Immediately before

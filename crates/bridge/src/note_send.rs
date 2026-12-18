@@ -271,6 +271,9 @@ impl Endpoint {
         // Keep the exchange deadline and the turn's drain grace for all
         // cancellable work, including a peer that never completes a request.
         let mut deadline = Instant::now() + EXCHANGE_TIMEOUT;
+        // A finished Land ask's answer is written within its own bound, whatever
+        // the turn's drain grace (hgl-ai#2275).
+        let mut answer_bound = None;
         let drain = async {
             let _ = stop.changed().await;
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -307,7 +310,7 @@ impl Endpoint {
                     // finish it and send the answer, including after a stop.
                     Command::Note { draft } if is_land_ask(draft.kind, &draft.to, &draft.body) => {
                         let reply = encode_reply(handler.send(*draft).await);
-                        deadline = Instant::now() + EXCHANGE_TIMEOUT;
+                        answer_bound = Some(EXCHANGE_TIMEOUT);
                         reply
                     }
                     Command::Note { draft } => tokio::select! {
@@ -333,9 +336,14 @@ impl Endpoint {
         };
         if let Ok(mut encoded) = reply {
             encoded.push(b'\n');
-            tokio::select! {
-                _ = timeout_at(deadline, &mut drain) => {},
-                _ = write.write_all(&encoded) => {},
+            match answer_bound {
+                Some(bound) => {
+                    let _ = tokio::time::timeout(bound, write.write_all(&encoded)).await;
+                }
+                None => tokio::select! {
+                    _ = timeout_at(deadline, &mut drain) => {},
+                    _ = write.write_all(&encoded) => {},
+                },
             }
         }
     }
@@ -378,12 +386,14 @@ fn encode_reply<T: Serialize>(result: Result<T, String>) -> serde_json::Result<V
     })
 }
 
-/// A note was submitted, but its answer was lost: the bridge may have published it.
+/// A note was submitted, but its answer or the hub's acknowledgement was lost: it may
+/// have been published. A retry is a new note with its own creation time, so the hub
+/// stores another copy; only the open Land queue folds a same-head ask into the first.
 pub fn indeterminate_note(land_ask: bool, reason: impl std::fmt::Display) -> String {
     let check = if land_ask {
-        "Check `hgl-ai land pending` for the head before retrying. A retry with the same body is checked again and the hub keeps one copy."
+        "Check `hgl-ai land pending` for the head before retrying. A retry is checked again and publishes another copy; the open queue keeps one ask per head at its first sequence."
     } else {
-        "Check before retrying. The hub keeps one copy of an identical note sent within a day."
+        "Check that it arrived before retrying: a retry publishes another copy."
     };
     format!("Note publication outcome unknown; it may have been published. {check} {reason}")
 }

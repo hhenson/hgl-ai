@@ -181,6 +181,41 @@ pub async fn verify_ask(
     .map(Some)
 }
 
+/// The controller's Land ask guard (hgl-ai#2275): verify the citations and save the
+/// Land decision the ask relies on, through the landing hold. The bridge runs it on the
+/// stamped note before publication and bounds it; the log names where its time went.
+pub async fn guard_ask(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    parsed: &AskCitations,
+) -> Result<()> {
+    let forge = forge::Guarded::new(forge, crate::guard::Guard::new(Some(bus), None));
+    let started = tokio::time::Instant::now();
+    let verified = Box::pin(verify_ask(&forge, s, bus, parsed)).await?;
+    if let Some(report) = &verified {
+        tracing::info!("{}", report.text());
+    }
+    let cited = started.elapsed();
+    let recorded = Box::pin(super::check::record_ask_review(
+        &forge,
+        s,
+        bus,
+        &parsed.ask,
+        verified.as_ref().map(|v| v.main.as_str()),
+    ))
+    .await;
+    tracing::info!(
+        "Land ask {}#{} checked in {:.2}s: citations {:.2}s, review record {:.2}s",
+        parsed.ask.repo,
+        parsed.ask.pr,
+        started.elapsed().as_secs_f64(),
+        cited.as_secs_f64(),
+        (started.elapsed() - cited).as_secs_f64(),
+    );
+    recorded
+}
+
 fn resolve(id: &str, keys: &[String]) -> Result<String> {
     if check_build_id(id).is_ok() {
         return Ok(id.into());

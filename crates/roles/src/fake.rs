@@ -241,6 +241,7 @@ struct Inner {
     lease_max_age_ms: AtomicU64,
     /// Sends of these kinds fail, each the given number of times more.
     send_failures: Mutex<HashMap<Kind, u64>>,
+    unconfirmed_sends: Mutex<HashMap<Kind, u64>>,
     watch: StateWatch,
 }
 
@@ -1010,6 +1011,11 @@ impl FakeBus {
         g(&self.0.send_failures).insert(kind, n);
     }
 
+    /// The next `n` receipt sends of `kind` are stored, but their acknowledgement is lost.
+    pub fn unconfirm_sends(&self, kind: Kind, n: u64) {
+        g(&self.0.unconfirmed_sends).insert(kind, n);
+    }
+
     /// `HGL_ENDED` reads, and writes, fail (`true`) or work.
     pub fn ended_down(&self, reads: bool, writes: bool) {
         self.0.ended_reads_down.store(reads, Ordering::SeqCst);
@@ -1676,7 +1682,10 @@ impl NoteBus for FakeBus {
         self.0.watch.bump();
         Ok(())
     }
-    async fn send_receipt(&self, note: &Note) -> Result<hgl_ai_bus::SendReceipt> {
+    async fn send_receipt(
+        &self,
+        note: &Note,
+    ) -> std::result::Result<hgl_ai_bus::SendReceipt, hgl_ai_bus::NoteSendError> {
         note.validate().map_err(BusError::Proto)?;
         if let Some(n) = g(&self.0.send_failures)
             .get_mut(&note.kind)
@@ -1686,11 +1695,25 @@ impl NoteBus for FakeBus {
             return Err(BusError::Unreachable {
                 url: "fake".into(),
                 reason: "send failed".into(),
-            });
+            }
+            .into());
         }
         g(&self.0.sent).push(note.clone());
         self.0.changed.notify_waiters();
         self.0.watch.bump();
+        // The note is stored, but its acknowledgement is lost.
+        if let Some(n) = g(&self.0.unconfirmed_sends)
+            .get_mut(&note.kind)
+            .filter(|n| **n > 0)
+        {
+            *n -= 1;
+            return Err(hgl_ai_bus::NoteSendError::Unconfirmed(
+                BusError::Unreachable {
+                    url: "fake".into(),
+                    reason: "no acknowledgement".into(),
+                },
+            ));
+        }
         let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(hgl_ai_bus::SendReceipt {
             seq,
