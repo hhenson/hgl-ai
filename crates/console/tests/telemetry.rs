@@ -472,6 +472,7 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
             outgoing: None,
             waiting: None,
             takeover_pending: false,
+            step_mode: None,
             remote_boot: None,
             restart_window: None,
         };

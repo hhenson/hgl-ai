@@ -85,6 +85,8 @@ fn identity(
     Ok((user, pid))
 }
 
+/// The serving step mode while profiles keep step trees apart.
+const VERIFIED: &str = "distinct step trees verified";
 const SIGN_IN_REPORT: &str = "bridge-sign-in.json";
 
 #[derive(Deserialize, Serialize)]
@@ -347,16 +349,15 @@ fn role_check(
         Err(_) => (String::new(), None),
     };
     let mut lines: Vec<_> = out.lines().map(str::trim).collect();
+    // A serial mode carries its reason, and a verified one any census aborts (hgl-ai#2364).
     let trees = match (role, lines.last().copied()) {
-        (
-            "builder-step",
-            Some(
-                "distinct step trees verified"
-                | "serving step mode unavailable"
-                | "serial steps (no memory pool)"
-                | "serial steps (cannot distinguish process trees)",
-            ),
-        ) => lines.pop(),
+        ("builder-step", Some(mode))
+            if mode == "serving step mode unavailable"
+                || mode.starts_with(VERIFIED)
+                || mode.starts_with("serial steps (") =>
+        {
+            lines.pop()
+        }
         _ => None,
     };
     let node = |c: NodeCanary| c.line();
@@ -424,7 +425,7 @@ fn role_check(
     };
     if let Some(detail) = trees {
         check.detail.push_str(&format!("; {detail}"));
-        if detail != "distinct step trees verified" && check.level == Level::Ok {
+        if !detail.starts_with(VERIFIED) && check.level == Level::Ok {
             check.level = Level::Warn;
             check.fix = Some(if detail == "serving step mode unavailable" {
                 "verify the loaded builder version and restart it after the upgrade".into()
@@ -887,6 +888,21 @@ mod tests {
             (
                 format!(
                     "{verified}\nnode canary passed\nserial steps (cannot distinguish process trees)"
+                ),
+                Level::Warn,
+            ),
+            (
+                format!(
+                    "{verified}\nnode canary passed\ndistinct step trees verified; \
+                     1 census abort since start"
+                ),
+                Level::Ok,
+            ),
+            (
+                format!(
+                    "{verified}\nnode canary passed\nserial steps (cannot distinguish process \
+                     trees: census abort: incomplete step process or RSS census ([NewProcess]); \
+                     probing again; 1 census abort since start)"
                 ),
                 Level::Warn,
             ),
