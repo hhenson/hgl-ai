@@ -165,6 +165,10 @@ From the hub's build records for hgl-ai.
 | Processor time of a gate build: median | 7.3 hours | 2.1 hours |
 | Peak memory of the workspace test step: median | 19.1 GB | 8.6 GB |
 
+- On Linux the steps overlap: 34.5 minutes of steps in 21.3 minutes of wall time. On macOS
+  they do not: the wall time equals the sum of the steps. The Mac builders run a gate's
+  steps one after another (hgl-ai#2364, filed on 2026-12-18 and being fixed apart from this
+  proposal).
 - The 209 gate builds of those three days used 1,061 processor hours.
 - A seat's own build, between gates, has a median of 4.4 minutes on Linux, and its 90th
   percentile is 24.2 minutes.
@@ -181,7 +185,8 @@ From the hub's build records for hgl-ai.
    under them is not. A change to `config` or `proto` is a change to everything, and 43% of
    changes touch three crates or more.
 3. **macOS is the long pole**: 44 to 49 minutes at the median, for every change, including
-   changes to services that run only on the Linux hub host.
+   changes to services that run only on the Linux hub host. Running its steps side by side
+   (hgl-ai#2364) will shorten it. It will not change which steps a change selects.
 4. **One binary means one unit of build, test and deploy.** Nothing can be built, proven or
    shipped alone.
 
