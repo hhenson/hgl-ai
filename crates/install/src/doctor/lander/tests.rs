@@ -364,3 +364,75 @@ async fn read_only_probes_reject_extra_owner_in_either_allowlist_and_unreadable_
         assert!(any_fail(&[probe(None).await]));
     }
 }
+
+/// hgl-ai#2371: before its switch, a listed repository is checked as the switch
+/// would serve it; nothing else changes and an unlisted one is refused.
+#[test]
+fn candidate_checks_a_listed_repository_as_its_switch_would_serve_it() {
+    let mut cfg = config();
+    cfg.github.repos.push("two".into());
+    let gate = cfg.github.gate.entry("two".into()).or_default();
+    gate.train = true;
+    let mut s = Settings::from_config(&cfg).unwrap();
+    s.gates.get_mut("one").unwrap().lander_serves = false;
+    assert!(served(&s).is_err());
+    let note = candidate(&mut s, "two").unwrap();
+    assert!(
+        note.line().contains("must also turn train off"),
+        "{}",
+        note.line()
+    );
+    assert_eq!(served(&s).unwrap(), ["two"]);
+    let mut s = Settings::from_config(&cfg).unwrap();
+    s.gates.get_mut("one").unwrap().lander_serves = false;
+    assert!(candidate(&mut s.clone(), "three").is_err());
+    s.gates.remove("one");
+    assert!(candidate(&mut s, "one").is_err());
+}
+
+/// hgl-ai#2371 r5 round 2: once any repository is switched on, the candidate check
+/// refuses, for that repository and for another, instead of simulating a first switch.
+#[test]
+fn candidate_refuses_once_any_repository_is_served() {
+    let mut cfg = config();
+    cfg.github.repos.push("two".into());
+    cfg.github.gate.entry("two".into()).or_default();
+    let s = Settings::from_config(&cfg).unwrap();
+    assert!(s.gates["one"].lander_serves);
+    for repo in ["one", "two"] {
+        let refused = candidate(&mut s.clone(), repo).unwrap_err();
+        assert!(
+            refused.line().contains("one is already switched on"),
+            "{}",
+            refused.line()
+        );
+    }
+}
+
+#[tokio::test]
+async fn candidate_is_only_a_preflight_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fake::new(dir.path(), Os::Linux);
+    let mut cfg = config();
+    cfg.github.gate.get_mut("one").unwrap().lander_serves = false;
+    for mode in ["lander", "coord", "protection"] {
+        let out = checks(&f, &cfg, mode, Some("one")).await;
+        assert!(any_fail(&out) && out.len() == 1, "{mode}");
+    }
+    let out = checks(&f, &cfg, "preflight", None).await;
+    assert!(out[0].line().contains("no served repositories"));
+}
+
+/// hgl-ai#2371 r5: the simulated switch obeys the gate rules a load applies; a
+/// specification repository needs the owner bar before any runner serves it.
+#[test]
+fn candidate_refuses_a_switch_the_gate_rules_would_refuse() {
+    let mut cfg = config();
+    cfg.github.gate.get_mut("one").unwrap().lander_serves = false;
+    cfg.github.spec_repos = vec!["one".into()];
+    let mut s = Settings::from_config(&cfg).unwrap();
+    let refused = candidate(&mut s.clone(), "one").unwrap_err();
+    assert!(refused.line().contains("owner_bar"), "{}", refused.line());
+    s.gates.get_mut("one").unwrap().owner_bar = true;
+    assert!(candidate(&mut s, "one").is_ok());
+}
