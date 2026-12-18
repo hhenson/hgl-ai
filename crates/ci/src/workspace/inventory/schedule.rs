@@ -249,4 +249,43 @@ mod tests {
         assert!(check_filters("other", "macos", &args, &expected).is_err());
         assert!(check_filters("build-signal-integration", "linux", &args, &expected).is_err());
     }
+
+    #[test]
+    fn only_the_macos_install_fixtures_can_omit_linux_only_cases() {
+        let mut c = template("process-fixtures-integration");
+        c.package = "hgl-ai-install".into();
+        c.name = "sys::tests::exec_runs".into();
+        let expected = Cases::from([(c, "listed".into())]);
+        for linux_only in [
+            "host::deploy::tests::git_refuses_a_redirect",
+            "service::standby::only_the_configured_uid",
+        ] {
+            let args = [
+                "-p",
+                "hgl-ai-install",
+                "--lib",
+                "--",
+                "sys::tests::exec_",
+                linux_only,
+            ];
+            check_filters("process-fixtures-integration", "macos", &args, &expected).unwrap();
+            assert!(
+                check_filters("process-fixtures-integration", "linux", &args, &expected).is_err()
+            );
+            assert!(check_filters("other", "macos", &args, &expected).is_err());
+            let other = [
+                "-p",
+                "hgl-ai",
+                "--lib",
+                "--",
+                "sys::tests::exec_",
+                linux_only,
+            ];
+            assert!(
+                check_filters("process-fixtures-integration", "macos", &other, &expected).is_err()
+            );
+        }
+        let args = ["-p", "hgl-ai-install", "--lib", "--", "sys::tests::stale"];
+        assert!(check_filters("process-fixtures-integration", "macos", &args, &expected).is_err());
+    }
 }

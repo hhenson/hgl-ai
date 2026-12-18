@@ -666,6 +666,18 @@ fn check_filters(step: &str, platform: &str, args: &[&str], expected: &Cases) ->
         {
             continue;
         }
+        // The real git and service-socket cases are Linux-only in the shared install fixtures.
+        if platform == "macos"
+            && step == "process-fixtures-integration"
+            && args.windows(2).any(|p| p == ["-p", "hgl-ai-install"])
+            && matches!(
+                arg,
+                "host::deploy::tests::git_refuses_a_redirect"
+                    | "service::standby::only_the_configured_uid"
+            )
+        {
+            continue;
+        }
         ensure!(
             expected.keys().any(|c| if args.contains(&"--exact") {
                 c.name == arg
@@ -1076,6 +1088,9 @@ mod tests {
             error.starts_with("2 unscheduled compiled cases:"),
             "{error}"
         );
+        for name in ["name: \"works\"", "name: \"other\""] {
+            assert!(error.contains(name), "{error}");
+        }
         assert!(rows.is_empty());
         account(&mut rows, compiled, true).unwrap();
         assert_eq!(rows[0].outcome, "unscheduled");
