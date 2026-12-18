@@ -164,8 +164,8 @@ lander_forge_user LANDER_FORGE_LOGIN
 backup MIRROR_URL_WITH_{repo} OFF_HOST_DIR
 ```
 
-`controller` is the bridge's login; `controller_seat` is its seat (`[github]
-controller`), which the bridge passes the staging helper last.
+The first row is the bridge's login; `controller_seat` is its seat (the
+`[github]` controller seat), which the bridge passes the staging helper last.
 From the `forge` to `backup` rows the script renders `[forge_install]`,
 `[forge_install.credential]` (that user, `role = "lander"`, the
 `lander_token` file) and `[forge_install.backup]`, as in
@@ -195,7 +195,7 @@ profile's rows, no owed systemd reload, `grants.done` for the current
 registry, binary and configuration, the sudoers fragments as rendered,
 root's `sudo -n -l` for the exact staging command from the controller as the
 lander, the controller's own `sudo -k -n` run of that exact command, from
-`controller` and ending in `controller_seat` as the bridge passes it, reaching an argument recorder that only its private mount namespace
+the bridge's login and ending in `controller_seat` as the bridge passes it, reaching an argument recorder that only its private mount namespace
 sees at the helper's path (nothing is staged), the
 deploy installation's `verify`, the lander unit `disabled` and `inactive`,
 and the lander's `doctor --landing preflight --landing-candidate hgl-ai`.
