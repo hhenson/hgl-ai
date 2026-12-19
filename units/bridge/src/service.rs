@@ -87,8 +87,12 @@ pub(super) async fn start(
         turns: Turns::new(),
         drain,
     };
+    let replay_bus = bus.clone();
     let task = tokio::spawn(async move {
-        let result = bridge.serve_inbox(rules, rx).await;
+        let result = tokio::select! {
+            result = bridge.serve_inbox(rules, rx) => result,
+            result = requests::serve_replays(replay_bus) => result,
+        };
         if let Err(e) = &result {
             tracing::error!("seat loop stopped: {e}");
         }

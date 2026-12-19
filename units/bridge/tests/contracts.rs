@@ -1198,62 +1198,132 @@ async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
 
 #[tokio::test(start_paused = true)]
 async fn a_restart_reuses_the_ask_id_before_send_and_after_a_lost_reply() {
-    use futures::StreamExt;
     for sent in [false, true] {
-        let mut h = H::new(json!([])).await;
-        h.roles.answer("assign.json").unwrap();
-        let builder = h.p.connect(&h.p.identity("builder"));
-        let mut requests = builder.requests("builder").await.unwrap();
-        let running = h.start().await;
-        h.state("idle", None).await;
-        let admitted = h.p.hub.gate(&format!("wrote:{SEAT}"));
-        let place = h.send("replay-ask").await;
-        admitted.reached().await;
-        let journaled = h.p.hub.gate(&format!("wrote:{SEAT}"));
-        admitted.open();
-        journaled.reached().await;
-        let ask = h.record().await["asks"][0].clone();
-        assert!(h.events("req.builder.run").is_empty());
-        if sent {
-            journaled.open();
-            let first = requests.next().await.unwrap().unwrap();
-            assert_eq!(first.message.as_ref().unwrap().env.id, ask["id"]);
-            // Taken and acted on, but the reply never reached the bridge.
-            first.ack().await.unwrap();
-        }
-        running.stop().await.unwrap();
-        let running = h.start().await;
-        let retried = requests.next().await.unwrap().unwrap();
-        let m = retried.message.as_ref().unwrap();
-        assert_eq!(m.env.id, ask["id"]);
-        assert_eq!(m.body, ask["request"]["body"]);
-        assert_eq!(
-            m.env.about.as_ref().unwrap().ask.as_deref(),
-            Some(m.env.id.as_str())
-        );
-        let reply = if sent {
-            json!({"id":m.env.id,"state":"accepted","value":{"id":m.body["id"]},"repeated":true})
-        } else {
-            kit::Reply::refused("no builder").body(&m.env.id)
-        };
-        builder.answer(m, reply).await.unwrap();
-        retried.ack().await.unwrap();
-        h.p.hub
-            .until(|hub| {
-                hub.writes()
-                    .iter()
-                    .rev()
-                    .find(|w| w.name == SEAT)
-                    .is_some_and(|w| w.value["asks"][0].get("request").is_none())
-            })
-            .await;
-        h.ack(&place).await;
-        assert_eq!(
-            h.record().await["asks"].as_array().unwrap().len(),
-            usize::from(sent)
-        );
-        assert_eq!(h.roles.runs().len(), 1);
-        running.stop().await.unwrap();
-        h.check();
+        replay_after_cut(sent, false).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_moved_seat_replays_unsent_and_unconfirmed_asks_through_the_original_sender() {
+    for sent in [false, true] {
+        replay_after_cut(sent, true).await;
+    }
+}
+
+async fn replay_after_cut(sent: bool, moved: bool) {
+    use futures::StreamExt;
+    let mut h = H::new(json!([])).await;
+    h.roles.answer("assign.json").unwrap();
+    let builder = h.p.connect(&h.p.identity("builder"));
+    let mut requests = builder.requests("builder").await.unwrap();
+    let running = h.start().await;
+    h.state("idle", None).await;
+    let admitted = h.p.hub.gate(&format!("wrote:{SEAT}"));
+    let place = h.send("replay-ask").await;
+    admitted.reached().await;
+    let journaled = h.p.hub.gate(&format!("wrote:{SEAT}"));
+    admitted.open();
+    journaled.reached().await;
+    let ask = h.record().await["asks"][0].clone();
+    assert!(h.events("req.builder.run").is_empty());
+    if sent {
+        journaled.open();
+        let first = requests.next().await.unwrap().unwrap();
+        assert_eq!(first.message.as_ref().unwrap().env.id, ask["id"]);
+        // Taken and acted on, but the reply never reached the bridge.
+        first.ack().await.unwrap();
+    }
+    running.stop().await.unwrap();
+    let mut replacement = None;
+    let start_replacement = |h: &H| {
+        let mut opts = h.opts.clone();
+        opts.host = "second".into();
+        opts.data_dir.push("second");
+        Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
+    };
+    if moved {
+        let mut config = rules(json!([]));
+        config["accounts"]["login"]["host"] = json!("second");
+        h.change(config).await;
+        if sent {
+            // The new host claims an expired lease while the sender is
+            // still down. The sender must pick up the outstanding replay.
+            h.p.clock.advance(chrono::Duration::minutes(3));
+            replacement = Some(start_replacement(&h).await.unwrap());
+            h.p.hub
+                .until(|hub| {
+                    hub.writes().iter().any(|w| {
+                        w.name == format!("doc.bridge.replay.{PLAYED_HOST}")
+                            && w.value["request"]["id"] == ask["id"]
+                    })
+                })
+                .await;
+        }
+    }
+    let mut running = h.start().await;
+    if moved && !sent {
+        // In the opposite order the sender releases the retired seat
+        // before the new host takes it.
+        h.check_loop(&mut running).await;
+        assert!(h.record().await.get("serving").is_none());
+        replacement = Some(start_replacement(&h).await.unwrap());
+    }
+    let retried = requests.next().await.unwrap().unwrap();
+    let m = retried.message.as_ref().unwrap();
+    assert_eq!(m.env.id, ask["id"]);
+    assert_eq!(m.body, ask["request"]["body"]);
+    assert_eq!(m.env.sender, h.p.identity("bridge"));
+    assert_eq!(m.env.seat.as_deref(), Some("desk"));
+    assert_eq!(m.env.role.as_deref(), Some("designer"));
+    if sent {
+        assert_eq!(m.env.fixed(), h.events("req.builder.run")[0].env.fixed());
+    }
+    assert_eq!(
+        m.env.about.as_ref().unwrap().ask.as_deref(),
+        Some(m.env.id.as_str())
+    );
+    h.roles.answer(CLEAN).unwrap();
+    let queued = h.send("after-replay").await;
+    let reply = if sent {
+        json!({"id":m.env.id,"state":"accepted","value":{"id":m.body["id"]},"repeated":true})
+    } else {
+        kit::Reply::refused("no builder").body(&m.env.id)
+    };
+    builder.answer(m, reply).await.unwrap();
+    retried.ack().await.unwrap();
+    h.p.hub
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .rev()
+                .find(|w| w.name == SEAT)
+                .is_some_and(|w| w.value["asks"][0].get("request").is_none())
+        })
+        .await;
+    h.ack(&place).await;
+    assert_eq!(
+        h.record().await["asks"].as_array().unwrap().len(),
+        usize::from(sent)
+    );
+    if sent {
+        let (examples, _) = h.p.contracts.examples("note.test.v1").unwrap();
+        let mut answer = examples[0].value.clone();
+        answer["env"]["about"]["ask"] = ask["id"].clone();
+        h.p.seat = "desk".into();
+        let (_, place) = h.p.give(&answer, false).unwrap();
+        h.ack(&place).await;
+    }
+    h.ack(&queued).await;
+    let runs = h.roles.runs();
+    assert_eq!(runs.len(), 2 + usize::from(sent));
+    assert_eq!(
+        runs.last().unwrap()["request"]["notes"][0]["note"]["env"]["id"],
+        "after-replay"
+    );
+    if let Some(second) = replacement {
+        assert_eq!(h.record().await["serving"], "second");
+        second.stop().await.unwrap();
+    }
+    running.stop().await.unwrap();
+    h.check();
 }

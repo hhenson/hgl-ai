@@ -101,6 +101,142 @@ pub(super) async fn submitted(
     }
 }
 
+fn draft_for(bus: &Bus, seat: &str, ask: &Value) -> Result<Draft> {
+    let request = &ask["request"];
+    let kind = match ask["kind"].as_str() {
+        Some("build") => "req.builder.run",
+        Some("test") => "req.tester.run",
+        _ => anyhow::bail!("unexpected request kind"),
+    };
+    let id = ask["id"].as_str().context("missing request id")?;
+    let body = &request["body"];
+    let about: kit::About = serde_json::from_value(request["about"].clone())?;
+    ensure!(
+        about.ask.as_deref() == Some(id) && body["notify"] == seat && body["id"] == ask["ref"],
+        "wrong pending request"
+    );
+    bus.check(&format!("{kind}.v1"), body)?;
+    Ok(Draft::new(kind, body.clone())
+        .id(id)
+        .about(about)
+        .from_seat(
+            seat,
+            request["role"].as_str().context("missing request role")?,
+        ))
+}
+
+fn mailbox(sender: &str) -> Result<String> {
+    let host = sender
+        .strip_prefix("bridge.")
+        .context("invalid request sender")?;
+    ensure!(
+        kit::hub::is_seat(host) && !host.contains('_'),
+        "invalid host"
+    );
+    Ok(format!("doc.bridge.replay.{host}"))
+}
+
+// The new lease holder supplies only a reference. Read the original
+// draft here, under the identity that the hub bound to its request ID.
+async fn resend(bus: &Bus, reference: &Value, until: Time) -> Result<Value> {
+    let seat = reference["seat"]
+        .as_str()
+        .filter(|s| kit::hub::is_seat(s))
+        .context("invalid seat")?;
+    let key = format!("{}{seat}", dispatch::CONTROL);
+    let record = bus.hub.doc_get(&key).await?.context("missing seat")?.value;
+    ensure!(
+        record["serving"].is_string()
+            && record["serving"] == reference["owner"]
+            && record["seat"] == json!({"kind":"control","name":seat}),
+        "seat moved"
+    );
+    let ask = record["asks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["id"] == reference["id"] && a["request"]["sender"] == bus.hub.identity())
+        .context("ask no longer pending")?;
+    let draft = draft_for(bus, seat, ask)?;
+    ensure!(bus.hub.clock().now() < until, "replay expired");
+    let kit::Answer::Reply(reply) = bus.hub.request(draft.clone(), until).await? else {
+        anyhow::bail!("unanswered replay")
+    };
+    checked(bus, &draft, &reply)?;
+    Ok(reply.to_json())
+}
+
+// The sender may no longer serve any seats. Keep its replay listener
+// independent of the lease loop and of the mailbox for turn controls.
+pub(super) async fn serve_replays(bus: Bus) -> Result<()> {
+    let key = mailbox(bus.hub.identity())?;
+    let mut inbox = bus.hub.doc_watch(&key).await?;
+    while let Some(doc) = inbox.next().await {
+        let doc = doc?;
+        let Some(request) = doc.value.get("request") else {
+            continue;
+        };
+        let Some(until) = doc.value["until"]
+            .as_str()
+            .and_then(kit::clock::parse_stamp)
+        else {
+            continue;
+        };
+        if until <= bus.hub.clock().now() {
+            continue;
+        }
+        // A missing or uncertain reply leaves the owner's journal intact.
+        let answer = resend(&bus, request, until).await.unwrap_or(Value::Null);
+        routing::respond(&bus, &doc, answer).await?;
+    }
+    anyhow::bail!("replay mailbox closed")
+}
+
+async fn replay(bus: &Bus, record: &Document, seat: &str, id: &str) -> Result<()> {
+    let (draft, sender) = {
+        let doc = record.lock().await;
+        let Some(ask) = doc.value["asks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|a| a["id"] == id && a.get("request").is_some())
+        else {
+            // A cancellation won before the replay started.
+            return Ok(());
+        };
+        let sender = ask["request"]["sender"]
+            .as_str()
+            .context("missing sender")?;
+        (draft_for(bus, seat, ask)?, sender.to_owned())
+    };
+    if sender == bus.hub.identity() {
+        submit(bus, record, draft, true).await?;
+    } else {
+        let key = mailbox(&sender)?;
+        let owner = bus
+            .hub
+            .identity()
+            .strip_prefix("bridge.")
+            .context("invalid owner")?;
+        let reference = json!({"seat":seat,"owner":owner,"id":id});
+        let until = bus.hub.clock().now() + chrono::Duration::seconds(60);
+        let reply = routing::exchange(bus, &key, reference, until)
+            .await
+            .map_err(|_| Unknown(id.into()))?;
+        let message = Message::decode(&serde_json::to_vec(&reply)?, kit::Place::new("replies", 0))
+            .map_err(|_| Unknown(id.into()))?;
+        submitted(
+            bus,
+            record,
+            &draft,
+            true,
+            Ok(kit::Answer::Reply(Box::new(message))),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 impl SeatRt {
     // Drive recovery alongside the inbox. A silent builder must never
     // prevent a lease refresh, an answer note or a cancellation.
@@ -110,55 +246,24 @@ impl SeatRt {
         }
         let doc = self.doc.lock().await;
         for ask in doc.value["asks"].as_array().into_iter().flatten() {
-            let Some(request) = ask.get("request") else {
-                continue;
-            };
-            if self.running.as_ref().is_some_and(|r| ask["turn"] == r.id)
-                || request["sender"] != bus.hub.identity()
+            if ask.get("request").is_none()
+                || !dispatch::waiting(ask)
+                || self.running.as_ref().is_some_and(|r| ask["turn"] == r.id)
             {
                 continue;
             }
-            let kind = match ask["kind"].as_str() {
-                Some("build") => "req.builder.run",
-                Some("test") => "req.tester.run",
-                _ => continue,
-            };
-            let id = ask["id"].as_str().context("missing request id")?;
-            let body = &request["body"];
-            let about: kit::About = serde_json::from_value(request["about"].clone())?;
-            ensure!(
-                about.ask.as_deref() == Some(id)
-                    && body["notify"] == self.cfg.name
-                    && body["id"] == ask["ref"],
-                "wrong pending request"
-            );
-            bus.check(&format!("{kind}.v1"), body)?;
-            let draft = Draft::new(kind, body.clone())
-                .id(id)
-                .about(about)
-                .from_seat(
-                    &self.cfg.name,
-                    request["role"].as_str().context("missing request role")?,
-                );
+            let id = ask["id"].as_str().context("missing request id")?.to_owned();
+            let seat = self.cfg.name.clone();
             let record = self.doc.clone();
             let bus = bus.clone();
             self.replays.spawn(async move {
-                // A cancellation can win between scheduling and first send.
-                if record.lock().await.value["asks"]
-                    .as_array()
-                    .is_some_and(|asks| {
-                        asks.iter().any(|a| {
-                            a["id"] == draft.id.as_deref().unwrap() && a.get("request").is_some()
-                        })
-                    })
-                {
-                    match submit(&bus, &record, draft, true).await {
-                        Ok(_) => {}
-                        Err(e) if e.is::<Unknown>() => tracing::warn!("{e}"),
-                        Err(e) => return Err(e),
+                match replay(&bus, &record, &seat, &id).await {
+                    Err(e) if e.is::<Unknown>() => {
+                        tracing::warn!("{e}");
+                        Ok(())
                     }
+                    other => other,
                 }
-                Ok(())
             });
         }
         Ok(())

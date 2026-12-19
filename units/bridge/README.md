@@ -41,9 +41,13 @@ request identity and reply in the seat revision that removes the ask.
 
 The shared request consumer locates a turn or wait by the serving seat
 document. A remote owner receives the request by revision through
-`doc.bridge.run.<host>` and answers in the same slot. A pending build
-or test ask retains its draft until a confirmed reply. The original
-bridge can replay it under the same ID after a cut.
+`doc.bridge.run.<host>` and answers in the same slot. Waiters wake on
+a revision or slot expiry. A pending build or test ask retains its
+draft until a confirmed reply or durable cancellation. After a move,
+the new lease holder sends the seat and ask ID to the original bridge
+via `doc.bridge.replay.<host>`. That bridge reads the saved draft and
+resubmits under its original ID and identity. Only the current holder
+updates the seat. An uncertain outcome leaves the draft for recovery.
 
 The contract tests use the kit command player and memory hub. The
 manifest names the six note kinds used for answer and closure checks.
