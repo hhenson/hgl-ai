@@ -1,0 +1,27 @@
+{
+  "seat": "impl-1",
+  "role": "implementor",
+  "runtime": "codex",
+  "family": "gpt",
+  "model": "gpt-6.1-sol",
+  "host": "build-1",
+  "state": "waiting",
+  "activity": {
+    "observed_since": "20261218T100000Z",
+    "last_turn_ended_at": "20261218T164700Z"
+  },
+  "waits": {
+    "on": "build",
+    "result": "not-run",
+    "ask": "req-build-impl-1-2385-7",
+    "build_id": "b-7f3a21",
+    "builder": "builder-b1",
+    "reason": "no builder of linux aarch64 is registered",
+    "cause": "no-builder",
+    "since": "20261218T164830Z"
+  },
+  "folded": {
+    "place": 88120,
+    "id": "builder-not-run-20261218-164830-8a0f32"
+  }
+}

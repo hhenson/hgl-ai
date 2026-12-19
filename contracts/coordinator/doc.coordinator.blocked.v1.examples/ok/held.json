@@ -1,0 +1,26 @@
+{
+  "task": {
+    "repo": "hgl-ai",
+    "issue": 2399
+  },
+  "item": "2399",
+  "host": "build-1",
+  "assignment": {
+    "seat": "impl-2",
+    "tree_host": "build-1",
+    "handoff_seq": null,
+    "created_at": "20261218T160000Z"
+  },
+  "waiver": null,
+  "start": null,
+  "state": "blocked",
+  "reasons": [
+    {
+      "code": "dispatch_hold",
+      "reference": "7",
+      "since": "20261218T160000Z",
+      "detail": "hold 7: disk check",
+      "clears": "clear the dispatch hold"
+    }
+  ]
+}

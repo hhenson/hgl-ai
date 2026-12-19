@@ -1,0 +1,217 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "evt.coordinator.decision: v2's RoutingEvent (crates/proto/src/routing.rs), which v2 publishes on its routing stream with a decision-routing sidecar. Nothing is taken from decision-controller and decision-owner: no code publishes them. v2's id, at and by are the envelope's id, time and sender, and its task is the envelope's about (repo, issue), with the head the decision is for in about.head (added: the card has one decision for each task, head and step); none is repeated in the body (#2382's mapping).",
+  "properties": {
+    "trigger": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "v2's trigger: the place of the message the decision answers, or 0. Here a place in EVT (evt.>): the coordinator reads events, where v2's trigger is a seq of its notes stream. The note that the decision issues is `note`, a place in NOTE."
+    },
+    "rule": {
+      "type": "string",
+      "description": "v2's rule: its name in the coordinator's rules, such as ready-review; `override` for a step. v2 does not check it (a literal in its code): no pattern."
+    },
+    "action": {
+      "type": "string",
+      "enum": [
+        "review",
+        "escalate",
+        "forward",
+        "sendback",
+        "rejected_receipt",
+        "candidate",
+        "superseded",
+        "carried",
+        "park",
+        "alert",
+        "assign",
+        "signoff",
+        "land",
+        "landed",
+        "closed",
+        "pin",
+        "debug",
+        "write-tests",
+        "again",
+        "release",
+        "block",
+        "unblock"
+      ],
+      "description": "The card's step. v2's RoutingEvent actions (review to alert) and, added for the card's notes and asks, assign to unblock. escalate is the card's pass to the controller seat."
+    },
+    "to": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "v2's to: the seat the step goes to, or null."
+    },
+    "reason": {
+      "type": "string",
+      "description": "v2's reason. v2 does not check it: no bound."
+    },
+    "candidates": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+        "description": "A seat name: v2's seat rule."
+      },
+      "description": "v2's candidates."
+    },
+    "state": {
+      "type": "string",
+      "enum": [
+        "applied",
+        "not-acted"
+      ],
+      "description": "v2's state, applied. not-acted is added (the card): a new rule that runs without acting; its decision is not acted on."
+    },
+    "supersedes": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "v2's supersedes: the envelope id of the earlier decision that this one replaces, which is in force no longer."
+    },
+    "override": {
+      "type": "object",
+      "description": "Added (the card): the step is an override's, by its request.",
+      "properties": {
+        "request": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        },
+        "over": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "--over SEAT."
+        }
+      },
+      "required": [
+        "request"
+      ]
+    },
+    "note": {
+      "type": "object",
+      "description": "Added (#2391: state folds doc.state.task's pending and slot from events, and before a turn admits it an assign or sendback is in no other event): the note that this decision issued, as the hub acknowledged it. v2's cap.rs fold keys a pending row by that note's seq in its notes stream, and evt.bridge.turn names the note by the same place in its `notes`, so state keys the row by it and admission finds it. The coordinator publishes the note first, its about.step naming this decision's id, and then this decision with the note's place; a step cut short between the two (a restart) finds its note by that id, publishes no second note, and then publishes this decision, so every such note gets its decision. The bridge can admit the note, and end it, before this decision is folded: doc.state.task's pending and ended_early say how the two combine in either order, and a late decision neither puts admitted work back in flight nor reopens ended work. State reads events and not NOTE (page 3), so class and branch come to it here. Required for an applied assign or sendback; absent where the decision was not acted on.",
+      "properties": {
+        "stream": {
+          "const": "NOTE",
+          "description": "The stream of note.> (contracts/common/hub.toml)."
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The note's number in NOTE: v2's Assignment.seq, doc.state.task's pending and slot seq."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The note's envelope id: v2's event id rule."
+        },
+        "time": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "The note's env.time, v2's Note.created_at: the `at` of doc.state.task's last and seats for this note."
+        },
+        "class": {
+          "type": "string",
+          "enum": [
+            "simple",
+            "standard",
+            "complex"
+          ],
+          "description": "The note's class where it sets one (note.assign, note.sendback): v2's Assignment.class, as cap.rs fold takes it from the note."
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The note's branch where it names one (note.sendback): v2's Assignment.branch."
+        }
+      },
+      "required": [
+        "stream",
+        "seq",
+        "id",
+        "time"
+      ]
+    }
+  },
+  "required": [
+    "trigger",
+    "rule",
+    "action",
+    "to",
+    "reason",
+    "candidates",
+    "state"
+  ],
+  "oneOf": [
+    {
+      "description": "An applied assign or sendback: it names its note and the seat it goes to, the pending row's seat.",
+      "properties": {
+        "state": {
+          "const": "applied"
+        },
+        "action": {
+          "enum": [
+            "assign",
+            "sendback"
+          ]
+        },
+        "to": {
+          "type": "string",
+          "description": "A seat, never null: the note's recipient."
+        }
+      },
+      "required": [
+        "note"
+      ]
+    },
+    {
+      "description": "An applied step of another action: it names its note where it issued one (review, signoff, landed, closed, pin, debug, write-tests, a pass to the controller seat), and none where it asks or records only.",
+      "properties": {
+        "state": {
+          "const": "applied"
+        },
+        "action": {
+          "enum": [
+            "review",
+            "escalate",
+            "forward",
+            "rejected_receipt",
+            "candidate",
+            "superseded",
+            "carried",
+            "park",
+            "alert",
+            "signoff",
+            "land",
+            "landed",
+            "closed",
+            "pin",
+            "debug",
+            "write-tests",
+            "again",
+            "release",
+            "block",
+            "unblock"
+          ]
+        }
+      }
+    },
+    {
+      "description": "Not acted on: no note was issued.",
+      "properties": {
+        "state": {
+          "const": "not-acted"
+        },
+        "note": {
+          "enum": []
+        }
+      }
+    }
+  ]
+}

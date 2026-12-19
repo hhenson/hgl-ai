@@ -1,0 +1,14 @@
+{
+  "repo": "alpha",
+  "number": 12,
+  "head": "2222222222222222222222222222222222222222",
+  "draft": false,
+  "bot": "clean",
+  "unresolved": 0,
+  "checks": "green",
+  "updated": "20260105T115500Z",
+  "folded": {
+    "place": 501,
+    "id": "pull-request-3d4e5f60718293a4b5c6d7e8"
+  }
+}

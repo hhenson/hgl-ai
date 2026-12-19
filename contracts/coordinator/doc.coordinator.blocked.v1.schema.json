@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.coordinator.blocked.<repo>.<n>: the blocked state of a task (the card leaves it unnamed). v2's Dispatch with Verdict blocked, which v2 computes at each dispatch with no revision. Here it is a document: its revision is the bucket's, and unblock names it. The key is deleted when the task is unblocked.",
+  "properties": {
+    "task": {
+      "type": "object",
+      "description": "Added: the task (the document's key).",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "An issue or pull request number."
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ]
+    },
+    "item": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "v2's item: the sequence item, or the task. 1 to 64: v2's valid_id (crates/gh/src/sequence.rs:80)."
+    },
+    "host": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "v2's host: the serving host, or null. Unchecked in v2."
+    },
+    "assignment": {
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "v2's Assignment.",
+          "properties": {
+            "seat": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat name: v2's seat rule."
+            },
+            "tree_host": {
+              "type": "string",
+              "description": "v2's tree_host (TreeRecord.host). Unchecked in v2."
+            },
+            "handoff_seq": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "created_at": {
+              "type": "string",
+              "description": "v2's created_at (TreeRecord.created_at). Unchecked in v2."
+            }
+          },
+          "required": [
+            "seat",
+            "tree_host",
+            "handoff_seq",
+            "created_at"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "waiver": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "v2's waiver: a reference to the owner's waiver, or null. Unchecked in v2."
+    },
+    "start": {
+      "type": "null",
+      "description": "v2's start: null while blocked."
+    },
+    "state": {
+      "const": "blocked",
+      "description": "v2's Verdict, flattened: only blocked is kept as a document."
+    },
+    "reasons": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "v2's Block (crates/gh/src/sequence/dispatch.rs).",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "v2's Block code: record_unavailable, drain, dispatch_hold, seat_unavailable, host_asleep, bridge_draining, active_turn, assignment_missing, reassigned, owner_question_label, predecessor_cleanup, assignment_ended, assignment_changed, owner_question, usage_* and fallback_reserved; and, added for the card, waits_on_change (reference: REPO#PR). v2 does not check it (a literal in its code): no pattern."
+          },
+          "reference": {
+            "type": "string",
+            "description": "v2's reference: the record the block reads. Unchecked in v2."
+          },
+          "since": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          },
+          "detail": {
+            "type": "string",
+            "description": "v2's detail. Unchecked in v2."
+          },
+          "clears": {
+            "type": "string",
+            "description": "v2's clears: what ends the block. Unchecked in v2."
+          }
+        },
+        "required": [
+          "code",
+          "reference",
+          "since",
+          "detail",
+          "clears"
+        ]
+      },
+      "description": "What the task waits on."
+    }
+  },
+  "required": [
+    "task",
+    "item",
+    "state",
+    "reasons"
+  ]
+}

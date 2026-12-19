@@ -1,0 +1,42 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2399,
+  "last": {
+    "seq": 88010,
+    "kind": "assign",
+    "sender": "coordinator",
+    "recipient": "impl-2",
+    "at": "20261218T172000Z"
+  },
+  "seats": {
+    "coordinator": {
+      "seq": 88010,
+      "kind": "assign",
+      "sender": "coordinator",
+      "recipient": "impl-2",
+      "at": "20261218T172000Z"
+    },
+    "impl-2": {
+      "seq": 88010,
+      "kind": "assign",
+      "sender": "coordinator",
+      "recipient": "impl-2",
+      "at": "20261218T172000Z"
+    }
+  },
+  "pending": [
+    {
+      "seat": "impl-2",
+      "seq": 88010,
+      "class": "huge",
+      "in_flight": true
+    }
+  ],
+  "slot": {
+    "seq": 88010
+  },
+  "folded": {
+    "place": 88012,
+    "id": "route-7ad83cf028a9bca558f257931bcebf67e304846a5e321af0da108e399005a798"
+  }
+}

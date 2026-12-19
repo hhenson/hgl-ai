@@ -1,0 +1,239 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.coordinator: the body of req.coordinator.override for the ways on the coordinator's card. v2 has no operator step: a decision is replaced only by a later one (supersedes), and nothing clears a Block by hand. skip and unskip are every service's, in common's override.v1. The item and the value are named as common's override.v1 names them: the task is the item, by the envelope's repo and issue, and what a step takes is the value. step is two branches by its step: one that acts on a change requires the pull request and its head (3-contracts.md, the way out), and the others, such as a task-only assign, do not. unblock is a way of its own, with the revision, and never a step: a delayed step cannot clear a block it was not read for.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "way": {
+          "const": "step",
+          "description": "step TASK STEP (override a constraint), for a step that acts on a change: the pull request and its head are required (the way out: a way that acts on a change names the pull request with its head, as the operator read it, and the coordinator refuses where it has moved; the card: the step is taken for the seat and the head that the operator names). A head alone does not name the change: two pull requests can share a head."
+        },
+        "item": {
+          "type": "object",
+          "description": "The task, by the envelope's names (about.repo, about.issue), and the change, by common's override.v1 item.pr and item.head.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The task's issue."
+            },
+            "pr": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The pull request the step acts on, as the operator read it (common's override.v1 item.pr)."
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The head the step is for, as the operator read it."
+            }
+          },
+          "required": [
+            "repo",
+            "issue",
+            "pr",
+            "head"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The operator's reason (common's override.v1)."
+        },
+        "thread": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The thread of the owner's direction, where there is one (common's override.v1)."
+        },
+        "value": {
+          "type": "object",
+          "description": "What the step takes: the step, and the seat it goes to.",
+          "properties": {
+            "step": {
+              "type": "string",
+              "enum": [
+                "review",
+                "sendback",
+                "rejected_receipt",
+                "candidate",
+                "superseded",
+                "carried",
+                "park",
+                "signoff",
+                "land",
+                "pin",
+                "again"
+              ],
+              "description": "The step to take now: one that acts on the change at a head (a review, a receipt's step, a sign-off, a landing, its pin, a parked Ready, and again for a gate)."
+            },
+            "to": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "The seat the step goes to (RoutingEvent's to)."
+            },
+            "over": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "--over SEAT: the first seat's bridge does not answer."
+            }
+          },
+          "required": [
+            "step",
+            "to"
+          ]
+        }
+      },
+      "required": [
+        "way",
+        "item",
+        "value",
+        "reason"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "way": {
+          "const": "step",
+          "description": "step TASK STEP (override a constraint), for a step that acts on no change: no head is needed, as for work with no change yet."
+        },
+        "item": {
+          "type": "object",
+          "description": "The task, by the envelope's names (about.repo, about.issue).",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The task's issue."
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The head the step is for, where it acts on a change, as the operator read it."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The operator's reason (common's override.v1)."
+        },
+        "thread": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The thread of the owner's direction, where there is one (common's override.v1)."
+        },
+        "value": {
+          "type": "object",
+          "description": "What the step takes: the step, and the seat it goes to.",
+          "properties": {
+            "step": {
+              "type": "string",
+              "enum": [
+                "escalate",
+                "forward",
+                "alert",
+                "assign",
+                "landed",
+                "closed",
+                "debug",
+                "write-tests",
+                "release",
+                "block"
+              ],
+              "description": "The step to take now: one that acts on the task or a seat, not on a change at a head. unblock is not a step: it is the way unblock, which names the revision of the blocked state (--at)."
+            },
+            "to": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "The seat the step goes to (RoutingEvent's to)."
+            },
+            "over": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "--over SEAT: the first seat's bridge does not answer."
+            }
+          },
+          "required": [
+            "step",
+            "to"
+          ]
+        }
+      },
+      "required": [
+        "way",
+        "item",
+        "value",
+        "reason"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "way": {
+          "const": "unblock",
+          "description": "unblock TASK (rewrite a record)."
+        },
+        "item": {
+          "type": "object",
+          "description": "The task, by the envelope's names (about.repo, about.issue).",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The task's issue."
+            },
+            "at": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "--at REVISION: the revision of doc.coordinator.blocked that `why` showed."
+            }
+          },
+          "required": [
+            "repo",
+            "issue",
+            "at"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The operator's reason (common's override.v1)."
+        },
+        "thread": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The thread of the owner's direction, where there is one (common's override.v1)."
+        }
+      },
+      "required": [
+        "way",
+        "item",
+        "reason"
+      ]
+    }
+  ]
+}

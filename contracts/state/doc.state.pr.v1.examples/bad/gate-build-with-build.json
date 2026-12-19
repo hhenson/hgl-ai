@@ -1,0 +1,31 @@
+{
+  "repo": "hgl-ai",
+  "number": 2420,
+  "head": "081758b904176822cd468d609fe391b124fd07d3",
+  "draft": false,
+  "bot": "clean",
+  "unresolved": 0,
+  "checks": "pass",
+  "updated": "20261218T163000Z",
+  "gate_main": "dd89230b3cad6c215c3fa63ace259db25906413a",
+  "waits": {
+    "on": "gate",
+    "since": "20261218T164107Z",
+    "result": "not-run",
+    "main": "dd89230b3cad6c215c3fa63ace259db25906413a",
+    "platforms": [
+      {
+        "work": "build",
+        "build": "20261218-172959-0c1d2e",
+        "platform": "linux-arm64",
+        "id": "20261218-172959-0c1d2e",
+        "reason": "no builder of linux aarch64",
+        "cause": "no-builder"
+      }
+    ]
+  },
+  "folded": {
+    "place": 88130,
+    "id": "01JFH000000000000000000056"
+  }
+}

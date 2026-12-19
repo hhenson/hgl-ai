@@ -1,0 +1,52 @@
+{
+  "host": "build-1",
+  "bridge": {
+    "id": "0123456789abcdef.fedcba9876543210",
+    "pid": 1234,
+    "upgrading": false,
+    "draining_since": "20261218T150000Z"
+  },
+  "seats": [
+    {
+      "seat": "w3",
+      "role": "implementor",
+      "runtime": "codex",
+      "family": "gpt",
+      "model": "gpt-6.1-sol",
+      "held": {
+        "id": 6,
+        "reason": "kernel update",
+        "queued": 1,
+        "rules": 52
+      },
+      "activity": {
+        "observed_since": "20261218T040200Z",
+        "last_turn_ended_at": "20261218T152000Z"
+      }
+    }
+  ],
+  "memcap_gb": 64,
+  "work_root_free_gb": 812,
+  "updated_at": "20261218T152100Z",
+  "accounts_capable": true,
+  "folded": {
+    "place": 88400,
+    "id": "bridge-drain-build-1-6"
+  },
+  "power": {
+    "state": "awake"
+  },
+  "boot": "20261218T040000Z",
+  "units": [
+    {
+      "unit": "bridge",
+      "version": "3.0.0",
+      "boot": "20261218T040000Z"
+    }
+  ],
+  "drain": {
+    "hold": 6,
+    "boot": "20261218T040000Z",
+    "outcome": "halted"
+  }
+}

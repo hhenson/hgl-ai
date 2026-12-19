@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "evt.usage.spent: v2's QuotaRefusal (crates/proto/src/usage.rs), which v2 publishes as kind allowance-spent (Event::for_refusal). v2's ending {kind: allowance-spent} is left out: the kind says it.",
+  "properties": {
+    "kind": {
+      "const": "quota_refusal",
+      "description": "v2 writes this tag always and does not require it on read."
+    },
+    "runtime": {
+      "type": "string",
+      "enum": [
+        "claude",
+        "codex",
+        "agy",
+        "kimi"
+      ],
+      "description": "v2's Runtime."
+    },
+    "profile": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "A profile name: v2 requires it to parse as a family (crates/config/src/lib.rs, Config::validate)."
+    },
+    "account": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{12}$",
+      "description": "v2's 12-hex fingerprint of the runtime's account id."
+    },
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "The host: v2's host label check (crates/config/src/lib.rs, Config::validate)."
+    },
+    "seat": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "A seat name: v2's seat rule."
+    },
+    "family": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "A model family: v2's family rule."
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+    }
+  },
+  "required": [
+    "runtime",
+    "account",
+    "host",
+    "seat",
+    "family",
+    "model",
+    "at"
+  ]
+}

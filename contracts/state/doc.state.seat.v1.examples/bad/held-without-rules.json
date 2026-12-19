@@ -1,0 +1,26 @@
+{
+  "seat": "impl-2",
+  "role": "implementor",
+  "runtime": "claude",
+  "family": "claude",
+  "model": "model-a",
+  "held": {
+    "id": 7,
+    "reason": "disk check",
+    "queued": 2
+  },
+  "state": "held",
+  "activity": {
+    "observed_since": "20261218T100000Z",
+    "last_turn_ended_at": "20261218T155900Z"
+  },
+  "waits": {
+    "on": "hold",
+    "detail": "7",
+    "since": "20261218T160000Z"
+  },
+  "folded": {
+    "place": 88010,
+    "id": "bridge-seat-impl-2-12"
+  }
+}

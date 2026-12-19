@@ -1,0 +1,304 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.forge.pr: v2's ForgeFact pull-request variants, internally tagged by `kind`. The envelope's about carries v2's Event repo, pr and commit: repo always, pr always, and head (v2's commit) where the forge gives one. pull-request-synchronized is the push that moves the head (v2's push to any other ref has no contract). Three variants are added: pull-request-merged (v2's MergeFact, which v2 publishes as `merged`), pull-request-labelled (the risk tier), and pull-request-read (the forge inputs of v2's Row, #2391).",
+  "oneOf": [
+    {
+      "type": "object",
+      "description": "A pull request was opened. `files` and `whole` come together or not at all. Without them, or with `whole` false, the comparison at about.head is not known in full, and a reader settles nothing by the paths: v2's tier read refuses an incomplete comparison (Error::TierComparisonLimit, crates/forge/src/forge/github.rs:1885; landing_read_error, crates/forge/src/forge/types.rs:327). A later pull-request-opened or pull-request-synchronized for the same about.head that carries the comparison (a delivery again, or the way read) replaces it; one for another head does not.",
+      "properties": {
+        "kind": {
+          "const": "pull-request-opened"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Not empty: v2 refuses a file with no filename (crates/forge/src/forge/github.rs:533)."
+          },
+          "description": "Added (the designer's answer on hgl-ai#2409): the paths that the change touches against its base, v2's FileList.files (crates/forge/src/forge/types.rs), which the coordinator raises the tier by."
+        },
+        "whole": {
+          "type": "boolean",
+          "description": "Added with `files`: v2's FileList.whole, false where the forge reported the comparison incomplete. Present exactly when `files` is."
+        },
+        "mergeable": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Added: v2's PullRequest.mergeable (crates/forge/src/forge/github.rs), whether the forge says the change merges; null while the forge has not computed it. Absent where the forge gives none."
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "oneOf": [
+        {
+          "description": "With the comparison: `files` and `whole` together.",
+          "required": [
+            "files",
+            "whole"
+          ]
+        },
+        {
+          "description": "With no comparison: neither `files` nor `whole` (an empty enum admits no value).",
+          "properties": {
+            "files": {
+              "enum": []
+            },
+            "whole": {
+              "enum": []
+            }
+          }
+        }
+      ]
+    },
+    {
+      "type": "object",
+      "description": "A pull request was edited.",
+      "properties": {
+        "kind": {
+          "const": "pull-request-edited"
+        },
+        "revision": {
+          "type": "object",
+          "description": "v2's Revision (crates/proto/src/events/forge.rs).",
+          "properties": {
+            "updated_at": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+              "description": "The forge's own time, RFC 3339 in UTC with Z, as v2's events::forge::timestamp normalises it."
+            },
+            "fingerprint": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "SHA-256, hex, of the changed record's fields; edit text is hashed, never sent."
+            }
+          },
+          "required": [
+            "updated_at",
+            "fingerprint"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "revision"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "A push moved the head: about.head is the new head. `files` and `whole` come together or not at all. Without them, or with `whole` false, the comparison at about.head is not known in full, and a reader settles nothing by the paths: v2's tier read refuses an incomplete comparison (Error::TierComparisonLimit, crates/forge/src/forge/github.rs:1885; landing_read_error, crates/forge/src/forge/types.rs:327). A later pull-request-opened or pull-request-synchronized for the same about.head that carries the comparison (a delivery again, or the way read) replaces it; one for another head does not.",
+      "properties": {
+        "kind": {
+          "const": "pull-request-synchronized"
+        },
+        "push": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The forge's timeline record of the push."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Not empty: v2 refuses a file with no filename (crates/forge/src/forge/github.rs:533)."
+          },
+          "description": "Added (the designer's answer on hgl-ai#2409): the paths that the change touches against its base, v2's FileList.files (crates/forge/src/forge/types.rs), which the coordinator raises the tier by."
+        },
+        "whole": {
+          "type": "boolean",
+          "description": "Added with `files`: v2's FileList.whole, false where the forge reported the comparison incomplete. Present exactly when `files` is."
+        },
+        "mergeable": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Added: v2's PullRequest.mergeable (crates/forge/src/forge/github.rs), whether the forge says the change merges; null while the forge has not computed it. Absent where the forge gives none."
+        }
+      },
+      "required": [
+        "kind",
+        "push"
+      ],
+      "oneOf": [
+        {
+          "description": "With the comparison: `files` and `whole` together.",
+          "required": [
+            "files",
+            "whole"
+          ]
+        },
+        {
+          "description": "With no comparison: neither `files` nor `whole` (an empty enum admits no value).",
+          "properties": {
+            "files": {
+              "enum": []
+            },
+            "whole": {
+              "enum": []
+            }
+          }
+        }
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Closed unmerged, or merged.",
+      "properties": {
+        "kind": {
+          "const": "pull-request-closed"
+        },
+        "closed_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "The forge's own time, RFC 3339 in UTC with Z, as v2's events::forge::timestamp normalises it."
+        }
+      },
+      "required": [
+        "kind",
+        "closed_at"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added: the forge reports the pull request merged onto main. about.head is the head that was merged. The lander reads it and publishes evt.lander.landed. The merged head is the envelope's about.head. v2's check_merge_sha (crates/proto/src/events.rs:246) refuses 40 zeros there as for the merge commits, and a reader of this fact refuses such a message the same way: envelope.v1 checks only the 40 hex, and a body schema cannot constrain the envelope, so the check is the reader's and no example can show it.",
+      "properties": {
+        "kind": {
+          "const": "pull-request-merged"
+        },
+        "merge": {
+          "type": "object",
+          "description": "v2's EventMerge, as merge_from_delivery and read_merge_fact make it (MergeFact).",
+          "properties": {
+            "merge_commit": {
+              "type": "string",
+              "pattern": "^0*[1-9a-f][0-9a-f]*$",
+              "minLength": 40,
+              "maxLength": 40,
+              "description": "A full 40-character commit, not all zeros: v2's check_merge_sha (crates/proto/src/events.rs:246)."
+            },
+            "resulting_main": {
+              "type": "string",
+              "pattern": "^0*[1-9a-f][0-9a-f]*$",
+              "minLength": 40,
+              "maxLength": 40,
+              "description": "A full 40-character commit, not all zeros: v2's check_merge_sha (crates/proto/src/events.rs:246)."
+            }
+          },
+          "required": [
+            "merge_commit",
+            "resulting_main"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "merge"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added: the pull request's labels changed, as issue-labelled.",
+      "properties": {
+        "kind": {
+          "const": "pull-request-labelled"
+        },
+        "updated_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "The forge's own time, RFC 3339 in UTC with Z, as v2's events::forge::timestamp normalises it."
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "The forge's label ids after the change, ascending (v2)."
+        },
+        "names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Added (the card: the risk tier is read from the labels): the same labels by name, in the order of `labels`. Required, and empty where every label was removed."
+        }
+      },
+      "required": [
+        "kind",
+        "updated_at",
+        "labels",
+        "names"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (#2391: the forge inputs of v2's Row move to this event; v2 has no event, its round reads them): the open pull request as read at about.head, v2's OpenPullEvidence (crates/forge/src/forge.rs:783) as pr_info folds it into Row (crates/gh/src/table.rs:544). Published when one of these changes (a draft marked ready or back, a hosted check, a review or request of the review bot, a thread opened, reopened or resolved), once for each new head, and by the way read. Each is the whole set at about.head: a later one for the same pull request and head replaces it.",
+      "properties": {
+        "kind": {
+          "const": "pull-request-read"
+        },
+        "draft": {
+          "type": "boolean",
+          "description": "v2's OpenPullEvidence.draft (crates/forge/src/forge.rs:787), Row's draft."
+        },
+        "bot": {
+          "type": "string",
+          "enum": [
+            "clean",
+            "findings",
+            "running",
+            "requested",
+            "none",
+            "limit"
+          ],
+          "description": "v2's Row.bot, a BotState (crates/gh/src/bot.rs:41), as pr_info makes it from the review bot's comments and reviews at the head (crates/gh/src/table.rs:625)."
+        },
+        "unresolved": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "v2's OpenPullEvidence.unresolved_threads (crates/forge/src/forge.rs:796), Row's unresolved: the threads not resolved."
+        },
+        "checks": {
+          "type": "string",
+          "enum": [
+            "pass",
+            "fail",
+            "pending",
+            "none"
+          ],
+          "description": "v2's CheckSummary.state, a Checks (crates/forge/src/forge/types.rs:13), the hosted checks at the head; none where the head has no checks (OpenPullEvidence.checks is None)."
+        },
+        "counts": {
+          "type": "object",
+          "description": "v2's CheckSummary.counts (crates/forge/src/forge.rs:778), Row's detail.counts: checks passed (success, neutral, skipped) and in all. Absent where the forge does not count them.",
+          "properties": {
+            "passed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "total": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "passed",
+            "total"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "draft",
+        "bot",
+        "unresolved",
+        "checks"
+      ]
+    }
+  ]
+}

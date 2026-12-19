@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "req.scheduler.trigger: v2's TriggerRequest (crates/proto/src/timer/wire.rs). v2's id is env.id and at is env.time; env.until is time plus TRIGGER_MAX_AGE (300 s), and a later request is refused as late. The reply is reply.v1: accepted, or refused (no such schedule; late). The manual tick (evt.scheduler.tick, manual true) is the event.",
+  "properties": {
+    "schedule": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_=-]{0,63}$",
+      "description": "The name part of v2's key schedule.trigger.<name> (schedule_trigger_key), with the tick's pattern."
+    },
+    "by": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "v2's by: who asked. A console user's handle, not the hub identity. 1 to 64 (TriggerRequest::check)."
+    }
+  },
+  "required": [
+    "schedule",
+    "by"
+  ]
+}
