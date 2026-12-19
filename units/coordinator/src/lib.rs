@@ -4,6 +4,7 @@ mod class;
 mod dispatch;
 mod events;
 mod rotation;
+mod timeline;
 mod worker;
 
 pub use cap::*;

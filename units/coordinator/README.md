@@ -11,19 +11,22 @@ The kit runs the service. The host file supplies `[coordinator.hub]`,
 The rules supply the mix and limits. Offers are ordered. Within one offer,
 accounts compete by remaining allowance, task and worker history, host load,
 host name and login. Each review row for the class requires a distinct
-worker. Admission and reviewer selection check that the remaining stages
-fit both limits. A class change still checks every bound or pending reviewer.
+worker. Admission requires room for all reviews. If capacity shrinks, the
+picker maximizes the remaining finals, then the other reviews. A handover
+checks independence against both the current and proposed bindings.
 
-An issue label change supplies the class. To start a task, its queue row
-must name that label event in `folded`. A later fold alone cannot prove
-the class. State slots and open pull requests count toward the repository
+An issue label change supplies the class. If the queue has folded later
+events, the coordinator checks the task timeline and reads intervening
+issue events for the latest labels. Missing evidence leaves the trigger
+for redelivery. State slots and open pull requests count toward the repository
 cap. Bridge bindings and live reservations supply the pool counts.
 
 The revision of `doc.coordinator.pool` serializes admission. It holds live
 reservations and the latest task row. Before changing tasks the coordinator
 copies that row to its own document, preserving replay and closure history.
-Retries keep the step and use fresh request IDs. A refusal releases room
-unless the bridge already wrote the binding. A running turn defers the
+Retries keep the step and use fresh request IDs. After an uncertain attempt,
+a refused retry holds room until the bridge document shows the binding or
+confirms its number was made void. A running turn defers the
 choice until its end. Recovery checks the decision and assignment by ID
 before publishing either again.
 

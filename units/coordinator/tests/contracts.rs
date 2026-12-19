@@ -238,6 +238,47 @@ async fn revise(p: &Player, unit: &str, key: &str, edit: impl FnOnce(&mut Value)
     h.doc_update(key, d.value, d.revision).await.unwrap();
 }
 
+fn inject(p: &Player, m: &mut Message) {
+    m.place = p.hub.inject(&m.env.kind, m.encode());
+}
+
+async fn fold(p: &Player, through: &Message) {
+    revise(p, "state", "doc.state.task.ready", |r| {
+        r["folded"] = json!({"place":through.place.seq,"id":through.env.id});
+    })
+    .await;
+}
+
+async fn timeline(p: &Player, events: &[&Message]) {
+    timeline_part(p, events, 1, 1).await;
+}
+
+async fn timeline_part(p: &Player, events: &[&Message], part: usize, parts: usize) {
+    let last = events.last().unwrap();
+    let rows: Vec<_> = events
+        .iter()
+        .map(|m| {
+            json!({
+                "place":m.place.seq,"id":m.env.id,"kind":m.env.kind,"sender":m.env.sender,
+                "at":"20261219T090000Z","state":"QUEUED"
+            })
+        })
+        .collect();
+    let mut doc = example("state/doc.state.timeline.v1.examples/ok/assigned-and-coding.json");
+    doc["issue"] = events[0].body["number"].clone();
+    doc["rows"] = json!(rows);
+    doc["folded"] = json!({"place":last.place.seq,"id":last.env.id});
+    let mut key = format!("doc.state.timeline.hgl-ai.{}", doc["issue"]);
+    if part == 1 {
+        doc["parts"] = json!(parts);
+    } else {
+        doc.as_object_mut().unwrap().remove("parts");
+        doc["part"] = json!(part);
+        key.push_str(&format!(".{part}"));
+    }
+    p.connect("state").doc_create(&key, doc).await.unwrap();
+}
+
 #[tokio::test]
 async fn no_independent_final_review_parks_the_task_and_names_the_reason() {
     let (mut p, unit, ctx, m) = setup().await;
@@ -352,6 +393,103 @@ async fn an_unanswered_bind_reserves_room_and_retries_the_same_step_with_a_fresh
         binds[0].body["step"].as_str()
     );
     assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_late_refusal_cannot_release_an_inflight_binding_without_a_fence() {
+    for void_wins in [false, true] {
+        let (p, _, ctx, m) = setup().await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["tasks_in_hand"] = json!(1)
+        })
+        .await;
+        let d = dispatch();
+        let bridge = p.connect("bridge.host-a");
+        let key = "doc.bridge.seat.race";
+        let (outcome, request) = tokio::join!(d.handle(&ctx, &m), async {
+            p.hub.until(|h| !h.stored().is_empty()).await;
+            let req = p.hub.stored()[0].decode().unwrap();
+            p.clock.set(req.env.until.unwrap());
+            req
+        });
+        assert!(matches!(outcome, Handled::Stuck(_)));
+        let mut binding = request.body.clone();
+        let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
+        let seat =
+            json!({"seat":worker,"bindings":[],"repo":worker["repo"],"issue":worker["issue"]});
+        let rev = bridge.doc_create(key, seat.clone()).await.unwrap();
+        let mut written = seat.clone();
+        written["bindings"] = json!([binding]);
+        let gate = p.hub.gate(&format!("put:{key}"));
+        let second = next_task(&p, &m).await;
+        let (write, ()) = tokio::join!(bridge.doc_update(key, written, rev), async {
+            gate.reached().await;
+            let (retry, ()) = tokio::join!(d.handle(&ctx, &m), async {
+                answer_bind(&p, 1, Reply::refused("late")).await;
+                p.hub.until(|h| h.stored().len() >= 3).await;
+                let fence = p.hub.stored()[2].decode().unwrap();
+                assert_eq!(fence.body["void"], true);
+                for field in ["step", "worker", "host", "number"] {
+                    assert_eq!(fence.body[field], request.body[field]);
+                }
+                assert!(fence.body.get("account").is_none() && fence.body.get("model").is_none());
+                if void_wins {
+                    let mut fenced = seat.clone();
+                    fenced["voided"] = json!([binding["number"]]);
+                    bridge.doc_update(key, fenced, rev).await.unwrap();
+                    answer_bind(&p, 2, Reply::done()).await;
+                } else {
+                    answer_bind(&p, 2, Reply::refused("late")).await;
+                }
+            });
+            if void_wins {
+                assert!(matches!(retry, Handled::Refused(_)));
+                let (admitted, ()) =
+                    tokio::join!(d.handle(&ctx, &second), answer_bind(&p, 3, Reply::done()));
+                assert_eq!(admitted, Handled::Done);
+            } else {
+                assert!(matches!(retry, Handled::Stuck(_)));
+                assert_eq!(d.handle(&ctx, &second).await, Handled::Done);
+                let parked = p.hub.stored()[3].decode().unwrap();
+                assert_eq!(parked.body["action"], "park");
+                assert!(
+                    parked.body["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("tasks in hand")
+                );
+            }
+            gate.open();
+        });
+        if void_wins {
+            assert!(matches!(write, Err(hgl_ai_kit::HubError::Conflict { .. })));
+        } else {
+            write.unwrap();
+            let (recovered, ()) = tokio::join!(
+                d.handle(&ctx, &m),
+                answer_bind(&p, 4, Reply::refused("late"))
+            );
+            assert_eq!(recovered, Handled::Done);
+        }
+        let log = p.hub.stored();
+        let note = log.last().unwrap().decode().unwrap();
+        assert_eq!(note.env.kind, "note.assign");
+        let assigned = if void_wins { &second } else { &m };
+        assert_eq!(
+            note.env.about.unwrap().issue,
+            assigned.body["number"].as_u64()
+        );
+    }
+}
+
+async fn answer_bind(p: &Player, index: usize, reply: Reply) {
+    p.hub.until(|h| h.stored().len() > index).await;
+    let req = p.hub.stored()[index].decode().unwrap();
+    assert_eq!(req.env.kind, "req.bridge.bind");
+    p.connect("bridge.host-a")
+        .answer(&req, reply.body(&req.env.id))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -475,15 +613,13 @@ async fn taskless_turns_and_completions_need_no_about() {
 async fn a_later_queue_cannot_start_an_earlier_class() {
     let (p, unit, ctx, mut ready) = setup().await;
     let answering = p.answer_requests(&unit).await;
-    ready.place.seq = 11;
     let mut earlier = ready.clone();
-    earlier.place.seq = 10;
     earlier.env.id.push('x');
     earlier.body["names"] = json!(["complexity:simple", "risk:ordinary"]);
-    revise(&p, "state", "doc.state.task.ready", |r| {
-        r["folded"]["place"] = json!(11);
-    })
-    .await;
+    inject(&p, &mut earlier);
+    inject(&p, &mut ready);
+    fold(&p, &ready).await;
+    timeline(&p, &[&earlier, &ready]).await;
     // Even a simple offer would have room.
     revise(&p, "rules", "doc.rules.rules", |r| {
         let mut simple = r["mix"][0].clone();
@@ -492,10 +628,34 @@ async fn a_later_queue_cannot_start_an_earlier_class() {
     })
     .await;
     assert_eq!(dispatch().handle(&ctx, &earlier).await, Handled::Done);
-    assert!(p.hub.stored().is_empty());
+    assert!(p.hub.sent_calls().is_empty());
     assert_eq!(dispatch().handle(&ctx, &ready).await, Handled::Done);
     let note = p.hub.stored().pop().unwrap().decode().unwrap();
     assert_eq!(note.body["class"], "complex");
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn an_overtaken_label_waits_for_the_timeline_then_survives_an_edit() {
+    let (p, unit, ctx, mut m) = setup().await;
+    let answering = p.answer_requests(&unit).await;
+    inject(&p, &mut m);
+    let edit = example("forge/evt.forge.issue.v1.examples/ok/edited.json");
+    let mut edit =
+        Message::decode(&serde_json::to_vec(&edit).unwrap(), Place::new("EVT", 2)).unwrap();
+    inject(&p, &mut edit);
+    fold(&p, &edit).await;
+    assert!(matches!(
+        dispatch().handle(&ctx, &m).await,
+        Handled::Stuck(_)
+    ));
+    assert!(p.hub.sent_calls().is_empty());
+    timeline(&p, &[&m, &edit]).await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert_eq!(
+        p.hub.stored().last().unwrap().decode().unwrap().env.kind,
+        "note.assign"
+    );
     assert!(answering.findings().is_empty());
 }
 
@@ -608,6 +768,9 @@ async fn a_running_turn_defers_admission_until_that_worker_finishes() {
     other.env.id.push('x');
     assert_eq!(d.handle(&ctx, &other).await, Handled::Done);
     assert_eq!(p.hub.stored().len(), 1);
+    fold(&p, &other).await;
+    assert!(matches!(d.handle(&ctx, &finish).await, Handled::Stuck(_)));
+    timeline(&p, &[&m, &other]).await;
     revise(&p, "bridge.host-a", key, |r| {
         r.as_object_mut().unwrap().remove("turn");
         r["turns"] = json!([{"id":finish.env.id, "body":finish.body}]);
@@ -633,6 +796,56 @@ async fn a_running_turn_defers_admission_until_that_worker_finishes() {
     assert_eq!(log[1].decode().unwrap().body["account"], "claude-b");
     assert_eq!(log[2].decode().unwrap().body["trigger"], 3);
     assert_eq!(log[3].decode().unwrap().env.kind, "note.assign");
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_turn_end_recovers_the_class_of_a_skipped_relabel() {
+    let (mut p, unit, ctx, mut label) = setup().await;
+    let mut first = label.clone();
+    first.body["names"] = json!(["ready", "complexity:simple", "risk:ordinary"]);
+    first.env.id.push('x');
+    inject(&p, &mut first);
+    fold(&p, &first).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        let mut simple = r["mix"][0].clone();
+        simple["class"] = json!("simple");
+        r["mix"].as_array_mut().unwrap().push(simple);
+    })
+    .await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("turn running"));
+    let answering = p.answer_requests(&unit).await;
+    let d = dispatch();
+    assert!(matches!(d.handle(&ctx, &first).await, Handled::Refused(_)));
+    assert!(answering.findings().is_empty());
+    drop(answering);
+    inject(&p, &mut label);
+    fold(&p, &label).await;
+    p.hub.cut("doc.coordinator.pool", 0);
+    assert!(matches!(d.handle(&ctx, &label).await, Handled::Stuck(_)));
+    let mut end = example("bridge/evt.bridge.turn.v2.examples/ok/ended.json");
+    end["body"]["seat"] = p.hub.stored()[1].decode().unwrap().body["worker"].clone();
+    end["body"]["task"] =
+        json!({"repo":label.env.about.as_ref().unwrap().repo,"issue":label.body["number"]});
+    end["env"]["about"] = end["body"]["task"].clone();
+    let mut finish =
+        Message::decode(&serde_json::to_vec(&end).unwrap(), Place::new("EVT", 3)).unwrap();
+    inject(&p, &mut finish);
+    fold(&p, &finish).await;
+    timeline_part(&p, &[&first], 1, 2).await;
+    assert!(matches!(d.handle(&ctx, &finish).await, Handled::Stuck(_)));
+    timeline_part(&p, &[&label, &finish], 2, 2).await;
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(d.handle(&ctx, &finish).await, Handled::Done);
+    let note = p.hub.stored().last().unwrap().decode().unwrap();
+    assert_eq!(note.env.kind, "note.assign");
+    assert_eq!(note.body["class"], "complex");
+    let calls = p.hub.sent_calls();
+    assert_eq!(d.handle(&ctx, &label).await, Handled::Done);
+    assert_eq!(p.hub.sent_calls(), calls);
     assert!(answering.findings().is_empty());
 }
 

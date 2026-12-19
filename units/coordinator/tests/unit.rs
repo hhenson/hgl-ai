@@ -169,6 +169,38 @@ fn seven_pending_plus_a_draft_block_the_ninth_but_allow_followups() {
 }
 
 #[test]
+fn either_final_can_take_the_last_slot_after_a_limit_shrinks() {
+    let mut f = fixtures();
+    for n in [1, 2] {
+        f.bound(n, "impl", "a", "balanced");
+        f.bound(n, "review", "c", "frontier");
+    }
+    f.limit("b", 1);
+    for n in [1, 2] {
+        assert_eq!(f.select(n, "review-final").unwrap().host, "b");
+    }
+    f.bound(1, "review-final", "b", "final");
+    assert!(f.select(2, "review-final").is_err());
+    f.snapshot.tasks.get_mut(&task(1)).unwrap().ended = true;
+    assert_eq!(f.select(2, "review-final").unwrap().host, "b");
+}
+
+#[test]
+fn an_ordinary_review_cannot_take_the_last_feasible_final_after_a_cut() {
+    let mut f = fixtures();
+    for n in [1, 2] {
+        f.bound(n, "impl", "a", "balanced");
+    }
+    f.bound(1, "review", "c", "frontier");
+    f.limit("b", 1);
+    f.limit("c", 1);
+    assert!(f.select(2, "review").is_err());
+    assert_eq!(f.select(1, "review-final").unwrap().host, "b");
+    f.limit("c", 2);
+    assert_eq!(f.select(2, "review").unwrap().host, "c");
+}
+
+#[test]
 fn sequential_review_picks_leave_the_final_its_only_account() {
     let mut f = fixtures();
     f.limit("b", 1);
@@ -434,6 +466,17 @@ fn a_class_upgrade_follows_the_new_mix_even_when_the_old_model_is_available() {
             .binding
     };
     assert_eq!(upgrade(&f).model.as_deref(), Some("balanced"));
+    f.snapshot.pending.insert(
+        reviewer.clone(),
+        Binding {
+            number: 2,
+            host: "b".into(),
+            account: Some("b".into()),
+            model: Some("final".into()),
+        },
+    );
+    assert_eq!(upgrade(&f).model.as_deref(), Some("balanced"));
+    f.snapshot.pending.remove(&reviewer);
     let old = f.snapshot.workers.remove(&reviewer).unwrap();
     f.snapshot.pending.insert(reviewer, old.current.unwrap());
     assert_eq!(upgrade(&f).model.as_deref(), Some("balanced"));

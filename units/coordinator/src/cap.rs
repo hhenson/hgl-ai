@@ -152,14 +152,15 @@ impl Snapshot {
         Ok(())
     }
 
-    pub(crate) fn binding(&self, worker: &Worker) -> Option<&Binding> {
-        self.pending.get(worker).or_else(|| {
-            self.workers
-                .get(worker)
-                .filter(|h| !h.cleared)?
-                .current
-                .as_ref()
-        })
+    // A pending handover can still be refused. Both families must remain
+    // independent until the bridge changes the binding in force.
+    pub(crate) fn bindings(&self, worker: &Worker) -> impl Iterator<Item = &Binding> {
+        self.workers
+            .get(worker)
+            .filter(|h| !h.cleared)
+            .and_then(|h| h.current.as_ref())
+            .into_iter()
+            .chain(self.pending.get(worker))
     }
 
     pub(crate) fn ask_open(&self, worker: &Worker) -> bool {

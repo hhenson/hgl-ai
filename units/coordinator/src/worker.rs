@@ -175,7 +175,7 @@ impl Pool<'_> {
     fn writers(&self, task: &Task) -> Result<BTreeSet<String>, String> {
         let work = self.snapshot.tasks.get(task);
         let mut writers = work.map(|w| w.writers.clone()).unwrap_or_default();
-        if let Some(binding) = self.snapshot.binding(&task.worker("impl")) {
+        for binding in self.snapshot.bindings(&task.worker("impl")) {
             writers.insert(
                 self.family(
                     binding
@@ -400,9 +400,19 @@ impl Pool<'_> {
             _ => self.writers(&w.task)?,
         };
         let eligible = self.pick(w, class, request, &counts, &writers, host)?;
+        // An ordinary review must not take a place from a feasible final.
+        // After a limit shrinks we may no longer fit all remaining stages.
+        let reviewing = review(&w.role) && active.contains(&w.task);
+        let finals = if reviewing && w.role != "review-final" {
+            self.review_room(&active, w, class, &writers, &counts)?.0
+        } else {
+            0
+        };
+        let mut best = None;
         let mut refusal = String::new();
         for binding in eligible {
-            if w.role == "impl" || (review(&w.role) && active.contains(&w.task)) {
+            let mut room = (0, 0);
+            if w.role == "impl" || reviewing {
                 let mut after = counts.clone();
                 after.bind(&binding);
                 let mut authors = writers.clone();
@@ -412,11 +422,18 @@ impl Pool<'_> {
                             .into(),
                     );
                 }
-                if let Err(why) = self.review_room(&active, w, class, &authors, &after) {
-                    if refusal.is_empty() {
-                        refusal = why;
+                match self.review_room(&active, w, class, &authors, &after) {
+                    Ok(score) if score.0 >= finals => room = score,
+                    Ok(_) => {
+                        refusal = "reserved for a final review".into();
+                        continue;
                     }
-                    continue;
+                    Err(why) => {
+                        if refusal.is_empty() {
+                            refusal = why;
+                        }
+                        continue;
+                    }
                 }
             }
             let reason = match (&binding.account, &binding.model) {
@@ -426,9 +443,16 @@ impl Pool<'_> {
                 ),
                 _ => format!("pin: least loaded host {}", binding.host),
             };
-            return Ok(Recommendation { binding, reason });
+            let pick = Recommendation { binding, reason };
+            if !reviewing {
+                return Ok(pick);
+            }
+            // Keep mix order for ties. A complete allocation always wins.
+            if best.as_ref().is_none_or(|(score, _)| room > *score) {
+                best = Some((room, pick));
+            }
         }
-        Err(refusal)
+        best.map(|(_, pick)| pick).ok_or(refusal)
     }
 
     fn review_room(
@@ -438,7 +462,7 @@ impl Pool<'_> {
         class: Complexity,
         authors: &BTreeSet<String>,
         counts: &Counts,
-    ) -> Result<(), String> {
+    ) -> Result<(usize, usize), String> {
         let s = self.snapshot;
         let task = &candidate.task;
         let mut stages = Vec::new();
@@ -461,7 +485,7 @@ impl Pool<'_> {
                 .workers
                 .keys()
                 .chain(s.pending.keys())
-                .filter(|w| w.task == *t && review(&w.role) && s.binding(w).is_some())
+                .filter(|w| w.task == *t && review(&w.role) && s.bindings(w).next().is_some())
                 .map(|w| &w.role);
             let roles: BTreeSet<_> = self
                 .rules
@@ -478,31 +502,42 @@ impl Pool<'_> {
                 if w == *candidate {
                     continue;
                 }
-                if let Some(b) = s.binding(&w) {
+                let mut bound = false;
+                for b in s.bindings(&w) {
+                    bound = true;
                     let model = b.model.as_deref().ok_or("missing review model")?;
                     if writers.contains(self.family(model)?) {
                         return Err(format!("{role}: {model} no longer independent"));
                     }
-                    continue;
                 }
-                stages.push((w, class, writers.clone()));
+                if !bound {
+                    stages.push((w, class, writers.clone()));
+                }
             }
         }
         stages.sort_by_key(|(w, ..)| w.priority());
         let mut room = crate::cap::Room::default();
+        let mut score = (0, 0);
         for (w, class, writers) in stages {
             let context = format!(
                 "{}#{} {} needs an independent family outside {:?}",
                 w.task.repo, w.task.issue, w.role, writers
             );
-            let options = self
+            let available = self
                 .pick(&w, class, Request::Bind, counts, &writers, None)
-                .map_err(|why| format!("{context}: {why}"))?;
-            if !room.reserve(self.rules, counts, &w, options) {
-                return Err(format!("{context}: no room in limits"));
+                .and_then(|options| {
+                    room.reserve(self.rules, counts, &w, options)
+                        .then_some(())
+                        .ok_or_else(|| "no room in limits".into())
+                });
+            match available {
+                Err(why) if candidate.role == "impl" => return Err(format!("{context}: {why}")),
+                Err(_) => continue,
+                Ok(()) if w.role == "review-final" => score.0 += 1,
+                Ok(()) => score.1 += 1,
             }
         }
-        Ok(())
+        Ok(score)
     }
 }
 

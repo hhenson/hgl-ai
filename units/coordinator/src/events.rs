@@ -273,6 +273,14 @@ impl Step {
                 ..self.about()
             })
     }
+    pub fn void(&self) -> Draft {
+        let mut request = self.bind();
+        let body = request.body.as_object_mut().expect("binding object");
+        body.remove("account");
+        body.remove("model");
+        body.insert("void".into(), json!(true));
+        request
+    }
     pub fn decision_event(&self) -> Draft {
         let mut event = json!({"trigger":self.trigger,"rule":"queue-assign","state":"applied","to":null,"candidates":[]});
         match &self.choice {

@@ -4,7 +4,7 @@ platforms = ["linux-x86_64", "linux-arm64"]
 provides = ["evt.coordinator.decision.v2", "note.assign.v1"]
 consumes = [
   "doc.rules.v2", "doc.usage.account.v1", "doc.bridge.seat.v2",
-  "doc.state.task.v1", "doc.state.pr.v1", "req.bridge.bind.v1",
+  "doc.state.task.v1", "doc.state.timeline.v1", "doc.state.pr.v1", "req.bridge.bind.v1",
   "evt.forge.issue.v1", "evt.bridge.turn.v2", "evt.roles.done.v2", "evt.lander.landed.v1"
 ]
 commands = []

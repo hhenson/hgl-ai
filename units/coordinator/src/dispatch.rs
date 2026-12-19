@@ -165,6 +165,13 @@ async fn rules(hub: &dyn Hub) -> Result<Rules> {
     )?)
 }
 
+#[derive(PartialEq)]
+enum Evidence {
+    Written,
+    Voided,
+    Unknown,
+}
+
 // A retry can be refused by the kit before reaching the bridge. Only the
 // seat's binding history can establish whether a previous attempt wrote.
 async fn reconcile(
@@ -173,7 +180,7 @@ async fn reconcile(
     binding: &Binding,
     reason: &str,
     row: &mut Row,
-) -> Result<bool> {
+) -> Result<Evidence> {
     let mut running = None;
     for doc in documents(hub, "doc.bridge.seat.").await? {
         if doc["seat"]["kind"] != "worker"
@@ -188,8 +195,14 @@ async fn reconcile(
                         && serde_json::from_value::<Binding>(entry.clone())? == *binding,
                     "conflicting binding for step"
                 );
-                return Ok(true);
+                return Ok(Evidence::Written);
             }
+        }
+        if doc["voided"]
+            .as_array()
+            .is_some_and(|numbers| numbers.iter().any(|n| *n == binding.number))
+        {
+            return Ok(Evidence::Voided);
         }
         running = doc["turn"]["id"].as_str().map(str::to_owned);
     }
@@ -201,7 +214,7 @@ async fn reconcile(
             after: step.trigger,
         });
     }
-    Ok(false)
+    Ok(Evidence::Unknown)
 }
 
 impl Dispatch {
@@ -222,6 +235,7 @@ impl Dispatch {
         hub: &dyn Hub,
         journal: &mut Journal,
         revision: Revision,
+        retry: bool,
     ) -> Result<Handled> {
         // Commit the removal only on a definite outcome. A timeout can
         // still mean the bridge wrote the binding.
@@ -250,13 +264,27 @@ impl Dispatch {
                 State::Accepted => bail!("bind not complete"),
                 State::Refused => {
                     let reason = reply.reason.unwrap_or_else(|| "bind refused".into());
-                    if !reconcile(hub, &step, &pick.binding, &reason, &mut journal.row).await? {
+                    let mut evidence =
+                        reconcile(hub, &step, &pick.binding, &reason, &mut journal.row).await?;
+                    if retry && evidence == Evidence::Unknown {
+                        // The earlier write can still win the race. Only a
+                        // durable void fences its number. A done reply can
+                        // also mean the bridge found the original binding.
+                        let until =
+                            hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
+                        hub.request(step.void(), until).await?;
+                        evidence =
+                            reconcile(hub, &step, &pick.binding, &reason, &mut journal.row).await?;
+                        ensure!(evidence != Evidence::Unknown, "waiting for binding or void");
+                    }
+                    if evidence != Evidence::Written {
                         journal
                             .reservations
                             .retain(|(w, b)| w != &step.worker || b != &pick.binding);
                         journal.save(hub, Some(revision)).await?;
                         return Ok(Handled::Refused(reason));
                     }
+                    journal.row.deferred = None;
                 }
             }
         }
@@ -344,8 +372,7 @@ impl Dispatch {
     async fn ready(
         &self,
         hub: &dyn Hub,
-        row: &Row,
-        class: Complexity,
+        row: &mut Row,
         m: &Message,
         s: &mut Snapshot,
     ) -> Result<Option<Step>> {
@@ -363,24 +390,44 @@ impl Dispatch {
                 let folded = &doc["folded"];
                 let place = folded["place"].as_u64().context("missing state place")?;
                 ensure!(place >= row.work.labels_at, "state has not folded labels");
-                // Queue has no class of its own. An ahead fold cannot
-                // prove this label's eligibility. A deferred intent has
-                // already proved it and can also match its turn end.
-                let same_label =
-                    place == row.work.labels_at && folded["id"].as_str() == row.label_id.as_deref();
-                let completion =
-                    row.deferred.is_some() && place == trigger && folded["id"] == m.env.id;
+                // A skipped label can occupy any place before this turn.
+                ensure!(
+                    place >= trigger.saturating_sub(1),
+                    "waiting for state before turn end"
+                );
                 queued = Some(
-                    (same_label || completion)
-                        && doc["queue"].is_object()
+                    doc["queue"].is_object()
                         && doc.get("closed_at").is_none()
                         && doc.get("landed").is_none(),
                 );
+                if queued == Some(true) {
+                    let anchor = (
+                        row.work.labels_at,
+                        row.label_id.as_deref().context("missing label id")?,
+                    );
+                    let through = (place, folded["id"].as_str().context("missing folded id")?);
+                    if let Some(label) =
+                        crate::timeline::latest(hub, &row.task, anchor, through).await?
+                    {
+                        // A later trigger will handle its own labels. Recover
+                        // any intervening label skipped before this turn.
+                        if label.place > trigger {
+                            return Ok(None);
+                        }
+                        row.work.labels_at = label.place;
+                        row.label_id = Some(label.id);
+                        row.work.class = label.class;
+                    }
+                }
             }
         }
         if !queued.context("waiting for the task document")? {
             return Ok(None);
         }
+        let Some(class) = row.work.class else {
+            return Ok(None);
+        };
+        s.tasks.insert(row.task.clone(), row.work.clone());
         let worker = row.task.worker("impl");
         let choice = self.recommend(hub, &worker, class, s).await?;
         if let Ok(pick) = &choice {
@@ -408,7 +455,10 @@ impl Dispatch {
             .as_ref()
             .is_some_and(|p| p.trigger == trigger)
         {
-            return self.finish(hub, &mut journal, revision.unwrap()).await;
+            // Fence a concurrent first refusal before another request can
+            // be in flight. On replay the previous outcome is unknown.
+            let revision = journal.save(hub, revision).await?;
+            return self.finish(hub, &mut journal, revision, true).await;
         }
         let row = &mut journal.row;
         if row.work.ended {
@@ -454,12 +504,8 @@ impl Dispatch {
             }
             Fact::Other => return Ok(Handled::Done),
         };
-        if attempt
-            && row.pending.is_none()
-            && let Some(class) = row.work.class
-        {
-            snapshot.tasks.insert(row.task.clone(), row.work.clone());
-            row.pending = self.ready(hub, row, class, m, &mut snapshot).await?;
+        if attempt && row.pending.is_none() && row.work.class.is_some() {
+            row.pending = self.ready(hub, row, m, &mut snapshot).await?;
             row.deferred = None;
         }
         journal.reservations = snapshot.pending.into_iter().collect();
@@ -470,7 +516,7 @@ impl Dispatch {
             .as_ref()
             .is_some_and(|p| p.trigger == trigger)
         {
-            return self.finish(hub, &mut journal, revision).await;
+            return self.finish(hub, &mut journal, revision, false).await;
         }
         Ok(Handled::Done)
     }
