@@ -38,10 +38,12 @@
         "place": 88910
       }
     ],
-    "limit_reached": {
-      "limit": "secondary",
-      "request": "ov-20261218-080",
-      "place": 88910
-    }
+    "limit_reached": [
+      {
+        "limit": "secondary",
+        "request": "ov-20261218-080",
+        "place": 88910
+      }
+    ]
   }
 }

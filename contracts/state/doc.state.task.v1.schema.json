@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.state.task.<repo>.<n>: one task. v2 keeps every task in one text table, state key tasks (crates/gh/src/tasks.rs NotesIndex, render); this is one row of it, with its trees, folded from events. Added: its row of the claimable queue, its priority, its open work and its closing (queue, priority, pending, slot, landed, closed_at), which v2 keeps in the backlog and caps keys (#2391). Two streams give places (contracts/common/hub.toml): every `seq` here is a note's place in NOTE (note.>), as v2's are seqs of its notes stream; `folded.place` and `landed.place` are places in EVT (evt.>). State folds events: it takes a note from the event that names it, the evt.coordinator.decision that issued it (its `note`) or the evt.bridge.turn that admitted it (its trigger), and keys it by its NOTE place, so a note named by both is folded once.",
+  "description": "doc.state.task.<repo>.<n>: one task. v2 keeps every task in one text table, state key tasks (crates/gh/src/tasks.rs NotesIndex, render); this is one row of it, with its trees, folded from events. Added: its row of the claimable queue, its priority, its open work and its closing (queue, priority, pending, slot, landed, closed_at), which v2 keeps in the backlog and caps keys (#2391). Two streams give places (contracts/common/hub.toml): every `seq` here is a note's place in NOTE (note.>), as v2's are seqs of its notes stream; `folded.place` and `landed.place` are places in EVT (evt.>). State folds events and does not read NOTE (page 3, state: Reads every event): it takes a note from the event that names it, the evt.coordinator.decision that issued it (its `note`) or the evt.bridge.turn that admitted it (its `notes`), in either order, and keys it by its NOTE place, so a note named by both is folded once; `pending` says how the two combine.",
   "properties": {
     "repo": {
       "type": "string",
@@ -298,7 +298,7 @@
           "seq": {
             "type": "integer",
             "minimum": 1,
-            "description": "The place in NOTE of the assign or sendback note: v2's Assignment.seq, the seq of that note in its notes stream, which cap.rs fold keys the row by. Before admission it is the `note.seq` of the evt.coordinator.decision that issued the note; at admission the evt.bridge.turn names the same place in its trigger."
+            "description": "The place in NOTE of the assign or sendback note: v2's Assignment.seq, the seq of that note in its notes stream, which cap.rs fold keys the row by. The decision that issued the note names it as `note.seq`, and the evt.bridge.turn that admitted it names the same place in its `notes`: one row, whichever is folded first."
           },
           "class": {
             "type": "string",
@@ -307,15 +307,15 @@
               "standard",
               "complex"
             ],
-            "description": "v2's TaskClass (crates/proto/src/kinds.rs), as the note set it."
+            "description": "v2's TaskClass (crates/proto/src/kinds.rs), as the note set it: the decision's note.class (v2's fold reads note.class). Absent on a row that a turn created until that decision is folded."
           },
           "branch": {
             "type": "string",
-            "description": "v2's branch: the head branch the note names."
+            "description": "v2's branch: the head branch the note names, the decision's note.branch (v2's fold reads note.branch). Absent on a row that a turn created until that decision is folded."
           },
           "in_flight": {
             "type": "boolean",
-            "description": "v2's in_flight: a note not yet admitted at its seat; absent, false. True from the decision that issued the note until an evt.bridge.turn of that seat names its place in its trigger."
+            "description": "v2's in_flight: a note not yet admitted at its seat; absent, false. True only on a row that the decision created, until an evt.bridge.turn of that seat names the note. A row that a turn created is admitted (v2's Work::read row for an admitted turn, in_flight false), and its late decision leaves it so."
           }
         },
         "required": [
@@ -323,12 +323,21 @@
           "seq"
         ]
       },
-      "description": "Added (#2391: the open work of each repository is folded here): v2's Snapshot.pending (crates/proto/src/capacity.rs) rows of this task, each assign or sendback to a seat that no end or closed note has ended yet (fold, crates/gh/src/routing/cap.rs): the seats that hold the task now. It does not decide the cap: `slot` does. A later note of another kind does not change it."
+      "description": "Added (#2391: the open work of each repository is folded here): v2's Snapshot.pending (crates/proto/src/capacity.rs) rows of this task, each assign or sendback to a seat that no end or closed note has ended yet (fold, crates/gh/src/routing/cap.rs): the seats that hold the task now. It does not decide the cap: `slot` does. A later note of another kind does not change it. Two events name such a note, keyed by its NOTE place, and either can be folded first: the applied evt.coordinator.decision that issued it (`note`, with the seat in `to`) and the evt.bridge.turn of that seat that admitted it (`notes`). The first creates the row and the second completes it. From the decision: in flight, with class and branch (v2's fold). From the turn: admitted, with no class or branch (v2's Work::read), which the decision then fills in. A row that ends before the second is folded leaves its place in `ended_early`, and the second then creates no row and takes no slot."
     },
     "closed_at": {
       "type": "string",
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
       "description": "Added (#2391: the backlog's open and closed issues move to state): the closed_at of the evt.forge.issue issue-closed folded, the forge's own time as that event has it. Absent while the task is open. A note does not change it."
+    },
+    "ended_early": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "The note's place: its number in NOTE (note.>), never in EVT."
+      },
+      "description": "Added (the two events of an assign or sendback can be folded in either order, `pending`): the NOTE places of rows that ended (an end or a closed note, as `pending` has it) before the second of the two events naming the note was folded. That second event, a late decision or a late turn, finds its place here, removes it, and creates no row and takes no slot: a late decision does not put admitted work back in flight or reopen ended work. Every such note gets its decision, also after a restart between the coordinator's two writes (evt.coordinator.decision `note`). Emptied at the task's closing (closed_at), which also clears a place whose note was dropped before its turn. Absent, empty."
     },
     "waits": {
       "type": "object",
@@ -376,7 +385,7 @@
     },
     "slot": {
       "type": "object",
-      "description": "Added (the coordinator card, feature 5: a repository's cap counts its open work, open pull requests up to the merge; issue #2268: a work slot stays held until landing): present while the task holds a slot of its repository's cap, from its first assign or sendback until the first of: its evt.lander.landed folded (`landed`), a closed note for the task, or its closing (closed_at); absent otherwise. Landing releases it without waiting for the coordinator's close (workflow 5 publishes landed before that step). A Ready, a review, a gate and a landing wait keep it, and so does an end at a seat. `trees` do not count: a tree left on a host after the task lands holds no slot. v2 counts the live trees with the pending rows (cap.rs Work::read); v3 counts the slot alone.",
+      "description": "Added (the coordinator card, feature 5: a repository's cap counts its open work, open pull requests up to the merge; issue #2268: a work slot stays held until landing): present while the task holds a slot of its repository's cap, from its first assign or sendback until the first of: its evt.lander.landed folded (`landed`), a closed note for the task, or its closing (closed_at); absent otherwise. Landing releases it without waiting for the coordinator's close (workflow 5 publishes landed before that step). It is taken by whichever of the two events of that note (`pending`) is folded first; the second does not take it again, also where the slot ended in between, and no decision or turn folded after `landed` or closed_at takes it. A Ready, a review, a gate and a landing wait keep it, and so does an end at a seat. `trees` do not count: a tree left on a host after the task lands holds no slot. v2 counts the live trees with the pending rows (cap.rs Work::read); v3 counts the slot alone.",
       "properties": {
         "seq": {
           "type": "integer",

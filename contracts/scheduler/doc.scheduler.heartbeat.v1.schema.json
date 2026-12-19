@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.scheduler.heartbeat: v2's Hb (crates/proto/src/timer/wire.rs), at HGL_TIMERS/hb there. The scheduler writes it every HB_EVERY (30 s) while it holds the generator lease; the watcher reads its age for the scheduler_stale stall (HB_STALE, 120 s in v2; doc.rules stall_limits scheduler_stale). Added (#2399: the stale-scheduler check moves from doctor to the watcher). Left out: created (the KV stream's creation time, v2's check that the heartbeat belongs to the current bucket; the hub keeps one document per key).",
+  "description": "doc.scheduler.heartbeat: v2's Hb (crates/proto/src/timer/wire.rs), at HGL_TIMERS/hb there. The scheduler writes it every HB_EVERY (30 s) while it holds the generator lease; the watcher reads its age for the scheduler_stale stall (HB_STALE, 120 s in v2; doc.rules stall_limits scheduler_stale). Added (#2399: the stale-scheduler check moves from doctor to the watcher). Left out: created (the KV stream's creation time, v2's check that the heartbeat belongs to the current bucket; the hub keeps one document per key). No expiry: the hub keeps the document until it is written again (no maximum age), so a stopped scheduler leaves its last heartbeat and nothing marks it stale; how the watcher notices is open in #2399 (evt.watcher.stall scheduler_stale).",
   "properties": {
     "instance": {
       "type": "string",

@@ -1,0 +1,13 @@
+{
+  "seat": "pin-1",
+  "role": "pin-updater",
+  "activity": {
+    "observed_since": "20261218T040200Z"
+  },
+  "host": "build-1",
+  "state": "idle",
+  "folded": {
+    "place": 88011,
+    "id": "bridge-seat-pin-1-3"
+  }
+}

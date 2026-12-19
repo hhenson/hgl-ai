@@ -12,7 +12,7 @@
       "description": "After `hgl-ai coordinator`, as the kit runs a unit's command (health is [\"health\"]): why TASK, TASK is REPO#N. The kit adds --json and takes it and --host-file FILE out before it matches a run to an example (kit command::parse), so an example names no --json. --host-file names the host file whose hub the command reads: hub-away names one whose hub is not there."
     },
     "result": {
-      "description": "The JSON result where exit is 0; where it is not, the kit prints {error}, whose text is the command's, so an example need not give it (the branches below bind them)."
+      "description": "The JSON result where exit is 0; where exit is not 0 the kit prints {error}, whose text is the command's (kit command::run under --json). An example may give it, and the player prints it (CommandPlayer); with exit 10 it is required, as the kit prints it for every unreachable hub (exit_code_for: HubError::Unreachable, \\\"hub unreachable at URL: REASON\\\"), so hub-away gives a representative one and a caller that forces it exercises its JSON error handling. The branches below bind them."
     },
     "exit": {
       "enum": [
@@ -417,13 +417,10 @@
       ]
     },
     {
-      "description": "Not done: exit 1 (no such task, or a malformed invocation) or 10 (the hub cannot be reached), with the error where the example gives it, as contracts/README.md has a command's exit code.",
+      "description": "Not done: exit 1 (no such task, or a malformed invocation), with the error where the example gives it, as contracts/README.md has a command's exit code.",
       "properties": {
         "exit": {
-          "enum": [
-            1,
-            10
-          ]
+          "const": 1
         },
         "result": {
           "type": "object",
@@ -438,6 +435,29 @@
           ]
         }
       }
+    },
+    {
+      "description": "The hub cannot be reached: exit 10, with the error (kit HubError::Unreachable).",
+      "properties": {
+        "exit": {
+          "const": 10
+        },
+        "result": {
+          "type": "object",
+          "description": "The result where the exit code is not 0.",
+          "properties": {
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "error"
+          ]
+        }
+      },
+      "required": [
+        "result"
+      ]
     }
   ]
 }

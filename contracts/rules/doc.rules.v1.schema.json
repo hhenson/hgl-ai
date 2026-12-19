@@ -1394,7 +1394,7 @@
         "not_run_wait": {
           "type": "string",
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
-          "description": "Added (the watcher card: a seat that waits on a build or a test run that was not run). No v2 value."
+          "description": "Added (the watcher card: a seat that waits on a build or a test run that was not run, or a pull request whose gate was not run, doc.state.pr waits). No v2 value."
         },
         "forge_aside": {
           "type": "string",

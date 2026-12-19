@@ -38,9 +38,11 @@
         "place": 88910
       }
     ],
-    "limit_reached": {
-      "limit": "secondary",
-      "place": 88910
-    }
+    "limit_reached": [
+      {
+        "limit": "secondary",
+        "place": 88910
+      }
+    ]
   }
 }

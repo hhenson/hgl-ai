@@ -301,10 +301,59 @@
         },
         "required": [
           "seat",
-          "role",
-          "runtime",
-          "family",
-          "model"
+          "role"
+        ],
+        "oneOf": [
+          {
+            "description": "A model role: v2's SeatRecord binding, runtime, family and model (crates/proto/src/records.rs).",
+            "properties": {
+              "role": {
+                "enum": [
+                  "controller",
+                  "architect",
+                  "triage",
+                  "implementor",
+                  "reviewer",
+                  "debugger",
+                  "test-writer",
+                  "screen"
+                ]
+              }
+            },
+            "required": [
+              "runtime",
+              "family",
+              "model"
+            ]
+          },
+          {
+            "description": "Added (page 2: the pin updater is a role that runs no model), as doc.rules' pin-updater seat: no binding. Its source event is #2416's evt.bridge.seat, which needs the same branch.",
+            "properties": {
+              "role": {
+                "const": "pin-updater"
+              },
+              "runtime": {
+                "enum": [],
+                "description": "Absent (no value passes an empty enum)."
+              },
+              "profile": {
+                "enum": [],
+                "description": "Absent (no value passes an empty enum)."
+              },
+              "family": {
+                "enum": [],
+                "description": "Absent (no value passes an empty enum)."
+              },
+              "model": {
+                "enum": [],
+                "description": "Absent (no value passes an empty enum)."
+              },
+              "effort": {
+                "enum": [],
+                "description": "Absent (no value passes an empty enum)."
+              }
+            }
+          }
         ]
       },
       "description": "v2's seats of the host."

@@ -120,7 +120,7 @@
     },
     "waits": {
       "type": "object",
-      "description": "Added (the card: each waiting item says what it waits for).",
+      "description": "Added (the card: each waiting item says what it waits for). A gate whose build or tests were not run is the lander's wait, so it is the pull request's, not a seat's (a gate is asked by repo, pull request and head, with no task or seat): `result` not-run, keyed by the gate attempt, the row's head and the `main` it was merged onto, with each platform not run. The watcher's not_run_wait of target gate (#2399) takes it from here. Other waits carry no `result`.",
       "properties": {
         "on": {
           "type": "string",
@@ -134,12 +134,91 @@
         "since": {
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps. A gate not-run wait: the env.time of the attempt's first not-run event."
+        },
+        "result": {
+          "const": "not-run",
+          "description": "Added (#2399, not_run_wait): evt.builder.not_run or evt.tester.not_run (#2428) of purpose gate, whose env.about names this repository, pull request and the row's head, said a platform of the gate was not run (summary.v1 status not-run or stopped). Set: a not-run of the same attempt (head and main) adds its platform; one of another main is a new attempt and replaces the wait. Cleared only by the attempt or the whole gate: a result of the same head, main and platform (evt.builder.built or evt.tester.verdict of purpose gate, by base_sha, platform and arch) drops that platform, and the wait ends with its last; the lander's outcome for the head and main ends it (evt.lander.status with outcome ready or fails; evt.lander.refused with a failure other than build_not_run, which restates the wait); an evt.lander.status or evt.lander.refused for the head naming another main ends it (the lander gated the head again); so do evt.lander.landed for the pull request and a new head of the row. A builder or tester result of another platform or another main leaves it."
+        },
+        "main": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "The gate attempt: the commit of main the head was merged onto, the not-run event's summary.v1 base_sha (the gate req.builder.run's base); evt.lander.status and evt.lander.refused name it as main, evt.lander.landed as merge.previous_main."
+        },
+        "platforms": {
+          "type": "array",
+          "description": "The platforms of the attempt not run, one item each, in the order their not-run events were folded; never empty (an empty list ends the wait).",
+          "items": {
+            "type": "object",
+            "properties": {
+              "platform": {
+                "type": "string",
+                "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
+                "description": "The platform not run, as file.unit.v1 and evt.lander.refused's missing_platforms name it: the not-run event's summary.v1 platform and arch joined by `-`, `aarch64` written `arm64` (summary.v1 arch, #2428)."
+              },
+              "id": {
+                "type": "string",
+                "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+                "description": "The build or test run not run: the not-run event's summary.v1 id. v2's check_build_id (crates/proto/src/build.rs)."
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "description": "summary.v1 reason: why it was not run."
+              },
+              "cause": {
+                "enum": [
+                  "invalid-request",
+                  "no-builder",
+                  "no-tester",
+                  "ended"
+                ],
+                "description": "summary.v1 not_run_cause. Absent: another cause, in reason."
+              }
+            },
+            "required": [
+              "platform",
+              "id",
+              "reason"
+            ]
+          }
         }
       },
       "required": [
         "on",
         "since"
+      ],
+      "oneOf": [
+        {
+          "description": "A gate attempt with a platform not run.",
+          "properties": {
+            "on": {
+              "const": "gate"
+            }
+          },
+          "required": [
+            "result",
+            "main",
+            "platforms"
+          ]
+        },
+        {
+          "description": "Any other wait, a gate asked and under way among them. It has no result and names no attempt.",
+          "properties": {
+            "result": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            },
+            "main": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            },
+            "platforms": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            }
+          }
+        }
       ]
     },
     "folded": {

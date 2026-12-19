@@ -89,7 +89,7 @@
           ]
         }
       ],
-      "description": "The JSON result, or the error: where exit is not 0 the kit prints {error}, whose text is the command's, so an example need not give it."
+      "description": "The JSON result, or the error: where exit is not 0 the kit prints {error}, whose text is the command's (kit command::run under --json). An example may give it, and the player prints it (CommandPlayer); with exit 10 it is required, as the kit prints it for every unreachable hub (exit_code_for: HubError::Unreachable, \\\"hub unreachable at URL: REASON\\\"), so hub-away gives a representative one and a caller that forces it exercises its JSON error handling."
     },
     "exit": {
       "enum": [
@@ -97,7 +97,7 @@
         1,
         10
       ],
-      "description": "0 done, 1 failed (or a malformed invocation), 10 the hub cannot be reached. oneOf binds each to its result: 0 with the list, 1 and 10 with the error where there is one."
+      "description": "0 done, 1 failed (or a malformed invocation), 10 the hub cannot be reached. oneOf binds each to its result: 0 with the list, 1 with the error where the example gives it, 10 with the error."
     },
     "request": {
       "enum": [],
@@ -124,18 +124,29 @@
       ]
     },
     {
-      "description": "Failed, or the hub cannot be reached: the error.",
+      "description": "Failed: the error, where the example gives it.",
       "properties": {
         "result": {
           "type": "object"
         },
         "exit": {
-          "enum": [
-            1,
-            10
-          ]
+          "const": 1
         }
       }
+    },
+    {
+      "description": "The hub cannot be reached: the error (kit HubError::Unreachable).",
+      "properties": {
+        "result": {
+          "type": "object"
+        },
+        "exit": {
+          "const": 10
+        }
+      },
+      "required": [
+        "result"
+      ]
     }
   ]
 }
