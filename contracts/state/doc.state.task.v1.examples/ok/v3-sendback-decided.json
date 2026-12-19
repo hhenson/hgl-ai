@@ -1,0 +1,15 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2448,
+  "folded": {
+    "place": 121190,
+    "id": "coord-sendback-impl-hgl-ai-2448-r2"
+  },
+  "state": {
+    "name": "WAITING",
+    "since": "20261219T145038Z",
+    "place": 121190,
+    "for": "turn",
+    "detail": "sendback"
+  }
+}

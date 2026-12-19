@@ -1,0 +1,40 @@
+{
+  "models": {
+    "model-x": {
+      "family": "gpt"
+    }
+  },
+  "accounts": {
+    "a": {
+      "host": "host-a",
+      "user": "worker",
+      "runtime": "codex"
+    },
+    "b": {
+      "host": "host-b",
+      "user": "worker",
+      "runtime": "codex"
+    },
+    "c": {
+      "host": "host-c",
+      "user": "worker",
+      "runtime": "codex"
+    }
+  },
+  "mix": [
+    {
+      "role": "impl",
+      "class": "simple",
+      "models": [
+        {
+          "model": "model-x",
+          "accounts": ["a"]
+        },
+        {
+          "model": "model-x",
+          "accounts": ["c", "b"]
+        }
+      ]
+    }
+  ]
+}
