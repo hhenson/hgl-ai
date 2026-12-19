@@ -238,7 +238,11 @@ winning run's protected builder completion. The built tree must match the Git tr
 of the head merged onto live main. The operator repeats
 `hgl-ai land verify-builds REPO PR HEAD BUILD...` before a hand landing. It reports
 each `base_sha` for diagnosis. With `--tree TREE` in place of build IDs it reads
-the open ask at that head and requires the validated tree even for an ask with no builds. A projected base is valid when the trees match (BUILD-15).
+the open ask at that head and requires the validated tree even for an ask with no builds. With
+neither, it reads the gate's own verdicts for the head on live main and refuses unless each
+required verdict has a confirmed pass of the merge tree onto live main; a refusal names that
+tree, each verdict's state and the head's recorded builds (hgl-ai#2553). Run it before every
+hand landing, whichever repository. A projected base is valid when the trees match (BUILD-15).
 
 For a confirmed serious regression the controller lists affected PRs on the
 issue, labels them `hold` and withdraws open asks. Leave fixes and unrelated

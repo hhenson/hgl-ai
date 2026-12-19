@@ -30,14 +30,16 @@ enum Cmd {
     Serve,
     /// List open Land asks, oldest first, with their age at the current head.
     Pending,
-    /// Check every cited build against the live landing tree before a hand landing.
+    /// Check builds against the live landing tree before a hand landing. With no build IDs
+    /// and no `--tree`, find the gate's passes itself: refuse unless every required verdict
+    /// has a confirmed pass of the head merged onto live main, naming that tree and the
+    /// head's builds (hgl-ai#2553).
     VerifyBuilds {
         #[arg(value_parser = crate::cmd::repo_arg)]
         repo: String,
         pr: u64,
         head: String,
         /// Full build IDs or unique six-hex suffixes, as cited in the Land ask.
-        #[arg(required_unless_present = "tree", num_args = 1..)]
         builds: Vec<String>,
         /// Require this validated tree. With no IDs, read the exact open Land ask.
         #[arg(long)]
@@ -178,6 +180,15 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         } => {
             let cfg = ctx.load_config()?;
             let bus = Bus::connect(&cfg).await?;
+            if builds.is_empty() && tree.is_none() {
+                let report = verify_landing(&cfg, &bus, &repo, pr, &head).await?;
+                if ctx.json {
+                    println!("{}", serde_json::to_string(&report)?);
+                } else {
+                    println!("{}", report.text());
+                }
+                return Ok(EXIT_OK);
+            }
             let ids = if builds.is_empty() {
                 let settings = Settings::from_config(&cfg)?;
                 let ask = land_queue::history(&bus, &settings)
@@ -282,6 +293,25 @@ pub(super) async fn check_note(
     citations::guard_ask(&forge, &settings, bus, &parsed)
         .await
         .map_err(super::gh::lift)
+}
+
+async fn verify_landing(
+    cfg: &hgl_ai_config::Config,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> anyhow::Result<citations::Verified> {
+    let settings = Settings::from_config(cfg)?;
+    let gh = super::gh::repo_gh(cfg, &settings, repo, GhLaunch::Operator)?;
+    let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, repo).map_err(super::gh::lift)?;
+    let forge =
+        hgl_ai_gh::forge::Guarded::new(&forge, hgl_ai_gh::guard::Guard::new(Some(bus), None));
+    Box::pin(citations::verify_landing(
+        &forge, &settings, bus, repo, pr, head,
+    ))
+    .await
+    .map_err(super::gh::lift)
 }
 
 async fn verify(

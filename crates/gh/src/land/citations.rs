@@ -384,6 +384,132 @@ pub async fn verify(
     .await
 }
 
+/// The landing check (hgl-ai#2553), with no citations: the gate's verdict reader finds
+/// each required verdict's pass for `head` on live `main` (an exact pair or a pass of the
+/// same tree), and [`verify`]'s binding requires every one to be a confirmed, clean build
+/// of the merge tree onto live `main`. A refusal names that tree, each verdict's state and
+/// the builds recorded for the head, so a gate on an earlier main shows what it built.
+pub async fn verify_landing(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<Verified> {
+    check_head(head).map_err(|_| invalid("give a full 40-hex head"))?;
+    if pr == 0 {
+        return Err(invalid("give the PR number"));
+    }
+    let rules = s.gate_rules(repo);
+    let main = forge.main_head(repo).await?;
+    let trees = crate::builds::LandingTrees::for_repo(s, repo, forge.git_read_token());
+    let mut ids = BTreeSet::new();
+    let mut states = Vec::new();
+    for name in &rules.verdicts {
+        let state = Box::pin(crate::builds::verdict_state_with(
+            Some(bus),
+            crate::builds::Requests::Landing(None),
+            Some(&trees),
+            repo,
+            pr,
+            name,
+            head,
+            &main,
+        ))
+        .await?;
+        use crate::builds::VerdictState as V;
+        let word = match &state {
+            V::Pass(raw) => match VerdictValue::parse(raw).and_then(|v| v.id) {
+                Some(id) if check_build_id(&id).is_ok() => {
+                    let word = format!("pass {id}");
+                    ids.insert(id);
+                    word
+                }
+                _ => "pass with no build ID".into(),
+            },
+            V::Fail(_) => "fail".into(),
+            V::Building(_) => "building".into(),
+            V::NotRun(_) => "not run".into(),
+            V::Missing(_) => "none".into(),
+        };
+        states.push(format!("{name} {word}"));
+    }
+    let gate = (!rules.verdicts.is_empty()).then_some(&rules);
+    match Box::pin(verify_inner(
+        forge,
+        s,
+        bus,
+        repo,
+        pr,
+        head,
+        &ids,
+        Some(&ids),
+        false,
+        gate,
+    ))
+    .await
+    {
+        Err(crate::Error::Invalid(why)) => {
+            let found = Box::pin(builds_of(bus, repo, pr, head)).await?;
+            Err(invalid(format!(
+                "{why}; gate for the head on main {main}: {}; builds of the head: {}",
+                states.join(", "),
+                if found.is_empty() {
+                    "none".into()
+                } else {
+                    found.join(", ")
+                }
+            )))
+        }
+        other => other,
+    }
+}
+
+/// The most builds a refusal lists.
+const FOUND_LIMIT: usize = 12;
+
+/// The recorded builds of `repo#pr` at `head`, newest first: ID, platform, tree, base and
+/// status, each hub value checked before it is printed.
+async fn builds_of(bus: &Bus, repo: &str, pr: u64, head: &str) -> Result<Vec<String>> {
+    let mut ids: Vec<String> = bus
+        .build_keys("run.")
+        .await?
+        .into_iter()
+        .filter_map(|k| k.strip_prefix("run.").map(str::to_owned))
+        .filter(|id| check_build_id(id).is_ok())
+        .collect();
+    // An ID starts with its UTC stamp.
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    let mut found = Vec::new();
+    for id in ids {
+        let Some(entry) = bus.build_get(&run_key(&id)).await? else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<RunRecord>(&entry.value) else {
+            continue;
+        };
+        let run = &record.summary;
+        let ours = [run.head.as_deref(), run.source_head.as_deref()].contains(&Some(head));
+        if run.id != id || run.repo != repo || run.issue != Some(pr) || !ours {
+            continue;
+        }
+        if found.len() == FOUND_LIMIT {
+            found.push("more not listed".into());
+            break;
+        }
+        found.push(format!(
+            "{id} {} tree {} base_sha {} {}{}",
+            run.platform.as_str(),
+            sha(run.tree.as_deref()),
+            sha(run.base_sha.as_deref()),
+            run.status,
+            if run.dirty { " dirty" } else { "" }
+        ));
+    }
+    Ok(found)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn verify_inner(
     forge: &impl Forge,
@@ -481,7 +607,8 @@ async fn verify_inner(
             continue;
         }
         let mut detail = format!(
-            "{id} tree {} base_sha {} {}",
+            "{id} {} tree {} base_sha {} {}",
+            run.platform.as_str(),
             sha(run.tree.as_deref()),
             sha(run.base_sha.as_deref()),
             run.status
@@ -585,7 +712,7 @@ async fn verify_inner(
         if !missing.is_empty() && !exempt(forge, s, bus, repo, head, &main, rules).await? {
             let release = release_hint(&cut);
             return Err(invalid(format!(
-                "refused: {repo}#{pr} on main {main} missing gate verdict citations for: {}{release}",
+                "refused: {repo}#{pr} tree {tree} on main {main} missing gate verdict citations for: {}{release}",
                 missing.join(", ")
             )));
         }

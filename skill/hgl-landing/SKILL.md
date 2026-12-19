@@ -136,8 +136,12 @@ Runbook publication remains a separate owner action.
    even when the retained ask has no citations. Immediately before
    writing, confirm via `hgl-ai land pending --json` that the same sequence,
    repository, PR, head and citations remain open. Stop and reconcile any
-   change, withdrawal or failed read. Until cutover the retained operator
-   uses `forge-land.sh` as lander with the expected closure guard.
+   change, withdrawal or failed read. Then, for every repository, run
+   `hgl-ai land verify-builds REPO PR HEAD` with neither IDs nor `--tree`:
+   it refuses unless each required verdict has a confirmed pass of the
+   head merged onto live main, and names that tree and the head's builds
+   (hgl-ai#2553). Until cutover the retained operator uses
+   `forge-land.sh` as lander with the expected closure guard.
 5. Verify the Forge merge and intended closures. Reconcile the single
    landing record, recipe/pin effects, and author notification where
    applicable. Confirm the slot release, reproject the next candidate, and
