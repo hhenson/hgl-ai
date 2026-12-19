@@ -1,0 +1,12 @@
+{
+  "args": [
+    "--request",
+    "req.json",
+    "--binding=binding.json",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "no request"
+  }
+}
