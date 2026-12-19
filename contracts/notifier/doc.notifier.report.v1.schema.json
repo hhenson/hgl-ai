@@ -1,0 +1,200 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.notifier.report: the latest report for the owner, made at a scheduler tick. Extracted from v2's `Digest`, `Report`, `Decision` and `Question` (crates/owner/src/digest.rs) and `Status` with `ReviewCheckpoint` (crates/owner/src/event.rs), wire names and value types kept: `since` and `through` in Unix seconds, `conflicts` a pair of counts, `v` the digest's version. `Status`'s `sender`, `at`, `body` and `review_checkpoint` are the latest status report, which v2 keeps as an event on the owner's stream (`status_post`); its `v` is the digest's. Added: `overrides` (counted by unit and way) and `aside` (each message set aside, by id and kind), which the card asks of the report. Left out: none.",
+  "type": "object",
+  "required": [
+    "v",
+    "through",
+    "reports",
+    "decisions",
+    "questions",
+    "more_reports",
+    "more_decisions",
+    "more_questions"
+  ],
+  "properties": {
+    "v": {
+      "description": "v2's digest version (2).",
+      "type": "integer",
+      "minimum": 1
+    },
+    "since": {
+      "description": "Inclusive start of the window, Unix seconds.",
+      "type": "integer"
+    },
+    "through": {
+      "description": "Exclusive end of the window, Unix seconds.",
+      "type": "integer"
+    },
+    "reports": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "seq",
+          "at",
+          "body"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+          },
+          "body": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "thread",
+          "preview"
+        ],
+        "properties": {
+          "thread": {
+            "type": "string"
+          },
+          "preview": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "questions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "title"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "train": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "conflicts": {
+      "description": "A pair of counts, as v2's tuple.",
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "more_reports": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "more_decisions": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "more_questions": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "overrides": {
+      "description": "Added: the overrides in the window, counted by unit and way.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "unit",
+          "way",
+          "count"
+        ],
+        "properties": {
+          "unit": {
+            "type": "string"
+          },
+          "way": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "refused": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "aside": {
+      "description": "Added: each message set aside (skip) and not given again, by unit, id and kind.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "unit",
+          "id",
+          "kind"
+        ],
+        "properties": {
+          "unit": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "sender": {
+      "description": "`Status.sender`: the seat that posted the latest status report. v2 `Seat`, the envelope's `seat` pattern.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "`Status.at`."
+    },
+    "body": {
+      "description": "`Status.body`: the latest status report.",
+      "type": "string"
+    },
+    "review_checkpoint": {
+      "description": "`Status.review_checkpoint` (`ReviewCheckpoint`): the last landing a controller's review report covers.",
+      "type": "object",
+      "required": [
+        "controller",
+        "through"
+      ],
+      "properties": {
+        "controller": {
+          "description": "`ReviewCheckpoint.controller`: v2 `Seat`, the envelope's `seat` pattern.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+        },
+        "through": {
+          "description": "`repo#pr@merge`.",
+          "type": "string"
+        }
+      }
+    }
+  }
+}

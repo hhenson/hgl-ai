@@ -1,0 +1,1 @@
+{ "args": ["--config", "host.toml", "thread", "list", "--json"], "group": "thread", "unit": "owner", "program": "units/owner/bin/hgl-ai-owner", "argv": ["--config", "host.toml", "thread", "list", "--json"], "exit": 3 }

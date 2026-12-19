@@ -1,0 +1,15 @@
+{
+  "env": {
+    "id": "01JFH6F00000000000000000R3",
+    "kind": "req.deploy.roll",
+    "v": 1,
+    "time": "20261218T031000Z",
+    "sender": "operator",
+    "until": "20261218T031500Z"
+  },
+  "body": {
+    "unit": "bridge",
+    "version": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432",
+    "prior": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+  }
+}

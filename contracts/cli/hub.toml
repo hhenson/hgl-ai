@@ -1,0 +1,4 @@
+# The cli, read as file.hub.v1. It is a command and holds no hub identity: a
+# command typed by the operator runs under the operator's identity, one typed
+# by an agent reaches the hub through its role's bridge.
+unit = "cli"

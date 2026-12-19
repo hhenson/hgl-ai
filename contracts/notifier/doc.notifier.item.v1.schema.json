@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.notifier.item.<id>: one notification to the owner, what was sent and whether it arrived. Extracted from v2's `Notification` (`title`, `priority`, `link`), `Priority`, `Failure` and `send` (crates/notify/src/lib.rs), and from the console's kept unsent notices (`on_new_question`, `p2_batch`, `p1_retry`, `disk_retry` in crates/console/src/service.rs). v2 stores no record per item: `send` returns the channel that took it or the failures. Added: `id`, `source`, `state`, `channel`, `failures`, `created_at`, `sent_at`, `next_at`. Key: the item id.",
+  "type": "object",
+  "required": ["id", "title", "priority", "link", "state"],
+  "properties": {
+    "id": { "description": "The item id; where an item is kept for a message, that message's `env.id` (envelope.v1: up to 160).", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" },
+    "title": { "description": "What a channel delivers: never the context.", "type": "string" },
+    "priority": {
+      "description": "v2's `Priority`, lower-cased: a p1 question and an urgent status are urgent; an hourly p2 batch is high.",
+      "type": "string",
+      "enum": ["urgent", "high", "normal"]
+    },
+    "link": { "description": "Where the owner reads it, such as the console page of the thread.", "type": "string" },
+    "source": {
+      "description": "Added: the message it tells of, by its kind, id and stream sequence. Its `id` is the item's `id`: retry and delivery key the item by one id.",
+      "type": "object",
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": { "type": "string" },
+        "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" },
+        "seq": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "state": {
+      "description": "Added. pending: waiting for its batch or digest. sent: a channel took it. unsent: every channel failed; tried again (v2's kept unsent notices). dropped: no longer to tell, such as a p1 whose question is no longer open (`p1_retry`).",
+      "type": "string",
+      "enum": ["pending", "sent", "unsent", "dropped"]
+    },
+    "channel": { "description": "Added: the kind of channel that took it, as `send` returns it.", "type": "string", "enum": ["ntfy", "slack", "email"] },
+    "failures": {
+      "description": "Added: the last attempt's `Failure` of each channel, in the configured order. Never holds a secret.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kind", "reason"],
+        "properties": {
+          "kind": { "type": "string", "enum": ["ntfy", "slack", "email"] },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "created_at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
+    "sent_at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
+    "next_at": { "description": "When an unsent item is tried again.", "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" }
+  }
+}
