@@ -8,6 +8,25 @@ from v2 and not written again (hgl-ai#2379). Four choices on this page were the 
 The owner decided them on 2026-12-18 (hgl-ai#2413, comment 85220), and they are
 [at the end](#the-owners-decisions).
 
+**Workers (hgl-ai#2445).** On 2026-12-19 the owner decided that v3 has no standing seats
+for the working roles: a worker is bound to its task
+([page 2](2-architecture.md#seats-and-workers)). This page was agreed the day before and
+still speaks of v3's implementor and reviewer seats. Until its text is changed
+(hgl-ai#2446), read it so:
+
+- A seat of v3 that implements or reviews is a worker, which the coordinator binds for
+  one task. The pilot's "two seats" are a count of two workers on the accounts of the
+  pilot's host.
+- Where a step gives a carried task back "to the seat that had it in v2", it names an
+  account of that family: `step TASK assign --account ACCOUNT`, in place of `--seat SEAT`.
+- A hold or a release "by seat" is by what a hold of v3 covers: the fleet, a host, an
+  account, a role, a task or one control seat.
+- `req.bridge.release` is `req.bridge.bind`, and `doc.bridge.task.<seat>.<repo>.<n>` is
+  `doc.bridge.seat.<seat>`.
+
+What this page says of v2's seats, of the control seats, of the fake seat and of a seat
+adaptor stands as written.
+
 The pages before this one leave three things open: how the rehearsal works and what its
 fake seats are, where v3's hub runs while v2 serves the fleet, and how the fleet moves from
 v2 to v3. This page settles them. "v2" is the system that runs today.

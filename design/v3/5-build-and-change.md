@@ -59,14 +59,18 @@ tree and keeps its build cache, and building and testing are two jobs.
    platform asked.
 2. **The task's tree is the build tree.** A task has one tree on a host. The agent works
    in it and the builder builds in it, so the code is checked out once. On a host where
-   no seat has the task, the builder's builds of it run in one tree as well. The trees of
+   the task is not worked, the builder's builds of it run in one tree as well. The trees of
    a repository on a host share their git objects. The owner agreed one tree for each
    task on a host on 2026-12-18, for the fleet as it runs today. A later deployment on
    Kubernetes may place trees differently, and that is not designed here.
 3. **The tree keeps its build output.** From one build to the next the compiler builds
-   only what changed. The output goes with the tree, when the task lands or closes.
+   only what changed. The output goes with the tree, when the task lands or closes. So
+   does everything else that the task leaves on a host, such as its test output and its
+   logs: all of it is in one place, named by the task, and is cleared with the task (the
+   owner, 2026-12-19, hgl-ai#2445). The [tree](3-contracts.md#tree) card has the place.
 4. **A copy for what must not disturb the tree.** A review, a debug and a test that
-   changes code each get a copy. So does a gate's merge on the host where the task is
+   changes code each get a copy. A reviewer always reads one, at the exact pushed head,
+   and never the tree that the implementor works in. So does a gate's merge on the host where the task is
    worked, and only when the work of the `ready` build cannot answer the gate. A copy
    that is built starts from the tree's build output. Where the file system can share
    files, it costs only what it changes.

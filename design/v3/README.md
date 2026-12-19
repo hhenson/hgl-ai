@@ -8,6 +8,10 @@ each task on a host; they are under [Added by the owner](#added-by-the-owner). M
 not planned here: its plan follows this agreement and is a design of its own. Tracking
 issue: hgl-ai#2362.
 
+**Changed by the owner, 2026-12-19:** a worker is bound to its task, and no seat stands
+for the working roles (hgl-ai#2445). Pages 2, 3 and 4 are changed to it. The decision and
+how it is read are [below](#workers-in-place-of-standing-seats).
+
 **v3 starts from [`design/`](../README.md).** `design/` is the reference: a good starting
 point that is itself not yet agreed. The code is not the design. It is where `design/` has
 not yet been reached. So v3 keeps what holds in `design/`, draws again what does not, and
@@ -45,7 +49,7 @@ The owner asked for this on 2026-12-18:
 1. [The current structure, measured](1-baseline.md). The baseline.
 2. [The target architecture](2-architecture.md). The rules of v3, the diagram, the units.
 3. [The boundary contracts](3-contracts.md). One card for each unit.
-4. [The key workflows](4-workflows.md). Eleven sequence diagrams.
+4. [The key workflows](4-workflows.md). Twelve sequence diagrams.
 5. [The build and change unit](5-build-and-change.md). How a unit builds alone and how a
    feature is split.
 6. [The implementation language](6-language.md). Rust, decided.
@@ -72,12 +76,12 @@ From hgl-ai#2356, 2026-12-18.
 - **Kept.** The mission, the objectives O1 to O8, the seven lines that always hold (the
   third with the tester named, the fourth with the operator's override and the sixth with
   one gap, all stated), and the thirteen parts of the system diagram. Of the 133 numbered
-  features and requirements, 112 hold in v3 as `design/` writes them.
+  features and requirements, 106 hold in v3 as `design/` writes them.
 - **Added.** What `design/` does not have: a unit is also the unit of build, test and
   deploy; contracts are schemas with examples; one change touches one unit; the whole is
   proven at a rehearsal. Thirteen units are added. Eleven of them are work that `design/`
   describes inside a component page, and two are new: **kit** and **checks**.
-- **Drawn again.** Twenty-one features, which are these eight matters:
+- **Drawn again.** Twenty-seven features, which are these nine matters:
 
 | `design/` | v3 | Why |
 | --- | --- | --- |
@@ -86,13 +90,15 @@ From hgl-ai#2356, 2026-12-18.
 | The changed paths choose a recipe's steps. One recipe for each repository. | The changed unit chooses. One short recipe for each unit of hgl-ai. | Path lists miss tests and select most steps anyway (page 1). |
 | The builder builds and tests, and removes its output after each build. | The builder builds, in the task's own tree, which keeps its build output. The tester tests what was built. | The owner, 2026-12-18: building and testing are two responsibilities, and a task's builds use the compiler's own cache. |
 | The operator lands what the rules have cleared and deploys at the owner's word. | The coordinator asks the lander; deploy rolls. The operator relays the owner's words, and asks for a landing at the owner's word through the same gate. It may also override: one named head lands though the rules have not cleared it, on the record. Every unit that can hold work back has such a way out, in one shape. | The owner's priority of 2026-12-18: the operator only interacts. The override and the way out are the owner's words of the same day, for faults and cases that no rule foresaw. |
-| On a spent allowance the controller moves the work. | The bridge and the coordinator move it by the account order in the rules document. | No model turn for a rule. The owner approved cutting hgl-ai#1028 on 2026-12-18. |
+| On a spent allowance the controller moves the work. | The coordinator binds the task's worker again on another account, by the rules document. The session is lost, and what was pushed is kept. | No model turn for a rule. The owner approved cutting hgl-ai#1028 on 2026-12-18, and decided the rest on 2026-12-19. |
+| A seat stands: a model set by configuration, under a name, which waits for work. A review starts fresh each round. | A worker is bound to one task and cleared with it. The coordinator chooses its account and model for that task, inside one count of workers for the fleet. One reviewer keeps its context for a pull request. The control seats still stand. | The owner's decision of 2026-12-19 (hgl-ai#2445): no seat is tied to an account "just in case". |
 | A release is a landing: the version change goes through the gate. | A release publishes a landed commit, once every unit's whole recipe has passed there. No version is bumped by hand. | A unit's version is its commit. |
 | An owner's decision is not a rule until it is recorded on the forge. | A change to the rules document takes effect at once and is recorded on the forge just after. A record that fails is tried again and reported. | A hold must work in one step, also when the forge is slow or down. |
 
 Three pages change form. Review is a workflow across units, with every feature of the
 review page kept but review 5, which names the builder for the tests. The seats page
-becomes the seat adaptors, **cap** and rows of the rules document. An upgrade is
+becomes the seat adaptors, **cap**, rows of the rules document and the coordinator's
+choice of a worker for each task. An upgrade is
 **deploy**'s, and **install** keeps set-up and `doctor`.
 
 Where the first draft of v3 had followed the code and not `design/`, it now follows
@@ -178,6 +184,74 @@ host makes sense, that was really what I was getting at. When we move to a kuber
 this may be dealt with slightly differently, but for my current state this is correct."
 It is drawn on the [tree](3-contracts.md#tree) card and on
 [page 5](5-build-and-change.md#where-a-unit-is-built-and-tested).
+
+## Workers in place of standing seats
+
+On 2026-12-19 the owner decided that a worker is bound to its task, and that no seat
+stands for work "just in case". The record is hgl-ai#2445. It changes v3 only.
+
+| | The owner's decision | Where it is drawn |
+| --- | --- | --- |
+| 1 | v3 only. The pages and the contracts are changed before they land, and v2 keeps its seats until the switch. | Pages 2, 3 and 4. Page 8 is read as its first lines say until its text is changed (hgl-ai#2446). |
+| 2 | N is one count of active workers for the fleet, with limits for an account in the rules: one Claude on the Agy account at a time, for example. | The [rules](3-contracts.md#rules) and [coordinator](3-contracts.md#coordinator) cards. [Workflow 1](4-workflows.md#1-task-intake-and-dispatch). |
+| 3 | One reviewer worker for a pull request keeps its context across rounds. The final Astra round is a worker of its own, `review-final-<repo>#N`. | [Workflow 3](4-workflows.md#3-review). The [roles](3-contracts.md#roles) card. |
+| 4 | An account that runs out in the middle of a task: the task is bound again to a new worker on another account, which resumes from the pushed branch and the task's notes. The session is lost. Committed and pushed work is not. | [Workflow 12](4-workflows.md#12-a-worker-is-bound-again). The [bridge](3-contracts.md#bridge) and [coordinator](3-contracts.md#coordinator) cards. |
+| 5 | The control roles keep their names: controller, triage, architect, designer, operator. | [Page 2](2-architecture.md#seats-and-workers). |
+| 6 | The contracts of the work hosts (hgl-ai#2416) do not land until this is settled. The other changes of v3 land as before. | Not a matter of these pages. The tasks that follow are listed on hgl-ai#2445. |
+| 7 | The tree is the task's too: one for a task, shared by its implementor and its reviewer workers, and cleared with the task. So is everything that a task produces on a host: its builds, with their directories, caches, test output and logs, and its other state. All of it is named by the task, shared by its implementor, its reviewer and its gate's builds, and cleared with it. | The [tree](3-contracts.md#tree), [builder](3-contracts.md#builder), [tester](3-contracts.md#tester) and [cap](3-contracts.md#cap) cards. [Page 5](5-build-and-change.md#where-a-unit-is-built-and-tested). |
+
+With decision 7 the operator gave two points to keep. A reviewer reviews the exact pushed
+head, never the implementor's edits that are not committed, from a checkout of that head
+which does not block the implementor. And where the two workers run on different hosts,
+each host holds the task's clone under the same task name. Both are on the
+[tree](3-contracts.md#tree) card.
+
+Where the decision left room, v3 reads it as follows. These readings are the designer's.
+The owner has not been asked them. The architect signs them off with this change, and
+puts to the owner any that should be the owner's.
+
+1. **"Active" is bound.** A worker counts from its binding until its task is over, with
+   a turn running or not. That is the owner's rule of 2026-12-15 (hgl-ai#2268) in these
+   terms: a task keeps its place until it lands. A limit of an account counts the same
+   way, and can be set for one model on an account. A control seat counts against the
+   limit of its account and not against N.
+2. **Reviews are not starved.** Room goes first to the work nearest a landing, and a new
+   task starts only while N has room for the reviews of the tasks already started.
+   Otherwise implementors could hold all N places while every change waits for a
+   reviewer.
+3. **More names by the same rule.** A stage of review beyond the owner's two is
+   `review-<stage>-<repo>#N`: the light check of review 2 is `review-light-`. A debugger
+   is `debug-<repo>#N` and a test writer `tests-<repo>#N`. A task has one worker of a
+   name at a time.
+4. **A worker keeps its name when it is bound again,** and the binding has a number.
+   Three things bind a worker again: its account ran out (decision 4), its task moved up
+   a class (coordinator 14), and the operator's `step`. Each starts a new session, also
+   on another account of the same vendor.
+5. **What was not pushed is not promised, and is not destroyed.** A new binding on the
+   same host works in the task's tree as it stands, and is told what there is not
+   pushed. On another host the tree is made at the pushed head.
+6. **A review stays independent across bindings.** A Ready names the family of every
+   binding of the implementor. A reviewer is of none of them, and an implementor is
+   never bound again to a reviewer's family.
+7. **A note is for a name.** So when a worker is bound again no note is moved and none
+   is barred. `req.bridge.bind` takes the place of `req.bridge.release`, and one document
+   for each seat, `doc.bridge.seat.<seat>`, the place of
+   `doc.bridge.task.<seat>.<repo>.<n>`. The record that `design/` keeps for a seat is
+   kept for an account and a model, `doc.usage.model.<account>.<model>`.
+8. **"Seat" stays the general word.** A seat is where a role runs its model. A control
+   seat stands, and a worker is a seat that is bound to a task. So `note.<seat>`,
+   `evt.bridge.seat` and the seat adaptors keep their names.
+9. **A hold says what it covers:** the fleet, a host, an account, a role, a task or one
+   seat. A hold could name a standing seat before. A worker has no name until its task
+   is given out.
+10. **What stays after a task.** A task's place goes: its tree, its build output, its
+    test output and its logs. What is on the hub stays: the record and the result of a
+    build, a verdict, and the artifact of a landed unit, which deploy may still install.
+11. **No limit for a host is added.** N and the limits of the accounts bound the load,
+    and every run is under **cap**. A limit for a host would be one more row of the same
+    kind.
+12. **The designer is a control seat of the architect's role. The operator is not a
+    seat:** it is the owner's local session, as page 2 has had it.
 
 ## Not in this proposal
 
