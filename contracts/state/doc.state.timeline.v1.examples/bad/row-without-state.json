@@ -1,0 +1,51 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2448,
+  "parts": 1,
+  "rows": [
+    {
+      "place": 120753,
+      "id": "coord-assign-2448",
+      "kind": "evt.coordinator.decision",
+      "at": "20261219T132815Z",
+      "sender": "coordinator",
+      "summary": "bind impl-hgl-ai#2448: claude-opus-5-5@claude-a on host-a, binding 1"
+    },
+    {
+      "place": 120760,
+      "id": "bridge-note-120753",
+      "kind": "evt.bridge.note",
+      "at": "20261219T132816Z",
+      "sender": "bridge.host-a",
+      "state": "QUEUED",
+      "note": {
+        "id": "note-assign-2448",
+        "kind": "note.assign",
+        "sender": "coordinator",
+        "seat": {
+          "kind": "worker",
+          "role": "impl",
+          "repo": "hgl-ai",
+          "issue": 2448
+        },
+        "state": "taken"
+      }
+    },
+    {
+      "place": 120761,
+      "id": "bridge-turn-2448-1",
+      "kind": "evt.bridge.turn",
+      "at": "20261219T132820Z",
+      "sender": "bridge.host-a",
+      "change": {
+        "from": "QUEUED",
+        "to": "CODING"
+      },
+      "state": "CODING"
+    }
+  ],
+  "folded": {
+    "place": 120761,
+    "id": "bridge-turn-2448-1"
+  }
+}

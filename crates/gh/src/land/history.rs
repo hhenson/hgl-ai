@@ -211,6 +211,46 @@ pub(crate) async fn merged_tree_as(
     }
 }
 
+/// The paths `head` merged onto `base` changes against `base`: the delta a builder's
+/// prepared checkout shows against the same base, not the forge's merge-base comparison
+/// (hgl-ai#2441). `None` on a conflict, where no tree lands.
+pub(crate) async fn landing_paths(
+    url: &str,
+    head: &str,
+    base: &str,
+    auth: GitRead<'_>,
+) -> Result<Option<Vec<String>>> {
+    let dir = fetch_commits_as(url, &[head, base], auth).await?;
+    let Prediction::Clean(tree) = merge_tree(dir.path(), base, head).await? else {
+        return Ok(None);
+    };
+    let diff = run(
+        dir.path(),
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            base,
+            &tree,
+            "--",
+        ],
+        None,
+    )
+    .await?;
+    if !diff.status.success() {
+        return Err(Error::Invalid("git diff failed".into()));
+    }
+    Ok(Some(
+        diff.stdout
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect(),
+    ))
+}
+
 /// A position is contained only when its exact base is an ancestor of its head.
 pub(crate) async fn predict_position(
     url: &str,

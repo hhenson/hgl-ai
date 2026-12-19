@@ -148,6 +148,12 @@ impl Failure {
             return Ok(None);
         };
         pass.delivery = Some(proof.delivery);
+        pass.release = pass.judged()
+            && recipe
+                .recipe
+                .release
+                .as_ref()
+                .is_some_and(|r| r.held(&recipe.recipe, run.platform, &run.steps));
         pass.reason = Some(format!(
             "supersedes {}{}",
             gate.id,

@@ -1,0 +1,6 @@
+{
+  "args": [
+    "--invalid-option"
+  ],
+  "exit": 2
+}

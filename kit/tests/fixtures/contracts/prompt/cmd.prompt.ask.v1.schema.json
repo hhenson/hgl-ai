@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "args",
+    "exit"
+  ],
+  "properties": {
+    "args": {
+      "enum": [
+        [
+          "--request",
+          "req.json",
+          "--binding=binding.json",
+          "--json"
+        ],
+        [
+          "--binding",
+          "b.json",
+          "--request=r.json"
+        ],
+        [
+          "--invalid-option"
+        ]
+      ]
+    },
+    "request": {
+      "type": "object",
+      "required": [
+        "question"
+      ]
+    },
+    "binding": {
+      "type": "object",
+      "required": [
+        "number"
+      ]
+    },
+    "env": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "input": {
+      "type": "string"
+    },
+    "lines": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "question": {
+            "const": "ready?"
+          }
+        },
+        "required": [
+          "question"
+        ]
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "const": 0
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer"
+          ]
+        }
+      },
+      "required": [
+        "request",
+        "binding",
+        "env",
+        "input",
+        "lines",
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "const": 1
+        },
+        "result": {
+          "type": "object",
+          "required": [
+            "error"
+          ]
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "const": 2
+        },
+        "result": {
+          "type": "null"
+        }
+      }
+    }
+  ]
+}

@@ -1280,6 +1280,24 @@ pub async fn verdict_put_claimed(
     verdict_put_for(bus, job, s, running_until, Some(seq)).await
 }
 
+/// Whether the recipe `recipe` of `repo` declares a release gate whose steps `s` held.
+pub async fn release_held(
+    bus: &Bus,
+    repo: &str,
+    recipe: u64,
+    s: &Summary,
+) -> Result<bool, StoreError> {
+    Ok(recipe_get(bus, repo, Some(recipe))
+        .await?
+        .is_some_and(|stored| {
+            stored
+                .recipe
+                .release
+                .as_ref()
+                .is_some_and(|r| r.held(&stored.recipe, s.platform, &s.steps))
+        }))
+}
+
 async fn verdict_put_for(
     bus: &Bus,
     job: &BuildJob,
@@ -1312,6 +1330,7 @@ async fn verdict_put_for(
             until: Some(until),
             tree: None,
             full: false,
+            release: false,
             reason: None,
         },
         None => match VerdictValue::of(s) {
@@ -1325,6 +1344,13 @@ async fn verdict_put_for(
     v.delivery = delivery;
     // Full only where the job asked for it and no step was chosen or left out by path.
     v.full = job.full && v.judged() && s.ran_full();
+    // The recipe this build ran says which steps make a release cut's pass; its own
+    // summary, held in hand, says they passed (hgl-ai#2441). A failed read is no answer: it
+    // stops the write, for a final verdict cannot be replaced once published without the
+    // scope. A recipe the hub no longer holds declares nothing.
+    if v.judged() {
+        v.release = release_held(bus, &job.repo, recipe, s).await?;
+    }
     let text = v.render();
     // Legacy writers arbitrate through HGL_STATE. If the new bucket already has a
     // final value, use that value instead of introducing a contradictory legacy one.

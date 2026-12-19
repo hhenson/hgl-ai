@@ -1,0 +1,26 @@
+# How seat-claude is built (file.builder.recipe.v1, design/v3/5-build-and-change.md).
+# Until v3's builder reads it, `sh ci/v3-gate.sh seat-claude` runs these steps.
+# No platform is left out.
+repo = "hgl-ai"
+unit = "seat-claude"
+
+[[step]]
+name = "fmt"
+run = "cargo fmt --check"
+needs = ["tool:cargo"]
+time = "5m"
+
+[[step]]
+name = "clippy"
+run = "cargo clippy --all-targets --locked -- -D warnings"
+parser = "cargo"
+needs = ["tool:cargo", "step:fmt"]
+time = "30m"
+
+[[step]]
+name = "compile"
+run = "cargo build --release --locked --tests --features integration --message-format=json"
+parser = "cargo"
+needs = ["tool:cargo", "step:clippy"]
+memcap_gb = 8
+time = "30m"

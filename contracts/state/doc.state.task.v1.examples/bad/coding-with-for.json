@@ -1,0 +1,98 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2448,
+  "folded": {
+    "place": 120900,
+    "id": "build-20261219-151200-a1b2c3-p2"
+  },
+  "state": {
+    "name": "CODING",
+    "since": "20261219T150000Z",
+    "place": 120880,
+    "for": "review"
+  },
+  "pr": {
+    "number": 2480,
+    "head": "478ce0807bfbc374b9cf8c0e2bf44376be449701"
+  },
+  "round": 1,
+  "workers": [
+    {
+      "worker": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "hgl-ai",
+        "issue": 2448
+      },
+      "number": 2,
+      "host": "host-a",
+      "account": "claude-b",
+      "model": "claude-opus-5-5",
+      "cost": {
+        "input_tokens": 182000,
+        "output_tokens": 24100,
+        "cost": 4.82,
+        "currency": "USD"
+      }
+    },
+    {
+      "worker": {
+        "kind": "worker",
+        "role": "review",
+        "repo": "hgl-ai",
+        "issue": 2448
+      },
+      "number": 1,
+      "host": "host-b",
+      "account": "codex-b",
+      "model": "gpt-6.2-sol",
+      "cost": {
+        "input_tokens": 40100,
+        "output_tokens": 5100,
+        "cost": 0.49,
+        "currency": "USD"
+      }
+    },
+    {
+      "worker": {
+        "kind": "worker",
+        "role": "pin",
+        "repo": "hgl-ai",
+        "issue": 2448
+      },
+      "number": 1,
+      "host": "host-a"
+    }
+  ],
+  "cost": {
+    "input_tokens": 222100,
+    "output_tokens": 29200,
+    "cost": 5.31,
+    "currency": "USD"
+  },
+  "progress": [
+    {
+      "unit": "builder",
+      "place": 120900,
+      "work": {
+        "kind": "build",
+        "id": "20261219-151200-a1b2c3"
+      },
+      "task": {
+        "repo": "hgl-ai",
+        "issue": 2448
+      },
+      "fields": [
+        {
+          "name": "steps",
+          "value": 2,
+          "total": 7
+        },
+        {
+          "name": "step",
+          "value": "lint"
+        }
+      ]
+    }
+  ]
+}

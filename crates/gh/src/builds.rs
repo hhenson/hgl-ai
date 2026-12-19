@@ -505,6 +505,15 @@ pub(crate) struct LandingTrees {
     /// `None`: the repository's credential cannot be read, so no tree is read.
     auth: Option<crate::forge::FetchAuth>,
     seen: Mutex<BTreeMap<(String, String), Option<String>>>,
+    /// The pairs (head, `main`) known to be release cuts: a reused pass must show the
+    /// release steps passed (hgl-ai#2441).
+    release: Mutex<std::collections::BTreeSet<(String, String)>>,
+    /// The paths each landing tree changes against its base, read once per pair. A read that
+    /// failed is not kept: the next asks again.
+    deltas: Mutex<BTreeMap<(String, String), Vec<String>>>,
+    /// Classifications given with the pair, for a reader with no Git remote of its own (a
+    /// queue position, classified when its projection was at hand).
+    seeded: Mutex<BTreeMap<(String, String), crate::gate::release::Cut>>,
 }
 
 /// Whether `url` uses HTTP(S) transport (where another forge carries its profile
@@ -541,6 +550,9 @@ impl LandingTrees {
             url,
             auth: Some(crate::forge::FetchAuth::Github(None)),
             seen: Mutex::new(BTreeMap::new()),
+            release: Mutex::default(),
+            deltas: Mutex::default(),
+            seeded: Mutex::default(),
         }
     }
 
@@ -563,6 +575,9 @@ impl LandingTrees {
             url,
             auth,
             seen: Mutex::new(BTreeMap::new()),
+            release: Mutex::default(),
+            deltas: Mutex::default(),
+            seeded: Mutex::default(),
         }
     }
 
@@ -579,6 +594,81 @@ impl LandingTrees {
             Some(url) => Self::local(url.to_owned()),
             None => Self::for_repo(s, repo, token),
         }
+    }
+
+    /// Whether `head` merged onto `base` is a release cut under `release`: by the paths of
+    /// the landing tree against `base`, the delta a builder compares, read once per pair. A
+    /// comparison that cannot be made says why. A cut is marked for [`same_tree`].
+    pub(crate) async fn release_cut(
+        &self,
+        release: &hgl_ai_build_client::recipe::Release,
+        head: &str,
+        base: &str,
+    ) -> crate::gate::release::Cut {
+        use crate::gate::release::Cut;
+        let pair = (head.to_owned(), base.to_owned());
+        let seeded = self
+            .seeded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pair)
+            .cloned();
+        let cut = match seeded {
+            Some(cut) => cut,
+            None => match self.delta(head, base).await {
+                Ok(paths) if paths.iter().any(|p| release.covers(p)) => Cut::Yes,
+                Ok(_) => Cut::No,
+                Err(why) => Cut::Unknown(why),
+            },
+        };
+        // Only a known cut is marked: where the status is unknown no pass counts at all.
+        let mut marked = self.release.lock().unwrap_or_else(|e| e.into_inner());
+        if cut == Cut::Yes {
+            marked.insert(pair);
+        } else {
+            marked.remove(&pair);
+        }
+        cut
+    }
+
+    /// The paths the landing tree of `head` on `base` changes against `base`.
+    async fn delta(&self, head: &str, base: &str) -> std::result::Result<Vec<String>, String> {
+        let pair = (head.to_owned(), base.to_owned());
+        if let Some(paths) = self
+            .deltas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pair)
+        {
+            return Ok(paths.clone());
+        }
+        let Some(auth) = &self.auth else {
+            return Err("no Git read credential".into());
+        };
+        let paths = crate::land::history::landing_paths(&self.url, head, base, auth.git_read())
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "the head does not merge onto main".to_string())?;
+        self.deltas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pair, paths.clone());
+        Ok(paths)
+    }
+
+    /// Give the classification of a pair read elsewhere (see `seeded`).
+    pub(crate) fn seed_cut(&self, head: &str, base: &str, cut: crate::gate::release::Cut) {
+        self.seeded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((head.to_owned(), base.to_owned()), cut);
+    }
+
+    fn release_marked(&self, head: &str, base: &str) -> bool {
+        self.release
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(head.to_owned(), base.to_owned()))
     }
 
     /// Reuse a prediction from the authenticated scratch fetch of these exact commits.
@@ -623,7 +713,11 @@ impl LandingTrees {
 /// reuse, so the gate builds again as it would without this. Git is read only when a
 /// candidate exists.
 async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Option<VerdictState>> {
-    let found = tree_verdicts(bus, w, false).await?;
+    let mut found = tree_verdicts(bus, w, false).await?;
+    // A reduced pass of this tree is no pass of a release cut: ask for the nightly's.
+    if trees.release_marked(w.head, w.main) {
+        only_release_passes(&mut found);
+    }
     if found.is_empty() {
         return Ok(None);
     }
@@ -678,6 +772,27 @@ async fn tree_verdicts(
         }
     }
     Ok(found)
+}
+
+/// A release cut reuses only a pass that shows the release steps passed (hgl-ai#2441): a
+/// reduced pass of the tree, made when its pair was no cut, is dropped so that the gate
+/// asks for the nightly's. A fail of the tree still counts.
+fn only_release_passes(found: &mut Vec<(String, VerdictValue)>) {
+    found.retain(|(_, v)| v.word != VerdictWord::Pass || v.release);
+}
+
+/// Keep of the judged `found` values the passes a pull request that is `cut` accepts
+/// (hgl-ai#2441): the release passes of a cut, none where it could not be classified.
+pub(crate) fn passes_held(
+    found: &mut Vec<(String, VerdictValue)>,
+    cut: &crate::gate::release::Cut,
+) {
+    use crate::gate::release::Cut;
+    match cut {
+        Cut::No => {}
+        Cut::Yes => only_release_passes(found),
+        Cut::Unknown(_) => found.retain(|(_, v)| v.word != VerdictWord::Pass),
+    }
 }
 
 /// The reused state among judged `found` values for `tree`: a `pass` when no `fail` of the
@@ -1259,12 +1374,22 @@ async fn try_verdict_for(
     trees: Option<&LandingTrees>,
     w: &Want<'_>,
 ) -> Result<Option<VerdictState>> {
+    // A release cut (the recipe that resolves this verdict declares the paths) is judged by
+    // the nightly's steps, and a change that cannot be classified by none (hgl-ai#2441).
+    // This is the one read of every scheduler and gate that has the landing trees; the
+    // classification is marked in `trees` before any pass of the tree is chosen.
+    let cut = match trees {
+        Some(trees) => {
+            crate::gate::release::cut_of(bus, trees, w.repo, w.head, w.main, Some(w.recipe)).await?
+        }
+        None => crate::gate::release::Cut::No,
+    };
     // Losing the compare-and-set means another requester chose the build first.
     // Re-read its intent, including the original PR whose builder verdict we need.
     for _ in 0..16 {
         let (decision, value) = Box::pin(recorded_decision(bus, trees, w)).await?;
         if decision.is_some() {
-            return Ok(decision);
+            return Ok(decision.map(|state| crate::gate::release::judge(state, &cut)));
         }
         let Some(platform) = verdict_platform(w.name) else {
             return Ok(Some(VerdictState::Missing(Some(format!(
@@ -1308,7 +1433,9 @@ async fn try_verdict_for(
         }
         match result {
             Err(Error::Bus(BusError::Conflict { .. })) => continue,
-            result => return result.map(Some),
+            // A shared dispatch and a final summary read their own verdict: judge it as
+            // the recorded one is.
+            result => return result.map(|state| Some(crate::gate::release::judge(state, &cut))),
         }
     }
     Err(Error::Invalid("gate build request kept changing".into()))
@@ -2174,12 +2301,22 @@ pub async fn gate<G: crate::exec::Gh>(
         }
         let main = crate::gate::main_head(gh, s, repo).await?;
         let mut out = Vec::new();
+        let trees = LandingTrees::for_repo(s, repo, gh.git_read_token());
+        // A release cut is gated on the nightly's steps whatever the exemption (hgl-ai#2441).
         if crate::gate::skip_local_verdicts(gh, s, repo, &main, &p.head, &rules.verdicts_skip_paths)
             .await?
+            && !crate::gate::release::precedes_exemption(
+                Some(bus),
+                &trees,
+                repo,
+                &p.head,
+                &main,
+                None,
+            )
+            .await
         {
             return Ok((p.head, main, out));
         }
-        let trees = LandingTrees::for_repo(s, repo, gh.git_read_token());
         if let Some(lock) = &lock {
             let request = ahead::Replacement::new(bus, repo, builds, lock, rules.verdicts).await?;
             if ahead::defer_ready(bus, repo, pr, &p.head, s.train_allowed(repo)).await? {
@@ -2228,6 +2365,49 @@ mod tests {
         );
         let v = VerdictValue::parse(&raw).unwrap();
         (raw, v)
+    }
+
+    /// hgl-ai#2441: a release cut does not reuse a reduced pass of its tree.
+    #[test]
+    fn a_release_cut_reuses_only_a_pass_with_the_release_scope() {
+        let t = "7".repeat(40);
+        let reduced = judged_value('2', "pass", '7');
+        let mut release = judged_value('3', "pass", '7');
+        release.1.release = true;
+        let fail = judged_value('4', "fail", '7');
+        let mut found = vec![reduced.clone(), release.clone()];
+        only_release_passes(&mut found);
+        assert_eq!(found, [release.clone()]);
+        assert_eq!(
+            reuse(&found, &t),
+            Some(VerdictState::Pass(release.0.clone()))
+        );
+        let mut only_reduced = vec![reduced];
+        only_release_passes(&mut only_reduced);
+        assert_eq!(reuse(&only_reduced, &t), None);
+        let mut contradicted = vec![release, fail.clone()];
+        only_release_passes(&mut contradicted);
+        assert_eq!(reuse(&contradicted, &t), None);
+    }
+
+    /// hgl-ai#2441: each classification keeps the passes it accepts, and every fail.
+    #[test]
+    fn each_classification_keeps_the_passes_it_accepts() {
+        use crate::gate::release::Cut;
+        let reduced = judged_value('2', "pass", '7');
+        let mut release = judged_value('3', "pass", '7');
+        release.1.release = true;
+        let fail = judged_value('4', "fail", '7');
+        let all = vec![reduced.clone(), release.clone(), fail.clone()];
+        for (cut, kept) in [
+            (Cut::No, all.clone()),
+            (Cut::Yes, vec![release, fail.clone()]),
+            (Cut::Unknown("no Git".into()), vec![fail]),
+        ] {
+            let mut found = all.clone();
+            passes_held(&mut found, &cut);
+            assert_eq!(found, kept, "{cut:?}");
+        }
     }
 
     /// hgl-ai#600: a pass of the tree that would land is reused; another tree's is not;
