@@ -25,7 +25,7 @@ fn cut(f: &mut Fixture, a: usize) {
     .unwrap();
 }
 
-fn three_tasks(a_final: &str, b: [&str; 2], c: [&str; 2]) -> Fixture {
+fn four_accounts() -> Fixture {
     let mut f = fixtures();
     f.rules.tasks_in_hand = Some(3);
     f.rules.accounts.insert(
@@ -36,6 +36,11 @@ fn three_tasks(a_final: &str, b: [&str; 2], c: [&str; 2]) -> Fixture {
         .unwrap(),
     );
     f.usage.push(record("d", "d", 50., NOW, NOW));
+    f
+}
+
+fn three_tasks(a_final: &str, b: [&str; 2], c: [&str; 2]) -> Fixture {
+    let mut f = four_accounts();
     // Before the cut, every review fits alongside the three authors.
     let demand = ["a", "a", "a", "b", a_final, b[0], b[1], c[0], c[1]];
     for (login, limit) in [("a", 5), ("b", 2), ("c", 1), ("d", 1)] {
@@ -182,9 +187,16 @@ fn a_spent_reviewer_can_trade_its_final_slot_for_another_tasks_final() {
     land(&mut f, 1, &[("review-final", "a")]);
 }
 
-// Independent oracle: try all six orders. A task holds all its stages
-// together and releases them, its author, and any existing review on landing.
-fn can_finish(target: usize, free_a: usize, stages: [&[usize]; 3], bound: Option<usize>) -> bool {
+// Independent oracle: charge existing workers up front. Each task needs
+// all remaining stages together, then releases all its workers on landing.
+fn landing_order(
+    mut free: [usize; 4],
+    held: [Vec<usize>; 3],
+    stages: [&[usize]; 3],
+) -> Option<[usize; 3]> {
+    for &account in held.iter().flatten() {
+        free[account] = free[account].checked_sub(1)?;
+    }
     [
         [0, 1, 2],
         [0, 2, 1],
@@ -194,35 +206,36 @@ fn can_finish(target: usize, free_a: usize, stages: [&[usize]; 3], bound: Option
         [2, 1, 0],
     ]
     .into_iter()
-    .any(|order| {
-        let mut free = [free_a, 1, 1, 1];
-        free[target] -= 1;
-        if let Some(task) = bound {
-            let slot = &mut free[stages[task][0]];
-            if *slot == 0 {
-                return false;
-            }
-            *slot -= 1;
-        }
-        for n in order {
+    .find(|order| {
+        let mut free = free;
+        for &n in order {
             let mut room = free;
-            let held = bound == Some(n);
-            for &account in &stages[n][usize::from(held)..] {
+            for &account in stages[n] {
                 if room[account] == 0 {
                     return false;
                 }
                 room[account] -= 1;
             }
-            free[0] += 1;
-            if n == 0 {
-                free[target] += 1;
-            }
-            if held {
-                free[stages[n][0]] += 1;
+            for &account in &held[n] {
+                free[account] += 1;
             }
         }
         true
     })
+}
+
+fn can_finish(
+    target: usize,
+    free_a: usize,
+    mut stages: [&[usize]; 3],
+    bound: Option<usize>,
+) -> bool {
+    let mut held = [vec![0, target], vec![0], vec![0]];
+    if let Some(task) = bound {
+        held[task].push(stages[task][0]);
+        stages[task] = &stages[task][1..];
+    }
+    landing_order([3 + free_a, 1, 1, 1], held, stages).is_some()
 }
 
 const HOSTS: [&str; 4] = ["a", "b", "c", "d"];
@@ -243,21 +256,76 @@ fn each_cut(mut check: impl FnMut(Fixture, usize, [&[usize]; 3])) {
     }
 }
 
+#[track_caller]
+fn check_failover(f: &Fixture, targets: &[(usize, bool)], context: std::fmt::Arguments<'_>) {
+    let pick = move_reviewer(f).map(|binding| binding.host);
+    if targets.iter().any(|&(_, safe)| safe) {
+        assert!(
+            targets
+                .iter()
+                .any(|&(i, safe)| safe && pick.as_deref() == Ok(HOSTS[i])),
+            "{context}, targets={targets:?}, pick={pick:?}"
+        );
+    }
+}
+
 #[test]
 fn failover_keeps_a_landing_order_whenever_one_exists() {
     each_cut(|f, free, stages| {
-        let safe = [2, 3].map(|target| can_finish(target, free, stages, None));
-        if safe.contains(&true) {
-            let pick = move_reviewer(&f).map(|binding| binding.host);
-            assert!(
-                [2, 3]
-                    .into_iter()
-                    .zip(safe)
-                    .any(|(i, ok)| ok && pick.as_deref() == Ok(HOSTS[i])),
-                "stages={stages:?}, free={free}, safe={safe:?}, pick={pick:?}"
-            );
-        }
+        check_failover(
+            &f,
+            &[2, 3].map(|i| (i, can_finish(i, free, stages, None))),
+            format_args!("stages={stages:?}, free={free}"),
+        );
     });
+}
+
+#[test]
+fn review_11257_only_waiting_preserves_the_order_after_the_cut() {
+    let mut f = four_accounts();
+    f.rules.mix[1].models[0].accounts = vec!["d".into(), "c".into()];
+    f.rules.mix[2].models[0].accounts = vec!["a".into()];
+    f.bound(1, "impl", "a", "balanced");
+    f.bound(1, "review", "d", "frontier");
+    add_reviews(
+        &mut f,
+        2,
+        Complexity::Complex,
+        [("frontier", "c"), ("final", "b")],
+    );
+    f.bound(3, "impl", "b", "balanced");
+    f.bound(3, "review", "b", "frontier");
+    f.snapshot.tasks.get_mut(&task(3)).unwrap().class = Some(Complexity::Simple);
+    f.rules.mix.push(Row {
+        role: "review".into(),
+        class: Complexity::Simple,
+        models: vec![serde_json::from_value(offer("frontier", &["b"])).unwrap()],
+    });
+    f.usage[3].exhaustion = serde_json::from_value(json!([
+        {"scope":"frontier","resets_at":"20261215T000000Z"}
+    ]))
+    .unwrap();
+
+    // Accounts a..d are 0..3. Only task 3 can release b for task 2.
+    let order = |c, reviewer| {
+        landing_order(
+            [2, 2, c, 1],
+            [vec![0, reviewer], vec![0], vec![1, 1]],
+            [&[0], &[2, 1], &[]],
+        )
+    };
+    assert_eq!(order(1, 3), Some([2, 1, 0]));
+    assert_eq!(order(1, 2), None);
+    // d is spent. Waiting is outside C2's candidate set (#2567).
+    // With one extra slot on c the same fixture exercises C2 positively.
+    for c in [1, 2] {
+        for (host, limit) in HOSTS.into_iter().zip([2, 2, c, 1]) {
+            f.limit(host, limit);
+        }
+        let safe = order(c, 2).is_some();
+        assert_eq!(safe, c == 2);
+        check_failover(&f, &[(2, safe)], format_args!("review 11257, c={c}"));
+    }
 }
 
 #[test]
