@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.state.thread.<repo>.<n>: the text of a task (state card; page 2, the two levels of state; #2449): the issue with its thread, and the reviews of its pull request with their findings, as the forge adaptor's events gave them (evt.forge.issue, evt.forge.comment, evt.forge.review), each piece once and in the forge's order. Where it is larger than one document it is held in parts, `doc.state.thread.<repo>.<n>.<part>` (key-token.v1 for each part of a key), part 1 at the bare key naming how many there are. It does not expire while the task is open. A worker's new binding reads it, so the task's text moves with the task. v2 has no such document. Level: the task's.",
+  "description": "doc.state.thread.<repo>.<n>: the text of a task (state card; page 2, the two levels of state; #2449): the issue with its thread, and the reviews of its pull request with their findings, as the forge adaptor's events gave them (evt.forge.issue, evt.forge.comment, evt.forge.review), each piece once and in the forge's order. Where it is larger than one document it is held in parts, `doc.state.thread.<repo>.<n>.<part>` (key-token.v1 for each part of a key), part 1 at the bare key naming how many there are. It does not expire while the task is open. A worker's new binding reads it, so the task's text moves with the task. v2 has no such document. Each edit replaces the text and its cut marks at the supplied revision. A comment deletion removes that piece, including a finding (#2494). Forge text is untrusted data. Bound and escape it before printing (PC-4). Publishers and readers check UTF-8 byte limits after JSON decoding, since maxLength counts characters. Level: the task's.",
   "type": "object",
   "properties": {
     "repo": {
@@ -30,12 +30,13 @@
         "title": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 256
+          "maxLength": 1024,
+          "description": "Issue title up to 1 KiB. Cut as for the body, independently."
         },
         "body": {
           "type": "string",
-          "maxLength": 65536,
-          "description": "The text, as the forge adaptor's event carried it."
+          "maxLength": 262144,
+          "description": "Forge text up to 256 KiB. Cut only at a character boundary and keep the longest prefix that fits."
         },
         "author": {
           "type": "string",
@@ -46,6 +47,36 @@
           "type": "string",
           "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
           "description": "The forge's own time, RFC 3339, as the forge adaptor's events give it (evt.forge.issue, doc.state.task closed_at)."
+        },
+        "cut": {
+          "type": "integer",
+          "minimum": 262145,
+          "description": "Present only for a cut body. The full body's original length in UTF-8 bytes."
+        },
+        "title_cut": {
+          "type": "integer",
+          "minimum": 1025,
+          "description": "Present only for a cut title. The full title's original length in UTF-8 bytes."
+        },
+        "revision": {
+          "type": "object",
+          "description": "The revision of the last edit folded for this piece, copied from the forge event.",
+          "properties": {
+            "updated_at": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+              "description": "The forge's own time, RFC 3339 in UTC with Z, as v2's events::forge::timestamp normalises it."
+            },
+            "fingerprint": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "SHA-256 in hex of the changed record's fields before cutting the text."
+            }
+          },
+          "required": [
+            "updated_at",
+            "fingerprint"
+          ]
         }
       },
       "required": [
@@ -70,13 +101,38 @@
           },
           "body": {
             "type": "string",
-            "maxLength": 65536,
-            "description": "The text, as the forge adaptor's event carried it."
+            "maxLength": 262144,
+            "description": "Forge text up to 256 KiB. Cut only at a character boundary and keep the longest prefix that fits."
           },
           "at": {
             "type": "string",
             "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
             "description": "The forge's own time, RFC 3339, as the forge adaptor's events give it (evt.forge.issue, doc.state.task closed_at)."
+          },
+          "cut": {
+            "type": "integer",
+            "minimum": 262145,
+            "description": "Present only for a cut body. The full body's original length in UTF-8 bytes."
+          },
+          "revision": {
+            "type": "object",
+            "description": "The revision of the last edit folded for this piece, copied from the forge event.",
+            "properties": {
+              "updated_at": {
+                "type": "string",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+                "description": "The forge's own time, RFC 3339 in UTC with Z, as v2's events::forge::timestamp normalises it."
+              },
+              "fingerprint": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+                "description": "SHA-256 in hex of the changed record's fields before cutting the text."
+              }
+            },
+            "required": [
+              "updated_at",
+              "fingerprint"
+            ]
           }
         },
         "required": [
@@ -123,8 +179,8 @@
           },
           "body": {
             "type": "string",
-            "maxLength": 65536,
-            "description": "The text, as the forge adaptor's event carried it."
+            "maxLength": 262144,
+            "description": "Forge text up to 256 KiB. Cut only at a character boundary and keep the longest prefix that fits."
           },
           "at": {
             "type": "string",
@@ -147,18 +203,68 @@
                 },
                 "body": {
                   "type": "string",
-                  "maxLength": 65536,
-                  "description": "The text, as the forge adaptor's event carried it."
+                  "maxLength": 262144,
+                  "description": "Forge text up to 256 KiB. Cut only at a character boundary and keep the longest prefix that fits."
                 },
                 "resolved": {
                   "type": "boolean"
+                },
+                "cut": {
+                  "type": "integer",
+                  "minimum": 262145,
+                  "description": "Present only for a cut body. The full body's original length in UTF-8 bytes."
+                },
+                "id": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "The forge's comment id."
+                },
+                "thread": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The opaque forge thread id (v2 ReviewThread.id). On Forgejo this is the opening comment's id in decimal."
+                },
+                "author": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                  "description": "The forge account that wrote it."
+                },
+                "at": {
+                  "type": "string",
+                  "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+                  "description": "The forge time of this change, RFC 3339 in UTC with Z."
+                },
+                "revision": {
+                  "type": "object",
+                  "description": "The revision of the last edit folded for this piece, copied from the forge event.",
+                  "properties": {
+                    "updated_at": {
+                      "type": "string",
+                      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+                      "description": "The forge's own time, RFC 3339 in UTC with Z, as v2's events::forge::timestamp normalises it."
+                    },
+                    "fingerprint": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "SHA-256 in hex of the changed record's fields before cutting the text."
+                    }
+                  },
+                  "required": [
+                    "updated_at",
+                    "fingerprint"
+                  ]
                 }
               },
               "required": [
                 "body"
               ]
             },
-            "description": "Its findings: the review's threads."
+            "description": "One piece per inline comment or reply. The comment's thread supplies thread (its id), path and line."
+          },
+          "cut": {
+            "type": "integer",
+            "minimum": 262145,
+            "description": "Present only for a cut body. The full body's original length in UTF-8 bytes."
           }
         },
         "required": [
