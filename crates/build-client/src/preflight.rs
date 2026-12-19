@@ -317,6 +317,45 @@ mod tests {
         assert!(check_readers(&recipe.repo, text, &[reader], now(), false).is_ok());
     }
 
+    /// hgl-ai#2441: a recipe with `[release]` is activated only where every live builder
+    /// reads it; a builder of the older schema, reported or not, is a gap.
+    #[test]
+    fn a_release_declaration_needs_a_reader_of_its_schema() {
+        let text = "repo='demo'\n[release]\npaths=['docs']\nsteps=['full']\n[[step]]\nname='full'\non=['nightly']\nrun='true'\n";
+        Recipe::parse(text).unwrap();
+        let mut reader = builder("old", Platform::Linux, &[]);
+        reader.running_version = env!("CARGO_PKG_VERSION").into();
+        for schema in [None, Some(6)] {
+            reader.recipe_schema = schema;
+            let gaps =
+                check_readers("demo", text, std::slice::from_ref(&reader), now(), true).unwrap();
+            assert_eq!(gaps.len(), 1, "{schema:?}");
+            assert_eq!(
+                gaps[0].fields,
+                ["release", "release.paths", "release.steps"]
+            );
+            assert!(
+                check_readers("demo", text, std::slice::from_ref(&reader), now(), false).is_err()
+            );
+        }
+        reader.recipe_schema = Some(RECIPE_SCHEMA);
+        assert!(
+            check_readers("demo", text, &[reader], now(), false)
+                .unwrap()
+                .is_empty()
+        );
+        // A recipe without the declaration still activates under the older schema.
+        let plain = "repo='demo'\n[[step]]\nname='full'\nrun='true'\n";
+        let mut older = builder("older", Platform::Linux, &[]);
+        older.running_version = env!("CARGO_PKG_VERSION").into();
+        older.recipe_schema = Some(6);
+        assert!(
+            check_readers("demo", plain, &[older], now(), false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn readers_check_top_level_fields_by_release() {
         let mut reader = builder("old", Platform::Linux, &[]);

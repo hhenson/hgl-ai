@@ -130,6 +130,20 @@ impl Candidates {
         Ok(tree)
     }
 
+    /// Whether `head` landing on the checkout's main is a release cut under the recipe
+    /// `recipe` (hgl-ai#2441), read from the candidate checkout.
+    pub(crate) async fn cut(
+        &self,
+        bus: &Bus,
+        repo: &str,
+        head: &str,
+        recipe: u64,
+    ) -> Result<crate::gate::release::Cut> {
+        let git = self.git.get(repo).expect("cached checkout");
+        let trees = LandingTrees::local(git.dir.path().to_string_lossy().into_owned());
+        crate::gate::release::cut_of(bus, &trees, repo, head, &git.main, Some(recipe)).await
+    }
+
     async fn refresh(&mut self, bus: &Bus, s: &Settings) -> Result<()> {
         let (stream, first, last) = bus.notes_window().await?;
         if self.stream != stream {
@@ -248,14 +262,25 @@ impl Candidates {
                             && !n.sender.is_reserved()
                     })
                     .map(|n| n.sender.clone());
+                // A release cut is gated on the nightly's steps whatever the exemption
+                // (hgl-ai#2441).
+                let exempt = facts.comparison.is_ok_and(|paths| {
+                    crate::gate::every_path_matches(&paths, &gather.rules.verdicts_skip_paths)
+                }) && !crate::gate::release::precedes_exemption(
+                    Some(bus),
+                    &gather.trees,
+                    repo,
+                    &p.head,
+                    main,
+                    None,
+                )
+                .await;
                 list.push(Candidate {
                     pr,
                     branch: facts.pull.expect("read pull").branch,
                     head: p.head.clone(),
                     seq,
-                    skip: facts.comparison.is_ok_and(|paths| {
-                        crate::gate::every_path_matches(&paths, &gather.rules.verdicts_skip_paths)
-                    }),
+                    skip: exempt,
                     predecessors: BTreeSet::new(),
                     author,
                 });

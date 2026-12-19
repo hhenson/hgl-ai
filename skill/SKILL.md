@@ -61,7 +61,8 @@ hgl-ai status post --body-file F        controller: the status report for the ow
 hgl-ai decision add LINE                controller: a judgement a later turn needs
 hgl-ai decision tail [N]                the decision log's newest lines
 hgl-ai build run [REPO] [--steps A,B]   build and test by the repo's recipe; prints a summary
-hgl-ai build run --platform auto|linux|macos|windows [--detach]   the same on a builder of that platform
+hgl-ai build run --platform auto|linux|macos|windows --base main [--detach]
+                                        the same on a builder of that platform, merged onto main
 hgl-ai build status|wait ID             a detached build
 hgl-ai build cancel ID                  cancel your queued or running build
 hgl-ai build log ID STEP --bytes A-B    the part of a step's log the summary points to
@@ -191,6 +192,9 @@ Use the JSON body below for `receipt`.
   run). Read its summary, not the log; open the log by byte range only when the summary
   is not enough. Your turn's prompt says which case holds on your host (hgl-ai#1797).
   A clean, pushed task checkout uses the least-loaded eligible builder by default.
+  A pull request or non-default branch with no `--base` merges onto the default
+  branch's head (`base: main <sha> (defaulted)`); `--base none` runs every step, and
+  a seat's pull-request build with no base is refused.
   Use `--platform auto` for that choice with an explicit head. End the turn when
   the builder returns the ID. Its receipt starts the next turn.
   For local edits with `[builder] worktree = true`, `hgl-ai build run` sends the worktree to the host's
