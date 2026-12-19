@@ -857,32 +857,28 @@ fn missing_hint(reason: String) -> String {
 /// Whether a JetStream request failed because the hub timed out or had no responders
 /// (exit 10), rather than a refusal (`is_unreachable_request`).
 fn is_unreachable(err: &(dyn std::error::Error + 'static)) -> bool {
-    use jetstream::context::{PublishError, PublishErrorKind, RequestError, RequestErrorKind};
+    use jetstream::context::{
+        ConsumerInfoError, ConsumerInfoErrorKind, PublishError, PublishErrorKind, RequestError,
+        RequestErrorKind,
+    };
+    // Each error of the chain that says the hub did not answer, whether it is the one
+    // that async-nats made of a timeout, with no source, or wraps one: a kind that does
+    // not say so goes on to its source, as `ConsumerErrorKind::Request` wraps a request
+    // that had no responders.
+    macro_rules! away {
+        ($e:expr; $($error:ty => $kinds:pat),* $(,)?) => {
+            $(if $e.downcast_ref::<$error>().is_some_and(|x| matches!(x.kind(), $kinds)) {
+                return true;
+            })*
+        };
+    }
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = cur {
-        if let Some(req) = e.downcast_ref::<RequestError>() {
-            return matches!(
-                req.kind(),
-                RequestErrorKind::TimedOut | RequestErrorKind::NoResponders
-            );
-        }
-        if let Some(p) = e.downcast_ref::<PublishError>() {
-            return matches!(
-                p.kind(),
-                PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe
-            );
-        }
-        // The calls whose errors async-nats makes of a timeout, with no source.
-        macro_rules! timed_out {
-            ($($error:ty => $kind:path),* $(,)?) => {
-                $(if let Some(x) = e.downcast_ref::<$error>() {
-                    return matches!(x.kind(), $kind);
-                })*
-            };
-        }
-        timed_out!(
+        away!(e;
+            RequestError => RequestErrorKind::TimedOut | RequestErrorKind::NoResponders,
+            PublishError => PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe,
             ConsumerError => ConsumerErrorKind::TimedOut,
-            jetstream::context::ConsumerInfoError => jetstream::context::ConsumerInfoErrorKind::TimedOut,
+            ConsumerInfoError => ConsumerInfoErrorKind::TimedOut | ConsumerInfoErrorKind::NoResponders,
             jetstream::stream::DirectGetError => jetstream::stream::DirectGetErrorKind::TimedOut,
             kv::EntryError => kv::EntryErrorKind::TimedOut,
             kv::UpdateError => kv::UpdateErrorKind::TimedOut,
@@ -1630,5 +1626,35 @@ mod tests {
             jetstream::stream::DirectGetError::from(direct).into()
         ));
         assert!(!boxed(refusal(10059).into()));
+        // A kind that wraps one: a consumer made while JetStream had no responders (the
+        // reader waits for the hub rather than ending), and a settlement's read of it.
+        let none = jetstream::context::RequestError::from(
+            jetstream::context::RequestErrorKind::NoResponders,
+        );
+        assert!(boxed(ConsumerError::from(none).into()));
+        let info = jetstream::context::ConsumerInfoErrorKind::NoResponders;
+        assert!(boxed(
+            jetstream::context::ConsumerInfoError::from(info).into()
+        ));
+        let other =
+            jetstream::context::RequestError::from(jetstream::context::RequestErrorKind::Other);
+        assert!(!boxed(ConsumerError::from(other).into()));
+    }
+
+    /// The binding is the same on both sides of the hub: the asker's of what it sends, the
+    /// unit's of what it reads, a float that the default reader rounds too (r18).
+    #[test]
+    fn a_binding_survives_the_wire() {
+        let clock = crate::ScriptedClock::at_epoch();
+        let body = serde_json::json!({ "x": 51.248178375505404_f64, "n": 1 });
+        let (env, body) = Draft::new("req.a.x", body).id("r1").stamp("op", &clock);
+        let sent = Message {
+            env,
+            body,
+            place: Place::new("", 0),
+        };
+        let read = Message::decode(&sent.encode(), Place::new(REQUESTS, 1)).unwrap();
+        assert_eq!(read.body, sent.body);
+        assert_eq!(binding(&read), binding(&sent));
     }
 }

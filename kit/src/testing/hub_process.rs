@@ -307,21 +307,23 @@ impl TestHub {
         };
         #[cfg(unix)]
         {
-            let pid = child.id() as libc::pid_t;
-            // SAFETY: `pid` is the live PID of the process spawned by this fixture, not
-            // yet reaped, so no other process holds it.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-            // Its exit is the event; the time is a hang guard, after which it is killed.
-            let (exited, wait) = std::sync::mpsc::channel();
-            let reaper = std::thread::spawn(move || {
-                let _ = child.wait();
+            let pid = child.id();
+            // SAFETY: `pid` is the PID of the process spawned by this fixture, which only
+            // this fixture reaps, below: until then no other process can hold it.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+            // Its exit is the event, seen without reaping it (`WNOWAIT`), so the child keeps
+            // its PID while the guard runs out; the time is a hang guard only.
+            let (exited, wait) = mpsc::channel();
+            let watcher = std::thread::spawn(move || {
+                exited_unreaped(pid);
                 let _ = exited.send(());
             });
             if wait.recv_timeout(STOP_GUARD).is_err() {
-                // SAFETY: as above; the reaper has not reaped it.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+                // Not reaped yet: the PID is still this child's.
+                let _ = child.kill();
             }
-            let _ = reaper.join();
+            let _ = child.wait();
+            let _ = watcher.join();
         }
         #[cfg(not(unix))]
         {
@@ -476,6 +478,23 @@ fn rewrite_ports(template: &str, port: Option<u16>, ws_port: Option<u16>) -> Str
         }
     }
     out
+}
+
+/// Wait until the child `pid` has exited, leaving it unreaped: its PID stays its own until
+/// its `Child` is waited on.
+#[cfg(unix)]
+fn exited_unreaped(pid: u32) {
+    // SAFETY: an all-zero `siginfo_t` is valid; `waitid` writes it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let options = libc::WEXITED | libc::WNOWAIT;
+    loop {
+        // SAFETY: `info` is a live `siginfo_t`; `pid` is this fixture's unreaped child.
+        let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) };
+        // Only a signal that interrupted the wait makes it again.
+        if r == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return;
+        }
+    }
 }
 
 /// What the child says on stderr as it starts: its client address, its websocket port,
@@ -681,6 +700,19 @@ mod tests {
             rewrite_ports(tmpl, Some(4222), Some(8443)),
             "host: \"127.0.0.1\"\nport: 4222\nwebsocket {\n  port: 8443\n}\n"
         );
+    }
+
+    /// r18: the wait for a stop sees the exit and leaves the child unreaped, so its PID
+    /// is still its own when a kill after the guard is sent. A real process: the
+    /// integration tier.
+    #[cfg(all(unix, feature = "integration"))]
+    #[test]
+    fn the_exit_is_seen_with_the_child_unreaped() {
+        let mut child = Command::new("true").spawn().expect("spawn true");
+        exited_unreaped(child.id());
+        // Reaped already, this would be an error (no such child).
+        let status = child.try_wait().expect("still this fixture's child");
+        assert!(status.is_some_and(|s| s.success()), "{status:?}");
     }
 
     /// hgl-ai#196: a parallel test takes the freed port between stop and start; the
