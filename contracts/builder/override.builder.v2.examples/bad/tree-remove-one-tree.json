@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000040",
+    "kind": "req.builder.override",
+    "v": 2,
+    "time": "20261218T164107Z",
+    "sender": "operator",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.operator.40"
+  },
+  "body": {
+    "way": "tree-remove",
+    "item": {
+      "id": "host-a=demo=31=gate",
+      "host": "host-a"
+    },
+    "reason": "remove only the gate tree of a closed task"
+  }
+}

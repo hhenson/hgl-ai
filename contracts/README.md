@@ -36,7 +36,9 @@ contracts/<unit>/hub.toml                    the unit's rights on the hub
 ```
 
 Every contract has at least one `ok` and one `bad` example. A `bad` example breaks one
-thing, which its file name says.
+thing, which its file name says. Each example stands alone, but the kit sends a
+unit's `ok` request examples on one hub, so an id names one thing across them
+and the same build id always means the same build.
 
 ## The schema
 
