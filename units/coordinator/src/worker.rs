@@ -1,0 +1,539 @@
+//! The read-only picker from routing/worker.rs. Each offer in the mix is
+//! an ordered group of eligible accounts, in place of a standing seat pool.
+use crate::{Complexity, Counts, Policy, Snapshot, Task, UsageRecord};
+use hgl_ai_kit::{Time, clock::parse_stamp};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub struct Worker {
+    #[serde(flatten)]
+    pub task: Task,
+    pub role: String,
+}
+
+impl Worker {
+    pub fn parts(&self) -> Value {
+        json!({"kind":"worker","role":self.role,"repo":self.task.repo,"issue":self.task.issue})
+    }
+    pub(crate) fn helper(&self) -> bool {
+        matches!(self.role.as_str(), "debug" | "test")
+    }
+    pub fn priority(&self) -> u8 {
+        match self.role.as_str() {
+            "review-final" => 0,
+            role if review(role) => 1,
+            "debug" | "test" => 2,
+            _ => 3,
+        }
+    }
+}
+
+fn review(role: &str) -> bool {
+    role == "review" || role.starts_with("review-")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Binding {
+    pub number: u64,
+    pub host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Default, Debug, Deserialize)]
+#[serde(default)]
+pub struct Rules {
+    pub tasks_in_hand: Option<usize>,
+    pub accounts: BTreeMap<String, Account>,
+    pub mix: Vec<Row>,
+    pub fleet: Fleet,
+    pub seat: Vec<Control>,
+    pub dispatch_hold: Holds,
+    pub usage_dispatch: Policy,
+}
+
+#[derive(Default, Debug, Deserialize)]
+pub struct Fleet {
+    #[serde(default)]
+    pub open_prs: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Account {
+    pub host: String,
+    pub user: String,
+    pub runtime: String,
+    pub workers: Option<usize>,
+    #[serde(default)]
+    pub models: BTreeMap<String, Limit>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Limit {
+    pub workers: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Row {
+    pub role: String,
+    pub class: Complexity,
+    pub models: Vec<Offer>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Offer {
+    pub model: String,
+    pub accounts: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Control {
+    pub name: String,
+    pub account: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Default, Debug, Deserialize)]
+pub struct Holds {
+    pub holds: Vec<Value>,
+}
+
+impl Holds {
+    fn covers(&self, worker: &Worker, host: &str, login: Option<&str>, now: Time) -> bool {
+        self.holds.iter().any(|hold| {
+            if hold["until"]
+                .as_str()
+                .and_then(parse_stamp)
+                .is_some_and(|t| t <= now)
+            {
+                return false;
+            }
+            let target = &hold["covers"];
+            match target["kind"].as_str() {
+                Some("fleet") => true,
+                Some("host") => target["host"] == host,
+                Some("account") => target["account"].as_str() == login,
+                Some("role") => target["role"] == worker.role,
+                Some("task") => {
+                    target["task"]["repo"] == worker.task.repo
+                        && target["task"]["issue"] == worker.task.issue
+                }
+                Some("seat") => {
+                    target["seat"]["kind"] == "worker"
+                        && serde_json::from_value::<Worker>(target["seat"].clone())
+                            .is_ok_and(|w| w == *worker)
+                }
+                _ => hold.get("seats").is_none() && hold["host"].as_str().is_none_or(|h| h == host),
+            }
+        })
+    }
+}
+
+pub struct Pool<'a> {
+    pub rules: &'a Rules,
+    pub families: &'a BTreeMap<String, String>,
+    pub snapshot: &'a Snapshot,
+    pub usage: &'a [UsageRecord],
+    pub now: Time,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Recommendation {
+    pub binding: Binding,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// First binding, or another ask of a helper already bound.
+    Bind,
+    /// An account ran out. Try the same model and runtime, then the runtime.
+    Failover,
+    /// A class change, or a build that the helper must see on this host.
+    Rebind,
+}
+
+#[derive(Debug)]
+struct Candidate {
+    binding: Binding,
+    continuity: u8,
+    order: usize,
+    used: f64,
+    host_rank: (bool, bool, usize),
+}
+
+impl Pool<'_> {
+    fn family(&self, model: &str) -> Result<&str, String> {
+        self.families
+            .get(model)
+            .map(String::as_str)
+            .ok_or_else(|| format!("unknown family for {model}"))
+    }
+
+    fn writers(&self, task: &Task) -> Result<BTreeSet<String>, String> {
+        let work = self.snapshot.tasks.get(task);
+        let mut writers = work.map(|w| w.writers.clone()).unwrap_or_default();
+        let implementation = task.worker("impl");
+        let author = self
+            .snapshot
+            .pending
+            .get(&implementation)
+            .or_else(|| self.snapshot.workers.get(&implementation)?.current.as_ref());
+        if let Some(binding) = author {
+            writers.insert(
+                self.family(
+                    binding
+                        .model
+                        .as_deref()
+                        .ok_or("missing implementor model")?,
+                )?
+                .into(),
+            );
+        }
+        if let Some(name) = work.and_then(|w| w.control.as_ref()) {
+            let model = self
+                .rules
+                .seat
+                .iter()
+                .find(|s| s.name == *name)
+                .and_then(|s| s.model.as_ref())
+                .ok_or("missing control model")?;
+            writers.insert(self.family(model)?.into());
+        }
+        Ok(writers)
+    }
+
+    /// Resolve eligibility before preference, including the role9 check from
+    /// bridge/completion.rs. A refused candidate cannot win by its rank.
+    fn pick(
+        &self,
+        w: &Worker,
+        class: Complexity,
+        request: Request,
+        counts: &Counts,
+        writers: &BTreeSet<String>,
+        required_host: Option<&str>,
+    ) -> Result<Vec<Binding>, String> {
+        let history = self.snapshot.workers.get(w);
+        if history.is_some_and(|h| h.cleared) {
+            return Err("worker cleared".into());
+        }
+        let number = history
+            .map_or(0, |h| h.last_number)
+            .checked_add(1)
+            .ok_or("no next binding number")?;
+        let last = history.and_then(|h| h.current.as_ref());
+        if request != Request::Bind && last.is_none() {
+            return Err("no previous binding".into());
+        }
+        let owed = history.and_then(|h| h.owed.as_deref());
+        let permitted =
+            |host: &str| owed.is_none_or(|h| h == host) && required_host.is_none_or(|h| h == host);
+        let load = |host: &str| counts.hosts.get(host).copied().unwrap_or_default();
+        if w.role == "pin" {
+            let host = self
+                .rules
+                .accounts
+                .values()
+                .map(|a| &a.host)
+                .filter(|h| permitted(h) && !self.rules.dispatch_hold.covers(w, h, None, self.now))
+                .min_by_key(|h| (load(h), *h))
+                .ok_or("no host for pin")?;
+            return Ok(vec![Binding {
+                number,
+                host: host.clone(),
+                account: None,
+                model: None,
+            }]);
+        }
+        let offers = self
+            .rules
+            .mix
+            .iter()
+            .filter(|row| row.role == w.role && row.class == class)
+            .flat_map(|row| &row.models);
+        let mut eligible = Vec::new();
+        let mut skipped = BTreeSet::new();
+        for (order, offer) in offers.enumerate() {
+            let model = &offer.model;
+            for login in &offer.accounts {
+                let candidate = || -> Result<Candidate, String> {
+                    let account = self.rules.accounts.get(login).ok_or("unknown account")?;
+                    let host = &account.host;
+                    let family = self.family(model)?;
+                    if review(&w.role) && writers.contains(family) {
+                        return Err(format!("family {family} wrote the change"));
+                    }
+                    if !permitted(host) {
+                        return Err(format!(
+                            "host required: {}",
+                            owed.or(required_host).unwrap_or_default()
+                        ));
+                    }
+                    if self
+                        .rules
+                        .dispatch_hold
+                        .covers(w, host, Some(login), self.now)
+                    {
+                        return Err("dispatch hold".into());
+                    }
+                    let mut continuity = 0;
+                    if let Some(old) = last {
+                        if request == Request::Bind
+                            && (old.account.as_ref() != Some(login)
+                                || old.model.as_ref() != Some(model))
+                        {
+                            return Err("worker already bound elsewhere".into());
+                        }
+                        if request == Request::Failover && old.account.as_ref() == Some(login) {
+                            return Err("spent binding".into());
+                        }
+                        let runtime = old
+                            .account
+                            .as_ref()
+                            .and_then(|a| self.rules.accounts.get(a))
+                            .map(|a| &a.runtime);
+                        continuity = if runtime != Some(&account.runtime) {
+                            2
+                        } else {
+                            u8::from(old.model.as_ref() != Some(model))
+                        };
+                    }
+                    if account.workers.is_some_and(|n| counts.account(login) >= n) {
+                        return Err("account limit".into());
+                    }
+                    if account
+                        .models
+                        .get(model)
+                        .is_some_and(|l| counts.model(login, model) >= l.workers)
+                    {
+                        return Err(format!("model limit for {model}"));
+                    }
+                    let used = self
+                        .rules
+                        .usage_dispatch
+                        .profile_usage(login, account, model, self.usage, self.now)?;
+                    let familiar = self
+                        .snapshot
+                        .workers
+                        .iter()
+                        .any(|(other, h)| other.task == w.task && h.hosts.contains(host));
+                    let host_rank = (
+                        !familiar,
+                        !last.is_some_and(|b| b.host == *host),
+                        load(host),
+                    );
+                    let binding = Binding {
+                        host: host.clone(),
+                        model: Some(model.clone()),
+                        account: Some(login.clone()),
+                        number: if request == Request::Bind {
+                            last.map_or(number, |b| b.number)
+                        } else {
+                            number
+                        },
+                    };
+                    Ok(Candidate {
+                        binding,
+                        continuity,
+                        order,
+                        used,
+                        host_rank,
+                    })
+                };
+                match candidate() {
+                    Ok(c) => eligible.push(c),
+                    Err(why) => {
+                        skipped.insert(format!("{login}: {why}"));
+                    }
+                }
+            }
+        }
+        if eligible.is_empty() {
+            let why = if skipped.is_empty() {
+                "no mix".to_owned()
+            } else {
+                skipped.into_iter().collect::<Vec<_>>().join(", ")
+            };
+            return Err(format!("{} {class:?}: {why}", w.role));
+        }
+        eligible.sort_by(|a, b| {
+            (a.continuity, a.order)
+                .cmp(&(b.continuity, b.order))
+                .then_with(|| a.used.total_cmp(&b.used))
+                .then_with(|| {
+                    (a.host_rank, &a.binding.host, &a.binding.account).cmp(&(
+                        b.host_rank,
+                        &b.binding.host,
+                        &b.binding.account,
+                    ))
+                })
+        });
+        Ok(eligible.into_iter().map(|c| c.binding).collect())
+    }
+
+    pub fn recommend(
+        &self,
+        w: &Worker,
+        class: Complexity,
+        request: Request,
+        host: Option<&str>,
+    ) -> Result<Recommendation, String> {
+        let s = self.snapshot;
+        if s.ended(&w.task) {
+            return Err("task ended".into());
+        }
+        if s.pending.contains_key(w) {
+            return Err("binding pending".into());
+        }
+        let mut active = s.in_hand();
+        if w.role == "impl" && request == Request::Bind {
+            self.check_admission(&w.task, &active)?;
+            active.insert(w.task.clone());
+        }
+        let counts = self.counts(w);
+        let writers = if w.role == "pin" {
+            BTreeSet::new()
+        } else {
+            self.writers(&w.task)?
+        };
+        let eligible = self.pick(w, class, request, &counts, &writers, host)?;
+        let mut refusal = String::new();
+        for binding in eligible {
+            if w.role == "impl" {
+                let mut after = counts.clone();
+                after.bind(&binding);
+                let mut authors = writers.clone();
+                authors.insert(
+                    self.family(binding.model.as_deref().expect("model worker"))?
+                        .into(),
+                );
+                if let Err(why) = self.review_room(&active, &w.task, class, &authors, &after) {
+                    if refusal.is_empty() {
+                        refusal = why;
+                    }
+                    continue;
+                }
+            }
+            let reason = match (&binding.account, &binding.model) {
+                (Some(login), Some(model)) => format!(
+                    "{} {class:?}: {model} on {login} at {} has room",
+                    w.role, binding.host
+                ),
+                _ => format!("pin: least loaded host {}", binding.host),
+            };
+            return Ok(Recommendation { binding, reason });
+        }
+        Err(refusal)
+    }
+
+    fn review_room(
+        &self,
+        active: &BTreeSet<Task>,
+        task: &Task,
+        class: Complexity,
+        authors: &BTreeSet<String>,
+        counts: &Counts,
+    ) -> Result<(), String> {
+        let s = self.snapshot;
+        let mut stages = Vec::new();
+        for t in active {
+            let class = if t == task {
+                class
+            } else {
+                s.tasks
+                    .get(t)
+                    .and_then(|w| w.class)
+                    .ok_or_else(|| format!("missing class for {}#{}", t.repo, t.issue))?
+            };
+            let writers = if t == task {
+                authors.clone()
+            } else {
+                self.writers(t)?
+            };
+            let roles: BTreeSet<_> = self
+                .rules
+                .mix
+                .iter()
+                .filter(|r| review(&r.role) && r.class == class)
+                .map(|r| &r.role)
+                .collect();
+            for role in roles {
+                let w = t.worker(role);
+                let current = s
+                    .pending
+                    .get(&w)
+                    .or_else(|| s.workers.get(&w)?.current.as_ref());
+                if let Some(b) = current {
+                    let model = b.model.as_deref().ok_or("missing review model")?;
+                    if writers.contains(self.family(model)?) {
+                        return Err(format!("{role}: {model} no longer independent"));
+                    }
+                    continue;
+                }
+                stages.push((w, class, writers.clone()));
+            }
+        }
+        stages.sort_by_key(|(w, ..)| w.priority());
+        let mut room = crate::cap::Room::default();
+        for (w, class, writers) in stages {
+            let context = format!(
+                "{}#{} {} needs an independent family outside {:?}",
+                w.task.repo, w.task.issue, w.role, writers
+            );
+            let options = self
+                .pick(&w, class, Request::Bind, counts, &writers, None)
+                .map_err(|why| format!("{context}: {why}"))?;
+            if !room.reserve(self.rules, counts, &w, options) {
+                return Err(format!("{context}: no room in limits"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Worker {
+    pub fn address(&self) -> String {
+        use std::fmt::Write;
+        let mut key = format!("worker.{}.", self.role);
+        for byte in self.task.repo.bytes() {
+            if byte.is_ascii_alphanumeric() || byte == b'-' {
+                key.push(char::from(byte));
+            } else {
+                write!(key, "_{byte:02x}").unwrap();
+            }
+        }
+        format!("{key}.{}", self.task.issue)
+    }
+}
+
+/// Resolve simultaneous first binds in landing order. A later choice sees
+/// each reservation made before it, even while the bridge has yet to answer.
+pub fn plan(
+    pool: &Pool<'_>,
+    mut ready: Vec<(Worker, Complexity)>,
+) -> Vec<(Worker, Result<Recommendation, String>)> {
+    let mut snapshot = pool.snapshot.clone();
+    ready.sort_by_key(|(w, _)| w.priority());
+    ready
+        .into_iter()
+        .map(|(worker, class)| {
+            let result = Pool {
+                snapshot: &snapshot,
+                ..*pool
+            }
+            .recommend(&worker, class, Request::Bind, None);
+            if let Ok(pick) = &result {
+                snapshot
+                    .pending
+                    .insert(worker.clone(), pick.binding.clone());
+                snapshot.tasks.entry(worker.task.clone()).or_default().class = Some(class);
+            }
+            (worker, result)
+        })
+        .collect()
+}
