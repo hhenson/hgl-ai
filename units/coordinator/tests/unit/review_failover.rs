@@ -184,7 +184,7 @@ fn a_spent_reviewer_can_trade_its_final_slot_for_another_tasks_final() {
 
 // Independent oracle: try all six orders. A task holds all its stages
 // together and releases them, its author, and any existing review on landing.
-fn can_finish(target: usize, free_a: usize, stages: [&[usize]; 3]) -> bool {
+fn can_finish(target: usize, free_a: usize, stages: [&[usize]; 3], bound: Option<usize>) -> bool {
     [
         [0, 1, 2],
         [0, 2, 1],
@@ -197,9 +197,17 @@ fn can_finish(target: usize, free_a: usize, stages: [&[usize]; 3]) -> bool {
     .any(|order| {
         let mut free = [free_a, 1, 1, 1];
         free[target] -= 1;
+        if let Some(task) = bound {
+            let slot = &mut free[stages[task][0]];
+            if *slot == 0 {
+                return false;
+            }
+            *slot -= 1;
+        }
         for n in order {
             let mut room = free;
-            for &account in stages[n] {
+            let held = bound == Some(n);
+            for &account in &stages[n][usize::from(held)..] {
                 if room[account] == 0 {
                     return false;
                 }
@@ -209,36 +217,71 @@ fn can_finish(target: usize, free_a: usize, stages: [&[usize]; 3]) -> bool {
             if n == 0 {
                 free[target] += 1;
             }
+            if held {
+                free[stages[n][0]] += 1;
+            }
         }
         true
     })
 }
 
-#[test]
-fn failover_keeps_a_landing_order_whenever_one_exists() {
-    const HOSTS: [&str; 4] = ["a", "b", "c", "d"];
+const HOSTS: [&str; 4] = ["a", "b", "c", "d"];
+
+fn each_cut(mut check: impl FnMut(Fixture, usize, [&[usize]; 3])) {
     // Only frontier on b is spent. B and C use frontier for their finals.
     let pairs: Vec<_> = (0..4).flat_map(|i| [0, 2, 3].map(|j| [i, j])).collect();
     for (a, host) in HOSTS.into_iter().enumerate() {
         for &b in &pairs {
             for &c in &pairs {
                 for free in [0, 1] {
-                    let safe = [2, 3].map(|target| can_finish(target, free, [&[a], &b, &c]));
-                    if !safe.contains(&true) {
-                        continue;
-                    }
                     let mut f = three_tasks(host, b.map(|i| HOSTS[i]), c.map(|i| HOSTS[i]));
                     cut(&mut f, 3 + free);
-                    let pick = move_reviewer(&f).map(|binding| binding.host);
-                    assert!(
-                        [2, 3]
-                            .into_iter()
-                            .zip(safe)
-                            .any(|(i, ok)| ok && pick.as_deref() == Ok(HOSTS[i])),
-                        "A={a}, B={b:?}, C={c:?}, free={free}, safe={safe:?}, pick={pick:?}"
-                    );
+                    check(f, free, [&[a], &b, &c]);
                 }
             }
         }
     }
+}
+
+#[test]
+fn failover_keeps_a_landing_order_whenever_one_exists() {
+    each_cut(|f, free, stages| {
+        let safe = [2, 3].map(|target| can_finish(target, free, stages, None));
+        if safe.contains(&true) {
+            let pick = move_reviewer(&f).map(|binding| binding.host);
+            assert!(
+                [2, 3]
+                    .into_iter()
+                    .zip(safe)
+                    .any(|(i, ok)| ok && pick.as_deref() == Ok(HOSTS[i])),
+                "stages={stages:?}, free={free}, safe={safe:?}, pick={pick:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn first_review_never_takes_the_last_landing_order() {
+    each_cut(|mut f, free, stages| {
+        let reviewer = task(1).worker("review");
+        let first = f.snapshot.workers[&reviewer].current.clone().unwrap();
+        for target in [2, 3] {
+            let host = HOSTS[target];
+            f.snapshot
+                .seat(json!({"seat":reviewer.parts(),"bindings":[first,
+                {"number":2,"host":host,"account":host,"model":"frontier"}]}))
+                .unwrap();
+            let before = can_finish(target, free, stages, None);
+            for (n, class) in [(1, Complexity::Complex), (2, Complexity::Simple)] {
+                let w = task(n as u64 + 1).worker("review");
+                let answer = f.pool().recommend(&w, class, Request::Bind, None);
+                if before && !can_finish(target, free, stages, Some(n)) {
+                    assert!(
+                        answer.is_err(),
+                        "stages={stages:?}, free={free}, host={host}, worker={w:?}, answer={answer:?}"
+                    );
+                }
+            }
+        }
+    });
 }
