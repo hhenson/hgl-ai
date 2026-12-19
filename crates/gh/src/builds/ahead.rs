@@ -94,6 +94,8 @@ pub struct Report {
     pub stopped: Option<String>,
     /// The coordinator can refresh stale pins or refill work on a later look.
     pub awaiting_refill: bool,
+    /// The approved landing order this report was read against.
+    pub order: Vec<u64>,
     pin_changed: bool,
     /// Obsolete builds that already started and will finish (hgl-ai#1755).
     pub still_running: Vec<String>,
