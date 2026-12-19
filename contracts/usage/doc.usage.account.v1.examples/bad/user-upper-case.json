@@ -1,0 +1,32 @@
+{
+  "runtime": "codex",
+  "account": "0a1b2c3d4e5f",
+  "host": "host-b",
+  "observed_at": "20261205T041000Z",
+  "collected_at": "20261205T041100Z",
+  "source_age_s": 60,
+  "buckets": [
+    {
+      "scope": "all",
+      "window": "5h",
+      "used_pct": 41.5,
+      "resets_at": "20261205T080000Z"
+    },
+    {
+      "scope": "all",
+      "window": "week",
+      "used_pct": 72,
+      "resets_at": "20261208T000000Z"
+    }
+  ],
+  "forecast": [
+    {
+      "scope": "all",
+      "window": "week",
+      "spent_at": "20261207T140000Z"
+    }
+  ],
+  "place": 88700,
+  "login": "codex-b",
+  "user": "Hgl"
+}

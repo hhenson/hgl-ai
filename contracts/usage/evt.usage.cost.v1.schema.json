@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.usage.cost: what a task has cost so far (usage card; page 2, the fleet seen by task, 6; #2449): the tokens and the cost, for the task, and for each worker and each of its bindings, a final reviewer's as any other. The envelope's about names the task. usage states it when a run's usage is counted (evt.roles.run); state shows it in the task's row and counts nothing. Each figure is the sum so far, so the latest event is the whole: a reader that missed one loses nothing. v2 has no such event. Level: the task's.",
+  "type": "object",
+  "properties": {
+    "task": {
+      "type": "object",
+      "description": "A task: its repository and issue.",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The task's issue."
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ]
+    },
+    "cost": {
+      "$ref": "./figure.v1.schema.json",
+      "description": "The task's cost so far."
+    },
+    "workers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "worker": {
+            "$ref": "../bridge/seat-parts.v1.schema.json",
+            "description": "The worker, by its parts: a worker, never a control seat or a topic.",
+            "properties": {
+              "kind": {
+                "const": "worker"
+              }
+            }
+          },
+          "cost": {
+            "$ref": "./figure.v1.schema.json",
+            "description": "Its cost so far, under all its bindings."
+          },
+          "bindings": {
+            "type": "array",
+            "items": {
+              "$ref": "../common/binding.v1.schema.json",
+              "description": "One binding (binding.v1) and what the work under it cost.",
+              "properties": {
+                "cost": {
+                  "$ref": "./figure.v1.schema.json"
+                }
+              },
+              "required": [
+                "cost"
+              ]
+            },
+            "description": "Each of its bindings, first first."
+          }
+        },
+        "required": [
+          "worker",
+          "cost",
+          "bindings"
+        ],
+        "oneOf": [
+          {
+            "description": "The pin updater's worker: each binding is of the host alone.",
+            "properties": {
+              "worker": {
+                "properties": {
+                  "role": {
+                    "const": "pin"
+                  }
+                }
+              },
+              "bindings": {
+                "items": {
+                  "properties": {
+                    "account": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    },
+                    "model": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "description": "A worker whose role runs a model: each binding has its account and its model.",
+            "properties": {
+              "worker": {
+                "properties": {
+                  "role": {
+                    "pattern": "^(impl|review|debug|test|review-[a-z][a-z0-9-]{0,30})$"
+                  }
+                }
+              },
+              "bindings": {
+                "items": {
+                  "required": [
+                    "account",
+                    "model"
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      },
+      "description": "Each worker of the task."
+    },
+    "control": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "seat": {
+            "$ref": "../bridge/seat-parts.v1.schema.json",
+            "description": "The control seat's topic of the task.",
+            "properties": {
+              "kind": {
+                "const": "topic"
+              }
+            }
+          },
+          "cost": {
+            "$ref": "./figure.v1.schema.json"
+          }
+        },
+        "required": [
+          "seat",
+          "cost"
+        ]
+      },
+      "description": "A control seat's turns on a task that it works itself, by the seat's topic."
+    }
+  },
+  "required": [
+    "task",
+    "cost",
+    "workers"
+  ]
+}

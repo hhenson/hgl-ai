@@ -1,0 +1,25 @@
+{
+  "screen_rules": {
+    "r7": {
+      "id": "r7",
+      "kinds": [
+        "ready",
+        "receipt",
+        "note"
+      ],
+      "roles": [
+        "implementor",
+        "reviewer",
+        "architect"
+      ],
+      "when": "A Ready, receipt or sign-off with no pull request or no full head.",
+      "checks": "The note names no pull request, or its head is not 40 hex digits.",
+      "action": "answer",
+      "does": "Replies with the fixed text asking for it.",
+      "reply": "  ",
+      "escalate": "A second note on the matter (fixed-list item 7).",
+      "cites": "hgl-ai#1751",
+      "expires": "20270630T000000Z"
+    }
+  }
+}
