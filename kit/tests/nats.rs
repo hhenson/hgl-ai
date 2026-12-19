@@ -299,3 +299,88 @@ async fn the_sample_unit_runs_under_its_own_identity() {
     assert_eq!(up.message.unwrap().env.sender, "sample");
     running.stop().await.unwrap();
 }
+
+/// A reader goes on when the hub drops its consumer, as it drops an idle reader's or
+/// loses one on a restart: a watch gives the revision written after it, and a durable,
+/// made again, gives what its new consumer has not acknowledged.
+#[tokio::test]
+async fn a_reader_whose_consumer_the_hub_dropped_reads_on() {
+    let f = Nats::start().await;
+    let drop_consumers = async |stream: &str| {
+        let s = f.hub.admin().get_stream(stream).await.unwrap();
+        let names: Vec<String> = s.consumer_names().map(|n| n.unwrap()).collect().await;
+        assert!(!names.is_empty(), "{stream} has a reader");
+        for n in names {
+            s.delete_consumer(&n).await.unwrap();
+        }
+    };
+    let hub = f.connect("watch").await;
+    let name = "doc.watch.dropped";
+    let r1 = hub.doc_create(name, json!(1)).await.unwrap();
+    let mut w = hub.doc_watch(name).await.unwrap();
+    assert_eq!(w.next().await.unwrap().unwrap().revision, r1);
+    drop_consumers("KV_doc_watch").await;
+    let r2 = hub.doc_update(name, json!(2), r1).await.unwrap();
+    let got = w.next().await.unwrap().unwrap();
+    assert_eq!((got.revision, got.value), (r2, json!(2)));
+
+    let hub = f.connect("again").await;
+    let p1 = hub.publish(Draft::new("evt.again.d1", json!(1))).await;
+    let mut d = hub
+        .consume("dropped", &["evt.again.>".into()])
+        .await
+        .unwrap();
+    let first = d.next().await.unwrap().unwrap();
+    assert_eq!(first.place(), &p1.unwrap().place);
+    first.ack().await.unwrap();
+    drop_consumers("EVT").await;
+    let p2 = hub.publish(Draft::new("evt.again.d2", json!(2))).await;
+    let mut places = Vec::new();
+    for _ in 0..2 {
+        let got = d.next().await.unwrap().unwrap();
+        places.push(got.place().clone());
+        got.ack().await.unwrap();
+    }
+    assert_eq!(places.last(), Some(&p2.unwrap().place));
+}
+
+/// What the hub in memory refuses or keeps open, on NATS: no key is at revision 0, a
+/// consumer of no filter stays open, a consumer's settlement is read only by its own
+/// rights and names; and a request has no age in the stream that keeps it.
+#[tokio::test]
+async fn the_hub_on_nats_refuses_and_keeps_what_the_hub_in_memory_does() {
+    use futures::FutureExt;
+    use hgl_ai_kit::hub::{Place, Revision};
+    let f = Nats::start().await;
+    let hub = f.connect("docs").await;
+    let name = "doc.docs.never";
+    let at_zero = hub.doc_update(name, json!(1), Revision(0)).await;
+    assert_eq!(
+        at_zero,
+        Err(HubError::Conflict {
+            key: name.into(),
+            expected: 0
+        })
+    );
+    assert_eq!(hub.doc_get(name).await.unwrap(), None);
+    assert!(matches!(
+        hub.doc_keys("doc..a").await,
+        Err(HubError::Invalid(_))
+    ));
+    let mut none = hub.consume("none", &[]).await.unwrap();
+    assert!(none.next().now_or_never().is_none(), "stays open");
+
+    let place = Place::new("EVT", 1);
+    let dotted = hub.settled("docs", "a.b", &place).await;
+    assert!(matches!(dotted, Err(HubError::Invalid(_))), "{dotted:?}");
+    let other = hub.settled("late", "x", &Place::new("REQ", 1)).await;
+    assert!(matches!(other, Err(HubError::Denied { .. })), "{other:?}");
+
+    let req = f.hub.admin().get_stream("REQ").await.unwrap();
+    let config = req.cached_info().config.clone();
+    assert_eq!(config.max_age, std::time::Duration::ZERO);
+    assert_eq!(
+        config.retention,
+        async_nats::jetstream::stream::RetentionPolicy::WorkQueue
+    );
+}

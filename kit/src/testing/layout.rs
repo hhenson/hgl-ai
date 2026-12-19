@@ -45,7 +45,8 @@ use crate::testing::hub_process::{HubOptions, OwnedDir, TestHub};
 pub const HUB_ACCOUNT: &str = "HUB";
 /// `nats.conf`'s largest message (v2's `MAX_PAYLOAD`).
 pub const MAX_PAYLOAD: &str = "4MB";
-/// How long an event, a note and a request are kept (v2's `NOTES_MAX_AGE`).
+/// How long an event and a note are kept (v2's `NOTES_MAX_AGE`). A request has no age:
+/// it is kept until its unit has taken it (hgl-ai#2384).
 pub const MAX_AGE: Duration = Duration::from_secs(14 * 86_400);
 /// A message published again with its id in this time is stored once (PROTO-9).
 pub const DUPLICATE_WINDOW: Duration = Duration::from_secs(86_400);
@@ -592,6 +593,7 @@ impl Layout {
             .collect();
         streams.push(stream::Config {
             retention: stream::RetentionPolicy::WorkQueue,
+            max_age: Duration::ZERO,
             ..stream(REQUESTS, vec!["req.>".into()])
         });
         streams.push(stream::Config {
@@ -670,6 +672,7 @@ pub fn render_conf(listen: &str, port: u16, store_dir: &Path, accounts: &str) ->
 /// identity named has a credential of its own, and an administrator in `HUB` applied it.
 pub struct LaidOut {
     hub: TestHub,
+    admin: jetstream::Context,
     credentials: BTreeMap<String, Credential>,
     _dir: OwnedDir,
 }
@@ -702,13 +705,21 @@ impl LaidOut {
             .connect(hub.url())
             .await
             .expect("the administrator connects");
-        let applied = layout.apply(&jetstream::new(admin), |_| {}).await;
+        let admin = jetstream::new(admin);
+        let applied = layout.apply(&admin, |_| {}).await;
         applied.expect("the layout applies");
         Self {
             hub,
+            admin,
             credentials,
             _dir: dir,
         }
+    }
+
+    /// JetStream as the hub's administrator, in `HUB`: for a test that does to the
+    /// streams what the hub may, as drop a consumer.
+    pub fn admin(&self) -> &jetstream::Context {
+        &self.admin
     }
 
     pub fn url(&self) -> &str {
