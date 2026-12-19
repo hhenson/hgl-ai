@@ -97,7 +97,14 @@ with  = { state = "done" }
 id    = "assign-decided"
 is    = "evt.coordinator.decision.v2"
 after = ["implementor-bound"]     # on the answer, under the id that the bind named
-with  = { id = "$step", action = "assign" }
+[line.with]                       # acted on, and it binds the worker that was asked for
+id      = "$step"
+action  = "assign"
+state   = "applied"
+[line.with.binding]
+worker  = { kind = "worker", role = "impl", repo = "demo", issue = "$issue" }
+number  = 1
+account = "fake-a"
 
 [[line]]
 id    = "assigned"
@@ -133,8 +140,12 @@ with  = { repo = "demo", issue = "$issue", step = "$step" }
   bind's `step`, the decision's own id, and the step that the note is about. The bind's
   line names its worker by its parts, with the run's `$issue`, so a bind of another worker
   does not count for it. Its reply is a line of its own, which counts only as the answer
-  to that request and only where it says done. The decision comes after the reply and the
-  note after the decision. So a note that follows a refused bind, or that comes before its
+  to that request and only where it says done. The decision's line names more than the id.
+  A decision that was not acted on carries an id and an action too, and nothing was bound
+  for it (`state = "not-acted"`, `evt.coordinator.decision`). So the line names the
+  state, applied, and the binding, by the worker, the number and the account of the bind.
+  The decision comes after the reply and the note after the decision. So a note that
+  follows a refused bind or a decision that was not acted on, or that comes before its
   decision, is no line of the story, and the run fails.
 - **A line of a real unit is expected.** The runner waits for a message of that contract
   that is valid under its schema, carries the values of `with`, and comes from the
@@ -146,7 +157,9 @@ with  = { repo = "demo", issue = "$issue", step = "$step" }
   before it.
 - **A line of a unit that is not in the run is played.** The runner sends it under the
   identity that the layout allows that unit, once the lines in `after` are seen. What it
-  sends is an `ok` example of the contract, with the values of `with` put over it:
+  sends is an `ok` example of the contract, with the values of `with` put over it, value
+  by value, so that inside an object, such as a binding, what the line does not name
+  stays the example's:
   `story.json`, or the one that the line names (`example`) where a story uses a contract
   at more than one step.
 
@@ -200,7 +213,7 @@ The bind is a request with its reply (`req.bridge.bind`,
 | The coordinator | The bridge | The lines of a binding |
 | --- | --- | --- |
 | Real | Real | All expected. |
-| Played | Real | The runner sends the bind as the coordinator, for the account that the line names and the model that the run's rules document gives that account. The reply, the document and the event are expected. Then the runner plays the decision and the note. |
+| Played | Real | The runner sends the bind as the coordinator, for the account that the line names and the model that the run's rules document gives that account. The reply, the document and the event are expected. Then the runner plays the decision, with the binding as the bridge wrote it, and the note. |
 | Real | Played | The bind is expected. The runner answers it and puts the worker's document under a bridge's identity: the coordinator counts N and the limits from those documents. |
 
 A worker that is bound again has the same lines with the next number, and between them
@@ -866,13 +879,22 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
    an open task, as at the switch. v3 takes up one at most: the pilot has one task at a
    time, and a second would be bound beside the first or wait with no worker. Where more
    are in flight, the operator names the one. The pilot's accounts offer few families. So
-   the task is taken up only where three things hold. Its writers are known whole, as the
+   the task is taken up only where four things hold. Its head has a commit beyond `main`:
+   a carried step is for work that v2 wrote, and a head at `main` gets none (the switch's
+   step 7). Its writers are known whole, as the
    switch's step 3 reads them, and they are its seat's one family: the pilot opens no
    thread for a marked task. The accounts offer the family that had it in v2, to work it
    on, and for each stage of review that the rules ask of it one that wrote none of it,
    with room in its limit beside the control seats. And where its seat of v2 was a control
    seat, the pilot has the seat of that role. Every other task lands in v2, and this step
-   is not over before it has. The task that v3 takes up is listed with its head, the
+   is not over before it has. One kind is apart: a task whose head has no commit beyond
+   `main`, as the check of the tips below reads it. v2 wrote nothing of it, though a turn
+   of v2 can have left a family in its ledger with no commit. Where it is not marked, it
+   waits for no landing in v2, is not the one that v3 takes up, and gets no step. When the
+   checks below hold it is an open task of the repository, and v3's rule starts it as any
+   other, with a chain that starts at `main`. Where it is marked, it lands in v2, or the
+   operator takes the mark off first, as the switch's step 7 has it. The task that v3
+   takes up is listed with its head, the
    family and the role of its seat, and its writers, as the switch's step 3 lists one.
    v2 has no seat on the pilot's host, so no task of another
    repository is finished or moved for it. The step is over when six things hold. Each is
@@ -961,7 +983,8 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
    is taken: left to the rule, the task would go to an account of any family, with no
    chain. The operator clears the host's hold at its go. From then on the coordinator
    starts the pilot's tasks by rule, one at a time, and the carried task has N's one place
-   until it lands.
+   until it lands. A task of step 2 that v2 wrote nothing of waits for no step, here or
+   later: the rule starts it when that place is free.
 
 ### Step 2: the switch
 
@@ -1143,7 +1166,11 @@ pilot is live on v3 by then, so each step covers both stacks.
      clear. The script reads each hold back from the rules document. Without its hold the
      rule would give the task out when the fleet's hold is cleared, to an account of any
      family and with no chain. A task that step 3 keeps from every worker needs none: it
-     is `blocked`, and its step is the operator's own.
+     is `blocked`, and its step is the operator's own. A task whose head has no commit
+     beyond `main` gets none either, where step 3 does not keep it: it gets no step
+     (below), so no pass of step 8 would do more for it than clear the hold, and the first
+     pass comes only after a landing. Held, it could not be the task that the rule starts
+     first, where it is the only one that is ready.
 
      **A carried task's step is an admission.** Step 8 gives it:
      `step TASK assign --account ACCOUNT --model MODEL --carried HEAD --wrote FAMILY`,
@@ -1156,8 +1183,10 @@ pilot is live on v3 by then, so each step covers both stacks.
      account, or the account offers no model of the family, the operator names an account
      of the same family. The script checks the head, the families and the model's family
      against step 3's list before it gives the step. A task whose head has no commit
-     beyond `main` gets no step: v2 wrote nothing of it. Step 8 clears its hold, and the
-     rule gives it out as any ready task, with a chain that starts at `main`.
+     beyond `main` gets no step: v2 wrote nothing of it, though a turn of v2 can have left
+     a family in its ledger with no commit. It is under no hold of the script's (above).
+     Once the fleet's hold is cleared, the rule gives it out as any ready task, when N has
+     room, with a chain that starts at `main`.
 
      The step sets aside what every step does but a limit: the count, the mix, the order,
      and the repository's cap, in which the task's pull request counted under v2 already.
@@ -1288,7 +1317,8 @@ pilot is live on v3 by then, so each step covers both stacks.
    it. A marked task is picked only where its thread is there. Where no carried task can
    take a step, the first is the task that the rule then starts: nothing was carried, or
    each carried task is one that v2 wrote nothing of, one that step 3 keeps from every
-   worker, or a marked one without its thread.
+   worker, or a marked one without its thread. One that v2 wrote nothing of is under no
+   hold (step 7), so the rule can start it, also where no other task is ready.
 
    **The rule starts nothing until the carried tasks are in.** Where the first task is the
    pilot's or a carried one, the script sets N to zero before it clears the hold of the
@@ -1297,7 +1327,8 @@ pilot is live on v3 by then, so each step covers both stacks.
    frees room for the carried tasks alone, and no task of the rule's can take it first.
    Where the first task is the rule's own, N stays at one for it.
 
-   The script reads that every other carried task has its hold. Only then does it clear
+   The script reads that every other carried task that step 7 held has its hold. Only
+   then does it clear
    the hold of the fleet, and the first task's own where it has one. So the control seats
    run, and of the work the first task alone. A carried task that waits is bound to no
    account.
@@ -1307,10 +1338,15 @@ pilot is live on v3 by then, so each step covers both stacks.
    and the oldest first. Where the coordinator admits one, the script clears that task's
    hold. Where it refuses, the task stays held, with no worker and no place, and the
    refusal names what it waits for: a limit, or a stage of review and its family. A
-   carried task that v2 wrote nothing of, and one that has closed, get no step: the pass
-   clears their holds. A pass that broke off is run again, and a task that has its
-   decision then gets no second step: its hold is cleared. A task that stayed held is
-   admitted by a later pass, which the operator runs when a landing has freed room. So at
+   carried task that has closed gets no step: the pass clears its hold. A pass that broke
+   off is run again, and a task that has its
+   decision then gets no second step: its hold is cleared. That is so for every step that
+   the script gives outside a pass as well: the first task's, one past a stall and a
+   replacement's (below). Run again, the script finds the decision, gives no second step
+   and clears what the first run left: the task's hold, and before the release the
+   fleet's. A task that stayed held is
+   admitted by a later pass, which the operator runs when room is freed: by a landing, or
+   by a task that closed with no landing. So at
    no stage does a carried implementor hold an account that a review of a started task
    needs: the coordinator checks every stage of every started task at each admission, as
    it does for a task of its own.
@@ -1325,18 +1361,38 @@ pilot is live on v3 by then, so each step covers both stacks.
    for waits, as a new task does. A limit that is wrong for the fleet is a row, and the
    operator sets it as any row, to stay ([page 4](4-workflows.md), workflow 8). So nothing
    here is set for a time, and no limit is to be set back. N is the one row that the
-   release moves, and the two paragraphs above say when.
+   release moves. The two paragraphs above say when, and the two below for a first task
+   that stalls or closes.
 
    **A first task that stalls does not hold the release.** It can be blocked for a reason
    of its own, such as findings that it cannot settle or a question to the owner, and it
    keeps its place while it is. That is so for a first task that is the only one in hand
    too. The operator then has the script give the next carried task its step, which needs
-   no room in N. Where none is left that can take a step, the operator sets N to one more
+   no room in N. Where the coordinator admits it, the script clears that task's hold, as a
+   pass does: until then its `assign` waits at the bridge (step 7). Where it refuses, the
+   task stays held and the operator has the next one tried.
+   Where none is left that can take a step, or the coordinator refuses each one that can,
+   the operator sets N to one more
    than the tasks in hand, and the rule starts one. The first landing of any of them
    counts as the first. Each change of N is one row, and the switch's issue records it.
 
+   **A first task that closes with no landing is replaced.** A closed task leaves its
+   place, and nothing has landed, so no pass is due. Where another task is in hand, let in
+   past a stall, the release waits for that one's landing. Where none is in hand and N is
+   at zero, the rule starts nothing and no carried task has a step to come. So the
+   operator has the script pick the first task again, as it was picked above, now with the
+   fleet running. The operator picks a carried task, the script gives its step, and where
+   the coordinator admits it the script clears that task's hold. Where it refuses every
+   one that can take a step, a row is wrong, and the operator sets it and has the step
+   given again. Where no carried task can take a step, the script sets N to one, and the
+   first is the task that the rule then starts. A first task of the rule's own needs none
+   of this: N is at one, and the rule starts the next. The same is done for every task
+   that closes before the first landing and leaves none in hand.
+
    The hold of the fleet is not cleared while a task of step 3's list has neither its hold
-   nor its wait. The script reads each hold back from the rules document. A task that step
+   nor its wait, but one that v2 wrote nothing of and that step 3 does not keep: its head
+   on that list has no commit beyond `main`, and it needs neither (step 7).
+   The script reads each hold back from the rules document. A task that step
    3 keeps from every worker, marked or not, with a pull request or without one, does not
    hold the release: its wait was read back from the forge in step 3, and before the hold
    of the fleet is cleared the script reads from the coordinator that each such task is
@@ -1348,7 +1404,7 @@ What v3 does not have after step 7, and what is done about each:
 | Only v2's hub held it | After the switch |
 | --- | --- |
 | A note that was not delivered | The coordinator decides again from the forge. An answer of the owner among them is on its task's issue (step 4), which the worker that takes the task up is given. |
-| A Ready, a receipt, a sign-off, a build result or a verdict | v3 reads none of them from the forge. A pull request is not a role's Ready, and a review there is not a receipt ([page 4](4-workflows.md), workflow 3). So each open task starts in v3 at its `assign`, whatever it had in v2: to the coordinator a task that v2 claimed and that v3 has no decision for is a ready one. A task that had a tree of its own in v2 is not left to that rule: step 7 holds it, step 8 gives it to an account of the family that had it, or to the control seat that had it, and one whose tip is not on the forge, or whose writers are not known, goes to no worker until that is mended (step 3). The role makes the tree from the pushed branch. The agent finds the work as it stands, with v2's findings on the pull request, and says when it is done. Then come the `ready` build, Ready, a full review, the architect's sign-off where the owner's bar asks for it, and the gate. For a change in flight that is one more turn, build, round of review and gate. So step 1 lets the changes that are Ready land first. |
+| A Ready, a receipt, a sign-off, a build result or a verdict | v3 reads none of them from the forge. A pull request is not a role's Ready, and a review there is not a receipt ([page 4](4-workflows.md), workflow 3). So each open task starts in v3 at its `assign`, whatever it had in v2: to the coordinator a task that v2 claimed and that v3 has no decision for is a ready one. A task that had a tree of its own in v2 is not left to that rule, but an unmarked one that v2 wrote nothing of (step 7). Step 7 holds each other one that step 3 does not keep, and step 8 gives it to an account of the family that had it, or to the control seat that had it. One that step 3 keeps from every worker, for a tip that is not on the forge, for writers that are not known or for a mark with no commit beyond `main`, goes to none until that is mended. The role makes the tree from the pushed branch. The agent finds the work as it stands, with v2's findings on the pull request, and says when it is done. Then come the `ready` build, Ready, a full review, the architect's sign-off where the owner's bar asks for it, and the gate. For a change in flight that is one more turn, build, round of review and gate. So step 1 lets the changes that are Ready land first. |
 | An open question to the owner | Read after the last turn, with v2's faces stopped (step 4), and opened in v3 before the fleet's hold is cleared (step 7), so v3's lander finds it on its own hub. Before the release nothing can land: v3 has no evidence for any change. |
 | What each account has left | The seat adaptors read the vendors again. |
 | What v2 resolved on a review thread | Not carried, and no request brings it over (the architect, hgl-ai#2417, review 10906). v2 keeps the state of each review thread in a record on its own hub, since the forge cannot be asked for it (`crates/forge/src/forge/forgejo/findings.rs`). That code moves with the forge adaptor, whose own record of a thread is a document, and a thread with no resolving there is open. A carry would have the adaptor resolve a thread on the script's word about v2's hub, and it cannot check that word: v3 has no credential of v2's. So step 3 lists each review thread on an open pull request with what v2's record says of it, and to v3 each is open. The owner resolves any thread, from a face that proved who the owner is and not by the operator's relay. The operator's command line resolves one that it opened. A seat resolves none: in v3 a seat opens no thread, and its finding is in its receipt. Past a thread that the owner does not resolve the way is the lander's `merge`. This is narrower than v2's rule, by which the controller resolves any thread. On 2026-12-19 the forge had 18 open pull requests in six repositories, and none had a thread. The pilot's start makes the same list for its repository, and more than a few threads go back to the architect before the switch. |
@@ -1794,7 +1850,7 @@ any unit is done.
 | The other four stories | `units/deploy/` | The first story |
 | The rules document filled from v2, and again at the switch: the accounts, the model mix, the control seats, N and the limits from v2's seats and caps | The rules unit | The rules unit |
 | The owner's open questions and undelivered answers carried from v2 | The owner unit | The owner unit |
-| The carried step: an admission, which sets only the mix and the order aside; its form for a control seat's task (`--seat`), with the head and the families in the decision, from which the bridge stamps the topic's first turn; and `--wrote` with one family at least | `contracts/`, the coordinator, the bridge | The coordinator's and the bridge's contracts |
+| The carried step: an admission, which sets aside the count, the mix, the order and the repository's cap, and keeps the limit and the check of the reviews; its form for a control seat's task (`--seat`), with the head and the families in the decision, from which the bridge stamps the topic's first turn; and `--wrote` with one family at least | `contracts/`, the coordinator, the bridge | The coordinator's and the bridge's contracts |
 | A repository that v3 follows and does not serve | The forge adaptor, the coordinator and the lander, one task for each | Those units |
 | The role names a platform where its host cannot build the unit | roles | roles |
 | `hgl-ai forge write`: `req.forge.write` from the operator's command line, with a pull request, a blocking thread, its resolving and a wait, each write under a key of its own; the document of a thread, and `hgl-ai forge threads`, which lists them; and the second way of both commands, with v2's account | The forge adaptor | The forge adaptor |
