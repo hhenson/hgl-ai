@@ -86,6 +86,47 @@ fn sources(dir: &Path) -> Sources {
     }
 }
 
+/// A Codex login profile (hgl-ai#2453) is read from its own directory alone.
+#[tokio::test]
+async fn a_codex_login_profile_is_its_own_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = sources(dir.path());
+    let profile = dir.path().join("codex-b");
+    std::fs::create_dir_all(&profile).unwrap();
+    let login = src.login(Runtime::Codex, &profile);
+    assert_eq!(login.codex_home.as_deref(), Some(profile.as_path()));
+    assert_eq!(
+        collect_runtime(&login, Runtime::Codex, "build-1").await,
+        Err("not signed in".into())
+    );
+    assert!(
+        collect_runtime(&src, Runtime::Codex, "build-1")
+            .await
+            .is_ok()
+    );
+    let day = profile.join("sessions/2026/11/27");
+    std::fs::create_dir_all(&day).unwrap();
+    std::fs::rename(
+        dir.path().join("codex/auth.json"),
+        profile.join("auth.json"),
+    )
+    .unwrap();
+    std::fs::copy(
+        fixture("codex-rollout.jsonl"),
+        day.join("rollout-2026-11-27T21-00-34-a.jsonl"),
+    )
+    .unwrap();
+    let r = collect_runtime(&login, Runtime::Codex, "build-1")
+        .await
+        .unwrap();
+    assert_eq!(r.account, account_fingerprint("acct-fixture-0001"));
+    assert_eq!(r.observed_at, "20261127T171650Z");
+    assert_eq!(
+        collect_runtime(&src, Runtime::Codex, "build-1").await,
+        Err("not signed in".into())
+    );
+}
+
 fn rec(c: &Collected) -> &UsageRecord {
     match c {
         Collected::Record(r) => r,

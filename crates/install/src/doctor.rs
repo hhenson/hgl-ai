@@ -1048,26 +1048,25 @@ async fn run_inner(
                     .iter()
                     .filter_map(|(n, path)| (*n != profile_name).then_some(path.clone()))
                     .collect::<Vec<_>>();
+                let runtime = profile.runtime;
                 let credentials =
-                    hgl_ai_usage::auth::ProbeCredentials::new(None, |_| None).claude_login(&path);
+                    hgl_ai_usage::auth::ProbeCredentials::new(None, |_| None).login(runtime, &path);
                 if env.os != crate::Os::Linux {
                     Check::fail(
                         &name,
-                        "Claude login profiles require Linux",
+                        "login profiles require Linux",
                         "use this login on a Linux host",
                     )
-                } else if let Err(why) = hgl_ai_config::provider::login_dir(&path, &others) {
+                } else if let Err(why) = hgl_ai_config::provider::login_dir(runtime, &path, &others)
+                {
                     Check::fail(&name, why, "fix the login directory")
-                } else if !credentials.present(Runtime::Claude) {
-                    let quoted = path.to_string_lossy().replace('\'', "'\\''");
-                    let prefix = format!(
-                        "env -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN CLAUDE_CONFIG_DIR='{quoted}' claude auth"
+                } else if !credentials.present(runtime) {
+                    let quoted = format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+                    let fix = hgl_ai_config::login::sign_in(runtime, &quoted).map_or_else(
+                        || "use a claude or codex login profile".to_string(),
+                        |(login, status)| format!("run {login}; then {status}"),
                     );
-                    Check::fail(
-                        &name,
-                        "not signed in",
-                        format!("run {prefix} login; then {prefix} status"),
-                    )
+                    Check::fail(&name, "not signed in", fix)
                 } else {
                     Check::ok(
                         &name,
@@ -2899,10 +2898,20 @@ Max locked memory         8388608              8388608              bytes
         let checks = run(&f, &FakeHub::up()).await;
         let c = checks.iter().find(|c| c.name == "profile login").unwrap();
         assert_eq!(c.detail, "not signed in");
+        // A codex login names codex's own remote sign-in (hgl-ai#2453).
+        cfg.profile.get_mut("login").unwrap().runtime = Runtime::Codex;
+        cfg.seats[0].binding.runtime = Runtime::Codex;
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let checks = run(&f, &FakeHub::up()).await;
+        let c = checks.iter().find(|c| c.name == "profile login").unwrap();
+        assert_eq!(c.detail, "not signed in");
+        let fix = c.fix.as_deref().unwrap_or_default();
+        assert!(fix.contains("CODEX_HOME="), "{c:?}");
+        assert!(fix.contains("codex login --device-auth"), "{c:?}");
         f.env.os = crate::Os::MacOs;
         let checks = run(&f, &FakeHub::up()).await;
         let c = checks.iter().find(|c| c.name == "profile login").unwrap();
-        assert_eq!(c.detail, "Claude login profiles require Linux");
+        assert_eq!(c.detail, "login profiles require Linux");
     }
 
     /// codex 0.172.0 for the two probes: `exec resume` with no prompt, and `sandbox`.

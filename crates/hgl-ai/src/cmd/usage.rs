@@ -91,12 +91,9 @@ async fn collect(ctx: &Ctx, runtimes: &[Runtime], dry_run: bool) -> anyhow::Resu
         eprintln!("no configured seat uses the requested runtimes");
         return Ok(EXIT_OK);
     }
-    let got = hgl_ai_usage::collect(
-        &Sources::from_env().with_kimi(cfg.usage.kimi.clone()),
-        &selected,
-        &cfg.host,
-    )
-    .await;
+    let sources = Sources::from_env().with_kimi(cfg.usage.kimi.clone());
+    let mut got = hgl_ai_usage::collect(&sources, &selected, &cfg.host).await;
+    got.extend(collect_logins(&cfg, &sources, &selected).await);
     if dry_run {
         for c in &got {
             match c {
@@ -170,6 +167,39 @@ async fn collect(ctx: &Ctx, runtimes: &[Runtime], dry_run: bool) -> anyhow::Resu
         }
     }
     Ok(code)
+}
+
+/// One record per login profile a seat names (hgl-ai#2453), each its own account row.
+async fn collect_logins(
+    cfg: &hgl_ai_config::Config,
+    sources: &Sources,
+    selected: &[Runtime],
+) -> Vec<Collected> {
+    let mut got = Vec::new();
+    for name in hgl_ai_config::login::used(cfg) {
+        let runtime = cfg.profile[name].runtime;
+        if !selected.contains(&runtime) {
+            continue;
+        }
+        let observed = match hgl_ai_config::login::checked_dir(cfg, name) {
+            Ok((runtime, dir)) => {
+                hgl_ai_usage::collect_runtime(&sources.login(runtime, &dir), runtime, &cfg.host)
+                    .await
+            }
+            Err(why) => Err(why.to_string()),
+        };
+        got.push(match observed {
+            Ok(mut record) => {
+                record.profile = Some(name.to_string());
+                Collected::Record(Box::new(record))
+            }
+            Err(why) => Collected::Skipped {
+                runtime,
+                why: format!("profile {name}: {why}"),
+            },
+        });
+    }
+    got
 }
 
 async fn show(ctx: &Ctx, all: bool) -> anyhow::Result<i32> {

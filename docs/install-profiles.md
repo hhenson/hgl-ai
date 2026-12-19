@@ -2679,7 +2679,7 @@ mode to `0600`, use a separate Claude configuration directory, and keep the env
 file outside task and clone writable roots. `hgl-ai doctor` validates the file
 and sends a one-token request to the configured provider; it does not print the
 provider response. Add a seat with `hgl-ai seat add --profile NAME` alongside
-its runtime and model or tier. For a separate Claude account use a login profile with `config_dir`; `doctor`
+its runtime and model or tier. For a separate Claude or Codex account use a login profile with `config_dir`; `doctor`
 checks its private directory and prints sign-in commands. Login profiles require
 Linux. A daemon without access to the login keychain can instead use a native
 Claude profile with `oauth_token_file`. Run `claude setup-token` as the bridge
@@ -2688,3 +2688,22 @@ outside task and clone writable roots. The bridge loads it per turn and `doctor`
 checks it without printing it. Client installation leaves the file in place and
 does not put its value in a service definition. See the profile examples in
 `docs/design.md`.
+
+To sign a new login in from a remote terminal, as the bridge user, add its
+`[profile.NAME]` table, then create the directory and sign in with the
+runtime's device flow. Each command prints a URL and a code to open in any
+browser:
+
+```sh
+dir="$HOME/.config/hgl-ai/logins/codex-b"
+mkdir -m 700 "$dir"
+env -u OPENAI_API_KEY CODEX_HOME="$dir" codex login --device-auth
+env -u OPENAI_API_KEY CODEX_HOME="$dir" codex login status
+hgl-ai seat add w5 --role implementor --runtime codex --profile codex-b --model MODEL
+```
+
+For Claude use `CLAUDE_CONFIG_DIR="$dir" claude auth login` with
+`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN`
+unset. `agy login --no-browser` signs in the native agy login only; agy has
+no login profile yet (hgl-ai#2453). `seat add` and `config check` refuse the
+profile until its directory is signed in.

@@ -144,6 +144,62 @@ printf '%s\n' '{{"type":"result","is_error":false,"result":"ok","session_id":"lo
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_login_profile_turn_uses_its_codex_home() {
+    let mut h = harness();
+    let state = h.root.join("codex-b");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        state.join("auth.json"),
+        r#"{"tokens":{"refresh_token":"fixture"}}"#,
+    )
+    .unwrap();
+    h.cfg.profile.insert(
+        "codex-b".into(),
+        hgl_ai_config::Profile {
+            runtime: Runtime::Codex,
+            family: None,
+            env_file: None,
+            config_dir: Some(state.display().to_string()),
+            oauth_token_file: None,
+            rotation_limit: None,
+        },
+    );
+    h.cfg.seats[0].binding = Binding {
+        runtime: Runtime::Codex,
+        profile: Some("codex-b".into()),
+        family: None,
+        model: Some("gpt-test".into()),
+        tier: None,
+        effort: None,
+    };
+    h.cfg.seats[0].fallback.clear();
+    h.script(
+        "codex",
+        &format!(
+            r#"
+test "$CODEX_HOME" = '{}' || exit 8
+test -z "${{OPENAI_API_KEY+x}}" || exit 8
+test -z "${{CLAUDE_CONFIG_DIR+x}}" || exit 8
+cat '{}'
+"#,
+            state.display(),
+            fixture("codex-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 17, "[codex] Assign: demo#17 Seventeen"),
+    );
+    eventually("codex login assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    stop(tx, j).await;
+    let saved = hgl_ai_tree::read_task(&h.work().join("w1/demo-17")).unwrap();
+    assert_eq!(saved.sessions["codex@codex-b"], super::THREAD);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn login_refusal_and_failover_use_each_account() {
     let mut h = harness();
     h.opts.usage_every = Duration::from_millis(150);
@@ -375,7 +431,7 @@ fn login_profile_is_refused_on_non_linux() {
     );
     assert_eq!(
         hgl_ai_seats::seatbelt::checked_login_dir(&h.cfg, "one"),
-        Err("Claude login profiles require Linux")
+        Err("login profiles require Linux")
     );
 }
 

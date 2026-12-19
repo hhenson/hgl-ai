@@ -455,9 +455,17 @@ impl AgentEnv {
         match self {
             Self::Host => true,
             Self::Screen => key == "CLAUDE_CONFIG_DIR",
+            // A provider, login profile or token turn carries its own credentials in the
+            // spec: no inherited login of any runtime reaches it (hgl-ai#2453).
             Self::Provider if cfg!(target_os = "linux") => {
                 !key.starts_with("ANTHROPIC_")
-                    && !matches!(key, "CLAUDE_CONFIG_DIR" | "CLAUDE_CODE_OAUTH_TOKEN")
+                    && !matches!(
+                        key,
+                        "CLAUDE_CONFIG_DIR"
+                            | "CLAUDE_CODE_OAUTH_TOKEN"
+                            | "CODEX_HOME"
+                            | "OPENAI_API_KEY"
+                    )
             }
             Self::Provider => matches!(key, "GH_TOKEN" | "GITHUB_TOKEN"),
             Self::Seat(_) if matches!(key, "GH_TOKEN" | "GITHUB_TOKEN") => true,
@@ -2104,6 +2112,17 @@ mod tests {
         let kimi = AgentEnv::Seat(Runtime::Kimi);
         assert!(!kimi.allows("KIMI_MODEL_API_KEY".as_ref()));
         assert!(!kimi.allows("GEMINI_API_KEY".as_ref()));
+        // A login profile turn sets its own directory; no inherited login reaches it.
+        for key in [
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "CODEX_HOME",
+            "OPENAI_API_KEY",
+        ] {
+            assert!(!AgentEnv::Provider.allows(key.as_ref()), "{key}");
+        }
+        assert!(AgentEnv::Provider.allows("PATH".as_ref()));
     }
 
     #[test]

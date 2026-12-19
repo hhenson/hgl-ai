@@ -111,6 +111,15 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 headless: a.headless,
             });
             hgl_ai_bus::privilege::check_seats(&cfg)?;
+            cfg.validate()?;
+            if let Some(why) = cfg
+                .seats
+                .last()
+                .and_then(|s| s.binding.profile.as_deref())
+                .and_then(|name| hgl_ai_usage::auth::login_refusal(&cfg, name))
+            {
+                bail!("seat {}: {why}", a.name);
+            }
             cfg.save(&path)
                 .with_context(|| format!("seat {}", a.name))?;
             let s = cfg.seat(a.name.as_str()).expect("added");

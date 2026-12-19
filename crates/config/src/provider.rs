@@ -67,9 +67,9 @@ pub fn canonical_or_missing(path: &Path) -> Result<PathBuf, &'static str> {
 }
 
 #[cfg(unix)]
-fn native_dir() -> Result<PathBuf, &'static str> {
+fn native_dir(runtime: hgl_ai_proto::Runtime) -> Result<PathBuf, &'static str> {
     let home = crate::home().unwrap_or_default();
-    let path = crate::AccountPaths::current().runtime_home(&home, hgl_ai_proto::Runtime::Claude);
+    let path = crate::AccountPaths::current().runtime_home(&home, runtime);
     canonical_or_missing(&path)
 }
 
@@ -214,7 +214,7 @@ pub fn load(path: &Path, writable: &[PathBuf]) -> Result<ProviderEnv, &'static s
     if dir.is_empty() {
         return Err("provider Claude config directory is invalid");
     }
-    let dir = login_dir(Path::new(dir), &[])?;
+    let dir = login_dir(hgl_ai_proto::Runtime::Claude, Path::new(dir), &[])?;
     if actual.starts_with(&dir) {
         return Err("provider env file is inside the provider config directory");
     }
@@ -318,9 +318,14 @@ fn private_directory(meta: &std::fs::Metadata, uid: u32) -> bool {
     meta.is_dir() && meta.uid() == uid && meta.mode() & 0o7777 == 0o700
 }
 
-/// Check a private Claude login directory without following its final symlink.
+/// Check a private login directory of `runtime` without following its final symlink.
+/// It stays apart from the runtime's native directory and from `others`.
 #[cfg(unix)]
-pub fn login_dir(path: &Path, others: &[PathBuf]) -> Result<PathBuf, &'static str> {
+pub fn login_dir(
+    runtime: hgl_ai_proto::Runtime,
+    path: &Path,
+    others: &[PathBuf],
+) -> Result<PathBuf, &'static str> {
     let meta = std::fs::symlink_metadata(path).map_err(|_| "cannot inspect login directory")?;
     // SAFETY: geteuid has no preconditions.
     if !private_directory(&meta, unsafe { libc::geteuid() }) {
@@ -329,7 +334,7 @@ pub fn login_dir(path: &Path, others: &[PathBuf]) -> Result<PathBuf, &'static st
     let dir = path
         .canonicalize()
         .map_err(|_| "cannot inspect login directory")?;
-    let native = native_dir()?;
+    let native = native_dir(runtime)?;
     for other in std::iter::once(&native).chain(others) {
         let other = canonical_or_missing(other)?;
         if other.starts_with(&dir) || dir.starts_with(&other) {
@@ -340,7 +345,11 @@ pub fn login_dir(path: &Path, others: &[PathBuf]) -> Result<PathBuf, &'static st
 }
 
 #[cfg(not(unix))]
-pub fn login_dir(_path: &Path, _others: &[PathBuf]) -> Result<PathBuf, &'static str> {
+pub fn login_dir(
+    _runtime: hgl_ai_proto::Runtime,
+    _path: &Path,
+    _others: &[PathBuf],
+) -> Result<PathBuf, &'static str> {
     Err("login directory checks are unsupported on this platform")
 }
 
@@ -352,6 +361,7 @@ pub fn load(_path: &Path, _writable: &[PathBuf]) -> Result<ProviderEnv, &'static
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use hgl_ai_proto::Runtime::Claude;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
@@ -377,16 +387,16 @@ mod tests {
         let login = root.path().join("login");
         std::fs::create_dir(&login).unwrap();
         std::fs::set_permissions(&login, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(login_dir(&login, &[]).is_ok());
+        assert!(login_dir(Claude, &login, &[]).is_ok());
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::symlink_metadata(&login).unwrap();
         assert!(!private_directory(&meta, meta.uid().wrapping_add(1)));
-        assert!(login_dir(&login, &[root.path().to_owned()]).is_err());
+        assert!(login_dir(Claude, &login, &[root.path().to_owned()]).is_err());
         let link = root.path().join("link");
         symlink(&login, &link).unwrap();
-        assert!(login_dir(&link, &[]).is_err());
+        assert!(login_dir(Claude, &link, &[]).is_err());
         std::fs::set_permissions(&login, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(login_dir(&login, &[]).is_err());
+        assert!(login_dir(Claude, &login, &[]).is_err());
     }
 
     #[test]

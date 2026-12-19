@@ -300,6 +300,122 @@ fn seat_add_rejects_invalid_profiles_without_writing_config() {
     );
 }
 
+/// hgl-ai#2453, hgl-ai#2433: a codex login profile binds a codex seat once its directory
+/// is signed in; `seat add` and `config check` refuse it before then. The bridge's
+/// `OPENAI_API_KEY` never counts as the profile's login.
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_login_profile_is_refused_until_signed_in() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Scratch::new("codex-profile");
+    let (mut cfg, path) = config(&d.0, "nats://127.0.0.1:1", &d.0.join("none.token"));
+    let login = d.0.join("codex-b");
+    cfg.profile.insert(
+        "codex-b".into(),
+        hgl_ai_config::Profile {
+            runtime: Runtime::Codex,
+            family: None,
+            env_file: None,
+            config_dir: Some(login.display().to_string()),
+            oauth_token_file: None,
+            rotation_limit: None,
+        },
+    );
+    cfg.save(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let add = || {
+        hgl(
+            &path,
+            &[
+                "seat",
+                "add",
+                "w1",
+                "--role",
+                "implementor",
+                "--runtime",
+                "codex",
+                "--profile",
+                "codex-b",
+                "--model",
+                "gpt-test",
+            ],
+        )
+        .output()
+        .unwrap()
+    };
+    let o = add();
+    assert!(!o.status.success());
+    assert!(err(&o).contains("mkdir -m 700"), "{}", err(&o));
+    std::fs::create_dir(&login).unwrap();
+    std::fs::set_permissions(&login, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let o = add();
+    assert!(!o.status.success());
+    assert!(err(&o).contains("is not signed in"), "{}", err(&o));
+    assert!(err(&o).contains("codex login --device-auth"), "{}", err(&o));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::write(
+        login.join("auth.json"),
+        r#"{"tokens":{"refresh_token":"fixture"}}"#,
+    )
+    .unwrap();
+    let o = add();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(
+        out(&o).contains("w1 implementor codex@codex-b gpt/gpt-test"),
+        "{}",
+        out(&o)
+    );
+    let path_arg = path.display().to_string();
+    let check = || {
+        hgl(&path, &["config", "check", &path_arg])
+            .output()
+            .unwrap()
+    };
+    let o = check();
+    assert!(!out(&o).contains("profile codex-b"), "{}", out(&o));
+    // `usage collect` reads the profile's directory as its own account row.
+    let usage = Path::new(env!("CARGO_MANIFEST_DIR")).join("../usage/fixtures");
+    let day = login.join("sessions/2026/11/27");
+    std::fs::create_dir_all(&day).unwrap();
+    std::fs::copy(
+        usage.join("codex-auth.synthetic.json"),
+        login.join("auth.json"),
+    )
+    .unwrap();
+    std::fs::copy(
+        usage.join("codex-rollout.jsonl"),
+        day.join("rollout-2026-11-27T21-00-34-a.jsonl"),
+    )
+    .unwrap();
+    let o = hgl(
+        &path,
+        &["usage", "collect", "--runtime", "codex", "--dry-run"],
+    )
+    .env("HOME", d.0.join("home"))
+    .env_remove("CODEX_HOME")
+    .output()
+    .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    let row: serde_json::Value = out(&o)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|r| r["profile"] == "codex-b")
+        .unwrap_or_else(|| panic!("{}\n{}", out(&o), err(&o)));
+    assert_eq!(row["runtime"], "codex");
+    assert_eq!(
+        row["account"],
+        hgl_ai_proto::account_fingerprint("acct-fixture-0001")
+    );
+    std::fs::remove_file(login.join("auth.json")).unwrap();
+    let o = check();
+    assert!(!o.status.success());
+    assert!(
+        out(&o).contains("FAIL profile codex-b: the codex login at"),
+        "{}",
+        out(&o)
+    );
+}
+
 #[test]
 fn seats_are_added_listed_and_removed() {
     let d = Scratch::new("seat");
