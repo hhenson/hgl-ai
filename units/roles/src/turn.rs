@@ -232,7 +232,7 @@ async fn execute(env: &Env, j: &Job, out: &mut dyn Write) -> Result<Value> {
                 .cloned()
                 .unwrap_or(json!([]));
             result["handoff"] = ck.handoff(j, &end, asked);
-            result["record"] = draft.finish(j, &result, &start, &ck.dir, false);
+            result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
             return Ok(result);
         }
         if let Some(reason) = end["refusal"].as_str() {
@@ -255,7 +255,7 @@ async fn execute(env: &Env, j: &Job, out: &mut dyn Write) -> Result<Value> {
         }
         result["handoff"] = ck.handoff(j, &end, json!([]));
         result["round_end"] = end;
-        result["record"] = draft.finish(j, &result, &start, &ck.dir, false);
+        result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
         return Ok(result);
     }
     ck.begin(j, &j.turn_id, &start, false)?;
@@ -321,13 +321,17 @@ async fn execute(env: &Env, j: &Job, out: &mut dyn Write) -> Result<Value> {
         .collect::<Vec<_>>();
     let mut handoff = ck.handoff(j, &end, json!(asked));
     if result["outcome"] == "clean"
-        && let Some(model) = record::model(&j.turn_id, &run.result)
+        && let Some(model) = run
+            .capture
+            .as_ref()
+            .and_then(|c| c.model(&j.turn_id))
+            .or_else(|| record::model(&j.turn_id, &run.result))
     {
         handoff["model"] = model;
     }
     result["round_end"] = end;
     result["handoff"] = handoff;
     result["messages"] = json!(events.messages);
-    result["record"] = draft.finish(j, &result, &start, &ck.dir, run.launched);
+    result["record"] = draft.finish(j, &result, &start, &ck.dir, run.launched.then_some(&run));
     Ok(result)
 }

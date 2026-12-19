@@ -124,6 +124,7 @@ fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result
 pub struct Run {
     pub launched: bool,
     pub result: Value,
+    pub capture: Option<crate::record::Capture>,
     pub usage: Value,
     pub session: Option<String>,
     pub ending: Option<Value>,
@@ -316,6 +317,7 @@ pub async fn launch(
     }
     seat?;
     cap?;
+    run.capture = crate::record::capture(&session, &run.result);
     run.complete(status?.code(), cap_result)?;
     written?;
     Ok(())

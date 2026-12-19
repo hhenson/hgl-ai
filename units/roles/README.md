@@ -30,10 +30,11 @@ Moved from v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543` for #2487.
   in-turn note client and target checks. Redaction comes from `crates/proto`.
 
 The v3 binding, request and result conversion, two-part handoff, and
-Ready on a tester pass are new. The seat result has no required text
-field. Roles accepts optional `handoff` or `summary` from capture and
-omits the model part on failure or missing text. Usage fingerprints the
-binding account because the adaptor gives no vendor account identifier.
+Ready on a tester pass are new. Roles reads the summary in the adaptor's
+optional `capture` file under the binding's `captures` directory (#2501).
+It also accepts inline `handoff` or `summary`. On failure or missing text
+it omits the model part. Usage fingerprints the binding account because
+the adaptor gives no vendor account identifier.
 
 Run `sh ci/v3-gate.sh roles` from the repository root. Integration tests
 run the built command against real Git and a bare remote with the kit

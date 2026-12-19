@@ -479,14 +479,28 @@ fn a_spent_allowance_keeps_the_previous_model_text_and_still_pushes() {
 #[test]
 fn only_success_replaces_the_model_part_and_the_role_stamps_the_turn() {
     let f = Fixture::new();
-    // The published example has no model text. Supply that optional
-    // capture alongside the player's final result.
-    f.adaptor(r#"run/program "$@" | sed '/"line":"result"/s/^{/{"handoff":{"turn":"wrong","done":"finished","layer":[]},/'"#);
+    // #2501 writes the captured summary under the binding's directory.
+    let captures = f.root.join("sessions/impl-demo-12.2/captures");
+    fs::create_dir_all(&captures).unwrap();
+    let file = captures.join("turn.json");
+    let captured = json!({
+        "summary":json!({"turn":"wrong","done":"finished","layer":[]}).to_string(),
+        "actions":[{"kind":"command","at":"20261202T143205Z","argv":"echo password=hidden","exit":0}],
+        "files_changed":1
+    });
+    fs::write(&file, captured.to_string()).unwrap();
+    f.adaptor(&format!(
+        r#"run/program "$@" | sed '/"line":"result"/s|^{{|{{"capture":{},|'"#,
+        json!(file)
+    ));
     let j = assign();
     let r = f.turn(&j);
     f.pushed(&r);
     assert_eq!(r["handoff"]["model"]["turn"], j["turn_id"], "{r}");
     assert_eq!(r["handoff"]["model"]["done"], "finished");
+    assert_eq!(r["record"]["files_changed"], 1);
+    assert_eq!(r["record"]["actions"][0]["exit"], 0);
+    assert!(!r.to_string().contains("hidden"));
     let hook = f.forge.join("hooks/pre-receive");
     script(&hook, "exit 1");
     let failed = f.turn(&j);

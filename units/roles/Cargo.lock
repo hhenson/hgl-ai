@@ -487,6 +487,7 @@ dependencies = [
  "hgl-ai-kit",
  "libc",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
