@@ -4593,13 +4593,15 @@ async fn preferred_order_prunes_only_confirmed_closed_prs() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let s = settings();
-    b.state_put("train.order.alpha", "1 2").await.unwrap();
-    let pr = |number, state: &str| {
-        serde_json::json!({"number":number,"state":state,"merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":"a".repeat(40),"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
+    b.state_put("train.order.alpha", "1 2 3").await.unwrap();
+    let pr = |number, state: &str, merged: bool| {
+        serde_json::json!({"number":number,"state":state,"merged":merged,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":"a".repeat(40),"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
     };
     let gh = FakeGh::default()
-        .on("pulls/1", &pr(1, "closed"))
-        .on("pulls/2", &pr(2, "open"));
+        .on("pulls/1", &pr(1, "closed", false))
+        .on("pulls/2", &pr(2, "open", false))
+        // A merged pull request leaves the order too (hgl-ai#2463).
+        .on("pulls/3", &pr(3, "closed", true));
     let lock = LandLock::acquire(&b, "alpha", "prune", Duration::ZERO)
         .await
         .unwrap();
@@ -4616,38 +4618,6 @@ async fn preferred_order_prunes_only_confirmed_closed_prs() {
             .unwrap(),
         [2]
     );
-}
-
-#[cfg(feature = "integration-tests")]
-#[tokio::test]
-async fn gate_order_prune_drops_a_merged_pr_and_yields_to_a_held_landing() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    let s = settings();
-    b.state_put("train.order.alpha", "1 2").await.unwrap();
-    let pr = |number, state: &str, merged| {
-        serde_json::json!({"number":number,"state":state,"merged":merged,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":"a".repeat(40),"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
-    };
-    let gh = FakeGh::default()
-        .on("pulls/1", &pr(1, "closed", true))
-        .on("pulls/2", &pr(2, "open", false));
-    let held = LandLock::acquire(&b, "alpha", "landing", Duration::ZERO)
-        .await
-        .unwrap();
-    assert_eq!(
-        train::prune_stale_order(&gh, &s, &b, "alpha")
-            .await
-            .unwrap(),
-        [1, 2]
-    );
-    held.release().await;
-    assert_eq!(
-        train::prune_stale_order(&gh, &s, &b, "alpha")
-            .await
-            .unwrap(),
-        [2]
-    );
-    assert_eq!(train::preferred_order(&b, "alpha").await.unwrap(), [2]);
 }
 
 #[cfg(feature = "integration-tests")]

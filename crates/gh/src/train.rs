@@ -683,7 +683,8 @@ pub async fn edit_order(
 }
 
 /// Prune only PRs positively observed closed, using the revision read under the train lease.
-pub(crate) async fn prune_order<G: crate::exec::Gh>(
+/// The gate coordinator also calls it, for a repository whose train pass never runs (hgl-ai#2463).
+pub async fn prune_order<G: crate::exec::Gh>(
     gh: &G,
     settings: &crate::Settings,
     bus: &Bus,
@@ -726,25 +727,6 @@ pub(crate) async fn prune_order<G: crate::exec::Gh>(
         result?;
     }
     Ok(open)
-}
-
-/// The gate coordinator serves repositories whose train pass may never run,
-/// so nothing else would drop a merged or closed PR from the persisted order
-/// (hgl-ai#2463). A held landing lock means a pass owns the order: skip.
-pub async fn prune_stale_order<G: crate::exec::Gh>(
-    gh: &G,
-    settings: &crate::Settings,
-    bus: &Bus,
-    repo: &str,
-) -> Result<Vec<u64>> {
-    let lock = match LandLock::acquire(bus, repo, "gate order", std::time::Duration::ZERO).await {
-        Ok(lock) => lock,
-        Err(Error::Locked(_)) => return preferred_order(bus, repo).await,
-        Err(e) => return Err(e),
-    };
-    let result = prune_order(gh, settings, bus, repo, &lock).await;
-    lock.release().await;
-    result
 }
 
 pub(crate) fn prioritize(candidates: &mut [crate::candidates::Candidate], order: &[u64]) {
