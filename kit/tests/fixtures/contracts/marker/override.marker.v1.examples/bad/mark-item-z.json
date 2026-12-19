@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "m5",
+    "kind": "req.marker.override",
+    "v": 1,
+    "time": "20261218T000000Z",
+    "sender": "operator",
+    "until": "20261218T010000Z",
+    "reply": "_INBOX.operator.m5"
+  },
+  "body": {"way": "mark", "item": {"id": "z"}, "reason": "an item that is not an x one"}
+}

@@ -278,6 +278,10 @@ pub fn message_of(id: &str) -> Option<(KindOf, u32)> {
         "override" => KindOf::Common("req", "override"),
         "override-record" => KindOf::Common("evt", "override"),
         "up" => KindOf::Common("evt", "up"),
+        // A unit's ways out: the body of its own `req.<unit>.override`.
+        s if s.starts_with("override.") => {
+            KindOf::Exact(format!("req.{}.override", s.strip_prefix("override.")?))
+        }
         s if ["evt.", "req.", "note."].iter().any(|p| s.starts_with(p)) => {
             KindOf::Exact(s.to_owned())
         }
@@ -588,12 +592,14 @@ impl Player {
         Ok((id, self.hub.inject(&subject, bytes)))
     }
 
-    /// The subject that a message of the contract `id` is given on.
+    /// The subject that a message of the contract `id` is given on: a unit's ways out,
+    /// `override.<unit>.v<N>`, on `req.<unit>.override`.
     fn subject_of(&self, id: &str) -> Result<String, String> {
         let kind = split_version(id).map_or(id, |(stem, _)| stem);
-        match kind.split('.').next() {
-            Some("note") => Ok(format!("note.{}", self.seat)),
-            Some("req" | "evt") => Ok(kind.to_owned()),
+        match kind.split('.').collect::<Vec<_>>()[..] {
+            ["note", ..] => Ok(format!("note.{}", self.seat)),
+            ["req" | "evt", ..] => Ok(kind.to_owned()),
+            ["override", unit] => Ok(format!("req.{unit}.override")),
             _ => Err(format!("{id} is not given on the hub")),
         }
     }
@@ -611,7 +617,8 @@ impl Player {
     /// and a reply to the player; a note, the seat; and the envelope gains a field that
     /// the reader does not know, as does the body where its schema allows it. A `bad`
     /// one keeps all it has, so the field under test stays as it is: it gains only a
-    /// reply where it has none, and with no envelope it goes as its bytes.
+    /// reply where it has none, and, a request, a fresh id and an `until` ahead of the
+    /// clock where they are not what it breaks; with no envelope it goes as its bytes.
     pub fn give_example(&mut self, id: &str, example: &Value, good: bool) -> Result<Given, String> {
         let subject = self.subject_of(id)?;
         self.given += 1;
@@ -642,13 +649,23 @@ impl Player {
         if request && (good || !env.contains_key("reply")) {
             env.insert("reply".into(), format!("_INBOX.{OPERATOR}.{fresh}").into());
         }
+        // A bad request's id, where it is not what the example breaks, is fresh: examples
+        // that share an id are each their own request, not one the kit has claimed.
+        if !good && request {
+            let mut renamed = v.clone();
+            renamed["env"]["id"] = fresh.clone().into();
+            if !self.contracts.check(id, &renamed).is_empty() {
+                v = renamed;
+            }
+        }
         // A bad request's `until`, where it is not what the example breaks, is ahead of
-        // the clock, so that the unit reads what it breaks and does not refuse it as late.
-        let stamp = env
+        // the clock, so that the unit reads what it breaks and does not refuse it as late:
+        // the kit reads one at or past its `until` as late.
+        let stamp = v["env"]
             .get("until")
             .and_then(Value::as_str)
             .and_then(parse_stamp);
-        if !good && request && stamp.is_some_and(|t| t < self.clock.now()) {
+        if !good && request && stamp.is_some_and(|t| t <= self.clock.now()) {
             let mut ahead = v.clone();
             ahead["env"]["until"] = utc_stamp(self.until()).into();
             if !self.contracts.check(id, &ahead).is_empty() {
@@ -881,8 +898,10 @@ impl Player {
 
     /// While the unit runs: answer each request that it sends to another unit
     /// (`req.<other>.<name>` in its `consumes`) in that unit's name, with its
-    /// [`Fixtures`]' reply or else `accepted`, so that no wait on it hangs. Dropping the
-    /// handle ends it.
+    /// [`Fixtures`]' reply or else `accepted`, so that no wait on it hangs. A request that
+    /// the player cannot read is a finding, as is one that it cannot answer; one to a
+    /// unit that `consumes` names no request of has no taker, and fails as it is sent
+    /// ([`MemoryHub::answered_by`]). Dropping the handle ends it.
     pub async fn answer_requests(&self, unit: &UnitToml) -> Answering {
         let mut tasks = Vec::new();
         let findings = Arc::new(tokio::sync::watch::Sender::new(Vec::new()));
@@ -893,6 +912,8 @@ impl Player {
             .filter_map(|id| id.split('.').nth(1).map(str::to_owned))
             .filter(|other| *other != unit.name)
             .collect();
+        let answerers: Vec<String> = others.iter().cloned().chain([unit.name.clone()]).collect();
+        self.hub.answered_by(&answerers);
         let replies = Arc::new(self.fixtures.replies.clone());
         for other in others {
             let replies = Arc::clone(&replies);
@@ -908,11 +929,19 @@ impl Player {
             tasks.push(tokio::spawn(async move {
                 use futures::StreamExt as _;
                 while let Some(Ok(d)) = taken.next().await {
-                    if let Ok(m) = &d.message
-                        && m.env.reply.is_some()
-                        && let Err(e) = hub.answer(m, reply_to(&replies, m).body(&m.env.id)).await
-                    {
-                        let why = format!("{} {}: no answer: {e}", m.env.kind, m.env.id);
+                    let failed = match &d.message {
+                        Err(bad) => Some(format!(
+                            "{} at {}: the kit cannot read it, so no answer: {}",
+                            bad.subject, bad.place, bad.reason
+                        )),
+                        Ok(m) if m.env.reply.is_some() => {
+                            let answered = hub.answer(m, reply_to(&replies, m).body(&m.env.id));
+                            let failed = answered.await.err();
+                            failed.map(|e| format!("{} {}: no answer: {e}", m.env.kind, m.env.id))
+                        }
+                        Ok(_) => None,
+                    };
+                    if let Some(why) = failed {
                         found.send_modify(|f| f.push(why));
                     }
                     drop(d.ack().await);
@@ -922,12 +951,13 @@ impl Player {
         Answering(tasks, findings)
     }
 
-    /// Ask `unit` a request in the operator's name: `req.<unit>.<name>` with `body`.
+    /// Ask `unit` a request in the operator's name: `req.<unit>.<name>` with `body`, from
+    /// the operator's identity.
     pub fn ask(&mut self, unit: &str, name: &str, body: Value) -> Result<String, String> {
         let example = json!({
             "env": {
                 "id": "", "kind": format!("req.{unit}.{name}"), "v": 1,
-                "time": utc_stamp(self.clock.now()), "sender": OPERATOR,
+                "time": utc_stamp(self.clock.now()), "sender": self.identity(OPERATOR),
             },
             "body": body,
         });
@@ -957,6 +987,14 @@ impl Player {
     /// Each finding names what and why.
     pub fn check_published(&mut self, unit: &UnitToml) -> Vec<String> {
         let mut findings = self.refused_reads(unit);
+        for (who, subject) in self.hub.unrouted() {
+            if self.hub.unit_of(&who).as_deref() == Some(&unit.name) {
+                findings.push(format!(
+                    "{} asks {subject}, but unit.toml consumes no request of that unit",
+                    unit.name
+                ));
+            }
+        }
         let named = |id: &String| unit.provides.contains(id) || unit.consumes.contains(id);
         let stored = self.hub.stored();
         let hub = self.hub.clone();
@@ -1067,6 +1105,81 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A unit's ways out are whole messages of its own `req.<unit>.override`, given there.
+    #[test]
+    fn a_units_ways_out_are_its_override_request() {
+        let kind = KindOf::Exact("req.marker.override".into());
+        assert_eq!(message_of("override.marker.v1"), Some((kind, 1)));
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
+        let roots = [crate::testing::contract::common(), PathBuf::from(fixtures)];
+        let mut player = Player::new(&roots).unwrap();
+        assert_eq!(
+            player.subject_of("override.marker.v1").unwrap(),
+            "req.marker.override"
+        );
+        let (ok, _) = player.contracts.examples("override.marker.v1").unwrap();
+        let mut elsewhere = ok[0].value.clone();
+        assert!(
+            player
+                .contracts
+                .check("override.marker.v1", &elsewhere)
+                .is_empty()
+        );
+        elsewhere["env"]["kind"] = json!("req.other.override");
+        let errors = player.contracts.check("override.marker.v1", &elsewhere);
+        assert_eq!(
+            errors,
+            ["env.kind \"req.other.override\" is not req.marker.override"]
+        );
+        let given = player.give_example("override.marker.v1", &ok[0].value, true);
+        let stored = player.hub.stored();
+        assert_eq!(stored[0].place, given.unwrap().place);
+        assert_eq!(stored[0].subject, "req.marker.override");
+    }
+
+    /// A bad request is given under a fresh id, and an `until` ahead of the clock where
+    /// its own is at the clock, as neither is what it breaks: two that share an id are
+    /// two requests, and neither is late.
+    #[test]
+    fn a_bad_request_is_given_fresh_where_its_id_and_until_are_not_what_it_breaks() {
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
+        let roots = [crate::testing::contract::common(), PathBuf::from(fixtures)];
+        let mut player = Player::new(&roots).unwrap();
+        let (_, bad) = player.contracts.examples("override.marker.v1").unwrap();
+        let shared: Vec<&Example> = bad
+            .iter()
+            .filter(|e| e.value["env"]["id"] == "m5")
+            .collect();
+        assert_eq!(shared.len(), 2);
+        let now = player.clock.now();
+        let mut ids = Vec::new();
+        for ex in shared {
+            let mut at_clock = ex.value.clone();
+            at_clock["env"]["until"] = utc_stamp(now).into();
+            let given = player.give_example("override.marker.v1", &at_clock, false);
+            let given = given.unwrap();
+            let stored = player
+                .hub
+                .stored()
+                .into_iter()
+                .find(|s| s.place == given.place);
+            let m = stored.unwrap().decode().unwrap();
+            assert!(m.env.until.is_some_and(|t| t > now), "{:?}", m.env.until);
+            assert_eq!(given.id.as_deref(), Some(m.env.id.as_str()));
+            ids.push(m.env.id);
+        }
+        assert!(
+            ids[0] != ids[1] && ids.iter().all(|id| id != "m5"),
+            "{ids:?}"
+        );
+        // One whose id is what it breaks keeps it.
+        let (ok, _) = player.contracts.examples("override.marker.v1").unwrap();
+        let mut bad_id = ok[0].value.clone();
+        bad_id["env"]["id"] = json!("not an id");
+        let given = player.give_example("override.marker.v1", &bad_id, false);
+        assert_eq!(given.unwrap().id.as_deref(), Some("not an id"));
+    }
 
     /// What a `unit.toml` consumes is what its unit may read: events by subject, documents
     /// by their contract's names, notes of any seat; what it asks, or reads as a file, is
