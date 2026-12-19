@@ -1391,8 +1391,12 @@ fn gate_job(r: &Rig, id: &str, head: &str, name: &str) -> BuildJob {
 }
 
 async fn send_pr(r: &Rig, j: &BuildJob) {
+    send_pr_from(r, "w1", j).await;
+}
+
+async fn send_pr_from(r: &Rig, sender: &str, j: &BuildJob) {
     let mut n = Note::new(
-        Seat::new("w1").unwrap(),
+        Seat::new(sender).unwrap(),
         Seat::new("builder-lab1").unwrap(),
         Kind::Build,
         serde_json::to_string(j).unwrap(),
@@ -2140,6 +2144,80 @@ time = "2m"
     let v = VerdictValue::parse(&v.unwrap()).unwrap();
     assert_eq!(v.word, VerdictWord::Pass);
     assert_eq!(v.id.as_ref(), Some(&gate.id));
+    r.stop().await;
+}
+
+/// hgl-ai#2471: a seat's build of a pull request with no base is refused as not run, with
+/// the way to ask the gate instead, and runs no step (it would run every one). The same
+/// build with a base, and with named steps, still runs. Only a sender the hub advertises
+/// as a seat is refused: the controller and an operator's build with no base runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seats_pull_request_build_with_no_base_is_refused_and_runs_no_step() {
+    use hgl_ai_proto::build::new_build_id;
+
+    let Some(r) = Rig::start().await else { return };
+    let mut bare = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    bare.verdict = None;
+    bare.base = None;
+    // No host advertises `w1` yet: it is no seat the hub knows, so its build runs.
+    send_pr(&r, &bare).await;
+    let s = r.receipt(&bare.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+
+    let seats: Vec<_> = [("w1", "implementor"), ("ctl", "controller")]
+        .iter()
+        .map(|(seat, role)| {
+            serde_json::json!({
+                "seat": seat, "role": role, "runtime": "claude",
+                "family": "claude", "model": "m"
+            })
+        })
+        .collect();
+    let host: hgl_ai_proto::HostRecord = serde_json::from_value(serde_json::json!({
+        "host": "lab1", "seats": seats, "memcap_gb": 8,
+        "work_root_free_gb": 100, "updated_at": "20261219T120000Z"
+    }))
+    .unwrap();
+    r.bus.host_put(&host).await.unwrap();
+    let mut ctl = bare.clone();
+    ctl.id = new_build_id();
+    ctl.reply_to = reply_seat(&ctl.id).unwrap();
+    send_pr_from(&r, "ctl", &ctl).await;
+    let s = r.receipt(&ctl.id).await;
+    assert_eq!(
+        s.status,
+        BuildStatus::Pass,
+        "the controller is no seat: {s:?}"
+    );
+
+    bare.id = new_build_id();
+    bare.reply_to = reply_seat(&bare.id).unwrap();
+    send_pr(&r, &bare).await;
+    let s = r.receipt(&bare.id).await;
+    assert_eq!(s.status, BuildStatus::NotRun, "{s:?}");
+    let reason = s.reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("hgl-ai build gate demo"), "{reason}");
+    assert!(reason.contains("w1"), "{reason}");
+    assert!(
+        s.steps
+            .iter()
+            .all(|x| x.status != hgl_ai_proto::build::StepStatus::Pass),
+        "{s:?}"
+    );
+
+    let mut based = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    based.verdict = None;
+    send_pr(&r, &based).await;
+    let s = r.receipt(&based.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+
+    let mut named = bare.clone();
+    named.id = new_build_id();
+    named.reply_to = reply_seat(&named.id).unwrap();
+    named.steps = Some(vec!["check".into()]);
+    send_pr(&r, &named).await;
+    let s = r.receipt(&named.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
     r.stop().await;
 }
 

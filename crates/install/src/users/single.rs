@@ -247,6 +247,8 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             if role != Role::Coord {
                 deny.push(format!("$KV.{KV_STATE}.{}", hgl_ai_proto::GATE_SPEED_KEYS));
                 deny.push(format!("$KV.{KV_STATE}.authors.>"));
+                // The coordinator's answers to a seat's gate asks (hgl-ai#2471).
+                deny.push(format!("$KV.{KV_STATE}.{}", hgl_ai_proto::GATE_ANSWER_KEYS));
                 deny.push(format!("$KV.{KV_STATE}.{}", hgl_ai_proto::capacity::KEY));
                 deny.push(format!(
                     "$KV.{KV_STATE}.{}",

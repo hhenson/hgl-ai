@@ -1759,6 +1759,12 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         },
         requester: requester(Some(&cfg)),
     };
+    // The builder refuses it (hgl-ai#2471): say so before a builder is chosen.
+    let is_seat =
+        std::env::var("HGL_AI_SEAT").is_ok_and(|me| !me.is_empty() && me != cfg.github.controller);
+    if let Some(why) = job.refused_without_base(&sender(&cfg)?, is_seat) {
+        return Err(NotReady(why).into());
+    }
     // An ordinary request carries no caller-supplied train parts. The builder
     // recovers them from the gate completion and verifies the projected SHA.
     let mut projected = HashSet::new();
@@ -2323,65 +2329,57 @@ async fn gate(
     use hgl_ai_gh::gate::VerdictState;
     let (cfg, bus) = connect(ctx).await?;
     let s = hgl_ai_gh::Settings::from_config(&cfg)?;
-    let gh = super::gh::repo_gh_checked(&cfg, &s, repo, GhLaunch::Operator).await?;
-    let builds = super::gh::gate_builds(&cfg)?;
+    // A seat holds no forge credential (hgl-ai#2471): it asks the coordinator, which reads
+    // the forge and starts the gate. Anyone else reads the forge here.
+    let asking = gate_asks(&s);
+    let direct = if let Some(seat) = &asking {
+        if pr.is_none() {
+            return Err(NotReady(format!(
+                "{seat} is a seat: it asks the gate of one pull request; --ahead is the controller's"
+            ))
+            .into());
+        }
+        None
+    } else {
+        Some((
+            super::gh::repo_gh_checked(&cfg, &s, repo, GhLaunch::Operator).await?,
+            super::gh::gate_builds(&cfg)?,
+        ))
+    };
     // A lost build (its builder gone, past its bound) is asked again on a live builder by
     // each round, as `gh land` does.
     let deadline = Instant::now() + timeout;
     let mut shown = String::new();
     let mut refreshing_since: Option<Instant> = None;
     let mut queue = ahead::Queue::default();
-    let single = pr.map(ahead::Target::from);
     let subject = pr.map_or_else(|| format!("{repo} --ahead"), |n| format!("{repo} #{n}"));
     loop {
-        let mut lines = String::new();
-        let mut states = Vec::new();
-        let mut stopped = None;
-        let mut awaiting_refill = false;
-        let mut order = Vec::new();
-        let rows = if let Some(pr) = pr.filter(|_| !s.gate_ahead(repo)) {
-            let (head, main, states) =
-                hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr, None)
+        let round = match (&asking, &direct, pr) {
+            (Some(seat), _, Some(pr)) => hgl_ai_gh::builds::seat::ask(
+                &bus,
+                seat,
+                repo,
+                pr,
+                // One deadline: the coordinator's watchdog, or what is left of --timeout.
+                tokio::time::Instant::now()
+                    + hgl_ai_gh::builds::seat::WATCHDOG
+                        .min(deadline.saturating_duration_since(Instant::now())),
+            )
+            .await
+            .map_err(super::gh::lift)?,
+            (_, Some((gh, builds)), _) => {
+                gate_round(gh, &s, &bus, builds, repo, pr, ahead, &mut queue)
                     .await
-                    .map_err(super::gh::lift)?;
-            vec![(
-                format!("{subject} head {} on main {}", &head[..12], &main[..12]),
-                states,
-            )]
-        } else {
-            let forge = hgl_ai_gh::forge::for_repo(&gh, &s, repo).map_err(super::gh::lift)?;
-            let targets = single.as_ref().map_or(ahead, std::slice::from_ref);
-            let report = Box::pin(queue.poll(&forge, &s, &bus, &builds, repo, targets))
-                .await
-                .map_err(super::gh::lift)?;
-            stopped = report.stopped;
-            awaiting_refill = report.awaiting_refill;
-            order = report.order;
-            for message in report.messages {
-                lines.push_str(&message);
-                lines.push('\n');
+                    .map_err(super::gh::lift)?
             }
-            for id in report.still_running {
-                lines.push_str(&format!(
-                    "{repo} superseded build {id} is running and will finish\n"
-                ));
-            }
-            let base = if s.gate_ahead(repo) { "base" } else { "main" };
-            report
-                .positions
-                .into_iter()
-                .map(|p| {
-                    (
-                        format!(
-                            "{repo} #{} head {} on {base} {} tree {}",
-                            p.pr, p.head, p.base, p.tree
-                        ),
-                        p.states,
-                    )
-                })
-                .collect()
+            _ => unreachable!("a seat asks for one pull request"),
         };
-        for (title, row) in rows {
+        let mut lines = round.lines;
+        let mut states = Vec::new();
+        let stopped = round.stopped;
+        let awaiting_refill = round.awaiting_refill;
+        let order = round.order;
+        for hgl_ai_gh::builds::seat::Row { title, states: row } in round.rows {
             lines.push_str(&title);
             lines.push('\n');
             if row.is_empty() {
@@ -2450,6 +2448,75 @@ async fn gate(
         }
         tokio::time::sleep(Duration::from_secs(30)).await;
     }
+}
+
+/// One look at the gate of `repo#pr` (or of the `ahead` targets), as `hgl-ai build gate`
+/// reads it. The same for a command with the forge's credential and for the coordinator
+/// answering a seat (hgl-ai#2471); `queue` is the command's across its `--wait` rounds.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+pub(super) async fn gate_round(
+    gh: &hgl_ai_gh::exec::GhCli,
+    s: &hgl_ai_gh::Settings,
+    bus: &Bus,
+    builds: &hgl_ai_gh::gate::GateBuilds,
+    repo: &str,
+    pr: Option<u64>,
+    targets: &[ahead::Target],
+    queue: &mut ahead::Queue,
+) -> hgl_ai_gh::Result<hgl_ai_gh::builds::seat::Round> {
+    use hgl_ai_gh::builds::seat::{Round, Row};
+    let subject = pr.map_or_else(|| format!("{repo} --ahead"), |n| format!("{repo} #{n}"));
+    let mut round = Round::default();
+    if let Some(pr) = pr.filter(|_| !s.gate_ahead(repo)) {
+        let (head, main, states) =
+            hgl_ai_gh::builds::gate(gh, s, bus, builds, repo, pr, None).await?;
+        round.rows.push(Row {
+            title: format!("{subject} head {} on main {}", &head[..12], &main[..12]),
+            states,
+        });
+        return Ok(round);
+    }
+    let forge = hgl_ai_gh::forge::for_repo(gh, s, repo)?;
+    let single = pr.map(ahead::Target::from);
+    let targets = single.as_ref().map_or(targets, std::slice::from_ref);
+    let report = Box::pin(queue.poll(&forge, s, bus, builds, repo, targets)).await?;
+    round.stopped = report.stopped;
+    round.awaiting_refill = report.awaiting_refill;
+    round.order = report.order;
+    for message in report.messages {
+        round.lines.push_str(&message);
+        round.lines.push('\n');
+    }
+    for id in report.still_running {
+        round.lines.push_str(&format!(
+            "{repo} superseded build {id} is running and will finish\n"
+        ));
+    }
+    let base = if s.gate_ahead(repo) { "base" } else { "main" };
+    round.rows = report
+        .positions
+        .into_iter()
+        .map(|p| Row {
+            title: format!(
+                "{repo} #{} head {} on {base} {} tree {}",
+                p.pr, p.head, p.base, p.tree
+            ),
+            states: p.states,
+        })
+        .collect();
+    Ok(round)
+}
+
+/// The seat that asks the coordinator for its gate (hgl-ai#2471): `HGL_AI_SEAT` names it,
+/// and it is not the controller's, which reads the forge itself. A command outside a seat
+/// has the operator's own credential.
+fn gate_asks(s: &hgl_ai_gh::Settings) -> Option<Seat> {
+    asking_seat(std::env::var("HGL_AI_SEAT").ok().as_deref(), &s.controller)
+}
+
+fn asking_seat(me: Option<&str>, controller: &Seat) -> Option<Seat> {
+    let seat = me.filter(|m| !m.is_empty())?.parse::<Seat>().ok()?;
+    (&seat != controller).then_some(seat)
 }
 
 /// The longest the gate waits for the coordinator to refresh its projection.
@@ -3793,6 +3860,21 @@ mod tests {
     struct RunCli {
         #[command(flatten)]
         a: RunArgs,
+    }
+
+    /// hgl-ai#2471: a seat other than the controller's asks the coordinator for its gate;
+    /// the controller and a command with no seat read the forge themselves.
+    #[test]
+    fn only_a_seat_that_is_not_the_controller_asks_for_its_gate() {
+        let controller = Seat::new("controller").unwrap();
+        assert_eq!(
+            asking_seat(Some("w44"), &controller),
+            Some(Seat::new("w44").unwrap())
+        );
+        assert_eq!(asking_seat(Some("controller"), &controller), None);
+        assert_eq!(asking_seat(Some(""), &controller), None);
+        assert_eq!(asking_seat(None, &controller), None);
+        assert_eq!(asking_seat(Some("not a seat!"), &controller), None);
     }
 
     #[test]
