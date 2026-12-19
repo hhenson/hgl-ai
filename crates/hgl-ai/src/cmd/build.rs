@@ -2425,11 +2425,12 @@ async fn gate(
             refreshing_since = None;
             now
         };
-        if wait && refreshing && refresh_expired(since, now, deadline) {
+        let waited = now.duration_since(since);
+        if wait && refreshing && refresh_expired(waited, deadline.saturating_duration_since(now)) {
             return Err(NotReady(refresh_timeout(
                 &subject,
                 &order,
-                now.duration_since(since),
+                waited,
                 stopped.as_deref().unwrap_or_default(),
             ))
             .into());
@@ -2454,8 +2455,9 @@ async fn gate(
 /// The longest the gate waits for the coordinator to refresh its projection.
 const REFRESH_WAIT: Duration = Duration::from_secs(600);
 
-fn refresh_expired(since: Instant, now: Instant, deadline: Instant) -> bool {
-    now >= deadline || now.duration_since(since) >= REFRESH_WAIT
+/// `remaining` is what is left of the overall `--timeout`.
+fn refresh_expired(waited: Duration, remaining: Duration) -> bool {
+    remaining.is_zero() || waited >= REFRESH_WAIT
 }
 
 fn refresh_timeout(subject: &str, order: &[u64], waited: Duration, why: &str) -> String {
@@ -3836,17 +3838,12 @@ mod tests {
 
     #[test]
     fn stale_order_wait_ends_with_an_error_naming_the_order() {
-        let start = Instant::now();
-        let deadline = start + Duration::from_secs(7200);
-        assert!(!refresh_expired(start, start, deadline));
-        assert!(!refresh_expired(
-            start,
-            start + REFRESH_WAIT - Duration::from_secs(1),
-            deadline
-        ));
-        assert!(refresh_expired(start, start + REFRESH_WAIT, deadline));
+        let (hour, second) = (Duration::from_secs(3600), Duration::from_secs(1));
+        assert!(!refresh_expired(Duration::ZERO, hour));
+        assert!(!refresh_expired(REFRESH_WAIT - second, hour));
+        assert!(refresh_expired(REFRESH_WAIT, hour));
         // The overall bound still ends a wait that began just before it.
-        assert!(refresh_expired(deadline, deadline, deadline));
+        assert!(refresh_expired(Duration::ZERO, Duration::ZERO));
         let message = refresh_timeout(
             "hgl-compiler #1908",
             &[1867, 1908],
