@@ -842,50 +842,67 @@ fn every_arm_of_the_nine_contracts_that_the_adaptor_reaches_passes_its_schema() 
     );
 }
 
-/// Review r26 1: a sign-in that is given up while the person is away ends as
-/// `timed-out`, and its CLI is killed and reaped. The test gives up on the event of the
-/// `code` line, never on time.
+/// Review r26 1 and r28 4: a sign-in that is given up while the person is away ends as
+/// `timed-out`, and one whose code never comes is refused; either way its CLI and the
+/// CLI's group are killed and the CLI reaped. The test acts on the `code` line, never
+/// on time.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_sign_in_given_up_is_timed_out_and_its_cli_is_gone() {
+async fn a_sign_in_given_up_or_failed_takes_its_cli_and_group_with_it() {
     use hgl_ai_seat_claude::claude::{Config, login};
-    let h = Host::new();
-    let cfg = Config::load(&h.host_file).unwrap();
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let mut tx = Some(tx);
-    let mut shown = Vec::new();
-    let out = |v: &Value| {
-        shown.push(v.clone());
-        if v["line"] == "code" {
-            tx.take().map(|t| t.send(()));
+    use hgl_ai_seat_claude::shared::proc::alive;
+    let pid = |f: &Path| -> i32 { std::fs::read_to_string(f).unwrap().trim().parse().unwrap() };
+    for given_up in [true, false] {
+        let h = Host::new();
+        let cfg = Config::load(&h.host_file).unwrap();
+        let dir = cfg.logins.create("claude-b").unwrap();
+        std::fs::write(dir.join("helper"), "").unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut tx = Some(tx);
+        let mut shown = Vec::new();
+        let out = |v: &Value| {
+            shown.push(v.clone());
+            if v["line"] == "code" {
+                tx.take().map(|t| t.send(()));
+            }
+        };
+        let err = if given_up {
+            let give_up = async {
+                let _ = rx.await;
+            };
+            login::login(
+                &cfg,
+                "claude-b",
+                "pasted",
+                give_up,
+                out,
+                std::future::pending(),
+            )
+            .await
+        } else {
+            // No code comes: the end of the input, once the address is shown.
+            let pasted = async {
+                let _ = rx.await;
+                None
+            };
+            login::login(
+                &cfg,
+                "claude-b",
+                "pasted",
+                std::future::pending(),
+                out,
+                pasted,
+            )
+            .await
         }
-    };
-    let give_up = async {
-        let _ = rx.await;
-    };
-    let err = login::login(
-        &cfg,
-        "claude-b",
-        "pasted",
-        give_up,
-        out,
-        std::future::pending(),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.code, Some("timed-out"), "{err:?}");
-    assert_eq!(shown.len(), 1);
-    let dir = h.root.join("logins/claude-b");
-    let pid: i32 = std::fs::read_to_string(dir.join("login.pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(
-        !hgl_ai_seat_claude::shared::proc::alive(pid),
-        "the CLI is gone"
-    );
-    assert!(!dir.join(".credentials.json").exists());
+        .unwrap_err();
+        let want = if given_up { "timed-out" } else { "refused" };
+        assert_eq!(err.code, Some(want), "{err:?}");
+        assert_eq!(shown.len(), 1);
+        assert!(!alive(pid(&dir.join("login.pid"))), "the CLI is gone");
+        assert!(!alive(pid(&dir.join("helper.pid"))), "its group is gone");
+        assert!(!dir.join(".credentials.json").exists());
+    }
 }
 
 /// Review r26 4: `usage` has no exit 2, also for what the kit's parse refuses, and takes
@@ -904,4 +921,85 @@ fn usage_fails_with_its_reason_and_reads_flag_equals_value() {
     h.signed_in("claude-a");
     let out = h.call(&["usage", "--account=claude-a", "--json"], b"");
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+}
+
+/// Review r28 3: the session's tag is written before `started` goes out, so a run that is
+/// ended from outside after it (cap's hard limit) leaves its session named: it exports by
+/// its name, and forgetting it marks it. The test acts on the `started` line, not on time.
+#[test]
+fn a_run_ended_from_outside_after_started_leaves_its_session_named() {
+    use std::io::BufRead as _;
+    let h = Host::new();
+    h.signed_in("claude-a");
+    let binding_file = h.binding_file(1);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_seat-claude"))
+        .args([
+            "run",
+            "--account",
+            "claude-a",
+            "--serves",
+            "impl-demo#12",
+            "--binding",
+            binding_file.to_str().unwrap(),
+            "--cwd",
+            h.cwd.to_str().unwrap(),
+            "--model",
+            OPUS,
+            "--host-file",
+            h.host_file.to_str().unwrap(),
+        ])
+        .current_dir(&h.root)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .envs(ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"hang").unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    stdout.read_line(&mut first).unwrap();
+    let started: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(started["line"], "started", "{first}");
+    let id = started["session_id"].as_str().unwrap().to_string();
+
+    // Ended from outside: the adaptor, and the CLI's group, killed.
+    let dir = h.where_("claude-a", 1);
+    let cli: i32 = std::fs::read_to_string(dir.join("run.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // SAFETY: the stand-in leads its own process group (setsid); nothing else is in it.
+    unsafe { libc::killpg(cli, libc::SIGKILL) };
+
+    let name = "claude-opus-5-5-[impl-demo#12]";
+    let tag: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("hgl-session.json")).unwrap()).unwrap();
+    assert_eq!(
+        (tag["name"].as_str(), tag["id"].as_str()),
+        (Some(name), Some(id.as_str()))
+    );
+    let bundle = h.root.join("killed.jsonl");
+    let export = |session: &str| {
+        h.request(
+            "export",
+            json!({"account": "claude-a", "binding": binding(1), "session": session,
+                   "out": bundle.to_string_lossy()}),
+        )
+    };
+    assert_eq!(export(name).code, 0);
+    assert_eq!(
+        h.request(
+            "forget",
+            json!({"account": "claude-a", "binding": binding(1)})
+        )
+        .code,
+        0
+    );
+    assert_eq!(export(name).result()["code"], "forgotten");
+    assert_eq!(export(&id).result()["code"], "forgotten");
 }

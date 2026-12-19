@@ -211,6 +211,23 @@ pub async fn run(
     let masker = proc::launch_masker(&spec);
     let marker = format!("seat-claude-{}", uuid::Uuid::new_v4());
 
+    // The tag names the session that this binding continues next. It is written before
+    // `started` goes out, so that a run ended from outside (cap) after it still leaves
+    // its session named for export, --resume and forget; again at the end if it changed.
+    let earlier = session::read_tag(&dir).and_then(|t| t.runtime_version);
+    let tag_of = |id: &str, version: Option<&String>| Tag {
+        name: r.binding.session_name(&r.model),
+        id: id.to_string(),
+        model: r.model.clone(),
+        runtime_version: version.cloned().or_else(|| earlier.clone()),
+    };
+    let write = |tag: &Tag| {
+        if let Err(e) = session::write_tag(&dir, tag) {
+            tracing::warn!("writing the session's tag: {e}");
+        }
+    };
+    let mut written: Option<Tag> = None;
+
     let mut parser = Parser::new();
     let mut capture = Capture::new(r.capture);
     let mut started = false;
@@ -221,6 +238,9 @@ pub async fn run(
         super::capture::line(&mut capture, line);
         if !started && let Some(id) = parser.session_id() {
             started = true;
+            let tag = tag_of(id, parser.version.as_ref());
+            write(&tag);
+            written = Some(tag);
             out(&json!({"line": "started", "session_id": id}));
         }
         let now = parser.limit();
@@ -246,16 +266,9 @@ pub async fn run(
     let version = parser.version.clone();
     let parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
     if let Some(id) = &parsed.session_id {
-        // The tag names the session that this binding continues next.
-        let tag = Tag {
-            name: r.binding.session_name(&r.model),
-            id: id.clone(),
-            model: r.model.clone(),
-            runtime_version: version
-                .or_else(|| session::read_tag(&dir).and_then(|t| t.runtime_version)),
-        };
-        if let Err(e) = session::write_tag(&dir, &tag) {
-            tracing::warn!("writing the session's tag: {e}");
+        let tag = tag_of(id, version.as_ref());
+        if written.as_ref() != Some(&tag) {
+            write(&tag);
         }
     }
     let success = parsed.success(ran.ended.success());

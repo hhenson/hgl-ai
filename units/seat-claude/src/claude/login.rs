@@ -14,15 +14,16 @@ use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
 use super::{Config, VARIABLE, auth};
 use crate::shared::binding::account_ok;
 
 /// The most time a sign-in may take, from the start of the CLI.
 pub const TIMEOUT: Duration = Duration::from_secs(15 * 60);
-/// The most of the CLI's output read for the address.
+/// The most of the CLI's output read for the address, in lines and in all.
 const MAX_LINES: usize = 200;
+const MAX_OUTPUT: u64 = 1 << 20;
 
 static ADDRESS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https://[^\s<>\x22']+").expect("the address pattern"));
@@ -118,11 +119,16 @@ pub async fn login(
             local(format!("could not start the CLI: {e}"))
         }
     })?;
+    // The CLI leads its own session (`unattended::command`), so its group is its id.
+    let group = child
+        .id()
+        .and_then(|p| i32::try_from(p).ok())
+        .filter(|g| *g > 1);
     let mut stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let flow = async {
-        let mut lines =
-            BufReader::new(stdout.ok_or_else(|| failed("refused", "no output"))?).lines();
+        let stdout = stdout.ok_or_else(|| failed("refused", "no output"))?;
+        let mut lines = BufReader::new(stdout.take(MAX_OUTPUT)).lines();
         let mut address = None;
         for _ in 0..MAX_LINES {
             match lines.next_line().await {
@@ -160,14 +166,29 @@ pub async fn login(
         r = flow => Some(r),
         () = give_up => None,
     };
+    if !matches!(done, Some(Ok(_))) {
+        // A sign-in that failed or was given up takes its CLI with it: its group killed
+        // while the CLI is not yet waited for (so the group is still its own), then the
+        // CLI waited for.
+        if let Some(g) = group {
+            // SAFETY: killpg(2) only sends a signal.
+            unsafe { libc::killpg(g, libc::SIGKILL) };
+        }
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        // And what is left of its group is gone before the login answers (v2's reap).
+        if group.is_some() {
+            let tree = crate::shared::proc::TreeId {
+                marker: None,
+                pgid: group,
+            };
+            let grace = cfg.limits.kill_grace;
+            crate::shared::proc::reap(&tree, Duration::ZERO, grace).await;
+        }
+    }
     let (ok, address) = match done {
         Some(r) => r?,
-        None => {
-            // The CLI goes with the sign-in: killed, and waited for.
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return Err(failed("timed-out", "the sign-in was not done in time"));
-        }
+        None => return Err(failed("timed-out", "the sign-in was not done in time")),
     };
     if !ok || !auth::present(&dir) {
         return Err(failed("refused", "the CLI did not sign the login in"));

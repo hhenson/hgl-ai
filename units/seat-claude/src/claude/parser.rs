@@ -6,6 +6,9 @@ use serde_json::Value;
 use crate::shared::stamp::utc_stamp;
 use crate::shared::turn::{Parsed, is_network, is_quota, is_rate_limit, str_at};
 
+/// 9999-12-31T23:59:59Z: the last second a `YYYYMMDDTHHMMSSZ` stamp holds.
+const MAX_STAMP_SECONDS: i64 = 253_402_300_799;
+
 /// Incremental parser of Claude Code's stream.
 #[derive(Debug, Default)]
 pub struct Parser {
@@ -65,12 +68,15 @@ impl Parser {
     }
 
     fn claude(&mut self, v: &Value) {
-        if let Some(id) = str_at(v, "session_id") {
+        // The contract's strings have a character at least: an empty one is none.
+        if let Some(id) = str_at(v, "session_id").filter(|s| !s.is_empty()) {
             self.p.session_id = Some(id.to_string());
         }
         match str_at(v, "type") {
             Some("system") => {
-                if let Some(version) = str_at(v, "claude_code_version") {
+                if let Some(version) =
+                    str_at(v, "claude_code_version").filter(|s| !s.trim().is_empty())
+                {
                     self.version = Some(version.to_string());
                 }
             }
@@ -82,6 +88,9 @@ impl Parser {
                     self.resets_hint = v
                         .pointer("/rate_limit_info/resetsAt")
                         .and_then(Value::as_i64)
+                        // A stamp has a year of four digits: 0000 to 9999 (an epoch in
+                        // milliseconds is out of it, and is no reset).
+                        .filter(|s| (0..=MAX_STAMP_SECONDS).contains(s))
                         .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
                         .map(utc_stamp);
                 }
@@ -229,5 +238,20 @@ mod tests {
         let mut p = Parser::new();
         CLAUDE_QUOTA.lines().for_each(|l| p.line(l));
         assert_eq!(p.version.as_deref(), Some("2.1.332"));
+    }
+
+    /// Review r28 5: empty strings are no session and no version, and a reset outside a
+    /// four-digit year (an epoch in milliseconds) is none.
+    #[test]
+    fn empty_strings_and_a_reset_out_of_range_are_none() {
+        let mut p = Parser::new();
+        p.line(r#"{"type":"system","session_id":"","claude_code_version":""}"#);
+        assert_eq!((p.session_id(), p.version.as_deref()), (None, None));
+        p.line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1796364000000}}"#);
+        p.line(r#"{"type":"result","is_error":true,"result":"usage limit reached"}"#);
+        let parsed = p.finish(false, "");
+        assert!(parsed.quota);
+        assert_eq!(parsed.resets, None);
+        assert!(parsed.session_id.is_none());
     }
 }

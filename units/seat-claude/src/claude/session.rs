@@ -196,6 +196,7 @@ pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Ex
     let runtime_version = tag
         .runtime_version
         .clone()
+        .filter(|s| !s.trim().is_empty())
         .or_else(|| version_of(&bytes))
         .unwrap_or_else(|| "unknown".into());
     Ok(Exported {
@@ -224,7 +225,12 @@ fn version_of(bytes: &[u8]) -> Option<String> {
     String::from_utf8_lossy(bytes)
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .find_map(|v| v["version"].as_str().map(str::to_string))
+        .find_map(|v| {
+            v["version"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+        })
 }
 
 /// The entries of a bundle and its session id; `bad-bundle` where it is not one.

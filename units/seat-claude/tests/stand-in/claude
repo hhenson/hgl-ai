@@ -9,7 +9,7 @@
 #   -p --output-format stream-json ... < PROMPT
 #                                  one run; a word of the prompt picks the ending:
 #                                  `quota`, `refuse`, `crash`, else it ends well
-#                                  (`tool`: after a Bash call)
+#                                  (`tool`: after a Bash call; `hang`: never)
 # A run keeps its session as the real CLI does:
 #   $CLAUDE_CONFIG_DIR/projects/<cwd, each character not a letter or digit as ->/<id>.jsonl
 # and `--resume ID` continues one there, or fails as the CLI does.
@@ -51,6 +51,11 @@ case "${1:-}" in
       login)
         [ -n "${CLAUDE_CONFIG_DIR:-}" ] || die "no CLAUDE_CONFIG_DIR"
         echo $$ >"$CLAUDE_CONFIG_DIR/login.pid"
+        # A helper of the sign-in, where the test asks for one: it is in the CLI's group.
+        if [ -f "$CLAUDE_CONFIG_DIR/helper" ]; then
+          tail -f /dev/null </dev/null >/dev/null 2>&1 &
+          echo $! >"$CLAUDE_CONFIG_DIR/helper.pid"
+        fi
         echo "Browser didn't open? Use the url below to sign in:"
         echo "https://claude.ai/oauth/authorize?code=true&state=stand-in"
         echo "Paste code here if prompted >"
@@ -87,6 +92,9 @@ done
 [ -n "$model" ] || die "no --model"
 [ -n "${CLAUDE_CONFIG_DIR:-}" ] || die "no CLAUDE_CONFIG_DIR"
 prompt=$(cat)
+# `hang`: the run never ends by itself, as one that cap ends from outside; its process
+# id is written first, so that the test can end it.
+case $prompt in *hang*) echo $$ >"$CLAUDE_CONFIG_DIR/run.pid" ;; esac
 
 project=$CLAUDE_CONFIG_DIR/projects/$(pwd -P | sed 's/[^A-Za-z0-9]/-/g')
 if [ -n "$resume" ]; then
@@ -118,6 +126,9 @@ text="turn $((turns + 1)) of $session"
 echo "{\"type\":\"user\",\"uuid\":\"$user\",\"parentUuid\":${parent:+\"$parent\"}${parent:-null},\"sessionId\":\"$session\",\"version\":\"$version\",\"message\":{\"role\":\"user\",\"content\":\"prompt $((turns + 1))\"}}" >>"$file"
 
 case $prompt in
+  *hang*)
+    exec tail -f /dev/null
+    ;;
   *quota*)
     echo "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\",\"resetsAt\":1796364000},\"session_id\":\"$session\"}"
     echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Claude AI usage limit reached|1796364000\",\"session_id\":\"$session\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}"
