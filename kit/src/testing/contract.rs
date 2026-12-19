@@ -11,9 +11,10 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::command::{self, Command};
+use crate::command::{self, Arg, Command};
 use crate::hub::{Hub, matches};
 use crate::service::{Handled, Running, Status};
+use crate::testing::hub_process::OwnedDir;
 use crate::testing::player::{Answering, Contracts, Player, UnitToml, split_version};
 use crate::way::{Reply, SKIP, State, UNSKIP};
 
@@ -28,6 +29,8 @@ pub fn common() -> PathBuf {
 pub struct Report {
     pub unit: String,
     pub played: Vec<String>,
+    /// Examples with missing files or a conversation the harness cannot play.
+    pub not_run: Vec<String>,
     pub findings: Vec<String>,
 }
 
@@ -455,20 +458,26 @@ pub fn files(
     r
 }
 
-/// The contract tests of a unit that is a command. Each example of a `cmd.` contract it
-/// provides is `{"args": [...], "request": ..., "result": ..., "exit": N}`: an `ok` one
-/// is run and what it printed is checked as such an example; a `bad` one must fail.
+/// Play each command example's input. Check the actual output and exit together
+/// with that input, except when the command refused a bad example.
 pub fn command(contracts: &[PathBuf], unit_toml: &Path, cmd: &dyn Command) -> Report {
     let mut r = Report::default();
     let Some((unit, mut player)) = open(contracts, unit_toml, &mut r) else {
         return r;
     };
-    let (code, health) = run(cmd, &["health".into()], None);
+    let contracts = &mut player.contracts;
+    let mut out = Vec::new();
+    let code = command::run(
+        cmd,
+        &["health".into(), "--json".into()],
+        &mut std::io::empty(),
+        &mut out,
+        &mut std::io::sink(),
+    );
     r.played.push(format!("{} health", unit.name));
-    match health {
+    match serde_json::from_slice(&out) {
         Ok(v) => r.findings.extend(
-            player
-                .contracts
+            contracts
                 .check("health.v1", &v)
                 .into_iter()
                 .map(|e| format!("health: {e}")),
@@ -476,84 +485,55 @@ pub fn command(contracts: &[PathBuf], unit_toml: &Path, cmd: &dyn Command) -> Re
         Err(e) => r.findings.push(format!("health (exit {code}): {e}")),
     }
     for id in unit.provides.iter().filter(|id| id.starts_with("cmd.")) {
-        let Ok((ok, bad)) = player
-            .contracts
-            .examples(id)
-            .map_err(|e| r.findings.push(e))
-        else {
+        let Ok((ok, bad)) = contracts.examples(id).map_err(|e| r.findings.push(e)) else {
             continue;
+        };
+        let path = contracts.schema(id).expect("listed");
+        let lines = match command_has_lines(path) {
+            Ok(lines) => lines,
+            Err(e) => {
+                r.findings.push(format!("{id}: {e}"));
+                continue;
+            }
         };
         for (examples, good) in [(ok, true), (bad, false)] {
             for ex in examples {
-                r.played.push(ex.file.display().to_string());
-                let args: Vec<String> = ex.value["args"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|s| s.as_str().map(Into::into))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let request = ex.value.get("request");
-                let (code, printed) = run(cmd, &args, request);
-                let file = ex.file.display();
-                // The example's exit, and its result's fields; what is printed may add more.
-                // A bad one's exit is a detail of how it fails, where it names one.
-                let exit = ex.value.get("exit").and_then(Value::as_i64);
-                let wanted = exit.unwrap_or(if good { 0 } else { 1 });
-                if i64::from(code) != wanted && (good || wanted != 0) {
-                    r.findings.push(format!(
-                        "{file}: exit {code}, where the example has {wanted}"
-                    ));
-                }
-                match (good, printed) {
-                    (true, Ok(result)) => {
-                        let mut ran = json!({ "args": args, "result": result, "exit": code });
-                        if let Some(req) = request {
-                            ran["request"] = req.clone();
-                        }
-                        for e in player.contracts.check(id, &ran) {
-                            r.findings.push(format!("{file}: what it printed: {e}"));
-                        }
-                        if let Some(expected) = ex.value.get("result")
-                            && !within(expected, &ran["result"])
-                        {
-                            r.findings.push(format!(
-                                "{file}: it printed {}, where the example has {expected}",
-                                ran["result"]
-                            ));
-                        }
+                let file = ex.file.display().to_string();
+                let record = match play_command(cmd, cmd.words(id), ex.value, lines) {
+                    Ok(None) => {
+                        r.not_run.push(file);
+                        continue;
                     }
-                    (true, Err(e)) => r.findings.push(format!("{file}: exit {code}: {e}")),
-                    // A bad one fails, whatever exit its example names, as it says.
-                    (false, _) if code == 0 => {
-                        r.findings.push(format!("{file}: a bad example exits 0"));
+                    Ok(Some(record)) => record,
+                    Err(e) => {
+                        r.played.push(file.clone());
+                        r.findings.push(format!("{file}: {e:#}"));
+                        continue;
                     }
-                    (false, Ok(result)) => {
-                        if let Some(expected) = ex.value.get("result")
-                            && !within(expected, &result)
-                        {
-                            r.findings.push(format!(
-                                "{file}: it printed {result}, where the example has {expected}"
-                            ));
-                        }
-                    }
-                    (false, Err(e)) => {
-                        if let Some(expected) = ex.value.get("result") {
-                            r.findings.push(format!(
-                                "{file}: it printed no result, where the example has {expected}: {e}"
-                            ));
-                        }
+                };
+                if good || record["exit"] == 0 {
+                    let errors = contracts.check(id, &record);
+                    if !errors.is_empty() {
+                        r.findings.push(format!("{file}: {}", errors.join("; ")));
                     }
                 }
+                r.played.push(file);
             }
         }
     }
     r
 }
 
+/// Check a single record from a unit's own test. For several, reuse [Contracts::check].
+pub fn check(roots: &[PathBuf], id: &str, record: &Value) -> Vec<String> {
+    match Contracts::open(roots) {
+        Ok(mut contracts) => contracts.check(id, record),
+        Err(e) => vec![e],
+    }
+}
+
 /// `expected` holds of `got`: each field it names is there and the same, recursively.
-fn within(expected: &Value, got: &Value) -> bool {
+pub fn within(expected: &Value, got: &Value) -> bool {
     match (expected, got) {
         (Value::Object(e), Value::Object(g)) => e
             .iter()
@@ -562,29 +542,142 @@ fn within(expected: &Value, got: &Value) -> bool {
     }
 }
 
-fn run(
+fn command_has_lines(path: &Path) -> anyhow::Result<bool> {
+    fn names_lines(schema: &Value) -> bool {
+        schema["properties"].get("lines").is_some()
+            || schema["oneOf"]
+                .as_array()
+                .is_some_and(|arms| arms.iter().any(names_lines))
+    }
+    Ok(names_lines(&serde_json::from_slice(&std::fs::read(path)?)?))
+}
+
+/// Keep the input half intact. Only the arguments of the run see the temporary paths.
+fn play_command(
     cmd: &dyn Command,
-    args: &[String],
-    request: Option<&Value>,
-) -> (i32, Result<Value, String>) {
-    let mut argv = args.to_vec();
-    argv.push("--json".into());
-    let stdin = match request {
-        Some(req) => {
-            argv.extend(["--request".into(), "-".into()]);
-            req.to_string()
-        }
+    words: Vec<String>,
+    mut record: Value,
+    lines: bool,
+) -> anyhow::Result<Option<Value>> {
+    let fields = record
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("expected a command example"))?;
+    for output in ["lines", "result", "exit"] {
+        fields.remove(output);
+    }
+    if fields
+        .keys()
+        .any(|k| !matches!(k.as_str(), "args" | "request" | "binding" | "env" | "input"))
+    {
+        return Ok(None);
+    }
+
+    let dir = OwnedDir::new("kit-command")?;
+    let Some((argv, request_stdin)) = command_args(words, &record, dir.path())? else {
+        return Ok(None);
+    };
+    let input = match record.get("input") {
+        Some(Value::String(s)) => format!("{s}\n"),
+        Some(_) => anyhow::bail!("input must be a string"),
         None => String::new(),
     };
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = command::run(cmd, &argv, &mut stdin.as_bytes(), &mut out, &mut err);
-    let printed = serde_json::from_slice(&out).map_err(|e| {
-        format!(
-            "printed no JSON ({e}): {}",
-            String::from_utf8_lossy(&err).trim()
-        )
-    });
-    (code, printed)
+    let mut parsed = command::parse(&argv, &mut request_stdin.as_bytes());
+    if let Ok(ctx) = &mut parsed
+        && let Some(value) = record.get("env")
+    {
+        let vars: std::collections::BTreeMap<String, String> =
+            serde_json::from_value(value.clone())?;
+        ctx.env = vars
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+    }
+    let mut out = Vec::new();
+    let code = command::run_parsed(
+        cmd,
+        &argv,
+        parsed,
+        &mut input.as_bytes(),
+        &mut out,
+        &mut std::io::sink(),
+    );
+    record_output(&mut record, code, &out, lines)?;
+    Ok(Some(record))
+}
+
+fn command_args(
+    mut argv: Vec<String>,
+    record: &Value,
+    dir: &Path,
+) -> anyhow::Result<Option<(Vec<String>, String)>> {
+    let args: Vec<String> = serde_json::from_value(record["args"].clone())?;
+    let mut request_file = false;
+    for arg in command::arguments(&args, true) {
+        match arg? {
+            Arg::Json => argv.push("--json".into()),
+            Arg::Word(word) => argv.push(word.into()),
+            Arg::File { flag, path, inline } => {
+                let mut file = path.to_owned();
+                if flag != "--host-file" {
+                    let key = &flag[2..];
+                    let Some(value) = record.get(key) else {
+                        return Ok(None);
+                    };
+                    request_file |= key == "request";
+                    let target = dir.join(format!("{key}.json"));
+                    std::fs::write(&target, serde_json::to_vec(value)?)?;
+                    file = target
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("temporary path is not UTF-8"))?;
+                }
+                if inline {
+                    argv.push(format!("{flag}={file}"));
+                } else {
+                    argv.extend([flag.into(), file]);
+                }
+            }
+        }
+    }
+    if !argv.iter().any(|a| a == "--json") {
+        argv.push("--json".into());
+    }
+    // A fixture with no request flag supplies the request on stdin for parsing.
+    // The input line belongs to the command after parsing, even in that case.
+    let mut request_stdin = String::new();
+    if !request_file && let Some(request) = record.get("request") {
+        argv.extend(["--request".into(), "-".into()]);
+        request_stdin = request.to_string();
+    }
+    Ok(Some((argv, request_stdin)))
+}
+
+fn record_output(record: &mut Value, code: i32, out: &[u8], lines: bool) -> anyhow::Result<()> {
+    record["exit"] = code.into();
+    let mut printed = Vec::new();
+    if code == command::EXIT_USAGE {
+        anyhow::ensure!(out.is_empty(), "exit 2 with standard output");
+    } else {
+        for line in std::str::from_utf8(out)?.lines() {
+            printed.push(
+                serde_json::from_str::<Value>(line)
+                    .map_err(|e| anyhow::anyhow!("invalid JSON line: {e}"))?,
+            );
+        }
+        record["result"] = printed
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("printed no result"))?;
+    }
+    if lines {
+        anyhow::ensure!(
+            printed.iter().all(Value::is_object),
+            "a line is not an object"
+        );
+        record["lines"] = Value::Array(printed);
+    } else {
+        anyhow::ensure!(printed.is_empty(), "unexpected lines before the result");
+    }
+    Ok(())
 }
 
 /// Every contract under `roots`: its schema uses only the allowed words, it has an `ok`
@@ -642,6 +735,33 @@ mod tests {
     fn roots() -> Vec<PathBuf> {
         let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
         vec![common(), PathBuf::from(fixtures)]
+    }
+
+    #[test]
+    fn command_args_add_json_only_when_absent() {
+        let dir = OwnedDir::new("kit-args").unwrap();
+        for args in [json!(["--json"]), json!([])] {
+            let record = json!({"args":args,"request":{"n":1}});
+            let (argv, stdin) = command_args(vec!["ask".into()], &record, dir.path())
+                .unwrap()
+                .unwrap();
+            assert_eq!(argv, ["ask", "--json", "--request", "-"]);
+            assert_eq!(stdin, r#"{"n":1}"#);
+        }
+    }
+
+    #[test]
+    fn only_the_last_line_is_the_result_and_usage_has_none() {
+        let mut record = json!({});
+        record_output(&mut record, 0, b"{\"n\":1}\n{\"n\":2}\n{}\n", true).unwrap();
+        assert_eq!(
+            record,
+            json!({"lines":[{"n":1},{"n":2}],"result":{},"exit":0})
+        );
+        let mut usage = json!({});
+        record_output(&mut usage, 2, b"", false).unwrap();
+        assert_eq!(usage, json!({"exit":2}));
+        assert!(record_output(&mut usage, 2, b"{}\n", false).is_err());
     }
 
     struct Idle;
