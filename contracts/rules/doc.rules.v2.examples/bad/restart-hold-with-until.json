@@ -1,0 +1,16 @@
+{
+  "dispatch_hold": {
+    "next": 8,
+    "holds": [
+      {
+        "id": 6,
+        "host": "build-1",
+        "reason": "kernel update",
+        "by": "deploy",
+        "at": "20261218T150000Z",
+        "restart": true,
+        "until": "20261218T180000Z"
+      }
+    ]
+  }
+}

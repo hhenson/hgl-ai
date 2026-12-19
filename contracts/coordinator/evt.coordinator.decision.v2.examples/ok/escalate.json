@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "route-6e2d1b0f6e2d1b0f6e2d1b0f6e2d1b0f6e2d1b0f6e2d1b0f6e2d1b0f6e2d1b0f",
+    "kind": "evt.coordinator.decision",
+    "v": 2,
+    "time": "20261218T170000Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2385
+    }
+  },
+  "body": {
+    "trigger": 88001,
+    "candidates": [],
+    "state": "applied",
+    "to": null,
+    "rule": "ready-at-capacity",
+    "action": "escalate",
+    "reason": "controller handles this note"
+  }
+}

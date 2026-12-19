@@ -1,0 +1,44 @@
+{
+  "env": {
+    "id": "run-20261219-153000-0d0e0f-p3",
+    "kind": "evt.tester.progress",
+    "v": 1,
+    "time": "20261219T150000Z",
+    "sender": "tester",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    }
+  },
+  "body": {
+    "work": {
+      "kind": "build",
+      "id": "20261219-153000-0d0e0f"
+    },
+    "task": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    },
+    "fields": [
+      {
+        "name": "passed",
+        "value": 412,
+        "unit": "tests"
+      },
+      {
+        "name": "failed",
+        "value": 1,
+        "unit": "tests"
+      },
+      {
+        "name": "left",
+        "value": 88,
+        "unit": "tests"
+      },
+      {
+        "name": "suite",
+        "value": "kit"
+      }
+    ]
+  }
+}

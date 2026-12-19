@@ -1,0 +1,30 @@
+{
+  "parts": {
+    "kind": "worker",
+    "role": "impl",
+    "repo": "hgl-ai",
+    "issue": 2448
+  },
+  "role": "implementor",
+  "runtime": "claude",
+  "family": "claude",
+  "model": "claude-sonnet-5-5",
+  "host": "host-a",
+  "state": "bound",
+  "task": {
+    "repo": "hgl-ai",
+    "issue": 2448
+  },
+  "binding": {
+    "number": 3,
+    "host": "host-a",
+    "account": "claude-a",
+    "model": "claude-sonnet-5-5",
+    "level": "replay",
+    "reason": "another model of the same runtime"
+  },
+  "folded": {
+    "place": 120801,
+    "id": "bridge-seat-impl-hgl-ai-2448-2"
+  }
+}

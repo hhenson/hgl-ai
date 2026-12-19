@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "evt.lander.status: where one land ask stands. v2's land check Report (crates/gh/src/land/check.rs), which v2 prints as the JSON output of `land check` and never publishes (kind gate has no publisher). Added: request and units.",
+  "description": "evt.lander.status: where one land ask stands. v2's land check Report (crates/gh/src/land/check.rs), which v2 prints as the JSON output of `land check` and never publishes (kind gate has no publisher). Added: request and units. Added (#2445, #2449; hgl-ai#2448): `queue`, the ask's place in the queue, and `review`, where a review is missing the head at which the chain of turns breaks or the families that wrote.",
   "properties": {
     "repo": {
       "type": "string",
@@ -132,6 +132,71 @@
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,160}$",
       "description": "Added (the ask's correlation; workflow 5 publishes a status for each req.lander.land and each req.lander.override merge): the id of the request whose standing this is."
+    },
+    "queue": {
+      "type": "object",
+      "description": "Added (lander card; #2449): the ask's place in the lander's queue for its repository.",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Its place: 1 is next."
+        },
+        "of": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many asks the queue holds."
+        }
+      },
+      "required": [
+        "place",
+        "of"
+      ]
+    },
+    "review": {
+      "type": "object",
+      "description": "Added (lander card; #2445): where the review is missing, why: the head at which the chain of turns breaks, or the families that wrote.",
+      "properties": {
+        "breaks_at": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "The head at which the chain of turns from `main` to the reviewed head breaks: a link is missing, so who wrote the change is not known (evt.bridge.turn)."
+        },
+        "wrote": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,22}$"
+          },
+          "description": "The families that wrote the change, where a receipt is of one of them: the coordinator binds a reviewer of another."
+        }
+      },
+      "oneOf": [
+        {
+          "description": "The chain breaks.",
+          "required": [
+            "breaks_at"
+          ],
+          "properties": {
+            "wrote": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        },
+        {
+          "description": "A receipt is of a family that wrote.",
+          "required": [
+            "wrote"
+          ],
+          "properties": {
+            "breaks_at": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        }
+      ]
     }
   },
   "required": [

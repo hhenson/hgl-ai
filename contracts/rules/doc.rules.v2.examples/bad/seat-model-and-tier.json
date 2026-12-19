@@ -1,0 +1,11 @@
+{
+  "seat": [
+    {
+      "name": "impl-1",
+      "role": "implementor",
+      "runtime": "claude",
+      "model": "model-a",
+      "tier": "frontier"
+    }
+  ]
+}

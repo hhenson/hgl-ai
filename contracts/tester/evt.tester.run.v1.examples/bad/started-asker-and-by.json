@@ -1,0 +1,29 @@
+{
+  "env": {
+    "id": "run-20261219-160000-0a0b0c-s",
+    "kind": "evt.tester.run",
+    "v": 1,
+    "time": "20261219T150000Z",
+    "sender": "tester",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2480,
+      "head": "478ce0807bfbc374b9cf8c0e2bf44376be449701"
+    }
+  },
+  "body": {
+    "run": "20261219-160000-0a0b0c",
+    "event": "started",
+    "kind": "release",
+    "build": "20261219-155000-0c0d0e",
+    "task": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    },
+    "by": "lander",
+    "asker": {
+      "kind": "control",
+      "name": "controller"
+    }
+  }
+}
