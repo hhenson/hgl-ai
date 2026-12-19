@@ -16,7 +16,7 @@
     },
     "keep_going": {"type": "boolean"},
     "worktree_trigger": {
-      "description": "v2 `Trigger`, under v2's wire name `worktree_trigger` (a name from before v2's version 5, when only a worktree build named one): which steps run by their `on`. `full` where absent. A custom request may name any, to select among its named lines by their `on`: a custom run gives no verdict, so `nightly` there (on a gate build, say) runs a night-only line and is no night's run, which is `kind` `release` with `purpose` `nightly`.",
+      "description": "v2 `Trigger`, under v2's wire name `worktree_trigger` (a name from before v2's version 5, when only a worktree build named one): which steps run by their `on`. `full` where absent. A custom request may name any. Each but `manual` selects among its named lines by their `on`: a custom run gives no verdict, so `nightly` there (on a gate build, say) runs a night-only line and is no night's run, which is `kind` `release` with `purpose` `nightly`. `manual` bypasses `on`, as v2's `plan_by` does: the named lines run whatever their `on`.",
       "oneOf": [
         {"enum": ["full", "release_tag", "workflow_dispatch", "nightly", "manual"]},
         {

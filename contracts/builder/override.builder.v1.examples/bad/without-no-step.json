@@ -3,10 +3,16 @@
     "id": "01JFH000000000000000000041",
     "kind": "req.builder.override",
     "v": 1,
-    "time": "20261218T164107Z",
+    "time": "20261218T160900Z",
     "sender": "operator",
-    "until": "20261218T164607Z",
+    "until": "20261218T161400Z",
     "reply": "_INBOX.operator.41"
   },
-  "body": {"way": "without", "item": {"id": "20261218-171920-5d1a08"}, "reason": "no step named"}
+  "body": {
+    "way": "without",
+    "item": {
+      "id": "20261218-161000-2b3c4d"
+    },
+    "reason": "no step named"
+  }
 }

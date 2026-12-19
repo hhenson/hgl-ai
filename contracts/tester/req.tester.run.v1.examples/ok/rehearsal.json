@@ -16,7 +16,7 @@
         {
           "unit": "builder",
           "version": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
-          "builds": [{"platform": "linux", "arch": "x86_64", "build": "20261218-171920-5d1a08"}]
+          "builds": [{"platform": "linux", "arch": "x86_64", "build": "20261218-160500-4c5d6e"}]
         },
         {
           "unit": "deploy",

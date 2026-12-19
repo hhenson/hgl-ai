@@ -140,7 +140,7 @@
       "pattern": "^[a-z][a-z0-9-]{0,31}$"
     },
     "worktree_trigger": {
-      "description": "Added: the run's scope, v2 `Trigger` as `req.tester.run` names it; `full` where absent. A release record's is `evt.tester.verdict`'s: `nightly` (the night-only lines) only with `purpose` `nightly`, else `full` or absent; a rehearsal's is `full` or absent. A custom run carries the trigger that its request named, any of v2's, which selects among its named lines by their `on`: `nightly` on a gate build runs a night-only line on that build and is no night's run.",
+      "description": "Added: the run's scope, v2 `Trigger` as `req.tester.run` names it; `full` where absent. A release record's is `evt.tester.verdict`'s: `nightly` (the night-only lines) only with `purpose` `nightly`, else `full` or absent; a rehearsal's is `full` or absent. A custom run carries the trigger that its request named, any of v2's. Each but `manual` selects among its named lines by their `on`: `nightly` on a gate build runs a night-only line on that build and is no night's run. `manual` bypasses `on`, as v2's `plan_by` does: the named lines run whatever their `on`.",
       "oneOf": [
         {"enum": ["full", "release_tag", "workflow_dispatch", "nightly", "manual"]},
         {
