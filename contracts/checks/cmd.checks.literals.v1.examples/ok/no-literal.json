@@ -1,0 +1,16 @@
+{
+  "args": [
+    "literals"
+  ],
+  "request": {
+    "tree": {
+      "units/tree/src/lib.rs": "pub fn id() -> u32 { 1 }\n",
+      "contracts/tree/hub.toml": "unit = \"tree\"\n"
+    }
+  },
+  "exit": 0,
+  "result": {
+    "rules": [],
+    "files": []
+  }
+}

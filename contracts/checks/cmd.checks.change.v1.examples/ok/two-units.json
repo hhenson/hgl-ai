@@ -1,0 +1,28 @@
+{
+  "args": [
+    "change"
+  ],
+  "request": {
+    "tree": {
+      "units/tree/src/lib.rs": "b",
+      "units/cap/src/lib.rs": "b"
+    },
+    "base": {
+      "units/tree/src/lib.rs": "a",
+      "units/cap/src/lib.rs": "a"
+    }
+  },
+  "exit": 3,
+  "result": {
+    "rules": [
+      "one-area"
+    ],
+    "files": [
+      "units/tree/src/lib.rs"
+    ],
+    "areas": [
+      "units/cap",
+      "units/tree"
+    ]
+  }
+}

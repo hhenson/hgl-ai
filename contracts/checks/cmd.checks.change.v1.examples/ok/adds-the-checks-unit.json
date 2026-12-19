@@ -1,0 +1,26 @@
+{
+  "args": [
+    "change"
+  ],
+  "request": {
+    "tree": {
+      "README.md": "b",
+      "units/checks/Cargo.toml": "[package]",
+      "contracts/checks/hub.toml": "unit = 'checks'",
+      "ci/v3-gate.sh": "b"
+    },
+    "base": {
+      "README.md": "a"
+    }
+  },
+  "exit": 0,
+  "result": {
+    "rules": [],
+    "files": [],
+    "areas": [
+      "contracts",
+      "other",
+      "units/checks"
+    ]
+  }
+}

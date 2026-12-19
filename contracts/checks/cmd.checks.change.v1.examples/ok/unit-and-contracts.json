@@ -1,0 +1,28 @@
+{
+  "args": [
+    "change"
+  ],
+  "request": {
+    "tree": {
+      "units/tree/src/lib.rs": "b",
+      "contracts/tree/hub.toml": "b"
+    },
+    "base": {
+      "units/tree/src/lib.rs": "a",
+      "contracts/tree/hub.toml": "a"
+    }
+  },
+  "exit": 3,
+  "result": {
+    "rules": [
+      "one-area"
+    ],
+    "files": [
+      "units/tree/src/lib.rs"
+    ],
+    "areas": [
+      "contracts",
+      "units/tree"
+    ]
+  }
+}

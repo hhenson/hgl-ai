@@ -1,0 +1,19 @@
+{
+  "args": [
+    "literals"
+  ],
+  "request": {
+    "tree": {
+      "units/tree/README.md": "See https://github.com/acme-owner/widgets for it.\n"
+    }
+  },
+  "exit": 3,
+  "result": {
+    "rules": [
+      "deployment-literal"
+    ],
+    "files": [
+      "units/tree/README.md"
+    ]
+  }
+}

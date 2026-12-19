@@ -1,0 +1,9 @@
+{
+  "args": [
+    "literals",
+    "--no-such-option"
+  ],
+  "request": {
+    "tree": {}
+  }
+}

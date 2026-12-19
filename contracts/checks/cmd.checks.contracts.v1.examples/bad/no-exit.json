@@ -1,0 +1,9 @@
+{
+  "args": [
+    "contracts",
+    "--no-such-option"
+  ],
+  "request": {
+    "tree": {}
+  }
+}
