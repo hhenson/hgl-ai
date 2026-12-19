@@ -820,16 +820,21 @@ pub async fn progress_delivery(
 }
 
 fn accepts_progress(current: &Summary, next: &Summary) -> bool {
-    !cancelling(current)
-        && !current.status.is_final()
-        && !finishing(current)
-        && next.attempt >= current.attempt
-        && !(current.attempt.is_some()
-            && current.attempt == next.attempt
-            && current.status == BuildStatus::Running
-            && current.ended_at.is_some()
-            && next.status == BuildStatus::Running
-            && next.ended_at.is_none())
+    if cancelling(current) || current.status.is_final() || finishing(current) {
+        return false;
+    }
+    if current.attempt.is_some()
+        && current.attempt == next.attempt
+        && next.status == BuildStatus::Running
+    {
+        return match current.status {
+            // Only a fresh claim can take a requeued attempt back to Running.
+            BuildStatus::Queued => false,
+            BuildStatus::Running => current.ended_at.is_none() || next.ended_at.is_some(),
+            _ => true,
+        };
+    }
+    next.attempt >= current.attempt
 }
 
 /// A progress or requeue write must never erase the stop request before
@@ -2225,6 +2230,12 @@ mod tests {
         assert!(accepts_progress(&first, &stopped));
         assert!(!accepts_progress(&stopped, &first));
         assert!(accepts_progress(&stopped, &second));
+        let mut queued = first.clone();
+        queued.status = BuildStatus::Queued;
+        assert!(accepts_progress(&first, &queued));
+        assert!(!accepts_progress(&queued, &first));
+        assert!(!accepts_progress(&queued, &stopped));
+        assert!(accepts_progress(&queued, &second));
         for stale in [old, first, stopped] {
             assert!(!accepts_progress(&second, &stale));
         }

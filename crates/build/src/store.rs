@@ -1,6 +1,6 @@
 //! Local result files and execution cancellation extend the hub client.
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::build::{BuildJob, BuildStatus, Summary};
+use hgl_ai_proto::build::{BuildJob, BuildStatus, StepStatus, Summary};
 use std::path::Path;
 
 pub use hgl_ai_build_client::store::*;
@@ -124,11 +124,19 @@ pub(crate) fn recover_progress(dir: &Path, run: &Summary, seq: u64) -> Option<Su
         return None;
     }
     let saved = saved_progress(dir, &job, &run.host, seq)?;
+    // Starting and finishing a step can have the same wall_ms and row count.
+    let completed = |s: &Summary| {
+        s.steps
+            .iter()
+            .filter(|step| step.status != StepStatus::Running)
+            .count()
+    };
     (saved.attempt.is_some()
         && (saved.attempt > run.attempt
             || (saved.attempt == run.attempt
                 && saved.wall_ms >= run.wall_ms
                 && saved.steps.len() >= run.steps.len()
+                && completed(&saved) >= completed(run)
                 && (run.ended_at.is_none() || saved.ended_at.is_some()))))
     .then_some(saved)
 }
@@ -164,6 +172,38 @@ pub fn read_status(log_dir: &Path) -> Option<Summary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_preserves_a_step_completed_in_the_same_millisecond() {
+        use crate::admit::tests::{job, summary};
+        use hgl_ai_proto::build::StepSummary;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        std::fs::write(
+            dir.join("request.json"),
+            serde_json::to_vec(&job("a")).unwrap(),
+        )
+        .unwrap();
+        let mut running = summary(
+            "a",
+            "lab1",
+            BuildStatus::Running,
+            chrono::DateTime::UNIX_EPOCH,
+        );
+        running.ended_at = None;
+        running.attempt = Some(1);
+        running
+            .steps
+            .push(StepSummary::new("check", StepStatus::Running));
+        let mut completed = running.clone();
+        completed.steps[0].status = StepStatus::Pass;
+        write_builder_progress(dir, &running, 7).unwrap();
+        assert!(recover_progress(dir, &completed, 7).is_none());
+        write_builder_progress(dir, &completed, 7).unwrap();
+        assert_eq!(recover_progress(dir, &running, 7), Some(completed));
+    }
+
     #[test]
     fn saved_result_after_handoff_belongs_to_the_redelivered_generation() {
         let dir = tempfile::tempdir().unwrap();

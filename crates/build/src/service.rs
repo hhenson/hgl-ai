@@ -1674,6 +1674,18 @@ async fn run_job(
                     meta.reoffered_from = Some(from.clone());
                     s0.reoffered_from.clone_from(&meta.reoffered_from);
                 }
+                let stop_progress = |mut fresh: Summary| {
+                    let Some(saved) = store::saved_progress(&log_dir, job, &lane.label, seq) else {
+                        return fresh;
+                    };
+                    if saved.attempt >= previous.attempt {
+                        return saved;
+                    }
+                    // A claim can land just before a restart. Rebuild it
+                    // from our checkpoint, never from hub verdict inputs.
+                    driver::next_attempt(&mut fresh, &saved, &utc_now_stamp());
+                    fresh
+                };
                 if let Some(reason) = store::recorded_refusal(previous) {
                     if orphan::is_orphan_stop(previous) {
                         // Startup may have marked an unsealed run orphaned
@@ -1683,10 +1695,7 @@ async fn run_job(
                             Ok(None) => {}
                             Err(_) => return JobOutcome::Retry,
                         }
-                        if let Some(saved) = store::saved_progress(&log_dir, job, &lane.label, seq)
-                        {
-                            s0 = driver::cancelled(saved, reason);
-                        }
+                        s0 = driver::cancelled(stop_progress(s0), reason);
                     }
                     // Construct the refusal from the validated job. Never publish a
                     // verdict or receipt derived from an untrusted hub run summary.
@@ -1701,9 +1710,7 @@ async fn run_job(
                     // The request survived a shutdown or a lost claim response.
                     let own = match store::saved_candidate(bus, &lane.label, job, seq).await {
                         Ok(Some(saved)) => saved,
-                        Ok(None) => {
-                            store::saved_progress(&log_dir, job, &lane.label, seq).unwrap_or(s0)
-                        }
+                        Ok(None) => stop_progress(s0),
                         Err(_) => return JobOutcome::Retry,
                     };
                     return JobOutcome::Publish(Box::new(driver::cancelled(own, reason)));
@@ -1825,12 +1832,17 @@ async fn run_job(
     ));
     let (result, requested) =
         Box::pin(store::cancellable(bus, &job.id, &execution, renew, work)).await;
+    // Admission can return before checkout replaces the last attempt's
+    // checkpoint. A retry inside execute_job can also advance beyond s0.
+    let claim_progress = || {
+        store::saved_progress(&log_dir, job, &lane.label, seq)
+            .filter(|saved| saved.attempt >= s0.attempt)
+            .unwrap_or_else(|| s0.clone())
+    };
     if let Some(reason) = requested {
         // Concurrent shutdown may have returned an unfinished iteration
         // for requeue. The accepted stop still owns its completed steps.
-        let own = result
-            .or_else(|| store::saved_progress(&log_dir, job, &lane.label, seq))
-            .unwrap_or(s0);
+        let own = result.unwrap_or_else(claim_progress);
         return JobOutcome::Publish(Box::new(driver::cancelled(own, &reason)));
     }
     match result {
@@ -1849,12 +1861,11 @@ async fn run_job(
                     .then_some("waiting for readmission")
             }) {
                 let mut queued = crate::request::queued(job, &lane.record());
-                if let Some(saved) = store::saved_progress(&log_dir, job, &lane.label, seq) {
-                    queued.attempt = saved.attempt;
-                    queued.previous_attempts = saved.previous_attempts;
-                    queued.steps = saved.steps;
-                    queued.tree = saved.tree;
-                }
+                let own = claim_progress();
+                queued.attempt = own.attempt;
+                queued.previous_attempts = own.previous_attempts;
+                queued.steps = own.steps;
+                queued.tree = own.tree;
                 queued.reoffered_from = reoffered_from;
                 queued.recipe_rev = s0.recipe_rev;
                 queued.reason = Some(reason.to_owned());
@@ -2429,11 +2440,16 @@ async fn execute_job(
             return stopped_at_deadline(lane, Some(driven.summary));
         }
         if cancel.is_cancelled() && unfinished {
-            // Not the partial aggregate (a failed step before it under --keep-going): the
-            // job runs again, so what waiters see is that it is queued.
-            let mut s = driven.summary;
+            // The scheduler can drain stopped steps without another progress
+            // callback. Save the end of execution before resetting the queue
+            // clock. Waiters see Queued even if an earlier step failed.
+            let now = utc_now_stamp();
+            let mut s = driver::interrupted(driven.summary, now.clone());
+            if let Err(e) = store::write_builder_progress(&log_dir, &s, seq) {
+                tracing::warn!("saving interrupted attempt for {}: {e}", job.id);
+            }
             s.status = BuildStatus::Queued;
-            s.started_at = utc_now_stamp();
+            s.started_at = now;
             s.queued_ms = None;
             s.ended_at = None;
             s.reason = Some(store::SHUTDOWN_REQUEUE.into());

@@ -1,9 +1,167 @@
 use super::*;
-use hgl_ai_proto::build::Summary;
+use hgl_ai_proto::build::{StepStatus, StepSummary, Summary};
+
+fn save_requeued(r: &Rig, job: &BuildJob, first: &Summary, seq: u64) {
+    let dir = r.lane.logs.join(&job.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(job).unwrap()).unwrap();
+    std::fs::write(dir.join("requeued"), []).unwrap();
+    let mut local = serde_json::to_value(first).unwrap();
+    local["delivery"] = seq.into();
+    std::fs::write(dir.join("status.json"), local.to_string()).unwrap();
+}
+
+async fn interrupted_failure(r: &Rig, job: &BuildJob) -> hgl_ai_bus::Delivery {
+    r.send(job).await;
+    let delivery = take_as_former(r, &job.id).await;
+    let mut first = hgl_ai_build::request::queued(job, &r.lane.record());
+    first.status = BuildStatus::Running;
+    first.attempt = Some(1);
+    first
+        .steps
+        .push(StepSummary::new("earlier", StepStatus::Fail));
+    save_requeued(r, job, &first, delivery.seq);
+    delivery
+}
+
+fn assert_new_attempt(result: &Summary) {
+    assert_eq!(result.attempt, Some(2));
+    assert!(result.steps.is_empty());
+    assert_eq!(
+        result.previous_attempts[0].steps[0].status,
+        StepStatus::Fail
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_redelivered_follower_keeps_prior_failures_out_of_its_result() {
+    redelivered_follower(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requeuing_a_redelivered_follower_keeps_the_new_claim() {
+    redelivered_follower(false).await;
+}
+
+async fn redelivered_follower(cancel: bool) {
+    let Some(mut r) = Rig::start_with(Opts {
+        dedupe: true,
+        concurrency: Some(1),
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    r.halt().await;
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let leader = step_job(&r, "20261219-090002-cccccc", "long");
+    r.send(&leader).await;
+    let earlier = take_as_former(&r, &leader.id).await;
+    let follower = step_job(&r, "20261219-090003-dddddd", "long");
+    let delivery = interrupted_failure(&r, &follower).await;
+
+    let mut builder = r
+        .watch_current(
+            hgl_ai_proto::KV_HOSTS,
+            &hgl_ai_proto::build::builder_key("lab1"),
+        )
+        .await;
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    builder
+        .builder("the lane's tools are probed", |b| {
+            b.toolchains.contains_key("git").then_some(())
+        })
+        .await;
+    earlier.nak(Duration::ZERO).await.unwrap();
+    delivery.nak(Duration::ZERO).await.unwrap();
+    r.started("go", &leader).await;
+    // Admission has published the new claim but checkout has not yet replaced status.json.
+    r.watch_run(&follower.id)
+        .await
+        .run("the repeat attaches", |s| {
+            (s.reason.as_ref() == Some(&format!("attached to build {} on lab1", leader.id)))
+                .then_some(())
+        })
+        .await;
+    if cancel {
+        store::cancel(&r.bus, &follower.id, Some("cancelled by w1"), |_| true)
+            .await
+            .unwrap();
+        let result = r.receipt(&follower.id).await;
+        r.release("go");
+        assert_eq!(r.receipt(&leader.id).await.status, BuildStatus::Pass);
+        r.halt().await;
+        assert_eq!(result.status, BuildStatus::Stopped);
+        assert_new_attempt(&result);
+    } else {
+        r.halt().await;
+        let queued = store::run_get(&r.bus, &follower.id).await.unwrap().unwrap();
+        assert_eq!(queued.status, BuildStatus::Queued);
+        assert_eq!(queued.reason.as_deref(), Some("waiting for readmission"));
+        assert_new_attempt(&queued);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_checkpoints_the_drained_attempt_before_requeue() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let job = step_job(&r, "20261219-090004-eeeeee", "long");
+    r.send(&job).await;
+    r.started("go", &job).await;
+    r.halt().await;
+    let queued = store::run_get(&r.bus, &job.id).await.unwrap().unwrap();
+    assert_eq!(queued.status, BuildStatus::Queued);
+    let local = store::read_status(&r.lane.logs.join(&job.id)).unwrap();
+    assert_eq!(local.status, BuildStatus::Running);
+    assert!(local.ended_at.is_some());
+    assert_eq!(local.steps[0].status, StepStatus::Stopped);
+    assert_eq!(
+        hgl_ai_build_client::summary::bounded(&local).steps,
+        queued.steps
+    );
+    assert_eq!(local.wall_ms, queued.wall_ms);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancellation_after_a_lost_claim_reply_keeps_the_new_attempt() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    let job = step_job(&r, "20261219-090005-ffffff", "long");
+    let delivery = interrupted_failure(&r, &job).await;
+    let mut claim = hgl_ai_build::request::queued(&job, &r.lane.record());
+    claim.status = BuildStatus::Running;
+    claim.attempt = Some(2);
+    store::claim_running(&r.bus, &claim, 0, delivery.seq)
+        .await
+        .unwrap();
+    store::cancel(&r.bus, &job.id, Some("cancelled by w1"), |_| true)
+        .await
+        .unwrap();
+    delivery.nak(Duration::ZERO).await.unwrap();
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    let result = r.receipt(&job.id).await;
+    r.halt().await;
+    assert_eq!(result.status, BuildStatus::Stopped);
+    assert_new_attempt(&result);
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn redelivery_recovers_local_steps_and_fences_a_delayed_progress_put() {
-    use hgl_ai_proto::build::{StepStatus, StepSummary, run_key};
+    use hgl_ai_proto::build::run_key;
     let Some(mut r) = Rig::start().await else {
         return;
     };
@@ -25,16 +183,10 @@ async fn redelivery_recovers_local_steps_and_fences_a_delayed_progress_put() {
     );
 
     // Only the local write landed when the old builder handed back the job.
-    let dir = r.lane.logs.join(&job.id);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
-    std::fs::write(dir.join("requeued"), []).unwrap();
     first
         .steps
         .push(StepSummary::new("earlier", StepStatus::Stopped));
-    let mut local = serde_json::to_value(&first).unwrap();
-    local["delivery"] = seq.into();
-    std::fs::write(dir.join("status.json"), local.to_string()).unwrap();
+    save_requeued(&r, &job, &first, seq);
     delivery.nak(Duration::ZERO).await.unwrap();
 
     // Race the previous writer against a new claim on the same delivery.
