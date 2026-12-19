@@ -1,0 +1,439 @@
+//! The hub on NATS, in the integration tier: a real `nats-server` with the layout applied
+//! (hgl-ai#2384). The hub suite that the hub in memory passes in the unit tier; a publish
+//! that the layout does not grant, refused on the tree's own `contracts/*/hub.toml`; and
+//! the sample unit of hgl-ai#2383 under its own identity. Every wait is on the hub's
+//! events or the scripted clock; real time bounds only a hang.
+
+#![cfg(feature = "integration")]
+
+#[path = "sample_unit/sample.rs"]
+mod sample;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use hgl_ai_kit::hub::cred::Credential;
+use hgl_ai_kit::hub::nats::{MAX_MESSAGE_BYTES, NatsHub, reply_subject};
+use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
+use hgl_ai_kit::testing::hub_process::OwnedDir;
+use hgl_ai_kit::testing::hub_suite::{self, Fixture};
+use hgl_ai_kit::testing::layout::{LaidOut, Layout};
+use hgl_ai_kit::{Clock, Reply, ScriptedClock, State};
+use serde_json::json;
+
+const COMMON: &str = "operator = \"operator\"\n\
+    [[stream]]\nname = \"EVT\"\nsubjects = [\"evt.>\"]\n\
+    [[stream]]\nname = \"NOTE\"\nsubjects = [\"note.>\"]\n\
+    [[request]]\nname = \"req.*.health\"\nsenders = [\"operator\"]\n";
+
+/// A layout of `common/hub.toml` and one unit for each text.
+fn layout(units: &[String]) -> Layout {
+    let mut files = vec![("common/hub.toml".to_owned(), COMMON.to_owned())];
+    files.extend(
+        units
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (format!("unit{i}"), t.clone())),
+    );
+    Layout::from_files(&files).expect("a layout")
+}
+
+fn unit(name: &str, more: &str) -> String {
+    format!("unit = \"{name}\"\nidentity = \"{name}\"\n{more}")
+}
+
+/// The suite's hub: its identities, with the rows that [`Fixture`] names.
+struct Nats {
+    hub: LaidOut,
+    clock: ScriptedClock,
+}
+
+impl Nats {
+    async fn start() -> Self {
+        let mut units: Vec<String> = [
+            "stamp",
+            "once",
+            "order",
+            "again",
+            "durable",
+            "seat-host",
+            "asker",
+            "asker2",
+            "fetch",
+            "docs",
+            "watch",
+            "rights",
+            "stranger",
+        ]
+        .iter()
+        .map(|u| unit(u, ""))
+        .collect();
+        let grant = |s: &str| {
+            format!(
+                "[[access]]\naccess = \"w\"\ntarget = {{ kind = \"subjects\", subject = \"{s}\" }}\n"
+            )
+        };
+        units.push(unit("noter", &grant("note.>")));
+        units.push(unit(
+            "per-host",
+            &format!("per_host = true\n{}", grant("evt.roles.>")),
+        ));
+        let ask = |name: &str, sender: &str| {
+            format!("[[request]]\nname = \"{name}\"\nsenders = [\"{sender}\"]\n")
+        };
+        units.push(unit("answerer", &ask("req.answerer.add", "asker")));
+        units.push(unit("late", &ask("req.late.x", "asker2")));
+        let mut ids: Vec<&str> = vec![
+            "stamp",
+            "once",
+            "order",
+            "again",
+            "durable",
+            "seat-host",
+            "asker",
+            "asker2",
+            "fetch",
+            "docs",
+            "watch",
+            "rights",
+            "stranger",
+            "noter",
+            "answerer",
+            "late",
+        ];
+        ids.push("per-host.host-a");
+        let hub = LaidOut::start(&layout(&units), &ids).await;
+        Self {
+            hub,
+            clock: ScriptedClock::at_epoch(),
+        }
+    }
+}
+
+#[async_trait]
+impl Fixture for Nats {
+    async fn connect(&self, identity: &str) -> Arc<dyn Hub> {
+        let clock: Arc<dyn Clock> = Arc::new(self.clock.clone());
+        Arc::new(self.hub.connect(identity, clock).await.expect("connects"))
+    }
+
+    fn clock(&self) -> &ScriptedClock {
+        &self.clock
+    }
+}
+
+/// The suite that the hub in memory passes, on NATS.
+#[tokio::test]
+async fn the_hub_suite() {
+    hub_suite::run(&Nats::start().await).await;
+}
+
+/// What the hub in memory's own tests hold of it, on NATS: a delivery dropped unsettled
+/// comes again; an ask again after the reply finds the reply; a settled delivery is
+/// settled for its consumer only.
+#[tokio::test]
+async fn deliveries_and_replies_as_the_hub_in_memory_has_them() {
+    let f = Nats::start().await;
+    let hub = f.connect("again").await;
+    let p = hub
+        .publish(Draft::new("evt.again.y", json!(1)))
+        .await
+        .unwrap();
+    let mut d = hub.consume("drop", &["evt.again.y".into()]).await.unwrap();
+    drop(d.next().await.unwrap().unwrap());
+    let again = d.next().await.unwrap().unwrap();
+    assert_eq!((again.place(), again.delivered), (&p.place, 2));
+    assert!(!hub.settled("again", "drop", &p.place).await.unwrap());
+    again.ack().await.unwrap();
+    assert!(hub.settled("again", "drop", &p.place).await.unwrap());
+    assert!(!hub.settled("again", "other", &p.place).await.unwrap());
+    assert!(!hub.settled("stamp", "drop", &p.place).await.unwrap());
+
+    let asker = f.connect("asker").await;
+    let unit = f.connect("answerer").await;
+    let until = f.clock().now() + chrono::Duration::seconds(30);
+    let ask = || Draft::new("req.answerer.add", json!({ "a": 1 })).id("r-1");
+    let mut taken = unit.requests("answerer").await.unwrap();
+    let serve = async {
+        let got = taken.next().await.unwrap().unwrap();
+        let m = got.message.as_ref().unwrap().clone();
+        let reply = m.env.reply.clone().unwrap();
+        assert!(reply.len() <= 256 && reply.starts_with("_reply.answerer."));
+        // Not on another reply subject: the hub holds the unit to its own.
+        let mut elsewhere = m.clone();
+        elsewhere.env.reply = Some(reply.replace("_reply.answerer.", "_reply.late."));
+        let body = json!({ "id": "r-1", "state": "done" });
+        assert!(unit.answer(&elsewhere, body.clone()).await.is_err());
+        // Nor on the reply subject of another request to it (r18 P2-3).
+        let key = f.hub.credential("asker").public_key();
+        let mut swapped = m.clone();
+        swapped.env.reply = Some(reply_subject("answerer", &key, "req.answerer.add", "r-2"));
+        let refused = unit.answer(&swapped, body.clone()).await;
+        assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
+        unit.answer(&m, body).await.unwrap();
+        got.ack().await.unwrap();
+    };
+    let (first, ()) = tokio::join!(asker.request(ask(), until), serve);
+    assert!(matches!(first, Ok(Answer::Reply(_))));
+    // Answered and taken: asked again under its id, the reply is there.
+    let again = asker.request(ask(), until).await.unwrap();
+    assert!(matches!(again, Answer::Reply(r) if r.body["state"] == "done"));
+    // Asked again under its id with another body, it is not that reply (r18 P1-2).
+    let changed = Draft::new("req.answerer.add", json!({ "a": 2 })).id("r-1");
+    let changed = asker.request(changed, until).await;
+    assert!(matches!(changed, Err(HubError::Invalid(_))), "{changed:?}");
+}
+
+/// The tree's own layout on a real server: each unit publishes and writes its own names,
+/// and the hub refuses what the layout does not grant.
+#[tokio::test]
+async fn a_publish_that_the_layout_does_not_grant_is_refused() {
+    let contracts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts");
+    let layout = Layout::read(&contracts).expect("the tree's layout");
+    let mut ids: Vec<String> = layout
+        .units
+        .iter()
+        .filter_map(|u| match (&u.identity, u.per_host) {
+            (Some(id), true) => Some(format!("{id}.host-a")),
+            (Some(id), false) => Some(id.clone()),
+            (None, _) => None,
+        })
+        .collect();
+    ids.push(layout.operator.clone());
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let hub = LaidOut::start(&layout, &ids).await;
+    let clock = ScriptedClock::at_epoch();
+    let connect = async |id: &str| {
+        let c: Arc<dyn Clock> = Arc::new(clock.clone());
+        hub.connect(id, c).await.unwrap()
+    };
+    let rules = connect("rules").await;
+    rules
+        .publish(Draft::new("evt.rules.changed", json!({})))
+        .await
+        .unwrap();
+    rules.doc_create("doc.rules.k", json!(1)).await.unwrap();
+    fn denied<T>(r: Result<T, HubError>) -> bool {
+        matches!(r, Err(HubError::Denied { .. }))
+    }
+    assert!(denied(
+        rules
+            .publish(Draft::new("evt.lander.landed", json!({})))
+            .await
+    ));
+    assert!(denied(rules.doc_create("doc.lander.k", json!(1)).await));
+    assert!(denied(
+        rules
+            .send_note("w1", Draft::new("note.assign", json!({})))
+            .await
+    ));
+    let until = clock.now();
+    let land = Draft::new("req.lander.land", json!({}));
+    assert!(denied(rules.request(land.clone(), until).await));
+    assert!(denied(rules.requests("lander").await.map(drop)));
+    // Those the rows name may: a note from the tester, a landing asked by the coordinator.
+    let tester = connect("tester").await;
+    let note = Draft::new("note.test", json!({}));
+    tester.send_note("w1", note).await.unwrap();
+    let coordinator = connect("coordinator").await;
+    let asked = coordinator.request(land, until).await.unwrap();
+    assert!(matches!(asked, Answer::NoAnswer { .. }));
+    // The operator asks any unit's health, and the unit alone takes it.
+    let lander = connect("lander").await;
+    let mut taken = lander.requests("lander").await.unwrap();
+    let health = Draft::new("req.lander.health", json!({}));
+    let operator = connect("operator").await;
+    assert!(matches!(
+        operator.request(health, until).await,
+        Ok(Answer::NoAnswer { .. })
+    ));
+    let first = taken.next().await.unwrap().unwrap();
+    assert_eq!(first.subject, "req.lander.land");
+    first.ack().await.unwrap();
+    let second = taken.next().await.unwrap().unwrap();
+    assert_eq!(second.subject, "req.lander.health");
+}
+
+/// The sample unit of hgl-ai#2383 on the hub on NATS, under its own identity: it says
+/// what `feed` publishes, publishes `up`, and answers the operator's `health`.
+#[tokio::test]
+async fn the_sample_unit_runs_under_its_own_identity() {
+    let hub = LaidOut::start(
+        &layout(&[unit("sample", ""), unit("feed", "")]),
+        &["sample", "feed", "operator"],
+    )
+    .await;
+    let clock = ScriptedClock::at_epoch();
+    let as_ = async |id: &str| -> Arc<dyn Hub> {
+        let c: Arc<dyn Clock> = Arc::new(clock.clone());
+        let hub: Arc<dyn Hub> = Arc::new(hub.connect(id, c).await.unwrap());
+        hub
+    };
+    let dir = OwnedDir::new("kit-sample").unwrap();
+    let host_file = dir.path().join("host.toml");
+    std::fs::write(&host_file, "[sample]\ngreeting = \"hello\"\n").unwrap();
+    let said = sample::Sample::default().said.clone();
+    let unit = sample::Sample {
+        said: said.clone(),
+        ..Default::default()
+    };
+    let mut running = sample::start(as_("sample").await, &host_file, unit)
+        .await
+        .unwrap();
+    let feed = as_("feed").await;
+    let p = feed
+        .publish(Draft::new("evt.feed.say", json!({ "text": "hi" })))
+        .await
+        .unwrap();
+    running
+        .wait(|s| s.handled.iter().any(|h| h.0 == p.place))
+        .await;
+    assert_eq!(*said.lock().unwrap(), ["hello hi"]);
+    let operator = as_("operator").await;
+    let until = clock.now() + chrono::Duration::seconds(30);
+    let answer = operator
+        .request(Draft::new("req.sample.health", json!({})), until)
+        .await
+        .unwrap();
+    let Answer::Reply(reply) = answer else {
+        panic!("no reply")
+    };
+    assert_eq!(reply.env.sender, "sample");
+    let (_, body) = Reply::of(&reply.body).unwrap();
+    assert_eq!(body.state, State::Done);
+    let mut up = operator
+        .consume("ups", &["evt.sample.up".into()])
+        .await
+        .unwrap();
+    let up = up.next().await.unwrap().unwrap();
+    assert_eq!(up.message.unwrap().env.sender, "sample");
+    running.stop().await.unwrap();
+}
+
+/// A reader goes on when the hub drops its consumer, as it drops an idle reader's or
+/// loses one on a restart: a watch gives the revision written after it, and a durable,
+/// made again, gives what its new consumer has not acknowledged.
+#[tokio::test]
+async fn a_reader_whose_consumer_the_hub_dropped_reads_on() {
+    let f = Nats::start().await;
+    let drop_consumers = async |stream: &str| {
+        let s = f.hub.admin().get_stream(stream).await.unwrap();
+        let names: Vec<String> = s.consumer_names().map(|n| n.unwrap()).collect().await;
+        assert!(!names.is_empty(), "{stream} has a reader");
+        for n in names {
+            s.delete_consumer(&n).await.unwrap();
+        }
+    };
+    let hub = f.connect("watch").await;
+    let name = "doc.watch.dropped";
+    let r1 = hub.doc_create(name, json!(1)).await.unwrap();
+    let mut w = hub.doc_watch(name).await.unwrap();
+    assert_eq!(w.next().await.unwrap().unwrap().revision, r1);
+    drop_consumers("KV_doc_watch").await;
+    let r2 = hub.doc_update(name, json!(2), r1).await.unwrap();
+    let got = w.next().await.unwrap().unwrap();
+    assert_eq!((got.revision, got.value), (r2, json!(2)));
+
+    let hub = f.connect("again").await;
+    let p1 = hub.publish(Draft::new("evt.again.d1", json!(1))).await;
+    let mut d = hub
+        .consume("dropped", &["evt.again.>".into()])
+        .await
+        .unwrap();
+    let first = d.next().await.unwrap().unwrap();
+    assert_eq!(first.place(), &p1.unwrap().place);
+    first.ack().await.unwrap();
+    drop_consumers("EVT").await;
+    let p2 = hub.publish(Draft::new("evt.again.d2", json!(2))).await;
+    let mut places = Vec::new();
+    for _ in 0..2 {
+        let got = d.next().await.unwrap().unwrap();
+        places.push(got.place().clone());
+        got.ack().await.unwrap();
+    }
+    assert_eq!(places.last(), Some(&p2.unwrap().place));
+
+    // Dropped before its first pull, a watch still gives each revision written after it
+    // began (r18 P2-8).
+    let hub = f.connect("watch").await;
+    let name = "doc.watch.early";
+    let mut w = hub.doc_watch(name).await.unwrap();
+    drop_consumers("KV_doc_watch").await;
+    let r1 = hub.doc_create(name, json!(1)).await.unwrap();
+    let r2 = hub.doc_update(name, json!(2), r1).await.unwrap();
+    assert_eq!(w.next().await.unwrap().unwrap().revision, r1);
+    assert_eq!(w.next().await.unwrap().unwrap().revision, r2);
+}
+
+/// What the hub in memory refuses or keeps open, on NATS: no key is at revision 0, a
+/// consumer of no filter stays open, a consumer's settlement is read only by its own
+/// rights and names; and a request has no age in the stream that keeps it.
+#[tokio::test]
+async fn the_hub_on_nats_refuses_and_keeps_what_the_hub_in_memory_does() {
+    use futures::FutureExt;
+    use hgl_ai_kit::hub::{Place, Revision};
+    let f = Nats::start().await;
+    let hub = f.connect("docs").await;
+    let name = "doc.docs.never";
+    let at_zero = hub.doc_update(name, json!(1), Revision(0)).await;
+    assert_eq!(
+        at_zero,
+        Err(HubError::Conflict {
+            key: name.into(),
+            expected: 0
+        })
+    );
+    assert_eq!(hub.doc_get(name).await.unwrap(), None);
+    assert!(matches!(
+        hub.doc_keys("doc..a").await,
+        Err(HubError::Invalid(_))
+    ));
+    let mut none = hub.consume("none", &[]).await.unwrap();
+    assert!(none.next().now_or_never().is_none(), "stays open");
+
+    let place = Place::new("EVT", 1);
+    let dotted = hub.settled("docs", "a.b", &place).await;
+    assert!(matches!(dotted, Err(HubError::Invalid(_))), "{dotted:?}");
+    let other = hub.settled("late", "x", &Place::new("REQ", 1)).await;
+    assert!(matches!(other, Err(HubError::Denied { .. })), "{other:?}");
+
+    // An envelope that envelope.v1 refuses is not sent (r18 P2-12).
+    let v0 = hub.publish(Draft::new("evt.docs.v0", json!({})).v(0)).await;
+    assert!(matches!(v0, Err(HubError::Invalid(_))), "{v0:?}");
+    // A document holds a whole message and what is kept beside it (r18 P2-11).
+    let held = json!({ "message": "x".repeat(MAX_MESSAGE_BYTES), "why": "stuck" });
+    hub.doc_create("doc.docs.held", held).await.unwrap();
+    // A durable has one delivery out at a time, so its ack floor confirms each (P2-17).
+    let _one = hub.consume("one", &["evt.docs.>".into()]).await.unwrap();
+    let evt = f.hub.admin().get_stream("EVT").await.unwrap();
+    let info = evt.consumer_info("docs~one").await.unwrap();
+    assert_eq!(info.config.max_ack_pending, 1);
+
+    let req = f.hub.admin().get_stream("REQ").await.unwrap();
+    let config = req.cached_info().config.clone();
+    assert_eq!(config.max_age, std::time::Duration::ZERO);
+    assert_eq!(
+        config.retention,
+        async_nats::jetstream::stream::RetentionPolicy::WorkQueue
+    );
+}
+
+/// The sender is the identity that the hub knows the key as: a credential whose `user`
+/// names another identity is refused, and the one it names is the hub's (r18 P1-1).
+#[tokio::test]
+async fn a_credential_is_the_identity_the_hub_knows_its_key_as() {
+    let f = Nats::start().await;
+    let own = f.hub.credential("stamp").render();
+    let mislabeled = Credential::parse(&own.replace("user = \"stamp\"", "user = \"once\""));
+    let clock: Arc<dyn Clock> = Arc::new(f.clock.clone());
+    let refused = NatsHub::connect_with(f.hub.url(), &mislabeled.unwrap(), clock.clone()).await;
+    let err = refused.unwrap_err();
+    assert!(
+        matches!(&err, HubError::Invalid(why) if why.contains("knows this key as stamp")),
+        "{err:?}"
+    );
+    let hub = NatsHub::connect_with(f.hub.url(), f.hub.credential("stamp"), clock).await;
+    assert_eq!(hub.unwrap().identity(), "stamp");
+}
