@@ -482,6 +482,39 @@ pub(super) fn installing_owner(sys: &dyn System, s: Service) -> Option<String> {
 const HOME_FIX: &str =
     r#"as the owner, run `chmod 700 "$HOME"` and check any ACLs granting access"#;
 
+/// A forge credential a Seatbelt seat cannot read (hgl-ai#2471). A seat's profile
+/// (`role-seat.sb`) grants its task, its caches, its hub configuration and the one file
+/// `[github] token_file` (`map_seat_home`); no other, wherever it lies. So each
+/// `[github.profile_tokens]` file and `merge_token_file` is out of a seat's reach. That is
+/// no mistake: a seat holds none, and `hgl-ai build gate` in a seat asks the coordinator,
+/// which reads the forge. This says so, so a gate that works for the controller and not
+/// for a seat is not a puzzle. It names the setting, never the path, and reads the
+/// configuration, not the sandbox's answer.
+fn seat_forge_credentials(cfg: &Config) -> Vec<Check> {
+    let github = &cfg.github;
+    let named = github
+        .profile_tokens
+        .keys()
+        .map(|id| format!("profile {id}"))
+        .chain(
+            github
+                .merge_token_file
+                .iter()
+                .map(|_| "merge token".to_owned()),
+        );
+    named
+        .map(|what| {
+            Check::warn(
+                format!("seat forge credential ({what})"),
+                "configured, and outside what a Seatbelt seat can read: a seat's \
+                 `build gate` asks the coordinator instead",
+                "none for a seat; `hgl-ai gh coord run` answers its gate asks where the \
+                 credential is readable",
+            )
+        })
+        .collect()
+}
+
 pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -> Vec<Check> {
     let mut out = Vec::new();
     let mut gui_users = std::collections::BTreeSet::new();
@@ -629,6 +662,11 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
             fix,
         ));
     }
+    if let Some(cfg) = cfg
+        && !cfg.seats.is_empty()
+    {
+        out.extend(seat_forge_credentials(cfg));
+    }
     for id in gui_users {
         for s in [Service::Bridge, Service::Builder] {
             if sys.env().install.namespaces().any(|ns| {
@@ -654,6 +692,35 @@ mod tests {
     use super::*;
     use crate::sys::fake::{Fake, dscl_user};
     use crate::{Os, Output};
+
+    /// hgl-ai#2471: the profile token files and the merge token file are out of a
+    /// Seatbelt seat's reach and are reported by name, never by path; the one
+    /// `[github] token_file` the seat profile grants is not.
+    #[test]
+    fn a_forge_credential_a_seat_cannot_read_is_reported_by_its_setting() {
+        let mut cfg: Config = toml::from_str("host = \"test\"").unwrap();
+        cfg.github.token_file = Some("/Users/agents/.config/hgl-ai/forge-token".into());
+        cfg.github.merge_token_file = Some("/Users/agents/.config/hgl-forge/merge".into());
+        cfg.github.profile_tokens.insert(
+            "forge".into(),
+            "/Users/agents/.config/hgl-forge/token".into(),
+        );
+        let found = seat_forge_credentials(&cfg);
+        let names: Vec<_> = found.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "seat forge credential (profile forge)",
+                "seat forge credential (merge token)"
+            ]
+        );
+        for c in &found {
+            assert_eq!(c.level, Level::Warn);
+            assert!(!c.detail.contains(".config"), "no path in the report");
+        }
+        let plain: Config = toml::from_str("host = \"test\"").unwrap();
+        assert!(seat_forge_credentials(&plain).is_empty());
+    }
 
     /// hgl-ai#611: the fetch's tool canaries run on the loaded job's PATH; a skipped tool
     /// is a warning naming it, anything else after the verdict a failure.

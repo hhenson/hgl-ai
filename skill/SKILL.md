@@ -102,7 +102,9 @@ hgl-ai gh approve|sendback REPO PR HEAD --body-file F   one forge comment, then 
 hgl-ai build run REPO --platform P --head SHA --base main --issue PR [--detach]
                                         run a recipe build of the head merged onto forge main
                                         (non-verdict; use `build gate` for BUILD-15 verdicts)
-hgl-ai build gate REPO PR               can dispatch on main outside the queue (see Controller step 1)
+hgl-ai build gate REPO PR               can dispatch on main outside the queue (see Controller step 1);
+                                        in a seat the coordinator reads the forge and answers
+                                        (a seat holds no forge credential)
 hgl-ai build gate REPO --ahead PR... [--wait]
                                         pin PR@HEAD for readmission or manual projection
 hgl-ai build recipe history|export REPO the recipe revisions; the newest one's text

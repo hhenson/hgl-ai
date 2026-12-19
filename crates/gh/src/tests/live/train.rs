@@ -4593,18 +4593,20 @@ async fn preferred_order_prunes_only_confirmed_closed_prs() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let s = settings();
-    b.state_put("train.order.alpha", "1 2").await.unwrap();
-    let pr = |number, state: &str| {
-        serde_json::json!({"number":number,"state":state,"merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":"a".repeat(40),"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
+    b.state_put("train.order.alpha", "1 2 3").await.unwrap();
+    let pr = |number, state: &str, merged: bool| {
+        serde_json::json!({"number":number,"state":state,"merged":merged,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":"a".repeat(40),"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
     };
     let gh = FakeGh::default()
-        .on("pulls/1", &pr(1, "closed"))
-        .on("pulls/2", &pr(2, "open"));
+        .on("pulls/1", &pr(1, "closed", false))
+        .on("pulls/2", &pr(2, "open", false))
+        // A merged pull request leaves the order too (hgl-ai#2463).
+        .on("pulls/3", &pr(3, "closed", true));
     let lock = LandLock::acquire(&b, "alpha", "prune", Duration::ZERO)
         .await
         .unwrap();
     assert_eq!(
-        train::prune_order(&gh, &s, &b, "alpha", &lock)
+        train::prune_order(&gh, &s, &b, "alpha", Some(&lock))
             .await
             .unwrap(),
         [2]
@@ -4616,6 +4618,36 @@ async fn preferred_order_prunes_only_confirmed_closed_prs() {
             .unwrap(),
         [2]
     );
+    // The gate coordinator prunes without holding the lease while it reads.
+    // A landing that holds it keeps the order; a free lease lets the write through.
+    b.state_put("train.order.alpha", "1 2 3").await.unwrap();
+    let landing = LandLock::acquire(&b, "alpha", "landing", Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        train::prune_order(&gh, &s, &b, "alpha", None)
+            .await
+            .unwrap(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        train::preferred_order(&b, "alpha").await.unwrap(),
+        [1, 2, 3]
+    );
+    landing.release().await;
+    assert_eq!(
+        train::prune_order(&gh, &s, &b, "alpha", None)
+            .await
+            .unwrap(),
+        [2]
+    );
+    assert_eq!(train::preferred_order(&b, "alpha").await.unwrap(), [2]);
+    // The lease is free again once the prune is done.
+    LandLock::acquire(&b, "alpha", "next", Duration::ZERO)
+        .await
+        .unwrap()
+        .release()
+        .await;
 }
 
 #[cfg(feature = "integration-tests")]

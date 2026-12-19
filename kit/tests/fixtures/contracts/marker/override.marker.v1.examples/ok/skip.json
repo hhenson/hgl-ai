@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "m2",
+    "kind": "req.marker.override",
+    "v": 1,
+    "time": "20261218T000000Z",
+    "sender": "operator",
+    "until": "20261218T010000Z",
+    "reply": "_INBOX.operator.m2"
+  },
+  "body": {"way": "skip", "item": {"id": "m9"}, "reason": "a message the marker cannot read"}
+}
