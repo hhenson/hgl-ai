@@ -127,6 +127,24 @@ impl Release {
             .collect()
     }
 
+    /// Whether `steps`, a build of `platform`, show every required step that runs there
+    /// passed. A platform with none of them holds nothing.
+    pub fn held(
+        &self,
+        recipe: &Recipe,
+        platform: Platform,
+        steps: &[hgl_ai_proto::build::StepSummary],
+    ) -> bool {
+        use hgl_ai_proto::build::StepStatus;
+        let required = self.steps_on(recipe, platform);
+        !required.is_empty()
+            && required.iter().all(|n| {
+                steps
+                    .iter()
+                    .any(|s| s.name == *n && s.status == StepStatus::Pass)
+            })
+    }
+
     /// The required steps that run on `platform`.
     pub fn steps_on(&self, recipe: &Recipe, platform: Platform) -> Vec<&str> {
         self.steps
@@ -933,6 +951,11 @@ time = "40m"
         assert!(!release.covers("docs/releases-old.md") && !release.covers("docs"));
         assert_eq!(release.globs(), ["docs/releases", "docs/releases/**"]);
         assert_eq!(release.steps_on(&ok, Platform::Linux), ["full"]);
+        let step = |n: &str, st| hgl_ai_proto::build::StepSummary::new(n, st);
+        use hgl_ai_proto::build::StepStatus;
+        assert!(release.held(&ok, Platform::Linux, &[step("full", StepStatus::Pass)]));
+        assert!(!release.held(&ok, Platform::Linux, &[step("full", StepStatus::Skipped)]));
+        assert!(!release.held(&ok, Platform::Linux, &[step("quick", StepStatus::Pass)]));
         for (decl, why) in [
             ("paths = []\nsteps = [\"full\"]", "paths"),
             ("paths = [\"docs/**\"]\nsteps = [\"full\"]", "paths"),

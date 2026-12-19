@@ -155,65 +155,124 @@ async fn a_real_builds_step_proves_the_generated_check_only_on_its_own_tree() {
     r.stop().await;
 }
 
-/// hgl-ai#2441: a release cut's pass counts only when its build ran the nightly's steps.
-/// A build of the recipe before the declaration lacks them; the build of the recipe that
-/// declares them is planned as the nightly by a real builder and holds them.
+/// hgl-ai#2441: a release cut is built as the nightly by a real builder, which writes
+/// `scope=release` in its verdict only once the recipe's release steps passed; the gate
+/// classifies the cut from the landing tree against the base and accepts that pass.
+/// A change that touches no release path is built as before and carries no such scope.
 #[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_release_cut_holds_a_pass_to_the_nightlys_steps() {
-    use crate::builds::VerdictState;
-    use crate::forge::ChangedPath;
-    use crate::gate::release::declared;
+async fn a_release_cuts_verdict_carries_the_release_scope_the_gate_reads() {
+    use crate::builds::{LandingTrees, Requests, VerdictState, verdict_state_with};
+    use crate::gate::release::{Cut, precedes_exemption};
     let Some(r) = GateRig::start(true).await else {
         return;
     };
     let (b, head, m1, name) = (&r.b, r.head.clone(), r.m1.clone(), r.name);
     let builds = controller_builds();
-    let reduced = judged(b, &builds, name, &head, &m1).await;
-    assert!(matches!(reduced, VerdictState::Pass(_)), "{reduced:?}");
-    assert!(declared(Some(b), "demo").await.is_none());
-    let text = format!(
-        "{GATE_RECIPE}[[step]]\nname = \"full\"\non = [\"nightly\"]\nrun = \"true\"\nmemcap_gb = 1\ntime = \"2m\"\n\
-         [release]\npaths = [\"g.txt\"]\nsteps = [\"full\"]\n"
-    );
-    hgl_ai_build::store::recipe_put(b, &text, None)
+    let origin = git(&r.seed, &["remote", "get-url", "origin"]);
+    let trees = LandingTrees::local(origin);
+    let recipe = |path: &str| {
+        format!(
+            "{GATE_RECIPE}[[step]]\nname = \"full\"\non = [\"nightly\"]\nrun = \"true\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+             [release]\npaths = [\"{path}\"]\nsteps = [\"full\"]\n"
+        )
+    };
+    let read = async || {
+        verdict_state_with(
+            Some(b),
+            Requests::Landing(None),
+            Some(&trees),
+            "demo",
+            7,
+            name,
+            &head,
+            &m1,
+        )
+        .await
+        .unwrap()
+    };
+    // The head adds g.txt: a cut. Built as the nightly, its pass says so, and the gate
+    // that classifies it from the landing tree accepts that pass.
+    hgl_ai_build::store::recipe_put(b, &recipe("g.txt"), None)
         .await
         .unwrap();
-    let release = declared(Some(b), "demo").await.expect("declared");
-    let path = |p: &str| ChangedPath {
-        path: p.into(),
-        previous_path: None,
-        status: "added".into(),
+    let cut = judged(b, &builds, name, &head, &m1).await;
+    let VerdictState::Pass(raw) = &cut else {
+        panic!("{cut:?}")
     };
-    let states = vec![(name.to_string(), reduced.clone())];
-    // The reduced build of a release cut is no pass; of any other change it stands.
-    let refused = release
-        .demand(Some(b), "demo", &[path("g.txt")], states.clone())
-        .await;
-    assert!(
-        matches!(&refused[0].1, VerdictState::NotRun(why) if why.contains("lacks passed full")),
-        "{refused:?}"
+    assert!(VerdictValue::parse(raw).unwrap().release, "{raw}");
+    assert_eq!(read().await, cut);
+    assert!(precedes_exemption(Some(b), &trees, "demo", &head, &m1).await);
+    let release = hgl_ai_build_client::store::recipe_get(b, "demo", None)
+        .await
+        .unwrap()
+        .unwrap()
+        .recipe
+        .release
+        .unwrap();
+    assert_eq!(trees.release_cut(&release, &head, &m1).await, Cut::Yes);
+    // Another recipe revision names a path the head does not touch: no cut, the reduced
+    // gate, and no release scope in the pass.
+    hgl_ai_build::store::recipe_put(b, &recipe("elsewhere.txt"), None)
+        .await
+        .unwrap();
+    let plain = judged(b, &builds, name, &head, &m1).await;
+    let VerdictState::Pass(raw) = &plain else {
+        panic!("{plain:?}")
+    };
+    assert!(!VerdictValue::parse(raw).unwrap().release, "{raw}");
+    assert_eq!(read().await, plain);
+    assert!(!precedes_exemption(Some(b), &trees, "demo", &head, &m1).await);
+    r.stop().await;
+}
+
+/// hgl-ai#2441: a release cut is read from the delta of the landing tree against the base,
+/// as the builder reads it, and not from the head's comparison with its merge base: where
+/// `main` has already added the release note the pull request adds, the note is no change.
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_note_the_base_already_holds_is_no_part_of_the_landing_delta() {
+    use crate::builds::LandingTrees;
+    use crate::gate::release::Cut;
+    use hgl_ai_build_client::recipe::Release;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let main = commit_on(&r.seed, "main", &r.m1, "relnote.md", "note\n");
+    git(&r.seed, &["push", "--quiet", "--force", "origin", "main"]);
+    let head = {
+        // The pull request, forked before main took the note, adds the same note and a file.
+        git(&r.seed, &["checkout", "--quiet", "-B", "pr", &r.m1]);
+        std::fs::write(r.seed.join("relnote.md"), "note\n").unwrap();
+        std::fs::write(r.seed.join("other.txt"), "x\n").unwrap();
+        git(&r.seed, &["add", "relnote.md", "other.txt"]);
+        git(&r.seed, &["commit", "--quiet", "-m", "pr"]);
+        git(&r.seed, &["push", "--quiet", "--force", "origin", "pr"]);
+        git(&r.seed, &["rev-parse", "HEAD"])
+    };
+    let trees = LandingTrees::local(git(&r.seed, &["remote", "get-url", "origin"]));
+    let release = |path: &str| Release {
+        paths: vec![path.into()],
+        steps: vec!["check".into()],
+    };
+    // Against its merge base the pull request adds relnote.md; against `main` it does not.
+    assert_eq!(
+        trees
+            .release_cut(&release("relnote.md"), &head, &main)
+            .await,
+        Cut::No
     );
     assert_eq!(
-        release
-            .demand(Some(b), "demo", &[path("other.txt")], states)
-            .await[0]
-            .1,
-        reduced
+        trees.release_cut(&release("other.txt"), &head, &main).await,
+        Cut::Yes
     );
-    // The recipe that declares it is built as the nightly, and its pass stands.
-    let full = judged(b, &builds, name, &head, &m1).await;
-    assert!(matches!(full, VerdictState::Pass(_)), "{full:?}");
-    assert_ne!(full, reduced);
-    let held = release
-        .demand(
-            Some(b),
-            "demo",
-            &[path("g.txt")],
-            vec![(name.to_string(), full.clone())],
-        )
-        .await;
-    assert_eq!(held[0].1, full);
+    // A head that does not exist cannot be classified.
+    assert!(matches!(
+        trees
+            .release_cut(&release("other.txt"), &"b".repeat(40), &main)
+            .await,
+        Cut::Unknown(_)
+    ));
     r.stop().await;
 }
 
@@ -1210,6 +1269,7 @@ async fn not_run_before_its_summary(
         until: None,
         tree: None,
         full: false,
+        release: false,
         reason: Some(reason.into()),
     };
     let key = hgl_ai_proto::build::verdict_key("demo", 7, r.name, &r.head, &r.m1, rev);

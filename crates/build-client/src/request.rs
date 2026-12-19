@@ -242,8 +242,8 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &BuildJob) -> SdkNeed
         return SdkNeeds::default();
     };
     let trigger = crate::selection::job_trigger(job, None);
-    let keys = |paths: StepSelection| -> BTreeSet<String> {
-        crate::selection::plan_by(steps.clone(), &trigger, |_| paths)
+    let keys = |trigger: &crate::selection::Trigger, paths: StepSelection| -> BTreeSet<String> {
+        crate::selection::plan_by(steps.clone(), trigger, |_| paths)
             .into_iter()
             .filter(|(_, plan)| !plan.is_skipped())
             .flat_map(|(step, _)| step.needs())
@@ -253,11 +253,18 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &BuildJob) -> SdkNeed
             })
             .collect()
     };
-    let hard = keys(StepSelection::Unrelated);
-    let soft = keys(StepSelection::Matched)
-        .difference(&hard)
-        .cloned()
-        .collect();
+    let hard = keys(&trigger, StepSelection::Unrelated);
+    let mut maybe = keys(&trigger, StepSelection::Matched);
+    // A pull request that changes a release path runs the nightly's steps (hgl-ai#2441):
+    // its placement may need what they need.
+    if recipe.release.is_some() && matches!(trigger, crate::selection::Trigger::PullRequest { .. })
+    {
+        maybe.extend(keys(
+            &crate::selection::Trigger::Nightly,
+            StepSelection::Matched,
+        ));
+    }
+    let soft = maybe.difference(&hard).cloned().collect();
     SdkNeeds { hard, soft }
 }
 
@@ -977,6 +984,29 @@ run = "true"
         // A selection the recipe refuses needs nothing; the builder refuses it.
         j.steps = Some(vec!["linux-only".into()]);
         assert_eq!(sdk_needs(&r, Platform::Macos, &j), SdkNeeds::default());
+    }
+
+    /// hgl-ai#2441: a recipe that declares a release gate places a pull request for the
+    /// SDK its nightly steps may need as well.
+    #[test]
+    fn a_release_declaration_adds_the_nightlys_sdk_to_a_pull_requests_placement() {
+        let text = |release: &str| {
+            format!(
+                "repo = \"demo\"\n{release}[[step]]\nname = \"quick\"\non = [\"pull-request\"]\nrun = \"true\"\n\
+                 [[step]]\nname = \"full\"\non = [\"nightly\"]\nrun = \"true\"\nneeds = [\"sdk:nightly-sdk\"]\n"
+            )
+        };
+        let mut j = job();
+        j.issue = 7;
+        j.base = Some("2".repeat(40));
+        j.verdict = Some("linux".into());
+        let plain = Recipe::parse(&text("")).unwrap();
+        assert!(sdk_needs(&plain, Platform::Linux, &j).all().is_empty());
+        let release =
+            Recipe::parse(&text("[release]\npaths = [\"docs\"]\nsteps = [\"full\"]\n")).unwrap();
+        let needs = sdk_needs(&release, Platform::Linux, &j);
+        assert!(needs.hard.is_empty());
+        assert_eq!(needs.soft, ["nightly-sdk".to_string()].into());
     }
 
     /// A dependency of an always-running step is hard when its own filter is the only

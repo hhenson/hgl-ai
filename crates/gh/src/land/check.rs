@@ -2266,8 +2266,17 @@ impl<F: Forge> Gather<'_, F> {
             .as_deref()
             .map_err(|e| format!("main not read: {e}"))?;
         let head = head.ok_or("no head")?;
+        // A release cut is gated on the nightly's steps whatever the exemption (hgl-ai#2441).
         if let Ok(changes) = comparison
             && crate::gate::every_path_matches(changes, &self.rules.verdicts_skip_paths)
+            && !crate::gate::release::precedes_exemption(
+                Some(self.bus),
+                &self.trees,
+                self.repo,
+                head,
+                main,
+            )
+            .await
         {
             return Ok(Verdicts::Skipped);
         }
@@ -2286,15 +2295,6 @@ impl<F: Forge> Gather<'_, F> {
             .await
             .map_err(|e| reason(&e))?;
             states.push((name.clone(), state));
-        }
-        // A release cut gates on the nightly's steps (hgl-ai#2441). An unread comparison
-        // is already a missing line of the gate.
-        if let Ok(changes) = comparison
-            && let Some(release) = crate::gate::release::declared(Some(self.bus), self.repo).await
-        {
-            states = release
-                .demand(Some(self.bus), self.repo, changes, states)
-                .await;
         }
         Ok(Verdicts::States(states))
     }

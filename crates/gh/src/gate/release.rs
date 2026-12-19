@@ -2,238 +2,110 @@
 //!
 //! The recipe declares which paths make a pull request a release cut and which steps its
 //! passing builds must hold ([`Release`]). The builder plans such a pull request as the
-//! nightly. This module is the gate's side: a `pass` whose own summary lacks any of those
-//! steps, passed, on its platform is no pass of a release cut.
+//! nightly and, when every required step of its platform passed, writes `scope=release` in
+//! its verdict: the protected value, never the build's run record, is the evidence. This
+//! module is the gate's side: what a release cut is, and what a verdict of one must say.
 
-use hgl_ai_build_client::recipe::{Recipe, Release};
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::build::{StepStatus, VerdictValue, verdict_platform};
+use hgl_ai_proto::build::VerdictValue;
 
-use super::VerdictResult;
-use crate::builds::VerdictState;
-use crate::forge::ChangedPath;
+use crate::builds::{LandingTrees, VerdictState};
 
-/// The active recipe of a repository that declares a release gate.
-pub(crate) struct Declared {
-    recipe: Recipe,
-    release: Release,
+/// Whether a head merged onto its base is a release cut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Cut {
+    /// No declaration, or the landing tree changes no release path.
+    No,
+    /// The landing tree changes a release path.
+    Yes,
+    /// The recipe declares a release gate and the change could not be classified: why.
+    Unknown(String),
 }
 
-/// The repository's release declaration in its active recipe. A recipe the hub cannot give
-/// declares none: the gate is as it was.
-pub(crate) async fn declared(bus: Option<&Bus>, repo: &str) -> Option<Declared> {
-    let stored = hgl_ai_build_client::store::recipe_get(bus?, repo, None)
-        .await
-        .ok()??;
-    let recipe = stored.recipe;
-    let release = recipe.release.clone()?;
-    Some(Declared { recipe, release })
+/// `state` of one verdict as the gate may accept it for a pull request that is `cut`.
+/// A `pass` of a release cut counts only with `scope=release`; where the change cannot be
+/// classified no `pass` counts. Other states stand: they hold the merge already.
+pub(crate) fn judge(state: VerdictState, cut: &Cut) -> VerdictState {
+    match (cut, state) {
+        (Cut::No, state) => state,
+        (Cut::Yes, VerdictState::Pass(raw)) => {
+            if VerdictValue::parse(&raw).is_some_and(|v| v.release) {
+                VerdictState::Pass(raw)
+            } else {
+                VerdictState::NotRun(
+                    "a release cut: the pass lacks scope=release, the nightly's steps passed"
+                        .into(),
+                )
+            }
+        }
+        (Cut::Unknown(why), VerdictState::Pass(_)) => {
+            VerdictState::Missing(Some(format!("release status unknown: {why}")))
+        }
+        (_, state) => state,
+    }
 }
 
-impl Declared {
-    /// Whether the change touches a release path, by either name of a moved file.
-    pub(crate) fn cuts_a_release(&self, changed: &[ChangedPath]) -> bool {
-        changed.iter().any(|c| {
-            self.release.covers(&c.path)
-                || c.previous_path
-                    .as_deref()
-                    .is_some_and(|p| self.release.covers(p))
-        })
-    }
-
-    /// The required steps of `platform` that `steps` do not show passed.
-    fn lacking(
-        &self,
-        platform: hgl_ai_proto::build::Platform,
-        steps: &[(String, StepStatus)],
-    ) -> Vec<String> {
-        self.release
-            .steps_on(&self.recipe, platform)
-            .into_iter()
-            .filter(|n| {
-                !steps
-                    .iter()
-                    .any(|(name, status)| name == n && *status == StepStatus::Pass)
-            })
-            .map(str::to_string)
-            .collect()
-    }
-
-    /// `states` of a release cut, each `pass` held to the required steps. One that lacks
-    /// them, or whose build cannot be read, is a build that did not judge the release.
-    pub(crate) async fn demand(
-        &self,
-        bus: Option<&Bus>,
-        repo: &str,
-        changed: &[ChangedPath],
-        states: Vec<VerdictResult>,
-    ) -> Vec<VerdictResult> {
-        if !self.cuts_a_release(changed) {
-            return states;
-        }
-        let mut out = Vec::with_capacity(states.len());
-        for (name, state) in states {
-            let state = match state {
-                VerdictState::Pass(raw) => self.held(bus, repo, &name, raw).await,
-                other => other,
-            };
-            out.push((name, state));
-        }
-        out
-    }
-
-    async fn held(&self, bus: Option<&Bus>, repo: &str, name: &str, raw: String) -> VerdictState {
-        let refuse = |why: String| VerdictState::NotRun(format!("a release cut: {why}"));
-        let (Some(platform), Some(id)) = (
-            verdict_platform(name),
-            VerdictValue::parse(&raw).and_then(|v| v.id),
-        ) else {
-            return refuse(format!("{name} verdict names no build or platform"));
-        };
-        let summary = match bus {
-            Some(bus) => hgl_ai_build_client::store::run_get(bus, &id).await,
-            None => return refuse(format!("{name} build {id} cannot be read without a hub")),
-        };
-        let Some(s) = summary.ok().flatten().filter(|s| s.repo == repo) else {
-            return refuse(format!(
-                "{name} build {id} has no record of this repository"
-            ));
-        };
-        let steps: Vec<_> = s.steps.iter().map(|x| (x.name.clone(), x.status)).collect();
-        let lacking = self.lacking(platform, &steps);
-        if lacking.is_empty() {
-            VerdictState::Pass(raw)
-        } else {
-            refuse(format!(
-                "{name} build {id} lacks passed {} (the nightly's steps)",
-                lacking.join(", ")
-            ))
-        }
+/// Whether a path exemption must give way to the release gate: the active recipe
+/// declares one and `head` merged onto `base` is, or may be, a release cut. A recipe the
+/// hub cannot give is treated as declaring one: no build is skipped on a guess.
+pub(crate) async fn precedes_exemption(
+    bus: Option<&Bus>,
+    trees: &LandingTrees,
+    repo: &str,
+    head: &str,
+    base: &str,
+) -> bool {
+    let Some(bus) = bus else { return false };
+    match hgl_ai_build_client::store::recipe_get(bus, repo, None).await {
+        Ok(None) => false,
+        Ok(Some(stored)) => match stored.recipe.release {
+            Some(release) => trees.release_cut(&release, head, base).await != Cut::No,
+            None => false,
+        },
+        Err(_) => true,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hgl_ai_proto::build::Platform;
 
-    const RECIPE: &str = r#"
-repo = "demo"
-[release]
-paths = ["docs/releases", "VERSION"]
-steps = ["test-full", "sdk-full", "macos-sdk-full"]
-[[step]]
-name = "test"
-on = ["pull-request"]
-run = "true"
-[[step]]
-name = "test-full"
-on = ["nightly", "release"]
-run = "true"
-[[step]]
-name = "sdk-full"
-on = ["nightly"]
-platforms = ["linux"]
-run = "true"
-[[step]]
-name = "macos-sdk-full"
-on = ["nightly"]
-platforms = ["macos"]
-run = "true"
-"#;
-
-    fn declared() -> Declared {
-        let recipe = Recipe::parse(RECIPE).unwrap();
-        let release = recipe.release.clone().unwrap();
-        Declared { recipe, release }
-    }
-
-    fn changed(path: &str, previous: Option<&str>) -> ChangedPath {
-        ChangedPath {
-            path: path.into(),
-            previous_path: previous.map(str::to_string),
-            status: "modified".into(),
-        }
-    }
-
-    fn passed(names: &[&str]) -> Vec<(String, StepStatus)> {
-        names
-            .iter()
-            .map(|n| (n.to_string(), StepStatus::Pass))
-            .collect()
+    fn pass(release: bool) -> VerdictState {
+        let h = "a".repeat(40);
+        VerdictState::Pass(format!(
+            "{h} {h} pass 20261219-020000-a58a1a lab1 r5 tree={h}{}",
+            if release { " scope=release" } else { "" }
+        ))
     }
 
     #[test]
-    fn a_release_path_or_what_moved_from_one_cuts_a_release() {
-        let d = declared();
-        for (path, previous, cut) in [
-            ("docs/releases/2026.12.6.md", None, true),
-            ("docs/releases/2026.12.6/guards.hgl", None, true),
-            ("VERSION", None, true),
-            ("docs/releases", None, true),
-            ("docs/releases-old.md", None, false),
-            ("crates/a.rs", None, false),
-            ("docs/x.md", Some("docs/releases/a.md"), true),
+    fn a_release_cuts_pass_needs_the_builders_release_scope() {
+        assert_eq!(judge(pass(false), &Cut::No), pass(false));
+        assert_eq!(judge(pass(true), &Cut::Yes), pass(true));
+        assert!(matches!(
+            judge(pass(false), &Cut::Yes),
+            VerdictState::NotRun(why) if why.contains("release cut")
+        ));
+    }
+
+    #[test]
+    fn an_unclassified_change_accepts_no_pass_and_other_states_stand() {
+        let unknown = Cut::Unknown("git fetch failed".into());
+        for release in [false, true] {
+            assert!(matches!(
+                judge(pass(release), &unknown),
+                VerdictState::Missing(Some(why)) if why.contains("git fetch failed")
+            ));
+        }
+        for state in [
+            VerdictState::Fail("f".into()),
+            VerdictState::Building("b".into()),
+            VerdictState::NotRun("n".into()),
+            VerdictState::Missing(None),
         ] {
-            assert_eq!(d.cuts_a_release(&[changed(path, previous)]), cut, "{path}");
+            for cut in [Cut::Yes, unknown.clone()] {
+                assert_eq!(judge(state.clone(), &cut), state);
+            }
         }
-        assert!(!d.cuts_a_release(&[]));
-    }
-
-    #[test]
-    fn each_platform_is_held_to_the_required_steps_that_run_on_it() {
-        let d = declared();
-        assert!(
-            d.lacking(Platform::Linux, &passed(&["test-full", "sdk-full"]))
-                .is_empty()
-        );
-        assert!(
-            d.lacking(Platform::Macos, &passed(&["test-full", "macos-sdk-full"]))
-                .is_empty()
-        );
-        // The reduced gate's steps are not the nightly's.
-        assert_eq!(
-            d.lacking(Platform::Linux, &passed(&["test"])),
-            ["test-full", "sdk-full"]
-        );
-        assert_eq!(
-            d.lacking(Platform::Macos, &passed(&["test-full", "sdk-full"])),
-            ["macos-sdk-full"]
-        );
-        // Present but not passed is lacking.
-        let skipped = vec![
-            ("test-full".to_string(), StepStatus::Pass),
-            ("sdk-full".to_string(), StepStatus::Skipped),
-        ];
-        assert_eq!(d.lacking(Platform::Linux, &skipped), ["sdk-full"]);
-    }
-
-    #[tokio::test]
-    async fn without_a_release_path_the_reduced_gate_stands() {
-        let d = declared();
-        let states = vec![("linux".to_string(), VerdictState::Pass("raw".into()))];
-        let out = d
-            .demand(
-                None,
-                "demo",
-                &[changed("crates/a.rs", None)],
-                states.clone(),
-            )
-            .await;
-        assert_eq!(out, states);
-    }
-
-    #[tokio::test]
-    async fn a_release_cut_refuses_a_pass_it_cannot_show_held_to_the_steps() {
-        let d = declared();
-        let states = vec![
-            ("linux".to_string(), VerdictState::Pass("raw".into())),
-            ("mac".to_string(), VerdictState::Fail("raw".into())),
-        ];
-        let out = d
-            .demand(None, "demo", &[changed("VERSION", None)], states)
-            .await;
-        assert!(matches!(&out[0].1, VerdictState::NotRun(why) if why.contains("a release cut")));
-        assert!(matches!(&out[1].1, VerdictState::Fail(_)));
     }
 }

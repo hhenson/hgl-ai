@@ -1674,10 +1674,12 @@ async fn same_patch_carry_status_with_forge<F: Forge>(
             return Ok(MergeCarry::Ask { blocking_threads });
         }
     }
-    if skip_local_verdicts_with_forge(forge, repo, main, head, &rules.verdicts_skip_paths).await? {
+    let trees = crate::builds::LandingTrees::for_url(s, repo, forge.git_read_token(), url);
+    if skip_local_verdicts_with_forge(forge, repo, main, head, &rules.verdicts_skip_paths).await?
+        && !release::precedes_exemption(Some(bus), &trees, repo, head, main).await
+    {
         return Ok(carry_ask());
     }
-    let trees = crate::builds::LandingTrees::for_url(s, repo, forge.git_read_token(), url);
     let mut states = Vec::with_capacity(rules.verdicts.len());
     for name in &rules.verdicts {
         let st = Box::pin(crate::builds::verdict_state_with(
@@ -2236,6 +2238,12 @@ async fn fill<F: Forge>(
             // A stacked head includes the changes of the car ahead. Compare only
             // what this car contributes to the base its builder would use.
             let base = f.verdict_base.as_deref().unwrap_or(main);
+            let trees = crate::builds::LandingTrees::for_repo_or_local(
+                s,
+                repo,
+                forge.git_read_token(),
+                projected_url,
+            );
             if f.verdicts.is_none()
                 && if let Some(url) = projected_url {
                     crate::land::history::skips_paths(url, base, &head, &rules.verdicts_skip_paths)
@@ -2255,17 +2263,13 @@ async fn fill<F: Forge>(
                     ))
                     .await?
                 }
+                // A release cut is gated on the nightly's steps whatever the exemption.
+                && !release::precedes_exemption(bus, &trees, repo, &head, base).await
             {
                 rules.verdicts_skipped = true;
                 rules.verdicts.clear();
             }
             let mut out = Vec::new();
-            let trees = crate::builds::LandingTrees::for_repo_or_local(
-                s,
-                repo,
-                forge.git_read_token(),
-                projected_url,
-            );
             for name in &rules.verdicts {
                 // Keep the two-bucket verdict read off the merge train's call stack.
                 let st = Box::pin(crate::builds::verdict_state_checked(
@@ -2281,16 +2285,6 @@ async fn fill<F: Forge>(
                 ))
                 .await?;
                 out.push((name.clone(), st));
-            }
-            // A release cut gates on the nightly's steps (hgl-ai#2441).
-            if !out.is_empty()
-                && let Some(release) = release::declared(bus, repo).await
-            {
-                let paths = match &f.comparison {
-                    Some(paths) if base == main => paths.clone(),
-                    _ => Box::pin(comparison(forge, repo, base, &head)).await?,
-                };
-                out = release.demand(bus, repo, &paths, out).await;
             }
             f.verdicts = Some(out);
         }

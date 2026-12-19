@@ -978,6 +978,84 @@ async fn forgejo_generated_carry_and_proof_fetch_with_profile_header() {
     r.stop().await;
 }
 
+/// hgl-ai#2441: the land check reads a release cut from the landing tree against `main`,
+/// and a path exemption never skips the builds of one: a note-only PR that the exemption
+/// would let through needs its verdicts once the recipe declares the note's path a release
+/// path, and keeps the exemption where the recipe declares none.
+#[tokio::test]
+async fn land_check_gates_a_release_cut_before_a_path_exemption() {
+    use crate::testutil::forgejo::Fixture;
+
+    let r = GateRig::start_with_slots(0).await.unwrap();
+    let bare = r._tmp.path().join("origin.git");
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let mut fx = Fixture::new(&["demo"]);
+    let owner = fx.s.owner_for("demo").to_owned();
+    let header = crate::forge::git_read_header(&fx.s, "demo").unwrap();
+    let remote = GitHttp::serve(&bare, &format!("{owner}/demo.git"), header).await;
+    fx.s.resolved_repos.get_mut("demo").unwrap().clone_url = remote.url.clone();
+    let gate = fx.s.gates.entry("demo".into()).or_default();
+    gate.verdicts = vec![r.name.into()];
+    gate.verdicts_skip_paths = vec![r"^relnote\.md$".into()];
+
+    let head = commit_on(&r.seed, "release-note", &r.m1, "relnote.md", "note\n");
+    let main = r.m1.clone();
+    fx.api.set(|repo| {
+        repo.main = main.clone();
+        repo.commit(&head, &main);
+        repo.file(&main, "a.txt", "a");
+        repo.file(&head, "a.txt", "a");
+        repo.file(&head, "relnote.md", "note\n");
+        repo.pull(9, &head);
+    });
+    let gate_line = async || {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+        let report = Box::pin(crate::land::check::check(
+            &forge,
+            &fx.s,
+            &r.b,
+            "demo",
+            9,
+            Some(&head),
+        ))
+        .await
+        .unwrap();
+        report
+            .lines
+            .iter()
+            .find(|l| l.name == "gate")
+            .cloned()
+            .unwrap()
+    };
+    fx.run(async {
+        // No release declaration: the exemption stands.
+        let before = gate_line().await;
+        assert!(
+            before.record.contains("local verdicts not needed"),
+            "{before:?}"
+        );
+        // The recipe names the note a release path: the verdict is required.
+        let text =
+            format!("{GATE_RECIPE}[release]\npaths = [\"relnote.md\"]\nsteps = [\"check\"]\n");
+        hgl_ai_build::store::recipe_put(&r.b, &text, None)
+            .await
+            .unwrap();
+        let after = gate_line().await;
+        assert!(
+            !after.record.contains("local verdicts not needed"),
+            "{after:?}"
+        );
+        assert_eq!(
+            after.status,
+            crate::land::check::Status::Missing,
+            "{after:?}"
+        );
+        assert!(after.record.contains(r.name), "{after:?}");
+    })
+    .await;
+    r.stop().await;
+}
+
 #[tokio::test]
 async fn land_check_shares_ancestry_across_target_and_peers() {
     use crate::testutil::forgejo::Fixture;

@@ -504,6 +504,9 @@ pub(crate) struct LandingTrees {
     /// `None`: the repository's credential cannot be read, so no tree is read.
     auth: Option<crate::forge::FetchAuth>,
     seen: Mutex<BTreeMap<(String, String), Option<String>>>,
+    /// The pairs (head, `main`) of release cuts: a reused pass must show the release
+    /// steps passed (hgl-ai#2441).
+    release: Mutex<std::collections::BTreeSet<(String, String)>>,
 }
 
 /// Whether `url` uses HTTP(S) transport (where another forge carries its profile
@@ -540,6 +543,7 @@ impl LandingTrees {
             url,
             auth: Some(crate::forge::FetchAuth::Github(None)),
             seen: Mutex::new(BTreeMap::new()),
+            release: Mutex::default(),
         }
     }
 
@@ -562,6 +566,7 @@ impl LandingTrees {
             url,
             auth,
             seen: Mutex::new(BTreeMap::new()),
+            release: Mutex::default(),
         }
     }
 
@@ -578,6 +583,44 @@ impl LandingTrees {
             Some(url) => Self::local(url.to_owned()),
             None => Self::for_repo(s, repo, token),
         }
+    }
+
+    /// Whether `head` merged onto `base` is a release cut under `release`: by the paths of
+    /// the landing tree against `base`, the delta a builder compares. A comparison that
+    /// cannot be made says why. A cut is marked for [`same_tree`].
+    pub(crate) async fn release_cut(
+        &self,
+        release: &hgl_ai_build_client::recipe::Release,
+        head: &str,
+        base: &str,
+    ) -> crate::gate::release::Cut {
+        use crate::gate::release::Cut;
+        let Some(auth) = &self.auth else {
+            return Cut::Unknown("no Git read credential".into());
+        };
+        let paths = crate::land::history::landing_paths(&self.url, head, base, auth.git_read())
+            .await
+            .map_err(|e| e.to_string());
+        let cut = match paths {
+            Ok(Some(paths)) if paths.iter().any(|p| release.covers(p)) => Cut::Yes,
+            Ok(Some(_)) => Cut::No,
+            Ok(None) => Cut::Unknown("the head does not merge onto main".into()),
+            Err(e) => Cut::Unknown(e),
+        };
+        if cut != Cut::No {
+            self.release
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((head.to_owned(), base.to_owned()));
+        }
+        cut
+    }
+
+    fn release_marked(&self, head: &str, base: &str) -> bool {
+        self.release
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(head.to_owned(), base.to_owned()))
     }
 
     /// Reuse a prediction from the authenticated scratch fetch of these exact commits.
@@ -622,7 +665,11 @@ impl LandingTrees {
 /// reuse, so the gate builds again as it would without this. Git is read only when a
 /// candidate exists.
 async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Option<VerdictState>> {
-    let found = tree_verdicts(bus, w, false).await?;
+    let mut found = tree_verdicts(bus, w, false).await?;
+    // A reduced pass of this tree is no pass of a release cut: ask for the nightly's.
+    if trees.release_marked(w.head, w.main) {
+        only_release_passes(&mut found);
+    }
     if found.is_empty() {
         return Ok(None);
     }
@@ -677,6 +724,13 @@ async fn tree_verdicts(
         }
     }
     Ok(found)
+}
+
+/// A release cut reuses only a pass that shows the release steps passed (hgl-ai#2441): a
+/// reduced pass of the tree, made when its pair was no cut, is dropped so that the gate
+/// asks for the nightly's. A fail of the tree still counts.
+fn only_release_passes(found: &mut Vec<(String, VerdictValue)>) {
+    found.retain(|(_, v)| v.word != VerdictWord::Pass || v.release);
 }
 
 /// The reused state among judged `found` values for `tree`: a `pass` when no `fail` of the
@@ -1076,7 +1130,16 @@ pub(crate) async fn verdict_state_checked(
         main,
         recipe: recipe.revision,
     };
-    verdict_for(bus, requests, trees, &w).await
+    // A release cut (the recipe that resolved this verdict declares the paths) is judged
+    // by the nightly's steps; a change that cannot be classified is judged by none
+    // (hgl-ai#2441). Without the trees the landing delta is unknown to this reader: the
+    // callers that decide a merge pass them.
+    let cut = match (&recipe.recipe.release, trees) {
+        (Some(release), Some(trees)) => trees.release_cut(release, head, main).await,
+        _ => crate::gate::release::Cut::No,
+    };
+    let state = verdict_for(bus, requests, trees, &w).await?;
+    Ok(crate::gate::release::judge(state, &cut))
 }
 
 /// A repeated pass with identical text is still a different authorization.
@@ -2227,6 +2290,29 @@ mod tests {
         );
         let v = VerdictValue::parse(&raw).unwrap();
         (raw, v)
+    }
+
+    /// hgl-ai#2441: a release cut does not reuse a reduced pass of its tree.
+    #[test]
+    fn a_release_cut_reuses_only_a_pass_with_the_release_scope() {
+        let t = "7".repeat(40);
+        let reduced = judged_value('2', "pass", '7');
+        let mut release = judged_value('3', "pass", '7');
+        release.1.release = true;
+        let fail = judged_value('4', "fail", '7');
+        let mut found = vec![reduced.clone(), release.clone()];
+        only_release_passes(&mut found);
+        assert_eq!(found, [release.clone()]);
+        assert_eq!(
+            reuse(&found, &t),
+            Some(VerdictState::Pass(release.0.clone()))
+        );
+        let mut only_reduced = vec![reduced];
+        only_release_passes(&mut only_reduced);
+        assert_eq!(reuse(&only_reduced, &t), None);
+        let mut contradicted = vec![release, fail.clone()];
+        only_release_passes(&mut contradicted);
+        assert_eq!(reuse(&contradicted, &t), None);
     }
 
     /// hgl-ai#600: a pass of the tree that would land is reused; another tree's is not;

@@ -1911,15 +1911,21 @@ including parser sources, and on all other triggers. Check a runtime change,
 a gate list edit and a parser-only change against the PR base when verifying
 rollout.
 
-A pull request that changes a path under the recipe's `[release]` `paths` (the release
-note's directory) is a release cut (hgl-ai#2441). The builder plans its gate build as
-the nightly, so it runs `test-full`, `sdk-full` and `sdk-sanitize-full` (the `macos-`
-steps on macOS) in place of `test` and the plain SDK sample. The land check and the
-merge gate hold each `pass` of a release cut to `[release]` `steps`: a pass whose build
-summary lacks one of them, passed, on its platform is a `not-run`, never a pass, so a
-release cut cannot land on the reduced gate. Other pull requests keep the reduced gate.
-A comparison the forge cannot complete does not show a release cut. The train's
-projected builds read no release declaration.
+A pull request whose landing tree changes a path under the recipe's `[release]` `paths`
+(the release note's directory) is a release cut (hgl-ai#2441). The delta is the merge of
+the head onto the base against that base, as the builder compares it, and a same-head
+rerun counts. The builder plans the gate build as the nightly: `test-full`, `sdk-full`
+and `sdk-sanitize-full` (the `macos-` steps on macOS) replace `test` and the plain SDK
+sample, and a placement counts the nightly's SDK needs. When every `[release]` `steps`
+of its platform passed, the builder writes `scope=release` in its verdict (after
+`scope=full`); that protected value, never the run record, is the evidence. The merge
+gate and the land check take a `pass` of a release cut only with it; a reduced pass is
+`not-run`, and a reused pass of the same tree must carry it too. A change that cannot be
+classified (no Git read, a conflict) accepts no `pass`. A release cut is gated whatever
+`verdicts_skip_paths` says. Other pull requests keep the reduced gate. A recipe with
+`[release]` needs builders of recipe schema 7: activation refuses it while an older
+reader is live. A caller that gives the verdict read no landing trees (the Ready ask,
+the projected builds of the train) does not classify.
 
 ### Earlier builder timer proposal (hgl-ai#766, superseded)
 

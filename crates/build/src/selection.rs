@@ -259,12 +259,12 @@ pub(crate) fn plan_release<'a>(
             .map(|step| (step, StepPlan::default()))
             .collect();
     }
-    // A pull request that changes a release path gates as the nightly does (hgl-ai#2441).
-    // An unavailable comparison stays a pull request: it cannot say it is a release.
+    // A pull request that changes a release path gates as the nightly does (hgl-ai#2441),
+    // a same-head rerun (`full`) included. An unavailable comparison stays a pull request:
+    // it cannot say it is a release.
     if let (
         Trigger::PullRequest {
-            base: Some(base),
-            full: false,
+            base: Some(base), ..
         },
         Some(paths),
     ) = (trigger, release)
@@ -909,7 +909,7 @@ paths = ["docs/**"]
         let release = recipe.release.as_ref().unwrap();
         for (platform, prefix) in [(Platform::Linux, ""), (Platform::Macos, "macos-")] {
             let steps = recipe.plan(platform, None).unwrap();
-            let ran = |path: &'static str| {
+            let ran = |trigger: &Trigger, path: &'static str| {
                 let exec = FakeExec {
                     diff_changed: false,
                     tree: Some(vec![path]),
@@ -919,7 +919,7 @@ paths = ["docs/**"]
                     &exec,
                     &ws(),
                     steps.clone(),
-                    &pr(),
+                    trigger,
                     recipe.named_patterns().as_deref(),
                     Some(&release.globs()),
                 )
@@ -929,28 +929,37 @@ paths = ["docs/**"]
                 .collect::<std::collections::BTreeSet<_>>()
             };
             let held = release.steps_on(&recipe, platform);
-            assert!(held.contains(&"test-full") && held.len() >= 3, "{held:?}");
-            for path in [
-                "docs/releases/2026.12.6.md",
-                "docs/releases/2026.12.6/guards.hgl",
+            // The ordinary gate and its same-head rerun (`full`) both switch.
+            for trigger in [
+                pr(),
+                Trigger::PullRequest {
+                    base: Some("a".repeat(40)),
+                    full: true,
+                },
             ] {
-                let cut = ran(path);
-                for name in &held {
-                    assert!(cut.contains(*name), "{prefix} {path}: {name}");
+                assert!(held.contains(&"test-full") && held.len() >= 3, "{held:?}");
+                for path in [
+                    "docs/releases/2026.12.6.md",
+                    "docs/releases/2026.12.6/guards.hgl",
+                ] {
+                    let cut = ran(&trigger, path);
+                    for name in &held {
+                        assert!(cut.contains(*name), "{prefix} {path}: {name}");
+                    }
+                    assert!(!cut.contains("test") && !cut.contains(&format!("{prefix}sdk-plain")));
                 }
-                assert!(!cut.contains("test") && !cut.contains(&format!("{prefix}sdk-plain")));
-            }
-            for path in [
-                "README.md",
-                "crates/hgl_parser/src/lib.rs",
-                "docs/releases.md",
-            ] {
-                let gate = ran(path);
-                assert!(gate.contains("test"), "{prefix} {path}");
-                assert!(
-                    held.iter().all(|name| !gate.contains(*name)),
-                    "{prefix} {path}"
-                );
+                for path in [
+                    "README.md",
+                    "crates/hgl_parser/src/lib.rs",
+                    "docs/releases.md",
+                ] {
+                    let gate = ran(&trigger, path);
+                    assert!(gate.contains("test"), "{prefix} {path}");
+                    assert!(
+                        held.iter().all(|name| !gate.contains(*name)),
+                        "{prefix} {path}"
+                    );
+                }
             }
         }
     }

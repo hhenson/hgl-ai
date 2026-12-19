@@ -1312,6 +1312,7 @@ async fn verdict_put_for(
             until: Some(until),
             tree: None,
             full: false,
+            release: false,
             reason: None,
         },
         None => match VerdictValue::of(s) {
@@ -1325,6 +1326,18 @@ async fn verdict_put_for(
     v.delivery = delivery;
     // Full only where the job asked for it and no step was chosen or left out by path.
     v.full = job.full && v.judged() && s.ran_full();
+    // The recipe this build ran says which steps make a release cut's pass; its own
+    // summary, held in hand, says they passed (hgl-ai#2441). A recipe the hub cannot give
+    // holds nothing, so the gate refuses a release cut it cannot show.
+    v.release = v.judged()
+        && match recipe_get(bus, &job.repo, Some(recipe)).await {
+            Ok(Some(stored)) => stored
+                .recipe
+                .release
+                .as_ref()
+                .is_some_and(|r| r.held(&stored.recipe, s.platform, &s.steps)),
+            _ => false,
+        };
     let text = v.render();
     // Legacy writers arbitrate through HGL_STATE. If the new bucket already has a
     // final value, use that value instead of introducing a contradictory legacy one.
