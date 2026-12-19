@@ -53,6 +53,29 @@ pub fn plan(sys: &dyn System, cfg: &Config, seat: &str, cwd: Option<PathBuf>) ->
             r.runtime
         ))
     })?;
+    // A login profile's directory goes to the session (hgl-ai#2453). Endpoint and
+    // token profiles only run in bridge turns: refused rather than run as native.
+    let login = match &r.profile {
+        None => None,
+        Some(name) => {
+            let profile = &cfg.profile[name];
+            let Some(var) = profile
+                .config_dir
+                .as_ref()
+                .and(hgl_ai_config::login::variable(profile.runtime))
+            else {
+                return Err(other(format!(
+                    "seat {seat}: profile {name} is not a login profile; `agent start` runs native and login-profile seats only"
+                )));
+            };
+            // The bridge's check: a relative path would resolve under the session's
+            // directory, an overlapping one would share another login.
+            let (_, dir) =
+                hgl_ai_config::login::checked_dir_with(cfg, name, &|p| Some(env.expand(p)))
+                    .map_err(|why| other(format!("seat {seat}: profile {name}: {why}")))?;
+            Some((var, dir))
+        }
+    };
     let task_dir = env
         .expand(&cfg.paths.work_root)
         .join(seat)
@@ -79,6 +102,14 @@ pub fn plan(sys: &dyn System, cfg: &Config, seat: &str, cwd: Option<PathBuf>) ->
     }
     if r.runtime == hgl_ai_proto::Runtime::Agy && env.os == crate::Os::MacOs {
         cmd = cmd.arg("-e").arg("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1");
+    }
+    if let Some((var, dir)) = &login {
+        cmd = cmd.arg("-e").arg(format!("{var}={}", dir.display()));
+        // The tmux server's environment can still carry a native credential.
+        cmd = cmd.arg("/usr/bin/env");
+        for key in hgl_ai_config::login::overriding_credentials(r.runtime) {
+            cmd = cmd.arg("-u").arg(*key);
+        }
     }
     let cmd = cmd.arg(bin.display().to_string()).args(runtime_args(&r));
     Ok(Launch {
@@ -270,6 +301,77 @@ effort = "high"
             "{:?}",
             linux_agy.cmd.args
         );
+    }
+
+    /// hgl-ai#2453: an interactive login-profile seat runs with its checked login
+    /// directory and no inherited credential; an endpoint profile, a relative or
+    /// missing directory and one inside another login are refused before tmux runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn login_profile_session_uses_its_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::Linux);
+        f.tool("codex");
+        f.tool("tmux");
+        let mut cfg = config();
+        cfg.models.insert(
+            Family::Gpt,
+            hgl_ai_config::TierModels {
+                frontier: "gpt-test-frontier".into(),
+                balanced: "gpt-test-balanced".into(),
+                fast: "gpt-test-fast".into(),
+            },
+        );
+        let login = |dir: &str| hgl_ai_config::Profile {
+            runtime: Runtime::Codex,
+            family: None,
+            env_file: None,
+            config_dir: Some(dir.into()),
+            oauth_token_file: None,
+            rotation_limit: None,
+        };
+        cfg.seats[0].binding.runtime = Runtime::Codex;
+        cfg.seats[0].binding.family = None;
+        cfg.seats[0].binding.profile = Some("codex-b".into());
+        let refused = |cfg: &Config| plan(&f, cfg, "claude", None).unwrap_err().to_string();
+        cfg.profile
+            .insert("codex-b".into(), login("logins/codex-b"));
+        let e = refused(&cfg);
+        assert!(e.contains("absolute path"), "{e}");
+        cfg.profile
+            .insert("codex-b".into(), login("~/logins/codex-b"));
+        let e = refused(&cfg);
+        assert!(e.contains("cannot inspect login directory"), "{e}");
+        let dir = f.env.home.join("logins/codex-b");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        cfg.profile
+            .insert("inner".into(), login("~/logins/codex-b/inner"));
+        let e = refused(&cfg);
+        assert!(e.contains("separate"), "{e}");
+        assert!(f.cmds.borrow().is_empty(), "{:?}", f.cmds.borrow());
+        cfg.profile.remove("inner");
+        let l = plan(&f, &cfg, "claude", None).unwrap();
+        let h = dir.canonicalize().unwrap().display().to_string();
+        assert!(
+            l.cmd.line().ends_with(&format!(
+                "-e CODEX_HOME={h} /usr/bin/env -u OPENAI_API_KEY -u CODEX_API_KEY /usr/bin/codex -m gpt-test-frontier -c model_reasoning_effort=high"
+            )),
+            "{}",
+            l.cmd.line()
+        );
+        cfg.profile.insert(
+            "vendor".into(),
+            hgl_ai_config::Profile {
+                env_file: Some("/vendor.env".into()),
+                config_dir: None,
+                ..login("")
+            },
+        );
+        cfg.seats[0].binding.profile = Some("vendor".into());
+        let e = refused(&cfg);
+        assert!(e.contains("not a login profile"), "{e}");
     }
 
     #[test]

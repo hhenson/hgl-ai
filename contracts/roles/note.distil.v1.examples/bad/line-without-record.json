@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "note-0312-7c1e",
+    "kind": "note.distil",
+    "v": 1,
+    "time": "20261219T090000Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo"
+    },
+    "to": "architect"
+  },
+  "body": {
+    "layer": "project",
+    "repo": "demo",
+    "lines": [
+      {
+        "line": "x"
+      }
+    ],
+    "from": "impl-demo#12, record 4"
+  }
+}

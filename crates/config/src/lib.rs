@@ -18,6 +18,7 @@ pub mod forge_install;
 pub mod github;
 pub mod install;
 pub mod lan;
+pub mod login;
 pub mod network;
 pub mod pool_migration;
 pub mod release;
@@ -1558,12 +1559,27 @@ impl Config {
             )));
         }
         for (name, profile) in &self.profile {
-            if name.parse::<Family>().is_err() || profile.runtime != Runtime::Claude {
-                return Err(ConfigError::Invalid(
-                    "invalid profile name or runtime".into(),
-                ));
+            if name.parse::<Family>().is_err() || !login::supported(profile.runtime) {
+                return Err(ConfigError::Invalid(format!(
+                    "invalid profile name or runtime: {name}; a profile's runtime is claude or codex (agy: hgl-ai#2453)"
+                )));
+            }
+            if profile.runtime == Runtime::Codex {
+                match &profile.config_dir {
+                    Some(path)
+                        if !path.trim().is_empty()
+                            && profile.env_file.is_none()
+                            && profile.oauth_token_file.is_none()
+                            && profile.family.is_none_or(|f| f == Family::Gpt) => {}
+                    _ => {
+                        return Err(ConfigError::Invalid(format!(
+                            "profile {name}: a codex profile needs config_dir alone (no env_file or oauth_token_file) and family gpt or none"
+                        )));
+                    }
+                }
             }
             match (&profile.env_file, &profile.config_dir, &profile.oauth_token_file) {
+                _ if profile.runtime == Runtime::Codex => {}
                 (Some(path), None, None) if !path.trim().is_empty() && profile.family.is_some() => {},
                 (None, Some(path), None) | (None, None, Some(path)) if !path.trim().is_empty() && profile.family.is_none_or(|f| f == Family::Claude) => {},
                 _ => return Err(ConfigError::Invalid("profile requires exactly one valid env_file, config_dir or oauth_token_file and a matching family".into())),
@@ -1918,11 +1934,14 @@ impl Config {
                     .profile
                     .get(name)
                     .ok_or_else(|| "unknown provider".to_string())?;
-                if p.runtime != Runtime::Claude || b.runtime != p.runtime {
-                    return Err("provider requires its configured Claude runtime".into());
+                if b.runtime != p.runtime {
+                    return Err(format!(
+                        "profile {name} requires its configured {} runtime",
+                        p.runtime
+                    ));
                 }
                 if b.family
-                    .is_some_and(|f| f != p.family.unwrap_or(Family::Claude))
+                    .is_some_and(|f| f != p.family.unwrap_or(native_family(p.runtime)))
                 {
                     return Err("binding family differs from provider".into());
                 }
@@ -1933,8 +1952,9 @@ impl Config {
         let requested_family = provider.and_then(|p| p.family).or(b.family);
         let (family, model) = match (&b.model, requested_family, b.tier) {
             (Some(m), f, None) => {
-                // A provider can map a native-looking alias to a different family.
-                let known = if provider.is_some() {
+                // An endpoint provider can map a native-looking alias to a different
+                // family; a login profile runs the native CLI and keeps its pin checks.
+                let known = if provider.is_some_and(|p| p.env_file.is_some()) {
                     None
                 } else if b.runtime == Runtime::Agy {
                     // Resolve the launched slug once. A shared exact match
@@ -2429,13 +2449,69 @@ model = "deepseek-flash[1m]"
             "runtime = \"claude\"\noauth_token_file = \"/t\"\nenv_file = \"/env\"\nfamily = \"vendor\"",
             "runtime = \"claude\"\noauth_token_file = \"/t\"\nfamily = \"gpt\"",
             "runtime = \"claude\"\noauth_token_file = \" \"",
-            "runtime = \"codex\"\nconfig_dir = \"/state\"",
+            "runtime = \"codex\"\nenv_file = \"/env\"\nfamily = \"vendor\"",
+            "runtime = \"codex\"\nconfig_dir = \"/state\"\nfamily = \"claude\"",
+            "runtime = \"codex\"\nconfig_dir = \"/state\"\noauth_token_file = \"/t\"",
+            "runtime = \"codex\"\nconfig_dir = \" \"",
+            "runtime = \"agy\"\nconfig_dir = \"/state\"",
+            "runtime = \"kimi\"\nconfig_dir = \"/state\"",
         ] {
             let cfg: Config =
                 toml::from_str(&format!("host = \"test\"\n[profile.example]\n{profile}\n"))
                     .unwrap();
             assert!(cfg.validate().is_err());
         }
+    }
+
+    #[test]
+    fn codex_login_profile_binds_only_codex_seats() {
+        let cfg: Config = toml::from_str(
+            r#"
+host = "test"
+[profile.codex-b]
+runtime = "codex"
+config_dir = "~/.config/hgl-ai/logins/codex-b"
+rotation_limit = 90
+[[seat]]
+name = "w1"
+role = "implementor"
+runtime = "codex"
+profile = "codex-b"
+model = "gpt-test"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let binding = &cfg.seats[0].binding;
+        let resolved = cfg.resolve(binding).unwrap();
+        assert_eq!(resolved.runtime, Runtime::Codex);
+        assert_eq!(resolved.family, Family::Gpt);
+        assert_eq!(resolved.profile.as_deref(), Some("codex-b"));
+        let mut claude = binding.clone();
+        claude.runtime = Runtime::Claude;
+        assert!(cfg.resolve(&claude).is_err());
+        let mut family = binding.clone();
+        family.family = Some(Family::Claude);
+        assert!(cfg.resolve(&family).is_err());
+        // A login profile keeps the native pin checks: a model known only as Claude
+        // is refused, with or without `family = "gpt"` on the profile.
+        let mut pinned = cfg.clone();
+        pinned.models.insert(
+            Family::Claude,
+            TierModels {
+                frontier: "claude-only-pin".into(),
+                balanced: "claude-only-balanced".into(),
+                fast: "claude-only-fast".into(),
+            },
+        );
+        let mut claude_pin = binding.clone();
+        claude_pin.model = Some("claude-only-pin".into());
+        assert!(pinned.resolve(&claude_pin).is_err());
+        pinned.profile.get_mut("codex-b").unwrap().family = Some(Family::Gpt);
+        assert!(pinned.resolve(&claude_pin).is_err());
+        let mut native = claude_pin.clone();
+        native.profile = None;
+        assert!(pinned.resolve(&native).is_err());
     }
 
     #[test]

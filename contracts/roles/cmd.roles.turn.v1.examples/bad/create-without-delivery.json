@@ -1,0 +1,85 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "notes_stream": 1734500000000000000,
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "implementor",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "opus",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12
+    },
+    "create": {
+      "kind": "implement",
+      "title": "Fix drain"
+    },
+    "notes": [
+      {
+        "seq": 115923,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "note-0007-7c1e",
+            "kind": "note.assign",
+            "v": 1,
+            "time": "20261218T163000Z",
+            "sender": "coordinator",
+            "to": "seat-a",
+            "about": {
+              "repo": "demo",
+              "issue": 12
+            }
+          },
+          "body": {
+            "text": "Read the issue body in full.\n",
+            "class": "complex"
+          }
+        }
+      }
+    ]
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": [
+      {
+        "kind": "req.builder.run",
+        "body": {
+          "id": "20261218-163500-4c2a19",
+          "repo": "demo",
+          "issue": 12,
+          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+          "purpose": "ready",
+          "unit": "demo",
+          "test": {
+            "release": true
+          }
+        },
+        "about": {
+          "repo": "demo",
+          "issue": 12,
+          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+        }
+      }
+    ]
+  }
+}

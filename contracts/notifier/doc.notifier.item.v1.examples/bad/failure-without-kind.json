@@ -1,0 +1,1 @@
+{ "id": "x3", "title": "A failure with no channel", "priority": "urgent", "link": "https://console.example/", "state": "unsent", "failures": [ { "reason": "refused" } ] }

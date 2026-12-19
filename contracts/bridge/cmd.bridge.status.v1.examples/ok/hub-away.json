@@ -1,0 +1,10 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 10,
+  "result": {
+    "error": "the hub cannot be reached",
+    "code": "hub"
+  }
+}

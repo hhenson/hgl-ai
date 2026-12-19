@@ -1,0 +1,16 @@
+{
+  "model": {
+    "turn": "20261219T083000Z-host-a-impl-demo-12-1-1",
+    "done": "Drain answers once; test added.",
+    "next": "Ready build.",
+    "open": "",
+    "found": "The ack path had no retry.",
+    "layer": [
+      {
+        "layer": "project",
+        "line": "Drain: ack after publish, key by id.",
+        "rests_on": "demo#12"
+      }
+    ]
+  }
+}

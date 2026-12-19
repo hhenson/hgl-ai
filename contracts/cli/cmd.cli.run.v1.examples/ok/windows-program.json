@@ -1,0 +1,8 @@
+{
+  "args": ["thread", "list"],
+  "group": "thread",
+  "unit": "owner",
+  "program": "units/owner/bin/hgl-ai-owner.exe",
+  "argv": ["thread", "list"],
+  "exit": 0
+}

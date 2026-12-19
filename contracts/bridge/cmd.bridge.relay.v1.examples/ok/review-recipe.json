@@ -1,0 +1,16 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "review_recipe": {
+      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "repo": "demo"
+    }
+  },
+  "reply": {
+    "ok": {
+      "repo": "demo",
+      "revision": 7
+    }
+  }
+}

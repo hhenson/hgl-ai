@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "seat-parts.v1: a seat, by its parts (page 3, \"What holds for every contract\", point 8). A part, not a message: an example is the value. A worker is three parts: its role, its repository and its number; a control seat its name; a control seat's topic its name, a repository and a number. No unit reads a seat out of its written name (`impl-hgl-ai#2734`, `review-final-hgl-ai#2734`, `designer-hgl-ai#2445`), which is for a person: so a review of a repository `final-x` and a final review of `x` are two workers. Where a seat stands in a subject or a key (`note.<seat>`, `doc.bridge.seat.<seat>`), it is `kind` and then these parts, each a token of its own: `worker.<role>.<repo>.<issue>`, `control.<name>`, `topic.<name>.<repo>.<issue>`. A part that holds a character which a key may not hold is written in the one reversible form of the common contracts (hgl-ai#2448); the `#` of a written name is in no key. Kept here until #2448 gives the common shape.",
+  "type": "object",
+  "properties": {
+    "kind": {
+      "enum": [
+        "worker",
+        "control",
+        "topic"
+      ],
+      "description": "A worker (bound to a task), a control seat, or a control seat's topic."
+    },
+    "role": {
+      "type": "string",
+      "pattern": "^(impl|review|debug|test|pin|review-[a-z][a-z0-9-]{0,30})$",
+      "description": "A worker's role, one token: `impl`, `review`, `debug`, `test`, `pin` (the pin updater), or `review-<stage>` for a stage that the rules document names (`review-final`)."
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "A control seat's own name, a row of the rules document: the controller, triage, the architect, the designer. The form of a control seat's name in doc.rules and of the envelope's `to`."
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+      "description": "The task's repository (v2 check_repo)."
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The task's number."
+    }
+  },
+  "required": [
+    "kind"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "kind": {
+          "const": "worker"
+        },
+        "name": {
+          "maxLength": 0
+        }
+      },
+      "required": [
+        "role",
+        "repo",
+        "issue"
+      ],
+      "description": "A worker: no `name`."
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "control"
+        },
+        "role": {
+          "maxLength": 0
+        },
+        "repo": {
+          "maxLength": 0
+        },
+        "issue": {
+          "maximum": 0
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "description": "A control seat: its name alone."
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "topic"
+        },
+        "role": {
+          "maxLength": 0
+        }
+      },
+      "required": [
+        "name",
+        "repo",
+        "issue"
+      ],
+      "description": "A control seat's topic: the seat's name and the task."
+    }
+  ]
+}

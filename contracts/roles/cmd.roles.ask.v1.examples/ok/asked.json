@@ -1,0 +1,21 @@
+{
+  "args": [
+    "--title",
+    "Drain wording",
+    "--priority",
+    "p2",
+    "--question",
+    "Keep the v2 drain wording?",
+    "--option",
+    "a:Keep it",
+    "--option",
+    "b:Use the card's",
+    "--suggest",
+    "b",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "id": "q-0123abcd"
+  }
+}

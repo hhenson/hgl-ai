@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "note-0001-7c1e",
+    "kind": "note.assign",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "to": "seat-a"
+  },
+  "body": {
+    "text": "[coord] Assign demo#12: fix the drain answer.\n",
+    "class": "complex"
+  }
+}

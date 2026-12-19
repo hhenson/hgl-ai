@@ -607,8 +607,8 @@ pub enum HubError {
     /// Exit code 10.
     #[error("hub unreachable at {url}: {reason}")]
     Unreachable { url: String, reason: String },
-    /// The hub refused what this identity may not publish, write or send.
-    #[error("the hub refused {subject}: this hub user ({who}) may not publish there")]
+    /// The hub refused what this identity may not publish, write, send or read.
+    #[error("the hub refused {subject}: this hub user ({who}) has no right to it")]
     Denied { subject: String, who: String },
     /// A compare-and-set lost: the key is not at the expected revision
     /// (`expected == 0`: the key already exists).
@@ -748,9 +748,47 @@ pub fn matches(filter: &str, subject: &str) -> bool {
     }
 }
 
+/// Whether the filter `allowed` matches every subject that the name or filter `wanted`
+/// matches: `evt.feed.>` covers `evt.feed.say` and `evt.feed.*`, and not `evt.>`.
+pub fn covers(allowed: &str, wanted: &str) -> bool {
+    let mut a = allowed.split('.');
+    let mut w = wanted.split('.');
+    loop {
+        match (a.next(), w.next()) {
+            (Some(">"), Some(_)) => return true,
+            (Some("*"), Some(token)) if token != ">" => {}
+            (Some(x), Some(y)) if x == y => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filter_covers_what_it_matches() {
+        for (allowed, wanted, covered) in [
+            ("evt.feed.say", "evt.feed.say", true),
+            ("evt.feed.>", "evt.feed.say", true),
+            ("evt.feed.>", "evt.feed.*", true),
+            ("evt.feed.>", "evt.feed.>", true),
+            ("evt.*.up", "evt.feed.up", true),
+            ("evt.feed.say", "evt.feed.>", false),
+            ("evt.feed.say", "evt.feed.*", false),
+            ("evt.feed.>", "evt.>", false),
+            ("evt.feed.>", "evt.feed", false),
+            ("evt.*.up", "evt.>", false),
+            ("evt.*.up", "evt.*.>", false),
+            ("evt.feed.say", "evt.feed.say.more", false),
+            ("doc.keeper.shelf.>", "doc.keeper.shelf", false),
+            ("doc.keeper.shelf.>", "doc.keeper.shelves.x", false),
+        ] {
+            assert_eq!(covers(allowed, wanted), covered, "{allowed} over {wanted}");
+        }
+    }
 
     #[test]
     fn names() {
@@ -798,7 +836,7 @@ mod tests {
     fn an_envelope_that_envelope_v1_refuses_is_not_read() {
         let dir = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/contracts/common/envelope.v1.examples"
+            "/../contracts/common/envelope.v1.examples"
         );
         let mut seen = 0;
         for (kind, good) in [("ok", true), ("bad", false)] {

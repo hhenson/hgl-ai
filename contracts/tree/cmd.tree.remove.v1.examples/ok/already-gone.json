@@ -1,0 +1,11 @@
+{
+  "args": [
+    "host-a=demo=12",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "the place host-a=demo=12 was removed at its end",
+    "code": "gone"
+  }
+}

@@ -455,9 +455,18 @@ impl AgentEnv {
         match self {
             Self::Host => true,
             Self::Screen => key == "CLAUDE_CONFIG_DIR",
+            // A provider, login profile or token turn carries its own credentials in the
+            // spec: no inherited login of any runtime reaches it (hgl-ai#2453).
             Self::Provider if cfg!(target_os = "linux") => {
                 !key.starts_with("ANTHROPIC_")
-                    && !matches!(key, "CLAUDE_CONFIG_DIR" | "CLAUDE_CODE_OAUTH_TOKEN")
+                    && !matches!(
+                        key,
+                        "CLAUDE_CONFIG_DIR"
+                            | "CLAUDE_CODE_OAUTH_TOKEN"
+                            | "CODEX_HOME"
+                            | "OPENAI_API_KEY"
+                            | "CODEX_API_KEY"
+                    )
             }
             Self::Provider => matches!(key, "GH_TOKEN" | "GITHUB_TOKEN"),
             Self::Seat(_) if matches!(key, "GH_TOKEN" | "GITHUB_TOKEN") => true,
@@ -468,7 +477,10 @@ impl AgentEnv {
                     | "ANTHROPIC_API_KEY"
                     | "ANTHROPIC_AUTH_TOKEN"
             ),
-            Self::Seat(Runtime::Codex) => matches!(key, "CODEX_HOME" | "OPENAI_API_KEY"),
+            // Both keys count as a native codex login at preflight (hgl-ai#2453).
+            Self::Seat(Runtime::Codex) => {
+                matches!(key, "CODEX_HOME" | "OPENAI_API_KEY" | "CODEX_API_KEY")
+            }
             Self::Seat(Runtime::Agy) => {
                 matches!(key, "GEMINI_API_KEY" | "AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
             }
@@ -2088,10 +2100,13 @@ mod tests {
                 AgentEnv::Seat(*rt).allows("ANTHROPIC_API_KEY".as_ref()),
                 *rt == Runtime::Claude
             );
-            assert_eq!(
-                AgentEnv::Seat(*rt).allows("OPENAI_API_KEY".as_ref()),
-                *rt == Runtime::Codex
-            );
+            for key in ["OPENAI_API_KEY", "CODEX_API_KEY"] {
+                assert_eq!(
+                    AgentEnv::Seat(*rt).allows(key.as_ref()),
+                    *rt == Runtime::Codex,
+                    "{key}"
+                );
+            }
             assert_eq!(
                 AgentEnv::Seat(*rt).allows("KIMI_CODE_HOME".as_ref()),
                 *rt == Runtime::Kimi
@@ -2104,6 +2119,18 @@ mod tests {
         let kimi = AgentEnv::Seat(Runtime::Kimi);
         assert!(!kimi.allows("KIMI_MODEL_API_KEY".as_ref()));
         assert!(!kimi.allows("GEMINI_API_KEY".as_ref()));
+        // A login profile turn sets its own directory; no inherited login reaches it.
+        for key in [
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "CODEX_HOME",
+            "OPENAI_API_KEY",
+            "CODEX_API_KEY",
+        ] {
+            assert!(!AgentEnv::Provider.allows(key.as_ref()), "{key}");
+        }
+        assert!(AgentEnv::Provider.allows("PATH".as_ref()));
     }
 
     #[test]
@@ -2125,6 +2152,60 @@ mod tests {
             );
             assert!(!AgentEnv::Screen.allows(key.as_ref()), "{key}");
         }
+    }
+
+    /// A codex login profile turn (hgl-ai#2453): inherited API keys and the native
+    /// `CODEX_HOME` are removed and the profile's directory is set.
+    #[test]
+    fn codex_login_turn_drops_inherited_keys_and_sets_its_home() {
+        let mut spec = sh("", std::path::Path::new("."));
+        spec.env = vec![("CODEX_HOME".into(), "profile/codex-b".into())];
+        let mut cmd = unattended::command(&spec.program).unwrap();
+        cmd.env("OPENAI_API_KEY", "bridge-openai-key")
+            .env("CODEX_API_KEY", "bridge-codex-key")
+            .env("CODEX_HOME", "native/.codex");
+        configure_child_env(
+            &mut cmd,
+            AgentEnv::Provider,
+            &spec,
+            Some(
+                ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME", "PATH"]
+                    .into_iter()
+                    .map(OsString::from),
+            ),
+        );
+        let edits: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        let edit = |key: &str| edits.get(std::ffi::OsStr::new(key)).copied();
+        assert_eq!(edit("OPENAI_API_KEY"), Some(None));
+        assert_eq!(edit("CODEX_API_KEY"), Some(None));
+        assert_eq!(edit("CODEX_HOME"), Some(Some("profile/codex-b".as_ref())));
+        assert_eq!(edit("PATH"), None);
+    }
+
+    /// A native codex seat signed in by `CODEX_API_KEY` alone keeps the key on the
+    /// filtered (macOS) path, as preflight counts it (hgl-ai#2453).
+    #[test]
+    fn native_codex_seat_keeps_a_key_only_login() {
+        let spec = sh("", std::path::Path::new("."));
+        let mut cmd = unattended::command(&spec.program).unwrap();
+        cmd.env("CODEX_API_KEY", "bridge-codex-key");
+        configure_child_env(
+            &mut cmd,
+            AgentEnv::Seat(Runtime::Codex),
+            &spec,
+            Some(
+                ["CODEX_API_KEY", "HGL_AI_HUB_CREDENTIAL"]
+                    .into_iter()
+                    .map(OsString::from),
+            ),
+        );
+        let edits: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        let edit = |key: &str| edits.get(std::ffi::OsStr::new(key)).copied();
+        assert_eq!(
+            edit("CODEX_API_KEY"),
+            Some(Some("bridge-codex-key".as_ref()))
+        );
+        assert_eq!(edit("HGL_AI_HUB_CREDENTIAL"), Some(None));
     }
 
     #[test]

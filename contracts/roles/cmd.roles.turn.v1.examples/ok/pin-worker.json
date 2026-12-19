@@ -1,0 +1,73 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261219T091000Z-host-a-pin-app-13-1-1",
+    "notes_stream": 1734500000000000000,
+    "seat": {
+      "kind": "worker",
+      "role": "pin",
+      "repo": "app",
+      "issue": 13
+    },
+    "role": "pin-updater",
+    "binding": {
+      "number": 1,
+      "host": "host-a"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "app",
+      "issue": 13
+    },
+    "notes": [
+      {
+        "seq": 116200,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "note-0200-7c1e",
+            "kind": "note.pin",
+            "v": 1,
+            "time": "20261218T163400Z",
+            "sender": "coordinator",
+            "about": {
+              "repo": "app",
+              "issue": 13
+            },
+            "to": "seat-p"
+          },
+          "body": {
+            "text": "[coord] Pin demo at 2c2d6c6f in app.\n",
+            "want": [
+              {
+                "path": "vendor/demo",
+                "sha": "2c2d6c6fe25b39721abd419a26d0e02e56d000b6",
+                "source": "demo main"
+              }
+            ],
+            "have": [
+              {
+                "path": "vendor/demo",
+                "sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344"
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": [],
+    "round_end": {
+      "head": "05f6811c308e8fe47a2ce6224bda092361a8dba4",
+      "branch": "task",
+      "pushed": true
+    }
+  }
+}

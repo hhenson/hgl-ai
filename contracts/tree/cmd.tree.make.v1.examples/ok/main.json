@@ -1,0 +1,21 @@
+{
+  "args": [
+    "--request",
+    "make.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "kind": "main",
+    "repo": "demo",
+    "user": {
+      "kind": "build",
+      "build": "20261219-091500-cd34ef"
+    }
+  },
+  "result": {
+    "key": "host-b=demo",
+    "dir": "main/demo",
+    "reused": true
+  }
+}

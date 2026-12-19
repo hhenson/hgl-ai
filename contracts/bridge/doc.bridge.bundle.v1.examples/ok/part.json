@@ -1,0 +1,11 @@
+{
+  "seat": {
+    "kind": "worker",
+    "role": "impl",
+    "repo": "demo",
+    "issue": 12
+  },
+  "number": 2,
+  "k": 1,
+  "data": "YWJj"
+}
