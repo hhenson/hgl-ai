@@ -180,3 +180,89 @@ async fn replay_after_each_publication_and_ack_boundary() {
         assert_eq!(get(&h, FIRST).await.unwrap().value["published"], true);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_yields_its_tree_before_the_fresh_build_starts() {
+    let (_, h) = hub();
+    h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+    let mut old = record(FIRST, "pass");
+    old["replaced"] = json!({"by":SECOND});
+    h.doc_create(&key(FIRST), old).await.unwrap();
+    let waiting = record(THIRD, "running");
+    let cancel = Cancel::default();
+    let (released, observed) = tokio::sync::oneshot::channel();
+    let follower = admit_while(h.as_ref(), &waiting, CLAIM, &cancel, async {
+        released.send(()).unwrap();
+        Ok(())
+    });
+    let fresh = async {
+        observed.await.unwrap();
+        h.doc_create(&key(SECOND), record(SECOND, "pass"))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(follower, fresh);
+    assert_eq!(result.unwrap().unwrap().0.id, SECOND);
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test]
+async fn task_removal_waits_for_the_landed_artifact_and_survives_restart() {
+    use std::{fs, path::Path};
+    for task_first in [false, true] {
+        let (_memory, h) = hub();
+        let place = tempfile::tempdir().unwrap();
+        let root = place.path().canonicalize().unwrap();
+        let tree = root.join("tree");
+        std::os::unix::fs::symlink(
+            Path::new("tests/support/tree").canonicalize().unwrap(),
+            &tree,
+        )
+        .unwrap();
+        let cfg:crate::lane::Settings=serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused","tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
+        let worker = Worker::new(Lane::new(cfg.clone()).await.unwrap());
+        for (id, purpose, issue) in [(FIRST, "gate", 40), (SECOND, "iterate", 12)] {
+            let mut item = record(id, "pass");
+            item["issue"] = issue.into();
+            item["purpose"] = purpose.into();
+            item["published"] = true.into();
+            h.doc_create(&key(id), item).await.unwrap();
+            fs::create_dir_all(root.join("artifacts").join(id)).unwrap();
+        }
+        let mut artifact = record(THIRD, "running");
+        artifact["purpose"] = "artifact".into();
+        artifact["landing"] = 11.into();
+        let rev = h.doc_create(&key(THIRD), artifact.clone()).await.unwrap();
+        let mut parts = [
+            json!({"repo":"demo","pr":40,"builds":[THIRD]}),
+            json!({"task":{"repo":"demo","issue":12}}),
+        ];
+        if task_first {
+            parts.reverse();
+        }
+        for part in parts {
+            worker.record_landing(h.as_ref(), 11, part).await.unwrap();
+            assert!(!root.join("removed").exists());
+        }
+        artifact["status"] = "pass".into();
+        artifact["reused"] = json!({"from":FIRST,"how":"pass","host":"host-a"});
+        artifact["published"] = true.into();
+        h.doc_update(&key(THIRD), artifact, rev).await.unwrap();
+        if task_first {
+            worker.artifact_ended(h.as_ref(), THIRD).await.unwrap();
+        }
+        let restarted = Worker::new(Lane::new(cfg).await.unwrap());
+        restarted.reconcile_runs(h.clone()).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("removed")).unwrap(),
+            "host-a=demo=12\nhost-a=demo=40\n"
+        );
+        assert!(root.join("artifacts").join(FIRST).is_dir());
+        assert!(!root.join("artifacts").join(SECOND).exists());
+        assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["gone"], true);
+        assert_eq!(
+            get(h.as_ref(), SECOND).await.unwrap().value["removed"],
+            true
+        );
+    }
+}

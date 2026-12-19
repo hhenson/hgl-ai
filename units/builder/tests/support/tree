@@ -9,6 +9,9 @@ case "$1" in
     cat "$4" >> "$root/freed"
     printf '\n' >> "$root/freed"
     cat "$root/free.json" ;;
+  remove)
+    printf '%s\n' "$2" >> "$root/removed"
+    printf '{"key":"%s","marked":true}\n' "$2" ;;
   list)
     cat "$root/list.json" ;;
   *) exit 2 ;;

@@ -21,6 +21,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
+mod landing;
 mod owner;
 #[cfg(test)]
 mod tests;
@@ -126,6 +127,8 @@ pub struct Worker {
     lane: Arc<Lane>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: Arc<tokio::sync::Semaphore>,
+    main_tree: Arc<tokio::sync::Semaphore>,
+    cleanup: Arc<tokio::sync::Mutex<()>>,
     finished: Arc<tokio::sync::Notify>,
 }
 impl Worker {
@@ -136,6 +139,8 @@ impl Worker {
             lane: Arc::new(lane),
             active: Default::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
+            main_tree: Arc::new(tokio::sync::Semaphore::new(1)),
+            cleanup: Default::default(),
         }
     }
     fn initial(&self, h: &dyn Hub, id: &str, asked: Value) -> Value {
@@ -197,6 +202,9 @@ impl Worker {
                 }
             }
 
+            if let Err(e) = worker.artifact_ended(h.as_ref(), &id).await {
+                tracing::error!(%id,%e,"landing needs recovery");
+            }
             worker.active.lock().unwrap().remove(&id);
             worker.finished.notify_one();
         });
@@ -209,6 +217,13 @@ impl Worker {
         let r = &mut d.value;
         // An end request must be able to stop a queued build even when
         // every execution slot is occupied.
+        // Every unit of a landing uses the repository's one main tree.
+        // Wait for siblings outside the execution slots.
+        let mut main_guard = if matches!(r["purpose"].as_str(), Some("artifact" | "release")) {
+            Some(acquire(&self.main_tree, cancel).await?)
+        } else {
+            None
+        };
         let permit = acquire(&self.slots, cancel).await?;
         ensure!(
             r["status"] == "queued" && r["host"] == self.lane.cfg.host,
@@ -237,7 +252,6 @@ impl Worker {
             return finish(h.as_ref(), d, Some("no eligible builder")).await;
         }
         ensure!(!cancel.is_cancelled(), "ended");
-        let lane = self.lane.clone();
         if let Some(id) = r["for"].as_str() {
             let named = get(h.as_ref(), id).await?;
             let source = get(h.as_ref(), work(&named.value)).await?;
@@ -255,13 +269,9 @@ impl Worker {
         // lost, recovery looks up this build's user with tree list.
         r["taking_tree"] = true.into();
         d.revision = h.doc_update(&d.name, r.clone(), d.revision).await?;
-        let input = r.clone();
-        let prepared =
-            tokio::task::spawn_blocking(move || lane.prepare(&input, Value::Null)).await??;
-        let mut job = prepared;
-        let tree_key = job.tree_key.clone();
+        let mut job = self.prepare(h.as_ref(), r).await?;
+        let mut tree_key = job.tree_key.clone();
         if r["unit"] == "release" {
-            self.resolve_packages(h.as_ref(), &mut job, r).await?;
             r["packed"] = job.packed.clone();
         }
         if matches!(field(r, "purpose")?, "release" | "artifact") {
@@ -277,7 +287,15 @@ impl Worker {
         // A follower holds no execution permit. In particular, it can
         // wait for a fresh build queued behind it on a single-slot lane.
         drop(permit);
-        let summary = if let Some((leader, how)) = admit_work(h.as_ref(), r, &name, cancel).await? {
+        let mut released = false;
+        let answer = admit_while(h.as_ref(), r, &name, cancel, async {
+            self.free(&tree_key, id).await?;
+            drop(main_guard.take());
+            released = true;
+            Ok(())
+        })
+        .await?;
+        let summary = if let Some((leader, how)) = answer {
             let own = crate::driver::start(
                 &job.meta,
                 self.lane.exec.as_ref(),
@@ -290,12 +308,31 @@ impl Worker {
             answer.tree = Some(job.tree.clone());
             answer
         } else {
+            // If a leader did not run, take a new checkout and verify
+            // the inputs again before acting on its vacated claim.
+            let _retaken =
+                if released && matches!(r["purpose"].as_str(), Some("artifact" | "release")) {
+                    Some(acquire(&self.main_tree, cancel).await?)
+                } else {
+                    None
+                };
             let _permit = acquire(&self.slots, cancel).await?;
-            self.execute(h.clone(), r, job, cancel.clone()).await?
+            if released {
+                job = self.prepare(h.as_ref(), r).await?;
+                ensure!(
+                    job.identity.key() == name,
+                    "build inputs changed while waiting"
+                );
+                tree_key = job.tree_key.clone();
+            }
+            let result = self.execute(h.clone(), r, job, cancel.clone()).await?;
+            self.free(&tree_key, id).await?;
+            released = true;
+            result
         };
-        let lane = self.lane.clone();
-        let user = id.to_owned();
-        tokio::task::spawn_blocking(move || lane.free(&tree_key, &user)).await??;
+        if !released {
+            self.free(&tree_key, id).await?;
+        }
         r.as_object_mut().unwrap().remove("taking_tree");
         let mut portable = crate::summary::bounded(&summary);
         portable.tests = Default::default();
@@ -315,6 +352,22 @@ impl Worker {
             r["reason"] = "build stopped".into();
         }
         finish(h.as_ref(), d, None).await
+    }
+    async fn prepare(&self, h: &dyn Hub, r: &Value) -> Result<Prepared> {
+        let lane = self.lane.clone();
+        let input = r.clone();
+        let mut job =
+            tokio::task::spawn_blocking(move || lane.prepare(&input, Value::Null)).await??;
+        if r["unit"] == "release" {
+            self.resolve_packages(h, &mut job, r).await?;
+        }
+        Ok(job)
+    }
+    async fn free(&self, key: &str, id: &str) -> Result<()> {
+        let lane = self.lane.clone();
+        let tree = key.to_owned();
+        let user = id.to_owned();
+        tokio::task::spawn_blocking(move || lane.free(&tree, &user)).await?
     }
     async fn execute(&self, h: Bus, r: &Value, job: Prepared, cancel: Cancel) -> Result<Summary> {
         let lane = self.lane.clone();
@@ -373,7 +426,7 @@ impl Worker {
                 self.recover(h.as_ref(), id, "builder restarted").await?;
             }
         }
-        Ok(())
+        self.resume_landings(h.as_ref()).await
     }
     async fn recover(&self, h: &dyn Hub, id: &str, why: &str) -> Result<()> {
         let mut d = get(h, id).await?;
@@ -436,12 +489,24 @@ async fn acquire<'a>(
 
 /// One revision arbitrates the decision for a fingerprint. Follow only
 /// the work record, even when the statement that led here was reused.
+#[cfg(test)]
 async fn admit_work(
     h: &dyn Hub,
     r: &Value,
     name: &str,
     cancel: &Cancel,
 ) -> Result<Option<(Summary, ReuseKind)>> {
+    admit_while(h, r, name, cancel, async { Ok(()) }).await
+}
+
+async fn admit_while(
+    h: &dyn Hub,
+    r: &Value,
+    name: &str,
+    cancel: &Cancel,
+    release: impl std::future::Future<Output = Result<()>>,
+) -> Result<Option<(Summary, ReuseKind)>> {
+    let mut release = Some(release);
     let b = asked_body(&r["asked"]);
     if (b["measurement"] == true || b["cold"] == true) && r["replaces"].is_null() {
         return Ok(None);
@@ -466,6 +531,9 @@ async fn admit_work(
             {
                 crate::build::check_build_id(next)?;
                 ensure!(seen.insert(next.to_owned()), "invalid replacement chain");
+                if let Some(free) = release.take() {
+                    free.await?;
+                }
                 let mut watch = h.doc_watch(&key(next)).await?;
                 tokio::select! {
                     v=watch.next()=>d=v.context("replacement disappeared")??,
@@ -475,6 +543,9 @@ async fn admit_work(
             if pending(&d.value)
                 && (d.value["fingerprint"].is_null() || d.value["fingerprint"] == name)
             {
+                if let Some(free) = release.take() {
+                    free.await?;
+                }
                 attached = Some(d.name.clone());
                 let mut watch = h.doc_watch(&d.name).await?;
                 while pending(&d.value) {
@@ -541,6 +612,7 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         "asked",
         "published",
         "artifact_source",
+        "landing",
         "fingerprint",
         "replaced",
         "replacement",
@@ -846,6 +918,7 @@ impl Jobs for Worker {
                 .as_ref()
                 .and_then(|a| a.repo.as_deref())
                 .context("no repository")?;
+            let mut builds = Vec::new();
             for unit in b["units"].as_array().context("no units")? {
                 let name = field(unit, "unit")?;
                 for platform in unit["platforms"]
@@ -857,24 +930,41 @@ impl Jobs for Worker {
                     let (os, arch) = platform.split_once('-').context("bad platform")?;
                     let id = next_id(m, &format!("{name}-{platform}"));
                     let body = json!({"repo":repo,"id":id,"unit":name,"head":main,"purpose":"artifact","platform":os,"arch":if arch=="arm64"{"aarch64"}else{arch}});
-                    let r = self.initial(
+                    let mut r = self.initial(
                         h.as_ref(),
                         &id,
                         json!({"event":{"kind":m.env.kind,"id":m.env.id,"body":body}}),
                     );
+                    r["landing"] = m.place.seq.into();
                     self.submit(h.clone(), r).await?;
+                    builds.push(id);
                 }
             }
+            let pr = m.env.about.as_ref().and_then(|a| a.pr);
+            self.record_landing(
+                h.as_ref(),
+                m.place.seq,
+                json!({"repo":repo,"pr":pr,"builds":builds}),
+            )
+            .await?;
         } else if b["state"] == "applied"
             && matches!(b["action"].as_str(), Some("landed" | "closed"))
         {
             let task = m.env.about.as_ref().context("no task")?;
-            self.remove(
-                h.as_ref(),
-                task.repo.as_deref().context("missing repo")?,
-                task.issue.context("no issue")?,
-            )
-            .await?;
+            let repo = task.repo.as_deref().context("missing repo")?;
+            let issue = task.issue.context("no issue")?;
+            if b["action"] == "landed"
+                && let Some(trigger) = b["trigger"].as_u64().filter(|&seq| seq > 0)
+            {
+                self.record_landing(
+                    h.as_ref(),
+                    trigger,
+                    json!({"task":{"repo":repo,"issue":issue}}),
+                )
+                .await?;
+            } else {
+                self.remove(h.as_ref(), repo, issue).await?;
+            }
         }
         Ok(())
     }
