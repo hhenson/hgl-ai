@@ -10,14 +10,14 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | --- | --- |
 | `hub` | The trait, the envelope, a message with its place, a revision. |
 | `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
-| `hub::nats`, `hub::cred` | The hub on NATS: hgl-ai#2384. |
+| `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`. |
 | `service` | `up`, `health`, `override` with `skip` and `unskip`, the aside documents; an override's claim and record. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 3, 10. |
 | `way` | The override, its record, a message set aside, the reply, health, up. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
-| `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`. |
+| `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
 
 The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
 `env` and `body`; one it cannot read is acknowledged and stops nothing.

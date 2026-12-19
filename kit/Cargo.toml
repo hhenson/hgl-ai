@@ -32,6 +32,8 @@ uuid = { version = "1", features = ["v4"] }
 # The hub on NATS (hgl-ai#2384).
 async-nats = "0.42"
 nkeys = "0.4"
+sha2 = "0.10"
+time = "0.3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
