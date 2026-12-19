@@ -109,8 +109,13 @@ impl Replacement<'_> {
         report.order.clone_from(&preference.prs);
         if !saved.matches_order(&preference) {
             report.messages.push(format!(
-                "Landing order changed to {:?}. Waiting for a fresh projection.",
-                preference.prs
+                "Landing order changed to {:?}. Waiting for a fresh projection \
+                 (order revision {} saved {}, train revision {} saved {}).",
+                preference.prs,
+                preference.revision,
+                saved.order_revision,
+                preference.train_revision,
+                saved.train_revision
             ));
             return Ok(report.wait_for_refresh());
         }

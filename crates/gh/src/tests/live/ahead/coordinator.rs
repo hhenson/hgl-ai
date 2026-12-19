@@ -2455,6 +2455,43 @@ async fn manual_gate_follows_the_coordinators_train_flag_not_the_callers() {
 }
 
 #[tokio::test]
+async fn an_order_that_shrinks_to_empty_waits_naming_revisions_until_the_coordinator_saves() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    bus.state_put("train.order.demo", "8").await.unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let saved = t.snapshot().await["order_revision"].as_u64().unwrap();
+    // The prune empties the order (hgl-ai#2463).
+    let live = bus.state_put("train.order.demo", " ").await.unwrap();
+    let stale = t.ask("7 8").await;
+    assert!(stale.awaiting_refill, "{stale:?}");
+    let message = stale.messages.join("\n");
+    assert!(
+        message.contains(&format!("order revision {live} saved {saved}")),
+        "{message}"
+    );
+    assert!(message.contains("train revision 0 saved 0"), "{message}");
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let fresh = t.ask("7 8").await;
+    assert!(!fresh.awaiting_refill, "{fresh:?}");
+    assert!(
+        fresh
+            .messages
+            .iter()
+            .all(|m| !m.contains("Landing order changed")),
+        "{:?}",
+        fresh.messages
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn a_clean_reply_after_interrupted_eviction_still_needs_a_pass() {
     let t = Rig::start(false).await;
     let bus = &t.r.b;
