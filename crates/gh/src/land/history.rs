@@ -140,6 +140,32 @@ pub(crate) async fn conflicting_heads(
     Ok(conflicts)
 }
 
+/// The commits of `head` not on `main` in a checkout holding both (hgl-ai#2275).
+pub(crate) async fn unlanded(
+    path: &Path,
+    main: &str,
+    head: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    for sha in [main, head] {
+        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    }
+    let not_main = format!("^{main}");
+    let out = run(path, &["rev-list", head, &not_main, "--"], None).await?;
+    if !out.status.success() {
+        return Err(Error::Invalid("git rev-list failed".into()));
+    }
+    std::str::from_utf8(&out.stdout)
+        .map_err(|_| Error::Invalid("git rev-list gave invalid output".into()))?
+        .lines()
+        .map(|sha| match hgl_ai_proto::check_head(sha) {
+            Ok(()) => Ok(sha.to_owned()),
+            Err(_) => Err(Error::Invalid(
+                "git rev-list gave an invalid commit ID".into(),
+            )),
+        })
+        .collect()
+}
+
 pub(crate) async fn is_ancestor(path: &Path, ancestor: &str, head: &str) -> Result<bool> {
     match run(path, &["merge-base", "--is-ancestor", ancestor, head], None)
         .await?

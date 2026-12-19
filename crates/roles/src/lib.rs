@@ -15,9 +15,9 @@ mod service;
 mod soft_limit;
 pub(crate) mod turn;
 
-#[cfg(feature = "test-util")]
-pub use note_send::publish_review_fixture;
 pub use note_send::{AssignmentPublisher, LandCheck, NotePublishers, ReviewImporter};
+#[cfg(feature = "test-util")]
+pub use note_send::{publish_land_fixture, publish_review_fixture};
 pub use service::{Deps, Service};
 
 /// A standing fleet `Ready` comment on the task's open pull request at its pushed head
