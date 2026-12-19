@@ -2287,6 +2287,82 @@ async fn the_manual_and_ready_gates_hold_a_release_cut_to_the_nightlys_steps() {
     t.r.stop().await;
 }
 
+/// hgl-ai#2441: the coordinator's look holds a release cut to the nightly's steps: a
+/// reduced pass of its tree under another base is no pass of it, so the build is scheduled.
+#[tokio::test]
+async fn the_coordinator_asks_for_the_nightlys_steps_of_a_release_cut_a_reduced_pass_does_not_hold()
+{
+    let t = Rig::start(false).await;
+    let recipe = format!("{GATE_RECIPE}[release]\npaths = [\"g.txt\"]\nsteps = [\"check\"]\n");
+    hgl_ai_build::store::recipe_put(&t.r.b, &recipe, None)
+        .await
+        .unwrap();
+    // A reduced pass of PR 7's landing tree, made for another base.
+    let tree = git(
+        &t.r.seed,
+        &["merge-tree", "--write-tree", &t.main, &t.r.head],
+    );
+    t.pass(7, t.r.name, &t.r.head, &"1".repeat(40), &tree).await;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(t.jobs().await.len(), 1, "the release build is scheduled");
+    t.r.stop().await;
+}
+
+/// The same pass is reused where the recipe declares no release gate.
+#[tokio::test]
+async fn the_coordinator_reuses_a_reduced_pass_where_the_recipe_declares_no_release() {
+    let t = Rig::start(false).await;
+    let tree = git(
+        &t.r.seed,
+        &["merge-tree", "--write-tree", &t.main, &t.r.head],
+    );
+    t.pass(7, t.r.name, &t.r.head, &"1".repeat(40), &tree).await;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    assert!(t.jobs().await.is_empty());
+    t.r.stop().await;
+}
+
+/// hgl-ai#2441: a pass read through a shared dispatch (the build was asked for another pull
+/// request) is judged as the pair's own: a reduced one is none of a release cut.
+#[tokio::test]
+async fn a_pass_of_a_shared_dispatch_is_judged_for_a_release_cut_by_the_queue_and_by_ready() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let recipe = format!("{GATE_RECIPE}[release]\npaths = [\"g.txt\"]\nsteps = [\"check\"]\n");
+    hgl_ai_build::store::recipe_put(bus, &recipe, None)
+        .await
+        .unwrap();
+    let report = t.ask("7").await;
+    let pos = &report.positions[0];
+    // The dispatch of the pair belongs to another pull request, whose reduced pass it reads.
+    for key in bus.state_keys("gate.build.").await.unwrap() {
+        let mut dispatch: Value =
+            serde_json::from_str(&bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+        dispatch["pr"] = json!(80);
+        bus.state_put(&key, &dispatch.to_string()).await.unwrap();
+    }
+    t.pass(80, t.r.name, &pos.head, &pos.base, &pos.tree).await;
+    // The queue's gate, which follows the active job, and the Ready ask on main.
+    let again = t.ask("7").await;
+    assert!(
+        matches!(&again.positions[0].states[0].1, VerdictState::NotRun(why) if why.contains("release cut")),
+        "{:?}",
+        again.positions[0].states
+    );
+    let ready = t.gate(&t.main, 7).await;
+    assert!(
+        matches!(&ready, VerdictState::NotRun(why) if why.contains("release cut")),
+        "{ready:?}"
+    );
+    t.r.stop().await;
+}
+
 #[tokio::test]
 async fn manual_gate_publishes_a_lone_candidates_unsent_ready_intent_once_at_ready_priority() {
     use sha2::{Digest, Sha256};
@@ -2789,6 +2865,109 @@ async fn after_landing_follow_the_original_dispatch_and_the_new_gate_pair() {
     assert!(matches!(&report.positions[0].states[0].1, VerdictState::Fail(v) if v == &raw));
     t.reconcile(&mut coord, true).await.unwrap();
     assert_eq!(t.snapshot().await["targets"], json!([]));
+    t.r.stop().await;
+}
+
+/// hgl-ai#2441: a failed release cut is readmitted only by passes of the nightly's steps.
+#[tokio::test]
+async fn a_failed_release_cut_is_readmitted_only_by_the_nightlys_steps() {
+    use hgl_ai_proto::build::verdict_key;
+    let mut t = Rig::start(false).await;
+    let release = format!("{GATE_RECIPE}[release]\npaths = [\"b.txt\"]\nsteps = [\"check\"]\n");
+    hgl_ai_build::store::recipe_put(&t.r.b, &release, None)
+        .await
+        .unwrap();
+    let mut coord = Coordinator::default();
+    let bus = &t.r.b;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let old = t.snapshot().await;
+    let pos = &old["positions"][1];
+    let base = pos["base"].as_str().unwrap();
+    let tree = pos["tree"].as_str().unwrap();
+    let recipe = t.r.rev().await;
+    let other = if t.r.name == "linux" { "mac" } else { "linux" };
+    t.s.gates
+        .get_mut("demo")
+        .unwrap()
+        .verdicts
+        .push(other.into());
+    // The first platform's exact-pair dispatch belongs to another PR.
+    // It has already finished, so no queued run is subject to cancellation.
+    let job = &t.jobs().await[1];
+    let mut run = t.run(job).await;
+    run.status = BuildStatus::Fail;
+    runs::run_put(bus, &run).await.unwrap();
+    for key in bus.state_keys("gate.build.").await.unwrap() {
+        let mut dispatch: Value =
+            serde_json::from_str(&bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+        if dispatch["pr"] == 8 {
+            dispatch["pr"] = json!(80);
+            bus.state_put(&key, &dispatch.to_string()).await.unwrap();
+        }
+    }
+    for (pr, name, suffix) in [(80, t.r.name, "aabc01"), (8, other, "aabc02")] {
+        let key = verdict_key("demo", pr, name, &t.b, base, recipe);
+        let raw = format!(
+            "{} {base} fail 20261212-100000-{suffix} parked r{recipe} tree={tree}",
+            t.b
+        );
+        bus.state_put(&key, &raw).await.unwrap();
+    }
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(
+        t.snapshot().await["failed"]["8"]["pending"]
+            .as_object()
+            .unwrap()
+            .len(),
+        2
+    );
+    let author = Seat::new("w1").unwrap();
+    let mut ready = Note::new(
+        author.clone(),
+        t.s.controller.clone(),
+        Kind::Ready,
+        "[codex] Ready",
+    );
+    ready.repo = Some("demo".into());
+    ready.issue = 8;
+    ready.head = Some(t.b.clone());
+    bus.send(&ready).await.unwrap();
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(t.snapshot().await["targets"].as_array().unwrap().len(), 1);
+    let notes = || bus.read_page(std::slice::from_ref(&author), 1, 10);
+    assert_eq!(notes().await.unwrap().0.len(), 2);
+    t.review(8, &t.b, Verdict::Clean).await;
+    let alone = git(&t.r.seed, &["merge-tree", "--write-tree", &t.main, &t.b]);
+    t.pass(8, t.r.name, &t.b, &t.main, &alone).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"].as_array().unwrap().len(), 1);
+    t.pass(8, other, &t.b, &t.main, &alone).await;
+    // The rejected projection is reusable, the verdict must be reread.
+    // The reduced passes of the tree alone are no readmission of a release cut, though
+    // nothing fails it now.
+    t.reconcile(&mut coord, false).await.unwrap();
+    for (pr, name) in [(80, t.r.name), (8, other)] {
+        bus.state_del(&verdict_key("demo", pr, name, &t.b, base, recipe))
+            .await
+            .unwrap();
+    }
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"].as_array().unwrap().len(), 1);
+    // The nightly's steps passed on its own: it is readmitted.
+    for name in [t.r.name, other] {
+        let key = verdict_key("demo", 8, name, &t.b, &t.main, recipe);
+        let raw = format!(
+            "{} {} pass 20261212-100000-aaa124 parked r{recipe} tree={alone} scope=release",
+            t.b, t.main
+        );
+        bus.verdict_put(&key, &raw).await.unwrap();
+    }
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"], old["targets"]);
     t.r.stop().await;
 }
 

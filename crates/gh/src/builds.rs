@@ -780,6 +780,20 @@ fn only_release_passes(found: &mut Vec<(String, VerdictValue)>) {
     found.retain(|(_, v)| v.word != VerdictWord::Pass || v.release);
 }
 
+/// Keep of the judged `found` values the passes a pull request that is `cut` accepts
+/// (hgl-ai#2441): the release passes of a cut, none where it could not be classified.
+pub(crate) fn passes_held(
+    found: &mut Vec<(String, VerdictValue)>,
+    cut: &crate::gate::release::Cut,
+) {
+    use crate::gate::release::Cut;
+    match cut {
+        Cut::No => {}
+        Cut::Yes => only_release_passes(found),
+        Cut::Unknown(_) => found.retain(|(_, v)| v.word != VerdictWord::Pass),
+    }
+}
+
 /// The reused state among judged `found` values for `tree`: a `pass` when no `fail` of the
 /// same tree contradicts it.
 fn reuse(found: &[(String, VerdictValue)], tree: &str) -> Option<VerdictState> {
@@ -1418,7 +1432,9 @@ async fn try_verdict_for(
         }
         match result {
             Err(Error::Bus(BusError::Conflict { .. })) => continue,
-            result => return result.map(Some),
+            // A shared dispatch and a final summary read their own verdict: judge it as
+            // the recorded one is.
+            result => return result.map(|state| Some(crate::gate::release::judge(state, &cut))),
         }
     }
     Err(Error::Invalid("gate build request kept changing".into()))
@@ -2371,6 +2387,26 @@ mod tests {
         let mut contradicted = vec![release, fail.clone()];
         only_release_passes(&mut contradicted);
         assert_eq!(reuse(&contradicted, &t), None);
+    }
+
+    /// hgl-ai#2441: each classification keeps the passes it accepts, and every fail.
+    #[test]
+    fn each_classification_keeps_the_passes_it_accepts() {
+        use crate::gate::release::Cut;
+        let reduced = judged_value('2', "pass", '7');
+        let mut release = judged_value('3', "pass", '7');
+        release.1.release = true;
+        let fail = judged_value('4', "fail", '7');
+        let all = vec![reduced.clone(), release.clone(), fail.clone()];
+        for (cut, kept) in [
+            (Cut::No, all.clone()),
+            (Cut::Yes, vec![release, fail.clone()]),
+            (Cut::Unknown("no Git".into()), vec![fail]),
+        ] {
+            let mut found = all.clone();
+            passes_held(&mut found, &cut);
+            assert_eq!(found, kept, "{cut:?}");
+        }
     }
 
     /// hgl-ai#600: a pass of the tree that would land is reused; another tree's is not;

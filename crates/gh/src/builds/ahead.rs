@@ -82,6 +82,23 @@ impl Position {
         trees
     }
 
+    /// The state of a verdict of this position as the gate accepts it (hgl-ai#2441): a
+    /// reduced pass is none of a release cut. A position saved before its classification
+    /// was kept stands as no cut.
+    fn judge(&self, state: super::VerdictState) -> super::VerdictState {
+        match &self.release {
+            Some(cut) => crate::gate::release::judge(state, cut),
+            None => state,
+        }
+    }
+
+    /// Keep of the judged `found` values of this position's tree the passes it accepts.
+    fn passes_held(&self, found: &mut Vec<(String, hgl_ai_proto::build::VerdictValue)>) {
+        if let Some(cut) = &self.release {
+            super::passes_held(found, cut);
+        }
+    }
+
     fn want<'a>(&'a self, repo: &'a str, name: &'a str, recipe: u64) -> Want<'a> {
         Want {
             forge: None,
@@ -178,6 +195,7 @@ async fn project(
     repo: &str,
     main: &str,
     targets: &[Target],
+    recipe: u64,
 ) -> Result<Report> {
     let mut report = Report::default();
     let mut heads = Vec::new();
@@ -218,7 +236,7 @@ async fn project(
             break;
         };
         let url = projection.url()?;
-        let cut = crate::gate::release::position_cut(bus, url, repo, &head, &base).await?;
+        let cut = crate::gate::release::position_cut(bus, url, repo, &head, &base, recipe).await?;
         let skip = cut == crate::gate::release::Cut::No
             && history::skips_paths(url, &base, &head, &patterns).await?;
         let pos = Position {
@@ -362,7 +380,7 @@ impl Queue {
             if s.gate_ahead(repo) {
                 return Box::pin(request.join(forge, s, &main, targets)).await;
             }
-            let mut report = project(forge, bus, s, repo, &main, targets).await?;
+            let mut report = project(forge, bus, s, repo, &main, targets, request.recipe).await?;
             revalidate(forge, repo, &main, &mut report, false).await?;
             self.replace(forge, &request, targets, &mut report, None)
                 .await?;

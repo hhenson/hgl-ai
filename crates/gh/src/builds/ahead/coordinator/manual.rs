@@ -226,7 +226,9 @@ impl Replacement<'_> {
                     return Ok(report);
                 };
                 // A release cut is gated on the nightly's steps whatever the exemption.
-                let cut = crate::gate::release::position_cut(bus, dir, repo, head, main).await?;
+                let cut =
+                    crate::gate::release::position_cut(bus, dir, repo, head, main, self.recipe)
+                        .await?;
                 positions.push(Position {
                     pr: *pr,
                     head: head.clone(),
@@ -297,7 +299,9 @@ impl Replacement<'_> {
                     .and_then(|platform| active.matching(&want, platform, &pos.tree))
                 {
                     match Box::pin(verdict_for(bus, Requests::InspectAhead, None, &want)).await? {
-                        judged @ (VerdictState::Pass(_) | VerdictState::Fail(_)) => judged,
+                        judged @ (VerdictState::Pass(_) | VerdictState::Fail(_)) => {
+                            pos.judge(judged)
+                        }
                         _ => VerdictState::Building(id.into()),
                     }
                 } else if manual {

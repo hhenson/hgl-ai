@@ -71,13 +71,15 @@ pub(crate) async fn cut_of(
 }
 
 /// The classification of a queue position, read from the projection at `url` that holds
-/// its landing tree: [`Cut::No`] where the active recipe declares no release gate.
+/// its landing tree, under the recipe `recipe` its verdicts resolve: [`Cut::No`] where it
+/// declares no release gate.
 pub(crate) async fn position_cut(
     bus: &Bus,
     url: &str,
     repo: &str,
     head: &str,
     base: &str,
+    recipe: u64,
 ) -> crate::Result<Cut> {
     cut_of(
         bus,
@@ -85,7 +87,7 @@ pub(crate) async fn position_cut(
         repo,
         head,
         base,
-        None,
+        Some(recipe),
     )
     .await
 }
