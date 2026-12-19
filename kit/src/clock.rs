@@ -80,6 +80,17 @@ impl Clock for ScriptedClock {
     }
 }
 
+/// `t`, or the next whole second after it: a time that the compact stamp carries as it
+/// is, so that the writer and a reader go by one time. A request's `until` and an
+/// unskip's lease are of this form.
+pub fn whole_second_up(t: Time) -> Time {
+    use chrono::{SubsecRound, TimeDelta};
+    match t.trunc_subsecs(0) {
+        whole if whole == t => t,
+        whole => whole + TimeDelta::seconds(1),
+    }
+}
+
 /// UTC timestamp in the protocol's compact form, `YYYYMMDDTHHMMSSZ`.
 pub fn utc_stamp(t: Time) -> String {
     t.format("%Y%m%dT%H%M%SZ").to_string()
@@ -155,6 +166,16 @@ mod tests {
         ] {
             assert_eq!(parse_stamp(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_whole_second_is_kept_and_a_fraction_goes_up() {
+        let t = ScriptedClock::at_epoch().now();
+        assert_eq!(whole_second_up(t), t);
+        let due = t + chrono::Duration::milliseconds(750);
+        let whole = whole_second_up(due);
+        assert_eq!(whole, t + chrono::Duration::seconds(1));
+        assert_eq!(parse_stamp(&utc_stamp(whole)), Some(whole));
     }
 
     #[tokio::test]

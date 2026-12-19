@@ -45,7 +45,7 @@ use futures::stream::BoxStream;
 use serde_json::Value;
 use sha2::Digest;
 
-use crate::clock::{Clock, Time};
+use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, Hub, HubError, Malformed, Message,
@@ -1015,6 +1015,9 @@ impl Hub for NatsHub {
         let id = msg.env.id.clone();
         let unit = unit_of(&subject).unwrap_or_default();
         let reply = reply_subject(unit, &self.nkey, &subject, &id);
+        // The deadline as the envelope carries it, a whole second: where this wait ends,
+        // the unit reads the request as late.
+        let until = whole_second_up(until);
         msg.env.until = Some(until);
         msg.env.reply = Some(reply.clone());
         let bound = binding(&msg);
