@@ -1,0 +1,700 @@
+//! The shapes that are the same at every unit (`contracts/common/`): the override
+//! (`override.v1`), its record (`override-record.v1`), a message set aside (`aside.v1`),
+//! the reply (`reply.v1`, v2's `Outcome` of `crates/install/src/host/agent.rs`), health
+//! (`health.v1`, v2's doctor `Check` and `Level` of `crates/install/src/doctor.rs`) and
+//! up (`up.v1`, v2's `BridgeInstance` of `crates/proto/src/records.rs`).
+
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value, json};
+
+use crate::Time;
+use crate::hub::{Message, Place};
+
+/// A field that may hold JSON `null`: absent is `None`, `null` is `Some(Value::Null)`.
+mod present {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+
+    pub fn serialize<S: Serializer>(v: &Option<Value>, s: S) -> Result<S::Ok, S::Error> {
+        v.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+        Value::deserialize(d).map(Some)
+    }
+}
+
+/// The two ways that every service has.
+pub const SKIP: &str = "skip";
+pub const UNSKIP: &str = "unskip";
+
+/// The one item an override names, as the operator read it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Item {
+    #[serde(
+        default,
+        deserialize_with = "crate::hub::some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::hub::some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub repo: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::hub::some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pr: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "crate::hub::some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub head: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::hub::some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub at: Option<At>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Item {
+    pub fn id(id: impl Into<String>) -> Self {
+        Self {
+            id: Some(id.into()),
+            ..Self::default()
+        }
+    }
+}
+
+/// A record's revision as the operator read it (`--at REVISION`), or `none`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum At {
+    Revision(u64),
+    None,
+}
+
+impl Serialize for At {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Revision(r) => s.serialize_u64(*r),
+            Self::None => s.serialize_str("none"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for At {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::String(s) if s == "none" => Ok(Self::None),
+            Value::Number(n) => match n.as_u64() {
+                Some(r) if r >= 1 => Ok(Self::Revision(r)),
+                _ => Err(D::Error::custom("a revision is 1 or more")),
+            },
+            _ => Err(D::Error::custom("`at` is a revision or \"none\"")),
+        }
+    }
+}
+
+/// `req.<unit>.override`: one named item past one stall.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Override {
+    pub way: String,
+    pub item: Item,
+    pub reason: String,
+    /// The thread of the owner's direction.
+    #[serde(
+        default,
+        deserialize_with = "crate::hub::some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub thread: Option<String>,
+    /// What a way that writes or moves takes, as the unit's contract says.
+    #[serde(default, with = "present", skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Override {
+    /// `override.v1`'s rules, which serde's types do not hold: each pattern, length and
+    /// minimum. An override that breaks one is refused before anything is done or kept.
+    pub fn check(&self) -> Result<(), String> {
+        let word = |s: &str| {
+            s.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && s.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        };
+        if !word(&self.way) {
+            return Err(format!("the way {:?} is not a way's name", self.way));
+        }
+        if self.reason.is_empty() {
+            return Err("it gives no reason".into());
+        }
+        if let Some(t) = &self.thread
+            && !(1..=128).contains(&t.chars().count())
+        {
+            return Err("its thread is 1 to 128 characters".into());
+        }
+        self.item.check()
+    }
+}
+
+impl Item {
+    /// `override.v1`'s rules for `item`.
+    pub fn check(&self) -> Result<(), String> {
+        if let Some(id) = &self.id
+            && !(1..=256).contains(&id.chars().count())
+        {
+            return Err("its item's id is 1 to 256 characters".into());
+        }
+        if let Some(repo) = &self.repo
+            && !crate::hub::is_repo(repo)
+        {
+            return Err(format!("its item's repo {repo:?} is not a repository"));
+        }
+        if self.pr == Some(0) {
+            return Err("its item's pr is 1 or more".into());
+        }
+        if let Some(head) = &self.head
+            && !crate::hub::is_head(head)
+        {
+            return Err(format!("its item's head {head:?} is not 40 hex digits"));
+        }
+        Ok(())
+    }
+}
+
+/// `doc.<unit>.override-claim.<id>`: the first write for an override, made before the
+/// unit acts or as it refuses. From it on the request is finished, also where it comes
+/// again after its `until`: a refusal is spent, and one to act is acted on. The kit's
+/// own document, which no other unit reads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Claim {
+    /// The id of the override request.
+    pub request: String,
+    pub by: String,
+    /// The way, where the body is an override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub way: Option<String>,
+    /// The request's envelope, all that its sender fixed (`Envelope::fixed`), and its
+    /// body: the id names this override and no other.
+    pub env: Value,
+    pub body: Value,
+    /// The id of `evt.<unit>.override` for this request, fixed here so that it is
+    /// published once however often it is published again.
+    pub event: String,
+    /// Refused before anything was done: as late or as no override, or on what a run of
+    /// `skip` or `unskip` read of its item. Spent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
+    /// A run of `skip` or `unskip` acts: each first write to its item follows a put of
+    /// this claim at the revision that the run read, as each refusal does, so that one
+    /// run refusing on what it read and another acting never both go through. A later
+    /// refusal is still written, as one whose item moved on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acts: bool,
+    /// Its record is published: the outcome is committed, and not published again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub published: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    Done,
+    Refused,
+}
+
+/// `evt.<unit>.override`, and the unit's own copy in `doc.<unit>.override.<id>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    /// The id of the override request.
+    pub request: String,
+    /// Who asked: the request's sender.
+    pub by: String,
+    pub way: String,
+    pub item: Item,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
+    #[serde(flatten)]
+    pub changed: Changed,
+}
+
+/// What a way changed (`override-record.v1`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Changed {
+    /// Each constraint or control that the way set aside.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_aside: Vec<String>,
+    /// A rewrite: the record before and after, and its new revision.
+    #[serde(default, with = "present", skip_serializing_if = "Option::is_none")]
+    pub before: Option<Value>,
+    #[serde(default, with = "present", skip_serializing_if = "Option::is_none")]
+    pub after: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// `skip` and `unskip`: the id of the `doc.<unit>.aside.<id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aside: Option<String>,
+}
+
+impl Changed {
+    /// `override-record.v1`'s rules for what a unit's way says it changed.
+    pub fn check(&self) -> Result<(), String> {
+        if self.set_aside.iter().any(String::is_empty) {
+            return Err("it names an empty constraint".into());
+        }
+        if self.aside.as_deref().is_some_and(|a| !crate::hub::is_id(a)) {
+            return Err("its aside is not a message's id".into());
+        }
+        if self.revision == Some(0) {
+            return Err("its revision is 1 or more".into());
+        }
+        Ok(())
+    }
+}
+
+/// `doc.<unit>.aside.<id>`: a message that the unit set aside, whole, with its place.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Aside {
+    /// `{"env": ..., "body": ...}` as the hub held it.
+    pub message: Value,
+    pub place: Place,
+    /// The `skip` that set it aside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip: Option<String>,
+    /// The `unskip` that took it to give it again, before the unit has it: a field
+    /// `aside.v1` does not name, so that one `unskip` alone gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unskip: Option<Taken>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// An `unskip` that took an aside: its request, the attempt that runs it and that
+/// attempt's lease on the hub's clock, and how it ended, before its record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Taken {
+    pub request: String,
+    pub attempt: String,
+    #[serde(with = "crate::clock::compact")]
+    pub until: Time,
+    /// The unit did the message's work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub given: bool,
+    /// The unit refused it, or could not get past it: it stays aside, once recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+impl Aside {
+    pub fn message(&self) -> Result<Message, String> {
+        let bytes = serde_json::to_vec(&self.message).map_err(|e| e.to_string())?;
+        Message::decode(&bytes, self.place.clone())
+    }
+}
+
+/// What a unit's own way did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WayOutcome {
+    Done(Changed),
+    Refused(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Accepted,
+    Done,
+    Refused,
+}
+
+/// The reason of a refusal that gave none.
+pub const NO_REASON: &str = "refused, with no reason given";
+
+/// A request's answer: the body of `reply.v1` without its id, which the kit adds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reply {
+    pub state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, with = "present", skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+    /// Asked again under the same id: this answers what was done the first time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeated: bool,
+}
+
+impl Reply {
+    fn of_state(state: State) -> Self {
+        Self {
+            state,
+            reason: None,
+            value: None,
+            repeated: false,
+        }
+    }
+
+    pub fn accepted() -> Self {
+        Self::of_state(State::Accepted)
+    }
+
+    pub fn done() -> Self {
+        Self::of_state(State::Done)
+    }
+
+    /// Done, with the value asked for.
+    pub fn value(value: Value) -> Self {
+        Self {
+            value: Some(value),
+            ..Self::done()
+        }
+    }
+
+    pub fn refused(reason: impl Into<String>) -> Self {
+        Self {
+            reason: Some(reason.into()),
+            ..Self::of_state(State::Refused)
+        }
+    }
+
+    /// A refusal always says why (`reply.v1`): one with no reason gets [`NO_REASON`].
+    pub fn with_reason(mut self) -> Self {
+        if self.state == State::Refused && self.reason.as_deref().is_none_or(str::is_empty) {
+            self.reason = Some(NO_REASON.into());
+        }
+        self
+    }
+
+    pub fn repeated(self) -> Self {
+        Self {
+            repeated: true,
+            ..self
+        }
+    }
+
+    pub fn body(&self, id: &str) -> Value {
+        let mut body = serde_json::to_value(self).expect("a reply is JSON");
+        body["id"] = json!(id);
+        body
+    }
+
+    /// Read a reply's body back, and the request id it names.
+    pub fn of(body: &Value) -> Option<(String, Self)> {
+        let id = body.get("id")?.as_str()?.to_owned();
+        Some((id, serde_json::from_value(body.clone()).ok()?))
+    }
+}
+
+/// v2's doctor `Level`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Ok,
+    Warn,
+    Fail,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Ok => "ok",
+            Level::Warn => "warn",
+            Level::Fail => "FAIL",
+        }
+    }
+}
+
+/// v2's doctor `Check`: one check of a unit's health.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    pub name: String,
+    pub level: Level,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+impl Check {
+    fn new(
+        name: impl Into<String>,
+        level: Level,
+        detail: impl Into<String>,
+        fix: Option<String>,
+    ) -> Self {
+        Check {
+            name: name.into(),
+            level,
+            detail: detail.into(),
+            fix,
+        }
+    }
+    pub fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
+        Check::new(name, Level::Ok, detail, None)
+    }
+    pub fn warn(
+        name: impl Into<String>,
+        detail: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
+        Check::new(name, Level::Warn, detail, Some(fix.into()))
+    }
+    pub fn fail(
+        name: impl Into<String>,
+        detail: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
+        Check::new(name, Level::Fail, detail, Some(fix.into()))
+    }
+    pub fn line(&self) -> String {
+        let fix = self
+            .fix
+            .as_ref()
+            .map(|f| format!("; fix: {f}"))
+            .unwrap_or_default();
+        format!(
+            "{:<4} {}: {}{fix}",
+            self.level.as_str(),
+            self.name,
+            self.detail
+        )
+    }
+}
+
+pub fn any_fail(checks: &[Check]) -> bool {
+    checks.iter().any(|c| c.level == Level::Fail)
+}
+
+/// `health.v1`.
+pub fn health(unit: &str, version: &str, checks: &[Check]) -> Value {
+    json!({ "unit": unit, "version": version, "checks": checks })
+}
+
+/// `up.v1`: v2's `BridgeInstance` with the host's boot and name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Up {
+    pub running_version: String,
+    /// When the host last started, as a compact stamp.
+    pub boot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_commit: Option<String>,
+    pub started_at: String,
+    pub id: String,
+    pub pid: u32,
+}
+
+/// The boot of this host, as v2's `boot_probe` (`crates/build/src/exec/ssh.rs`) reads
+/// it: `/proc/stat` btime, macOS `kern.boottime` sec or Windows `LastBootUpTime`, in
+/// seconds since the epoch. Read once, as a service starts.
+pub fn boot() -> Option<Time> {
+    Time::from_timestamp(host_boot()?, 0)
+}
+
+#[cfg(target_os = "linux")]
+fn host_boot() -> Option<i64> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    stat.lines()
+        .find_map(|l| l.strip_prefix("btime "))
+        .and_then(|s| s.trim().parse().ok())
+}
+
+#[cfg(target_os = "macos")]
+fn host_boot() -> Option<i64> {
+    let mut tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut size = std::mem::size_of::<libc::timeval>();
+    // SAFETY: the name is a C string and the buffer is a timeval of `size` bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.boottime".as_ptr(),
+            (&raw mut tv).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0).then_some(tv.tv_sec)
+}
+
+/// v2's PowerShell probe: `LastBootUpTime` in seconds since the epoch.
+#[cfg(windows)]
+fn host_boot() -> Option<i64> {
+    let script = "$os = Get-CimInstance -ClassName Win32_OperatingSystem -Property \
+        LastBootUpTime -OperationTimeoutSec 4 -ErrorAction Stop; \
+        ([DateTimeOffset]$os.LastBootUpTime).ToUnixTimeSeconds()";
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    out.status.success().then(|| text.trim().parse().ok())?
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn host_boot() -> Option<i64> {
+    None
+}
+
+/// This host's name, if it has one to give.
+pub fn host() -> Option<String> {
+    let name = std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .or_else(host_name)?;
+    let name = name.trim().split('.').next()?.to_owned();
+    (!name.is_empty() && name.len() <= 64).then_some(name)
+}
+
+#[cfg(unix)]
+fn host_name() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is `buf.len()` bytes.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    let end = buf.iter().position(|b| *b == 0)?;
+    (rc == 0).then(|| String::from_utf8_lossy(&buf[..end]).into_owned())
+}
+
+#[cfg(not(unix))]
+fn host_name() -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies_read_back() {
+        for r in [
+            Reply::accepted(),
+            Reply::done().repeated(),
+            Reply::refused("late"),
+            Reply::value(json!({ "n": 1 })),
+        ] {
+            let body = r.body("r1");
+            assert_eq!(Reply::of(&body), Some(("r1".into(), r)));
+        }
+        assert_eq!(Reply::of(&json!({ "id": "r1" })), None);
+        assert_eq!(
+            Reply::refused("late").body("r1"),
+            json!({ "id": "r1", "state": "refused", "reason": "late" })
+        );
+    }
+
+    #[test]
+    fn an_override_keeps_what_it_does_not_know() {
+        let o: Override = serde_json::from_value(json!({
+            "way": "drop", "item": { "id": "m1", "at": "none", "later": 2 },
+            "reason": "stuck", "later": 1
+        }))
+        .unwrap();
+        assert_eq!(o.item.at, Some(At::None));
+        let back = serde_json::to_value(&o).unwrap();
+        assert_eq!(
+            (&back["later"], &back["item"]["later"]),
+            (&json!(1), &json!(2))
+        );
+        let at: Item = serde_json::from_value(json!({ "at": 7 })).unwrap();
+        assert_eq!(at.at, Some(At::Revision(7)));
+        assert!(serde_json::from_value::<Item>(json!({ "at": 0 })).is_err());
+    }
+
+    /// A value that the schema lets be `null` keeps it, apart from one that is absent.
+    #[test]
+    fn null_is_not_absent() {
+        let o: Override = serde_json::from_value(json!({
+            "way": "rewrite", "item": { "id": "k" }, "reason": "clear it", "value": null
+        }))
+        .unwrap();
+        assert_eq!(o.value, Some(Value::Null));
+        assert_eq!(serde_json::to_value(&o).unwrap()["value"], Value::Null);
+        assert!(serde_json::to_value(&o).unwrap().get("value").is_some());
+        let none: Override =
+            serde_json::from_value(json!({ "way": "w", "item": {}, "reason": "r" })).unwrap();
+        assert_eq!(none.value, None);
+        assert!(serde_json::to_value(&none).unwrap().get("value").is_none());
+        let r: Record = serde_json::from_value(json!({
+            "request": "r1", "by": "operator", "way": "rewrite", "item": {}, "reason": "r",
+            "outcome": "done", "before": null, "after": { "n": 1 }
+        }))
+        .unwrap();
+        assert_eq!(
+            (r.changed.before.clone(), r.changed.revision),
+            (Some(Value::Null), None)
+        );
+        assert_eq!(serde_json::to_value(&r).unwrap()["before"], Value::Null);
+        let reply = Reply::value(Value::Null);
+        assert_eq!(Reply::of(&reply.body("r1")).unwrap().1, reply);
+        // A typed field's null is not absent: it is refused, as override.v1 refuses it.
+        for null in [
+            json!({ "way": "w", "item": { "at": null }, "reason": "r" }),
+            json!({ "way": "w", "item": { "id": null }, "reason": "r" }),
+            json!({ "way": "w", "item": {}, "reason": "r", "thread": null }),
+        ] {
+            assert!(serde_json::from_value::<Override>(null).is_err());
+        }
+    }
+
+    #[test]
+    fn what_a_way_changed_is_checked_as_its_record() {
+        let bad = [
+            Changed {
+                revision: Some(0),
+                ..Changed::default()
+            },
+            Changed {
+                set_aside: vec![String::new()],
+                ..Changed::default()
+            },
+            Changed {
+                aside: Some(String::new()),
+                ..Changed::default()
+            },
+        ];
+        assert!(bad.iter().all(|c| c.check().is_err()));
+        assert_eq!(Changed::default().check(), Ok(()));
+    }
+
+    /// v2's `doctor::tests::lines`.
+    #[test]
+    fn lines() {
+        assert_eq!(
+            Check::ok("git", "/usr/bin/git").line(),
+            "ok   git: /usr/bin/git"
+        );
+        assert_eq!(
+            Check::fail("gh", "not on PATH", "install gh").line(),
+            "FAIL gh: not on PATH; fix: install gh"
+        );
+        let checks = [Check::warn("a", "b", "c"), Check::ok("d", "e")];
+        assert!(!any_fail(&checks));
+        assert_eq!(serde_json::to_value(&checks[0]).unwrap()["level"], "warn");
+    }
+
+    /// It reads the host, so it is of the integration tier.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn the_boot_is_read_on_the_gated_platforms() {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(boot().is_some_and(|t| t.timestamp() > 0));
+        }
+    }
+}

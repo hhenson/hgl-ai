@@ -1,0 +1,9 @@
+{
+  "args": [
+    "say"
+  ],
+  "request": {
+    "text": ""
+  },
+  "exit": 1
+}
