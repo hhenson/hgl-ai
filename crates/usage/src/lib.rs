@@ -56,10 +56,15 @@ pub struct Sources {
 }
 
 impl Sources {
-    pub fn claude_login(&self, dir: &Path) -> Self {
+    /// The sources of one login profile's directory (hgl-ai#2453).
+    pub fn login(&self, rt: Runtime, dir: &Path) -> Self {
         let mut src = self.clone();
-        src.credentials = src.credentials.claude_login(dir);
-        src.claude_dir = Some(dir.to_path_buf());
+        src.credentials = src.credentials.login(rt, dir);
+        match rt {
+            Runtime::Claude => src.claude_dir = Some(dir.to_path_buf()),
+            Runtime::Codex => src.codex_home = Some(dir.to_path_buf()),
+            Runtime::Agy | Runtime::Kimi => {}
+        }
         src
     }
 
