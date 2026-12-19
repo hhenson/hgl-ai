@@ -11,7 +11,7 @@
     }
   },
   "body": {
-    "id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "id": "20261218T172000Z-host-a-seat-a-4242-8",
     "host": "host-a",
     "seat": {
       "kind": "worker",
@@ -20,7 +20,6 @@
       "issue": 12
     },
     "role": "implementor",
-    "runtime": "claude",
     "family": null,
     "target": {
       "kind": "tree",
@@ -28,10 +27,10 @@
       "issue": 12,
       "review": false
     },
-    "started_at": "20261218T163300Z",
+    "started_at": "20261218T172000Z",
     "phase": "ended",
-    "ended_at": "20261218T171000Z",
-    "duration_ms": 2220000,
+    "ended_at": "20261218T172030Z",
+    "duration_ms": 30000,
     "outcome": "clean",
     "trigger": [
       {
@@ -65,29 +64,15 @@
         "exit": 0
       }
     ],
-    "files_changed": 14,
-    "notes": [
-      {
-        "id": "note-0007-7c1e",
-        "seq": 115923,
-        "kind": "assign",
-        "from": "coordinator"
-      },
-      {
-        "id": "note-0008-7c1e",
-        "seq": 115925,
-        "kind": "said",
-        "from": "owner"
-      }
-    ],
+    "files_changed": 0,
+    "notes": [],
     "task": {
       "repo": "demo",
       "issue": 12
     },
     "binding": 1,
-    "start_head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-    "can_write": true,
-    "end_head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
-    "forge_has": true
+    "start_head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+    "can_write": false,
+    "from_turn": "evt-0501-7c1e"
   }
 }

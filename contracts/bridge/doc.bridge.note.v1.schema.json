@@ -23,7 +23,7 @@
             "turn",
             "drop"
           ],
-          "description": "turn: the note's turn started; drop: an override gave it up."
+          "description": "turn: the note's turn started; drop: it was given up, by an override or at the clearing of its seat."
         },
         "turn": {
           "type": "string",
@@ -33,7 +33,7 @@
         "request": {
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{1,160}$",
-          "description": "drop: the override's request."
+          "description": "drop: the override's request, for a drop by an override."
         },
         "aside": {
           "type": "string",
@@ -44,12 +44,26 @@
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
           "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+        },
+        "cleared": {
+          "type": "object",
+          "properties": {
+            "revision": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The revision of doc.bridge.seat.<seat> that marked the seat cleared."
+            }
+          },
+          "required": [
+            "revision"
+          ],
+          "description": "Added (#2445): a drop at the clearing of the note's worker or topic, with no override."
         }
       },
       "required": [
         "kind"
       ],
-      "description": "Added (card): the note's one durable end, a turn or a drop. Written once; the coordinator reads a note as over only by it.",
+      "description": "Added (card): the note's one durable end, a turn or a drop (by an override, or at the clearing of its seat). Written once; the coordinator reads a note as over only by it.",
       "oneOf": [
         {
           "properties": {
@@ -65,11 +79,29 @@
           "properties": {
             "kind": {
               "const": "drop"
+            },
+            "cleared": {
+              "type": "null"
             }
           },
           "required": [
             "request"
-          ]
+          ],
+          "description": "Dropped by an override."
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "drop"
+            },
+            "request": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "cleared"
+          ],
+          "description": "Dropped at the clearing of its seat."
         }
       ]
     },

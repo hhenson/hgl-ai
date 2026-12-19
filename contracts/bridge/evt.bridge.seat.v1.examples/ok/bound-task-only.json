@@ -17,7 +17,7 @@
     "role": "implementor",
     "runtime": "codex",
     "family": "gpt",
-    "model": "test-model",
+    "model": "gpt-5",
     "state": "bound",
     "activity": {
       "observed_since": "20261218T120000Z",
@@ -27,7 +27,7 @@
       "repo": "demo",
       "issue": 12
     },
-    "account": "claude-b",
+    "account": "codex-a",
     "binding": {
       "number": 3,
       "account": "codex-a",

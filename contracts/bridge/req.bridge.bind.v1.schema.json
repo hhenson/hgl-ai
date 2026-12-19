@@ -38,6 +38,19 @@
     "void": {
       "type": "boolean",
       "description": "Make `number` void, though it is not written: no later bind writes it."
+    },
+    "carried": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Added (coordinator card, `--carried HEAD`): for a task carried from v2, the head that v2 left, which the step names. The bridge writes it in the binding and stamps the worker's first turn with it."
+    },
+    "wrote": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{0,22}$"
+      },
+      "description": "Added (coordinator card, `--wrote FAMILY`): for a task carried from v2, the families that v2 recorded for that head. In the binding and on the first turn, as `carried`."
     }
   },
   "required": [
@@ -51,16 +64,26 @@
       "properties": {
         "worker": {
           "properties": {
+            "kind": {
+              "const": "worker"
+            },
             "role": {
               "const": "pin"
             }
-          }
+          },
+          "required": [
+            "kind",
+            "role"
+          ]
         },
         "account": {
           "maxLength": 0
         },
         "model": {
           "maxLength": 0
+        },
+        "void": {
+          "type": "null"
         }
       },
       "description": "The pin updater's worker: the host alone."
@@ -75,7 +98,14 @@
             "role": {
               "pattern": "^(impl|review|debug|test|review-[a-z][a-z0-9-]{0,30})$"
             }
-          }
+          },
+          "required": [
+            "kind",
+            "role"
+          ]
+        },
+        "void": {
+          "type": "null"
         }
       },
       "required": [
@@ -88,12 +118,18 @@
       "properties": {
         "void": {
           "const": true
+        },
+        "account": {
+          "maxLength": 0
+        },
+        "model": {
+          "maxLength": 0
         }
       },
       "required": [
         "void"
       ],
-      "description": "A void: a number made void, not written; no account or model is read."
+      "description": "A void, of any worker: a number made void, not written; no account or model is read."
     }
   ]
 }

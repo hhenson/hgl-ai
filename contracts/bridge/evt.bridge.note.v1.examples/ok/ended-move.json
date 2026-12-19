@@ -12,11 +12,11 @@
   },
   "body": {
     "note": "note-0110-7c1e",
-    "kind": "note.review",
-    "sender": "coordinator",
+    "kind": "note.build",
+    "sender": "builder",
     "seat": {
       "kind": "worker",
-      "role": "review",
+      "role": "impl",
       "repo": "demo",
       "issue": 12
     },

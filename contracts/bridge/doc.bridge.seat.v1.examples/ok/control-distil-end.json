@@ -1,0 +1,37 @@
+{
+  "seat": {
+    "kind": "control",
+    "name": "architect"
+  },
+  "topics": [],
+  "asks": [],
+  "turns": [
+    {
+      "id": "evt-0301-7c1e",
+      "body": {
+        "phase": "ended",
+        "id": "20261219T083000Z-host-a-impl-demo-12-1-1",
+        "host": "host-a",
+        "seat": {
+          "kind": "control",
+          "name": "architect"
+        },
+        "role": "architect",
+        "family": "claude",
+        "started_at": "20261219T083000Z",
+        "ended_at": "20261219T083000Z",
+        "duration_ms": 1800000,
+        "outcome": "clean",
+        "notes": [
+          {
+            "id": "note-0300-7c1e",
+            "kind": "distil"
+          }
+        ],
+        "can_write": false
+      },
+      "model_ran": true,
+      "published": true
+    }
+  ]
+}

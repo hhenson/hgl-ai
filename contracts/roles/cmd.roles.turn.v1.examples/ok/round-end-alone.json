@@ -60,14 +60,6 @@
     "outcome": "clean",
     "messages": [],
     "handoff": {
-      "model": {
-        "turn": "20261218T163300Z-host-a-seat-a-4242-7",
-        "done": "Drain answers once.",
-        "next": "Ready build.",
-        "open": "",
-        "found": "",
-        "layer": []
-      },
       "role": {
         "turn": "20261218T163300Z-host-a-seat-a-4242-7",
         "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
@@ -79,14 +71,14 @@
         ]
       }
     },
-    "round_end": {
+    "owed_end": {
+      "turn": "evt-0111-7c1e",
       "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
       "branch": "task",
       "pushed": true,
       "commits": [
         "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
-      ],
-      "for_turn": "evt-0111-7c1e"
+      ]
     }
   }
 }

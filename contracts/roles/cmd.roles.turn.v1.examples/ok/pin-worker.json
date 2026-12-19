@@ -22,7 +22,7 @@
     "target": {
       "kind": "tree",
       "repo": "demo",
-      "issue": 12
+      "issue": 13
     },
     "notes": [
       {
@@ -38,7 +38,7 @@
             "to": "seat-a",
             "about": {
               "repo": "demo",
-              "issue": 12
+              "issue": 13
             }
           },
           "body": {

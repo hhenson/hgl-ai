@@ -18,9 +18,10 @@
       "level_reason": "first binding: no session before it",
       "proven": true,
       "proven_by": "evt-0101-7c1e",
-      "step": "dec-0007-7c1e",
-      "request": "req-0008-7c1e",
-      "released": false
+      "released": false,
+      "rules": {
+        "revision": 12
+      }
     }
   ],
   "turns": []

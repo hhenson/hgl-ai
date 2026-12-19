@@ -5,7 +5,7 @@
     "--serves",
     "impl-demo#12",
     "--binding",
-    "1",
+    "binding.json",
     "--cwd",
     "src",
     "--model",
@@ -13,6 +13,15 @@
     "--effort",
     "high"
   ],
+  "binding": {
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "number": 1
+  },
   "env": {
     "HGL_AI_SEAT": "seat-a",
     "HGL_AI_ROLE": "implementor",

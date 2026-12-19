@@ -14,12 +14,11 @@
       "repo": "demo",
       "issue": 40
     },
-    "create": {
-      "kind": "review",
+    "purpose": "gate",
+    "merge": {
       "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-      "base": "main"
-    },
-    "purpose": "gate"
+      "base": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432"
+    }
   },
   "result": {
     "key": "host-a=demo=40=gate",

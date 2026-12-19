@@ -38,12 +38,12 @@
             "sender": "coordinator",
             "to": "seat-a",
             "about": {
-              "repo": "demo",
-              "issue": 12
+              "repo": "hgl-ai",
+              "issue": 2445
             }
           },
           "body": {
-            "text": "Read the issue body in full.\n",
+            "text": "Design the workers bound to a task.\n",
             "class": "complex"
           }
         }

@@ -628,6 +628,24 @@
             "$ref": "../bridge/seat-parts.v1.schema.json"
           },
           "description": "Added (#2445), for a control seat: the list of its open topics, which a new session is given after the base, from its own document."
+        },
+        "layers": {
+          "type": "object",
+          "properties": {
+            "core": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "project": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "role": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            }
+          },
+          "description": "Added (#2445): the versions (commits) of the three base layers that the turn's prompt is built on; a new session starts with them in their order (page 2, context in layers)."
         }
       },
       "required": [
@@ -996,7 +1014,7 @@
                     "task",
                     "probe"
                   ],
-                  "description": "Pushed to the task's branch (an implementor) or to a probe branch of the task (a debugger, a test writer)."
+                  "description": "Pushed to the task's branch (an implementor) or to a probe branch of the task (a debugger, a test writer, and a reviewer's own test code from the test tree)."
                 },
                 "pushed": {
                   "type": "boolean",
@@ -1013,18 +1031,13 @@
                     "type": "string",
                     "pattern": "^[0-9a-f]{40}$"
                   }
-                },
-                "for_turn": {
-                  "type": "string",
-                  "pattern": "^[A-Za-z0-9_-]{1,160}$",
-                  "description": "A round end alone, or a turn that found changes which a dead turn left: the end id of the turn whose work this commit is, so the bridge states that turn's round end done (evt.bridge.turn round-end-done), apart from the end of any turn."
                 }
               },
               "required": [
                 "head",
                 "pushed"
               ],
-              "description": "Added (#2445): the round end, the role's step and not the model's: it commits what the turn left and pushes it, after a clean turn and after a failed one. None for a reviewer (it writes nothing in the tree), a probe, or a turn with no tree."
+              "description": "Added (#2445): this turn's own round end, the role's step and not the model's: it commits what the turn left and pushes it, after a clean turn and after a failed one. A reviewer writes nothing in the task's tree; its own test code goes from the test tree to a probe branch. None for a probe, or a turn with no tree. An owed round end that the turn ran first is `owed_end`, apart."
             },
             "probe": {
               "type": "object",
@@ -1041,6 +1054,82 @@
             "place_removed": {
               "type": "boolean",
               "description": "Added (#2445): the turn that a `landed` or `closed` note starts at a worker had tree remove the task's place on this host."
+            },
+            "owed_end": {
+              "type": "object",
+              "properties": {
+                "turn": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                  "description": "The end id of the turn that owed (request `owed.turn`)."
+                },
+                "head": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$",
+                  "description": "The head committed for the owing turn: the head of that turn's link, which the bridge states in round-end-done."
+                },
+                "commits": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$"
+                  }
+                },
+                "pushed": {
+                  "type": "boolean",
+                  "description": "The forge took the push."
+                },
+                "refusal": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The forge's refusal."
+                }
+              },
+              "required": [
+                "turn",
+                "head"
+              ],
+              "description": "Added (#2445): a round end alone, or a turn that ran an owed round end first: the turn that owed and the head committed for it, apart from this turn's own round end (`round_end`), so each writer's link has its own head."
+            },
+            "run": {
+              "type": "object",
+              "properties": {
+                "session": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The session that the run left, as the seat adaptor's result names it: the bridge writes it in the binding."
+                },
+                "result_ok": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ],
+                  "description": "Whether the model gave a result (the seat adaptor's result_ok): a `task-only` binding is proven by its first turn with true."
+                }
+              },
+              "required": [
+                "session",
+                "result_ok"
+              ],
+              "description": "Added (#2445): what the seat adaptor's run left: the session and whether the model gave a result. None where no model ran."
+            },
+            "layers": {
+              "type": "object",
+              "properties": {
+                "core": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                },
+                "project": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                },
+                "role": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                }
+              },
+              "description": "Added (#2445): the versions of the three base layers that the session now has, which the bridge writes in the binding (doc.bridge.seat `layers`)."
             }
           },
           "required": [

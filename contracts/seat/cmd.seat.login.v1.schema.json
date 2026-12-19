@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "cmd.seat.login: `<adaptor> login --request FILE --json` (seat adaptors card, #2445). A login's directory, by its account: it starts the vendor's sign-in from afar, by a device code or a pasted code, and ends when the login is signed in. The code to show goes out as a line before the result (`code`). Exit 0 done, with `result`; 1 failed, with the reason; 2 a usage error (no `result`). v2 has no such command.",
+  "description": "cmd.seat.login: `<adaptor> login --request FILE --json` (seat adaptors card, #2445). A login's directory, by its account: it starts the vendor's sign-in from afar, by a device code or a pasted code, and ends when the login is signed in. The code to show goes out as a line before the result (`lines`, `code`); a pasted code comes back as one line on stdin (`input`). Exit 0 done, with `result`; 1 failed, with the reason; 2 a usage error (no `result`). v2 has no such command.",
   "type": "object",
   "properties": {
     "args": {
@@ -36,6 +36,38 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 255
+    },
+    "lines": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "line": {
+            "const": "code"
+          },
+          "code": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The device code to enter; none for a pasted code."
+          },
+          "address": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Where the person signs in."
+          }
+        },
+        "required": [
+          "line",
+          "address"
+        ],
+        "description": "One JSON line on stdout before the result: what the person is shown, at once, while the command waits."
+      },
+      "description": "Added (#2445): the `code` line, before the result; install reads it."
+    },
+    "input": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Added (#2445), `by: pasted`: the code that the person pasted, read as one line on stdin after the `code` line; install writes it. No record or log keeps it."
     }
   },
   "required": [

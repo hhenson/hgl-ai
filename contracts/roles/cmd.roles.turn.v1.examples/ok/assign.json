@@ -68,6 +68,11 @@
           "title": "Fix drain"
         }
       }
+    },
+    "layers": {
+      "core": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+      "project": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+      "role": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
     }
   },
   "result": {
@@ -120,6 +125,15 @@
       "commits": [
         "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
       ]
+    },
+    "layers": {
+      "core": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+      "project": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+      "role": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
+    },
+    "run": {
+      "session": "opus-[impl-demo#12]",
+      "result_ok": true
     }
   }
 }

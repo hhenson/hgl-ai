@@ -210,7 +210,7 @@
           "step": {
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]{1,160}$",
-            "description": "The coordinator's decision that bound it (req.bridge.bind `step`); a bind asked again for it is answered done."
+            "description": "A worker's: the coordinator's decision that bound it (req.bridge.bind `step`); a bind asked again for it is answered done. None for a topic's."
           },
           "request": {
             "type": "string",
@@ -234,12 +234,55 @@
           "released": {
             "type": "boolean",
             "description": "Its copy of the session was forgotten and its bundle removed, by the bridge of its host, after the binding after it was proven, or at the clearing (evt.bridge.seat released)."
+          },
+          "rules": {
+            "type": "object",
+            "properties": {
+              "revision": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "revision"
+            ],
+            "description": "A topic's: the revision of doc.rules whose change of the control seat's account or model this binding follows (page 2: such a seat is handed over by the same steps, one topic at a time)."
+          },
+          "carried": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "A task carried from v2: the head that v2 left (req.bridge.bind `carried`), which the bridge stamps on the worker's first turn."
+          },
+          "wrote": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,22}$"
+            },
+            "description": "A task carried from v2: the families that v2 recorded for that head (req.bridge.bind `wrote`)."
+          },
+          "layers": {
+            "type": "object",
+            "properties": {
+              "core": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$"
+              },
+              "project": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$"
+              },
+              "role": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$"
+              }
+            },
+            "description": "The versions (commits) of the three base layers that this binding's session has, as its last turn's result named them (cmd.roles.turn `layers`); the bundle of a handover names the same."
           }
         },
         "required": [
           "number",
-          "host",
-          "step"
+          "host"
         ],
         "description": "Added (card): a binding of a worker or of a topic, from req.bridge.bind. Its level, proven, void and released are written by the bridges of the handover, each at the revision read."
       },
@@ -263,69 +306,25 @@
             "pattern": "^[A-Za-z0-9_-]{1,160}$",
             "description": "The envelope id of the end (evt.bridge.turn), the one that `turn.end_id` named."
           },
-          "turn": {
-            "type": "string",
-            "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
-            "description": "v2 turn id: <UTC>-<host>-<seat>-<instance>-<n> (turns.rs check_id)."
-          },
-          "note": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_-]{1,160}$",
-            "description": "The note that started it; none for a probe, a round end alone or a `ready` override."
-          },
-          "binding": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "family": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "pattern": "^[a-z][a-z0-9-]{0,22}$",
-            "description": "The family of the model that the turn ran; null for a role that runs no model."
+          "body": {
+            "$ref": "./evt.bridge.turn.v1.schema.json",
+            "properties": {
+              "phase": {
+                "enum": [
+                  "ended",
+                  "failed"
+                ]
+              }
+            },
+            "description": "The end's body, whole, as evt.bridge.turn has it, decided here: the bridge publishes this part under `id` and adds nothing, so after a restart and for `turns TASK` the same event goes out."
           },
           "model_ran": {
             "type": "boolean",
             "description": "A model ran in the turn: the probe's answer to expect is the note of the last such turn of a session."
           },
-          "can_write": {
+          "published": {
             "type": "boolean",
-            "description": "Whether the turn could write the task's branch: the lander's chain of turns is the ends with this true."
-          },
-          "start_head": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{40}$",
-            "description": "The head of the task's tree at which it started."
-          },
-          "end_head": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{40}$",
-            "description": "The head that its round end left."
-          },
-          "forge_has": {
-            "type": "boolean",
-            "description": "The forge has `end_head`."
-          },
-          "from_turn": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_-]{1,160}$",
-            "description": "The end id of the turn whose work it started from (an owed round end), where another turn left it."
-          },
-          "outcome": {
-            "enum": [
-              "clean",
-              "quota",
-              "failed",
-              "stopped",
-              "shutdown",
-              "blocked",
-              "busy",
-              "prep-failed",
-              "cannot-start",
-              "displaced"
-            ],
-            "description": "v2 SeatTurn.outcome, as decided; `displaced` (added): a bind with `--over` decided it."
+            "description": "The end is on the hub. Written third: decided, published, marked."
           },
           "owed": {
             "type": "object",
@@ -333,12 +332,7 @@
               "host": {
                 "type": "string",
                 "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-                "description": "The host that owes it."
-              },
-              "committed": {
-                "type": "string",
-                "pattern": "^[0-9a-f]{40}$",
-                "description": "The head committed for this turn, by the run alone or by the next turn before its own work."
+                "description": "The host that owes it: the end's `owed_host`."
               },
               "refusal": {
                 "type": "string",
@@ -353,10 +347,14 @@
                     "pattern": "^[A-Za-z0-9_-]{1,160}$",
                     "description": "Its own envelope id, which the bridge takes from the end's id, so it is published once."
                   },
-                  "head": {
-                    "type": "string",
-                    "pattern": "^[0-9a-f]{40}$",
-                    "description": "The head committed for the owing turn, which the forge has."
+                  "body": {
+                    "$ref": "./evt.bridge.turn.v1.schema.json",
+                    "properties": {
+                      "phase": {
+                        "const": "round-end-done"
+                      }
+                    },
+                    "description": "The round-end-done body, whole, as evt.bridge.turn has it: the bridge publishes this part and adds nothing."
                   },
                   "published": {
                     "type": "boolean"
@@ -364,7 +362,7 @@
                 },
                 "required": [
                   "id",
-                  "head",
+                  "body",
                   "published"
                 ],
                 "description": "Round end done (evt.bridge.turn), whole: written here, then published, then marked, as an end is."
@@ -373,26 +371,18 @@
             "required": [
               "host"
             ],
-            "description": "The turn's round end is owed: its push was refused or a restart cut it short. The end stays as it was published; that it is done is a statement of its own."
-          },
-          "published": {
-            "type": "boolean",
-            "description": "The end is on the hub. Written third: decided, published, marked."
+            "description": "The turn's round end is owed: its push was refused or a restart cut it short. The end stays as it was published; that it is done is a statement of its own, kept here whole."
           }
         },
         "required": [
           "id",
-          "turn",
-          "binding",
-          "family",
-          "can_write",
-          "start_head",
-          "outcome",
+          "body",
+          "model_ran",
           "published"
         ],
         "description": "A turn that is over: its end, whole, as decided. The order is one: the outcome is written here first, decided and not yet published; the end is published second, under `id`; `published` is written third, and the turn is over by that mark. A bridge that starts, or that takes a bind, publishes an end that is decided and not marked; no bridge starts a worker's next turn before the end before it is marked. Never changed once published."
       },
-      "description": "Added (card): the seat's turns that are over, each with its end as it was decided, whole. `hgl-ai bridge override turns TASK` publishes them again from here, under their first ids."
+      "description": "Added (#2445): every end of the seat's turns, in the order decided: each end's body whole (evt.bridge.turn), decided here, then published, then marked published. A control seat keeps here the ends of its turns that open no topic."
     },
     "handoff": {
       "type": "object",
@@ -460,15 +450,12 @@
         },
         "bindings": {
           "type": "null"
-        },
-        "turns": {
-          "type": "null"
         }
       },
       "required": [
         "seat"
       ],
-      "description": "A control seat: its topics; bindings and turns are its topics'."
+      "description": "A control seat: its topics, and the ends of its turns that open no topic; bindings are its topics'."
     },
     {
       "properties": {

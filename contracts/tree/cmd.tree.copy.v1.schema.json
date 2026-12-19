@@ -162,7 +162,7 @@
           "required": [
             "kind"
           ],
-          "description": "v2 Create. Added: `delivery`.",
+          "description": "v2 Create (Create::Review merges `head` onto `base`). A v3 copy names its commits in `at` or `merge` instead, and leaves this out.",
           "oneOf": [
             {
               "properties": {
@@ -189,11 +189,35 @@
           "type": "string",
           "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
           "description": "Added (card): start from this finished build's output in the task's tree, never from a build that is running."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "Added (#2445), `test` and `debug`: the pushed commit, a full hash, at which the tree is put; nothing is merged."
+        },
+        "merge": {
+          "type": "object",
+          "properties": {
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The task's head."
+            },
+            "base": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The commit of `main` that the gate names, a full hash; never the moving branch."
+            }
+          },
+          "required": [
+            "head",
+            "base"
+          ],
+          "description": "Added (#2445), `gate`: the merge of these two commits."
         }
       },
       "required": [
         "task",
-        "create",
         "purpose",
         "user"
       ],
@@ -209,7 +233,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.copy: `hgl-ai tree copy --request FILE --json`: one of the task's other trees, at a commit, sharing the git objects of the task's tree, for what must not disturb that one (card): `test`, `debug` or `gate`, each with build output of its own, started from the build output that the last finished build left in the task's tree. Where the file system can share files it costs only what it changes; what is done in it reaches neither the task's tree nor its build output. From v2 Trees::create with Create::Review. A task's place on a host is named by the task (`hgl-ai#2734`) and by nothing else: not by a seat, an account or the builder; the same name on every host that holds one. In it: the task's one tree, `<host>=<repo>=<issue>` (written `hgl-ai#2734`), and at most one of each of three other trees, `<host>=<repo>=<issue>=<suffix>` (written `hgl-ai#2734-test`, `-debug`, `-gate`); a main tree for builds of `main` is `<host>=<repo>`. Keys are `=`-separated (no host, repository or number holds `=`, and no key holds a `#`). v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]` names a tree v2 made. Level: the task's. The test and debug trees stay until the task is over, so a later ask finds the tree of the first, put at the new ask's commit. Refused (`in-use`, `removed`) as make is. Exit 0 needs the request and the result; an error (exit 1, 2, 3, 10) may lack the request.",
+  "description": "cmd.tree.copy: `hgl-ai tree copy --request FILE --json`: one of the task's other trees, at a commit, sharing the git objects of the task's tree, for what must not disturb that one (card): `test`, `debug` or `gate`, each with build output of its own, started from the build output that the last finished build left in the task's tree. Where the file system can share files it costs only what it changes; what is done in it reaches neither the task's tree nor its build output. From v2 Trees::create with Create::Review; a test or debug tree is put at a pushed commit (`at`), and a gate tree is the merge of two commits (`merge`). A task's place on a host is named by the task (`hgl-ai#2734`) and by nothing else: not by a seat, an account or the builder; the same name on every host that holds one. In it: the task's one tree, `<host>=<repo>=<issue>` (written `hgl-ai#2734`), and at most one of each of three other trees, `<host>=<repo>=<issue>=<suffix>` (written `hgl-ai#2734-test`, `-debug`, `-gate`); a main tree for builds of `main` is `<host>=<repo>`. Keys are `=`-separated (no host, repository or number holds `=`, and no key holds a `#`). v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]` names a tree v2 made. Level: the task's. The test and debug trees stay until the task is over, so a later ask finds the tree of the first, put at the new ask's commit. Refused (`in-use`, `removed`) as make is. Exit 0 needs the request and the result; an error (exit 1, 2, 3, 10) may lack the request.",
   "oneOf": [
     {
       "properties": {
@@ -444,8 +468,14 @@
               "properties": {
                 "purpose": {
                   "const": "debug"
+                },
+                "merge": {
+                  "type": "null"
                 }
-              }
+              },
+              "required": [
+                "at"
+              ]
             },
             "result": {
               "properties": {
@@ -463,8 +493,14 @@
               "properties": {
                 "purpose": {
                   "const": "test"
+                },
+                "merge": {
+                  "type": "null"
                 }
-              }
+              },
+              "required": [
+                "at"
+              ]
             },
             "result": {
               "properties": {
@@ -482,8 +518,14 @@
               "properties": {
                 "purpose": {
                   "const": "gate"
+                },
+                "at": {
+                  "type": "null"
                 }
-              }
+              },
+              "required": [
+                "merge"
+              ]
             },
             "result": {
               "properties": {
