@@ -905,7 +905,47 @@ paths = ["docs/**"]
     /// each platform, and any other pull request keeps the reduced gate.
     #[test]
     fn a_release_cut_gates_as_the_nightly_and_other_prs_keep_the_reduced_gate() {
-        let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+        // The shape of a compiler recipe: the reduced gate's steps beside the nightly's.
+        let recipe = Recipe::parse(
+            r#"
+repo = "demo"
+[release]
+paths = ["docs/releases"]
+steps = ["test-full", "sdk-full", "macos-sdk-full"]
+[[step]]
+name = "fmt"
+run = "true"
+[[step]]
+name = "test"
+on = ["main", "pull-request"]
+run = "true"
+[[step]]
+name = "test-full"
+on = ["nightly", "release"]
+run = "true"
+[[step]]
+name = "sdk-plain"
+on = ["pull-request"]
+platforms = ["linux"]
+run = "true"
+[[step]]
+name = "sdk-full"
+on = ["nightly", "release"]
+platforms = ["linux"]
+run = "true"
+[[step]]
+name = "macos-sdk-plain"
+on = ["pull-request"]
+platforms = ["macos"]
+run = "true"
+[[step]]
+name = "macos-sdk-full"
+on = ["nightly", "release"]
+platforms = ["macos"]
+run = "true"
+"#,
+        )
+        .unwrap();
         let release = recipe.release.as_ref().unwrap();
         for (platform, prefix) in [(Platform::Linux, ""), (Platform::Macos, "macos-")] {
             let steps = recipe.plan(platform, None).unwrap();
@@ -937,7 +977,7 @@ paths = ["docs/**"]
                     full: true,
                 },
             ] {
-                assert!(held.contains(&"test-full") && held.len() >= 3, "{held:?}");
+                assert_eq!(held.len(), 2, "{held:?}");
                 for path in [
                     "docs/releases/2026.12.6.md",
                     "docs/releases/2026.12.6/guards.hgl",
@@ -948,11 +988,7 @@ paths = ["docs/**"]
                     }
                     assert!(!cut.contains("test") && !cut.contains(&format!("{prefix}sdk-plain")));
                 }
-                for path in [
-                    "README.md",
-                    "crates/hgl_parser/src/lib.rs",
-                    "docs/releases.md",
-                ] {
+                for path in ["README.md", "crates/lib.rs", "docs/releases.md"] {
                     let gate = ran(&trigger, path);
                     assert!(gate.contains("test"), "{prefix} {path}");
                     assert!(

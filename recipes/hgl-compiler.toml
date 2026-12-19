@@ -23,14 +23,6 @@ env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "HGRAPH_TAG", HGL_HGRA
 # Cargo target and native cache. Job estimates and working budgets leave
 # room for linkers and test processes alongside native compiles (#2035).
 
-# A pull request that cuts a release gates on the steps the nightly runs, so a cut
-# cannot land green on the reduced gate and fail the nightly on the same tree
-# (hgl-ai#2441). The builder plans it as the nightly; the land
-# check refuses a passing build that lacks these steps, each on the platform it runs on.
-[release]
-paths = ["docs/releases"]
-steps = ["test-full", "sdk-full", "sdk-sanitize-full", "macos-sdk-full", "macos-sdk-sanitize-full"]
-
 # The only authorized installer and its helper scripts.
 # The builder fetches this pin only on a cache miss. HGRAPH_TAG comes from the job.
 [[git]]

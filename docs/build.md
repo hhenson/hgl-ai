@@ -1924,7 +1924,7 @@ gate and the land check take a `pass` of a release cut only with it; a reduced p
 classified (no Git read, a conflict) accepts no `pass`. A release cut is gated whatever
 `verdicts_skip_paths` says. Other pull requests keep the reduced gate. A recipe with
 `[release]` needs builders of recipe schema 7: activation refuses it while an older
-reader is live. A caller that gives the verdict read no landing trees (the Ready ask,
+reader is live. A recipe declares `[release]` only after a builder that reads it is deployed (a follow-up for the compiler). A caller that gives the verdict read no landing trees (the Ready ask,
 the projected builds of the train) does not classify.
 
 ### Earlier builder timer proposal (hgl-ai#766, superseded)

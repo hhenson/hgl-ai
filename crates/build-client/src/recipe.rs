@@ -937,6 +937,27 @@ time = "40m"
         }
     }
 
+    /// hgl-ai#2441: a recipe without `[release]` reads as before and declares no release
+    /// gate, so a reader of this schema keeps every recipe already active.
+    #[test]
+    fn a_recipe_without_a_release_table_declares_no_release_gate() {
+        let plain = "repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\n\
+                     [[step]]\nname = \"b\"\non = [\"nightly\"]\nrun = \"x\"\n";
+        let r = Recipe::parse(plain).unwrap();
+        assert_eq!(r.release, None);
+        // Nothing of it is written back: the recipe round-trips without the table.
+        let text = toml::to_string(&r).unwrap();
+        assert!(!text.contains("release"), "{text}");
+        assert_eq!(Recipe::parse(&text).unwrap(), r);
+        // The shipped recipes are such recipes and still parse.
+        for text in [
+            include_str!("../../../recipes/hgl-ai.toml"),
+            include_str!("../../../recipes/hgl-compiler.toml"),
+        ] {
+            assert_eq!(Recipe::parse(text).unwrap().release, None);
+        }
+    }
+
     /// hgl-ai#2441: a release declaration names real nightly steps and plain paths.
     #[test]
     fn a_release_declaration_names_nightly_steps_and_plain_paths() {
