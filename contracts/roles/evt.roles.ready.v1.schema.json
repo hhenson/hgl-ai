@@ -42,7 +42,7 @@
         "task",
         "families"
       ],
-      "description": "v2 ReadyAuthors: authorship stamped from the task's task.json."
+      "description": "v2 ReadyAuthors: authorship stamped from the task's task.json. V2 ONLY (hgl-ai#2386, #2466): a v3 Ready states none. Who wrote a change is what the bridge recorded in each turn (evt.bridge.turn `family`, `can_write`), as workflow 3 reads it, and no reader takes it from a Ready."
     },
     "override": {
       "type": "string",
@@ -53,5 +53,5 @@
   "required": [
     "text"
   ],
-  "description": "evt.roles.ready: the role's Ready at one pushed head (env.about.head). From v2's `ready` note (crates/proto/src/note.rs Note: body, ready_authors) and Event kind `ready`."
+  "description": "evt.roles.ready: the role's Ready at one pushed head (env.about.head). From v2's `ready` note (crates/proto/src/note.rs Note: body, ready_authors) and Event kind `ready`. `ready_authors` is v2 only: a v3 Ready carries `text` (and `override`), and the authors are read from the turn events (hgl-ai#2466)."
 }

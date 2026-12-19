@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "evt-2901-7c1e",
+    "kind": "evt.roles.ready",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "pr": 40,
+      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+    },
+    "role": "implementor"
+  },
+  "body": {
+    "text": "[claude] Ready: demo#40 at 0e9d8c7b6a5f4e3d2c1b0a99887766554433221f\n\nModel family claude, model claude-opus-5-5.\n\nLinux build 20261219-085000-4c2a19 passed format, Clippy and tests.\n"
+  }
+}

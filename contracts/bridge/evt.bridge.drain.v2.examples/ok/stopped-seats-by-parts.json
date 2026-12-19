@@ -1,0 +1,29 @@
+{
+  "env": {
+    "id": "evt-3010-7c1e",
+    "kind": "evt.bridge.drain",
+    "v": 2,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "host": "host-a",
+    "hold": 4,
+    "rules": 81,
+    "boot": "20261218T091500Z",
+    "outcome": "stopped",
+    "draining_since": "20261218T163000Z",
+    "seats": [
+      {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      {
+        "kind": "control",
+        "name": "controller"
+      }
+    ]
+  }
+}

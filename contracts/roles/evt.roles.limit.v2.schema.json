@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "turn": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The running turn the warning belongs to."
+    },
+    "note": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A stream sequence."
+        },
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "from": {
+          "$ref": "../bridge/seat-ref.v1.schema.json",
+          "description": "v2 EventNoteRef.from: the note's sender (seat-ref.v1); a bare string is v2's written name, legacy only."
+        }
+      },
+      "required": [
+        "seq",
+        "kind",
+        "from"
+      ],
+      "description": "v2 EventNoteRef: the note the run handled."
+    },
+    "progress": {
+      "type": "string",
+      "maxLength": 4096
+    }
+  },
+  "required": [
+    "turn"
+  ],
+  "description": "evt.roles.limit: a run passed its soft limit and goes on. From v2 Event kind `soft-limit` (for_soft_limit_warning, crates/proto/src/events.rs): the turn, the note, the progress. The envelope id carries the warning's sequence, as v2's does. `note.from` is seat-ref.v1 (hgl-ai#2465)."
+}

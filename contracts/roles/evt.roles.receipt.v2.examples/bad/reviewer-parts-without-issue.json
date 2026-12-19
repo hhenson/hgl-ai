@@ -1,0 +1,31 @@
+{
+  "env": {
+    "id": "evt-2604-7c1e",
+    "kind": "evt.roles.receipt",
+    "v": 2,
+    "time": "20261219T140000Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "x",
+      "issue": 7,
+      "pr": 52,
+      "head": "4d6f8a0c2e3a5b7d9f1c2e4a6b8d0f2c3e5a7b9d"
+    },
+    "role": "reviewer"
+  },
+  "body": {
+    "repo": "x",
+    "pr": 52,
+    "head": "4d6f8a0c2e3a5b7d9f1c2e4a6b8d0f2c3e5a7b9d",
+    "main": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344",
+    "reviewer": {
+      "kind": "worker",
+      "role": "review-final",
+      "repo": "x"
+    },
+    "family": "gpt",
+    "model": "gpt-5",
+    "verdict": "clean",
+    "evidence": "Read whole."
+  }
+}

@@ -1,0 +1,161 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "kind": {
+      "const": "provider_turn",
+      "description": "v2's serde tag."
+    },
+    "runtime": {
+      "enum": [
+        "claude",
+        "codex",
+        "agy",
+        "kimi"
+      ],
+      "description": "v2 Runtime."
+    },
+    "account": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{12}$",
+      "description": "v2 check_account: the first 12 hex digits of the SHA-256 of the vendor's account id."
+    },
+    "host": {
+      "type": "string",
+      "minLength": 1
+    },
+    "seat": {
+      "$ref": "../bridge/seat-ref.v1.schema.json",
+      "description": "The seat that ran (seat-ref.v1). v3: its parts, which with `task` and `binding` attribute the usage. A bare string is v2's written name (ProviderTurnUsage.seat), legacy only."
+    },
+    "provider": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "A model family."
+    },
+    "family": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "A model family."
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+    },
+    "input_tokens": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "output_tokens": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "task": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+          "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ],
+      "description": "Added (#2445, workflow 14): the task that the run was for. A control seat's own work on a task names it here as a worker's does."
+    },
+    "binding": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Added (#2445, workflow 14): the number of the worker's or topic's binding that the run was under. A worker can return to an account and model that it had under an earlier binding: the account and the model do not tell the two apart, the binding does."
+    }
+  },
+  "required": [
+    "runtime",
+    "account",
+    "host",
+    "provider",
+    "family",
+    "model",
+    "at"
+  ],
+  "description": "evt.roles.run: a run's usage. From v2 ProviderTurnUsage (crates/proto/src/usage.rs), which v2 writes to the usage log (crates/bus/src/usage.rs usage_provider_turn). Added (#2445, hgl-ai#2466; workflow 14): `task`, `binding`, and `seat` as its parts (seat-ref.v1). Usage is attributed by task, worker and binding, never by account and model: the worker that returns to the same account and model under a later binding is counted under that binding. A v2 usage line names its seat by a written name alone and is legacy only.",
+  "oneOf": [
+    {
+      "properties": {
+        "seat": {
+          "type": "string"
+        },
+        "task": {
+          "type": "null"
+        },
+        "binding": {
+          "maximum": 0
+        }
+      },
+      "required": [
+        "seat"
+      ],
+      "description": "v2: ProviderTurnUsage.seat, a written name. Legacy only; it names no task and no binding, and carries neither."
+    },
+    {
+      "properties": {
+        "seat": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "worker",
+                "topic"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "seat",
+        "task",
+        "binding"
+      ],
+      "description": "v3, a worker or a topic: the parts of its seat, its task and its binding."
+    },
+    {
+      "properties": {
+        "seat": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "control"
+            }
+          }
+        },
+        "binding": {
+          "maximum": 0
+        },
+        "task": {
+          "type": "null"
+        }
+      },
+      "required": [
+        "seat"
+      ],
+      "description": "v3, a control seat with no topic: its name alone. It has no task and no binding (bindings are a worker's and a topic's)."
+    }
+  ]
+}

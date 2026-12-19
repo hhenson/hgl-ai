@@ -3,7 +3,9 @@
 Every boundary of v3 as a schema with examples (`design/v3/3-contracts.md`,
 **contracts**). This file holds the conventions; `units/README.md` the rules while v3
 is built. A contract only grows inside a major version, and an example is never
-changed.
+changed. A version that proves wrong gets the next number: its schema and examples move to
+`v<N+1>` and change there. The old version's files go in that change where no
+`unit.toml` names it; where one does, they stay until none does.
 
 ## A contract's id
 
