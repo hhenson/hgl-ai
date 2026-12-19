@@ -759,12 +759,13 @@ fn drive_at_width<const WIDTH: usize>(
     if let Some(CargoPaths::Task { home }) = &opts.cargo {
         build_env.push(("CARGO_HOME".into(), home.display().to_string()));
     }
-    let planned = selection::plan(
+    let planned = selection::plan_release(
         exec,
         ws,
         plan,
         &opts.trigger,
         recipe.named_patterns().as_deref(),
+        recipe.release.as_ref().map(|r| r.globs()).as_deref(),
     );
     // A gate step always runs its whole suite (hgl-ai#1698).
     let changed = if opts.gate || opts.gate_rerun {

@@ -2315,8 +2315,18 @@ impl<F: Forge> Gather<'_, F> {
             .as_deref()
             .map_err(|e| format!("main not read: {e}"))?;
         let head = head.ok_or("no head")?;
+        // A release cut is gated on the nightly's steps whatever the exemption (hgl-ai#2441).
         if let Ok(changes) = comparison
             && crate::gate::every_path_matches(changes, &self.rules.verdicts_skip_paths)
+            && !crate::gate::release::precedes_exemption(
+                Some(self.bus),
+                &self.trees,
+                self.repo,
+                head,
+                main,
+                None,
+            )
+            .await
         {
             return Ok(Verdicts::Skipped);
         }
@@ -2549,6 +2559,7 @@ pub(crate) mod dispatch_fixture {
         pub(crate) static BEFORE_APPROVAL_WRITE: Arc<Barrier>;
         pub(crate) static BEFORE_HOLDS: Arc<Barrier>;
         pub(crate) static AFTER_START_PUSH: Arc<Barrier>;
+        pub(crate) static AFTER_DISPATCH_REQUIREMENTS: Arc<Barrier>;
         pub(crate) static AFTER_DISPATCH_READS: Arc<Barrier>;
         pub(crate) static REVIEW_GUARD_COMPLETE: Arc<Barrier>;
         pub(crate) static AFTER_REVIEW_CHECKS: Arc<Barrier>;
