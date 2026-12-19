@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "evt-0041-7c1e",
+    "kind": "evt.bridge.host",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "host": "host-a",
+    "memcap_gb": 32,
+    "work_root_free_gb": 0,
+    "min_free_gb": 20,
+    "accounts_capable": true,
+    "seat_builds": "builder",
+    "trees": []
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "env": {
+    "id": "evt-0005-7c1e",
+    "kind": "evt.roles.receipt",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "hgl-compiler",
+      "pr": 919,
+      "head": "451063637974dbc2c0ce9847fac3c5d97f8a04be"
+    },
+    "seat": "r1",
+    "role": "reviewer"
+  },
+  "body": {
+    "repo": "hgl-compiler",
+    "pr": 919,
+    "head": "451063637974dbc2c0ce9847fac3c5d97f8a04be",
+    "main": "6f7b07a09c5fd1fca77376285de7ebf3c9d97981",
+    "reviewer": "r1",
+    "family": "claude",
+    "model": "claude-opus-5-5",
+    "verdict": "clean",
+    "evidence": "Merged onto main. 34 programs: 21 accept, 13 reject ...",
+    "limitations": "Linux C++ target only.",
+    "findings": [
+      {
+        "rule": "PC-12"
+      }
+    ],
+    "disputes": {
+      "PC-10": "false-positive"
+    }
+  }
+}

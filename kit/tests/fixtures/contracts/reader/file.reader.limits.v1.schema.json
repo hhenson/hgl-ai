@@ -1,0 +1,9 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "file.reader.limits.v1: a file that a unit reads, as the value it reads as. A kit fixture.",
+  "type": "object",
+  "required": ["limit"],
+  "properties": {
+    "limit": { "type": "integer", "minimum": 1 }
+  }
+}

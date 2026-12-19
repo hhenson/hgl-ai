@@ -1,0 +1,10 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "runtime": "agy",
+    "proven": []
+  }
+}

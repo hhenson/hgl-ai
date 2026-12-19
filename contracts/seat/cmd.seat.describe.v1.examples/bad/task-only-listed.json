@@ -1,0 +1,19 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "runtime": "claude",
+    "login_dir": {
+      "available": true,
+      "how": "env",
+      "name": "X"
+    },
+    "proven": [
+      {
+        "level": "task-only"
+      }
+    ]
+  }
+}

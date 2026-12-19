@@ -1,0 +1,33 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "send": {
+      "kind": "req.builder.run",
+      "body": {
+        "id": "20261219-085000-4c2a19",
+        "repo": "demo",
+        "issue": 12,
+        "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+        "purpose": "ready",
+        "unit": "demo",
+        "test": {
+          "release": true
+        }
+      },
+      "about": {
+        "repo": "demo",
+        "issue": 12,
+        "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+      }
+    }
+  },
+  "reply": {
+    "ok": {
+      "id": "req-0104-7c1e",
+      "state": "accepted",
+      "value": {
+        "id": "20261219-085000-4c2a19"
+      }
+    }
+  }
+}

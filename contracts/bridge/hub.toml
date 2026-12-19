@@ -1,0 +1,29 @@
+# The bridge on the hub. It publishes evt.bridge.> and writes doc.bridge.>. It runs on every
+# work host, each with an identity of its own, bridge.<host> (per_host), so the hub proves
+# which host's bridge published a drain answer or a role event.
+# The senders of req.bridge.health and req.bridge.override are contracts/common/hub.toml's.
+unit = "bridge"
+identity = "bridge"
+per_host = true
+
+# Exceptions: it publishes evt.roles.> for the roles it runs, and it writes notes: its
+# roles' (`report`, `distil`) and its own `moved`.
+[[access]]
+target = { kind = "subjects", subject = "evt.roles.>" }
+access = "w"
+
+[[access]]
+target = { kind = "subjects", subject = "note.>" }
+access = "w"
+
+# Who may send each req.bridge.<name> (page 3, "Who may ask what").
+[[request]]
+name = "req.bridge.run"
+senders = ["coordinator", "bridge", "operator"]
+roles = ["controller"]
+note = "A bridge sends it for its controller role only."
+
+[[request]]
+name = "req.bridge.bind"
+senders = ["coordinator"]
+note = "The coordinator binds a worker, then publishes its decision on the answer (#2445)."

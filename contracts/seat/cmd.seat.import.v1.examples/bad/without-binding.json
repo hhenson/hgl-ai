@@ -1,0 +1,23 @@
+{
+  "args": [
+    "--request",
+    "req.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "account": "claude-b",
+    "level": "full",
+    "in": "bundle.bin",
+    "tags": {
+      "runtime": "claude",
+      "runtime_version": "2.1.0",
+      "model": "claude-opus-5-5",
+      "account": "claude-a"
+    }
+  },
+  "result": {
+    "session": "s",
+    "level": "full"
+  }
+}

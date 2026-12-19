@@ -1,0 +1,29 @@
+{
+  "env": {
+    "id": "evt-0043-7c1e",
+    "kind": "evt.bridge.host",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "host": "host-a",
+    "memcap_gb": 32,
+    "work_root_free_gb": 41,
+    "min_free_gb": 20,
+    "free_measured": true,
+    "accounts_capable": true,
+    "seat_builds": "builder",
+    "trees": [
+      {
+        "seat": "seat-a",
+        "task": {
+          "repo": "demo",
+          "issue": 12
+        },
+        "review": false,
+        "build_bytes": 0
+      }
+    ]
+  }
+}

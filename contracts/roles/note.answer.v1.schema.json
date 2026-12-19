@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+    },
+    "by": {
+      "type": "string",
+      "pattern": "^([A-Za-z0-9_.'-]|[^\\x00-\\x7F])(([A-Za-z0-9 _.'-]|[^\\x00-\\x7F]){0,29}([A-Za-z0-9_.'-]|[^\\x00-\\x7F]))?$",
+      "description": "v2 Note.by: the owner's handle (check_handle, crates/proto/src/note.rs): 1 to 31 letters, digits, spaces or -_.' with no space at either end, Unicode letters and digits among them (Rust char::is_alphanumeric); only an owner note has it. The pattern admits any character beyond U+007F, in every plane (`𐐀`, U+10400, as Rust's is_alphanumeric does); that it is a letter or a digit is a reader check, as v2's."
+    },
+    "priority": {
+      "enum": [
+        "normal",
+        "high"
+      ],
+      "description": "v2 NotePriority; absent is normal."
+    }
+  },
+  "required": [
+    "text"
+  ],
+  "description": "note.answer: the owner's: an answer to the seat that asked. From v2 kind `answer` from the owner (crates/owner/src/event.rs Effects.notes). Body of a v2 Note (crates/proto/src/note.rs), less the envelope: created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about; Note.body is `text`. Left out: kind (the envelope's kind), id and v (the envelope's). env.about.ask is the thread answered (v2's `q-` id, in the text in v2)."
+}

@@ -1,0 +1,43 @@
+{
+  "env": {
+    "id": "note-0033-7c1e",
+    "kind": "note.test",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "tester",
+    "about": {
+      "repo": "demo",
+      "issue": 40,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "ask": "req-0032-7c1e"
+    },
+    "to": "seat-a"
+  },
+  "body": {
+    "id": "20261218-170500-9c2e41",
+    "v": 1,
+    "host": "tester-a",
+    "platform": "linux",
+    "executor": "local",
+    "started_at": "20261218T164000Z",
+    "log_dir": "",
+    "build": "20261127-083000-3fa9c1",
+    "kind": "custom",
+    "purpose": "custom",
+    "repo": "demo",
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "steps": [
+      {
+        "name": "unit",
+        "status": "pass",
+        "exit": 0
+      }
+    ],
+    "status": "flaky",
+    "tests": {
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0
+    }
+  }
+}

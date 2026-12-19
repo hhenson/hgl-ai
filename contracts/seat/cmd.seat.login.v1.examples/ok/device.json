@@ -1,0 +1,24 @@
+{
+  "args": [
+    "--request",
+    "req.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "account": "claude-b",
+    "by": "device"
+  },
+  "lines": [
+    {
+      "line": "code",
+      "code": "ABCD-EFGH",
+      "address": "https://login.example/device"
+    }
+  ],
+  "result": {
+    "account": "claude-b",
+    "signed_in": true,
+    "code": "ABCD-EFGH"
+  }
+}

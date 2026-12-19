@@ -1,0 +1,24 @@
+{
+  "env": {
+    "id": "evt-0601-7c1e",
+    "kind": "evt.bridge.account",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "login": "claude-b",
+    "user": "hgl",
+    "signed_in": false,
+    "runtime": "claude",
+    "adaptor": {
+      "runtime": "claude",
+      "login_dir": {
+        "available": true,
+        "how": "env",
+        "name": "CLAUDE_CONFIG_DIR"
+      },
+      "proven": []
+    }
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "env": {
+    "id": "evt-0602-7c1e",
+    "kind": "evt.bridge.account",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "login": "claude-a",
+    "signed_in": true,
+    "runtime": "claude",
+    "account": "5e1f0c2a9b77",
+    "host": "host-a",
+    "plan": "max",
+    "observed_at": "20261218T162000Z",
+    "collected_at": "20261218T162004Z",
+    "source_age_s": 4,
+    "buckets": [
+      {
+        "scope": "all",
+        "window": "5h",
+        "used_pct": 100,
+        "resets_at": "20261218T190000Z"
+      }
+    ],
+    "exhaustion": [
+      {
+        "scope": "all",
+        "window": "5h",
+        "observed_at": "20261218T162000Z",
+        "resets_at": "20261218T190000Z"
+      }
+    ],
+    "adaptor": {
+      "runtime": "claude",
+      "login_dir": {
+        "available": true,
+        "how": "env",
+        "name": "CLAUDE_CONFIG_DIR"
+      },
+      "proven": []
+    }
+  }
+}

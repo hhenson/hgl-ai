@@ -1,0 +1,30 @@
+{
+  "env": {
+    "id": "req-0023-7c1e",
+    "kind": "req.bridge.run",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "operator",
+    "until": "20261218T163900Z",
+    "reply": "_INBOX.coordinator.7c1e"
+  },
+  "body": {
+    "wait": {
+      "seat": {
+        "kind": "worker",
+        "role": "debug",
+        "repo": "demo",
+        "issue": 12
+      },
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "ask": "req-0100-7c1e"
+    },
+    "decision": {
+      "action": "end"
+    },
+    "reason": "build will not come"
+  }
+}

@@ -1,0 +1,364 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "host": {
+      "type": "string",
+      "minLength": 1
+    },
+    "bridge": {
+      "type": "object",
+      "properties": {
+        "running_version": {
+          "type": "string"
+        },
+        "running_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full commit."
+        },
+        "started_at": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "upgrading": {
+          "type": "boolean"
+        },
+        "draining_since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+        }
+      },
+      "required": [
+        "id",
+        "pid",
+        "upgrading"
+      ],
+      "description": "v2 BridgeInstance."
+    },
+    "memcap_gb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "work_root_free_gb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "min_free_gb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "free_measured": {
+      "type": "boolean"
+    },
+    "accounts_capable": {
+      "type": "boolean"
+    },
+    "seat_builds": {
+      "enum": [
+        "builder",
+        "foreground"
+      ]
+    },
+    "main_node": {
+      "type": "boolean"
+    },
+    "can_sleep": {
+      "type": "boolean"
+    },
+    "portable": {
+      "type": "boolean"
+    },
+    "power": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "enum": [
+            "awake",
+            "sleeping",
+            "presumed-asleep"
+          ]
+        },
+        "since": {
+          "type": "integer"
+        },
+        "grace_until": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "state"
+      ]
+    },
+    "trees": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "As cmd.tree.list's row: the tree's key, absent only from v2's row. Reader check: the key names the row (cmd.tree.list).",
+            "oneOf": [
+              {
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(test|debug|gate))?)?$",
+                "description": "v3's key."
+              },
+              {
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                "description": "v2's tree_key, of a tree v2 made (also v2's review tree): a task row only."
+              }
+            ]
+          },
+          "kind": {
+            "enum": [
+              "task",
+              "test",
+              "debug",
+              "gate",
+              "main"
+            ],
+            "description": "Added (card): the task's tree (absent: task), one of its other trees by suffix, or a repository's main tree for builds of `main`, which has no task. v2 tells only `review` apart."
+          },
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+            "description": "Added (card): a main tree's repository (v2 check_repo, as envelope.v1 about.repo)."
+          },
+          "user": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "turn",
+                  "build",
+                  "run"
+                ]
+              },
+              "seat": {
+                "$ref": "./seat-parts.v1.schema.json"
+              },
+              "turn": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$"
+              },
+              "build": {
+                "type": "string",
+                "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+              },
+              "run": {
+                "type": "string",
+                "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "turn"
+                  }
+                },
+                "required": [
+                  "seat",
+                  "turn"
+                ]
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "build"
+                  }
+                },
+                "required": [
+                  "build"
+                ]
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "run"
+                  }
+                },
+                "required": [
+                  "run"
+                ]
+              }
+            ],
+            "description": "Added (card): who has the tree now, a turn, a build or a test run; absent where none has it."
+          },
+          "seat": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "v2 TreeRecord.seat: v2's. v3's trees are the task's and name no seat: a v3 row leaves it out."
+          },
+          "task": {
+            "type": "object",
+            "properties": {
+              "repo": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+              },
+              "issue": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "repo",
+              "issue"
+            ],
+            "description": "v2 TaskKey."
+          },
+          "review": {
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Where the tree is on the host; for that host's use only."
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "v2 TreeRecord.size_bytes, as the listing measures it: the whole tree. It does not decide the budget: build_bytes does."
+          },
+          "build_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Added (#2431's doc.state.host, which state folds from this event; #2399): the size of the tree's build directory alone, as v2's over_budget measures it (crates/watchers/src/host_disk.rs, dir_size of the host's build_dir in the tree), the figure the budget is held to. null: the tree has no build directory, or it is a symlink, which over_budget skips."
+          }
+        },
+        "required": [
+          "size_bytes",
+          "build_bytes"
+        ],
+        "description": "One tree, as cmd.tree.list gives its row: v2 TreeRecord's names, with list's `key`, `kind`, `repo` and `user`, one row per tree, so a task's test, debug and gate trees are rows of their own and a main tree is a row. Required by kind as list requires them. Left out of list's row: what the disk check does not read (`host`, the event's own; branch, created_at, stamps, sequences, families, class, age_secs, stale).",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "task"
+              },
+              "key": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}$"
+              }
+            },
+            "required": [
+              "key",
+              "task"
+            ],
+            "description": "v3's task tree, by its key: no seat."
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "task"
+              },
+              "key": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$"
+              }
+            },
+            "required": [
+              "seat",
+              "task",
+              "review"
+            ],
+            "description": "v2's row of a tree v2 made (also v2's review tree): v2 TreeRecord whole, keyless or with v2's tree_key."
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "test"
+              },
+              "key": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=test$"
+              }
+            },
+            "required": [
+              "kind",
+              "key",
+              "task"
+            ],
+            "description": "The task's `test` tree."
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "debug"
+              },
+              "key": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=debug$"
+              }
+            },
+            "required": [
+              "kind",
+              "key",
+              "task"
+            ],
+            "description": "The task's `debug` tree."
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "gate"
+              },
+              "key": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=gate$"
+              }
+            },
+            "required": [
+              "kind",
+              "key",
+              "task"
+            ],
+            "description": "The task's `gate` tree."
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "main"
+              },
+              "key": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+              }
+            },
+            "required": [
+              "kind",
+              "key",
+              "repo"
+            ],
+            "description": "A repository's main tree on a build host: no task; only a build uses it."
+          }
+        ]
+      },
+      "description": "Added (#2391): each tree on the host, as `tree list --local` gives it (#2391 asked for its sizes), with the whole tree's size and its build directory's. #2431's doc.state.host row takes the same shape."
+    }
+  },
+  "required": [
+    "host",
+    "memcap_gb",
+    "work_root_free_gb",
+    "trees"
+  ],
+  "description": "evt.bridge.host: the host's room, for the watcher's disk check (#2391). From v2 HostRecord (crates/proto/src/records.rs), the heartbeat less its seats. Left out: seats (evt.bridge.seat has each), updated_at (env.time), down_since (the monitor's, not the bridge's). Added: trees, one row per tree as `tree list --local` gives it (key, kind, repo, user), each with build_bytes (#2431)."
+}

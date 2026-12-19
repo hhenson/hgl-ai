@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "note-0022-7c1e",
+    "kind": "note.write-tests",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "ask": "evt-0035-7c1e",
+      "step": "dec-312"
+    },
+    "to": "seat-tw"
+  },
+  "body": {
+    "text": "Tests for build 20261218-164657-83181b.\n",
+    "build": "20261218-164657-83181b",
+    "times": 5,
+    "asker": "seat-a",
+    "ask": "evt-0035-7c1e"
+  }
+}

@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "cmd.seat.describe: `<adaptor> describe --json` (seat adaptors card, #2445). What the adaptor can do, each as available or not available: to keep a login in a directory of its own, outside the CLI's default place, and how it points its CLI there (a variable of the environment or a flag); and the levels of a handover that its own tests have proven. Not available is no fault: an adaptor that cannot keep a login outside its default place serves one login for a user of a host, and the rules document refuses a second. The bridge publishes it in evt.bridge.account. Exit 0 done, with `result`; 1 failed, with the reason; 2 a usage error (no `result`). v2 has no such command.",
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "const": 0
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "runtime": {
+              "enum": [
+                "claude",
+                "codex",
+                "agy",
+                "kimi"
+              ],
+              "description": "v2 Runtime."
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The runtime's version."
+            },
+            "login_dir": {
+              "type": "object",
+              "properties": {
+                "available": {
+                  "type": "boolean"
+                },
+                "how": {
+                  "enum": [
+                    "env",
+                    "flag"
+                  ],
+                  "description": "How the adaptor points its CLI at a login's directory."
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The variable or the flag."
+                }
+              },
+              "required": [
+                "available"
+              ]
+            },
+            "proven": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "level": {
+                    "enum": [
+                      "full",
+                      "replay"
+                    ]
+                  },
+                  "from": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._:/+-]{1,128}$"
+                  },
+                  "to": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._:/+-]{1,128}$"
+                  }
+                },
+                "required": [
+                  "level"
+                ]
+              },
+              "description": "The levels it has proven, each for a pair of models (`full`: one model). `task-only` is always there and is not listed."
+            },
+            "fork": {
+              "type": "boolean",
+              "description": "Available: it can start a topic from a fork of a session that holds the base layers."
+            }
+          },
+          "required": [
+            "runtime",
+            "login_dir",
+            "proven"
+          ]
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "const": 1
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "enum": [
+                "not-installed"
+              ],
+              "description": "A short stable reason."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader."
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "const": 2
+        },
+        "result": {
+          "type": "null"
+        }
+      },
+      "description": "A usage error: usage on stderr."
+    }
+  ]
+}

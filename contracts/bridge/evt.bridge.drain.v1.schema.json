@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "host": {
+      "type": "string",
+      "minLength": 1
+    },
+    "hold": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Added (card): the restart hold answered, by its id as SeatHeld has it."
+    },
+    "rules": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Added (card): the rules revision that carried the hold."
+    },
+    "boot": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "Added (card): the boot the answer protects: when the host last started, UTC, in the envelope's `time` shape, as up.v1 `boot` has it. Deploy compares it with the host's boot and later `up` records."
+    },
+    "outcome": {
+      "enum": [
+        "stopped",
+        "not-stopped"
+      ],
+      "description": "Added (card): stopped, every seat held and no turn in this boot; not-stopped, the clear was read first."
+    },
+    "draining_since": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "v2 BridgeInstance.draining_since: the first heartbeat that saw the bridge draining its seats."
+    },
+    "seats": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+        "description": "A seat."
+      },
+      "description": "The host's seats."
+    }
+  },
+  "required": [
+    "host",
+    "hold",
+    "boot",
+    "outcome"
+  ],
+  "description": "evt.bridge.drain: one answer to one restart hold. v2 has no such answer; from BridgeInstance.draining_since (crates/proto/src/records.rs)."
+}

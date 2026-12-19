@@ -1,0 +1,18 @@
+{
+  "args": [
+    "--request",
+    "req.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "account": "claude-a",
+    "binding": {
+      "seat": "impl-demo#12",
+      "number": 1
+    }
+  },
+  "result": {
+    "forgotten": true
+  }
+}
