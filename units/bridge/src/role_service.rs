@@ -57,6 +57,14 @@ pub(super) async fn turn(
         (out.outcome == "failed") == out.ending.is_some(),
         "inconsistent ending"
     );
+    // The command accepts an arbitrary ending object. Reject bad results
+    // here, where finish can still settle the turn as a command crash.
+    if out.ending.is_some() {
+        handler.bus.check(
+            "evt.bridge.turn.v2",
+            &out.end_event(&job.turn, handler.bus.hub.clock().now())?,
+        )?;
+    }
     for message in result["messages"].as_array().context("missing messages")? {
         if handler.send(message).await.is_err() {
             let mut failed = TurnOut::failed("crashed");
@@ -66,6 +74,21 @@ pub(super) async fn turn(
         }
     }
     Ok(out)
+}
+
+async fn write_control(
+    input: &mut (impl tokio::io::AsyncWrite + Unpin),
+    reply: &Value,
+) -> std::io::Result<()> {
+    let write = async {
+        input.write_all(format!("{reply}\n").as_bytes()).await?;
+        input.flush().await
+    };
+    // An exiting turn may close stdin before we finish reading its result.
+    match write.await {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
 }
 
 async fn run_command(
@@ -95,8 +118,7 @@ async fn run_command(
     loop {
         tokio::select! {
             Some(reply)=control.recv() => {
-                input.write_all(format!("{reply}\n").as_bytes()).await?;
-                input.flush().await?;
+                write_control(&mut input, &reply).await?;
             }
             read=output.read_until(b'\n',&mut line) => {
                 if read?==0 {break}
@@ -121,4 +143,18 @@ async fn run_command(
         "request":job.request,"exit":0,"result":result}),
     )?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_control_decision_can_race_the_turn_closing_stdin() {
+        let (mut input, reader) = tokio::io::duplex(128);
+        drop(reader);
+        write_control(&mut input, &json!({"decision":{"action":"end"}}))
+            .await
+            .unwrap();
+    }
 }

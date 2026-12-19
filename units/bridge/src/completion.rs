@@ -154,25 +154,31 @@ impl SeatRt {
     }
 }
 
+impl TurnOut {
+    pub(super) fn end_event(&self, turn: &Value, now: Time) -> Result<Value> {
+        let mut event = turn["start"].clone();
+        let start = kit::clock::parse_stamp(turn["started_at"].as_str().unwrap())
+            .context("invalid start")?;
+        event["ended_at"] = json!(utc_stamp(now));
+        event["duration_ms"] = json!((now - start).num_milliseconds().max(0));
+        event["outcome"] = json!(self.outcome);
+        if let Some(ending) = &self.ending {
+            event["phase"] = json!("failed");
+            event["ending"] = ending.clone();
+        } else {
+            event["phase"] = json!("ended");
+        }
+        Ok(event)
+    }
+}
+
 async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: TurnOut) -> Result<()> {
     let turn = next
         .as_object_mut()
         .unwrap()
         .remove("turn")
         .context("no turn")?;
-    let mut event = turn["start"].clone();
-    let now = bus.hub.clock().now();
-    let start =
-        kit::clock::parse_stamp(turn["started_at"].as_str().unwrap()).context("invalid start")?;
-    event["ended_at"] = json!(utc_stamp(now));
-    event["duration_ms"] = json!((now - start).num_milliseconds().max(0));
-    event["outcome"] = json!(out.outcome);
-    if let Some(ending) = out.ending {
-        event["phase"] = json!("failed");
-        event["ending"] = ending;
-    } else {
-        event["phase"] = json!("ended");
-    }
+    let event = out.end_event(&turn, bus.hub.clock().now())?;
     bus.check("evt.bridge.turn.v2", &event)?;
     let end = json!({"id":turn["end_id"],"body":event,"model_ran":out.model_ran,"published":false});
     next.as_object_mut()

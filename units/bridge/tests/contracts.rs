@@ -48,22 +48,22 @@ fn worker_wait() -> Value {
     serde_json::from_slice(&std::fs::read(contracts().join(END_WAIT)).unwrap()).unwrap()
 }
 
+fn copy_fixtures(src: &Path, dst: &Path) {
+    std::fs::create_dir(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_fixtures(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
 // The kit expects every ok request to succeed. Give its end-wait example
 // a seat served in this slice. Play the original worker request below too.
 fn control_fixture(root: &Path) -> Value {
-    fn copy(src: &Path, dst: &Path) {
-        std::fs::create_dir(dst).unwrap();
-        for entry in std::fs::read_dir(src).unwrap() {
-            let entry = entry.unwrap();
-            let target = dst.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy(&entry.path(), &target);
-            } else {
-                std::fs::copy(entry.path(), target).unwrap();
-            }
-        }
-    }
-    copy(&contracts(), root);
+    copy_fixtures(&contracts(), root);
     let mut example = worker_wait();
     example["body"]["wait"]["seat"] = json!({"kind":"control","name":"desk"});
     std::fs::write(root.join(END_WAIT), example.to_string()).unwrap();
@@ -483,6 +483,43 @@ async fn final_event_ids_are_stable_across_a_rerun() {
         running.stop().await.unwrap();
         h.check();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_malformed_failure_ending_crashes_only_its_own_turn() {
+    let mut h = H::new(json!([])).await;
+    let root = h.opts.data_dir.join("roles-examples");
+    copy_fixtures(&contracts().join("roles"), &root);
+    let path = root.join("cmd.roles.turn.v2.examples/ok/failed.json");
+    let mut example: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    example["result"]["failure"]["ending"] = json!({"kind":"unexpected"});
+    assert!(
+        h.p.contracts
+            .check_value("cmd.roles.turn.v2", &example)
+            .is_empty()
+    );
+    std::fs::write(path, example.to_string()).unwrap();
+    let roles = CommandPlayer::new(
+        &[root],
+        "cmd.roles.turn.v2",
+        &h.opts.data_dir.join("malformed"),
+    )
+    .unwrap();
+    roles.answer("failed.json").unwrap();
+    h.opts.roles = roles.program().into();
+    let running = h.start().await;
+    let first = h.send("malformed").await;
+    h.ack(&first).await;
+    assert_eq!(
+        h.events("evt.bridge.turn")[1].body["ending"],
+        json!({"kind":"crashed"})
+    );
+    roles.answer(CLEAN).unwrap();
+    let next = h.send("following").await;
+    h.ack(&next).await;
+    assert_eq!(h.events("evt.bridge.turn")[3].body["outcome"], "clean");
+    running.stop().await.unwrap();
+    h.check();
 }
 
 #[tokio::test(start_paused = true)]
