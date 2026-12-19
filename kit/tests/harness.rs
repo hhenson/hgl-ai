@@ -56,7 +56,9 @@ struct Careless;
 #[async_trait]
 impl Unit for Careless {
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
-        let said = Draft::new("evt.careless.said", json!({ "of": m.env.id })).id(&m.env.id);
+        // Of an id of its own: the event it read has that id in the stream.
+        let id = format!("said-{}", m.env.id);
+        let said = Draft::new("evt.careless.said", json!({ "of": m.env.id })).id(id);
         ctx.hub.publish(said).await.unwrap();
         Handled::Done
     }
@@ -195,6 +197,68 @@ async fn a_way_of_the_unit_is_given_the_request() {
         json!([format!("{id} from {OPERATOR} for why")])
     );
     running.stop().await.unwrap();
+}
+
+/// Refuses each override of its way.
+struct Refuser;
+
+#[async_trait]
+impl Unit for Refuser {
+    async fn way(&self, _: &Ctx, _: &Message, _: &Override) -> WayOutcome {
+        WayOutcome::Refused("not today".into())
+    }
+}
+
+const MARKER: &str = "name = \"marker\"\nprovides = [\"override.marker.v1\"]\n";
+
+/// The examples of a unit's ways out are asked on its `req.<unit>.override`: each `ok`
+/// one is done and each `bad` one refused, with a reply to it. A `skip` that names no
+/// message held here is the kit's to refuse.
+#[tokio::test]
+async fn the_examples_of_a_units_ways_out_are_asked() {
+    let toml = unit_toml(MARKER);
+    let start = |ways: &'static [&'static str]| {
+        move |hub| {
+            Service::new("marker", "v1", hub)
+                .boot(chrono::DateTime::UNIX_EPOCH, None)
+                .started(chrono::DateTime::UNIX_EPOCH)
+                .ways(ways)
+                .start(Marker)
+        }
+    };
+    let report = contract::service(&contracts(), &toml, start(&["mark"])).await;
+    report.assert_clean();
+    for played in ["ok/mark.json", "ok/skip.json", "bad/unknown-way.json"] {
+        assert!(
+            report.played.iter().any(|p| p.ends_with(played)),
+            "{played}: {:?}",
+            report.played
+        );
+    }
+    // One that runs none of its declared ways refuses each.
+    let report = contract::service(&contracts(), &toml, start(&[])).await;
+    let all = report.findings.join("\n");
+    assert!(all.contains("ok/mark.json: Reply"), "{all}");
+    assert!(all.contains("mark is not a way of marker"), "{all}");
+    assert_eq!(report.findings.len(), 1, "{all}");
+}
+
+/// A service that refuses every valid example of its ways out is found.
+#[tokio::test]
+async fn a_service_that_refuses_its_ways_out_is_found() {
+    let toml = unit_toml(MARKER);
+    let report = contract::service(&contracts(), &toml, |hub| {
+        Service::new("marker", "v1", hub)
+            .boot(chrono::DateTime::UNIX_EPOCH, None)
+            .started(chrono::DateTime::UNIX_EPOCH)
+            .ways(&["mark"])
+            .start(Refuser)
+    })
+    .await;
+    let all = report.findings.join("\n");
+    assert!(all.contains("ok/mark.json: Reply"), "{all}");
+    assert!(all.contains("not today"), "{all}");
+    assert_eq!(report.findings.len(), 1, "{all}");
 }
 
 struct Echo;
@@ -426,10 +490,12 @@ mod closed {
     }
 }
 
-/// Reads the keeper's shelf and asks the keeper to count, for each thing it is told; and
-/// answers its own `ping`, or, as `refuses`, refuses every one.
+/// Reads the keeper's shelf and asks the keeper to count, for each thing it is told, in
+/// the count's major version `v`; and answers its own `ping`, or, as `refuses`, refuses
+/// every one.
 struct Asker {
     refuses: bool,
+    v: u32,
 }
 
 #[async_trait]
@@ -443,7 +509,9 @@ impl Unit for Asker {
             return Handled::Stuck(format!("no shelf: {shelf:?}"));
         }
         let until = ctx.hub.clock().now() + chrono::Duration::hours(1);
-        let count = Draft::new("req.keeper.count", json!({ "n": 1 })).id(&m.env.id);
+        let count = Draft::new("req.keeper.count", json!({ "n": 1 }))
+            .id(&m.env.id)
+            .v(self.v);
         match ctx.hub.request(count, until).await {
             Ok(hgl_ai_kit::Answer::Reply(_)) => Handled::Done,
             other => Handled::Stuck(format!("no count: {other:?}")),
@@ -474,7 +542,10 @@ async fn a_dependency_that_cannot_be_answered_is_a_finding() {
                 .boot(chrono::DateTime::UNIX_EPOCH, None)
                 .started(chrono::DateTime::UNIX_EPOCH)
                 .consume(&["evt.feed.say"])
-                .start(Asker { refuses: false })
+                .start(Asker {
+                    refuses: false,
+                    v: 1,
+                })
         },
     )
     .await;
@@ -493,7 +564,7 @@ async fn a_unit_with_dependencies_is_supplied_and_answered() {
                 .boot(chrono::DateTime::UNIX_EPOCH, None)
                 .started(chrono::DateTime::UNIX_EPOCH)
                 .consume(&["evt.feed.say"])
-                .start(Asker { refuses })
+                .start(Asker { refuses, v: 1 })
         })
         .await;
         if refuses {
@@ -513,6 +584,93 @@ async fn a_unit_with_dependencies_is_supplied_and_answered() {
             );
         }
     }
+}
+
+/// The harness's run of an [`Asker`] of `toml`, asking the count in its version `v`.
+async fn asked(toml: &str, v: u32) -> contract::Report {
+    let toml = unit_toml(toml);
+    contract::service(&contracts(), &toml, |hub| {
+        Service::new("asker", "v1", hub)
+            .boot(chrono::DateTime::UNIX_EPOCH, None)
+            .started(chrono::DateTime::UNIX_EPOCH)
+            .consume(&["evt.feed.say"])
+            .start(Asker { refuses: false, v })
+    })
+    .await
+}
+
+/// A request that no reader can read, `v` 0, is refused as it is sent, so the unit's wait
+/// on it does not go on without end on a clock that stands still.
+#[tokio::test]
+async fn a_request_that_no_reader_reads_is_refused_as_it_is_sent() {
+    let report = asked(ASKER, 0).await;
+    let all = report.findings.join("\n");
+    assert!(all.contains("the unit is stuck"), "{all}");
+    assert!(all.contains("req.keeper.count cannot be read"), "{all}");
+    assert!(all.contains("env.v 0"), "{all}");
+}
+
+/// A request that the hub lets the unit send, to a unit that its `consumes` names no
+/// request of, has no taker here: it fails as it is sent, and is a finding.
+#[tokio::test]
+async fn a_request_to_an_undeclared_dependency_is_a_finding() {
+    let undeclared =
+        "name = \"asker\"\nconsumes = [\"evt.feed.say.v1\", \"doc.keeper.shelf.v1\"]\n";
+    let report = asked(undeclared, 1).await;
+    let all = report.findings.join("\n");
+    assert!(all.contains("the unit is stuck"), "{all}");
+    assert!(all.contains(r#"NoRoute(\"req.keeper.count\")"#), "{all}");
+    assert!(
+        all.contains("asker asks req.keeper.count, but unit.toml consumes no request of that unit"),
+        "{all}"
+    );
+}
+
+/// A request that the player's stand-in cannot read is a finding of its own, as one that
+/// it cannot answer is, and ends a wait on the unit.
+#[tokio::test]
+async fn a_request_that_the_player_cannot_read_is_a_finding() {
+    let player = Player::new(&contracts()).unwrap();
+    let toml = unit_toml(ASKER);
+    let unit = hgl_ai_kit::testing::player::UnitToml::load(&toml).unwrap();
+    let answering = player.answer_requests(&unit).await;
+    player
+        .hub
+        .inject("req.keeper.count", b"{\"env\": {}, \"body\": {}}".to_vec());
+    answering.failed().await;
+    let findings = answering.findings();
+    assert!(
+        findings[0].starts_with("req.keeper.count at REQ/1: the kit cannot read it"),
+        "{findings:?}"
+    );
+}
+
+/// An example given is fetched by its id at the place that it was given, as one
+/// published is; one with no envelope is still given.
+#[tokio::test]
+async fn an_example_given_is_fetched_by_its_id() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let (ok, bad) = player.contracts.examples("evt.feed.say.v1").unwrap();
+    let given = player
+        .give_example("evt.feed.say.v1", &ok[0].value, true)
+        .unwrap();
+    let reader = player.connect("reader");
+    let id = given.id.unwrap();
+    let fetched = reader.fetch(&id).await.unwrap().expect("fetched by its id");
+    assert_eq!((fetched.env.id, fetched.place), (id, given.place));
+    let note = json!({
+        "env": { "id": "", "kind": "note.assign", "v": 1, "time": "20261218T000000Z",
+                 "sender": "coordinator" },
+        "body": {},
+    });
+    let (id, place) = player.give(&note, false).unwrap();
+    assert_eq!(reader.fetch(&id).await.unwrap().unwrap().place, place);
+    let raw = player
+        .give_raw("evt.feed.say.v1", &json!("not a message"))
+        .unwrap();
+    let stored = player.hub.stored().into_iter().find(|s| s.place == raw);
+    assert!(stored.unwrap().decode().is_err());
+    assert!(!bad.is_empty());
 }
 
 const COUNTER: &str = "name = \"asker\"\nconsumes = [\"evt.feed.say.v1\", \"doc.keeper.shelf.v1\", \"req.keeper.count.v1\"]\n";
@@ -896,7 +1054,10 @@ async fn a_bad_fixture_leaves_the_good_example_in_place() {
                 .boot(chrono::DateTime::UNIX_EPOCH, None)
                 .started(chrono::DateTime::UNIX_EPOCH)
                 .consume(&["evt.feed.say"])
-                .start(Asker { refuses: false })
+                .start(Asker {
+                    refuses: false,
+                    v: 1,
+                })
         },
     )
     .await;

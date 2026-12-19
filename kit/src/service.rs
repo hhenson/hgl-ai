@@ -18,7 +18,7 @@ use futures::StreamExt;
 use serde_json::Value;
 use tokio::sync::{oneshot, watch};
 
-use crate::clock::{Clock, UtcClock, utc_stamp};
+use crate::clock::{Clock, UtcClock, utc_stamp, whole_second_up};
 use crate::hub::{
     Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result, Revision,
     Revisions, SendReceipt, is_id, new_id,
@@ -420,10 +420,21 @@ struct Held {
     skip: Option<String>,
 }
 
+/// How the unit has a delivery, by its stuck document as [`Runner::begin`] read it.
+#[derive(Debug, Clone, Copy)]
+enum Had {
+    /// Taken to try, at this revision of the document.
+    Taken(Revision),
+    /// Not held here: the document's revision as it was read, where there was one. A
+    /// first mark writes over that revision only, so that a hold written meanwhile, as
+    /// by another delivery of the message to this consumer, stays.
+    Read(Option<Revision>),
+}
+
 /// What a delivery comes to, by where its message stands.
 enum Begin {
-    /// The unit has it; at the revision of its stuck document where it has one.
-    Hand(Option<Revision>),
+    /// The unit has it.
+    Hand(Had),
     Ack,
     /// Terminated; then, at the revision where it is still aside, termed.
     Term(Option<(Revision, Held)>),
@@ -578,7 +589,8 @@ impl<U: Unit> Runner<U> {
             tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "refused");
         }
         // Past before it is acknowledged: given again, it is acknowledged, not handed again.
-        if at.is_some() && !self.mark(&m, at, Hold::Past, "got past it").await? {
+        let taken = matches!(at, Had::Taken(_));
+        if taken && !self.mark(&m, at, Hold::Past, "got past it").await? {
             // Another instance took it: acknowledged only where it is past.
             let held = self.read::<Held>(&self.held_name(&m.env.id)).await?;
             if !held.is_some_and(|h| h.place == m.place && h.hold == Hold::Past) {
@@ -609,18 +621,19 @@ impl<U: Unit> Runner<U> {
         let (name, hub) = (self.held_name(&m.env.id), &self.ctx.hub);
         loop {
             let Some(doc) = hub.doc_get(&name).await? else {
-                return Ok(Begin::Hand(None));
+                return Ok(Begin::Hand(Had::Read(None)));
             };
+            let read = Begin::Hand(Had::Read(Some(doc.revision)));
             let held = match serde_json::from_value::<Held>(doc.value) {
                 Ok(held) if held.place == m.place => held,
-                _ => return Ok(Begin::Hand(None)),
+                _ => return Ok(read),
             };
             // Another consumer's: set aside, this delivery is terminated and the document
             // left to that consumer; else this one has the message to itself.
             if held.consumer != hub.identity() {
                 return Ok(match held.hold {
                     Hold::Aside | Hold::Termed => Begin::Term(None),
-                    Hold::Stuck | Hold::Trying | Hold::Past => Begin::Hand(None),
+                    Hold::Stuck | Hold::Trying | Hold::Past => read,
                 });
             }
             match held.hold {
@@ -634,7 +647,7 @@ impl<U: Unit> Runner<U> {
                 ..held
             });
             match hub.doc_update(&name, value, doc.revision).await {
-                Ok(r) => return Ok(Begin::Hand(Some(r))),
+                Ok(r) => return Ok(Begin::Hand(Had::Taken(r))),
                 Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e),
             }
@@ -642,11 +655,12 @@ impl<U: Unit> Runner<U> {
     }
 
     /// Write where the message stands: at the revision that this instance took it at,
-    /// or, first stuck, over any document of another place or that another consumer is
-    /// past. A revision that moved on is another instance's, which took the message
-    /// given again, and one that another consumer holds is its own: `false`, this one leaves
-    /// its delivery unsettled.
-    async fn mark(&self, m: &Message, at: Option<Revision>, hold: Hold, why: &str) -> Result<bool> {
+    /// or, first stuck, over a document of another place or that another consumer is
+    /// past, at the revision that [`Self::begin`] read. A revision that moved on is
+    /// another instance's or delivery's, which took the message given again or held it
+    /// since, and one that another consumer holds is its own: `false`, this one leaves its
+    /// delivery unsettled.
+    async fn mark(&self, m: &Message, at: Had, hold: Hold, why: &str) -> Result<bool> {
         let held = to_value(&Held {
             message: m.to_json(),
             place: m.place.clone(),
@@ -662,10 +676,12 @@ impl<U: Unit> Runner<U> {
             })
         };
         let written = match (at, hub.doc_get(&name).await?) {
-            (Some(r), _) => hub.doc_update(&name, held, r).await,
-            (None, Some(doc)) if theirs(&doc) => return Ok(false),
-            (None, Some(doc)) => hub.doc_update(&name, held, doc.revision).await,
-            (None, None) => hub.doc_create(&name, held).await,
+            (Had::Taken(r), _) => hub.doc_update(&name, held, r).await,
+            (Had::Read(_), Some(doc)) if theirs(&doc) => return Ok(false),
+            // A hold written since begin read the document: another delivery's.
+            (Had::Read(seen), Some(doc)) if seen != Some(doc.revision) => return Ok(false),
+            (Had::Read(_), Some(doc)) => hub.doc_update(&name, held, doc.revision).await,
+            (Had::Read(_), None) => hub.doc_create(&name, held).await,
         };
         match written {
             Ok(_) => Ok(true),
@@ -709,7 +725,9 @@ impl<U: Unit> Runner<U> {
         let id = m.env.id.clone();
         let own = format!("req.{}.", self.ctx.unit);
         let name = m.env.kind.strip_prefix(&own).unwrap_or_default();
-        let late = m.env.until.is_some_and(|t| t < self.ctx.hub.clock().now());
+        // Its `until` is a whole second, as the envelope carries it and its sender waits
+        // to it: late once the clock is there, where the sender's wait ends.
+        let late = m.env.until.is_some_and(|t| t <= self.ctx.hub.clock().now());
         // The kit's own by their exact subject and major version.
         let kit = matches!(name, "override" | "health");
         let reply = match name {
@@ -822,7 +840,7 @@ impl<U: Unit> Runner<U> {
         };
         let refused = |why: String| Ok(Some(Reply::refused(why)));
         loop {
-            let claim: Option<(Claim, Revision)> = match self.read_at(&claim_name).await {
+            let mut claim: Option<(Claim, Revision)> = match self.read_at(&claim_name).await {
                 Ok(c) => c,
                 Err(e) => return unread(e),
             };
@@ -830,6 +848,15 @@ impl<U: Unit> Runner<U> {
                 Ok(r) => r,
                 Err(e) => return unread(e),
             };
+            // No claim, then a record: another run claimed and recorded it between the two
+            // reads. The claim is read again, and its binding checked, before the record
+            // is answered.
+            if claim.is_none() && record.is_some() {
+                claim = match self.read_at(&claim_name).await {
+                    Ok(c) => c,
+                    Err(e) => return unread(e),
+                };
+            }
             // One id names one override: asked again, it is the one claimed.
             if claim
                 .as_ref()
@@ -1272,6 +1299,9 @@ impl<U: Unit> Runner<U> {
             hub: self.ctx.hub.clone(),
             until: std::sync::Mutex::new(Some(taken.until)),
         });
+        // Closed however this attempt ends: also where it is dropped, as by a stop that
+        // ends the running work, so that no effect starts once it is gone.
+        let _closing = Closing(fence.clone());
         let ctx = Ctx {
             unit: self.ctx.unit.clone(),
             hub: fence.clone(),
@@ -1354,7 +1384,7 @@ impl<U: Unit> Runner<U> {
 
 /// The hub that a unit given a message by `unskip` has: its effects (publish, note,
 /// request, answer, write) are refused once the attempt's lease is over or the attempt
-/// has ended; its reads go through.
+/// has ended, by its return or by being dropped; its reads go through.
 ///
 /// The fence is checked when a call starts, not where the hub applies it: the hub's
 /// compare-and-set covers one document, so a unit's write cannot be tied to the
@@ -1368,6 +1398,15 @@ struct Fence {
     until: std::sync::Mutex<Option<crate::Time>>,
 }
 
+/// Closes its fence when it is dropped.
+struct Closing(Arc<Fence>);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 impl Fence {
     fn renew(&self, until: crate::Time) {
         if let Some(t) = self.until.lock().expect("fence").as_mut() {
@@ -1376,7 +1415,7 @@ impl Fence {
     }
 
     fn close(&self) {
-        *self.until.lock().expect("fence") = None;
+        *self.until.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn open(&self, what: &str) -> Result<()> {
@@ -1460,16 +1499,6 @@ impl Hub for Fence {
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
-    }
-}
-
-/// `t`, or the next whole second after it: a lease as the aside writes it, so that the
-/// holder and a reader of the document go by one time.
-fn whole_second_up(t: crate::Time) -> crate::Time {
-    use chrono::{SubsecRound, TimeDelta};
-    match t.trunc_subsecs(0) {
-        whole if whole == t => t,
-        whole => whole + TimeDelta::seconds(1),
     }
 }
 

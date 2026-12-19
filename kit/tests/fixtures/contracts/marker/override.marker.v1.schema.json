@@ -1,0 +1,9 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.marker.v1: the marker's ways out, as the body of `req.marker.override`: `override.v1`, with `mark` of its own and the kit's `skip` and `unskip`. A kit fixture.",
+  "$ref": "../../../../../contracts/common/override.v1.schema.json",
+  "type": "object",
+  "properties": {
+    "way": {"enum": ["mark", "skip", "unskip"]}
+  }
+}

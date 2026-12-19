@@ -10,12 +10,13 @@ use futures::StreamExt;
 use serde_json::json;
 
 use crate::hub::memory::MemoryHub;
-use crate::hub::{Answer, Deliveries, Delivery, Draft, Hub, HubError, Revision};
+use crate::hub::{Answer, Deliveries, Delivery, Draft, Hub, HubError, Revision, SendReceipt};
 use crate::{Clock, ScriptedClock};
 
 /// A hub to run the suite on. Its identities have the rights that follow the names, and
-/// these rows: `noter` writes notes; `asker` sends `req.answerer.add` and `asker2`
-/// `req.late.x`; `per-host` is a unit on every host, which writes `evt.roles.>`.
+/// these rows: `noter` writes notes; `asker` sends `req.answerer.add`, `asker2`
+/// `req.late.x` and `asker3` `req.due.x`; `per-host` is a unit on every host, which
+/// writes `evt.roles.>`.
 #[async_trait]
 pub trait Fixture: Send + Sync {
     async fn connect(&self, identity: &str) -> Arc<dyn Hub>;
@@ -35,6 +36,7 @@ impl Default for Memory {
         hub.grant("noter", "note.>");
         hub.only("req.answerer.add", &["asker"]);
         hub.only("req.late.x", &["asker2"]);
+        hub.only("req.due.x", &["asker3"]);
         hub.grant("per-host", "evt.roles.>");
         hub.unit("per-host", "per-host", true);
         Self { hub, clock }
@@ -66,6 +68,8 @@ pub async fn run(f: &dyn Fixture) {
     keeps_documents_at_revisions(f).await;
     watches_a_document(f).await;
     refuses_what_the_names_do_not_grant(f).await;
+    refuses_what_no_reader_reads(f).await;
+    keeps_a_deadline_in_whole_seconds(f).await;
 }
 
 async fn next(d: &mut Deliveries) -> Delivery {
@@ -360,4 +364,56 @@ pub async fn refuses_what_the_names_do_not_grant(f: &dyn Fixture) {
             "{bad}"
         );
     }
+}
+
+/// What a reader cannot read, an envelope that `envelope.v1` refuses, is not sent: a
+/// request so refused does not wait for an answer that no taker gives.
+pub async fn refuses_what_no_reader_reads(f: &dyn Fixture) {
+    let unreadable = |r: Result<SendReceipt, HubError>| matches!(r, Err(HubError::Invalid(_)));
+    let hub = f.connect("unread").await;
+    assert!(unreadable(hub.publish(event("evt.unread.x", 1).v(0)).await));
+    assert!(unreadable(hub.publish(event("evt.unread.X", 1)).await));
+    let noter = f.connect("noter").await;
+    let note = Draft::new("note.assign", json!({})).v(0);
+    assert!(unreadable(noter.send_note("s2", note).await));
+    let asker = f.connect("asker").await;
+    let count = Draft::new("req.answerer.add", json!({ "a": 1 })).v(0);
+    let asked = asker.request(count, f.clock().now()).await;
+    assert!(matches!(asked, Err(HubError::Invalid(_))), "{asked:?}");
+    let mut d = hub.consume("c", &["evt.unread.>".into()]).await.unwrap();
+    let readable = hub.publish(event("evt.unread.x", 2)).await.unwrap();
+    assert_eq!(next(&mut d).await.place(), &readable.place);
+}
+
+/// A request's deadline is the whole second that its envelope carries, at or after the
+/// one asked: the sender waits to it, and the unit that takes it before then reads it
+/// in time. At .250 a request due at .750 is due at the next second at both ends.
+pub async fn keeps_a_deadline_in_whole_seconds(f: &dyn Fixture) {
+    use chrono::SubsecRound;
+    let clock = f.clock();
+    let asker = f.connect("asker3").await;
+    let unit = f.connect("due").await;
+    let whole = clock.now().trunc_subsecs(0) + chrono::Duration::seconds(1);
+    clock.set(whole + chrono::Duration::milliseconds(250));
+    let due = clock.now() + chrono::Duration::milliseconds(500);
+    let mut taken = unit.requests("due").await.unwrap();
+    let ask = asker.request(Draft::new("req.due.x", json!({})).id("due-ask"), due);
+    tokio::pin!(ask);
+    assert!(futures::poll!(&mut ask).is_pending());
+    let got = next(&mut taken).await;
+    let until = got.message.as_ref().unwrap().env.until.unwrap();
+    let second = whole + chrono::Duration::seconds(1);
+    assert_eq!(until, second);
+    assert!(clock.now() < until, "in time as it is read");
+    // Past the fraction asked, short of the second: the sender still waits.
+    clock.set(second - chrono::Duration::milliseconds(1));
+    assert!(futures::poll!(&mut ask).is_pending());
+    clock.set(second);
+    assert_eq!(
+        ask.await.unwrap(),
+        Answer::NoAnswer {
+            id: "due-ask".into()
+        }
+    );
+    got.ack().await.unwrap();
 }
