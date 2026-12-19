@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::FutureExt as _;
 use hgl_ai_bridge::bus::NoteBus;
-use hgl_ai_bridge::note_send::{Draft, Handler, ImportedRecipe, ReviewRecipe, Sent, refusal};
+use hgl_ai_bridge::note_send::{
+    Draft, Handler, ImportedRecipe, LAND_CHECK_TIMEOUT, ReviewRecipe, Sent, refusal,
+};
 use hgl_ai_proto::build::PrRecipe;
 use hgl_ai_proto::review_thread::{Outcome as ThreadOutcome, Resolve};
 use hgl_ai_proto::{Kind, Note, NotePriority, ReadyAuthors, Seat};
@@ -127,6 +129,40 @@ pub async fn publish_review_fixture(
         coord: None,
         role: reviewer.role,
         land_check: None,
+        handed_on: AtomicBool::default(),
+        ready_sent: Mutex::default(),
+    }
+    .publish(bus, draft, None)
+    .await
+}
+
+/// Publish `draft` as a controller turn would, with the Land ask guard `land_check`
+/// (hgl-ai#2275): a service fixture drives the real guard through this publisher.
+#[cfg(feature = "test-util")]
+pub async fn publish_land_fixture(
+    bus: &hgl_ai_bus::Bus,
+    controller: Seat,
+    (family, model, runtime): (&str, &str, &str),
+    land_check: std::sync::Arc<dyn LandCheck>,
+    draft: Draft,
+) -> Result<Sent, String> {
+    TurnContext {
+        seat: controller.clone(),
+        task: None,
+        set: Vec::new(),
+        checkout: PathBuf::new(),
+        git: Git::default(),
+        owner: String::new(),
+        repo_owners: Default::default(),
+        family: family.into(),
+        model: model.into(),
+        runtime: runtime.into(),
+        effort: None,
+        controller,
+        ready_destination: None,
+        coord: None,
+        role: hgl_ai_proto::Role::Controller,
+        land_check: Some(land_check),
         handed_on: AtomicBool::default(),
         ready_sent: Mutex::default(),
     }
@@ -275,15 +311,22 @@ impl TurnContext {
             _ => None,
         };
         if note.sender == self.controller
-            && note.recipient.as_str() == "operator"
-            && note.kind == Kind::Note
-            && note.body.trim_start().starts_with("Land:")
+            && hgl_ai_bridge::note_send::is_land_ask(note.kind, &note.recipient, &note.body)
         {
-            self.land_check
+            let check = self
+                .land_check
                 .as_ref()
                 .ok_or("no Land check configured")?
-                .check(&note)
-                .await?;
+                .check(&note);
+            // A check that runs out is a refusal: publication has not started.
+            tokio::time::timeout(LAND_CHECK_TIMEOUT, check)
+                .await
+                .map_err(|_| {
+                    refusal(format!(
+                        "refused: the Land check did not finish within {}s; nothing was published",
+                        LAND_CHECK_TIMEOUT.as_secs()
+                    ))
+                })??;
         }
         if note.receipt_checkout.is_some()
             && let Some((cfg, policy)) = publishers
@@ -302,10 +345,22 @@ impl TurnContext {
             let (cfg, policy) = publishers.ok_or("assignment dispatch unavailable")?;
             (policy.assign)(cfg, hub, &note, &draft).await?
         } else {
-            bus.send_receipt(&note)
-                .boxed()
-                .await
-                .map_err(|e| refusal(format!("the hub refused the note: {e}")))?
+            bus.send_receipt(&note).boxed().await.map_err(|e| match e {
+                // The hub may hold the note: never present that as a refusal.
+                hgl_ai_bus::NoteSendError::Unconfirmed(e) => {
+                    refusal(hgl_ai_bridge::note_send::indeterminate_note(
+                        hgl_ai_bridge::note_send::is_land_ask(
+                            note.kind,
+                            &note.recipient,
+                            &note.body,
+                        ),
+                        format!("the hub did not confirm the note: {e}"),
+                    ))
+                }
+                hgl_ai_bus::NoteSendError::Rejected(e) => {
+                    refusal(format!("the hub refused the note: {e}"))
+                }
+            })?
         };
         let handoff = match (note.kind, &self.ready_destination) {
             (Kind::Ready, Some(destination)) => destination.as_ref() == Ok(&note.recipient),
@@ -1341,6 +1396,122 @@ mod tests {
         );
         assert!(bus.sent().is_empty());
         assert!(bus.events_published().is_empty());
+    }
+
+    /// hgl-ai#2275: the Land check gets its own bound. A check as slow as the one that
+    /// broke the 60 s exchange still publishes; one past the bound is refused before
+    /// publication, so the refusal is certain.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_land_check_publishes_and_an_expired_one_publishes_nothing() {
+        struct Gated(tokio::sync::Notify);
+        impl LandCheck for Gated {
+            fn check<'a>(
+                &'a self,
+                _: &'a Note,
+            ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+                Box::pin(async {
+                    self.0.notified().await;
+                    Ok(())
+                })
+            }
+        }
+        let check = std::sync::Arc::new(Gated(tokio::sync::Notify::new()));
+        let ctx = TurnContext {
+            seat: seat("controller"),
+            task: None,
+            set: Vec::new(),
+            checkout: PathBuf::new(),
+            git: Git::default(),
+            owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
+            family: "gpt".into(),
+            model: "model".into(),
+            runtime: "codex".into(),
+            effort: None,
+            controller: seat("controller"),
+            coord: None,
+            role: hgl_ai_proto::Role::Reviewer,
+            ready_destination: None,
+            land_check: Some(check.clone()),
+            handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
+        };
+        let mut draft = ready_draft();
+        draft.kind = Kind::Note;
+        draft.to = seat("operator");
+        draft.repo = Some("demo".into());
+        draft.issue = Some(7);
+        draft.body = format!("Land: demo#7 head {}\nBuilds: 2333a1", "f".repeat(40));
+        let bus = FakeBus::default();
+        let (sent, ()) = tokio::join!(ctx.send(&bus, draft.clone()), async {
+            // The 15 Dec scan took 64 to 78 s.
+            tokio::time::advance(std::time::Duration::from_secs(80)).await;
+            check.0.notify_one();
+        });
+        assert_eq!(sent.unwrap().note.body.trim_end(), draft.body);
+        assert_eq!(bus.sent().len(), 1);
+
+        // Nothing releases this check: paused time runs out its bound.
+        let error = ctx.send(&bus, draft).await.unwrap_err();
+        assert!(error.contains("nothing was published"), "{error}");
+        assert!(
+            error.contains(&LAND_CHECK_TIMEOUT.as_secs().to_string()),
+            "{error}"
+        );
+        assert_eq!(bus.sent().len(), 1);
+    }
+
+    /// hgl-ai#2275 r1: a hub that stored the ask but lost its acknowledgement is an
+    /// unknown outcome, never a refusal. An explicit rejection stays a refusal.
+    #[tokio::test]
+    async fn a_lost_hub_ack_is_an_unknown_outcome_and_a_rejection_a_refusal() {
+        struct Passes;
+        impl LandCheck for Passes {
+            fn check<'a>(
+                &'a self,
+                _: &'a Note,
+            ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let ctx = TurnContext {
+            seat: seat("controller"),
+            task: None,
+            set: Vec::new(),
+            checkout: PathBuf::new(),
+            git: Git::default(),
+            owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
+            family: "gpt".into(),
+            model: "model".into(),
+            runtime: "codex".into(),
+            effort: None,
+            controller: seat("controller"),
+            coord: None,
+            role: hgl_ai_proto::Role::Controller,
+            ready_destination: None,
+            land_check: Some(std::sync::Arc::new(Passes)),
+            handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
+        };
+        let mut draft = ready_draft();
+        draft.kind = Kind::Note;
+        draft.to = seat("operator");
+        draft.repo = Some("demo".into());
+        draft.issue = Some(7);
+        draft.body = format!("Land: demo#7 head {}", "f".repeat(40));
+        let bus = FakeBus::default();
+        bus.unconfirm_sends(Kind::Note, 1);
+        let unknown = ctx.send(&bus, draft.clone()).await.unwrap_err();
+        assert!(unknown.contains("outcome unknown"), "{unknown}");
+        assert!(unknown.contains("hgl-ai land pending"), "{unknown}");
+        assert!(!unknown.contains("refused"), "{unknown}");
+        assert_eq!(bus.sent().len(), 1, "the hub stored the ask");
+
+        bus.fail_sends(Kind::Note, 1);
+        let refused = ctx.send(&bus, draft).await.unwrap_err();
+        assert!(refused.starts_with("the hub refused the note"), "{refused}");
+        assert_eq!(bus.sent().len(), 1);
     }
 
     /// hgl-ai#1944: a Land ask whose body head disagrees with the stamped task head is

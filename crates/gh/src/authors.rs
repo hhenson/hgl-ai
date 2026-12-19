@@ -397,10 +397,29 @@ pub(crate) async fn authors_or_branch_tasks(
     pr: u64,
     branch: &str,
 ) -> Result<Authorship> {
+    authors_with_trees(bus, repo, pr, branch, None).await
+}
+
+/// [`authors_or_branch_tasks`] with the tree registry a Land check already read whole
+/// (hgl-ai#2275). Without one, the registry is read strictly here.
+pub(crate) async fn authors_with_trees(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    branch: &str,
+    registry: Option<&[TreeRecord]>,
+) -> Result<Authorship> {
     let ledger = read(bus, repo, pr).await?;
-    let trees = author_trees(bus).await?;
+    let read;
+    let trees = match registry {
+        Some(trees) => trees,
+        None => {
+            read = author_trees(bus).await?;
+            &read
+        }
+    };
     if !ledger.tasks.is_empty() {
-        return from_ledger(bus, repo, branch, None, ledger, &trees).await;
+        return from_ledger(bus, repo, branch, None, ledger, trees).await;
     }
     let mine = |tree: &&TreeRecord| !tree.review && tree.task.repo == repo;
     let tasks: BTreeSet<u64> = trees
@@ -412,7 +431,13 @@ pub(crate) async fn authors_or_branch_tasks(
     if tasks.is_empty() {
         return Err(invalid(TASK_UNKNOWN));
     }
-    from_ledger(bus, repo, branch, None, Ledger { tasks, ..ledger }, &trees).await
+    from_ledger(bus, repo, branch, None, Ledger { tasks, ..ledger }, trees).await
+}
+
+/// The whole tree registry, or `None` when any record is unreadable. A caller then reads
+/// it again per use, keeping that use's own error.
+pub(crate) async fn whole_registry(bus: &Bus) -> Option<Vec<TreeRecord>> {
+    bus.trees_strict().await.ok()
 }
 
 #[cfg(test)]
