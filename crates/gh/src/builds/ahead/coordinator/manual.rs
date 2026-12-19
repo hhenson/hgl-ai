@@ -225,6 +225,8 @@ impl Replacement<'_> {
                     report.stopped = Some(format!("{repo} #{pr}: merge conflict on {main}"));
                     return Ok(report);
                 };
+                // A release cut is gated on the nightly's steps whatever the exemption.
+                let cut = crate::gate::release::position_cut(bus, dir, repo, head, main).await?;
                 positions.push(Position {
                     pr: *pr,
                     head: head.clone(),
@@ -234,7 +236,9 @@ impl Replacement<'_> {
                     base_main: None,
                     ahead: Vec::new(),
                     states: Vec::new(),
-                    skip: history::skips_paths(dir, main, head, &patterns).await?,
+                    skip: cut == crate::gate::release::Cut::No
+                        && history::skips_paths(dir, main, head, &patterns).await?,
+                    release: Some(cut),
                 });
                 let why = if draft {
                     "draft"

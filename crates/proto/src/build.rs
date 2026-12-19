@@ -590,7 +590,8 @@ impl Summary {
                 if st.trigger_skip.is_some() {
                     st.status == StepStatus::Skipped && st.selection.is_none()
                 } else {
-                    st.selection.is_none_or(|x| x == StepSelection::Full)
+                    st.selection
+                        .is_none_or(|x| matches!(x, StepSelection::Full | StepSelection::Nightly))
                         && st.status != StepStatus::Skipped
                 }
             })
@@ -2785,6 +2786,9 @@ mod tests {
         let mut it = StepSummary::new("it", StepStatus::Pass);
         it.selection = Some(StepSelection::Full);
         s.steps.push(it);
+        assert!(s.ran_full());
+        // The nightly's plan of a release cut (hgl-ai#2441) runs every step it names.
+        s.steps[1].selection = Some(StepSelection::Nightly);
         assert!(s.ran_full());
         for chosen in [
             StepSelection::Unrelated,

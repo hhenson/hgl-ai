@@ -443,7 +443,7 @@ impl Replacement<'_> {
                     ..Report::default()
                 }
             } else {
-                project(forge, round.s, repo, &next.main, &next.targets).await?
+                project(forge, self.bus, round.s, repo, &next.main, &next.targets).await?
             };
             if report.pin_changed {
                 return Err(Error::Locked(report.stopped.unwrap_or_default()));

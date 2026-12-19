@@ -244,14 +244,25 @@ impl Candidates {
                             && !n.sender.is_reserved()
                     })
                     .map(|n| n.sender.clone());
+                // A release cut is gated on the nightly's steps whatever the exemption
+                // (hgl-ai#2441).
+                let exempt = facts.comparison.is_ok_and(|paths| {
+                    crate::gate::every_path_matches(&paths, &gather.rules.verdicts_skip_paths)
+                }) && !crate::gate::release::precedes_exemption(
+                    Some(bus),
+                    &gather.trees,
+                    repo,
+                    &p.head,
+                    main,
+                    None,
+                )
+                .await;
                 list.push(Candidate {
                     pr,
                     branch: facts.pull.expect("read pull").branch,
                     head: p.head.clone(),
                     seq,
-                    skip: facts.comparison.is_ok_and(|paths| {
-                        crate::gate::every_path_matches(&paths, &gather.rules.verdicts_skip_paths)
-                    }),
+                    skip: exempt,
                     predecessors: BTreeSet::new(),
                     author,
                 });

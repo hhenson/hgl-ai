@@ -8,7 +8,7 @@ use hgl_ai_bus::Bus;
 use hgl_ai_proto::{
     Kind, Note, Seat,
     build::{
-        BuildStatus, Platform, RunRecord, Summary, VerdictWord, check_build_id,
+        BuildStatus, Platform, RunRecord, Summary, VerdictValue, VerdictWord, check_build_id,
         cold_full_verdict_key, cold_verdict_key, full_verdict_key, run_key, verdict_key,
     },
     check_head,
@@ -224,7 +224,14 @@ fn sha(value: Option<&str>) -> &str {
 /// A seat may write run summaries. Use the summary to find the builder's
 /// protected verdict and bind the pass, tree and build ID to that evidence.
 /// The job can originate on another PR or a projected base.
-async fn confirmed_verdicts(bus: &Bus, run: &Summary) -> Result<BTreeSet<String>> {
+///
+/// A release cut is gated on the nightly's steps (hgl-ai#2441): only a pass with the
+/// builder's release scope counts for one, and none where the change cannot be classified.
+async fn confirmed_verdicts(
+    bus: &Bus,
+    run: &Summary,
+    cut: &crate::gate::release::Cut,
+) -> Result<BTreeSet<String>> {
     let mut confirmed = BTreeSet::new();
     let (Some(pr), Some(head), Some(base), Some(recipe)) =
         (run.issue, &run.head, &run.base, run.recipe_rev)
@@ -248,6 +255,7 @@ async fn confirmed_verdicts(bus: &Bus, run: &Summary) -> Result<BTreeSet<String>
                 && v.builder.as_ref() == Some(&run.host)
                 && v.recipe == Some(recipe)
                 && v.tree == run.tree
+                && release_pass(cut, &v)
             {
                 confirmed.insert(name.to_owned());
                 break;
@@ -255,6 +263,53 @@ async fn confirmed_verdicts(bus: &Bus, run: &Summary) -> Result<BTreeSet<String>
         }
     }
     Ok(confirmed)
+}
+
+/// What a refusal adds for a change that is, or may be, a release cut.
+fn release_hint(cut: &crate::gate::release::Cut) -> &'static str {
+    if *cut == crate::gate::release::Cut::No {
+        ""
+    } else {
+        " (a release cut needs builds with scope=release, the nightly's steps)"
+    }
+}
+
+/// Whether the pass `v` holds the steps the pull request's change needs: any pass for a
+/// change that is no release cut, the builder's release scope for a cut, none for a change
+/// that could not be classified.
+fn release_pass(cut: &crate::gate::release::Cut, v: &VerdictValue) -> bool {
+    use crate::gate::release::Cut;
+    match cut {
+        Cut::No => true,
+        Cut::Yes => v.release,
+        Cut::Unknown(_) => false,
+    }
+}
+
+/// Whether `head` on `main` needs no gate build: every changed path is exempt, and the
+/// change is no release cut (hgl-ai#2441), nor may it be one.
+async fn exempt(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    head: &str,
+    main: &str,
+    rules: &crate::GateRules,
+) -> Result<bool> {
+    let skip = crate::gate::skip_local_verdicts_with_forge(
+        forge,
+        repo,
+        main,
+        head,
+        &rules.verdicts_skip_paths,
+    )
+    .await?;
+    if !skip {
+        return Ok(false);
+    }
+    let trees = crate::builds::LandingTrees::for_repo(s, repo, forge.git_read_token());
+    Ok(!crate::gate::release::precedes_exemption(Some(bus), &trees, repo, head, main, None).await)
 }
 
 pub async fn verify(
@@ -292,14 +347,7 @@ async fn verify_inner(
     let main = forge.main_head(repo).await?;
     if builds_none
         && let Some(rules) = gate_rules
-        && !crate::gate::skip_local_verdicts_with_forge(
-            forge,
-            repo,
-            &main,
-            head,
-            &rules.verdicts_skip_paths,
-        )
-        .await?
+        && !exempt(forge, s, bus, repo, head, &main, rules).await?
     {
         return Err(invalid(format!(
             "refused: {repo}#{pr} requires gate build verdicts on a `Builds:` line (`Builds: none` is accepted only when every changed path matches `verdicts_skip_paths`)"
@@ -311,6 +359,16 @@ async fn verify_inner(
     let Prediction::Clean(tree) = history::merge_tree(dir.path(), &main, head).await? else {
         return Err(invalid(format!("{repo}#{pr} conflicts with main {main}")));
     };
+    // The cut of the change that lands, read as the gate reads it (hgl-ai#2441).
+    let cut = crate::gate::release::cut_of(
+        bus,
+        &crate::builds::LandingTrees::for_repo(s, repo, forge.git_read_token()),
+        repo,
+        head,
+        &main,
+        None,
+    )
+    .await?;
     let mut keys = if ids.iter().any(|id| id.len() == 6) {
         bus.build_keys("run.").await?
     } else {
@@ -386,6 +444,7 @@ async fn verify_inner(
             for (name, replacement) in &failed {
                 if clean_pass
                     && let Some(r) = replacement
+                    && release_pass(&cut, &r.pass)
                     && Box::pin(r.confirms(bus, &record, &entry)).await?
                 {
                     verified = true;
@@ -399,7 +458,7 @@ async fn verify_inner(
             if clean_pass && !verified {
                 // A comparison may be valid in its own scope. Only a verified
                 // replacement can supply coverage for a failed gate.
-                let verdicts = Box::pin(confirmed_verdicts(bus, run)).await?;
+                let verdicts = Box::pin(confirmed_verdicts(bus, run, &cut)).await?;
                 verified = !verdicts.is_empty();
                 if on_builds {
                     confirmed.extend(
@@ -417,16 +476,8 @@ async fn verify_inner(
                     && foreground_needs_gate.is_none()
                     && let Some(rules) = gate_rules
                 {
-                    foreground_needs_gate = Some(
-                        !crate::gate::skip_local_verdicts_with_forge(
-                            forge,
-                            repo,
-                            &main,
-                            head,
-                            &rules.verdicts_skip_paths,
-                        )
-                        .await?,
-                    );
+                    foreground_needs_gate =
+                        Some(!exempt(forge, s, bus, repo, head, &main, rules).await?);
                 }
                 let advice = if on_builds_line && foreground_needs_gate == Some(true) {
                     format!("Use `hgl-ai build gate {repo} {pr}` and cite the required gate builds")
@@ -462,8 +513,9 @@ async fn verify_inner(
     }
     if !errors.is_empty() {
         return Err(invalid(format!(
-            "refused: expected tree {tree} on main {main}, stale or unverified builds: {}",
-            errors.join(", ")
+            "refused: expected tree {tree} on main {main}, stale or unverified builds: {}{}",
+            errors.join(", "),
+            release_hint(&cut)
         )));
     }
     if !builds_none && let Some(rules) = gate_rules {
@@ -473,18 +525,10 @@ async fn verify_inner(
             .filter(|name| !confirmed.contains(name.as_str()))
             .map(String::as_str)
             .collect();
-        if !missing.is_empty()
-            && !crate::gate::skip_local_verdicts_with_forge(
-                forge,
-                repo,
-                &main,
-                head,
-                &rules.verdicts_skip_paths,
-            )
-            .await?
-        {
+        if !missing.is_empty() && !exempt(forge, s, bus, repo, head, &main, rules).await? {
+            let release = release_hint(&cut);
             return Err(invalid(format!(
-                "refused: {repo}#{pr} on main {main} missing gate verdict citations for: {}",
+                "refused: {repo}#{pr} on main {main} missing gate verdict citations for: {}{release}",
                 missing.join(", ")
             )));
         }

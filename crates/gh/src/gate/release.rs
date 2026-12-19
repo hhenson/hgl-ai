@@ -12,7 +12,7 @@ use hgl_ai_proto::build::VerdictValue;
 use crate::builds::{LandingTrees, VerdictState};
 
 /// Whether a head merged onto its base is a release cut.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Cut {
     /// No declaration, or the landing tree changes no release path.
     No,
@@ -68,6 +68,26 @@ pub(crate) async fn cut_of(
         Some(release) => trees.release_cut(&release, head, base).await,
         None => Cut::No,
     })
+}
+
+/// The classification of a queue position, read from the projection at `url` that holds
+/// its landing tree: [`Cut::No`] where the active recipe declares no release gate.
+pub(crate) async fn position_cut(
+    bus: &Bus,
+    url: &str,
+    repo: &str,
+    head: &str,
+    base: &str,
+) -> crate::Result<Cut> {
+    cut_of(
+        bus,
+        &LandingTrees::local(url.to_owned()),
+        repo,
+        head,
+        base,
+        None,
+    )
+    .await
 }
 
 /// Whether a path exemption must give way to the release gate: the active recipe

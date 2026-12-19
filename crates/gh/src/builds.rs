@@ -504,9 +504,15 @@ pub(crate) struct LandingTrees {
     /// `None`: the repository's credential cannot be read, so no tree is read.
     auth: Option<crate::forge::FetchAuth>,
     seen: Mutex<BTreeMap<(String, String), Option<String>>>,
-    /// The pairs (head, `main`) of release cuts: a reused pass must show the release
-    /// steps passed (hgl-ai#2441).
+    /// The pairs (head, `main`) known to be release cuts: a reused pass must show the
+    /// release steps passed (hgl-ai#2441).
     release: Mutex<std::collections::BTreeSet<(String, String)>>,
+    /// The paths each landing tree changes against its base, read once per pair. A read that
+    /// failed is not kept: the next asks again.
+    deltas: Mutex<BTreeMap<(String, String), Vec<String>>>,
+    /// Classifications given with the pair, for a reader with no Git remote of its own (a
+    /// queue position, classified when its projection was at hand).
+    seeded: Mutex<BTreeMap<(String, String), crate::gate::release::Cut>>,
 }
 
 /// Whether `url` uses HTTP(S) transport (where another forge carries its profile
@@ -544,6 +550,8 @@ impl LandingTrees {
             auth: Some(crate::forge::FetchAuth::Github(None)),
             seen: Mutex::new(BTreeMap::new()),
             release: Mutex::default(),
+            deltas: Mutex::default(),
+            seeded: Mutex::default(),
         }
     }
 
@@ -567,6 +575,8 @@ impl LandingTrees {
             auth,
             seen: Mutex::new(BTreeMap::new()),
             release: Mutex::default(),
+            deltas: Mutex::default(),
+            seeded: Mutex::default(),
         }
     }
 
@@ -586,8 +596,8 @@ impl LandingTrees {
     }
 
     /// Whether `head` merged onto `base` is a release cut under `release`: by the paths of
-    /// the landing tree against `base`, the delta a builder compares. A comparison that
-    /// cannot be made says why. A cut is marked for [`same_tree`].
+    /// the landing tree against `base`, the delta a builder compares, read once per pair. A
+    /// comparison that cannot be made says why. A cut is marked for [`same_tree`].
     pub(crate) async fn release_cut(
         &self,
         release: &hgl_ai_build_client::recipe::Release,
@@ -595,25 +605,62 @@ impl LandingTrees {
         base: &str,
     ) -> crate::gate::release::Cut {
         use crate::gate::release::Cut;
+        let pair = (head.to_owned(), base.to_owned());
+        let seeded = self
+            .seeded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pair)
+            .cloned();
+        let cut = match seeded {
+            Some(cut) => cut,
+            None => match self.delta(head, base).await {
+                Ok(paths) if paths.iter().any(|p| release.covers(p)) => Cut::Yes,
+                Ok(_) => Cut::No,
+                Err(why) => Cut::Unknown(why),
+            },
+        };
+        // Only a known cut is marked: where the status is unknown no pass counts at all.
+        let mut marked = self.release.lock().unwrap_or_else(|e| e.into_inner());
+        if cut == Cut::Yes {
+            marked.insert(pair);
+        } else {
+            marked.remove(&pair);
+        }
+        cut
+    }
+
+    /// The paths the landing tree of `head` on `base` changes against `base`.
+    async fn delta(&self, head: &str, base: &str) -> std::result::Result<Vec<String>, String> {
+        let pair = (head.to_owned(), base.to_owned());
+        if let Some(paths) = self
+            .deltas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pair)
+        {
+            return Ok(paths.clone());
+        }
         let Some(auth) = &self.auth else {
-            return Cut::Unknown("no Git read credential".into());
+            return Err("no Git read credential".into());
         };
         let paths = crate::land::history::landing_paths(&self.url, head, base, auth.git_read())
             .await
-            .map_err(|e| e.to_string());
-        let cut = match paths {
-            Ok(Some(paths)) if paths.iter().any(|p| release.covers(p)) => Cut::Yes,
-            Ok(Some(_)) => Cut::No,
-            Ok(None) => Cut::Unknown("the head does not merge onto main".into()),
-            Err(e) => Cut::Unknown(e),
-        };
-        if cut != Cut::No {
-            self.release
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((head.to_owned(), base.to_owned()));
-        }
-        cut
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "the head does not merge onto main".to_string())?;
+        self.deltas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pair, paths.clone());
+        Ok(paths)
+    }
+
+    /// Give the classification of a pair read elsewhere (see `seeded`).
+    pub(crate) fn seed_cut(&self, head: &str, base: &str, cut: crate::gate::release::Cut) {
+        self.seeded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((head.to_owned(), base.to_owned()), cut);
     }
 
     fn release_marked(&self, head: &str, base: &str) -> bool {
@@ -1130,16 +1177,7 @@ pub(crate) async fn verdict_state_checked(
         main,
         recipe: recipe.revision,
     };
-    // A release cut (the recipe that resolved this verdict declares the paths) is judged
-    // by the nightly's steps; a change that cannot be classified is judged by none
-    // (hgl-ai#2441). Without the trees the landing delta is unknown to this reader: the
-    // callers that decide a merge pass them.
-    let cut = match (&recipe.recipe.release, trees) {
-        (Some(release), Some(trees)) => trees.release_cut(release, head, main).await,
-        _ => crate::gate::release::Cut::No,
-    };
-    let state = verdict_for(bus, requests, trees, &w).await?;
-    Ok(crate::gate::release::judge(state, &cut))
+    verdict_for(bus, requests, trees, &w).await
 }
 
 /// A repeated pass with identical text is still a different authorization.
@@ -1321,12 +1359,22 @@ async fn try_verdict_for(
     trees: Option<&LandingTrees>,
     w: &Want<'_>,
 ) -> Result<Option<VerdictState>> {
+    // A release cut (the recipe that resolves this verdict declares the paths) is judged by
+    // the nightly's steps, and a change that cannot be classified by none (hgl-ai#2441).
+    // This is the one read of every scheduler and gate that has the landing trees; the
+    // classification is marked in `trees` before any pass of the tree is chosen.
+    let cut = match trees {
+        Some(trees) => {
+            crate::gate::release::cut_of(bus, trees, w.repo, w.head, w.main, Some(w.recipe)).await?
+        }
+        None => crate::gate::release::Cut::No,
+    };
     // Losing the compare-and-set means another requester chose the build first.
     // Re-read its intent, including the original PR whose builder verdict we need.
     for _ in 0..16 {
         let (decision, value) = Box::pin(recorded_decision(bus, trees, w)).await?;
         if decision.is_some() {
-            return Ok(decision);
+            return Ok(decision.map(|state| crate::gate::release::judge(state, &cut)));
         }
         let Some(platform) = verdict_platform(w.name) else {
             return Ok(Some(VerdictState::Missing(Some(format!(
@@ -2236,12 +2284,22 @@ pub async fn gate<G: crate::exec::Gh>(
         }
         let main = crate::gate::main_head(gh, s, repo).await?;
         let mut out = Vec::new();
+        let trees = LandingTrees::for_repo(s, repo, gh.git_read_token());
+        // A release cut is gated on the nightly's steps whatever the exemption (hgl-ai#2441).
         if crate::gate::skip_local_verdicts(gh, s, repo, &main, &p.head, &rules.verdicts_skip_paths)
             .await?
+            && !crate::gate::release::precedes_exemption(
+                Some(bus),
+                &trees,
+                repo,
+                &p.head,
+                &main,
+                None,
+            )
+            .await
         {
             return Ok((p.head, main, out));
         }
-        let trees = LandingTrees::for_repo(s, repo, gh.git_read_token());
         if let Some(lock) = &lock {
             let request = ahead::Replacement::new(bus, repo, builds, lock, rules.verdicts).await?;
             if ahead::defer_ready(bus, repo, pr, &p.head, s.train_allowed(repo)).await? {

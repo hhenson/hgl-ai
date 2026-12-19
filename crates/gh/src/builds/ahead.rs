@@ -62,6 +62,11 @@ pub struct Position {
     #[serde(default)]
     pub(super) ahead: Vec<Part>,
     skip: bool,
+    /// Whether this landing tree is a release cut, read where its projection was at hand
+    /// (hgl-ai#2441): the position's reader has no Git remote. A path exemption never
+    /// stands for a cut or for a change that could not be classified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) release: Option<crate::gate::release::Cut>,
 }
 
 impl Position {
@@ -71,6 +76,9 @@ impl Position {
             (self.head.clone(), self.base.clone()),
             Some(self.tree.clone()),
         );
+        if let Some(cut) = &self.release {
+            trees.seed_cut(&self.head, &self.base, cut.clone());
+        }
         trees
     }
 
@@ -165,6 +173,7 @@ async fn fetch_projection(
 
 async fn project(
     forge: &impl Forge,
+    bus: &Bus,
     s: &Settings,
     repo: &str,
     main: &str,
@@ -208,7 +217,10 @@ async fn project(
             report.stopped = Some(format!("{repo} #{pr}: merge conflict on {base}"));
             break;
         };
-        let skip = history::skips_paths(projection.url()?, &base, &head, &patterns).await?;
+        let url = projection.url()?;
+        let cut = crate::gate::release::position_cut(bus, url, repo, &head, &base).await?;
+        let skip = cut == crate::gate::release::Cut::No
+            && history::skips_paths(url, &base, &head, &patterns).await?;
         let pos = Position {
             pr,
             head,
@@ -218,6 +230,7 @@ async fn project(
             base_main: (!ahead.is_empty()).then(|| main.to_owned()),
             ahead: ahead.clone(),
             skip,
+            release: Some(cut),
             states: Vec::new(),
         };
         // The builder replays predecessor merges head-first. Even a clean
@@ -349,7 +362,7 @@ impl Queue {
             if s.gate_ahead(repo) {
                 return Box::pin(request.join(forge, s, &main, targets)).await;
             }
-            let mut report = project(forge, s, repo, &main, targets).await?;
+            let mut report = project(forge, bus, s, repo, &main, targets).await?;
             revalidate(forge, repo, &main, &mut report, false).await?;
             self.replace(forge, &request, targets, &mut report, None)
                 .await?;
