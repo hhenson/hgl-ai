@@ -14,6 +14,10 @@ use crate::source::{Source, git, git_output, nul_fields};
 /// The merge base of `HEAD` and `reference`, or of `origin/main` and then `main`; and the
 /// reference that gave it.
 pub fn merge_base(root: &Path, reference: Option<&str>) -> Result<(String, String)> {
+    // A reference that starts with `-` is an option to git, not a revision.
+    if reference.is_some_and(|r| r.starts_with('-')) {
+        bail!("--base {}: not a revision", reference.unwrap_or_default());
+    }
     let refs = reference.map_or_else(|| vec!["origin/main", "main"], |r| vec![r]);
     for candidate in refs {
         let found = git_output(root, &["merge-base", "HEAD", candidate])?;

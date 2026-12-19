@@ -77,6 +77,11 @@ fn node(old: &Value, new: &Value, at: &str, out: &mut Comparison) {
         }
         return;
     };
+    // A reference that is dropped leaves its target's words for inline ones, which this
+    // comparison cannot read as the same: in a kept version it is refused.
+    if old.contains_key("$ref") && !new.contains_key("$ref") {
+        stricter(out, at, "$ref", "$ref is gone".into());
+    }
     for word in ["type", "const", "pattern", "$ref"] {
         match (old.get(word), new.get(word)) {
             (o, Some(n)) if o != Some(n) => stricter(
@@ -195,9 +200,34 @@ fn node(old: &Value, new: &Value, at: &str, out: &mut Comparison) {
             for (i, (o, n)) in o.iter().zip(n).enumerate() {
                 node(o, n, &join(at, &format!("oneOf[{i}]")), out);
             }
+            // A branch that is appended is an addition: what it declares needs an example.
+            for (i, branch) in n.iter().enumerate().skip(o.len()) {
+                added(branch, &join(at, &format!("oneOf[{i}]")), out);
+            }
         }
         (None, Some(_)) => stricter(out, at, "oneOf", "oneOf is new".into()),
+        // The branches are what a reader accepted: taking them away, for inline words
+        // or for none, is not a change that this comparison can call a growth.
+        (Some(_), None) => stricter(out, at, "oneOf", "oneOf is gone".into()),
         _ => {}
+    }
+}
+
+/// The properties that an appended `oneOf` branch declares, by their paths, as `out.added`
+/// (as for a property that is new: its own name, not what it holds).
+fn added(schema: &Value, at: &str, out: &mut Comparison) {
+    let Some(map) = schema.as_object() else {
+        return;
+    };
+    if let Some(props) = map.get("properties").and_then(Value::as_object) {
+        for name in props.keys() {
+            out.added.push(join(&join(at, "properties"), name));
+        }
+    }
+    if let Some(branches) = map.get("oneOf").and_then(Value::as_array) {
+        for (i, branch) in branches.iter().enumerate() {
+            added(branch, &join(at, &format!("oneOf[{i}]")), out);
+        }
     }
 }
 
@@ -314,6 +344,18 @@ mod tests {
             (json!({"additionalProperties": {}}), json!({}), false),
             (json!({"oneOf": [{}, {}]}), json!({"oneOf": [{}]}), true),
             (json!({"oneOf": [{}]}), json!({"oneOf": [{}, {}]}), false),
+            (json!({"oneOf": [{}]}), json!({}), true),
+            (
+                json!({"oneOf": [{"type": "string"}]}),
+                json!({"type": "string"}),
+                true,
+            ),
+            (
+                json!({"$ref": "a.json", "type": "object"}),
+                json!({"type": "object"}),
+                true,
+            ),
+            (json!({"$ref": "a.json"}), json!({}), true),
             (
                 json!({"oneOf": [{"minimum": 0}]}),
                 json!({"oneOf": [{"minimum": 3}]}),
@@ -333,6 +375,28 @@ mod tests {
                 "{old} -> {new}: {found:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_property_of_an_appended_branch_is_added() {
+        let old = json!({"oneOf": [props(json!({"a": {}}))]});
+        let new = json!({"oneOf": [props(json!({"a": {}})), props(json!({"b": {}}))]});
+        let found = compare(&old, &new);
+        assert!(found.refused.is_empty(), "{found:?}");
+        assert_eq!(found.added, ["oneOf[1].properties.b"]);
+        assert!(carries_at(&json!({"b": 1}), &found.added[0]));
+        assert!(!carries_at(&json!({"a": 1}), &found.added[0]));
+    }
+
+    #[test]
+    fn a_reference_that_is_dropped_is_found_where_it_was() {
+        let old = props(json!({"a": {"$ref": "x.json"}}));
+        let new = props(json!({"a": {"type": "string"}}));
+        let found = kinds(old, new);
+        assert!(
+            found.contains(&(Kind::Stricter, "properties.a.$ref".to_owned())),
+            "{found:?}"
+        );
     }
 
     #[test]

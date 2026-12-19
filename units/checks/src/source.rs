@@ -17,6 +17,7 @@ use hgl_ai_kit::command::Ctx;
 use serde_json::Value;
 
 use crate::{
+    change::usable,
     diff::{self, Diff},
     options::Options,
 };
@@ -50,13 +51,37 @@ pub fn git(root: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// A file at a commit, or `None` where the commit has none.
+/// A file at a commit, or `None` where the commit has none. Absence is git's word, from
+/// `ls-tree`; a blob that is listed and cannot be read, or a commit that cannot be
+/// listed, is an error (the check could not judge), never an absence.
 pub fn at(root: &Path, commit: &str, path: &str) -> Result<Option<String>> {
-    let out = git_output(root, &["show", &format!("{commit}:{path}")])?;
-    Ok(out
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
+    let listed = git(root, &["ls-tree", "-z", commit, "--", path])?;
+    let Some(entry) = nul_fields(&listed).next() else {
+        return Ok(None);
+    };
+    // `<mode> SP <type> SP <object> TAB <name>`: only a blob is a file (a directory or a
+    // submodule at the path is none).
+    let Some((meta, name)) = entry.split_once('\t') else {
+        bail!("git ls-tree {commit} {path}: unreadable entry");
+    };
+    if name != path {
+        return Ok(None);
+    }
+    let mut meta = meta.split(' ');
+    let (Some(_mode), Some(kind), Some(object)) = (meta.next(), meta.next(), meta.next()) else {
+        bail!("git ls-tree {commit} {path}: unreadable entry");
+    };
+    if kind != "blob" {
+        return Ok(None);
+    }
+    let out = git_output(root, &["cat-file", "blob", object])?;
+    if !out.status.success() {
+        bail!(
+            "git cat-file blob {object} ({commit}:{path}): {}",
+            String::from_utf8_lossy(&out.stderr).trim_end()
+        );
+    }
+    Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
 }
 
 pub fn nul_fields(output: &str) -> impl Iterator<Item = &str> {
@@ -76,17 +101,40 @@ impl Source for Checkout {
         Ok(paths)
     }
 
+    /// A symlink is read as git stores it, its target's text (a 120000 blob), and never
+    /// followed: a link to a host file shows none of the host. A path that is not a plain
+    /// repository path, or that runs through a link, is none.
     fn read(&self, path: &str) -> Result<Option<String>> {
-        match fs::read(self.0.join(path)) {
-            Ok(data) => Ok(Some(String::from_utf8_lossy(&data).into_owned())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            // A tracked directory (a submodule) is no file.
-            Err(e) if self.0.join(path).is_dir() => {
-                drop(e);
-                Ok(None)
-            }
-            Err(e) => Err(e).with_context(|| format!("read {path}")),
+        if !usable(path) {
+            return Ok(None);
         }
+        let mut here = self.0.clone();
+        let parts: Vec<&str> = path.split('/').collect();
+        for (i, part) in parts.iter().enumerate() {
+            here.push(part);
+            let meta = match fs::symlink_metadata(&here) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e).with_context(|| format!("read {path}")),
+            };
+            let last = i + 1 == parts.len();
+            if meta.file_type().is_symlink() {
+                if !last {
+                    return Ok(None);
+                }
+                let target = fs::read_link(&here).with_context(|| format!("read {path}"))?;
+                return Ok(Some(target.to_string_lossy().into_owned()));
+            }
+            if last && !meta.is_file() {
+                // A tracked directory (a submodule) is no file.
+                return Ok(None);
+            }
+            if !last && !meta.is_dir() {
+                return Ok(None);
+            }
+        }
+        let data = fs::read(&here).with_context(|| format!("read {path}"))?;
+        Ok(Some(String::from_utf8_lossy(&data).into_owned()))
     }
 }
 

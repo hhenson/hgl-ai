@@ -152,3 +152,14 @@ fn a_bad_option_is_refused() {
         &["--base needs a value"],
     );
 }
+
+/// A base that starts with `-` is an option to git, not a revision.
+#[test]
+fn a_base_that_is_an_option_is_refused() {
+    let repo = repo();
+    assert_output(
+        repo.check("change", &["--base", "--fork-point"]),
+        1,
+        &["not a revision"],
+    );
+}

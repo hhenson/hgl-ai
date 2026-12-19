@@ -136,3 +136,48 @@ fn a_kept_file_that_takes_the_place_of_a_deleted_one_is_still_compared() {
     repo.write(&format!("{ID}.examples/ok/one.json"), r#"{"id":"a"}"#);
     run(&repo, 3, &["field-removed", "example-changed"]);
 }
+
+/// A base blob that git lists and cannot read is no absence: the check could not judge.
+#[test]
+fn an_unreadable_base_blob_is_no_pass() {
+    let repo = repo();
+    let blob = {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", &format!("main:{ID}.schema.json")])
+            .current_dir(repo.root())
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    repo.write(
+        &format!("{ID}.schema.json"),
+        &schema(r#","note":{"type":"string"}"#),
+    );
+    repo.stage();
+    let object = repo
+        .root()
+        .join(".git/objects")
+        .join(&blob[..2])
+        .join(&blob[2..]);
+    std::fs::remove_file(&object).unwrap();
+    assert_output(
+        repo.check("contracts", &["--base", "main"]),
+        1,
+        &["cat-file"],
+    );
+}
+
+/// A schema that becomes a link is a change, not the text it points to.
+#[cfg(unix)]
+#[test]
+fn a_schema_replaced_by_a_link_to_the_same_text_is_refused() {
+    let repo = repo();
+    let path = format!("{ID}.schema.json");
+    repo.write("elsewhere.json", &schema(""));
+    std::fs::remove_file(repo.root().join(&path)).unwrap();
+    std::os::unix::fs::symlink(repo.root().join("elsewhere.json"), repo.root().join(&path))
+        .unwrap();
+    repo.stage();
+    let out = repo.check("contracts", &["--base", "main"]);
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+}

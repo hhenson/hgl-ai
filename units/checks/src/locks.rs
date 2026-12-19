@@ -231,6 +231,8 @@ mod tests {
             ("serde", "0.4.0", Some(REGISTRY)),
             ("serde", "0.4.1", Some(REGISTRY)),
             ("serde", "0.4.2", Some(REGISTRY)),
+            ("serde", "0.0.1", Some(REGISTRY)),
+            ("serde", "0.0.2", Some(REGISTRY)),
         ]))
         .unwrap();
         let lagging = |locks: &[(String, String)]| lagging(locks, &root);

@@ -133,3 +133,24 @@ fn an_option_it_does_not_know_is_refused() {
         &["unknown option --base"],
     );
 }
+
+/// A tracked link is read as git stores it, its target's name: the host file it points
+/// to is not read, and nothing of it is printed.
+#[cfg(unix)]
+#[test]
+fn a_tracked_link_to_a_host_file_shows_none_of_the_host() {
+    let repo = Fixture::new();
+    repo.init();
+    let outside = Fixture::new();
+    let host = outside.write("host.toml", "base = \"nats://hostdata.corp.net:4222\"\n");
+    std::fs::create_dir_all(repo.root().join("units/demo")).unwrap();
+    std::os::unix::fs::symlink(&host, repo.root().join("units/demo/runtime.toml")).unwrap();
+    repo.stage();
+    let out = repo.check(COMMAND, &[]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!text.contains("hostdata"), "{text}");
+}
