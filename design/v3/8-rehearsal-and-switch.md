@@ -50,6 +50,16 @@ still speaks of v3's implementor and reviewer seats. Until its text is changed
 What this page says of v2's seats, of the control seats, of the fake seat and of a seat
 adaptor stands as written, with that addition.
 
+**The pilot's host (hgl-ai#2434).** On 2026-12-19 the owner named another host for the
+pilot (hgl-ai#2434, comment 87190), in place of the one of hgl-ai#2413, comment 85424. It
+is a Mac that serves v2 as a builder only: v2 has no seat on it. It leaves v2 completely.
+v2's builder there is dropped and the host is set up again for v3 alone, when the pilot is
+ready to install, after the rehearsal, and not before. The host first named stays whole in
+v2 until the switch. "v3 beside v2 on a host", "Step 1: the pilot", the switch's step 7
+and "The way back" are changed to it. One point is left to this page's own change
+(hgl-ai#2446): where the proof of `hgl-ai note wait` is run, which the pilot's step 3 ran
+on a seat of v2 on the host first named.
+
 The pages before this one leave three things open: how the rehearsal works and what its
 fake seats are, where v3's hub runs while v2 serves the fleet, and how the fleet moves from
 v2 to v3. This page settles them. "v2" is the system that runs today.
@@ -334,10 +344,13 @@ hub host, in the install unit's one reviewed script.
   host, as on the hub host in the pilot: each speaks only to its own hub.
 - **The skills.** v2 installs its skill as `hgl-ai` in each vendor's directory of the seat
   user's home (`crates/install/src/skill.rs`), and v3's skills say other things: no agent
-  builds or tests in its turn. Every seat of a host reads that one directory. So the
-  seats of a host change stack together. v3's skills are written there when v3's bridge
-  starts on the host, and v2's are written back on a return. A v3 service that serves no
-  seat writes none: on the hub host in the pilot v2's seats keep v2's skills.
+  builds or tests in its turn. Every seat of a host reads that one directory. So the seats
+  of a host change stack together. v3's skills are written there when v3's bridge starts
+  on the host, and v2's are written back on a return. A v3 service that serves no seat
+  writes none: on the hub host in the pilot v2's seats keep v2's skills. The pilot's host
+  is no host of both stacks: it leaves v2 completely before v3 is installed on it (the
+  owner, 2026-12-19, hgl-ai#2434), so no user of it is shared and only v3's skills are
+  written there.
 - **The version of a stopped host.** Deploy rolls only hosts that run. A stopped host is
   brought to a named release set by the install unit.
 
@@ -652,17 +665,23 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
 
 - **One real small repository and two seats.** The repository is `hgl_jetbrains_plugin`
   (the owner, hgl-ai#2413, comment 85311). It leaves v2's list when the pilot starts, and
-  its work goes on under v2 until then. The owner named the pilot's host as well
-  (comment 85424).
-- **The two seats are the work seats that v2 lets go:** an implementor and a reviewer on
-  one host. That host leaves v2 whole, by a hold on the host, since its seats read one set
-  of skills.
+  its work goes on under v2 until then. The owner named the pilot's host as well: first in
+  comment 85424, and on 2026-12-19 another in its place, which is the pilot's host
+  (hgl-ai#2434, comment 87190).
+- **The two seats are an implementor and a reviewer on one host, which leaves v2
+  completely.** The host serves v2 as a builder only, and v2 has no seat on it. v2's
+  builder there is dropped and the host is set up again for v3 alone (the owner,
+  2026-12-19, hgl-ai#2434). It leaves when the pilot is ready to install, after the
+  rehearsal, and builds for v2 until then. So v2 lets go of no seat, and no user of the
+  host serves both stacks. The host first named stays whole in v2 until the switch.
 - **The pilot's other roles are seats of v3's own.** What no rule fits goes to the
   controller seat, triage labels a new issue, and some changes need the architect
   ([page 4](4-workflows.md), workflow 1). v2's controller and triage cannot serve the
   pilot's repository: a seat is served by one stack. So v3's rules document has rows for a
-  controller, a triage and an architect seat on the pilot's host, on accounts that the
-  fleet has. For the pilot's days v2 has one host less.
+  controller, a triage and an architect seat on the pilot's host. They and the two work
+  seats run on logins of the fleet's accounts that are set up on that host for v3. For the
+  pilot's days v2 has one Mac builder less: from the day the host leaves, its macOS gates
+  and release suites run on its other Mac builders.
 - **It builds and tests on Linux.** Every step of the pilot repository's recipe is for
   Linux, and the host that the owner named is a Mac. So the pilot's builder and tester
   run on a Linux host, as services that serve no seat. A role's build goes to the builder
@@ -708,16 +727,15 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
    4 have it for a repository. No host moves yet. v2 must then do nothing for a new issue
    there, and v3's forge adaptor must publish it. That v2 lets go of a repository by its
    settings is read from its code and not yet run. This runs it before the plugin moves.
-2. **Two scopes are drained.** A hold stops no turn that runs. It covers neither the
-   repository's work on other hosts nor the other work of the host. So from this step v2
-   assigns no task of the pilot repository, on any host, and no task to a seat of the
-   pilot's host. A task of the repository that is in flight lands in v2, or its work is
-   pushed and v3 takes it up as an open task, as at the switch. The pilot has one
-   reviewer. So a task whose trees record a turn of that reviewer's family is not taken
-   up: it lands in v2, and this step is not over before it has. A task of another
-   repository whose seat is on the pilot's host is finished, or moved to a seat on
-   another host: under the hold its sendback would wait for the pilot's days. The step is
-   over when six things hold. Each is read whole, and no read changes anything.
+2. **Two scopes are drained:** the repository's work, on every host, and v2's builds on
+   the pilot's host. So from this step v2 assigns no task of the pilot repository, on any
+   host, and gives the pilot's host no build: its builder is taken out of v2's pool. A
+   task of the repository that is in flight lands in v2, or its work is pushed and v3
+   takes it up as an open task, as at the switch. The pilot has one reviewer. So a task
+   whose trees record a turn of that reviewer's family is not taken up: it lands in v2,
+   and this step is not over before it has. v2 has no seat on the pilot's host, so no task
+   of another repository is finished or moved for it. The step is over when six things
+   hold. Each is read whole, and no read changes anything.
    - No turn runs on the host, and no turn of a task of the repository runs on any host.
      No build of the two scopes is queued or runs: its end would send one more note.
    - No note of such a task waits at any seat. The read is whole and to a fixed end: for
@@ -755,14 +773,18 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
    - Read last: no question to the owner is open on a task of the repository, with v2's
      console at the end of the owner stream (the switch's step 4). v3's lander reads the
      questions of its own hub, so one that is open is answered in v2 first.
-3. **The repository and the host leave v2.** The repository leaves v2's list, v2 holds
-   the host, and v2's bridge there is stopped. This step also runs what the way back
-   rests on, in its two cases. Before the bridge stops, one note is left to wait at a
-   held seat of the host, and the inbox of a second seat is left empty. With the bridge
-   stopped, `hgl-ai note wait` is run at both with a time-out, as
-   [the way back](#the-way-back) has it. At the empty seat it must end at its time-out.
-   At the other it must give the note, also where the stopping bridge gave the note back
-   with a delay, and the read of step 2 must then find no note at either.
+3. **The repository and the host leave v2.** The repository leaves v2's list. v2's builder
+   on the host is dropped and the host is set up again for v3 alone: nothing of v2 stays
+   on it. v2 has no seat and no bridge there, so there is no hold to set and no bridge to
+   stop. The way back rests on a proof that this step was to run, in its two cases, and
+   the pilot's host has no seat of v2 to run it on. Where it is run is settled with this
+   page's own change (hgl-ai#2446), and it is run before the pilot's first task. It needs
+   seats of v2 whose bridge is stopped. Before the bridge stops, one note is left to wait
+   at a held seat, and the inbox of a second seat is left empty. With the bridge stopped,
+   `hgl-ai note wait` is run at both with a time-out, as [the way back](#the-way-back) has
+   it. At the empty seat it must end at its time-out. At the other it must give the note,
+   also where the stopping bridge gave the note back with a delay, and the read of step 2
+   must then find no note at either.
 4. **The routing is checked before v3 starts.** Nothing of v2 still acts for the
    repository: the checks of step 2 are made once more, all but the doctor's, which needs
    the repository on v2's list. A tree of v2's for a task that v3 takes up stays on disk,
@@ -882,7 +904,7 @@ pilot is live on v3 by then, so each step covers both stacks.
      the pilot changed in v3 as well is not written: the command prints both values, and
      the operator sets the row. What only v3 has stays: the pilot repository, which v2's
      list no longer has, and deploy's pins. What only the move made is not taken: v2's
-     hold on the pilot's host, and its holds of steps 1 and 2. The pilot's own
+     holds of steps 1 and 2. The pilot's own
      controller, triage and architect seats leave in the same revision, since the
      fleet's own take those roles. A note that still waits at one of the three is first
      moved to the fleet's seat of that role, or where it is the coordinator's it is
@@ -1051,12 +1073,13 @@ Then the questions are read. An answer that v3 gave needs no list: it is on its 
 Then v3's services stop.
 
 v2's hub is then as it was at its stop, and that is not yet what must run. Its list lacks
-the pilot repository. Its holds cover the pilot's host and every seat. And it has kept
-each delivery that waited under a hold (`crates/bridge/src/dispatch_hold.rs`). So before
-a hold is cleared, in this order. From here on each write on the forge's record is made
-with v2's account ([Who writes on the forge](#who-writes-on-the-forge)): the labels, the
-list and its rows, a pull request that is opened for a label, and the wait that is taken
-off. The webhooks and the protection are the forge's configuration, and install's.
+the pilot repository. Its pool lacks the builder of the pilot's host, which stays with v3:
+v2 runs on without it, as in the pilot's days. Its holds cover every seat. And it has kept
+each delivery that waited under a hold (`crates/bridge/src/dispatch_hold.rs`). So before a
+hold is cleared, in this order. From here on each write on the forge's record is made with
+v2's account ([Who writes on the forge](#who-writes-on-the-forge)): the labels, the list
+and its rows, a pull request that is opened for a label, and the wait that is taken off.
+The webhooks and the protection are the forge's configuration, and install's.
 
 - **The settings go back.** The pilot repository is put on v2's list again. Each
   repository's webhook and the protection of its `main` go back to v2's. Each
@@ -1085,8 +1108,9 @@ off. The webhooks and the protection are the forge's configuration, and install'
   delay. So for each seat the wait is run again until that read finds none. The lists are
   kept on the switch's issue. v2's controller then decides again from the forge, as v3's
   coordinator does after the switch. That `note wait` takes a delivery which a bridge
-  kept under a hold is read from its help and not from a run. The pilot's step 3 runs it,
-  for an empty seat and for a note given back with a delay.
+  kept under a hold is read from its help and not from a run. It is run before the
+  pilot's first task, for an empty seat and for a note given back with a delay (the
+  pilot's step 3).
 - **The owner's questions are carried,** after that, so that an answer given now waits
   for its seat and is not taken off. Each question that is open in v3 is asked again in
   v2 before a hold is cleared, so the owner finds it in v2's console. It is asked from
@@ -1387,8 +1411,10 @@ The owner decided the four choices of this page on 2026-12-18 (hgl-ai#2413, comm
 1. **v3's hub is a second server on the hub host.** Not taken: an account on v2's server.
 2. **The proof before the switch is a pilot:** one real small repository and two seats,
    until five tasks land with no step by hand. The repository is `hgl_jetbrains_plugin`
-   (comment 85311), and the owner named its host (comment 85424). Not taken: the same on
-   a new, empty repository with tasks made for it. Not taken: no pilot.
+   (comment 85311). The owner named its host on 2026-12-19 (hgl-ai#2434, comment 87190),
+   in place of the one of comment 85424: a host that leaves v2 completely when the pilot
+   is ready to install. Not taken: the same on a new, empty repository with tasks made for
+   it. Not taken: no pilot.
 3. **The switch covers every repository at one hold.** Not taken: repository by repository
    over several days.
 4. **v2 is removed after seven days with no return.** Not taken: v2 stays until the owner
