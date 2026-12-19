@@ -27,7 +27,7 @@
     }
   },
   "result": {
-    "key": "host-b=demo=12",
+    "key": "host-c=demo=12",
     "dir": "build/demo-12",
     "file": {
       "repo": "demo",
