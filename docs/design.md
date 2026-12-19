@@ -722,7 +722,7 @@ inherited `CODEX_HOME` and `OPENAI_API_KEY`; sessions use `codex@<profile>`:
 ```toml
 [profile.codex-b]
 runtime = "codex"
-config_dir = "~/.config/hgl-ai/logins/codex-b"
+config_dir = "<bridge-config-dir>/logins/codex-b"
 ```
 
 The bridge and `usage collect` publish one usage row per login profile a seat

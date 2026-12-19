@@ -2695,7 +2695,7 @@ runtime's device flow. Each command prints a URL and a code to open in any
 browser:
 
 ```sh
-dir="$HOME/.config/hgl-ai/logins/codex-b"
+dir="<bridge-config-dir>/logins/codex-b"
 mkdir -m 700 "$dir"
 env -u OPENAI_API_KEY CODEX_HOME="$dir" codex login --device-auth
 env -u OPENAI_API_KEY CODEX_HOME="$dir" codex login status
