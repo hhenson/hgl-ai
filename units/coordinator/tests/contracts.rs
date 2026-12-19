@@ -4,7 +4,7 @@ use hgl_ai_kit::{
     Ctx, Draft, Handled, Hub, Message, Place, Reply, Service, Unit,
     testing::{
         contract,
-        player::{Fixtures, Player, UnitToml},
+        player::{Fixtures, PLAYED_SEAT, Player, UnitToml},
     },
 };
 use serde_json::{Value, json};
@@ -92,7 +92,7 @@ impl Notes for Inbox {
         assert_eq!(w.role, "impl");
         assert_eq!(w.task.issue, labelled()["body"]["number"].as_u64().unwrap());
         assert!(step.starts_with("route-"));
-        hub.send_note("inbox", note).await?;
+        hub.send_note(PLAYED_SEAT, note).await?;
         Ok(())
     }
 }
@@ -151,13 +151,13 @@ async fn setup() -> (Player, UnitToml, Ctx, Message) {
 async fn replay_after_exact_write_keeps_the_last_slot_without_a_tree() {
     for (point, after) in [
         ("evt.coordinator.decision", 0),
-        ("note.inbox", 0),
+        ("worker delivery", 0),
         ("doc.coordinator.pool", 1),
     ] {
         let (mut p, unit, ctx, m) = setup().await;
         let answering = p.answer_requests(&unit).await;
         let mut d = dispatch();
-        if point == "note.inbox" {
+        if point == "worker delivery" {
             d.notes = Arc::new(Inbox(true));
         } else {
             p.hub.cut(point, after);
@@ -267,7 +267,7 @@ async fn pending_holder_is_exempt_from_rotation_on_resend_and_recheck() {
     let calls = p.hub.sent_calls();
     assert_eq!(calls[0], calls[1]);
     assert_eq!(calls[2].0, "evt.coordinator.decision");
-    assert_eq!(calls[3].0, "note.inbox");
+    assert_eq!(calls[3].0, format!("note.{PLAYED_SEAT}"));
     assert!(answering.findings().is_empty());
 }
 
@@ -340,7 +340,7 @@ async fn a_routing_sidecar_keeps_the_decision_identity_but_no_recipient() {
         p.hub
             .stored()
             .iter()
-            .filter(|s| s.subject == "note.inbox")
+            .filter(|s| s.subject == format!("note.{PLAYED_SEAT}"))
             .count(),
         1
     );
