@@ -45,7 +45,8 @@ Every unit in the run is the real program, as the builder packed it. A service r
 its own hub identity. A unit that is a command (roles, a seat adaptor, tree, cap) has
 none, and is run by the unit that runs it in the fleet. So a command is real in a run
 only where a unit that runs it is real: roles under a real bridge, a seat adaptor under
-real roles, tree and cap under real roles, a real builder or a real tester. The runner
+real roles, which run its `run`, or under a real bridge, which runs its other commands,
+tree and cap under real roles, a real builder or a real tester. The runner
 refuses any other set. The forge is the real product and git is real git. The only things
 that are not real are the model and the work it would do.
 
@@ -100,9 +101,13 @@ with  = { repo = "demo", issue = "$issue" }
 - **A name that starts with `$` is a value that the run makes,** such as a head, a pull
   request number or a build id. It is bound by the first message or act that carries it,
   and every later line must carry the same value. The accounts of a run and its control
-  seats are no such values. They are rows of the rules document that the run puts, so they
-  are there from the start and a line names them as they are. A worker is not there from
-  the start: the coordinator binds it in the run, and the story has a line for the bind.
+  seats are no such values. They are rows of the run's rules document, and a line names
+  them as they are. With the rules unit played, the runner puts that document before the
+  first message. With it real, a row that names an account is written only after the
+  bridge has reported the login, as in the fleet, so the story has lines for the report
+  (`evt.bridge.account`) and for the rows that are set after it (`req.rules.set`,
+  `by = "operator"`). A worker is in no row: the coordinator binds it in the run, and the
+  story has a line for the bind.
 - **A line of a real unit is expected.** The runner waits for a message of that contract
   that is valid under its schema, carries the values of `with`, and comes from the
   identity of the unit that owes the line, as the layout allows it for that contract. For
@@ -140,9 +145,12 @@ each.
 | A command that a real unit runs (`roles turn`, a seat adaptor's commands, `tree`, `cap`) | Where the command is not in the run, the runner puts a stand-in program in its place. The story has a line for each call that the stand-in answers, by the command's contract (`cmd.roles.turn.v2`). The stand-in answers the call that fits the line with the line's example, as a played line has it, with the run's values put over it. So a stand-in roles gives one turn result for the turn that pushes and asks for the build, and another for the turn that says Ready. A stand-in leaves nothing outside the hub by itself, so its line can name an act, which the stand-in asks the runner to do before it answers: with a real bridge, a stand-in roles and a real builder, the head is pushed and the tree is there. Where the command is real, its line is not checked: a command's call is not on the hub. |
 
 **A worker is bound in the run, and the story has the lines.** The run's rules document
-names two accounts, each a login of the fake seat's runtime on the run's host, and gives
-their models two families. So the run's reviewer is of a family that wrote none of the
-change, as the rules ask. The bind is a request with its reply (`req.bridge.bind`,
+names the accounts that the story needs, each a login on the run's host. A story with one
+implementor and one reviewer needs two, whose models are of two families, so that the
+reviewer is of a family that wrote none of the change, as the rules ask. The story that
+binds a worker again needs one more for each handover that it plays, as
+[the fake seat](#the-fake-seat) has it.
+The bind is a request with its reply (`req.bridge.bind`,
 `by = "coordinator"`), the binding is a document (`doc.bridge.seat.<seat>`), and
 `evt.bridge.seat` says that the worker is bound. Each is owed as the words above have it.
 
@@ -196,9 +204,10 @@ cleared; the builder makes the artifact; deploy rolls the demo unit on the run's
 Four more stories follow, each a file beside the first: a review that sends the change
 back once, where the task's one reviewer takes both rounds; a question to the owner that
 is answered through the owner unit; a stall that the watcher reports and an override ends;
-and an account that runs out in a turn, after which the worker is bound again on the
-second account and its state is handed over, once at each level that the story's script
-has the fake seat name. A build that an agent asks for before it is done (`iterate`) is a
+and an account that runs out in a turn, after which the implementor is bound again on
+another account and its state is handed over. That story has a script for each level of
+a handover, and a pass runs it once with each.
+A build that an agent asks for before it is done (`iterate`) is a
 move of a later story's script. `rehearsal.toml` lists the stories that a pass needs.
 
 **Inside a story the runner answers the rehearsal that deploy asks for.** Deploy asks
@@ -232,10 +241,16 @@ any other ([page 2](2-architecture.md#an-account-is-a-login)); and `export`, `ac
 `import`, `where` and `forget`, which carry a worker's session in a handover
 ([page 2](2-architecture.md#the-handover)).
 
+It is no runtime of its own. In a run it is installed in the place of the adaptor of each
+runtime that the run's logins name, and it declares that runtime. So the contracts' list
+of runtimes gains no name, a real bridge's report of a run's login is valid as any other,
+and a story has a handover to another runtime by naming two.
+
 It runs no model. It reads the role and the kind of the turn's note from the environment
 of the run, and does what the story's script says for that pair. The `run` contract names
 that environment: `HGL_AI_SEAT`, `HGL_AI_ROLE` and `HGL_AI_TASK_DIR`, which v2 sets today
-(`crates/roles/src/turn.rs`), and one new value, `HGL_AI_NOTE_KIND`. It never reads the
+(`crates/roles/src/turn.rs`), and `HGL_AI_NOTE_KIND`, which the contract added.
+It never reads the
 prompt, which is the role's own text and may change. Which seat it serves, and under which
 binding, it takes from the binding that the run is given (`--binding`): the seat's parts
 and the binding's number. It reads no seat out of `HGL_AI_SEAT`, which holds a written
@@ -279,8 +294,14 @@ binding has no session and so no place, as a model there has no memory. A model 
 the task's text. The fake seat reads no text, so the script says what such a binding does:
 an entry of the script can name a binding's number, and a call under that binding takes
 its moves from that entry, from the first. For the probe the fake seat keeps the note of
-each run in its session, so the run's environment gains the id of the turn's note beside
-its kind.
+each run in its session. So the `run` environment gains one value more, the id of the
+turn's note, which the contract does not have yet.
+
+The story that binds a worker again has the implementor's account run out in its first
+turn. Its second account is of the same model for `full`, of another model of that family
+and runtime for `replay`, and of another runtime for `task-only`, where the script also
+has the fake seat accept no better. In each the second account is of the implementor's
+family, so the reviewer's is left to review.
 
 The fake seat reaches the hub only as a real agent does: through the commands that the
 role gives it in the turn. So the role's checks, the bridge, the tree and the cap all run
@@ -448,17 +469,22 @@ Three facts shape it.
   own in the rules document ([page 2](2-architecture.md#an-account-is-a-login)). Each
   account that v3 will bind a worker or place a control seat on has its login set up on
   its host, under v3's own root, and signed in (`hgl-ai install login`, which ends when
-  the login is signed in). So a login that is not signed in is found before the switch,
+  the login is signed in). It is a new login of the same account with the vendor: v2's
+  login of that account stays v2's, under v2's root.
+  So a login that is not signed in is found before the switch,
   and not in it.
 - **The rules document is filled from v2:** holds, the account order, the schedules, the
   controller's text and the caps. v2's seats give v3 no seat for work. They give three
-  things. Each login that a seat of v2 runs under is an account, with its host, its user
-  there, its runtime and its plan. The capabilities of v2's work seats are the model mix:
+  things. Each account with a vendor that a seat of v2 runs under on a host is an account
+  of v3, by its login for v3 there, with its host, its user there, its runtime and its
+  plan. The capabilities of v2's work seats are the model mix:
   for each role and class of task the models that take the work, and the accounts that
   offer each. And v2's controller, triage, architect and designer seats are the control
   seats, each with its account and its model. v2 has neither of v3's two counts, so the
-  command makes them from what v2 has. An account's limit is the number of work seats that
-  v2 has on that login. N is the sum of v2's caps of work for its repositories, each of
+  command makes them from what v2 has. An account's limit is the number of seats that v2
+  has on that account on that host, a control seat among them, since a control seat
+  counts in the limit of its account.
+  N is the sum of v2's caps of work for its repositories, each of
   which stays a row of its own beside it. So on its first day v3 has no more in hand than
     v2 had, and either is one row to change. A hold of v2 that names a work seat has no seat
   to cover in v3. It is not carried: the command prints it, and the operator sets what
@@ -468,7 +494,8 @@ Three facts shape it.
   A row that names an account is written only when the bridge of the account's host has
   reported its login (`evt.bridge.account`, hgl-ai#2433), and v3's bridge runs on no host
   that v2 serves. So the command is run before the pilot for the rows that name no
-  account. The rows of the pilot's accounts are written at the pilot's step 5, and those
+  account, and the operator then sets N to one, for the pilot (`hgl-ai rules set`). The
+  rows of the pilot's accounts are written at the pilot's step 5, and those
   of every other account at the switch's step 7, each when the host's bridge has started
   under a hold. The coordinator binds nothing on an account that has no row, so until then
   a host that v2 serves needs no hold of v3's.
@@ -785,7 +812,9 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
    an open task, as at the switch. The pilot's accounts offer few families. So a task is
    taken up only where they offer the family that had it in v2, to work it on, and one
    that wrote none of it, to review it. Any other lands in v2, and this step is not over
-   before it has. v2 has no seat on the pilot's host, so no task of another
+   before it has. Each task that v3 takes up is listed with its head, its family and the
+   families that v2 recorded as its writers, as the switch's step 3 lists one.
+   v2 has no seat on the pilot's host, so no task of another
    repository is finished or moved for it. The step is over when six things hold. Each is
    read whole, and no read changes anything.
    - No turn runs on the host, and no turn of a task of the repository runs on any host.
@@ -862,9 +891,12 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
    is set first. It reports the host's logins (`evt.bridge.account`), and the rows that
    name them are written: the accounts with their limits, the account order, the model mix
    and the pilot's control seats ("What must be true first"). A task that step 2 left for
-   v3 gets its step then, as the switch's step 7 gives one, and its note waits under the
-   hold. The operator clears the hold at its go. From then on the coordinator starts the
-   pilot's tasks by rule, one at a time.
+   v3 gets its step then, from that step's list, as the switch's step 7 gives one, and its
+   note waits under the hold. A step is taken though the count stands against it. So where
+   step 2 left more than one, every one but the first is held by task before the host's
+   hold is cleared, and the next is released when one has landed, as the switch's step 8
+   has it. The operator clears the host's hold at its go. From then on the coordinator
+   starts the pilot's tasks by rule, one at a time.
 
 ### Step 2: the switch
 
@@ -879,6 +911,8 @@ pilot is live on v3 by then, so each step covers both stacks.
    waits for v3.
 2. **Hold.** When no review runs and no land ask is open on either stack
    (`hgl-ai land pending`), v2 holds every other seat and v3 holds the fleet, by one hold.
+   v3's two holds of step 1 are cleared then: the hold of the fleet covers what they
+   covered, and it alone is what step 8 clears.
    An ask that cannot finish is given up first, and its change waits for v3.
    v2's controller is held last, and by name: a
    hold that names no seat leaves it out, and v2 lands nothing once it is held. A
@@ -1002,15 +1036,17 @@ pilot is live on v3 by then, so each step covers both stacks.
      question. The card gains one, which only the operator's command line may send, and
      which carries the question as v2 held it: its text, its options and its change. No
      worker has the task yet in v3, so the thread names the controller seat as its asker.
-     Its answer goes there, and the controller seat passes it to the task's implementor,
-     under its name, `impl-<repo>#N`. It is on the issue too, as every answer is. The
+     Its answer goes there, and the controller seat passes it to the seat that then works
+     the task: its implementor, under its name, `impl-<repo>#N`, or a control seat. Where
+     none is bound yet, the answer waits for nobody: it is on the issue, as every answer
+     is, and the issue is given to the worker that takes the task up. The
      fleet's hold is not cleared before the threads are there.
    - A carried task goes to an account of the family that had it in v2. So the family that
      wrote a change under v2 works on it in v3, and another reviews it. The coordinator is
      given one step for each task of step 3's list that has a head:
      `step TASK assign --account ACCOUNT --model MODEL --carried HEAD --wrote FAMILY`,
      with one `--wrote` for each family that the list has as a writer of the task. The
-     account is the login that the task's seat of v2 ran under, and the model is one of
+     account is the one that the task's seat of v2 ran under, and the model is one of
      that seat's family which the account offers. It is named because an account can offer
      models of more than one family, and the mix could give another. Where the rules
      document does not have that account, or the account offers no model of the family,
@@ -1117,10 +1153,15 @@ pilot is live on v3 by then, so each step covers both stacks.
    So the release is by task. A hold of v3 can cover one task, and N keeps the rule from
    starting another. The operator picks the first task: a carried one, of a tier that the
    rules can land with the accounts at hand, its implementor's and for its review one of
-   another family. The script puts a hold on every other carried task, and only then
-   clears the hold of the fleet. So the control seats run, and of
-   the work the first task alone: its `assign` waited at its bridge (step 7). N is still
-   at one, and each carried task has a place of it, so the rule starts nothing. Where no
+   another family. That account must have room in its limit. The steps of step 7 bound
+   every carried implementor though a limit stood against it, and each counts in the
+   limit of its account whether a turn of it runs or not. Where no account of another
+   family has room, the operator raises one limit for the release, which is one row.
+   The script puts a hold on every other task in hand, the carried ones and one that the
+   pilot left, and only then clears the hold of the fleet. So the control seats run, and
+   of the work the first task alone: its `assign` waited at its bridge (step 7). N is
+   still at one, and each task in hand has a place of it, so the rule starts nothing.
+   Where no
    task was carried, the first is the one that the rule then starts. The rest are released
    when one task has landed so: the holds of the tasks are cleared, and N is set to the
    fleet's own value. A first task that is blocked for a reason of its own, such as
@@ -1550,7 +1591,7 @@ any unit is done.
 
 | Task | Where | Waits for |
 | --- | --- | --- |
-| hgl-ai#2421: the contracts of a story and of the fake seat's script, and a `story` example for each contract the first story names | `contracts/` | The four contract tasks |
+| hgl-ai#2421: the contracts of a story and of the fake seat's script, a `story` example for each contract the first story names, and the id of a turn's note in the environment of a seat adaptor's `run` | `contracts/` | The four contract tasks |
 | hgl-ai#2422: the runner, a story played and expected on a hub | `kit/` | The kit's two tasks |
 | hgl-ai#2423: the fake seat | `units/seat-fake/` | The work hosts' contracts, the kit |
 | hgl-ai#2424: the first story and the demo repository | `units/deploy/` | The three above |
