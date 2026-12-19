@@ -19,7 +19,10 @@ fn manifest() -> &'static Path {
 }
 
 fn contracts() -> Vec<PathBuf> {
-    vec![manifest().join("tests/fixtures/contracts")]
+    vec![
+        contract::common(),
+        manifest().join("tests/fixtures/contracts"),
+    ]
 }
 
 /// A host file in a directory of its own, which goes when the test is done with it.
@@ -101,7 +104,7 @@ async fn slow(player: &Player, unit: Slow) -> Running {
     Service::new("sample", "v1", player.connect("sample"))
         .boot(chrono::DateTime::UNIX_EPOCH, None)
         .started(chrono::DateTime::UNIX_EPOCH)
-        .consume(&["evt.feed.>"])
+        .consume(&["evt.feed.say"])
         .start(unit)
         .await
         .unwrap()

@@ -1,9 +1,0 @@
-{
-  "id": "01JFKC00000000000000000002",
-  "kind": "req.rules.set",
-  "v": 1,
-  "time": "20261218T163356Z",
-  "sender": "operator",
-  "until": "20261218T163456Z",
-  "reply": "_INBOX.demo.1"
-}
