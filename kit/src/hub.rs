@@ -666,11 +666,11 @@ pub trait Hub: Send + Sync {
     /// The event or note with the id `id`.
     async fn fetch(&self, id: &str) -> Result<Option<Message>>;
 
-    /// The delivery of the message at `place` to the durable name `durable` is settled:
-    /// acknowledged or terminated, so it is not given again. It confirms a settlement
-    /// whose settler stopped before it could write it down. On JetStream: the message
-    /// is not pending for that consumer.
-    async fn settled(&self, durable: &str, place: &Place) -> Result<bool>;
+    /// The delivery of the message at `place` to `identity`'s durable name `durable`
+    /// is settled: acknowledged or terminated, so it is not given again. It confirms a
+    /// settlement whose settler stopped before it could write it down. On JetStream: the
+    /// message is not pending for that consumer.
+    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool>;
 
     /// `doc.<unit>.<key>` as it is now (`state_get`).
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>>;

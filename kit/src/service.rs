@@ -20,7 +20,8 @@ use tokio::sync::{oneshot, watch};
 
 use crate::clock::{Clock, UtcClock, utc_stamp};
 use crate::hub::{
-    Deliveries, Delivery, Draft, Hub, HubError, Message, Place, Result, Revision, is_id, new_id,
+    Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result, Revision, is_id,
+    new_id,
 };
 use crate::way::{
     self, Aside, Changed, Check, Claim, NO_REASON, Outcome, Override, Record, Reply, SKIP, Taken,
@@ -347,10 +348,23 @@ impl Running {
         self.join().await
     }
 
-    /// End the service now, its running unit of work too: where that work cannot finish.
-    pub async fn abort(self) {
-        self.task.abort();
-        drop(self.task.await);
+    /// Stop as [`stop`](Self::stop) does; but where `end` comes first, as where the
+    /// running unit of work waits on what never comes, end it there. `None`: so ended.
+    pub async fn stop_unless(mut self, end: impl Future<Output = ()>) -> Option<Result<()>> {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let stopped =
+            |e: tokio::task::JoinError| Err(HubError::Invalid(format!("the service stopped: {e}")));
+        tokio::select! {
+            biased;
+            joined = &mut self.task => Some(joined.unwrap_or_else(stopped)),
+            () = end => {
+                self.task.abort();
+                drop((&mut self.task).await);
+                None
+            }
+        }
     }
 
     /// Run until the service ends: a hub error, a stop, or the hub's streams closing.
@@ -395,6 +409,10 @@ struct Held {
     place: Place,
     why: String,
     hold: Hold,
+    /// The hub identity whose delivery it is, under the unit's durable name: only that
+    /// consumer's settlement moves it on. Another consumer's delivery of the message,
+    /// as of a unit on each host, is its own.
+    consumer: String,
     /// The `skip` that set it aside.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     skip: Option<String>,
@@ -577,6 +595,14 @@ impl<U: Unit> Runner<U> {
                 Ok(held) if held.place == m.place => held,
                 _ => return Ok(Begin::Hand(None)),
             };
+            // Another consumer's: set aside, this delivery is terminated and the document
+            // left to that consumer; else this one has the message to itself.
+            if held.consumer != hub.identity() {
+                return Ok(match held.hold {
+                    Hold::Aside | Hold::Termed => Begin::Term(None),
+                    Hold::Stuck | Hold::Trying | Hold::Past => Begin::Hand(None),
+                });
+            }
             match held.hold {
                 Hold::Past => return Ok(Begin::Ack),
                 Hold::Termed => return Ok(Begin::Term(None)),
@@ -596,8 +622,9 @@ impl<U: Unit> Runner<U> {
     }
 
     /// Write where the message stands: at the revision that this instance took it at,
-    /// or, first stuck, over any document of another place. A revision that moved on is
-    /// another instance's, which took the message given again: `false`, this one leaves
+    /// or, first stuck, over any document of another place or that another consumer is
+    /// past. A revision that moved on is another instance's, which took the message
+    /// given again, and one that another consumer holds is its own: `false`, this one leaves
     /// its delivery unsettled.
     async fn mark(&self, m: &Message, at: Option<Revision>, hold: Hold, why: &str) -> Result<bool> {
         let held = to_value(&Held {
@@ -605,11 +632,18 @@ impl<U: Unit> Runner<U> {
             place: m.place.clone(),
             why: why.to_owned(),
             hold,
+            consumer: self.ctx.hub.identity().to_owned(),
             skip: None,
         });
         let (name, hub) = (self.held_name(&m.env.id), &self.ctx.hub);
+        let theirs = |doc: &Doc| {
+            serde_json::from_value::<Held>(doc.value.clone()).is_ok_and(|h| {
+                h.place == m.place && h.consumer != hub.identity() && h.hold != Hold::Past
+            })
+        };
         let written = match (at, hub.doc_get(&name).await?) {
             (Some(r), _) => hub.doc_update(&name, held, r).await,
+            (None, Some(doc)) if theirs(&doc) => return Ok(false),
             (None, Some(doc)) => hub.doc_update(&name, held, doc.revision).await,
             (None, None) => hub.doc_create(&name, held).await,
         };
@@ -1007,6 +1041,7 @@ impl<U: Unit> Runner<U> {
         if let Some(stuck) = self
             .stuck
             .take_if(|s| s.message.env.id == id && s.message.place == held.place)
+            .filter(|_| held.consumer == hub.identity())
         {
             self.handle(stuck.delivery, stuck.message).await?;
         }
@@ -1024,8 +1059,13 @@ impl<U: Unit> Runner<U> {
         }
         match now.hold {
             Hold::Termed => Ok(done),
-            // Terminated, and its settler stopped before it termed it.
-            Hold::Aside if hub.settled(&self.ctx.unit, &now.place).await? => {
+            // Terminated by the consumer whose delivery it is, which stopped before it
+            // termed it.
+            Hold::Aside
+                if hub
+                    .settled(&now.consumer, &self.ctx.unit, &now.place)
+                    .await? =>
+            {
                 let termed = Held {
                     hold: Hold::Termed,
                     ..now
@@ -1037,8 +1077,10 @@ impl<U: Unit> Runner<U> {
         }
     }
 
-    /// The `skip` that set a message aside is committed: its claim says its record is
-    /// published. `Err` of a reason: an aside that is not the kit's, or that it cannot read.
+    /// The `skip` that set the message `id` aside is committed: its record, done and of
+    /// this aside, is published, as its claim says. `Ok(false)`: its record is to come.
+    /// `Err` of a reason: an aside that no done skip of the kit's set down, or one whose
+    /// documents it cannot read.
     async fn committed(
         &self,
         id: &str,
@@ -1048,20 +1090,38 @@ impl<U: Unit> Runner<U> {
         let Some(skip) = aside.skip.as_deref().filter(|s| is_id(s)) else {
             return Ok(Err(not_kit()));
         };
-        match self.read::<Claim>(&self.claim_name(skip)).await {
-            Ok(Some(claim)) if claim.way.as_deref() == Some(SKIP) => Ok(Ok(claim.published)),
-            Ok(_) => Ok(Err(not_kit())),
-            Err(HubError::Invalid(why)) => Ok(Err(format!("cannot read {why}"))),
-            Err(e) => Err(e),
-        }
+        let unread = |e: HubError| match e {
+            HubError::Invalid(why) => Ok(Err(format!("cannot read {why}"))),
+            e => Err(e),
+        };
+        let claim = match self.read::<Claim>(&self.claim_name(skip)).await {
+            Ok(c) => c,
+            Err(e) => return unread(e),
+        };
+        let record = match self.read::<Record>(&self.record_name(skip)).await {
+            Ok(r) => r,
+            Err(e) => return unread(e),
+        };
+        let of_this = |r: &Record| {
+            r.way == SKIP
+                && r.outcome == Outcome::Done
+                && r.item.id.as_deref() == Some(id)
+                && r.changed.aside.as_deref() == Some(id)
+        };
+        Ok(match (claim, record) {
+            (Some(c), _) if c.way.as_deref() != Some(SKIP) => Err(not_kit()),
+            (Some(c), None) if !c.published => Ok(false),
+            (Some(c), Some(r)) if of_this(&r) => Ok(c.published),
+            _ => Err(not_kit()),
+        })
     }
 
     /// `unskip`: give the unit a message set aside, once its `skip` is committed. The
     /// request takes the aside by revision before the unit has it, under a lease of the
-    /// hub's clock that the attempt renews while the unit has the message: another
-    /// attempt of it waits out the lease and then takes it over, and the one whose lease
-    /// was taken over, or that cannot renew it, stops the unit's work and writes nothing
-    /// more. A unit stopped mid-work is given it again by the attempt that takes over: it
+    /// hub's clock, in whole seconds, that the attempt renews while the unit has the
+    /// message. The attempt whose lease is taken over, or ends unrenewed, stops the unit's
+    /// work and writes nothing more; another attempt takes the aside over a retry after
+    /// the lease ends, so that the two never run together. A unit stopped mid-work is given it again by the attempt that takes over: it
     /// keeps a message idempotent by its id. How it ended is written to the aside before
     /// its record: given; or refused, which the record lets go. Asked again, it answers by
     /// what the aside says of it; one whose record is written answers that.
@@ -1095,8 +1155,9 @@ impl<U: Unit> Runner<U> {
             Some(t) if t.request == request => match &t.refused {
                 _ if t.given => return Ok(Some(done)),
                 Some(why) => return refused(why.clone()),
-                // Another attempt of this request runs it: asked again after its lease.
-                None if t.until > now => return Ok(None),
+                // Another attempt of this request runs it: asked again once its lease is
+                // over by a retry, as that attempt stops its unit's work at the lease's end.
+                None if t.until + self.retry > now => return Ok(None),
                 None => t.clone(),
             },
             Some(t) if t.given => return refused(format!("{id} is not set aside")),
@@ -1125,7 +1186,7 @@ impl<U: Unit> Runner<U> {
         };
         taken.attempt = new_id();
         let lease = self.retry * 2;
-        taken.until = now + lease;
+        taken.until = whole_second_up(now + lease);
         aside.unskip = Some(taken.clone());
         let Some(revision) = self.put_at(&name, &aside, doc.revision).await? else {
             return Ok(None);
@@ -1134,25 +1195,27 @@ impl<U: Unit> Runner<U> {
         let keep = async {
             let (clock, mut at, mut kept) = (this.ctx.hub.clock(), revision, aside.clone());
             loop {
-                clock
-                    .until(kept.unskip.as_ref().expect("taken").until - this.retry)
-                    .await;
-                let until = clock.now() + lease;
-                if let Some(t) = kept.unskip.as_mut() {
-                    t.until = until;
-                }
-                match this.put_at(&name, &kept, at).await {
-                    Ok(Some(r)) => at = r,
-                    // Taken over: the unit's work stops here.
-                    Ok(None) => return Ok(()),
-                    Err(e) => return Err(e),
+                let until = kept.unskip.as_ref().expect("taken").until;
+                clock.until(until - this.retry).await;
+                let next = whole_second_up(clock.now() + lease);
+                kept.unskip.as_mut().expect("taken").until = next;
+                tokio::select! {
+                    renewed = this.put_at(&name, &kept, at) => match renewed {
+                        Ok(Some(r)) => at = r,
+                        // Taken over: the unit's work stops here.
+                        Ok(None) => return Ok(()),
+                        Err(e) => return Err(e),
+                    },
+                    // Not renewed by the end of its lease: the unit's work stops, a retry
+                    // before another attempt may take the aside over.
+                    () = clock.until(until) => return Ok(()),
                 }
             }
         };
         let handled = tokio::select! {
             handled = this.unit.handle(&this.ctx, &message) => handled,
             kept = keep => {
-                tracing::warn!(unit = %this.ctx.unit, %id, "unskip: its lease is taken over");
+                tracing::warn!(unit = %this.ctx.unit, %id, "unskip: its lease is over");
                 return kept.map(|()| None);
             }
         };
@@ -1193,6 +1256,16 @@ impl<U: Unit> Runner<U> {
         let (place, mid) = (message.place, message.env.id);
         self.note(|s| s.handled.push((place, mid, handled)));
         Ok(Some(done))
+    }
+}
+
+/// `t`, or the next whole second after it: a lease as the aside writes it, so that the
+/// holder and a reader of the document go by one time.
+fn whole_second_up(t: crate::Time) -> crate::Time {
+    use chrono::{SubsecRound, TimeDelta};
+    match t.trunc_subsecs(0) {
+        whole if whole == t => t,
+        whole => whole + TimeDelta::seconds(1),
     }
 }
 

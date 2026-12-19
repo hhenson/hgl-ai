@@ -124,7 +124,8 @@ struct State {
 }
 
 /// A point where the hub holds one call until a test opens it: `get:<doc>`, after the
-/// read and before it returns; `term:<stream>/<seq>`, before the delivery is settled.
+/// read and before it returns; `put:<doc>`, an update before it is written;
+/// `term:<stream>/<seq>`, before the delivery is settled.
 #[derive(Clone, Default)]
 pub struct Gate(Arc<(watch::Sender<bool>, tokio::sync::Notify)>);
 
@@ -893,11 +894,9 @@ impl Hub for MemoryClient {
         ))
     }
 
-    async fn settled(&self, durable: &str, place: &Place) -> Result<bool> {
+    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         let state = self.hub.lock();
-        let consumer = state
-            .consumers
-            .get(&format!("{}\0{durable}", self.identity));
+        let consumer = state.consumers.get(&format!("{identity}\0{durable}"));
         let order = state
             .messages
             .iter()
@@ -944,6 +943,7 @@ impl Hub for MemoryClient {
     }
 
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
+        self.hub.pass(&format!("put:{name}")).await;
         self.write(name, value, Some(revision))
     }
 

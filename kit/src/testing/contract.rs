@@ -185,17 +185,19 @@ where
         }
         ask_examples(&mut player, &mut running, &answering, id, &mut r).await;
     }
-    // Stopped first, so that all it does is in what is checked; ended, where it may
-    // wait on an answer that the player could not give.
-    if !answering.findings().is_empty() {
-        running.abort().await;
-    } else if let Err(e) = running.stop().await {
-        r.findings.push(format!("{name} stopped with {e}"));
-    }
-    r.findings.extend(answering.findings());
+    end(running, &answering, &name, &mut r).await;
     drop(answering);
     r.findings.extend(player.check_published(&unit));
     r
+}
+
+/// Stop the service first, so that all it does is in what is checked; or end it, where
+/// it waits on an answer that the player could not give, before or as it stops.
+async fn end(running: Running, answering: &Answering, name: &str, r: &mut Report) {
+    if let Some(Err(e)) = running.stop_unless(answering.failed()).await {
+        r.findings.push(format!("{name} stopped with {e}"));
+    }
+    r.findings.extend(answering.findings());
 }
 
 /// Wait on the service until `done`; `None` where the player could not answer what the
@@ -547,5 +549,64 @@ mod tests {
         ask.abort();
         let findings = answering.findings();
         assert!(findings[0].contains("req.keeper.count"), "{findings:?}");
+    }
+
+    /// Reads the keeper's shelf, then asks the keeper to count: a dependency of the work
+    /// that it does for each message.
+    struct Follow;
+
+    #[async_trait::async_trait]
+    impl Unit for Follow {
+        async fn handle(&self, ctx: &crate::Ctx, _: &crate::Message) -> crate::Handled {
+            drop(ctx.hub.doc_get("doc.keeper.shelf.1").await);
+            let until = ctx.hub.clock().now() + chrono::Duration::days(1);
+            let count = crate::Draft::new("req.keeper.count", json!({ "n": 1 }));
+            drop(ctx.hub.request(count, until).await);
+            crate::Handled::Done
+        }
+    }
+
+    /// An answer that the player cannot give, asked by work that runs as the service is
+    /// stopped, ends the service rather than the stop waiting for that work.
+    #[tokio::test]
+    async fn a_failed_answer_ends_a_service_as_it_stops() {
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
+        let player = Player::new(&[PathBuf::from(fixtures)]).unwrap();
+        let unit = UnitToml {
+            name: "asker".into(),
+            job: String::new(),
+            platforms: Vec::new(),
+            provides: Vec::new(),
+            consumes: vec!["req.keeper.count.v1".into()],
+            commands: Vec::new(),
+        };
+        player.hub.cut("reply.keeper.count", 0);
+        let answering = player.answer_requests(&unit).await;
+        let gate = player.hub.gate("get:doc.keeper.shelf.1");
+        let running = Service::new("asker", "v1", player.connect("asker"))
+            .boot(std::time::UNIX_EPOCH.into(), None)
+            .started(std::time::UNIX_EPOCH.into())
+            .consume(&["evt.feed.>"])
+            .start(Follow)
+            .await
+            .unwrap();
+        let said = crate::Draft::new("evt.feed.say", json!({ "text": "x" }));
+        player.connect("feed").publish(said).await.unwrap();
+        // The unit has the message, and the stop begins before it asks.
+        gate.reached().await;
+        let mut r = Report::default();
+        {
+            let ending = end(running, &answering, "asker", &mut r);
+            tokio::pin!(ending);
+            assert!(futures::poll!(&mut ending).is_pending());
+            assert!(answering.findings().is_empty());
+            gate.open();
+            ending.await;
+        }
+        assert!(
+            r.findings.iter().any(|f| f.contains("req.keeper.count")),
+            "{:?}",
+            r.findings
+        );
     }
 }
