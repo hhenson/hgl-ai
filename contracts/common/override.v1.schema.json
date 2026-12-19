@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.v1: the body of `req.<unit>.override`, a way out (design/v3/3-contracts.md, \"The way out\"). Only the operator's identity sends it. Asked again under the same envelope id, the unit answers what was done. `override.<unit>.v1` lists the unit's ways and what each names.",
+  "type": "object",
+  "required": [
+    "way",
+    "item",
+    "reason"
+  ],
+  "properties": {
+    "way": {
+      "description": "One of the ways that the unit's card lists, such as `skip`, `unskip` or `merge`.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "item": {
+      "description": "The one item, named exactly and as the operator read it. `override.<unit>.v1` says what each way names.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "An item named by its id or its key: a task, a build, a run, a message, a tree, a thread, an account.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "repo": {
+          "description": "A way that acts on a change: the repository.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+        },
+        "pr": {
+          "description": "A way that acts on a change: the pull request.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "head": {
+          "description": "A way that acts on a change: the head that the operator read.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "at": {
+          "description": "A record that can change under its name: its revision as the operator read it (`--at REVISION`), or `none` where it has no record yet.",
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "const": "none"
+            }
+          ]
+        }
+      }
+    },
+    "reason": {
+      "description": "The operator's reason.",
+      "type": "string",
+      "minLength": 1
+    },
+    "thread": {
+      "description": "The thread of the owner's direction, where there is one.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "value": {
+      "description": "What a way that writes or moves takes, as `override.<unit>.v1` says: a rewrite's new value, a move's seat."
+    }
+  }
+}

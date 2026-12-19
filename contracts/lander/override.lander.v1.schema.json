@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.lander: the body of req.lander.override for the ways on the lander's card. v2 has only the owner's own register, request and withdraw (crates/gh/src/land/owner.rs Target, Action). The lander obeys it only from a sender the landing settings name. skip and unskip are every service's, in common's override.v1.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "way": {
+          "const": "merge",
+          "description": "merge PR HEAD (override a constraint)."
+        },
+        "item": {
+          "type": "object",
+          "description": "v2's owner Target, less main, tree, task, author and family: the lander reads those itself.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "pr": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "An issue or pull request number."
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "Checked against the pull request."
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "head"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The operator's reason (common's override.v1)."
+        },
+        "thread": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The thread of the owner's direction, where there is one (common's override.v1)."
+        }
+      },
+      "required": [
+        "way",
+        "item",
+        "reason"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "way": {
+          "const": "drop",
+          "description": "drop PR HEAD (rewrite a record): one ask leaves the queue; v2's withdraw. The ask is named as `land pending` lists it: the pull request, its head, the revision of its entry and the request that made it. The lander drops it only where all four still match."
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "pr": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "An issue or pull request number."
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The head the ask was made for, as `land pending` listed it."
+            },
+            "at": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "--at REVISION: the entry's revision."
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "The ask's request, as `land pending` lists it (common's override.v1 item.id). v2's withdrawal matches the ask's own note seq, not only its PR and head (crates/gh/src/land/queue.rs apply). A revision counts only within one entry: an ask that left the queue and is asked again for the same head, as a retry, is a new entry under its new request, and its revision can be 1 again. So a drop read before the retry names the old request and is refused."
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "head",
+            "at",
+            "id"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The operator's reason (common's override.v1)."
+        },
+        "thread": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The thread of the owner's direction, where there is one (common's override.v1)."
+        }
+      },
+      "required": [
+        "way",
+        "item",
+        "reason"
+      ]
+    }
+  ]
+}

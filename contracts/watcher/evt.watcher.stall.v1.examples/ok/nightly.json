@@ -1,0 +1,24 @@
+{
+  "env": {
+    "id": "stall-nightly-hgl-compiler-1766016000",
+    "kind": "evt.watcher.stall",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "nightly",
+    "repo": "hgl-compiler",
+    "due": 1766016000,
+    "platform": "macos",
+    "head": null,
+    "build_id": null,
+    "problem": "missing-start",
+    "refusal": null,
+    "since": "20261218T020000Z",
+    "limit": {
+      "name": "nightly",
+      "seconds": 86400
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "schedules": {
+    "watch": {
+      "name": "watch",
+      "by": "seat-ctl",
+      "at": "20261206T120000Z",
+      "spec": {
+        "schedule": {
+          "every": {
+            "period": 9,
+            "offset": 0
+          }
+        },
+        "not_after": 300,
+        "grace": 300
+      }
+    }
+  }
+}

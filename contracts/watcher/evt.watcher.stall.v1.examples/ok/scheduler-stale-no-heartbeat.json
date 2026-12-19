@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "stall-scheduler-none-1",
+    "kind": "evt.watcher.stall",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "scheduler_stale",
+    "instance": null,
+    "lease": null,
+    "last_heartbeat": null,
+    "since": "20261218T165800Z",
+    "limit": {
+      "name": "scheduler_stale",
+      "seconds": 120
+    }
+  }
+}

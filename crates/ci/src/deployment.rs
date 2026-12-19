@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 
 use crate::{
-    common::{key_union, optional, positive, tracked},
+    common::{V3_DIRS, key_union, optional, positive, tracked},
     rust_source::mask_rust_tests,
 };
 
@@ -579,6 +579,9 @@ fn findings(path: &str, text: &str, generated: bool) -> Vec<Finding> {
 }
 
 fn selected(path: &str) -> bool {
+    if V3_DIRS.iter().any(|dir| path.starts_with(dir)) {
+        return false;
+    }
     if matches!(
         path,
         BASELINE

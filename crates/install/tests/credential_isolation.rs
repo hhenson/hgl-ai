@@ -21,6 +21,52 @@ fn hub_deploy_checks_a_private_copy_and_restores_the_whole_set() {
     assert!(status.success(), "hub deploy rehearsal failed: {status}");
 }
 
+/// hgl-ai#2371: plan changes nothing, a failed step stops the run and names
+/// itself, apply installs every step, and a second apply changes nothing.
+#[test]
+fn hub_bootstrap_plans_applies_once_and_names_a_failed_step() {
+    let root = tempfile::tempdir().unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packaging/hub-deploy/rehearse-bootstrap.sh");
+    let output = Command::new("podman")
+        .current_dir(root.path())
+        .args(["unshare", "sh"])
+        .arg(script)
+        .output()
+        .expect("Linux bootstrap rehearsal needs rootless Podman");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("PASSED hub bootstrap rehearsal"),
+        "hub bootstrap rehearsal failed: {}\n{text}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // The landing configuration the bootstrap leaves: valid, hgl-ai listed and
+    // gated with every runner off, and the lander's Forge credential in place.
+    let landing = root.path().join("etc/hgl-ai/landing.toml");
+    let cfg = hgl_ai_config::Config::load(&landing).expect("the bootstrap's landing.toml loads");
+    cfg.validate()
+        .expect("the bootstrap's landing.toml is valid");
+    assert!(cfg.github.repos.iter().any(|r| r == "hgl-ai"));
+    let gate = &cfg.github.gate["hgl-ai"];
+    assert!(!gate.lander_serves && !gate.train && !gate.coordinator_lands);
+    // The lander serves only Forgejo: hgl-ai resolves to the Forgejo profile, not
+    // the legacy GitHub route its preflight refuses, and the install targets it.
+    let repo = cfg.resolve_forge_repo("hgl-ai").expect("hgl-ai resolves");
+    assert_eq!(repo.provider, hgl_ai_config::ForgeProvider::Forgejo);
+    assert!(!repo.legacy_github && repo.profile_id == "work");
+    let forge = cfg
+        .resolve_forge_install()
+        .expect("forge_install resolves")
+        .expect("forge_install is present");
+    assert_eq!(forge.profile.as_deref(), Some("work"));
+    assert_eq!(forge.repos, ["hgl-ai"]);
+    let credential = forge.credential.expect("the lander's Forge credential");
+    assert_eq!(credential.role, hgl_ai_config::ForgeRole::Lander);
+    assert!(credential.file.ends_with("/.config/forge.token"));
+    assert!(forge.backup.is_some() && forge.attestation_key.is_some());
+}
+
 #[test]
 fn worker_cannot_read_privileged_credentials() {
     let root = tempfile::tempdir().unwrap();

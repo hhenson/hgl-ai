@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "q1",
+    "kind": "req.asker.ping",
+    "v": 0,
+    "time": "20261218T000000Z",
+    "sender": "operator"
+  },
+  "body": {
+    "n": 1
+  }
+}

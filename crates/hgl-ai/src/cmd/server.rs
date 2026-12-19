@@ -98,6 +98,10 @@ enum UserCmd {
         handoff: Option<String>,
         #[arg(long)]
         dry_run: bool,
+        /// Print `registry SHA256` last: the registry file the hub was confirmed to
+        /// serve, read under the registry lock (packaging/hub-deploy/bootstrap.sh).
+        #[arg(long, hide = true, conflicts_with = "dry_run")]
+        print_registry_digest: bool,
     },
 }
 
@@ -203,6 +207,10 @@ struct InstallArgs {
     /// The `nats-server` the system install chose for the hub unit.
     #[arg(long, hide = true, value_name = "FILE")]
     nats_server: Option<std::path::PathBuf>,
+    /// Print the lander's system unit for the install profile and change nothing
+    /// (the hub bootstrap installs it; packaging/hub-deploy/bootstrap.sh).
+    #[arg(long, hide = true, conflicts_with_all = ["same_user", "print_root_steps", "dry_run"])]
+    print_lander_unit: bool,
 }
 
 impl InstallArgs {
@@ -270,6 +278,15 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let dry = DryRun::new(&real);
     let pick = |d: bool| -> &dyn System { if d { &dry } else { &real } };
     match args.cmd {
+        Sub::Install(a) if a.print_lander_unit => {
+            let user = &real.env().install.lander_user;
+            if real.env().os != install::Os::Linux || user.is_empty() {
+                anyhow::bail!(
+                    "the lander unit is a Linux system unit for the install profile's lander_user"
+                );
+            }
+            print!("{}", install::system::lander_unit(user));
+        }
         Sub::Install(mut a) if !a.same_user => {
             let os = real.env().os;
             if let Some(path) = &mut a.artifact_lock {
@@ -461,10 +478,20 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     }
                 }
             }
-            UserCmd::Apply { handoff, dry_run } => {
-                server::user_apply(pick(dry_run), &BusHub, handoff.as_deref())
+            UserCmd::Apply {
+                handoff,
+                dry_run,
+                print_registry_digest,
+            } => {
+                let served = server::user_apply(pick(dry_run), &BusHub, handoff.as_deref())
                     .await
                     .map_err(lift)?;
+                if print_registry_digest {
+                    let digest = served.ok_or_else(|| {
+                        anyhow::anyhow!("the hub serves no hub-user registry: nothing applied")
+                    })?;
+                    println!("registry {digest}");
+                }
             }
             UserCmd::Remove { name, dry_run } => {
                 if !server::user_remove(pick(dry_run), &name).map_err(lift)? {

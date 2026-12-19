@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000062",
+    "kind": "req.tester.run",
+    "v": 1,
+    "time": "20261218T164107Z",
+    "sender": "operator",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.operator.62"
+  },
+  "body": {
+    "id": "20261218-230000-0d0e0f",
+    "repo": "hgl-ai",
+    "kind": "custom",
+    "build": "20261127-083000-3fa9c1",
+    "steps": ["test-schedule"],
+    "worktree_trigger": "nightly"
+  }
+}

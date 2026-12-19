@@ -1,0 +1,447 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.state.task.<repo>.<n>: one task. v2 keeps every task in one text table, state key tasks (crates/gh/src/tasks.rs NotesIndex, render); this is one row of it, with its trees, folded from events. Added: its row of the claimable queue, its priority, its open work and its closing (queue, priority, pending, slot, landed, closed_at), which v2 keeps in the backlog and caps keys (#2391). Two streams give places (contracts/common/hub.toml): every `seq` here is a note's place in NOTE (note.>), as v2's are seqs of its notes stream; `folded.place` and `landed.place` are places in EVT (evt.>). State folds events and does not read NOTE (page 3, state: Reads every event): it takes a note from the event that names it, the evt.coordinator.decision that issued it (its `note`) or the evt.bridge.turn that admitted it (its `notes`), in either order, and keys it by its NOTE place, so a note named by both is folded once; `pending` says how the two combine. Only notes are folded as notes: v2's ready, blocked, receipt and done go out as events in v3 (evt.roles.<kind>, cmd.roles.note-send #2416), and approval goes to the lander as req.lander.land, so none has a NOTE place and none changes `last`, `seats` or a tree's `last`, which keep the last note through Ready and approval. The builder's summary is its `build` note (note.build; v2's `receipt` from builder-<label>).",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "An issue or pull request number."
+    },
+    "last": {
+      "type": "object",
+      "description": "v2's by_task: the task's last note, whichever seats it is between (NotesIndex::add).",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The note's place: its number in NOTE (note.>), never in EVT."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "assign",
+            "ready",
+            "blocked",
+            "question",
+            "answer",
+            "review",
+            "receipt",
+            "sendback",
+            "approved",
+            "landed",
+            "closed",
+            "done",
+            "note",
+            "build",
+            "tick",
+            "unknown",
+            "signoff",
+            "pin",
+            "debug",
+            "write-tests",
+            "moved",
+            "report",
+            "said",
+            "test"
+          ],
+          "description": "v2's note Kind, and added (F25; the coordinator card's Owns; #2386's note.* contracts) the v3 note kinds v2 lacks: signoff, pin, debug, write-tests, moved, report, said, test."
+        },
+        "sender": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "recipient": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        }
+      },
+      "required": [
+        "seq",
+        "kind",
+        "sender",
+        "recipient",
+        "at"
+      ]
+    },
+    "seats": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "description": "v2's LastNote (crates/gh/src/tasks.rs).",
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The note's place: its number in NOTE (note.>), never in EVT."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "assign",
+              "ready",
+              "blocked",
+              "question",
+              "answer",
+              "review",
+              "receipt",
+              "sendback",
+              "approved",
+              "landed",
+              "closed",
+              "done",
+              "note",
+              "build",
+              "tick",
+              "unknown",
+              "signoff",
+              "pin",
+              "debug",
+              "write-tests",
+              "moved",
+              "report",
+              "said",
+              "test"
+            ],
+            "description": "v2's note Kind, and added (F25; the coordinator card's Owns; #2386's note.* contracts) the v3 note kinds v2 lacks: signoff, pin, debug, write-tests, moved, report, said, test."
+          },
+          "sender": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          },
+          "recipient": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          }
+        },
+        "required": [
+          "seq",
+          "kind",
+          "sender",
+          "recipient",
+          "at"
+        ]
+      },
+      "description": "v2's by_seat: the last note of the task at each seat, by seat. NotesIndex::add files each note under both its sender and its recipient (`all` for a note to every seat), so the newest note is at both, and `last` is that note too."
+    },
+    "trees": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "A tree row of v2's tasks table: `# tree HOST SEAT REPO ISSUE implement|review CREATED` and its last note.",
+        "properties": {
+          "host": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+            "description": "A host label: v2's host rule."
+          },
+          "seat": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          },
+          "review": {
+            "type": "boolean",
+            "description": "v2's implement|review column."
+          },
+          "created_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          },
+          "last": {
+            "type": "object",
+            "description": "v2's LastNote (crates/gh/src/tasks.rs) of the tree's seat, as render takes it (NotesIndex::get_seat): the newer of `seats`' entry for this seat and for `all`. Each such note refreshes it; absent while neither has one (v2's `-`).",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The note's place: its number in NOTE (note.>), never in EVT."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "assign",
+                  "ready",
+                  "blocked",
+                  "question",
+                  "answer",
+                  "review",
+                  "receipt",
+                  "sendback",
+                  "approved",
+                  "landed",
+                  "closed",
+                  "done",
+                  "note",
+                  "build",
+                  "tick",
+                  "unknown",
+                  "signoff",
+                  "pin",
+                  "debug",
+                  "write-tests",
+                  "moved",
+                  "report",
+                  "said",
+                  "test"
+                ],
+                "description": "v2's note Kind, and added (F25; the coordinator card's Owns; #2386's note.* contracts) the v3 note kinds v2 lacks: signoff, pin, debug, write-tests, moved, report, said, test."
+              },
+              "sender": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                "description": "A seat name: v2's seat rule."
+              },
+              "recipient": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                "description": "A seat name: v2's seat rule."
+              },
+              "at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+              }
+            },
+            "required": [
+              "seq",
+              "kind",
+              "sender",
+              "recipient",
+              "at"
+            ]
+          },
+          "handoff": {
+            "type": "object",
+            "description": "Added (#2399: v2's fleet_priority.rs join, which times an idle priority seat's assignment, moves to these documents): the assignment that this tree works, v2's TreeRecord handoff_seq, or seq where it has none (join: handoff_seq.max(seq)), with that note's time, which v2's gather reads from the notes stream by its seq. From the evt.bridge.turn of a turn in this tree: the newest assign or sendback in its trigger, or the note whose turn made the tree. A later note of another kind, a review or an end does not change it; a newer assign or sendback that a turn in this tree runs (a handoff) replaces it, and a handoff to another seat is that seat's tree's. The watcher's assignment time is the later of `at` and created_at (join's assigned_at), and the assignment is `note #seq`; absent, the tree's created_at (join's `tree CREATED`).",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The note's place: its number in NOTE (note.>), never in EVT."
+              },
+              "at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "The note's time, v2's Note.created_at, as the turn's trigger has it."
+              }
+            },
+            "required": [
+              "seq",
+              "at"
+            ]
+          }
+        },
+        "required": [
+          "host",
+          "seat",
+          "review",
+          "created_at"
+        ]
+      },
+      "description": "v2's tree rows for the task."
+    },
+    "queue": {
+      "type": "object",
+      "description": "Added (#2391: the backlog fold, the queue of tasks that can be claimed, moves to state; workflow 1: an issue labelled ready reaches the coordinator through this document): v2's QueueRow (crates/forge/src/forge/backlog.rs) of this task. Present while the task can be claimed: open, with the repository's priority or ready label and none of claimed, blocked, needs-owner or PR-ready (v2's Backlog, crates/gh/src/backlog.rs); absent otherwise. A note does not change it. The coordinator orders the queue as v2 does (backlog.rs order, then prioritise at :220, #2391): priority first; within each class, the repositories of doc.rules queue_priority first, in list order, and the others after them; then created_at oldest first; ties in the configured repository order, then by number. So with queue_priority [hgl-ai], a ready hgl-ai issue opened on the 15th comes before a ready hgl-compiler issue opened on the 10th. Left out: repo and number (the document's), title (no event that state folds carries it).",
+      "properties": {
+        "priority": {
+          "type": "boolean",
+          "description": "v2's QueueRow.priority: the repository's priority label is present; false, its ready label. While the row is present it equals `priority`."
+        },
+        "created_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "v2's QueueRow.created: when the issue was opened, from the created_at of the evt.forge.issue issue-labelled folded, the forge's own time as that event has it (v2 writes it compact)."
+        }
+      },
+      "required": [
+        "priority",
+        "created_at"
+      ]
+    },
+    "priority": {
+      "type": "boolean",
+      "description": "Added (#2399: v2's fleet_priority.rs join, which finds an idle seat that holds an owner-priority task, moves to this document): the open issue carries its repository's priority label (v2 WorkLabel::Priority), as the names of the last evt.forge.issue issue-labelled folded have it; absent, false. It does not follow claimability, as `queue` does: a claim, a block, an assignment, a note or a handoff leaves it, and only the next issue-labelled changes it. join counts it only while the task is open (no closed_at). v2's other source, a task sequence's priority (crates/gh/src/sequence.rs recorded_priority), has no event in v3: not folded."
+    },
+    "pending": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "v2's Assignment (crates/proto/src/capacity.rs). Left out: task (the document's), stream (v2's notes generation: the hub has one stream).",
+        "properties": {
+          "seat": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          },
+          "seq": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The place in NOTE of the assign or sendback note: v2's Assignment.seq, the seq of that note in its notes stream, which cap.rs fold keys the row by. The decision that issued the note names it as `note.seq`, and the evt.bridge.turn that admitted it names the same place in its `notes`: one row, whichever is folded first."
+          },
+          "class": {
+            "type": "string",
+            "enum": [
+              "simple",
+              "standard",
+              "complex"
+            ],
+            "description": "v2's TaskClass (crates/proto/src/kinds.rs), as the note set it: the decision's note.class (v2's fold reads note.class). Absent on a row that a turn created until that decision is folded."
+          },
+          "branch": {
+            "type": "string",
+            "description": "v2's branch: the head branch the note names, the decision's note.branch (v2's fold reads note.branch). Absent on a row that a turn created until that decision is folded."
+          },
+          "in_flight": {
+            "type": "boolean",
+            "description": "v2's in_flight: a note not yet admitted at its seat; absent, false. True only on a row that the decision created, until an evt.bridge.turn of that seat names the note. A row that a turn created is admitted (v2's Work::read row for an admitted turn, in_flight false), and its late decision leaves it so."
+          }
+        },
+        "required": [
+          "seat",
+          "seq"
+        ]
+      },
+      "description": "Added (#2391: the open work of each repository is folded here): v2's Snapshot.pending (crates/proto/src/capacity.rs) rows of this task, each assign or sendback to a seat that no end or closed note has ended yet (fold, crates/gh/src/routing/cap.rs): the seats that hold the task now. It does not decide the cap: `slot` does. A later note of another kind does not change it. Two events name such a note, keyed by its NOTE place, and either can be folded first: the applied evt.coordinator.decision that issued it (`note`, with the seat in `to`) and the evt.bridge.turn of that seat that admitted it (`notes`). The first creates the row and the second completes it. From the decision: in flight, with class and branch (v2's fold). From the turn: admitted, with no class or branch (v2's Work::read), which the decision then fills in. A row that ends before the second is folded leaves its place in `ended_early`, and the second then creates no row and takes no slot. While the task is closed (closed_at), no decision or turn creates a row or takes a slot, whether or not its place is in `ended_early`: v2's Closed retires the task's rows (cap.rs fold)."
+    },
+    "closed_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+      "description": "Added (#2391: the backlog's open and closed issues move to state): the closed_at of the evt.forge.issue issue-closed folded, the forge's own time as that event has it. Absent while the task is open. A note does not change it."
+    },
+    "ended_early": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "The note's place: its number in NOTE (note.>), never in EVT."
+      },
+      "description": "Added (the two events of an assign or sendback can be folded in either order, `pending`): the NOTE places of rows that ended (an end or a closed note, as `pending` has it) before the second of the two events naming the note was folded. That second event, a late decision or a late turn, finds its place here, removes it, and creates no row and takes no slot: a late decision does not put admitted work back in flight or reopen ended work. Every such note gets its decision, also after a restart between the coordinator's two writes (evt.coordinator.decision `note`). The task's closing (closed_at) does not empty it: closing retires every row still in `pending`, each place going here as any ended row's does, and a place stays until its late event removes it, so admission, end, close and then a late decision still find the place. Absent, empty."
+    },
+    "waits": {
+      "type": "object",
+      "description": "Added (the card: each waiting item says what it waits for).",
+      "properties": {
+        "on": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "description": "What the item waits for: a seat, a review, a build, a gate, a landing, the owner, a change."
+        },
+        "detail": {
+          "type": "string",
+          "minLength": 1
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        }
+      },
+      "required": [
+        "on",
+        "since"
+      ]
+    },
+    "folded": {
+      "type": "object",
+      "description": "Added (the card: a document names the last event folded).",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The place in EVT (evt.>) of the last event folded, a number that only rises there; never a note's NOTE place."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        }
+      },
+      "required": [
+        "place",
+        "id"
+      ]
+    },
+    "slot": {
+      "type": "object",
+      "description": "Added (the coordinator card, feature 5: a repository's cap counts its open work, open pull requests up to the merge; issue #2268: a work slot stays held until landing): present while the task holds a slot of its repository's cap, from its first assign or sendback until the first of: its evt.lander.landed folded (`landed`), a closed note for the task, or its closing (closed_at); absent otherwise. Landing releases it without waiting for the coordinator's close (workflow 5 publishes landed before that step). It is taken by whichever of the two events of that note (`pending`) is folded first; the second does not take it again, also where the slot ended in between, and no decision or turn folded after `landed` or closed_at takes it. A Ready, a review, a gate and a landing wait keep it, and so does an end at a seat. `trees` do not count: a tree left on a host after the task lands holds no slot. v2 counts the live trees with the pending rows (cap.rs Work::read); v3 counts the slot alone.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The place in NOTE of the assign or sendback note that took the slot, as `pending` has it."
+        }
+      },
+      "required": [
+        "seq"
+      ]
+    },
+    "landed": {
+      "type": "object",
+      "description": "Added (workflow 5: the units that read evt.lander.landed do what follows a merge; issue #2268: a slot is held until landing): the evt.lander.landed of this task that state folded, its about naming the task. A landed fact that its reader refuses (a merged head of 40 zeros, F28) is not folded. Absent before the task lands. A note does not change it.",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The place in EVT of the evt.lander.landed message."
+        }
+      },
+      "required": [
+        "place"
+      ]
+    }
+  },
+  "required": [
+    "repo",
+    "issue",
+    "folded"
+  ],
+  "oneOf": [
+    {
+      "description": "An open task: no closed_at.",
+      "properties": {
+        "closed_at": {
+          "enum": [],
+          "description": "Absent (no value passes an empty enum)."
+        }
+      }
+    },
+    {
+      "description": "A closed task: closing retires its rows and its slot, and no later decision or turn brings either back (`pending`, `ended_early`).",
+      "required": [
+        "closed_at"
+      ],
+      "properties": {
+        "pending": {
+          "enum": [],
+          "description": "Absent: closing retired every row."
+        },
+        "slot": {
+          "enum": [],
+          "description": "Absent: closing ended the slot."
+        }
+      }
+    }
+  ]
+}

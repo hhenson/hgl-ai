@@ -1,0 +1,260 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.usage.account.<id>: v2's UsageRecord (crates/proto/src/usage.rs), key HGL_USAGE/<runtime>.<account>; the id is that key.",
+  "properties": {
+    "runtime": {
+      "type": "string",
+      "enum": [
+        "claude",
+        "codex",
+        "agy",
+        "kimi"
+      ],
+      "description": "v2's Runtime."
+    },
+    "profile": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "A profile name: v2 requires it to parse as a family (crates/config/src/lib.rs, Config::validate)."
+    },
+    "account": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{12}$",
+      "description": "v2's 12-hex fingerprint of the runtime's account id."
+    },
+    "label": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_., -]{0,31}$",
+      "description": "v2's UsageLabel.label (key HGL_USAGE/label.<account>), checked by check_label. UsageLabel.set_at is left out: v2 writes it and nothing reads it."
+    },
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "The host: v2's host label check (crates/config/src/lib.rs, Config::validate)."
+    },
+    "plan": {
+      "type": "string",
+      "minLength": 1
+    },
+    "observed_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+    },
+    "collected_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+    },
+    "source_age_s": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "buckets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "v2's UsageBucket.",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "minLength": 1
+          },
+          "window": {
+            "type": "string",
+            "description": "v2's window name, unchecked: 5h, week or <minutes>m from the vendors that have them, month (crates/usage/src/kimi.rs) and the free names that agy_window makes of a vendor's label (crates/usage/src/parse.rs)."
+          },
+          "used_pct": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100,
+            "description": "Percent used; what is left is 100 less this. v2's parsers clamp it to 0..100 (crates/usage/src/parse.rs pct, kimi.rs)."
+          },
+          "resets_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          }
+        },
+        "required": [
+          "scope",
+          "window",
+          "used_pct"
+        ]
+      }
+    },
+    "exhaustion": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "v2's UsageExhaustion.",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "minLength": 1
+          },
+          "window": {
+            "type": "string",
+            "description": "v2's window name, unchecked: 5h, week or <minutes>m from the vendors that have them, month (crates/usage/src/kimi.rs) and the free names that agy_window makes of a vendor's label (crates/usage/src/parse.rs)."
+          },
+          "observed_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          },
+          "resets_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          }
+        },
+        "required": [
+          "scope",
+          "window",
+          "observed_at",
+          "resets_at"
+        ]
+      },
+      "description": "v2's exhaustion, kept by inherit_exhaustion (crates/proto/src/usage.rs) at each reading: from the document before it, each window at 100% with a reset and each entry, whose reset is after the reading's observed_at, the latest reset per window. v2 dispatch stops the window on it before its bucket (crates/gh/src/sequence/dispatch/usage.rs observation). A held window (operator) has none: a rewrite removes that window's entry, and a reading in the hold adds none for it, since the operator's figure is its source and the reading's figure for it is not kept. Every other window's entry stands. From the hold's until a reading supplies the window again, and v2's rule holds for it."
+    },
+    "limit_reached": {
+      "type": "string",
+      "minLength": 1,
+      "description": "v2's limit_reached: the limit that the reading's source says was reached (codex rate_limit_reached_type), naming no window; v2 dispatch stops the account on it before any window. Each reading sets or clears it. A rewrite sets it aside for its own holds (operator.limit_reached): the document then has none, and a reading's limit of a name set aside is not kept while that set-aside is in force, while one of another name is."
+    },
+    "unparsed": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 240,
+        "description": "v2's MAX_UNPARSED_CHARS: the collector keeps the first 240 (crates/usage/src/parse.rs)."
+      }
+    },
+    "replaced_by": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{12}$",
+      "description": "v2's 12-hex fingerprint of the runtime's account id."
+    },
+    "forecast": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "minLength": 1
+          },
+          "window": {
+            "type": "string",
+            "description": "v2's window name, unchecked: 5h, week or <minutes>m from the vendors that have them, month (crates/usage/src/kimi.rs) and the free names that agy_window makes of a vendor's label (crates/usage/src/parse.rs)."
+          },
+          "spent_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          }
+        },
+        "required": [
+          "scope",
+          "window",
+          "spent_at"
+        ]
+      },
+      "description": "Added (the card): when each window is forecast spent."
+    },
+    "operator": {
+      "type": "object",
+      "description": "Added (the card's rewrite): the windows whose figures are the operator's, each held with its own source. The fold, in place order: a rewrite (override.usage) sets the windows it names, each with that rewrite's request and place, and leaves every other hold as it was; a reading replaces the buckets of the windows not held and leaves each held window's figure; a hold ends at its own until (override.usage: each bucket holds until its resets_at), and from then a reading supplies that window. So after a 5-hour hold ends, a later reading supplies the 5-hour bucket while the weekly bucket keeps the first rewrite's figure, and a second rewrite of the 5-hour window leaves the first rewrite's weekly hold. Precedence for a held window until its until, as v2 dispatch checks (limit_reached, then exhaustion, then the bucket): the operator's figure alone. A rewrite removes the window's exhaustion and sets the document's limit_reached aside for as long as its own holds last (operator.limit_reached); a reading in the hold brings neither back for it, nor its own figure. So a rewrite that corrects a false exhaustion reopens the window, also after another reading. Every other stop stands: another window's exhaustion or bucket, a limit of another name, and a limit set aside by a rewrite whose holds have ended. A rewrite to 100% stops the window by its own figure. Absent when no window is held.",
+      "properties": {
+        "windows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "scope": {
+                "type": "string",
+                "minLength": 1
+              },
+              "window": {
+                "type": "string",
+                "description": "v2's window name, unchecked: 5h, week or <minutes>m from the vendors that have them, month (crates/usage/src/kimi.rs) and the free names that agy_window makes of a vendor's label (crates/usage/src/parse.rs)."
+              },
+              "until": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "The reset time this window's figure holds until: the resets_at the rewrite gave it. A reading of the window before then does not replace it."
+              },
+              "request": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                "description": "A message id: v2's event id rule. The override.usage request that set this window's figure."
+              },
+              "place": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The place of that rewrite's override record (page 3): this window's figure came from it."
+              }
+            },
+            "required": [
+              "scope",
+              "window",
+              "until",
+              "request",
+              "place"
+            ]
+          },
+          "description": "The windows held, by scope and window as buckets name them, each with its own hold and source."
+        },
+        "limit_reached": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "One limit set aside, by the rewrite that set it aside. In force while operator.windows holds a window with this request and place; it ends with the last of them, at its until or when a later rewrite of that window replaces it.",
+            "properties": {
+              "limit": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The limit's name, as limit_reached had it when the rewrite was folded."
+              },
+              "request": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                "description": "A message id: v2's event id rule. The override.usage request that set it aside, as its windows in operator.windows name it."
+              },
+              "place": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The place of that rewrite's override record (page 3), as its windows in operator.windows name it."
+              }
+            },
+            "required": [
+              "limit",
+              "request",
+              "place"
+            ]
+          },
+          "description": "The provider's limits that rewrites set aside, each scoped to its own rewrite. A rewrite folded while the document has a limit_reached adds that limit here with its own request and place, and leaves every earlier entry as it was: two successive rewrites each keep their own. While an entry is in force a reading's limit_reached of its name is not kept; one of another name is, and stops the account. An entry ends with its rewrite's holds, whatever other window is still held: so after a 5-hour rewrite that set `primary` aside, beside a weekly rewrite that set `secondary` aside, a reading after the 5-hour hold ends keeps `primary`, while `secondary` stays aside until the weekly hold ends. Absent or empty where no limit is set aside."
+        }
+      },
+      "required": [
+        "windows"
+      ]
+    },
+    "place": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Added (page 3: a unit that keeps the latest of something keeps the place of the message it came from): the fold's checkpoint, the place of the last reading or rewrite folded into this document. A message at or before it is not folded again, so a reading given again later is told from a newer one by place, not by a sender's time. A held window's source is its own operator.windows place; the other buckets are from the last reading folded."
+    }
+  },
+  "required": [
+    "runtime",
+    "account",
+    "host",
+    "observed_at",
+    "collected_at",
+    "source_age_s",
+    "buckets",
+    "place"
+  ]
+}

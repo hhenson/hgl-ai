@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "dispatch-idle-impl-2-20261218T160000Z-owner",
+    "kind": "evt.watcher.stall",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "dispatch_idle",
+    "seat": "impl-2",
+    "since": "20261218T160000Z",
+    "limit": {
+      "name": "idle_intake_owner",
+      "seconds": 3600
+    }
+  }
+}

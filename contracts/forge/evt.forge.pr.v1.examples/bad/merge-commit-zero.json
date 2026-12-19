@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "merged-5f60718293a4b5c6d7e8f90a",
+    "kind": "evt.forge.pr",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "forge",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2412,
+      "head": "2e1f00112233445566778899aabbccddeeff0011"
+    }
+  },
+  "body": {
+    "kind": "pull-request-merged",
+    "merge": {
+      "merge_commit": "0000000000000000000000000000000000000000",
+      "resulting_main": "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f"
+    }
+  }
+}

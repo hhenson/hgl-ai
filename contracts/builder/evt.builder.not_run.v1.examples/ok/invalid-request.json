@@ -1,0 +1,31 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000010",
+    "kind": "evt.builder.not_run",
+    "v": 1,
+    "time": "20261218T164107Z",
+    "sender": "builder",
+    "about": {"repo": "hgl-ai", "pr": 2420, "head": "081758b904176822cd468d609fe391b124fd07d3"}
+  },
+  "body": {
+    "v": 1,
+    "id": "20261218-172959-0c1d2e",
+    "repo": "hgl-ai",
+    "head": "081758b904176822cd468d609fe391b124fd07d3",
+    "base": "main",
+    "host": "lab1",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "status": "not-run",
+    "reason": "no step \"lint\" in the recipe",
+    "started_at": "20261218T172959Z",
+    "log_dir": "",
+    "steps": [],
+    "purpose": "iterate",
+    "unit": "builder",
+    "requester": "lander",
+    "not_run_cause": "invalid-request",
+    "notify": "seat-a"
+  }
+}

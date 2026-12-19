@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "e1",
+    "kind": "evt.feed.say",
+    "v": 1,
+    "time": "20261218T000000Z",
+    "sender": "feed"
+  },
+  "body": {
+    "text": "hello"
+  }
+}

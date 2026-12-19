@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "file.tester.tests.v1: `units/<unit>/tests.toml`, read as JSON: the unit's release test recipe, run whole on a build's artifacts (tester card). v2's `Recipe`, each step `step.v1`, as a line of `recipe.toml` is. Left out: `inert`, `generated`, `source` and `git`, which name what a checkout and a build read; the tester compiles nothing. Added: `unit`. A reader keeps the rest of v2's `Recipe::validate`, which these words cannot say: at least one step, no step name twice, and each step's own checks (`step.v1`).",
+  "type": "object",
+  "properties": {
+    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"},
+    "unit": {
+      "description": "Added: the unit.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "flakes": {
+      "description": "v2 `FlakePolicy`.",
+      "type": "object",
+      "properties": {
+        "percent": {"type": "integer", "minimum": 0, "maximum": 100},
+        "min_runs": {"type": "integer", "minimum": 1}
+      }
+    },
+    "env": {"type": "object", "additionalProperties": {"type": "string"}},
+    "step": {"type": "array", "items": {"$ref": "../builder/step.v1.schema.json"}}
+  },
+  "required": ["repo", "step"]
+}

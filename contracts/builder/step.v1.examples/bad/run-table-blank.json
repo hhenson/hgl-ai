@@ -1,0 +1,15 @@
+{
+  "name": "soak",
+  "run": {
+    "linux": "tests/soak",
+    "windows": " "
+  },
+  "time": "2d",
+  "arch": [
+    "aarch64"
+  ],
+  "needs": [
+    "git:fixtures",
+    "source:date"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "ov-20261218-050",
+    "kind": "req.forge.override",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "operator",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.operator.ov-20261218-050"
+  },
+  "body": {
+    "way": "read",
+    "item": {
+      "repo": "hgl-ai",
+      "number": 2410
+    },
+    "reason": "a webhook was lost"
+  }
+}

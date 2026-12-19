@@ -1,0 +1,30 @@
+# The builder's rights on the hub, read as file.hub.v1 (contracts/README.md, "Rights
+# follow the names"). It publishes evt.builder.> and writes doc.builder.>.
+unit = "builder"
+identity = "builder"
+
+# The exception: the `build` note to the seat that asked.
+[[access]]
+target = { kind = "subjects", subject = "note.>" }
+access = "w"
+
+# Who may send each req.builder.<name> (page 3, "Who may ask what"). `bridge` is each
+# work host's bridge, for the roles of its seats.
+[[request]]
+name = "req.builder.run"
+senders = ["bridge", "lander", "release", "operator"]
+
+[[request]]
+name = "req.builder.again"
+senders = ["coordinator", "deploy", "bridge", "operator"]
+roles = ["controller"]
+note = "the coordinator by rule; deploy for a build it waits for"
+
+[[request]]
+name = "req.builder.log"
+senders = ["bridge", "operator"]
+
+[[request]]
+name = "req.builder.artifact"
+senders = ["tester", "deploy", "release", "operator"]
+note = "a build's artifacts, fetched by build (the tester, deploy and release cards); page 3 has no row for it"

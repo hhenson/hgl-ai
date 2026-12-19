@@ -1,0 +1,33 @@
+{
+  "operator": "operator",
+  "stream": [
+    {
+      "name": "EVT",
+      "subjects": [
+        "evt.>"
+      ]
+    },
+    {
+      "name": "NOTE",
+      "subjects": [
+        "note.>"
+      ]
+    }
+  ],
+  "request": [
+    {
+      "name": "req.*.health",
+      "senders": [
+        "deploy",
+        "operator"
+      ]
+    },
+    {
+      "name": "req.*.override",
+      "senders": [
+        "operator"
+      ],
+      "note": "The lander also obeys it only from a sender that the root-owned landing settings name."
+    }
+  ]
+}

@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "evt.lander.status: where one land ask stands. v2's land check Report (crates/gh/src/land/check.rs), which v2 prints as the JSON output of `land check` and never publishes (kind gate has no publisher). Added: request and units.",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "An issue or pull request number."
+    },
+    "head": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "The head, or null if unread."
+    },
+    "main": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "ready",
+        "not_ready",
+        "fails"
+      ],
+      "description": "v2's Outcome (exit 0, 3, 1)."
+    },
+    "summary": {
+      "type": "string",
+      "pattern": "^[ -~]{0,512}$",
+      "description": "v2's status_line: printable ASCII, at most 512."
+    },
+    "ready_too": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "An issue or pull request number."
+      },
+      "description": "Other pull requests that are ready too."
+    },
+    "lines": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "v2's Line (crates/gh/src/land/check.rs).",
+        "properties": {
+          "item": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9
+          },
+          "name": {
+            "type": "string",
+            "enum": [
+              "pull request",
+              "receipt",
+              "sign-off",
+              "findings",
+              "gate",
+              "merges",
+              "holds",
+              "land ask",
+              "batch"
+            ],
+            "description": "v2's NAMES, items 1 to 9."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "holds",
+              "missing",
+              "fails"
+            ],
+            "description": "v2's Status."
+          },
+          "record": {
+            "type": "string",
+            "pattern": "^[ -~]{0,512}$",
+            "description": "v2's status_line: printable ASCII, at most 512."
+          }
+        },
+        "required": [
+          "item",
+          "name",
+          "status",
+          "record"
+        ]
+      },
+      "description": "All nine prerequisites."
+    },
+    "units": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "unit": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "description": "A unit's name."
+          },
+          "platforms": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
+              "description": "A platform: an operating system and a processor, as file.unit.v1 names it (5-build-and-change.md: x86_64 Linux and arm64 Linux are two platforms). v2 names an OS only (crates/proto/src/build.rs Platform, verdict_platform); file.lander.landing's verdicts maps those names."
+            },
+            "description": "The platforms of its gate."
+          }
+        },
+        "required": [
+          "unit",
+          "platforms"
+        ]
+      },
+      "description": "Added (the card): each unit the change touches, with its gate's platforms."
+    },
+    "request": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "Added (the ask's correlation; workflow 5 publishes a status for each req.lander.land and each req.lander.override merge): the id of the request whose standing this is."
+    }
+  },
+  "required": [
+    "repo",
+    "pr",
+    "head",
+    "main",
+    "outcome",
+    "summary",
+    "ready_too",
+    "lines",
+    "request"
+  ]
+}

@@ -1,0 +1,5 @@
+# The usage unit's rights on the hub (contracts/README.md, "Rights follow the names"),
+# read as file.hub.v1. It publishes evt.usage.> and writes doc.usage.>.
+# contracts/common/hub.toml names the senders of req.usage.health and .override.
+unit = "usage"
+identity = "usage"

@@ -1,0 +1,69 @@
+{
+  "repo": "hgl_std",
+  "env": {
+    "HGL_HGRAPH_REPO": "hgraph",
+    "HGL_HGRAPH_TAG_FILE": "compiler:HGRAPH_TAG",
+    "HGL_HGRAPH_SCRIPTS_TREE": "9e74478be20b6544d39e3e9b0aa1101da02a8160",
+    "CARGO_TERM_COLOR": "never",
+    "HGL_NATIVE_CACHE": "$HGL_AI_BUILD_DIR/native-cache"
+  },
+  "inert": [".github/**", "AGENTS.md", "LICENSE", "README.md", "spec/**"],
+  "source": [
+    {
+      "name": "date",
+      "url": "https://codeload.github.com/HowardHinnant/date/tar.gz/refs/tags/v3.0.4",
+      "sha256": "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f"
+    }
+  ],
+  "git": [
+    {
+      "name": "compiler",
+      "repo": "hgl-compiler",
+      "rev": "f8bd3281cfa6e2bfc71ce6a030d3091132708e5f",
+      "cargo": true
+    },
+    {"name": "core", "repo": "hgl_core", "rev": "8817cc670aba4a7930d8765315ffa8b512088792"}
+  ],
+  "step": [
+    {
+      "name": "compiler",
+      "run": "set -eu\ngit_local() {\n  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c protocol.allow=never -c protocol.file.allow=always \"$@\"\n}\nPIN=$(git_local --git-dir=\"$HGL_AI_GIT_COMPILER\" rev-parse HEAD)\nif [ \"${HGL_AI_BUILD_COLD:-0}\" = 1 ]; then\n  cache=\"$HGL_AI_BUILD_DIR/compiler-cache\"\nelse\n  cache=\"${XDG_CACHE_HOME:-${HOME:?HOME is not set}/.cache}/hgl-ai/hgl_core\"\nfi\nt=\"$cache/compiler-release-$PIN\"\nmkdir -p \"$cache\"\nexec 9>\"$t.lock\"\nflock -w 1800 9\nif [ ! -f \"$t/.complete\" ]; then\n  rm -rf \"$t\"\n  src=\"$HGL_AI_BUILD_DIR/hgl-compiler-src\"\n  rm -rf \"$src\"\n  printf 'Cloning pinned compiler %s from the builder mirror\\n' \"$PIN\"\n  git_local clone --quiet --no-local --template= -- \"$HGL_AI_GIT_COMPILER\" \"$src\"\n  git_local -C \"$src\" checkout --quiet --detach \"$PIN\"\n  git_local -C \"$src\" config submodule.spec/hgl_core.url \"$HGL_AI_GIT_CORE\"\n  git_local -C \"$src\" submodule update --init --quiet spec/hgl_core\n  mkdir -p \"$t/bin\"\n  (\n    cd \"$src\"\n    CARGO_TARGET_DIR=\"$HGL_AI_BUILD_DIR/hgl-compiler-target\" cargo build --release --locked --bin hgl\n  )\n  cp \"$HGL_AI_BUILD_DIR/hgl-compiler-target/release/hgl\" \"$t/bin/hgl\"\n  cp \"$src/HGRAPH_TAG\" \"$t/HGRAPH_TAG\"\n  cp \"$src/crates/hgl_hgraph/ci/unsupported_cases.toml\" \"$t/unsupported_cases.toml\"\n  rm -rf \"$src\" \"$HGL_AI_BUILD_DIR/hgl-compiler-target\"\n  touch \"$t/.complete\"\nfi\ntag=${HGL_AI_HGRAPH_TAG:-$(cat -- \"$t/HGRAPH_TAG\")}\nsdk=\"$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$tag\"\n[ -f \"$sdk/hgl-sdk.txt\" ] || { echo \"no hgraph SDK $tag under $HGL_SDK_HGRAPH_SDKS\" >&2; exit 1; }\n{\n  printf 'HGL_BIN=%s\\n' \"$t/bin/hgl\"\n  printf 'HGL_HGRAPH_SDK=%s\\n' \"$sdk\"\n  printf 'HGL_UNSUPPORTED_CASES=%s\\n' \"$t/unsupported_cases.toml\"\n} > \"$HGL_AI_BUILD_DIR/hgl-core-compiler.env\"\n",
+      "platforms": ["linux"],
+      "paths": ["hgl/**", "tests/**/*.hgl", "recipes/**"],
+      "cargo_group": "compiler",
+      "memcap_gb": 8,
+      "time": "30m",
+      "parser": "lines",
+      "patterns": {
+        "error": ["^error(\\[[A-Za-z0-9]+\\])?: .+$", "^cargo: error: .+$"],
+        "warning": ["^warning: .+$"]
+      },
+      "needs": [
+        "tool:cargo",
+        "tool:git",
+        "tool:flock",
+        "sdk:hgraph-sdks",
+        "sdk:hgraph-deps",
+        "git:compiler",
+        "git:core"
+      ]
+    },
+    {
+      "name": "tests-cpp",
+      "run": "set -eu\nenv_file=\"$HGL_AI_BUILD_DIR/hgl-core-compiler.env\"\n[ -f \"$env_file\" ] || { echo \"tests-cpp: $env_file missing\" >&2; exit 1; }\nhgl=$(sed -n 's/^HGL_BIN=//p' \"$env_file\" | head -n 1)\nsdk=$(sed -n 's/^HGL_HGRAPH_SDK=//p' \"$env_file\" | head -n 1)\n[ -x \"$hgl\" ] || { echo \"tests-cpp: missing hgl at $hgl\" >&2; exit 1; }\n[ -f \"$sdk/hgl-sdk.txt\" ] || { echo \"tests-cpp: missing SDK at $sdk\" >&2; exit 1; }\nexport HGL_HGRAPH_SDK=\"$sdk\"\nexport PATH=\"$HGL_SDK_HGRAPH_DEPS/bin:$PATH\"\n\"$hgl\" test hgl tests --target hgraph\n",
+      "platforms": ["linux"],
+      "paths": ["hgl/**", "tests/**/*.hgl", "recipes/**"],
+      "env": {
+        "CXX": "g++-15",
+        "CMAKE_BUILD_PARALLEL_LEVEL": "1",
+        "HGL_HGRAPH_DEPS": "$HGL_SDK_HGRAPH_DEPS",
+        "LD_LIBRARY_PATH": "$HGL_SDK_HGRAPH_DEPS/lib"
+      },
+      "cargo_group": "tests-cpp",
+      "memcap_gb": 16,
+      "time": "40m",
+      "parser": "hgl-test",
+      "needs": ["step:compiler", "sdk:hgraph-deps", "tool:g++-15"]
+    }
+  ]
+}

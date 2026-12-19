@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "packing.v1: which build results name `packed` (page 5). A part, not a message: an example is the value. A build of the `release` unit, whatever its purpose (a gate, Ready, a release, an artifact or a role's), packs the artifact of each unit at the version that its tree holds, so its result names those inputs in `packed`; a build of any other unit packs nothing and names none. `evt.builder.built` takes it by `$ref` in each purpose; `packed` and its readers' checks are defined there.",
+  "type": "object",
+  "properties": {
+    "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+    "packed": {"type": "array"}
+  },
+  "required": ["unit"],
+  "oneOf": [
+    {
+      "description": "The release unit: its inputs, named.",
+      "properties": {"unit": {"const": "release"}},
+      "required": ["packed"]
+    },
+    {
+      "description": "Any other unit (the pattern is every unit name but `release`): no inputs.",
+      "properties": {"unit": {"pattern": "^(?:[a-qs-z][a-z0-9-]{0,31}|r(?:|[a-df-z0-9-][a-z0-9-]{0,30}|e(?:|[a-km-z0-9-][a-z0-9-]{0,29}|l(?:|[a-df-z0-9-][a-z0-9-]{0,28}|e(?:|[b-z0-9-][a-z0-9-]{0,27}|a(?:|[a-rt-z0-9-][a-z0-9-]{0,26}|s(?:|[a-df-z0-9-][a-z0-9-]{0,25}|e(?:[a-z0-9-]{1,25}))))))))$"}, "packed": {"type": "null"}}
+    }
+  ]
+}

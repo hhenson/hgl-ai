@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override-record.v1: the body of `evt.<unit>.override`, the record of one override: who asked, the reason, the thread, the way, the item, done or refused, and what it changed. The kit publishes it; state folds it.",
+  "type": "object",
+  "required": [
+    "request",
+    "by",
+    "way",
+    "item",
+    "reason",
+    "outcome"
+  ],
+  "properties": {
+    "request": {
+      "description": "The override request's id.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    },
+    "by": {
+      "description": "Who asked: the request's sender.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+    },
+    "way": {
+      "description": "One of the ways that the unit's card lists, such as `skip`, `unskip` or `merge`.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "item": {
+      "description": "The one item, named exactly and as the operator read it. `override.<unit>.v1` says what each way names.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "An item named by its id or its key: a task, a build, a run, a message, a tree, a thread, an account.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "repo": {
+          "description": "A way that acts on a change: the repository.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+        },
+        "pr": {
+          "description": "A way that acts on a change: the pull request.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "head": {
+          "description": "A way that acts on a change: the head that the operator read.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "at": {
+          "description": "A record that can change under its name: its revision as the operator read it (`--at REVISION`), or `none` where it has no record yet.",
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "const": "none"
+            }
+          ]
+        }
+      }
+    },
+    "reason": {
+      "description": "The operator's reason.",
+      "type": "string",
+      "minLength": 1
+    },
+    "thread": {
+      "description": "The thread of the owner's direction, where there is one.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "done",
+        "refused"
+      ]
+    },
+    "refusal": {
+      "description": "Why the unit refused it.",
+      "type": "string",
+      "minLength": 1
+    },
+    "set_aside": {
+      "description": "Each constraint or control that the way set aside.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "before": {
+      "description": "A rewrite: the record before."
+    },
+    "after": {
+      "description": "A rewrite: the record after."
+    },
+    "revision": {
+      "description": "A rewrite: the record's new revision.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "aside": {
+      "description": "`skip` and `unskip`: the id of the `doc.<unit>.aside.<id>` that keeps the message.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "outcome": {
+          "const": "done"
+        }
+      }
+    },
+    {
+      "properties": {
+        "outcome": {
+          "const": "refused"
+        }
+      },
+      "required": [
+        "refusal"
+      ]
+    }
+  ]
+}

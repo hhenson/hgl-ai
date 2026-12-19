@@ -1,0 +1,27 @@
+{
+  "seat": "impl-1",
+  "role": "implementor",
+  "runtime": "codex",
+  "family": "gpt",
+  "model": "gpt-6.1-sol",
+  "host": "build-1",
+  "state": "waiting",
+  "activity": {
+    "observed_since": "20261218T100000Z",
+    "last_turn_ended_at": "20261218T165300Z"
+  },
+  "waits": {
+    "on": "test",
+    "result": "not-run",
+    "ask": "req-test-impl-1-2385-2",
+    "run_id": "20261218-165500-3c9e01",
+    "tester": "tester-t1",
+    "reason": "ended by a restart of the tester",
+    "cause": "ended",
+    "since": "20261218T165500Z"
+  },
+  "folded": {
+    "place": 88131,
+    "id": "tester-not-run-20261218-165500-3c9e01"
+  }
+}

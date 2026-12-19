@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "req.lander.land: v2's Land ask line, `Land: REPO#PR head SHA` (parse_land_ask_line, crates/proto/src/note.rs), with its citations. The target is the envelope's about, repo, pr and head, all three, and the body does not repeat them (#2382's mapping; the designer's rule 9 on hgl-ai#2385): one place, so routing and the landing name the same change. v2's ask (crates/gh/src/land/queue.rs:97) drops a note whose envelope disagrees with its Land line; with one place there is nothing to disagree, and that check moves to the lander as a refusal, in the reply, of an ask whose about lacks repo, pr or head. The reply says the ask is queued, or refuses it with the reason.",
+  "properties": {
+    "builds": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^([0-9]{8}-[0-9]{6}-[0-9a-f]{6}|[0-9a-f]{6})$",
+        "description": "v2's AskCitations: a build id (YYYYMMDD-HHMMSS-6hex) or its six-hex suffix, which v2 resolves."
+      },
+      "description": "v2's AskCitations: the builds the asker cites (a `Builds:` line). Absent or empty is `Builds: none`. Every ask goes through the same gate, whatever it cites."
+    },
+    "thread": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Added: from console, slack or the operator, the owner's word it rests on; 1 to 128, as common's override.v1 has a thread."
+    }
+  }
+}

@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "file.hub.v1: a `hub.toml` read as JSON (contracts/README.md, \"Rights follow the names\"). `contracts/<unit>/hub.toml` names the unit; `contracts/common/hub.toml` names the operator and the streams. v2 holds this as one table in code, `access_table` (crates/install/src/users.rs); v3 splits it by unit, and `request` states page 3's \"Who may ask what\".",
+  "type": "object",
+  "properties": {
+    "unit": {
+      "description": "The unit whose rights these are.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "identity": {
+      "description": "The unit's hub identity. A command unit has none.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+    },
+    "per_host": {
+      "description": "The unit runs on every work host, with one identity for each: `<identity>.<host>`, such as `bridge.host-a`.",
+      "type": "boolean"
+    },
+    "access": {
+      "description": "The unit's exceptions to rights that follow the names, such as `evt.roles.>` for the bridges and `note.>` for a unit that writes a note. Each row is a v2 `Row` for the unit's one column: a `Target` and its `Access` (crates/install/src/users.rs); `no` is no row.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "target",
+          "access"
+        ],
+        "properties": {
+          "target": {
+            "description": "A v2 `Target`: its variant as `kind`, and its fields. A one-value variant names its value: `stream-info`, `stream` and `by-sequence` take `stream`, `subjects` takes `subject`, and `canary` takes `bucket`.",
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "account-info",
+                  "stream-info",
+                  "keys",
+                  "direct-keys",
+                  "stream",
+                  "feed",
+                  "provisioned-feed",
+                  "last-for-subject",
+                  "by-sequence",
+                  "subjects",
+                  "canary"
+                ]
+              },
+              "subject": {
+                "type": "string",
+                "minLength": 1
+              },
+              "stream": {
+                "type": "string",
+                "minLength": 1
+              },
+              "bucket": {
+                "type": "string",
+                "minLength": 1
+              },
+              "keys": {
+                "type": "string",
+                "minLength": 1
+              },
+              "consumer": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "access": {
+            "type": "string",
+            "enum": [
+              "r",
+              "w",
+              "rw"
+            ]
+          }
+        }
+      }
+    },
+    "request": {
+      "description": "Who may send each request of the unit.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "senders"
+        ],
+        "properties": {
+          "name": {
+            "description": "The request's subject, `req.<unit>.<name>`. In `contracts/common/hub.toml`, `*` stands for every unit.",
+            "type": "string",
+            "pattern": "^req(\\.([a-z][a-z0-9_-]*|\\*))(\\.[a-z][a-z0-9_-]*)+$"
+          },
+          "senders": {
+            "description": "Units, or `operator` for the operator's command line.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,31}$"
+            }
+          },
+          "roles": {
+            "description": "Where a bridge sends it: the roles that may ask. Absent: every role.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z-]{0,31}$"
+            }
+          },
+          "note": {
+            "description": "A limit that the table of page 3 states, for a person.",
+            "type": "string"
+          }
+        }
+      }
+    },
+    "operator": {
+      "description": "The operator's hub identity.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+    },
+    "stream": {
+      "description": "The hub's streams.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "subjects"
+        ],
+        "properties": {
+          "name": {
+            "description": "The stream's name.",
+            "type": "string",
+            "pattern": "^[A-Z][A-Z0-9_]*$"
+          },
+          "subjects": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "required": [
+        "unit"
+      ]
+    },
+    {
+      "required": [
+        "operator",
+        "stream"
+      ]
+    }
+  ]
+}

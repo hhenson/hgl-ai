@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.builder.build.<id>: the record of one build, written only by the builder. From v2's `RunRecord` (`HGL_BUILD/run.<id>`): `Summary` (`summary.v1`) flattened, filled by the builder, with `completion` and `handoff`. Added beside it: `replaced`, `replaces`, and the builder's fields of `evt.builder.built`. The lander, deploy and the release unit read `replaced` in the step in which they act.",
+  "$ref": "summary.v1.schema.json",
+  "type": "object",
+  "properties": {
+    "asked": {
+      "description": "Added (cards, `again` and `fresh`): what started it, written with the record's first write and never changed, so that `again` and `fresh` run the same work for the same asker after a restart. v2 keeps the job only in `handoff` and in its completion (`BuildCompletion.job`). `request`: the `req.builder.run` as taken, its envelope (the asker: `sender`, `seat`, `role`, `about`) and its body. `event`: the event that started it with no request (`evt.lander.landed` for an artifact), by kind and envelope id, with the inputs it resolved to.",
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "env": {"$ref": "../common/envelope.v1.schema.json"},
+            "body": {"$ref": "req.builder.run.v1.schema.json"}
+          },
+          "required": ["env", "body"]
+        },
+        "event": {
+          "description": "The event by kind and envelope id, with the inputs it resolved to, frozen at the first write: `body` is the `req.builder.run` that the builder would have taken for the same build, so `again` and `fresh` need nothing else. Its `notify` is the seat to tell, where one is.",
+          "type": "object",
+          "properties": {
+            "kind": {"type": "string", "pattern": "^evt(\\.[a-z][a-z0-9_-]*){2,}$"},
+            "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"},
+            "body": {"$ref": "req.builder.run.v1.schema.json"}
+          },
+          "required": ["kind", "id", "body"]
+        }
+      },
+      "oneOf": [{"required": ["request"]}, {"required": ["event"]}]
+    },
+    "purpose": {
+      "description": "Added (card): what the build is for. It stands in for v2's job flags `verdict` and `at_ready`; `worktree_trigger` still selects the steps.",
+      "enum": ["iterate", "ready", "gate", "custom", "release", "artifact"]
+    },
+    "unit": {
+      "description": "Added (card): the unit.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "notify": {
+      "description": "v2 `BuildJob.notify`, carried on (added): the seat that gets the `build` or `test` note.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "test": {
+      "description": "Added (card): what is to be tested once it has built, as `evt.builder.built` hands it on: `release` alone after a gate, Ready, release or artifact build; the named `steps`, each run `times`, after a role's build. Absent: not yet built, failed, or an `iterate` build that asked no tests.",
+      "type": "object",
+      "properties": {
+        "release": {"description": "The unit's `tests.toml`, whole.", "type": "boolean"},
+        "steps": {
+          "description": "Named steps of `tests.toml`, or the role's own tests that a custom build packed.",
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
+        },
+        "times": {
+          "description": "How many times each is run; 1 where absent.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
+      }
+    },
+    "version": {
+      "description": "Added (card): an artifact or a release build: the unit's version, the commit of `main` that last changed it.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "packed": {
+      "description": "Added (card): the release unit's packages, each unit's artifact by the build that made it.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+          "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+          "platform": {"enum": ["linux", "macos", "windows"]},
+          "arch": {"enum": ["x86_64", "aarch64"]},
+          "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+        },
+        "required": ["unit", "build"]
+      }
+    },
+    "without": {
+      "description": "Added (card, `without`): the step left out. The result is marked and is no proof.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
+    },
+    "for": {
+      "description": "Added (card): a custom build, the build whose artifacts the tests are compiled against. It goes to the builder that made that build.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "completion": {
+      "description": "v2 `CompletionProvenance`.",
+      "type": "object",
+      "properties": {
+        "delivery": {"type": "integer", "minimum": 0},
+        "completion_rev": {"type": "integer", "minimum": 0},
+        "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "required": ["delivery", "completion_rev", "digest"]
+    },
+    "handoff": {
+      "description": "v2 `BuildMove`: the fence of a build handed to another builder. `to` null fences a terminal expiry.",
+      "type": "object",
+      "properties": {
+        "through": {"type": "integer", "minimum": 0},
+        "job": {"$ref": "req.builder.run.v1.schema.json"},
+        "to": {"type": ["string", "null"]},
+        "from": {"type": ["string", "null"]}
+      },
+      "required": ["through", "job", "to"]
+    },
+    "replaced": {
+      "description": "Added (card, `fresh`): the work of this record is replaced, by `by`, from the override on. Written first by the override; never cleared. Every result that states this work counts for nothing.",
+      "type": "object",
+      "properties": {
+        "by": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+        "override": {
+          "description": "The envelope id of the `fresh` override.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+        }
+      },
+      "required": ["by"]
+    },
+    "replaces": {
+      "description": "Added (card, `fresh`): the build whose work this one replaces.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    }
+  },
+  "required": ["asked"]
+}

@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "rules-rev-45",
+    "kind": "evt.rules.changed",
+    "v": 1,
+    "time": "20261218T182000Z",
+    "sender": "rules"
+  },
+  "body": {
+    "revision": 45,
+    "keys": [
+      "fleet.open_prs.hgl-ai"
+    ],
+    "stamp": "20261218T182000Z",
+    "reason": "hgl-ai may have 6 open pull requests",
+    "line": "20261218T182000Z rules set fleet.open_prs.hgl-ai (revision 45): hgl-ai may have 6 open pull requests",
+    "request": "rs-20261218-006",
+    "by": "owner",
+    "thread": "q-48e3329e"
+  }
+}
