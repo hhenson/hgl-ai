@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000035",
+    "kind": "req.builder.override",
+    "v": 2,
+    "time": "20261218T164107Z",
+    "sender": "operator",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.operator.35"
+  },
+  "body": {
+    "way": "fresh",
+    "item": {"id": "20261218-153000-2b9d4f"},
+    "reason": "the host's disk filled during compile",
+    "thread": "owner-118"
+  }
+}
