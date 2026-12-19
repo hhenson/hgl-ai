@@ -1,0 +1,12 @@
+{
+  "unit": "builder",
+  "operator": "operator",
+  "stream": [
+    {
+      "name": "EVT",
+      "subjects": [
+        "evt.>"
+      ]
+    }
+  ]
+}

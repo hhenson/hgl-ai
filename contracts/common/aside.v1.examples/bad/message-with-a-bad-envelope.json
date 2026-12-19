@@ -1,0 +1,16 @@
+{
+  "message": {
+    "env": {
+      "id": "01JFKC00000000000000000040",
+      "kind": "evt.forge.pr",
+      "v": 0,
+      "time": "20261218T163356Z",
+      "sender": "forge"
+    },
+    "body": {}
+  },
+  "place": {
+    "stream": "EVT",
+    "seq": 1
+  }
+}

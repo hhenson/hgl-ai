@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "file.unit.v1: `units/<unit>/unit.toml` read as JSON (design/v3/5-build-and-change.md, \"A unit on disk\"). The unit writes it; checks, deploy and cli read it.",
+  "type": "object",
+  "required": [
+    "name",
+    "job",
+    "platforms"
+  ],
+  "properties": {
+    "name": {
+      "description": "The unit: its directory under `units/`.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "job": {
+      "description": "Its one job.",
+      "type": "string",
+      "minLength": 1
+    },
+    "platforms": {
+      "description": "Where the unit may be installed. It does not choose the gate.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^(linux|macos|windows)-(x86_64|arm64)$"
+      }
+    },
+    "provides": {
+      "description": "The contracts it writes, by id.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)*\\.v[1-9][0-9]*$"
+      }
+    },
+    "consumes": {
+      "description": "The contracts it reads, by id.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)*\\.v[1-9][0-9]*$"
+      }
+    },
+    "commands": {
+      "description": "The command groups of `hgl-ai` that it owns.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]*$"
+      }
+    }
+  }
+}

@@ -1,0 +1,115 @@
+# v3 contracts
+
+Every boundary of v3 as a schema with examples (`design/v3/3-contracts.md`,
+**contracts**). This file holds the conventions; `units/README.md` the rules while v3
+is built. A contract only grows inside a major version, and an example is never
+changed.
+
+## A contract's id
+
+Its name on the hub, with its major version:
+
+| Kind | Id | Example |
+| --- | --- | --- |
+| Event | `evt.<unit>.<name>.v<N>` | `evt.builder.built.v1` |
+| Request | `req.<unit>.<name>.v<N>` | `req.rules.set.v1` |
+| Document | `doc.<unit>.<name>.v<N>`; a document's key is left out | `doc.tester.run.v1`, `doc.rules.v1` |
+| Note | `note.<kind>.v<N>` | `note.assign.v1` |
+| A unit's ways out | `override.<unit>.v<N>` | `override.lander.v1` |
+| Command | `cmd.<unit>.<name>.v<N>` | `cmd.tree.list.v1` |
+| File | `file.<unit>.<name>.v<N>` | `file.release.list.v1` |
+
+A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply.v1`,
+`override.v1`, `override-record.v1`, `aside.v1`, `health.v1`, `up.v1`, `file.unit.v1`,
+`file.hub.v1`. A `unit.toml` names ids. The example names of page 5, such as
+`bridge.seat.v1`, are read as ids: `evt.bridge.seat.v1`.
+
+## Its files
+
+```
+contracts/<unit>/<id>.schema.json
+contracts/<unit>/<id>.examples/ok/*.json     every reader accepts each
+contracts/<unit>/<id>.examples/bad/*.json    every reader refuses each
+contracts/<unit>/hub.toml                    the unit's rights on the hub
+```
+
+Every contract has at least one `ok` and one `bad` example. A `bad` example breaks one
+thing, which its file name says.
+
+## The schema
+
+JSON Schema 2020-12, in these words only: `type`, `properties`, `required`, `items`,
+`enum`, `const`, `pattern`, `minimum`, `maximum`, `minLength`, `maxLength`, `oneOf`,
+`$ref` (to a file under `contracts/`, by a path relative to the schema),
+`description`, and `additionalProperties` with a schema, for a map: v2's types have
+maps, and a map stays a map. `$schema` is at the top. Never `additionalProperties:
+false`: a reader ignores what it does not know. Require only what a reader cannot act
+without, so that a later fix is an addition.
+
+A contract's first version takes its fields from v2's type where there is one, and
+its `description` names that type, the fields added and the fields left out. A
+pattern is v2's check of that field.
+
+## What a schema describes, and what an example is
+
+- **A message on the hub** is `{"env": ..., "body": ...}`. `env` is `envelope.v1`. A
+  message's schema describes `body`, and an example is a whole message, whose `env`
+  is a valid envelope with the message's kind and major version.
+- **A document's** schema describes its value, and an example is a value.
+- **A command's** contract gives the arguments, the request file, the JSON result and
+  the exit code (0 done, 1 failed, 3 a gate is not met, 10 the hub cannot be
+  reached), with examples of each.
+- **A file's** contract is a schema of the file read as JSON; an example is a file so
+  read.
+- **A part of a message** (`envelope.v1`, `health.v1`) is described and exemplified as
+  that part.
+
+**The rule a tool applies:** an example whose top level has exactly the two keys
+`env` and `body` is a whole message: its `env` is checked against `envelope.v1`, and
+its `body` against the schema. Any other example is the value itself, checked against
+the schema. The `description` at the top of each schema says which it is. For the
+common shapes:
+
+| Id | An example is |
+| --- | --- |
+| `envelope.v1` | the value of `env` |
+| `reply.v1` | a whole message: a reply |
+| `override.v1` | a whole message: `req.<unit>.override` |
+| `override-record.v1` | a whole message: `evt.<unit>.override` |
+| `aside.v1` | the value of `doc.<unit>.aside.<id>` |
+| `health.v1` | the value: a reply's `value`, or `<command> health --json` |
+| `up.v1` | a whole message: `evt.<unit>.up` |
+| `file.unit.v1` | the value: `unit.toml` read as JSON |
+| `file.hub.v1` | the value: a `hub.toml` read as JSON |
+
+## The hub
+
+- `evt.>` is one stream and `note.>` another (`common/hub.toml`). Each gives a message
+  its place: the stream and a number there that only rises. Order is the hub's, not
+  the envelope's `time`.
+- A request is `req.<unit>.<name>`. The hub keeps it until its unit has taken it, and
+  the reply (`reply.v1`) returns on the subject that the envelope's `reply` names. A
+  reply's kind is the request's with `reply.` for `req.`. How the kit does both on NATS
+  is hgl-ai#2384's to settle and to write here.
+- `doc.<unit>.<key>` is key `<key>` of the bucket `doc_<unit>`, and its revision is the
+  bucket's.
+
+## Rights follow the names
+
+A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, and nothing else.
+`contracts/<unit>/hub.toml` (`file.hub.v1`) names the unit's identity, who may send
+each `req.<unit>.<name>` ("Who may ask what", page 3), and each exception:
+`evt.roles.>` is published by the bridges, and a unit that writes a note says so.
+`contracts/common/hub.toml` has the streams and the operator's identity, and names
+once, for every unit, who sends `req.<unit>.health` (deploy, the operator) and
+`req.<unit>.override` (the operator), so no unit's `hub.toml` repeats them. No file
+lists every unit.
+
+**Read rights** are not in `hub.toml`: a unit reads what the `consumes` of its
+`unit.toml` lists. The hub's layout, which **install** applies, makes each unit's
+rights from both files: what it writes from its names and its `hub.toml`, what it
+reads from its `unit.toml`.
+
+**Identities.** A unit has one hub identity, or, where it runs on every work host,
+one for each host, such as `bridge.<host>`. `sender` names it, and the hub checks
+it.

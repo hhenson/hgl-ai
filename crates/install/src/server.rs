@@ -1270,7 +1270,15 @@ async fn apply_and_finish(
 /// does. Changes no user. The system installer runs it with its `handoff` id once the
 /// hub runs and `init` has provisioned it; that confirmed run alone ends the handoff
 /// its server step began (`installing`).
-pub async fn user_apply(sys: &dyn System, hub: &impl Hub, handoff: Option<&str>) -> Result<()> {
+///
+/// Returns the SHA-256 of the registry file the hub was confirmed to serve, read
+/// before the registry lock is released, or `None` when nothing was applied (a token
+/// hub or a dry run). The hub bootstrap keeps it as its evidence (hgl-ai#2371).
+pub async fn user_apply(
+    sys: &dyn System,
+    hub: &impl Hub,
+    handoff: Option<&str>,
+) -> Result<Option<String>> {
     let (_registry, cfg, srv) = locked_hub_config(sys)?;
     let data_dir = sys.env().expand(&cfg.paths.data_dir);
     let mut reg = load_registry(sys, &data_dir, &srv)?;
@@ -1296,7 +1304,13 @@ pub async fn user_apply(sys: &dyn System, hub: &impl Hub, handoff: Option<&str>)
     if n > 0 && applied != UsersApplied::NotApplied {
         sys.say(&format!("finished {n} pending hub-user removal(s)"));
     }
-    Ok(())
+    if applied == UsersApplied::NotApplied {
+        return Ok(None);
+    }
+    use sha2::Digest as _;
+    let path = users::registry_path(&data_dir);
+    let text = sys.read(&path).map_err(io_at(&path))?;
+    Ok(Some(hex::encode(sha2::Sha256::digest(&text))))
 }
 
 /// The registered hub users.
@@ -2635,6 +2649,33 @@ mod tests {
         assert!(served(&f, &new) && !served(&f, &old));
     }
 
+    /// hgl-ai#2371: apply reports the registry it made the hub serve, as left under
+    /// its lock (the pending removal finished); a run that applies nothing reports none.
+    #[tokio::test]
+    async fn apply_reports_the_served_registry_digest() {
+        use sha2::Digest as _;
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux);
+        let hub = FakeHub::up();
+        install(&f, &hub, &ServerOpts::default()).await.unwrap();
+        let file = users::registry_path(&f.env.home.join(".local/share/hgl-ai"));
+        user_add(&f, &hub, "x", Role::Seat, None, false)
+            .await
+            .unwrap();
+        f.serves.set(false);
+        assert!(user_remove(&f, "x").is_err());
+        let unserved = f.read(&file).unwrap();
+        f.serves.set(true);
+        let digest = user_apply(&f, &hub, None).await.unwrap().expect("applied");
+        let served = f.read(&file).unwrap();
+        assert_ne!(served, unserved, "the apply finished the removal");
+        assert_eq!(digest, hex::encode(sha2::Sha256::digest(&served)));
+        assert_eq!(
+            user_apply(&DryRun::new(&f), &hub, None).await.unwrap(),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn no_change_apply_bootstraps_and_repairs_the_public_review_view() {
         let dir = tempfile::tempdir().unwrap();
@@ -3028,9 +3069,12 @@ mod tests {
             );
             n.set(n.get() + 1);
             match n.get() {
-                2 => futures::executor::block_on(user_apply(&g, &FakeHub::up(), None)).unwrap(),
+                2 => {
+                    futures::executor::block_on(user_apply(&g, &FakeHub::up(), None)).unwrap();
+                }
                 3 => {
-                    futures::executor::block_on(user_apply(&g, &FakeHub::up(), Some("h1"))).unwrap()
+                    futures::executor::block_on(user_apply(&g, &FakeHub::up(), Some("h1")))
+                        .unwrap();
                 }
                 _ => {}
             }
@@ -3164,7 +3208,7 @@ mod tests {
                     futures::executor::block_on(user_apply(&g, &FakeHub::up(), Some("b"))).unwrap();
                 }
                 2 => {
-                    futures::executor::block_on(user_apply(&g, &FakeHub::up(), Some("a"))).unwrap()
+                    futures::executor::block_on(user_apply(&g, &FakeHub::up(), Some("a"))).unwrap();
                 }
                 _ => {}
             }
