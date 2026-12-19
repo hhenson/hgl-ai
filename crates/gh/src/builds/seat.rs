@@ -71,6 +71,10 @@ pub struct Round {
     pub stopped: Option<String>,
     /// The coordinator can refresh pins or refill builds on a later look.
     pub awaiting_refill: bool,
+    /// The landing order the coordinator projected, for the message of a refresh that
+    /// does not come (hgl-ai#2463).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<u64>,
 }
 
 /// The coordinator's answer: a round, or the reason there is none.

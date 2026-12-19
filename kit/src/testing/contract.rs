@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use crate::command::{self, Command};
 use crate::hub::{Hub, matches};
 use crate::service::{Handled, Running, Status};
-use crate::testing::player::{Answering, Contracts, Player, UnitToml};
-use crate::way::{Reply, State};
+use crate::testing::player::{Answering, Contracts, Player, UnitToml, split_version};
+use crate::way::{Reply, SKIP, State, UNSKIP};
 
 /// `contracts/common/` of the checkout: the shapes every unit reads (`envelope.v1`,
 /// `reply.v1`, `health.v1`, ...). A test that has contracts of its own lists them beside it.
@@ -191,10 +191,11 @@ where
         }
     }
     for id in &unit.provides {
-        let Some(req) = id.strip_prefix(&format!("req.{name}.")) else {
-            continue;
-        };
-        if req.starts_with("health.") || req.starts_with("override.") {
+        // Its ways out, `override.<unit>.v<N>`, are asked on its `req.<unit>.override`.
+        let ways = split_version(id).is_some_and(|(stem, _)| stem == format!("override.{name}"));
+        let req = id.strip_prefix(&format!("req.{name}."));
+        if !ways && req.is_none_or(|req| req.starts_with("health.") || req.starts_with("override."))
+        {
             continue;
         }
         ask_examples(&mut player, &mut running, &answering, id, &mut r).await;
@@ -283,8 +284,12 @@ async fn play(
     true
 }
 
-/// Ask each example request of `id`: each `ok` one is accepted or done, and each `bad`
-/// one refused, or, where the kit cannot read its envelope, acknowledged with no reply.
+/// Ask each example request of `id`: each `ok` one, which passes its contract, is
+/// accepted or done, and each `bad` one refused, or, where the kit cannot read its
+/// envelope, acknowledged with no reply. Each reply names the request. Of a unit's ways
+/// out (`override.<unit>.v<N>`), an `ok` example of the kit's `skip` or `unskip` acts on
+/// what is set aside, which no example gives: it is answered either way, and the kit's
+/// own tests hold what it does.
 async fn ask_examples(
     player: &mut Player,
     running: &mut Running,
@@ -299,9 +304,16 @@ async fn ask_examples(
     else {
         return;
     };
+    let ways = split_version(id).is_some_and(|(stem, _)| stem.starts_with("override."));
     for (examples, good) in [(ok, true), (bad, false)] {
         for ex in examples {
             let file = ex.file.display();
+            if good {
+                for e in player.contracts.check(id, &ex.value) {
+                    r.findings.push(format!("{file}: {e}"));
+                }
+            }
+            let kit_way = ways && matches!(ex.value["body"]["way"].as_str(), Some(SKIP | UNSKIP));
             let given = match player.give_example(id, &ex.value, good) {
                 Ok(given) => given,
                 Err(e) => {
@@ -332,6 +344,7 @@ async fn ask_examples(
                     r.findings
                         .push(format!("{file}: a reply to {to}, not to it"));
                 }
+                Some(_) if good && kit_way => {}
                 Some((_, reply)) if good == (reply.state == State::Refused) => {
                     r.findings.push(format!("{file}: {reply:?}"));
                 }

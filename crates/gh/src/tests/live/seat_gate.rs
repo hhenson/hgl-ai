@@ -60,6 +60,7 @@ fn round() -> Round {
         }],
         stopped: None,
         awaiting_refill: false,
+        order: Vec::new(),
     }
 }
 

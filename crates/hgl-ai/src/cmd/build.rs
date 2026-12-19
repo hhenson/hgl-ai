@@ -2350,6 +2350,7 @@ async fn gate(
     // each round, as `gh land` does.
     let deadline = Instant::now() + timeout;
     let mut shown = String::new();
+    let mut refreshing_since: Option<Instant> = None;
     let mut queue = ahead::Queue::default();
     let subject = pr.map_or_else(|| format!("{repo} --ahead"), |n| format!("{repo} #{n}"));
     loop {
@@ -2377,6 +2378,7 @@ async fn gate(
         let mut states = Vec::new();
         let stopped = round.stopped;
         let awaiting_refill = round.awaiting_refill;
+        let order = round.order;
         for hgl_ai_gh::builds::seat::Row { title, states: row } in round.rows {
             lines.push_str(&title);
             lines.push('\n');
@@ -2410,6 +2412,26 @@ async fn gate(
         if lines != shown {
             print!("{lines}");
             shown = lines;
+        }
+        // A stale landing order is the coordinator's to rebuild. Give it a
+        // bounded time, then say what the gate waits on (hgl-ai#2463).
+        let refreshing = stopped.is_some() && awaiting_refill;
+        let now = Instant::now();
+        let since = if refreshing {
+            *refreshing_since.get_or_insert(now)
+        } else {
+            refreshing_since = None;
+            now
+        };
+        let waited = now.duration_since(since);
+        if wait && refreshing && refresh_expired(waited, deadline.saturating_duration_since(now)) {
+            return Err(NotReady(refresh_timeout(
+                &subject,
+                &order,
+                waited,
+                stopped.as_deref().unwrap_or_default(),
+            ))
+            .into());
         }
         if let Some(code) = gate_result(
             &states,
@@ -2460,6 +2482,7 @@ pub(super) async fn gate_round(
     let report = Box::pin(queue.poll(&forge, s, bus, builds, repo, targets)).await?;
     round.stopped = report.stopped;
     round.awaiting_refill = report.awaiting_refill;
+    round.order = report.order;
     for message in report.messages {
         round.lines.push_str(&message);
         round.lines.push('\n');
@@ -2494,6 +2517,27 @@ fn gate_asks(s: &hgl_ai_gh::Settings) -> Option<Seat> {
 fn asking_seat(me: Option<&str>, controller: &Seat) -> Option<Seat> {
     let seat = me.filter(|m| !m.is_empty())?.parse::<Seat>().ok()?;
     (&seat != controller).then_some(seat)
+}
+
+/// The longest the gate waits for the coordinator to refresh its projection.
+const REFRESH_WAIT: Duration = Duration::from_secs(600);
+
+/// `remaining` is what is left of the overall `--timeout`.
+fn refresh_expired(waited: Duration, remaining: Duration) -> bool {
+    remaining.is_zero() || waited >= REFRESH_WAIT
+}
+
+fn refresh_timeout(subject: &str, order: &[u64], waited: Duration, why: &str) -> String {
+    let order = order
+        .iter()
+        .map(|n| format!("#{n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "{subject}: gave up after {}s waiting for the coordinator to project landing order [{order}] ({why}); \
+         a merged or closed PR in the order, or a stopped coordinator, holds it",
+        waited.as_secs()
+    )
 }
 
 /// A blocked follower prevents success but does not shorten the wait for
@@ -3872,6 +3916,26 @@ mod tests {
         );
         assert_eq!(result(Fail("A".into()), true, true), Some(EXIT_FAIL));
         assert_eq!(result(Pass("A".into()), false, true), Some(EXIT_OK));
+    }
+
+    #[test]
+    fn stale_order_wait_ends_with_an_error_naming_the_order() {
+        let (hour, second) = (Duration::from_secs(3600), Duration::from_secs(1));
+        assert!(!refresh_expired(Duration::ZERO, hour));
+        assert!(!refresh_expired(REFRESH_WAIT - second, hour));
+        assert!(refresh_expired(REFRESH_WAIT, hour));
+        // The overall bound still ends a wait that began just before it.
+        assert!(refresh_expired(Duration::ZERO, Duration::ZERO));
+        let message = refresh_timeout(
+            "hgl-compiler #1908",
+            &[1867, 1908],
+            REFRESH_WAIT,
+            "waiting for the coordinator to refresh its queue",
+        );
+        assert!(message.contains("hgl-compiler #1908"), "{message}");
+        assert!(message.contains("[#1867 #1908]"), "{message}");
+        assert!(message.contains("600s"), "{message}");
+        assert!(message.contains("refresh its queue"), "{message}");
     }
 
     #[test]
