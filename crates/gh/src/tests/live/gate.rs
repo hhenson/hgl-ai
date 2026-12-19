@@ -155,6 +155,68 @@ async fn a_real_builds_step_proves_the_generated_check_only_on_its_own_tree() {
     r.stop().await;
 }
 
+/// hgl-ai#2441: a release cut's pass counts only when its build ran the nightly's steps.
+/// A build of the recipe before the declaration lacks them; the build of the recipe that
+/// declares them is planned as the nightly by a real builder and holds them.
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_cut_holds_a_pass_to_the_nightlys_steps() {
+    use crate::builds::VerdictState;
+    use crate::forge::ChangedPath;
+    use crate::gate::release::declared;
+    let Some(r) = GateRig::start(true).await else {
+        return;
+    };
+    let (b, head, m1, name) = (&r.b, r.head.clone(), r.m1.clone(), r.name);
+    let builds = controller_builds();
+    let reduced = judged(b, &builds, name, &head, &m1).await;
+    assert!(matches!(reduced, VerdictState::Pass(_)), "{reduced:?}");
+    assert!(declared(Some(b), "demo").await.is_none());
+    let text = format!(
+        "{GATE_RECIPE}[[step]]\nname = \"full\"\non = [\"nightly\"]\nrun = \"true\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         [release]\npaths = [\"g.txt\"]\nsteps = [\"full\"]\n"
+    );
+    hgl_ai_build::store::recipe_put(b, &text, None)
+        .await
+        .unwrap();
+    let release = declared(Some(b), "demo").await.expect("declared");
+    let path = |p: &str| ChangedPath {
+        path: p.into(),
+        previous_path: None,
+        status: "added".into(),
+    };
+    let states = vec![(name.to_string(), reduced.clone())];
+    // The reduced build of a release cut is no pass; of any other change it stands.
+    let refused = release
+        .demand(Some(b), "demo", &[path("g.txt")], states.clone())
+        .await;
+    assert!(
+        matches!(&refused[0].1, VerdictState::NotRun(why) if why.contains("lacks passed full")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        release
+            .demand(Some(b), "demo", &[path("other.txt")], states)
+            .await[0]
+            .1,
+        reduced
+    );
+    // The recipe that declares it is built as the nightly, and its pass stands.
+    let full = judged(b, &builds, name, &head, &m1).await;
+    assert!(matches!(full, VerdictState::Pass(_)), "{full:?}");
+    assert_ne!(full, reduced);
+    let held = release
+        .demand(
+            Some(b),
+            "demo",
+            &[path("g.txt")],
+            vec![(name.to_string(), full.clone())],
+        )
+        .await;
+    assert_eq!(held[0].1, full);
+    r.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gate_path_skips_pass_but_missing_requirements_block() {
     use crate::builds::VerdictState;

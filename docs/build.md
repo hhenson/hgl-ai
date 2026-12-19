@@ -1911,6 +1911,16 @@ including parser sources, and on all other triggers. Check a runtime change,
 a gate list edit and a parser-only change against the PR base when verifying
 rollout.
 
+A pull request that changes a path under the recipe's `[release]` `paths` (the release
+note's directory) is a release cut (hgl-ai#2441). The builder plans its gate build as
+the nightly, so it runs `test-full`, `sdk-full` and `sdk-sanitize-full` (the `macos-`
+steps on macOS) in place of `test` and the plain SDK sample. The land check and the
+merge gate hold each `pass` of a release cut to `[release]` `steps`: a pass whose build
+summary lacks one of them, passed, on its platform is a `not-run`, never a pass, so a
+release cut cannot land on the reduced gate. Other pull requests keep the reduced gate.
+A comparison the forge cannot complete does not show a release cut. The train's
+projected builds read no release declaration.
+
 ### Earlier builder timer proposal (hgl-ai#766, superseded)
 
 Status: proposed, not implemented. Rules BUILD-21 to BUILD-25. A builder timer has two

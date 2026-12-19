@@ -2287,6 +2287,15 @@ impl<F: Forge> Gather<'_, F> {
             .map_err(|e| reason(&e))?;
             states.push((name.clone(), state));
         }
+        // A release cut gates on the nightly's steps (hgl-ai#2441). An unread comparison
+        // is already a missing line of the gate.
+        if let Ok(changes) = comparison
+            && let Some(release) = crate::gate::release::declared(Some(self.bus), self.repo).await
+        {
+            states = release
+                .demand(Some(self.bus), self.repo, changes, states)
+                .await;
+        }
         Ok(Verdicts::States(states))
     }
 

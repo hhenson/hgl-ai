@@ -233,6 +233,7 @@ fn changed_list(stdout: &str) -> Option<(u32, String)> {
     Some((u32::try_from(names.len()).ok()?, list))
 }
 
+#[cfg(test)]
 pub(crate) fn plan<'a>(
     exec: &dyn Executor,
     ws: &Workspace,
@@ -240,11 +241,37 @@ pub(crate) fn plan<'a>(
     trigger: &Trigger,
     named: Option<&[String]>,
 ) -> Vec<(&'a Step, StepPlan)> {
+    plan_release(exec, ws, steps, trigger, named, None)
+}
+
+/// [`plan`], where `release` holds the recipe's release paths.
+pub(crate) fn plan_release<'a>(
+    exec: &dyn Executor,
+    ws: &Workspace,
+    steps: Vec<&'a Step>,
+    trigger: &Trigger,
+    named: Option<&[String]>,
+    release: Option<&[String]>,
+) -> Vec<(&'a Step, StepPlan)> {
     if steps.iter().all(|s| s.paths.is_none() && s.on.is_none()) {
         return steps
             .into_iter()
             .map(|step| (step, StepPlan::default()))
             .collect();
+    }
+    // A pull request that changes a release path gates as the nightly does (hgl-ai#2441).
+    // An unavailable comparison stays a pull request: it cannot say it is a release.
+    if let (
+        Trigger::PullRequest {
+            base: Some(base),
+            full: false,
+        },
+        Some(paths),
+    ) = (trigger, release)
+        && let Some(head) = comparison_head(exec, ws, base)
+        && compare(exec, ws, Some((base, &head)), paths) == Selection::Matched
+    {
+        return plan_release(exec, ws, steps, &Trigger::Nightly, named, None);
     }
     let comparison = match trigger {
         Trigger::PullRequest {
@@ -870,6 +897,60 @@ paths = ["docs/**"]
                 assert_eq!(all[sanitized_full.as_str()], sdk);
                 assert_eq!(all.contains_key(core), platform == Platform::Macos);
                 assert!(runtime.iter().all(|name| all.contains_key(name.as_str())));
+            }
+        }
+    }
+
+    /// hgl-ai#2441: a pull request that changes a release path runs the nightly's steps on
+    /// each platform, and any other pull request keeps the reduced gate.
+    #[test]
+    fn a_release_cut_gates_as_the_nightly_and_other_prs_keep_the_reduced_gate() {
+        let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+        let release = recipe.release.as_ref().unwrap();
+        for (platform, prefix) in [(Platform::Linux, ""), (Platform::Macos, "macos-")] {
+            let steps = recipe.plan(platform, None).unwrap();
+            let ran = |path: &'static str| {
+                let exec = FakeExec {
+                    diff_changed: false,
+                    tree: Some(vec![path]),
+                    fail: false,
+                };
+                plan_release(
+                    &exec,
+                    &ws(),
+                    steps.clone(),
+                    &pr(),
+                    recipe.named_patterns().as_deref(),
+                    Some(&release.globs()),
+                )
+                .into_iter()
+                .filter(|(_, p)| !p.is_skipped())
+                .map(|(s, _)| s.name.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+            };
+            let held = release.steps_on(&recipe, platform);
+            assert!(held.contains(&"test-full") && held.len() >= 3, "{held:?}");
+            for path in [
+                "docs/releases/2026.12.6.md",
+                "docs/releases/2026.12.6/guards.hgl",
+            ] {
+                let cut = ran(path);
+                for name in &held {
+                    assert!(cut.contains(*name), "{prefix} {path}: {name}");
+                }
+                assert!(!cut.contains("test") && !cut.contains(&format!("{prefix}sdk-plain")));
+            }
+            for path in [
+                "README.md",
+                "crates/hgl_parser/src/lib.rs",
+                "docs/releases.md",
+            ] {
+                let gate = ran(path);
+                assert!(gate.contains("test"), "{prefix} {path}");
+                assert!(
+                    held.iter().all(|name| !gate.contains(*name)),
+                    "{prefix} {path}"
+                );
             }
         }
     }

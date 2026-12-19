@@ -36,6 +36,10 @@
 //! repo = "compiler"
 //! rev = "d92d91d159c84a02343112bb92c667efd7983e41"
 //!
+//! [release]                                 # a release cut gates as the nightly (hgl-ai#2441)
+//! paths = ["docs/releases"]                 # a change to or under one makes the PR a release cut
+//! steps = ["test-full"]                     # nightly steps its passing builds must hold
+//!
 //! [[generated]]                             # files a step regenerates and checks (hgl-ai#1750)
 //! step = "conformance-map"                  # the step that fails when they are stale
 //! paths = ["tests/conformance/rule-map.json"] # exact repository-relative files
@@ -86,6 +90,56 @@ pub struct Recipe {
     /// Files the repository generates, each set with the step that checks them.
     #[serde(default, rename = "generated", skip_serializing_if = "Vec::is_empty")]
     pub generated: Vec<Generated>,
+    /// A pull request that cuts a release gates on the nightly's steps (hgl-ai#2441).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
+}
+
+/// What makes a pull request a release cut, and the steps its passing builds must hold.
+/// The builder plans such a pull request as the nightly; the land check refuses a
+/// passing build of one that lacks any of `steps` on its platform.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Release {
+    /// Repository-relative files or directories, no patterns: a change to one, or under
+    /// one, makes the pull request a release cut.
+    pub paths: Vec<String>,
+    /// Steps that must have passed, each for the platforms it applies to.
+    pub steps: Vec<String>,
+}
+
+impl Release {
+    /// Whether a changed path is one of `paths` or under one.
+    pub fn covers(&self, path: &str) -> bool {
+        self.paths.iter().any(|p| {
+            path == p
+                || path
+                    .strip_prefix(p.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    /// The globs of `paths` and of everything under each, for a path comparison.
+    pub fn globs(&self) -> Vec<String> {
+        self.paths
+            .iter()
+            .flat_map(|p| [p.clone(), format!("{p}/**")])
+            .collect()
+    }
+
+    /// The required steps that run on `platform`.
+    pub fn steps_on(&self, recipe: &Recipe, platform: Platform) -> Vec<&str> {
+        self.steps
+            .iter()
+            .map(String::as_str)
+            .filter(|n| {
+                recipe
+                    .steps
+                    .iter()
+                    .any(|s| s.name == *n && s.applies(platform))
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -525,6 +579,27 @@ impl Recipe {
         {
             return bad("inert must be repository-relative globs".into());
         }
+        if let Some(release) = &self.release {
+            let at = |m: &str| RecipeError::Invalid(format!("release: {m}"));
+            if release.paths.is_empty() || !release.paths.iter().all(|p| generated_path_ok(p)) {
+                return Err(at("paths must be repository-relative files or directories"));
+            }
+            if release.steps.is_empty() {
+                return Err(at("steps must be nonempty"));
+            }
+            for n in &release.steps {
+                let Some(step) = self.steps.iter().find(|s| s.name == *n) else {
+                    return Err(at(&format!("step {n:?} is not in the recipe")));
+                };
+                if step
+                    .on
+                    .as_deref()
+                    .is_some_and(|on| !on.contains(&StepTrigger::Nightly))
+                {
+                    return Err(at(&format!("step {n:?} does not run in the nightly")));
+                }
+            }
+        }
         let mut seen = BTreeSet::new();
         let mut declared = BTreeSet::new();
         for g in &self.generated {
@@ -841,6 +916,41 @@ time = "40m"
         for (text, want) in bad {
             let e = Recipe::parse(text).unwrap_err().to_string();
             assert!(e.contains(want), "{text}: {e}");
+        }
+    }
+
+    /// hgl-ai#2441: a release declaration names real nightly steps and plain paths.
+    #[test]
+    fn a_release_declaration_names_nightly_steps_and_plain_paths() {
+        let steps = "[[step]]\nname = \"full\"\non = [\"nightly\"]\nrun = \"x\"\n\
+                     [[step]]\nname = \"quick\"\non = [\"pull-request\"]\nrun = \"x\"\n";
+        let ok = Recipe::parse(&format!(
+            "repo = \"x\"\n[release]\npaths = [\"docs/releases\"]\nsteps = [\"full\"]\n{steps}"
+        ))
+        .unwrap();
+        let release = ok.release.as_ref().unwrap();
+        assert!(release.covers("docs/releases/1.md") && release.covers("docs/releases"));
+        assert!(!release.covers("docs/releases-old.md") && !release.covers("docs"));
+        assert_eq!(release.globs(), ["docs/releases", "docs/releases/**"]);
+        assert_eq!(release.steps_on(&ok, Platform::Linux), ["full"]);
+        for (decl, why) in [
+            ("paths = []\nsteps = [\"full\"]", "paths"),
+            ("paths = [\"docs/**\"]\nsteps = [\"full\"]", "paths"),
+            ("paths = [\"../up\"]\nsteps = [\"full\"]", "paths"),
+            ("paths = [\"docs\"]\nsteps = []", "steps"),
+            (
+                "paths = [\"docs\"]\nsteps = [\"gone\"]",
+                "not in the recipe",
+            ),
+            ("paths = [\"docs\"]\nsteps = [\"quick\"]", "nightly"),
+        ] {
+            let err = Recipe::parse(&format!("repo = \"x\"\n[release]\n{decl}\n{steps}"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("release") && err.contains(why),
+                "{decl}: {err}"
+            );
         }
     }
 

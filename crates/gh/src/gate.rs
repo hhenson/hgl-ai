@@ -35,6 +35,7 @@ pub(crate) mod generated;
 pub(crate) mod order;
 pub(crate) mod owner_questions;
 pub(crate) mod policy;
+pub(crate) mod release;
 pub(crate) mod signoff;
 pub(crate) mod stack;
 pub(crate) mod waiver;
@@ -2280,6 +2281,16 @@ async fn fill<F: Forge>(
                 ))
                 .await?;
                 out.push((name.clone(), st));
+            }
+            // A release cut gates on the nightly's steps (hgl-ai#2441).
+            if !out.is_empty()
+                && let Some(release) = release::declared(bus, repo).await
+            {
+                let paths = match &f.comparison {
+                    Some(paths) if base == main => paths.clone(),
+                    _ => Box::pin(comparison(forge, repo, base, &head)).await?,
+                };
+                out = release.demand(bus, repo, &paths, out).await;
             }
             f.verdicts = Some(out);
         }
