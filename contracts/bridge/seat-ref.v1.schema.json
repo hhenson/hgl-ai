@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "seat-ref.v1: a seat in a field that v2 wrote as a short string (hgl-ai#2465). A part, not a message: an example is the value. v3 writes it as its parts (seat-parts.v1, page 3 point 8). A bare string is v2's written seat name and is LEGACY ONLY: it keeps v2's records and fixtures readable, and a v3 unit that publishes never writes one for a worker. No unit reads a role, a repository or a number out of it, nor keys by it: `review-final-x` is a review of the repository `final-x` and a final review of `x` alike. Defined here, in the bridge's contracts, and kept until hgl-ai#2448 gives the common shape; a field that only v3 writes (an asker, a note's `to` in `send`) takes seat-parts.v1 alone.",
+  "oneOf": [
+    {
+      "$ref": "./seat-parts.v1.schema.json",
+      "description": "v3: the seat by its parts."
+    },
+    {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "v2 check_seat: a written seat name. Legacy only."
+    }
+  ]
+}

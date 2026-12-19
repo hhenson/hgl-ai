@@ -1,0 +1,200 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "kind": {
+      "enum": [
+        "review"
+      ],
+      "description": "v2 ReceiptKind, narrowed to review; absent means review. A sign-off is evt.roles.signoff."
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+      "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+    },
+    "pr": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A full commit."
+    },
+    "main": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A full commit."
+    },
+    "review_base": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A stack delta: the exact predecessor it left out."
+    },
+    "reviewer": {
+      "$ref": "../bridge/seat-ref.v1.schema.json",
+      "description": "The reviewer, a seat (seat-ref.v1): a v3 receipt names the worker by its parts, so a review of `final-x` and a final review of `x` stay two reviewers. A bare string is v2's written name, legacy only: nothing reads a role or a task out of it."
+    },
+    "family": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "A model family."
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "verdict": {
+      "enum": [
+        "clean",
+        "findings"
+      ]
+    },
+    "evidence": {
+      "type": "string"
+    },
+    "limitations": {
+      "type": "string"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "rule": {
+            "type": "string",
+            "minLength": 1,
+            "description": "An existing pre-check id that should have caught it."
+          }
+        },
+        "description": "v2 ReceiptFinding."
+      }
+    },
+    "disputes": {
+      "type": "object",
+      "description": "Finding rule to outcome (v2 BTreeMap).",
+      "additionalProperties": {
+        "enum": [
+          "upheld",
+          "false-positive"
+        ]
+      }
+    },
+    "batch": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "tip": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "A full commit."
+    },
+    "members": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "pr": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "head": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "A full commit."
+          },
+          "verdict": {
+            "enum": [
+              "clean",
+              "findings"
+            ]
+          },
+          "evidence": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pr",
+          "head",
+          "verdict",
+          "evidence"
+        ]
+      },
+      "description": "v2 BatchMemberVerdict."
+    },
+    "receipt_identity": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "v2 Note.receipt_identity: (role, family, model), stamped by the bridge."
+    },
+    "receipt_effort": {
+      "type": "string",
+      "minLength": 1
+    },
+    "receipt_checkout": {
+      "type": "object",
+      "properties": {
+        "owner_approval": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "stream": {
+          "type": "string",
+          "minLength": 1
+        },
+        "request": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "base": {
+          "type": "string",
+          "minLength": 1
+        },
+        "main": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full commit."
+        }
+      },
+      "required": [
+        "request",
+        "base",
+        "main"
+      ],
+      "description": "v2 ReviewCheckout: the checkout the review ran in."
+    }
+  },
+  "description": "evt.roles.receipt: a reviewer's receipt (PROTO-19), one head, or a batch. From v2 ReviewReceipt or BatchReviewReceipt (crates/proto/src/records.rs) with the note's receipt_identity, receipt_effort and receipt_checkout. Left out: none of ReviewReceipt. The receipt of docs/protocol.md is the `protocol-md` example. `approved`: v2's note of that kind is the controller's verdict; here the verdict `clean` of a receipt is a reviewer's, as its sender (env.seat, env.role) says, and the architect's is evt.roles.signoff. Roles keeps v2's receipt parser (a `receipt` note's ReviewReceipt) and routes by its kind: a parsed receipt of kind `signoff`, the architect's (v2 fn signoff, crates/gh/src/verdict.rs), goes out as evt.roles.signoff, never as this event, so the lander reads the two as different evidence. `reviewer` is seat-ref.v1 (hgl-ai#2465).",
+  "oneOf": [
+    {
+      "required": [
+        "repo",
+        "pr",
+        "head",
+        "main",
+        "reviewer",
+        "family",
+        "model",
+        "verdict",
+        "evidence"
+      ],
+      "description": "ReviewReceipt."
+    },
+    {
+      "required": [
+        "repo",
+        "batch",
+        "tip",
+        "main",
+        "members",
+        "reviewer",
+        "family",
+        "model"
+      ],
+      "description": "BatchReviewReceipt."
+    }
+  ]
+}

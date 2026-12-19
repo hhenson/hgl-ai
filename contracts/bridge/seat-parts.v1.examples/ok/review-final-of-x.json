@@ -1,0 +1,6 @@
+{
+  "kind": "worker",
+  "role": "review-final",
+  "repo": "x",
+  "issue": 7
+}

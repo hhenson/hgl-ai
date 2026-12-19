@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+    },
+    "review": {
+      "type": "object",
+      "properties": {
+        "stream": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Filled by the bridge for each delivered member."
+        },
+        "earlier_scope": {
+          "type": "array",
+          "items": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": "v2 (main, delta predecessor) of the earlier receipt: two items."
+        },
+        "review_base": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A delta's predecessor, independent of the checkout's merge base."
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1 where the reviewer has no receipt on the pull request."
+        },
+        "earlier": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "From round 2: the head of the reviewer's latest receipt."
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "The receipt note's stream sequence."
+              },
+              "reviewer": {
+                "$ref": "../bridge/seat-ref.v1.schema.json",
+                "description": "v2 StampedFinding.reviewer: the reviewer, a seat (seat-ref.v1); a bare string is v2's written name, legacy only."
+              },
+              "link": {
+                "type": "string",
+                "maxLength": 515
+              },
+              "text": {
+                "type": "string",
+                "maxLength": 1200
+              }
+            },
+            "required": [
+              "seq",
+              "reviewer",
+              "link",
+              "text"
+            ],
+            "description": "v2 StampedFinding."
+          },
+          "description": "The findings receipts at `earlier`, oldest first (at most 6)."
+        },
+        "set": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "A stream sequence."
+            },
+            "members": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "pr": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "head": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$",
+                    "description": "A full commit."
+                  }
+                },
+                "required": [
+                  "pr",
+                  "head"
+                ]
+              }
+            }
+          },
+          "required": [
+            "id",
+            "members"
+          ],
+          "description": "v2 ReviewSet: round-1 requests sent one reviewer together."
+        }
+      },
+      "required": [
+        "round"
+      ],
+      "description": "v2 ReviewStamp (crates/proto/src/review_stamp.rs). Left out: none."
+    },
+    "base": {
+      "type": "string",
+      "minLength": 1,
+      "description": "v2 Note.base: the ref the tree starts from, where not main."
+    },
+    "priority": {
+      "enum": [
+        "normal",
+        "high"
+      ],
+      "description": "v2 NotePriority; absent is normal."
+    }
+  },
+  "required": [
+    "text"
+  ],
+  "description": "note.review: the coordinator's: review one pull request at one head (env.about), full or as a delta with the findings to check. From v2 kind `review` with Note.review. Body of a v2 Note (crates/proto/src/note.rs), less the envelope: created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about; Note.body is `text`. Left out: kind (the envelope's kind), id and v (the envelope's). A stamped finding's `reviewer` is seat-ref.v1 (hgl-ai#2465)."
+}

@@ -1,0 +1,43 @@
+{
+  "env": {
+    "id": "evt-0009-7c1e",
+    "kind": "evt.roles.receipt",
+    "v": 2,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "pr": 40,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+    },
+    "seat": "seat-r",
+    "role": "reviewer"
+  },
+  "body": {
+    "kind": "signoff",
+    "repo": "demo",
+    "pr": 40,
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "main": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344",
+    "reviewer": "seat-r",
+    "family": "gpt",
+    "model": "gpt-5",
+    "verdict": "findings",
+    "evidence": "One P1.",
+    "findings": [
+      {
+        "rule": "PC-12"
+      }
+    ],
+    "disputes": {
+      "PC-10": "false-positive"
+    },
+    "receipt_effort": "high",
+    "receipt_checkout": {
+      "request": 115923,
+      "base": "main",
+      "main": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344"
+    }
+  }
+}

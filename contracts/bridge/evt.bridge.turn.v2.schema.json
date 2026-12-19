@@ -1,0 +1,645 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "phase": {
+      "enum": [
+        "started",
+        "ended",
+        "failed",
+        "round-end-done"
+      ],
+      "description": "Added (card). v2 publishes only a failure as an event. `round-end-done` (#2445): a statement of its own, under an id of its own, that the round end which a turn owed is done."
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+      "description": "v2 turn id: <UTC>-<host>-<seat>-<instance>-<n> (turns.rs check_id)."
+    },
+    "host": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "seat": {
+      "$ref": "./seat-parts.v1.schema.json"
+    },
+    "role": {
+      "enum": [
+        "controller",
+        "architect",
+        "triage",
+        "implementor",
+        "reviewer",
+        "debugger",
+        "test-writer",
+        "pin-updater",
+        "screen",
+        "designer"
+      ],
+      "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408)."
+    },
+    "runtime": {
+      "enum": [
+        "claude",
+        "codex",
+        "agy",
+        "kimi"
+      ],
+      "description": "v2 Runtime."
+    },
+    "family": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "The family of the model that the turn runs; null for a role that runs no model (a round end alone, the pin updater's, a `landed` turn). Stamped by the bridge, never by the model: a review's independence is checked against every turn that wrote the change."
+    },
+    "model": {
+      "type": "string",
+      "maxLength": 128
+    },
+    "effort": {
+      "type": "string",
+      "minLength": 1
+    },
+    "target": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "inbox",
+            "tree"
+          ]
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+          "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "review": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "description": "v2 TurnTarget.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "inbox"
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "tree"
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        }
+      ]
+    },
+    "started_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+    },
+    "ended_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "outcome": {
+      "enum": [
+        "running",
+        "clean",
+        "quota",
+        "failed",
+        "stopped",
+        "shutdown",
+        "blocked",
+        "busy",
+        "prep-failed",
+        "cannot-start",
+        "displaced"
+      ],
+      "description": "v2 TurnRecord.outcome, as roles writes it; `displaced` (added): a bind with `--over` decided the end, and the bridge that took the bind published it."
+    },
+    "trigger": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "A stream sequence."
+          },
+          "delivery": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "A stream sequence."
+          },
+          "kind": {
+            "type": "string",
+            "description": "v2 Kind of a note."
+          },
+          "from": {
+            "$ref": "./seat-ref.v1.schema.json",
+            "description": "v2 TurnTrigger.from: the note's sender, a seat (seat-ref.v1); a bare string is v2's written name, legacy only."
+          },
+          "to": {
+            "$ref": "./seat-ref.v1.schema.json",
+            "description": "v2 TurnTrigger.to: the seat the note was for (seat-ref.v1); a bare string is v2's written name, legacy only. A v3 turn's own seat is `seat`."
+          },
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+            "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+          },
+          "issue": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+          },
+          "preview": {
+            "type": "string",
+            "maxLength": 1024
+          }
+        },
+        "required": [
+          "seq",
+          "delivery",
+          "kind",
+          "from",
+          "to",
+          "at",
+          "preview"
+        ],
+        "description": "v2 TurnTrigger."
+      },
+      "description": "The notes that woke the turn."
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "enum": [
+              "note",
+              "github",
+              "command",
+              "decision",
+              "status"
+            ]
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+          },
+          "note_kind": {
+            "type": "string",
+            "description": "v2 Kind of a note."
+          },
+          "to": {
+            "$ref": "./seat-ref.v1.schema.json",
+            "description": "v2 TurnAction.to: the seat a note went to (seat-ref.v1); a bare string is v2's written name, legacy only."
+          },
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+            "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+          },
+          "issue": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "head": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "A full commit."
+          },
+          "op": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "argv": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "exit": {
+            "type": "integer"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 512
+          }
+        },
+        "required": [
+          "kind",
+          "at"
+        ],
+        "description": "v2 TurnAction."
+      }
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 8192
+    },
+    "error": {
+      "type": "string",
+      "maxLength": 512
+    },
+    "thinking": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "summary",
+            "full",
+            "none"
+          ]
+        },
+        "runtime": {
+          "enum": [
+            "claude",
+            "codex",
+            "agy",
+            "kimi"
+          ],
+          "description": "v2 Runtime."
+        },
+        "text": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "runtime",
+        "text"
+      ],
+      "description": "v2 TurnThinking."
+    },
+    "runbook": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "const": "controller.runbook"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "key",
+        "revision"
+      ],
+      "description": "v2 TurnRunbook."
+    },
+    "files_changed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "note": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "kind": {
+          "type": "string",
+          "description": "v2 Kind of a note."
+        },
+        "from": {
+          "$ref": "./seat-ref.v1.schema.json",
+          "description": "v2 EventNoteRef.from: the note's sender. v3 writes a seat by its parts (seat-ref.v1); a bare string is v2's written name, legacy only."
+        }
+      },
+      "required": [
+        "seq",
+        "kind",
+        "from"
+      ],
+      "description": "v2 EventNoteRef: the note the run handled, by stream sequence. `notes` names every admitted note durably."
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The note's envelope id: its key in doc.bridge.note."
+          },
+          "seq": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "A stream sequence."
+          },
+          "kind": {
+            "type": "string",
+            "description": "v2 Kind of a note."
+          },
+          "from": {
+            "$ref": "./seat-ref.v1.schema.json",
+            "description": "v2 EventNoteRef.from: the note's sender. v3 writes a seat by its parts (seat-ref.v1); a bare string is v2's written name, legacy only."
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "description": "v2 EventNoteRef, with the note's envelope id added."
+      },
+      "description": "Added (card): every note the turn admitted, by envelope id, in the order admitted: each note of a coalesced turn, and for a restart failure each note that doc.bridge.seat's turn lists. Empty only for a turn with no note: a probe, a round end alone (`from_turn` names the turn that owed), and a turn that the `ready` override started (`override` names it). Reader check: a turn that a note started names at least one note, and each named note's doc.bridge.note.<id> has this turn as its end; a probe, a round end alone and a turn with `override` name none, and each is over by its ended or failed alone. The coordinator holds a note over only when a turn's ended or failed names it."
+    },
+    "override": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "Added (card): the envelope id of the `ready` override request (req.bridge.override) that started the turn. It is the turn's cause where `notes` is empty: its ended or failed answers that request, also after a restart."
+    },
+    "ending": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "crashed",
+            "limit",
+            "start-failed",
+            "controller-ended",
+            "allowance-spent",
+            "restart"
+          ],
+          "description": "v2 EventEnding; restart is added (card): a turn the bridge found started and not ended."
+        },
+        "exit": {
+          "type": "integer"
+        },
+        "why": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "limit": {
+          "enum": [
+            "time",
+            "memory"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "description": "v2 EventEnding (crates/proto/src/events.rs).",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "crashed",
+                "allowance-spent",
+                "restart"
+              ]
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "limit"
+            }
+          },
+          "required": [
+            "limit"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "start-failed"
+            }
+          },
+          "required": [
+            "why"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "controller-ended"
+            }
+          },
+          "required": [
+            "reason"
+          ]
+        }
+      ]
+    },
+    "progress": {
+      "type": "string",
+      "maxLength": 4096
+    },
+    "retry": {
+      "type": "object",
+      "properties": {
+        "cause": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "wait_secs": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "cause",
+        "attempt",
+        "count",
+        "wait_secs"
+      ],
+      "description": "v2 EventRetry."
+    },
+    "task": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ],
+      "description": "Added (#2445): the turn's task."
+    },
+    "binding": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Added (#2445): the number of the worker's or topic's binding that the turn ran under."
+    },
+    "account": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Added (#2445): the binding's account; none where no model runs."
+    },
+    "can_write": {
+      "type": "boolean",
+      "description": "Added (#2445): whether the turn can write the task's branch. The lander's chain of turns that wrote a change is the ends with this true, linked by their heads."
+    },
+    "start_head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Added (#2445): the head of the task's tree at which the turn started."
+    },
+    "end_head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Added (#2445), at its end: the head that its round end left (`round-end-done`: the head committed for the owing turn). An end whose round end is owed carries the head that was committed for it, where one was; where its work was left uncommitted it has none, and the head of its link is in the `round-end-done` that states the round end done (lander card)."
+    },
+    "forge_has": {
+      "type": "boolean",
+      "description": "Added (#2445), at its end: the forge has `end_head`. false: the round end is owed."
+    },
+    "owed_host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "Added (#2445): an end whose round end is owed: the host that owes it."
+    },
+    "from_turn": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "Added (#2445): the end id of the turn whose work this one started from, where another turn left it (an owed round end). `round-end-done`: the end id of the turn that owed."
+    },
+    "carried": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Added (coordinator card): a worker's first turn of a task carried from v2, stamped by the bridge from the binding: the head that v2 left."
+    },
+    "wrote": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{0,22}$"
+      },
+      "description": "Added (coordinator card): with `carried`, the families that v2 recorded for that head."
+    }
+  },
+  "required": [
+    "phase",
+    "id",
+    "host",
+    "seat"
+  ],
+  "description": "evt.bridge.turn: a turn started, ended or failed, with its note and its ending, and that an owed round end was done. From v2 TurnRecord (crates/proto/src/turns.rs) and the `failed` Event: ending, note, progress, retry (crates/proto/src/events.rs). Left out of TurnRecord: v (the envelope's). Added: phase, notes and override (card); ending, note, progress and retry (v2 Event); for workers bound to a task (#2445): task, binding, account, can_write, start_head, end_head, forge_has, owed_host, from_turn, and `seat` as its parts (seat-parts.v1). An end has one order: it is decided in doc.bridge.seat.<seat>, then published here under the id that the turn's start named, then marked published there; it is published once and never changed, and two bridges that publish it publish one id and one content. A turn whose push the forge refused ends with `forge_has` false and its round end owed; that it is done later is `round-end-done`, under an id of its own, so a recovery never takes an earlier writer's work into its own span. The lander reads the chain of turns that wrote a change from these ends (`can_write`, `start_head`, `end_head`, `family`), and `hgl-ai bridge override turns TASK` publishes them again under their first ids. Seat references of the v2 records (trigger from and to, actions to, note and notes from) are seat-ref.v1: a seat's parts, or v2's written name, which is legacy only (hgl-ai#2465).",
+  "oneOf": [
+    {
+      "properties": {
+        "phase": {
+          "const": "started"
+        }
+      },
+      "required": [
+        "started_at",
+        "notes",
+        "family",
+        "can_write"
+      ]
+    },
+    {
+      "properties": {
+        "phase": {
+          "const": "ended"
+        }
+      },
+      "required": [
+        "started_at",
+        "notes",
+        "family",
+        "can_write",
+        "ended_at",
+        "duration_ms",
+        "outcome"
+      ]
+    },
+    {
+      "properties": {
+        "phase": {
+          "const": "failed"
+        }
+      },
+      "required": [
+        "started_at",
+        "notes",
+        "family",
+        "can_write",
+        "ended_at",
+        "outcome",
+        "ending"
+      ]
+    },
+    {
+      "properties": {
+        "phase": {
+          "const": "round-end-done"
+        },
+        "forge_has": {
+          "const": true
+        }
+      },
+      "required": [
+        "from_turn",
+        "binding",
+        "family",
+        "end_head",
+        "forge_has"
+      ],
+      "description": "Round end done: names the turn that owed (`id` its turn id, `from_turn` its end's id), its binding and family, and the head committed for it, which the forge has. Its own envelope id is the bridge's, taken from the owing end's id, so it is published once."
+    }
+  ]
+}

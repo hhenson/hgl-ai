@@ -1,0 +1,26 @@
+{
+  "env": {
+    "id": "note-2502-7c1e",
+    "kind": "note.debug",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "x",
+      "issue": 7,
+      "ask": "evt-0034-7c1e",
+      "step": "dec-311"
+    }
+  },
+  "body": {
+    "text": "Debug run 20261218-170500-9c2e41 for the reviewer.\n",
+    "run": "20261218-170500-9c2e41",
+    "asker": {
+      "kind": "worker",
+      "role": "review-final",
+      "repo": "x",
+      "issue": 7
+    },
+    "ask": "evt-0034-7c1e"
+  }
+}

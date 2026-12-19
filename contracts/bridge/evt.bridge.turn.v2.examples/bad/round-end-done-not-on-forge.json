@@ -1,0 +1,33 @@
+{
+  "env": {
+    "id": "evt-0502-7c1e",
+    "kind": "evt.bridge.turn",
+    "v": 2,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    }
+  },
+  "body": {
+    "phase": "round-end-done",
+    "id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "host": "host-a",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "binding": 1,
+    "family": "claude",
+    "end_head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "forge_has": false,
+    "from_turn": "evt-0501-7c1e"
+  }
+}
