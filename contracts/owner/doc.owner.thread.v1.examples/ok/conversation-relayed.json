@@ -1,0 +1,18 @@
+{
+  "id": "c-89ab4567",
+  "kind": "conversation",
+  "title": "The release cadence",
+  "state": "open",
+  "seat": "seat-a",
+  "created_at": "20261201T090000Z",
+  "updated_at": "20261201T093000Z",
+  "messages": [
+    { "sender": "owner", "user": "slack:U0123", "at": "20261201T090000Z", "body": "Can we release weekly?" },
+    { "sender": "seat-a", "at": "20261201T091500Z", "body": "Yes, from the next tag." },
+    { "sender": "owner", "user": "owner", "at": "20261201T093000Z", "body": "Good.", "relayed": true }
+  ],
+  "seq": 7,
+  "older": 3,
+  "cut": true,
+  "a_field_a_later_version_adds": true
+}

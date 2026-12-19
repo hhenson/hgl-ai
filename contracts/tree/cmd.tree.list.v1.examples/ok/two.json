@@ -1,0 +1,40 @@
+{
+  "args": [
+    "--stale",
+    "--local",
+    "--json"
+  ],
+  "exit": 0,
+  "result": [
+    {
+      "host": "host-a",
+      "seat": "seat-a",
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "review": false,
+      "path": "work/demo-12",
+      "branch": "q12-fix",
+      "created_at": "20261218T163300Z",
+      "size_bytes": 912000000,
+      "age_secs": 3600,
+      "kind": "task"
+    },
+    {
+      "host": "host-a",
+      "key": "host-a=demo=40=test",
+      "task": {
+        "repo": "demo",
+        "issue": 40
+      },
+      "review": true,
+      "path": "work/demo-40.review",
+      "branch": null,
+      "created_at": "20261218T163300Z",
+      "age_secs": null,
+      "stale": "closed",
+      "kind": "test"
+    }
+  ]
+}

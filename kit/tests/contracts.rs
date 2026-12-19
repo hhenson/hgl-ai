@@ -10,21 +10,33 @@ fn manifest() -> &'static Path {
 
 #[test]
 fn every_example_under_contracts() {
-    let root = manifest().join("../contracts");
-    // hgl-ai#2382 adds contracts/; until it lands there is nothing to check.
-    if !root.is_dir() {
-        eprintln!(
-            "SKIPPED: {} does not exist yet (hgl-ai#2382)",
-            root.display()
-        );
-        return;
-    }
-    contract::examples(&[root]).assert_clean();
+    contract::examples(&[manifest().join("../contracts")]).assert_clean();
+}
+
+/// The gate fails where its contract tree is absent, and where the tree holds no contract.
+#[test]
+fn a_missing_contract_tree_fails_the_gate() {
+    let absent = std::env::temp_dir().join(format!("kit-absent-{}", hgl_ai_kit::hub::new_id()));
+    let report = contract::examples(std::slice::from_ref(&absent));
+    assert!(!report.findings.is_empty(), "{report:?}");
+    let caught = std::panic::catch_unwind(|| report.assert_clean());
+    assert!(caught.is_err());
+    let empty = std::env::temp_dir().join(format!("kit-empty-{}", hgl_ai_kit::hub::new_id()));
+    std::fs::create_dir_all(&empty).unwrap();
+    let caught = std::panic::catch_unwind(|| {
+        contract::examples(std::slice::from_ref(&empty)).assert_clean()
+    });
+    std::fs::remove_dir_all(&empty).unwrap();
+    assert!(caught.is_err());
 }
 
 #[test]
 fn every_example_of_the_kit_fixtures() {
-    contract::examples(&[manifest().join("tests/fixtures/contracts")]).assert_clean();
+    contract::examples(&[
+        contract::common(),
+        manifest().join("tests/fixtures/contracts"),
+    ])
+    .assert_clean();
 }
 
 #[test]

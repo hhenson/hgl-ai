@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use hgl_ai_kit::command::{self, Command, Done};
 use hgl_ai_kit::testing::contract;
-use hgl_ai_kit::testing::player::{OPERATOR, Player};
-use hgl_ai_kit::{Changed, Ctx, Draft, Handled, Message, Override, Service, Unit, WayOutcome};
+use hgl_ai_kit::testing::player::{Fixtures, OPERATOR, Player};
+use hgl_ai_kit::{
+    Changed, Ctx, Draft, Handled, Message, Override, Reply, Service, Unit, WayOutcome,
+};
 use serde_json::json;
 
 hgl_ai_kit::command_player_test!();
@@ -17,7 +19,10 @@ fn manifest() -> &'static Path {
 }
 
 fn contracts() -> Vec<PathBuf> {
-    vec![manifest().join("tests/fixtures/contracts")]
+    vec![
+        contract::common(),
+        manifest().join("tests/fixtures/contracts"),
+    ]
 }
 
 /// A `unit.toml` in a directory of its own, which goes when the test is done with it.
@@ -65,7 +70,7 @@ async fn a_unit_that_breaks_its_contracts_is_found() {
         Service::new("careless", "v1", hub)
             .boot(chrono::DateTime::UNIX_EPOCH, None)
             .started(chrono::DateTime::UNIX_EPOCH)
-            .consume(&["evt.feed.>"])
+            .consume(&["evt.feed.say"])
             .start(Careless)
     })
     .await;
@@ -112,7 +117,7 @@ async fn a_record_of_its_own_needs_no_contract() {
         Service::new("keeper", "v1", hub)
             .boot(chrono::DateTime::UNIX_EPOCH, None)
             .started(chrono::DateTime::UNIX_EPOCH)
-            .consume(&["evt.feed.>"])
+            .consume(&["evt.feed.say"])
             .start(Keeper)
     };
     let report = contract::service(&contracts(), &toml, start).await;
@@ -468,7 +473,7 @@ async fn a_dependency_that_cannot_be_answered_is_a_finding() {
             Service::new("asker", "v1", hub)
                 .boot(chrono::DateTime::UNIX_EPOCH, None)
                 .started(chrono::DateTime::UNIX_EPOCH)
-                .consume(&["evt.feed.>"])
+                .consume(&["evt.feed.say"])
                 .start(Asker { refuses: false })
         },
     )
@@ -487,7 +492,7 @@ async fn a_unit_with_dependencies_is_supplied_and_answered() {
             Service::new("asker", "v1", hub)
                 .boot(chrono::DateTime::UNIX_EPOCH, None)
                 .started(chrono::DateTime::UNIX_EPOCH)
-                .consume(&["evt.feed.>"])
+                .consume(&["evt.feed.say"])
                 .start(Asker { refuses })
         })
         .await;
@@ -508,4 +513,608 @@ async fn a_unit_with_dependencies_is_supplied_and_answered() {
             );
         }
     }
+}
+
+const COUNTER: &str = "name = \"asker\"\nconsumes = [\"evt.feed.say.v1\", \"doc.keeper.shelf.v1\", \"req.keeper.count.v1\"]\n";
+
+/// Reads the shelf at `main`, and asks the keeper to count: it needs the count done, with
+/// its value, and refuses a thing it is told where it is not.
+struct Counter;
+
+#[async_trait]
+impl Unit for Counter {
+    async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
+        if m.body["text"].as_str().is_none_or(str::is_empty) {
+            return Handled::Refused("no text".into());
+        }
+        if !matches!(ctx.hub.doc_get("doc.keeper.shelf.main").await, Ok(Some(_))) {
+            return Handled::Stuck("no shelf".into());
+        }
+        let until = ctx.hub.clock().now() + chrono::Duration::hours(1);
+        let count = Draft::new("req.keeper.count", json!({ "n": 1 })).id(&m.env.id);
+        let Ok(hgl_ai_kit::Answer::Reply(reply)) = ctx.hub.request(count, until).await else {
+            return Handled::Stuck("no reply".into());
+        };
+        match hgl_ai_kit::Reply::of(&reply.body) {
+            Some((_, r))
+                if r.state == hgl_ai_kit::State::Done
+                    && r.value.as_ref().is_some_and(|v| v["n"].is_u64()) =>
+            {
+                Handled::Done
+            }
+            other => Handled::Refused(format!("no count: {other:?}")),
+        }
+    }
+}
+
+async fn count_with(fixtures: Fixtures) -> contract::Report {
+    let toml = unit_toml(COUNTER);
+    contract::service_with(
+        &contracts(),
+        &toml,
+        |player| player.fixtures = fixtures,
+        |hub| {
+            Service::new("asker", "v1", hub)
+                .boot(chrono::DateTime::UNIX_EPOCH, None)
+                .started(chrono::DateTime::UNIX_EPOCH)
+                .consume(&["evt.feed.say"])
+                .start(Counter)
+        },
+    )
+    .await
+}
+
+fn shelf_at_main() -> Fixtures {
+    Fixtures::new().doc("doc.keeper.shelf.v1", "main", json!({ "of": "e1" }))
+}
+
+/// A caller that needs a completed value gets the reply that its fixture gives, and not
+/// the `accepted` that every request gets without one.
+#[tokio::test]
+async fn a_caller_that_needs_a_completed_reply_is_given_one() {
+    let accepted = count_with(shelf_at_main()).await;
+    let all = accepted.findings.join("\n");
+    assert!(
+        all.contains("ok/1.json: Refused(\"no count: Some(("),
+        "{all}"
+    );
+    assert_eq!(accepted.findings.len(), 1, "{all}");
+    let counted = Fixtures::new()
+        .doc("doc.keeper.shelf.v1", "main", json!({ "of": "e1" }))
+        .reply("req.keeper.count.v1", Reply::value(json!({ "n": 3 })));
+    count_with(counted).await.assert_clean();
+    // The keeper's refusal is a reply too, and this caller refuses a thing on it.
+    let refused = shelf_at_main().reply("req.keeper.count.v1", Reply::refused("no count today"));
+    let all = count_with(refused).await.findings.join("\n");
+    assert!(all.contains("ok/1.json: Refused(\"no count"), "{all}");
+    assert!(all.contains("no count today"), "{all}");
+}
+
+/// Without a fixture a document is its `ok` example under its file name, where the
+/// fixtures give the key that the unit reads.
+#[tokio::test]
+async fn a_document_is_given_under_the_key_that_a_fixture_names() {
+    let all = count_with(Fixtures::new()).await.findings.join("\n");
+    assert!(all.contains("the unit is stuck"), "{all}");
+    assert!(all.contains("no shelf"), "{all}");
+}
+
+/// A fixture that is not what the unit consumes, a document that is not its contract's
+/// or a reply that is not `reply.v1` is a finding.
+#[tokio::test]
+async fn a_fixture_that_is_not_what_it_says_is_a_finding() {
+    let fixtures = shelf_at_main()
+        .doc("doc.keeper.shelf.v1", "empty", json!({ "of": "" }))
+        .bad_doc("doc.keeper.shelf.v1", "fine", json!({ "of": "e1" }))
+        .doc("doc.keeper.other.v1", "k", json!({}))
+        .reply("req.keeper.count.v1", Reply::refused(""))
+        .reply("req.keeper.other.v1", Reply::accepted());
+    let all = count_with(fixtures).await.findings.join("\n");
+    for expected in [
+        "fixture doc.keeper.shelf.v1 at empty: ",
+        "fixture doc.keeper.shelf.v1 at fine: a bad document passes",
+        "unit.toml does not consume a document doc.keeper.other.v1",
+        "fixture reply to req.keeper.count.v1: reply.v1: ",
+        "unit.toml does not consume a request req.keeper.other.v1",
+    ] {
+        assert!(all.contains(expected), "{expected}: {all}");
+    }
+}
+
+/// A unit's reader of the shelf: it reads the document by its name, as the unit does.
+async fn read_shelf(hub: std::sync::Arc<dyn hgl_ai_kit::Hub>, name: String) -> Result<(), String> {
+    let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
+    match doc.as_ref().and_then(|d| d.value["of"].as_str()) {
+        Some(of) if !of.is_empty() => Ok(()),
+        _ => Err(format!("{name} has no `of`")),
+    }
+}
+
+/// Each good document that a unit consumes goes through its reader and is accepted, and
+/// each bad one is refused.
+#[tokio::test]
+async fn good_and_bad_documents_go_through_the_reader() {
+    let toml = unit_toml(COUNTER);
+    let report = contract::documents(&contracts(), &toml, read_shelf).await;
+    report.assert_clean();
+    let played = report.played.join("\n");
+    assert!(played.contains("shelf.v1.examples/ok/1.json"), "{played}");
+    assert!(played.contains("shelf.v1.examples/bad/1.json"), "{played}");
+    // A reader that takes anything reads the bad one; one that refuses everything, the good.
+    let any = |_, _| async { Ok(()) };
+    let all = contract::documents(&contracts(), &toml, any)
+        .await
+        .findings
+        .join("\n");
+    assert!(
+        all.contains("bad/1.json: the unit reads doc.keeper.shelf.bad-1"),
+        "{all}"
+    );
+    let none = |_, name: String| async move { Err::<(), _>(format!("{name} refused")) };
+    let all = contract::documents(&contracts(), &toml, none)
+        .await
+        .findings
+        .join("\n");
+    assert!(
+        all.contains("ok/1.json: the unit refuses doc.keeper.shelf.1"),
+        "{all}"
+    );
+}
+
+/// The documents are the fixtures', under their keys, where a contract has any.
+#[tokio::test]
+async fn the_documents_of_the_fixtures_are_read_under_their_keys() {
+    let toml = unit_toml(COUNTER);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = std::sync::Arc::clone(&seen);
+    let read = move |hub, name: String| {
+        let record = std::sync::Arc::clone(&record);
+        async move {
+            record.lock().unwrap().push(name.clone());
+            read_shelf(hub, name).await
+        }
+    };
+    let report = contract::documents_with(
+        &contracts(),
+        &toml,
+        |player| {
+            player.fixtures = Fixtures::new()
+                .doc("doc.keeper.shelf.v1", "main", json!({ "of": "e1" }))
+                .doc("doc.keeper.shelf.v1", "side", json!({ "of": "e2" }))
+                .bad_doc("doc.keeper.shelf.v1", "broken", json!({ "of": 3 }));
+        },
+        read,
+    )
+    .await;
+    report.assert_clean();
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort();
+    // The contract's own examples are read beside them, under their file names.
+    assert_eq!(
+        seen,
+        [
+            "doc.keeper.shelf.1",
+            "doc.keeper.shelf.bad-1",
+            "doc.keeper.shelf.broken",
+            "doc.keeper.shelf.main",
+            "doc.keeper.shelf.side"
+        ]
+    );
+}
+
+const LIMITS: &str = "name = \"asker\"\nconsumes = [\"doc.keeper.limits.v1\"]\n";
+
+const LIMITS_ID: &str = "doc.keeper.limits.v1";
+
+/// The reader of the one document that is its contract's own name: it takes that name
+/// and no other, and a value with a limit.
+async fn read_limits_value(
+    hub: std::sync::Arc<dyn hgl_ai_kit::Hub>,
+    name: String,
+) -> Result<(), String> {
+    if name != "doc.keeper.limits" {
+        return Err(format!("{name} is not doc.keeper.limits"));
+    }
+    let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
+    let value = doc.map(|d| d.value).unwrap_or_default();
+    match value["limit"].as_u64() {
+        Some(n) if n >= 1 => Ok(()),
+        _ => Err(format!("no limit in {value}")),
+    }
+}
+
+/// The examples of a contract that is one document under its own name are that document,
+/// read one at a time; with no key given they are under their file names, which this
+/// reader refuses on the name.
+#[tokio::test]
+async fn the_examples_of_a_singleton_are_its_own_name() {
+    let toml = unit_toml(LIMITS);
+    let keyed = |player: &mut Player| player.fixtures = Fixtures::new().key(LIMITS_ID, "");
+    let report = contract::documents_with(&contracts(), &toml, keyed, read_limits_value).await;
+    report.assert_clean();
+    let played = report.played.join("\n");
+    for example in ["ok/1.json", "ok/2.json", "bad/1.json"] {
+        assert!(
+            played.contains(&format!("limits.v1.examples/{example}")),
+            "{played}"
+        );
+    }
+    let all = contract::documents(&contracts(), &toml, read_limits_value)
+        .await
+        .findings
+        .join("\n");
+    assert!(
+        all.contains("ok/1.json: the unit refuses doc.keeper.limits.1: "),
+        "{all}"
+    );
+    assert!(all.contains("is not doc.keeper.limits"), "{all}");
+}
+
+/// A good and a bad fixture of the one name are each read alone, and each takes the place
+/// of the example of its goodness that has the name.
+#[tokio::test]
+async fn a_fixture_of_a_singleton_takes_the_place_of_its_examples() {
+    let toml = unit_toml(LIMITS);
+    let report = contract::documents_with(
+        &contracts(),
+        &toml,
+        |player| {
+            player.fixtures = Fixtures::new()
+                .key(LIMITS_ID, "")
+                .doc(LIMITS_ID, "", json!({ "limit": 5 }))
+                .bad_doc(LIMITS_ID, "", json!({ "limit": 0 }));
+        },
+        read_limits_value,
+    )
+    .await;
+    report.assert_clean();
+    let played = report.played.join("\n");
+    assert_eq!(
+        played.matches("fixture doc.keeper.limits.v1 at ").count(),
+        2,
+        "{played}"
+    );
+    assert!(!played.contains("examples/"), "{played}");
+}
+
+const TASK: &str = "name = \"asker\"\nconsumes = [\"doc.keeper.task.v1\"]\n";
+const TASK_ID: &str = "doc.keeper.task.v1";
+
+/// The reader of a document keyed `<repo>.<n>`: the key is in its name, and the value
+/// must say the same and have a task number.
+async fn read_task(hub: std::sync::Arc<dyn hgl_ai_kit::Hub>, name: String) -> Result<(), String> {
+    let key = name.strip_prefix("doc.keeper.task.").ok_or("not a task")?;
+    let (repo, n) = key.split_once('.').ok_or("no `<repo>.<n>` key")?;
+    let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
+    let value = doc.map(|d| d.value).unwrap_or_default();
+    if value["repo"] != repo || value["n"].as_u64().map(|v| v.to_string()).as_deref() != Some(n) {
+        return Err(format!("{key} is not the key of {value}"));
+    }
+    match value["n"].as_u64() {
+        Some(n) if n >= 1 => Ok(()),
+        _ => Err(format!("no task number in {value}")),
+    }
+}
+
+fn task_key(value: &serde_json::Value) -> String {
+    format!(
+        "{}.{}",
+        value["repo"].as_str().unwrap_or("none"),
+        value["n"]
+    )
+}
+
+/// A contract keyed by a field of its value is written under that key, and its file names
+/// are not keys.
+#[tokio::test]
+async fn the_examples_of_a_structured_key_are_under_the_key_of_their_value() {
+    let toml = unit_toml(TASK);
+    let report = contract::documents_with(
+        &contracts(),
+        &toml,
+        |player| player.fixtures = Fixtures::new().key_of(TASK_ID, task_key),
+        read_task,
+    )
+    .await;
+    report.assert_clean();
+    assert_eq!(report.played.len(), 2, "{:?}", report.played);
+    let all = contract::documents(&contracts(), &toml, read_task)
+        .await
+        .findings
+        .join("\n");
+    assert!(
+        all.contains("ok/1.json: the unit refuses doc.keeper.task.1: no `<repo>.<n>` key"),
+        "{all}"
+    );
+}
+
+/// A key that is not a document's is a finding, and not a document.
+#[tokio::test]
+async fn a_key_that_is_not_a_document_name_is_a_finding() {
+    let toml = unit_toml(TASK);
+    let spaced = |_: &serde_json::Value| "a key with spaces".to_owned();
+    let report = contract::documents_with(
+        &contracts(),
+        &toml,
+        |player| player.fixtures = Fixtures::new().key_of(TASK_ID, spaced),
+        read_task,
+    )
+    .await;
+    let all = report.findings.join("\n");
+    assert!(all.contains("ok/1.json: doc.keeper.task."), "{all}");
+    assert!(all.contains("is not a document name"), "{all}");
+    assert!(report.played.is_empty());
+    // A key for a contract the unit does not consume is a finding too.
+    let toml = unit_toml(COUNTER);
+    let report = contract::documents_with(
+        &contracts(),
+        &toml,
+        |player| player.fixtures = Fixtures::new().key(TASK_ID, ""),
+        read_shelf,
+    )
+    .await;
+    let all = report.findings.join("\n");
+    assert!(
+        all.contains("fixture key of doc.keeper.task.v1: unit.toml does not consume"),
+        "{all}"
+    );
+}
+
+/// A bad fixture of the key of an example does not take the example's place: the good
+/// example is still read, and still given to the service.
+#[tokio::test]
+async fn a_bad_fixture_leaves_the_good_example_in_place() {
+    let toml = unit_toml(COUNTER);
+    let report = contract::documents_with(
+        &contracts(),
+        &toml,
+        |player| {
+            player.fixtures =
+                Fixtures::new().bad_doc("doc.keeper.shelf.v1", "1", json!({ "of": 3 }));
+        },
+        read_shelf,
+    )
+    .await;
+    report.assert_clean();
+    let played = report.played.join("\n");
+    assert!(played.contains("shelf.v1.examples/ok/1.json"), "{played}");
+    assert!(
+        played.contains("fixture doc.keeper.shelf.v1 at 1"),
+        "{played}"
+    );
+    // The asker reads the shelf at 1, which only the good example gives.
+    let toml = unit_toml(ASKER);
+    let report = contract::service_with(
+        &contracts(),
+        &toml,
+        |player| {
+            player.fixtures =
+                Fixtures::new().bad_doc("doc.keeper.shelf.v1", "1", json!({ "of": 3 }));
+        },
+        |hub| {
+            Service::new("asker", "v1", hub)
+                .boot(chrono::DateTime::UNIX_EPOCH, None)
+                .started(chrono::DateTime::UNIX_EPOCH)
+                .consume(&["evt.feed.say"])
+                .start(Asker { refuses: false })
+        },
+    )
+    .await;
+    report.assert_clean();
+}
+
+fn unit_of_asker(consumes: &[&str]) -> hgl_ai_kit::testing::player::UnitToml {
+    hgl_ai_kit::testing::player::UnitToml {
+        name: "asker".into(),
+        consumes: consumes.iter().map(|c| (*c).to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+/// A service is given one value for each name: the good fixtures of a contract and not its
+/// examples, the later of two of one key, and the first of examples that share a key.
+#[tokio::test]
+async fn a_service_is_given_one_value_for_each_document() {
+    let written = |player: &Player| -> Vec<(String, serde_json::Value)> {
+        player
+            .hub
+            .writes()
+            .into_iter()
+            .map(|w| (w.name, w.value))
+            .collect()
+    };
+    // Fixtures are given in place of the examples, and the later of one key wins.
+    let mut player = Player::new(&contracts()).unwrap();
+    player.fixtures = Fixtures::new()
+        .doc("doc.keeper.shelf.v1", "main", json!({ "of": "first" }))
+        .doc("doc.keeper.shelf.v1", "main", json!({ "of": "second" }))
+        .doc("doc.keeper.shelf.v1", "side", json!({ "of": "e2" }));
+    let unit = unit_of_asker(&["doc.keeper.shelf.v1"]);
+    assert_eq!(player.supply_docs(&unit).await, Vec::<String>::new());
+    let names: Vec<_> = written(&player).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["doc.keeper.shelf.main", "doc.keeper.shelf.side"]);
+    assert_eq!(written(&player)[0].1["of"], "second");
+    // Examples that share a key are one document: the first.
+    let mut player = Player::new(&contracts()).unwrap();
+    player.fixtures = Fixtures::new().key(LIMITS_ID, "");
+    let unit = unit_of_asker(&[LIMITS_ID]);
+    assert_eq!(player.supply_docs(&unit).await, Vec::<String>::new());
+    let writes = written(&player);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0].0, "doc.keeper.limits");
+    assert_eq!(writes[0].1["limit"], 2);
+}
+
+/// Each case is the only document: a sibling written for another case is not listed.
+#[tokio::test]
+async fn each_document_is_read_with_no_other() {
+    let toml = unit_toml("name = \"asker\"\nconsumes = [\"doc.keeper.shelf.v1\"]\n");
+    let alone = |hub: std::sync::Arc<dyn hgl_ai_kit::Hub>, name: String| async move {
+        let keys = hub
+            .doc_keys("doc.keeper.shelf.")
+            .await
+            .map_err(|e| e.to_string())?;
+        match keys == [name.clone()] {
+            true => read_shelf(hub, name).await,
+            false => Err(format!("not alone: {keys:?}")),
+        }
+    };
+    contract::documents(&contracts(), &toml, alone)
+        .await
+        .assert_clean();
+}
+
+/// A good document has a field that the reader does not know, and a reader that refuses
+/// it is found.
+#[tokio::test]
+async fn a_good_document_has_a_field_that_a_reader_does_not_know() {
+    let toml = unit_toml(COUNTER);
+    let unknown = hgl_ai_kit::testing::player::UNKNOWN;
+    let strict = move |hub: std::sync::Arc<dyn hgl_ai_kit::Hub>, name: String| async move {
+        let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
+        match doc.as_ref().is_some_and(|d| d.value.get(unknown).is_some()) {
+            true => Err("an unknown field".into()),
+            false => read_shelf(hub, name).await,
+        }
+    };
+    let all = contract::documents(&contracts(), &toml, strict)
+        .await
+        .findings
+        .join("\n");
+    assert!(
+        all.contains("ok/1.json: the unit refuses doc.keeper.shelf.1: an unknown field"),
+        "{all}"
+    );
+    // The bad one is refused as it is, and a reader that ignores the field is clean.
+    assert!(!all.contains("bad/1.json"), "{all}");
+    contract::documents(&contracts(), &toml, read_shelf)
+        .await
+        .assert_clean();
+}
+
+/// A reader that reads what its unit.toml does not consume is refused by the hub and
+/// found, whatever it does with the refusal.
+#[tokio::test]
+async fn an_undeclared_read_is_a_finding() {
+    let toml = unit_toml(COUNTER);
+    let sloppy = |hub: std::sync::Arc<dyn hgl_ai_kit::Hub>, name: String| async move {
+        // The refusal is dropped, as a unit that falls back to a default would.
+        drop(hub.doc_get("doc.keeper.mine.1").await);
+        drop(hub.doc_keys("doc.keeper.").await);
+        read_shelf(hub, name).await
+    };
+    let report = contract::documents(&contracts(), &toml, sloppy).await;
+    let all = report.findings.join("\n");
+    assert!(
+        all.contains("asker reads doc.keeper.mine.1, which unit.toml does not consume"),
+        "{all}"
+    );
+    assert!(
+        all.contains("asker reads doc.keeper.>, which unit.toml does not consume"),
+        "{all}"
+    );
+    assert_eq!(report.findings.len(), 2, "{all}");
+    // A read that its own unit names, or the `consumes` name, is not one.
+    let own = |hub: std::sync::Arc<dyn hgl_ai_kit::Hub>, name: String| async move {
+        let keys = hub
+            .doc_keys("doc.keeper.shelf.")
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(!keys.is_empty());
+        drop(
+            hub.doc_get("doc.asker.mine")
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+        read_shelf(hub, name).await
+    };
+    contract::documents(&contracts(), &toml, own)
+        .await
+        .assert_clean();
+}
+
+/// A service that consumes more of the hub than its unit.toml names does not start.
+#[tokio::test]
+async fn a_service_that_reads_beyond_its_consumes_is_found() {
+    let toml = unit_toml("name = \"wide\"\nconsumes = [\"evt.feed.say.v1\"]\n");
+    let report = contract::service(&contracts(), &toml, |hub| {
+        Service::new("wide", "v1", hub)
+            .boot(chrono::DateTime::UNIX_EPOCH, None)
+            .started(chrono::DateTime::UNIX_EPOCH)
+            .consume(&["evt.feed.>"])
+            .start(Careless)
+    })
+    .await;
+    let all = report.findings.join("\n");
+    assert!(
+        all.contains("wide did not start: the hub refused evt.feed.>"),
+        "{all}"
+    );
+    assert!(
+        all.contains("wide reads evt.feed.>, which unit.toml does not consume"),
+        "{all}"
+    );
+}
+
+const READER: &str = "name = \"reader\"\nconsumes = [\"file.reader.limits.v1\"]\n";
+
+/// A unit's reader of the file `file.reader.limits.v1`, as the value that it reads as.
+fn read_limits(value: &serde_json::Value) -> Result<(), String> {
+    match value["limit"].as_u64() {
+        Some(n) if n >= 1 => Ok(()),
+        _ => Err(format!("no limit in {value}")),
+    }
+}
+
+/// Each consumed file example goes through the reader: an `ok` one is read, with a field
+/// the reader does not know, and a `bad` one refused.
+#[test]
+fn each_file_example_goes_through_the_reader() {
+    let toml = unit_toml(READER);
+    let seen = std::cell::RefCell::new(Vec::new());
+    let report = contract::files(&contracts(), &toml, |id, v| {
+        seen.borrow_mut().push((id.to_owned(), v.clone()));
+        read_limits(v)
+    });
+    report.assert_clean();
+    assert_eq!(report.played.len(), 2, "{:?}", report.played);
+    let seen = seen.into_inner();
+    assert!(seen.iter().all(|(id, _)| id == "file.reader.limits.v1"));
+    let unknown = hgl_ai_kit::testing::player::UNKNOWN;
+    assert!(
+        seen.iter().any(|(_, v)| v.get(unknown).is_some()),
+        "{seen:?}"
+    );
+    assert!(seen.iter().any(|(_, v)| v["limit"] == 0), "{seen:?}");
+    // A reader that refuses what it does not know, takes nothing that is bad, or none.
+    let strict = contract::files(&contracts(), &toml, |_, v| match v.get(unknown) {
+        Some(_) => Err("unknown field".into()),
+        None => read_limits(v),
+    });
+    let all = strict.findings.join("\n");
+    assert!(
+        all.contains("ok/1.json: the unit refuses it: unknown field"),
+        "{all}"
+    );
+    let lax = contract::files(&contracts(), &toml, |_, _| Ok(()));
+    assert!(
+        lax.findings
+            .join("\n")
+            .contains("bad/1.json: the unit reads it")
+    );
+    let none = contract::files(&contracts(), &toml, |_, _| Err("no".into()));
+    assert!(
+        none.findings
+            .join("\n")
+            .contains("ok/1.json: the unit refuses it: no")
+    );
+}
+
+/// A unit that consumes no file has nothing to play, which `assert_clean` does not pass.
+#[test]
+fn a_unit_with_no_file_has_nothing_played() {
+    let toml = unit_toml(COUNTER);
+    let report = contract::files(&contracts(), &toml, |_, _| Ok(()));
+    assert!(report.findings.is_empty() && report.played.is_empty());
+    assert!(std::panic::catch_unwind(|| report.assert_clean()).is_err());
 }

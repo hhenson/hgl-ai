@@ -1,0 +1,40 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "draft": {
+      "kind": "report",
+      "to": "seat-a",
+      "body": "Cause: the clear is read after the answer.\n"
+    }
+  },
+  "reply": {
+    "ok": {
+      "seq": 116100,
+      "duplicate": false,
+      "note": {
+        "env": {
+          "id": "note-0020-7c1e",
+          "kind": "note.report",
+          "v": 1,
+          "time": "20261218T170000Z",
+          "sender": "bridge.host-b",
+          "about": {
+            "repo": "demo",
+            "issue": 12,
+            "ask": "evt-0021-7c1e"
+          },
+          "to": "seat-a",
+          "seat": "seat-b",
+          "role": "debugger"
+        },
+        "body": {
+          "of": "debug",
+          "ask": "evt-0021-7c1e",
+          "text": "Cause: the clear is read after the answer.\n"
+        }
+      },
+      "family": "claude",
+      "runtime": "claude"
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "01JFH3Q8Z5X9K2M4N6P8R0T2V8",
+    "kind": "req.owner.override",
+    "v": 1,
+    "time": "20261211T075900Z",
+    "sender": "operator",
+    "until": "20261211T080100Z"
+  },
+  "body": {
+    "way": "close",
+    "item": {
+      "id": "example-repo#2388"
+    },
+    "reason": "not a thread"
+  }
+}

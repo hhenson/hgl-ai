@@ -1,0 +1,8 @@
+{
+  "args": [
+    "--to",
+    "seat-a"
+  ],
+  "exit": 10,
+  "result": {}
+}

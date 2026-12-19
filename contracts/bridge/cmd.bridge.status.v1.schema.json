@@ -1,0 +1,589 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "description": "cmd.bridge.status: `hgl-ai bridge status --json`. From v2 bridge_status (crates/hgl-ai/src/cmd/state.rs), which prints one HostRecord per line; here the hosts are one list, and the notes that wait (card) are added, each with why it waits; a seat row has the seat's v3 state, as evt.bridge.seat: each worker with its task, its account and its model, and the number of its binding (#2445). It reads the hub, so it lists the seats of a bridge that is away.",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "hosts": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "host": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "bridge": {
+                    "type": "object",
+                    "properties": {
+                      "running_version": {
+                        "type": "string"
+                      },
+                      "running_commit": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{40}$",
+                        "description": "A full commit."
+                      },
+                      "started_at": {
+                        "type": "string"
+                      },
+                      "id": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "pid": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "upgrading": {
+                        "type": "boolean"
+                      },
+                      "draining_since": {
+                        "type": "string",
+                        "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                        "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "pid",
+                      "upgrading"
+                    ],
+                    "description": "v2 BridgeInstance."
+                  },
+                  "seats": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "profile": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "seat": {
+                          "$ref": "./seat-parts.v1.schema.json"
+                        },
+                        "role": {
+                          "enum": [
+                            "controller",
+                            "architect",
+                            "triage",
+                            "implementor",
+                            "reviewer",
+                            "debugger",
+                            "test-writer",
+                            "pin-updater",
+                            "screen",
+                            "designer"
+                          ],
+                          "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408)."
+                        },
+                        "runtime": {
+                          "enum": [
+                            "claude",
+                            "codex",
+                            "agy",
+                            "kimi"
+                          ],
+                          "description": "v2 Runtime."
+                        },
+                        "family": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,22}$",
+                          "description": "A model family."
+                        },
+                        "model": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "effort": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "turn": {
+                          "type": "object",
+                          "properties": {
+                            "notes_stream": {
+                              "type": "integer",
+                              "description": "v2's HGL_NOTES generation (i128)."
+                            },
+                            "handoff_seq": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "A stream sequence."
+                            },
+                            "through": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "A stream sequence."
+                            },
+                            "task": {
+                              "type": "object",
+                              "properties": {
+                                "repo": {
+                                  "type": "string",
+                                  "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                                  "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+                                },
+                                "issue": {
+                                  "type": "integer",
+                                  "minimum": 1
+                                }
+                              },
+                              "required": [
+                                "repo",
+                                "issue"
+                              ],
+                              "description": "v2 TaskKey."
+                            },
+                            "review": {
+                              "type": "boolean"
+                            },
+                            "started_at": {
+                              "type": "string",
+                              "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                              "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+                            },
+                            "runbook": {
+                              "type": "object",
+                              "properties": {
+                                "key": {
+                                  "const": "controller.runbook"
+                                },
+                                "revision": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                }
+                              },
+                              "required": [
+                                "key",
+                                "revision"
+                              ],
+                              "description": "v2 TurnRunbook."
+                            }
+                          },
+                          "required": [
+                            "started_at"
+                          ],
+                          "description": "v2 SeatTurn: the turn the seat runs now."
+                        },
+                        "held": {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "v2 SeatHeld.id: the hold's id; absent only where the hold could not be read (held to be safe)."
+                            },
+                            "reason": {
+                              "type": "string"
+                            },
+                            "queued": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "Notes the bridge keeps for the clear."
+                            },
+                            "rules": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "description": "Added (card): the revision of the rules document the hold acts on. Required where the hold was read."
+                            }
+                          },
+                          "required": [
+                            "reason",
+                            "queued"
+                          ],
+                          "description": "v2 SeatHeld. Either the hold was read, and it names the hold and the rules revision; or, v2's exception, it could not be read: no id, and no revision need be given.",
+                          "oneOf": [
+                            {
+                              "required": [
+                                "id",
+                                "rules"
+                              ],
+                              "description": "The hold was read."
+                            },
+                            {
+                              "properties": {
+                                "id": {
+                                  "maximum": -1,
+                                  "description": "Absent: an id is at least 0, so none passes here."
+                                }
+                              },
+                              "description": "The hold could not be read (v2's `the dispatch hold could not be read: ...`)."
+                            }
+                          ]
+                        },
+                        "activity": {
+                          "type": "object",
+                          "properties": {
+                            "observed_since": {
+                              "type": "string",
+                              "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                              "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+                            },
+                            "last_turn_ended_at": {
+                              "type": "string",
+                              "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                              "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+                            }
+                          },
+                          "required": [
+                            "observed_since"
+                          ],
+                          "description": "v2 SeatActivity."
+                        },
+                        "state": {
+                          "enum": [
+                            "idle",
+                            "busy",
+                            "waiting",
+                            "stopped",
+                            "limited",
+                            "off",
+                            "held"
+                          ],
+                          "description": "Added (card). v2 reads it from turn, held and activity. limited: the seat's account is spent; when it resets is the account's fact (evt.bridge.account, UsageRecord resets_at), not this event's, so the event gives no time."
+                        },
+                        "task": {
+                          "type": "object",
+                          "properties": {
+                            "repo": {
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+                            },
+                            "issue": {
+                              "type": "integer",
+                              "minimum": 1
+                            }
+                          },
+                          "required": [
+                            "repo",
+                            "issue"
+                          ],
+                          "description": "Added (#2445): a worker's task."
+                        },
+                        "account": {
+                          "type": "string",
+                          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                          "description": "Added (#2445): the account of the binding in force."
+                        },
+                        "binding": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "Added (#2445): the number of the binding in force."
+                        }
+                      },
+                      "required": [
+                        "seat",
+                        "role",
+                        "state"
+                      ],
+                      "description": "v2 SeatRecord, with the v3 seat state of evt.bridge.seat (Added (card): state, held.rules).",
+                      "oneOf": [
+                        {
+                          "properties": {
+                            "state": {
+                              "const": "held"
+                            }
+                          },
+                          "required": [
+                            "held"
+                          ],
+                          "description": "held names the hold: its id and rules revision, or that it could not be read."
+                        },
+                        {
+                          "properties": {
+                            "state": {
+                              "enum": [
+                                "idle",
+                                "busy",
+                                "waiting",
+                                "stopped",
+                                "limited",
+                                "off"
+                              ]
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  "memcap_gb": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "work_root_free_gb": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "min_free_gb": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "free_measured": {
+                    "type": "boolean"
+                  },
+                  "updated_at": {
+                    "type": "string",
+                    "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                    "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+                  },
+                  "accounts_capable": {
+                    "type": "boolean"
+                  },
+                  "seat_builds": {
+                    "enum": [
+                      "builder",
+                      "foreground"
+                    ]
+                  },
+                  "main_node": {
+                    "type": "boolean"
+                  },
+                  "can_sleep": {
+                    "type": "boolean"
+                  },
+                  "portable": {
+                    "type": "boolean"
+                  },
+                  "power": {
+                    "type": "object",
+                    "properties": {
+                      "state": {
+                        "enum": [
+                          "awake",
+                          "sleeping",
+                          "presumed-asleep"
+                        ]
+                      },
+                      "since": {
+                        "type": "integer"
+                      },
+                      "grace_until": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "state"
+                    ]
+                  },
+                  "down_since": {
+                    "type": "string",
+                    "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                    "description": "A host seen only in bridge-seen: its last confirmed heartbeat."
+                  }
+                },
+                "required": [
+                  "host",
+                  "seats",
+                  "memcap_gb",
+                  "work_root_free_gb",
+                  "updated_at"
+                ],
+                "description": "v2 HostRecord (crates/proto/src/records.rs), as `bridge status` prints it."
+              }
+            },
+            "notes": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "note": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                    "description": "The note's envelope id."
+                  },
+                  "seq": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "A stream sequence."
+                  },
+                  "kind": {
+                    "type": "string",
+                    "description": "v2 Kind of a note."
+                  },
+                  "sender": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "seat": {
+                    "$ref": "./seat-parts.v1.schema.json"
+                  },
+                  "revision": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "description": "The revision of its document (doc.bridge.note.<id>), as an override takes it (`--at`); null where it has none (`--at none`)."
+                  },
+                  "waits": {
+                    "enum": [
+                      "busy",
+                      "held",
+                      "limited",
+                      "stopped",
+                      "off",
+                      "wait",
+                      "unbound",
+                      "tree",
+                      "owed",
+                      "away"
+                    ],
+                    "description": "Why it starts no turn: the seat runs a turn, is held, is limited, is stopped under a restart hold, is off; the seat waits on an ask of the task (`ask`); the worker has no binding in force yet (`unbound`: its notes wait under its name); another worker's turn runs in the task's tree (`tree`); a round end is owed in that tree (`owed`); the seat's bridge is away."
+                  },
+                  "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The reason, for a person."
+                  },
+                  "task": {
+                    "type": "object",
+                    "properties": {
+                      "repo": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                        "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+                      },
+                      "issue": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    },
+                    "required": [
+                      "repo",
+                      "issue"
+                    ],
+                    "description": "v2 TaskKey: the note's task, where it has one."
+                  },
+                  "ask": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                    "description": "wait: the ask the seat waits on (doc.bridge.seat asks[].id)."
+                  }
+                },
+                "required": [
+                  "note",
+                  "seat",
+                  "revision",
+                  "waits"
+                ],
+                "description": "Added (card): a note that waits, with why.",
+                "oneOf": [
+                  {
+                    "properties": {
+                      "waits": {
+                        "const": "wait"
+                      }
+                    },
+                    "required": [
+                      "task",
+                      "ask"
+                    ],
+                    "description": "wait names the task and the ask."
+                  },
+                  {
+                    "properties": {
+                      "waits": {
+                        "enum": [
+                          "unbound",
+                          "tree",
+                          "owed"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "task"
+                    ],
+                    "description": "unbound, tree and owed name the task."
+                  },
+                  {
+                    "properties": {
+                      "waits": {
+                        "enum": [
+                          "busy",
+                          "held",
+                          "limited",
+                          "stopped",
+                          "off",
+                          "away"
+                        ]
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          "required": [
+            "hosts",
+            "notes"
+          ]
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            10
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A short stable reason, such as `in-use`."
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader."
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "args": [
+    "--request",
+    "make.json",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "seat-a has the tree",
+    "code": "in-use"
+  }
+}

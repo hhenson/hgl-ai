@@ -1,0 +1,20 @@
+{
+  "id": "q-0123abcd",
+  "kind": "question",
+  "title": "Pick the lowering rule",
+  "issue": "example-repo#980",
+  "priority": "p1",
+  "state": "answered",
+  "seat": "seat-a",
+  "created_at": "20261127T100000Z",
+  "updated_at": "20261127T110000Z",
+  "context": "Two rules apply.",
+  "question": "Which rule lowers first?",
+  "options": [ { "label": "a", "line": "The first" }, { "label": "b", "line": "The second" } ],
+  "suggested": "a",
+  "answer": { "choice": "accept", "option": "a", "note": "keep it simple", "user": "github:owner-login", "handle": "owner-a", "at": "20261127T110000Z" },
+  "messages": [
+    { "sender": "owner", "user": "github:owner-login", "handle": "owner-a", "at": "20261127T110000Z", "body": "Answer: accept a: The first (note: keep it simple) [owner-a, 27 Nov 11:00]" }
+  ],
+  "seq": 2
+}

@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "evt-0035-7c1e",
+    "kind": "evt.roles.asked",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "seat": "seat-a",
+    "role": "implementor"
+  },
+  "body": {
+    "ask": "tests",
+    "build": "20261218-164657-83181b",
+    "times": 0,
+    "text": "tests for the drain answer"
+  }
+}

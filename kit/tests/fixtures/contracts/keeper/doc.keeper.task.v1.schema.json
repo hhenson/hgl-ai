@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.keeper.task.v1: the value of `doc.keeper.task.<repo>.<n>`, whose key its value holds. A kit fixture.",
+  "type": "object",
+  "required": ["repo", "n"],
+  "properties": {
+    "repo": { "type": "string", "minLength": 1 },
+    "n": { "type": "integer", "minimum": 1 }
+  }
+}

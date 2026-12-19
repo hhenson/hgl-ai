@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "note-0013-7c1e",
+    "kind": "note.landed",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 26,
+      "head": "c96eccd171be8ab590fb91c71d17758869876a81"
+    },
+    "to": "seat-a"
+  },
+  "body": {
+    "text": "[claude] Landed on demo main: demo#26 at c96eccd1. Closes #26. Heads are in state/main.\n"
+  }
+}

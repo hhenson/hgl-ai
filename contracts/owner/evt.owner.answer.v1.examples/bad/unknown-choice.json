@@ -1,0 +1,4 @@
+{
+  "env": { "id": "01JFH4A0000000000000000004", "kind": "evt.owner.answer", "v": 1, "time": "20261127T110000Z", "sender": "owner" },
+  "body": { "id": "q-0123abcd", "type": "answer", "choice": "maybe" }
+}

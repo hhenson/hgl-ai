@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "01JFH3Q8Z5X9K2M4N6P8R0T2Y1",
+    "kind": "req.release.override",
+    "v": 1,
+    "time": "20261218T120000Z",
+    "sender": "operator",
+    "until": "20261218T120500Z"
+  },
+  "body": {
+    "way": "publish",
+    "item": {
+      "repo": "example-repo",
+      "head": "89abcdef0123456789abcdef0123456789abcdef"
+    },
+    "history": "squash",
+    "reason": "the macOS integration step cannot run: no builder (example-repo#2501)",
+    "thread": "q-0123abcd"
+  }
+}

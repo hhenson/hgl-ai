@@ -1,0 +1,26 @@
+{
+  "env": {
+    "id": "req-0032-7c1e",
+    "kind": "req.bridge.override",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "operator",
+    "until": "20261218T163900Z",
+    "reply": "_INBOX.operator.7c1e"
+  },
+  "body": {
+    "way": "move",
+    "item": {
+      "id": "note-0011-7c1e",
+      "at": 3
+    },
+    "reason": "the note's worker is released",
+    "thread": "q-0123abcd",
+    "value": {
+      "kind": "topic",
+      "name": "architect",
+      "repo": "demo",
+      "issue": 12
+    }
+  }
+}

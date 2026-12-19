@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "ask": {
+      "enum": [
+        "debug",
+        "tests"
+      ]
+    },
+    "build": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+      "description": "A build of the builder (v2 check_build_id)."
+    },
+    "run": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+      "description": "A test run of the tester (v2 check_build_id, as #2387 has it)."
+    },
+    "times": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000,
+      "description": "tests: Added (workflow 9): how many times each test is run; 1 where absent, as #2387's req.tester.run `times`. The coordinator sends it on in note.write-tests."
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+    }
+  },
+  "required": [
+    "ask",
+    "text"
+  ],
+  "description": "evt.roles.asked: a role asks for a debug of one build or test run, or for tests of one build, run `times` times. It names no seat. No v2 source. A debug names a build or a run, not both; tests name a build and no run.",
+  "oneOf": [
+    {
+      "properties": {
+        "ask": {
+          "const": "debug"
+        }
+      },
+      "required": [
+        "build"
+      ]
+    },
+    {
+      "properties": {
+        "ask": {
+          "const": "debug"
+        }
+      },
+      "required": [
+        "run"
+      ]
+    },
+    {
+      "properties": {
+        "ask": {
+          "const": "tests"
+        }
+      },
+      "required": [
+        "build"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "run"
+          ],
+          "description": "A run: matched beside the next branch, so refused. Only a debug names a run."
+        },
+        {
+          "description": "Any body."
+        }
+      ]
+    }
+  ]
+}

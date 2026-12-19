@@ -1,0 +1,8 @@
+{
+  "args": ["help", "--json"],
+  "exit": 1,
+  "result": {
+    "groups": [ { "group": "release", "unit": "release" } ],
+    "conflicts": [ { "group": "thread", "units": ["owner", "console"] } ]
+  }
+}

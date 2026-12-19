@@ -1,0 +1,12 @@
+{
+  "args": [
+    "--account",
+    "codex-a",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "codex: not installed",
+    "code": "not-installed"
+  }
+}

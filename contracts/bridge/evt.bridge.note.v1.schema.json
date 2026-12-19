@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.bridge.note: a note that the bridge took for a seat, and then its end (bridge card; workflow 14, a task's timeline). Its id, its seat and its task, its kind and its sender where the hub held the note (a drop of one that the hub no longer held has neither), and no body: the bridge never reads a body. `state` is `taken` when the bridge takes it for a seat, and `ended` with its end: a turn (the turn's id), a move (the seat that it was moved to) or a drop (with the reason, the clearing of a worker among them). The end is the one that doc.bridge.note.<id> records. v2 has no such event; the note's names are envelope.v1's.",
+  "type": "object",
+  "properties": {
+    "note": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The note's envelope id."
+    },
+    "kind": {
+      "type": "string",
+      "pattern": "^note\\.[a-z][a-z0-9_-]*$",
+      "description": "Its kind, as envelope.v1 kind. Required on `taken`; an end whose note the hub no longer held has none (doc.bridge.note keeps neither)."
+    },
+    "sender": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+      "description": "Its sender, as the hub checked it. Required on `taken`, as `kind` is."
+    },
+    "seat": {
+      "$ref": "./seat-parts.v1.schema.json"
+    },
+    "task": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ]
+    },
+    "state": {
+      "enum": [
+        "taken",
+        "ended"
+      ]
+    },
+    "end": {
+      "enum": [
+        "turn",
+        "move",
+        "drop"
+      ]
+    },
+    "turn": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+      "description": "v2 turn id (turns.rs check_id), opaque."
+    },
+    "moved_to": {
+      "$ref": "./seat-parts.v1.schema.json"
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "description": "A drop: why (an override's reason, or `cleared`)."
+    }
+  },
+  "required": [
+    "note",
+    "seat",
+    "state"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "state": {
+          "const": "taken"
+        },
+        "end": {
+          "maxLength": 0
+        }
+      },
+      "description": "Taken: no end yet.",
+      "required": [
+        "kind",
+        "sender"
+      ]
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "ended"
+        },
+        "end": {
+          "const": "turn"
+        }
+      },
+      "required": [
+        "end",
+        "turn"
+      ],
+      "description": "Ended by a turn."
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "ended"
+        },
+        "end": {
+          "const": "move"
+        }
+      },
+      "required": [
+        "end",
+        "moved_to"
+      ],
+      "description": "Ended here by a move."
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "ended"
+        },
+        "end": {
+          "const": "drop"
+        }
+      },
+      "required": [
+        "end",
+        "reason"
+      ],
+      "description": "Ended by a drop."
+    }
+  ]
+}

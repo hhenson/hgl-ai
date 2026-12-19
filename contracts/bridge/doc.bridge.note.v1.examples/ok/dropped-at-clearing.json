@@ -1,0 +1,18 @@
+{
+  "note": "note-2040-7c1e",
+  "seq": 116040,
+  "seat": {
+    "kind": "worker",
+    "role": "review",
+    "repo": "demo",
+    "issue": 20
+  },
+  "end": {
+    "kind": "drop",
+    "cleared": {
+      "revision": 9
+    },
+    "aside": "note-2040-7c1e",
+    "at": "20261219T101000Z"
+  }
+}

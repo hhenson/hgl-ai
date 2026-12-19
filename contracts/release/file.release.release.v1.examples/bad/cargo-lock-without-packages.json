@@ -1,0 +1,62 @@
+{
+  "release": [
+    {
+      "version": {
+        "source": "cargo-workspace",
+        "scheme": "year.month.count",
+        "tag": "{version}",
+        "sources": [
+          {
+            "kind": "cargo-workspace",
+            "path": "Cargo.toml"
+          },
+          {
+            "kind": "cargo-lock",
+            "path": "Cargo.lock"
+          },
+          {
+            "kind": "toml-key",
+            "path": "containers/versions.toml",
+            "key": "hgl_ai"
+          }
+        ]
+      },
+      "trigger": {
+        "kind": "tag",
+        "workflows": [
+          "Release"
+        ],
+        "timeout": "110m"
+      },
+      "target": [
+        {
+          "name": "assets",
+          "kind": "github-release",
+          "assets": [
+            "hgl-ai-{version}-{target}.tar.gz"
+          ],
+          "companions": [
+            "sigstore.json"
+          ],
+          "targets": [
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+            "aarch64-apple-darwin"
+          ],
+          "checksums": "sha256"
+        },
+        {
+          "name": "tap",
+          "kind": "homebrew-tap",
+          "repo": "homebrew-hgraph",
+          "formula": "hgl-ai",
+          "flow": "workflow-pr",
+          "checks": [
+            "linux-formula"
+          ],
+          "merge": false
+        }
+      ]
+    }
+  ]
+}

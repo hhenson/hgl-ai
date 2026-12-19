@@ -1,0 +1,8 @@
+{
+  "args": ["deploy", "status"],
+  "group": "deploy",
+  "unit": "deploy",
+  "program": "units/deploy/bin/hgl-ai-deploy",
+  "argv": ["deploy", "status"],
+  "exit": 10
+}

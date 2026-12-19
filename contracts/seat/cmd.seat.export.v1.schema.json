@@ -1,0 +1,172 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "cmd.seat.export: `<adaptor> export --request FILE --json` (seat adaptors card, #2445). A session, written out in the vendor's own form to the file that the request names (for this host's use only), tagged with the runtime, the runtime's version, the model and the account. It changes nothing of the session and needs no allowance. The bridge puts it on the hub as doc.bridge.bundle.<seat>.<n>. Exit 0 done, with `result`; 1 failed, with the reason; 2 a usage error (no `result`). v2 has no such command. Level: the model's (the session it reads is one binding's).",
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "request": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "The account: one login, whose directory the adaptor places by this name; no contract holds a path."
+        },
+        "binding": {
+          "type": "object",
+          "properties": {
+            "seat": {
+              "$ref": "../bridge/seat-parts.v1.schema.json"
+            },
+            "number": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "seat",
+            "number"
+          ],
+          "description": "A binding: the seat it serves (a worker, or a control seat's topic) and its number. Its copy of a session is one binding's."
+        },
+        "session": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The session to export, as the binding's record names it."
+        },
+        "out": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The file to write; for this host's use only."
+        }
+      },
+      "required": [
+        "account",
+        "binding",
+        "session",
+        "out"
+      ],
+      "description": "The request file's contents (`--request FILE`)."
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "const": 0
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "tags": {
+              "type": "object",
+              "properties": {
+                "runtime": {
+                  "enum": [
+                    "claude",
+                    "codex",
+                    "agy",
+                    "kimi"
+                  ],
+                  "description": "v2 Runtime."
+                },
+                "runtime_version": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "model": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9._:/+-]{1,128}$"
+                },
+                "account": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+                }
+              },
+              "required": [
+                "runtime",
+                "runtime_version",
+                "model",
+                "account"
+              ],
+              "description": "The tags of an exported session."
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "tags",
+            "bytes",
+            "sha256"
+          ]
+        }
+      },
+      "required": [
+        "request",
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "const": 1
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "enum": [
+                "no-session",
+                "forgotten"
+              ],
+              "description": "A short stable reason."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader."
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "const": 2
+        },
+        "result": {
+          "type": "null"
+        }
+      },
+      "description": "A usage error: usage on stderr."
+    }
+  ]
+}
