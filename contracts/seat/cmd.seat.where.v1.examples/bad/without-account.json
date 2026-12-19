@@ -1,0 +1,22 @@
+{
+  "args": [
+    "--request",
+    "req.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "binding": {
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "number": 2
+    }
+  },
+  "result": {
+    "dir": "d"
+  }
+}

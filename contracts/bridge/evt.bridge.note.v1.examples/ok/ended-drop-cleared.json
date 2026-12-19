@@ -1,0 +1,31 @@
+{
+  "env": {
+    "id": "evt-0304-7c1e",
+    "kind": "evt.bridge.note",
+    "v": 1,
+    "time": "20261219T101000Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 20
+    }
+  },
+  "body": {
+    "note": "note-2040-7c1e",
+    "kind": "note.review",
+    "sender": "coordinator",
+    "seat": {
+      "kind": "worker",
+      "role": "review",
+      "repo": "demo",
+      "issue": 20
+    },
+    "task": {
+      "repo": "demo",
+      "issue": 20
+    },
+    "state": "ended",
+    "end": "drop",
+    "reason": "cleared"
+  }
+}

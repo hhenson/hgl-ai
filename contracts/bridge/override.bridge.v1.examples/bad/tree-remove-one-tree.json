@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "req-0034-7c1e",
+    "kind": "req.bridge.override",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "operator",
+    "until": "20261218T163900Z",
+    "reply": "_INBOX.operator.7c1e"
+  },
+  "body": {
+    "way": "tree-remove",
+    "item": {
+      "id": "host-a=demo=12=debug",
+      "host": "host-a"
+    },
+    "reason": "the task closed and its place outlived it"
+  }
+}

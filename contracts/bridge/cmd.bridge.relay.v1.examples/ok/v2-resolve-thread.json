@@ -1,0 +1,17 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "resolve_thread": {
+      "repo": "demo",
+      "pr": 7,
+      "head": "1986084a04bead310c6fae048f7358762f36f02a",
+      "thread": 42,
+      "reply": "fixed"
+    }
+  },
+  "reply": {
+    "ok": {
+      "outcome": "resolved"
+    }
+  }
+}

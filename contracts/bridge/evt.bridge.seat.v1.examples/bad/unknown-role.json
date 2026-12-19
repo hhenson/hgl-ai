@@ -1,0 +1,27 @@
+{
+  "env": {
+    "id": "evt-0005-7c1e",
+    "kind": "evt.bridge.seat",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "host": "host-a",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "janitor",
+    "runtime": "codex",
+    "family": "gpt",
+    "model": "test-model",
+    "state": "idle",
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    }
+  }
+}

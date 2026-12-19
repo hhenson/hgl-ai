@@ -1,0 +1,43 @@
+{
+  "args": [
+    "--kind",
+    "debug",
+    "--run",
+    "20261218-170500-9c2e41",
+    "--body-file",
+    "why.md",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "seq": 116101,
+    "duplicate": false,
+    "note": {
+      "env": {
+        "id": "evt-0034-7c1e",
+        "kind": "evt.roles.asked",
+        "v": 1,
+        "time": "20261218T163400Z",
+        "sender": "bridge.host-a",
+        "about": {
+          "repo": "demo",
+          "issue": 12
+        },
+        "seat": "seat-a",
+        "role": "implementor"
+      },
+      "body": {
+        "ask": "debug",
+        "run": "20261218-170500-9c2e41",
+        "text": "drain test fails one time in five"
+      }
+    },
+    "repo": "demo",
+    "issue": 12,
+    "head": null,
+    "family": "claude",
+    "model": "claude-opus-5-5",
+    "runtime": "claude",
+    "comment_head": null
+  }
+}

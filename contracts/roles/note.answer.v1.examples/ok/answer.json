@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "note-0024-7c1e",
+    "kind": "note.answer",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "owner",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "ask": "q-0123abcd"
+    },
+    "to": "seat-a"
+  },
+  "body": {
+    "text": "[owner] Answer q-0123abcd: b. Use the card's wording.\n",
+    "by": "HPH"
+  }
+}

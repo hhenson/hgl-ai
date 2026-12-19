@@ -1,0 +1,70 @@
+{
+  "env": {
+    "id": "evt-1611-7c1e",
+    "kind": "evt.bridge.turn",
+    "v": 1,
+    "time": "20261219T123700Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 16
+    }
+  },
+  "body": {
+    "id": "20261219T120000Z-host-a-impl-demo-16-1-1",
+    "host": "host-a",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 16
+    },
+    "role": "implementor",
+    "runtime": "claude",
+    "family": "claude",
+    "model": "claude-opus-5-5",
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 16,
+      "review": false
+    },
+    "started_at": "20261219T120000Z",
+    "phase": "failed",
+    "ended_at": "20261219T123700Z",
+    "outcome": "failed",
+    "ending": {
+      "kind": "crashed",
+      "exit": 1
+    },
+    "note": {
+      "seq": 115923,
+      "kind": "assign",
+      "from": "coordinator"
+    },
+    "progress": "tests written",
+    "retry": {
+      "cause": "crash",
+      "attempt": 1,
+      "count": 2,
+      "wait_secs": 60
+    },
+    "notes": [
+      {
+        "id": "note-1601-7c1e",
+        "seq": 115923,
+        "kind": "assign",
+        "from": "coordinator"
+      }
+    ],
+    "task": {
+      "repo": "demo",
+      "issue": 16
+    },
+    "binding": 1,
+    "start_head": "d9d4e64ae6307b665ded31818ccaabc360589d00",
+    "can_write": true,
+    "end_head": "c0ea2788a5dae72f06120952a7891a478fe0bcc5",
+    "forge_has": true
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+    }
+  },
+  "description": "evt.roles.escaped: triage traced a defect to a landed change. From v2 Event kind `escaped`, which needs repo and commit: env.about names the landed change (repo, head) and the issue traced (issue). v2 has no publisher and no payload; the body is optional text."
+}

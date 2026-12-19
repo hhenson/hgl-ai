@@ -1,0 +1,42 @@
+{
+  "args": [
+    "--kind",
+    "debug",
+    "--run",
+    "20261218-170500-9c2e41",
+    "--body-file",
+    "why.md",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "seq": 116101,
+    "duplicate": false,
+    "note": {
+      "env": {
+        "kind": "evt.roles.asked",
+        "v": 1,
+        "time": "20261218T170100Z",
+        "sender": "bridge.host-a",
+        "about": {
+          "repo": "demo",
+          "issue": 12
+        },
+        "seat": "seat-a",
+        "role": "implementor"
+      },
+      "body": {
+        "ask": "debug",
+        "run": "20261218-170500-9c2e41",
+        "text": "fails one time in five"
+      }
+    },
+    "repo": "demo",
+    "issue": 12,
+    "head": null,
+    "family": "claude",
+    "model": "opus",
+    "runtime": "claude",
+    "comment_head": null
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "hosts": [],
+    "notes": [
+      {
+        "note": "note-0011-7c1e",
+        "seat": {
+          "kind": "worker",
+          "role": "debug",
+          "repo": "demo",
+          "issue": 12
+        },
+        "waits": "away"
+      }
+    ]
+  }
+}

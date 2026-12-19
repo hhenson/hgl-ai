@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "type": {
+      "enum": [
+        "ask",
+        "message",
+        "withdraw"
+      ],
+      "description": "v2 Body's serde tag, by variant: the agent's three."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "priority": {
+      "enum": [
+        "p1",
+        "p2",
+        "p3"
+      ],
+      "description": "v2 Priority."
+    },
+    "issue": {
+      "type": "string",
+      "description": "v2 Question.issue, as v2 writes it: v2 checks nothing there (crates/owner/src/event.rs); its writers use `R#N`."
+    },
+    "context": {
+      "type": "string"
+    },
+    "question": {
+      "type": "string",
+      "minLength": 1
+    },
+    "options": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,16}$",
+            "description": "v2 valid_label."
+          },
+          "line": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "label",
+          "line"
+        ]
+      },
+      "description": "v2 QOption."
+    },
+    "suggested": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,16}$",
+      "description": "One of the option labels."
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "description": "message: v2 Body::Message.body, named `text` as a note's is."
+    },
+    "reason": {
+      "type": "string",
+      "description": "withdraw: v2 Body::Withdraw.reason; may be empty."
+    }
+  },
+  "required": [
+    "type"
+  ],
+  "description": "evt.roles.question: a role's words to the owner in one thread: a question (`ask`), a message in its thread, or the question withdrawn. From v2 Body (crates/owner/src/event.rs, OWN-2), the agent's variants Ask, Message and Withdraw, which `hgl-ai ask`, `hgl-ai thread reply` and `hgl-ai thread withdraw` publish (crates/owner/src/lib.rs). The thread's id (v2 Event.id, `q-` and 8 hex) is env.about.ask; v2 Event's sender and at are env.sender and env.time, and its user and handle are the owner's, so left out. The owner unit makes it one thread.",
+  "oneOf": [
+    {
+      "properties": {
+        "type": {
+          "const": "ask"
+        }
+      },
+      "required": [
+        "title",
+        "priority",
+        "question"
+      ]
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "message"
+        }
+      },
+      "required": [
+        "text"
+      ]
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "withdraw"
+        }
+      }
+    }
+  ]
+}

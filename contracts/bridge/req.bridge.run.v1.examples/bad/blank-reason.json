@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "req-0026-7c1e",
+    "kind": "req.bridge.run",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "coordinator",
+    "until": "20261218T163900Z",
+    "reply": "_INBOX.coordinator.7c1e"
+  },
+  "body": {
+    "turn": "20261218T163300Z-host-a-seat-a-4242-7",
+    "reason": "",
+    "decision": {
+      "action": "end"
+    }
+  }
+}
