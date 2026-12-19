@@ -65,15 +65,20 @@ pub fn sign_in(runtime: Runtime, quoted_dir: &str) -> Option<(String, String)> {
 /// a login profile's `config_dir`, or the `CLAUDE_CONFIG_DIR` an env file names. An
 /// unresolvable hint from an unrelated profile is left out and blocks no seat.
 pub fn profile_dirs(cfg: &Config) -> Vec<(String, PathBuf)> {
+    profile_dirs_with(cfg, &|p| crate::expand(p).ok())
+}
+
+fn profile_dirs_with(
+    cfg: &Config,
+    expand: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Vec<(String, PathBuf)> {
     cfg.profile
         .iter()
         .filter_map(|(name, profile)| {
             let path = if let Some(path) = &profile.config_dir {
-                let path = crate::expand(path).ok()?;
-                crate::provider::canonical_or_missing(&path).ok()?
+                crate::provider::canonical_or_missing(&expand(path)?).ok()?
             } else {
-                let file = crate::expand(profile.env_file.as_deref()?).ok()?;
-                crate::provider::state_path_hint(&file)?
+                crate::provider::state_path_hint(&expand(profile.env_file.as_deref()?)?)?
             };
             Some((name.clone(), path))
         })
@@ -83,6 +88,16 @@ pub fn profile_dirs(cfg: &Config) -> Vec<(String, PathBuf)> {
 /// The checked directory of login profile `name`: private to the bridge user, apart from
 /// the runtime's native directory and from every other profile's.
 pub fn checked_dir(cfg: &Config, name: &str) -> Result<(Runtime, PathBuf), &'static str> {
+    checked_dir_with(cfg, name, &|p| crate::expand(p).ok())
+}
+
+/// [`checked_dir`] with the caller's `~` expansion: the installer expands against
+/// its own environment, the same home in service.
+pub fn checked_dir_with(
+    cfg: &Config,
+    name: &str,
+    expand: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Result<(Runtime, PathBuf), &'static str> {
     if !cfg!(target_os = "linux") {
         return Err("login profiles require Linux");
     }
@@ -91,8 +106,8 @@ pub fn checked_dir(cfg: &Config, name: &str) -> Result<(Runtime, PathBuf), &'sta
     if !supported(profile.runtime) {
         return Err("the profile's runtime takes no login directory");
     }
-    let path = crate::expand(path).map_err(|_| "invalid login directory")?;
-    let others = profile_dirs(cfg)
+    let path = expand(path).ok_or("invalid login directory")?;
+    let others = profile_dirs_with(cfg, expand)
         .into_iter()
         .filter_map(|(n, p)| (n != name).then_some(p))
         .collect::<Vec<_>>();

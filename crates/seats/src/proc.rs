@@ -477,7 +477,10 @@ impl AgentEnv {
                     | "ANTHROPIC_API_KEY"
                     | "ANTHROPIC_AUTH_TOKEN"
             ),
-            Self::Seat(Runtime::Codex) => matches!(key, "CODEX_HOME" | "OPENAI_API_KEY"),
+            // Both keys count as a native codex login at preflight (hgl-ai#2453).
+            Self::Seat(Runtime::Codex) => {
+                matches!(key, "CODEX_HOME" | "OPENAI_API_KEY" | "CODEX_API_KEY")
+            }
             Self::Seat(Runtime::Agy) => {
                 matches!(key, "GEMINI_API_KEY" | "AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
             }
@@ -2097,10 +2100,13 @@ mod tests {
                 AgentEnv::Seat(*rt).allows("ANTHROPIC_API_KEY".as_ref()),
                 *rt == Runtime::Claude
             );
-            assert_eq!(
-                AgentEnv::Seat(*rt).allows("OPENAI_API_KEY".as_ref()),
-                *rt == Runtime::Codex
-            );
+            for key in ["OPENAI_API_KEY", "CODEX_API_KEY"] {
+                assert_eq!(
+                    AgentEnv::Seat(*rt).allows(key.as_ref()),
+                    *rt == Runtime::Codex,
+                    "{key}"
+                );
+            }
             assert_eq!(
                 AgentEnv::Seat(*rt).allows("KIMI_CODE_HOME".as_ref()),
                 *rt == Runtime::Kimi
@@ -2174,6 +2180,32 @@ mod tests {
         assert_eq!(edit("CODEX_API_KEY"), Some(None));
         assert_eq!(edit("CODEX_HOME"), Some(Some("profile/codex-b".as_ref())));
         assert_eq!(edit("PATH"), None);
+    }
+
+    /// A native codex seat signed in by `CODEX_API_KEY` alone keeps the key on the
+    /// filtered (macOS) path, as preflight counts it (hgl-ai#2453).
+    #[test]
+    fn native_codex_seat_keeps_a_key_only_login() {
+        let spec = sh("", std::path::Path::new("."));
+        let mut cmd = unattended::command(&spec.program).unwrap();
+        cmd.env("CODEX_API_KEY", "bridge-codex-key");
+        configure_child_env(
+            &mut cmd,
+            AgentEnv::Seat(Runtime::Codex),
+            &spec,
+            Some(
+                ["CODEX_API_KEY", "HGL_AI_HUB_CREDENTIAL"]
+                    .into_iter()
+                    .map(OsString::from),
+            ),
+        );
+        let edits: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        let edit = |key: &str| edits.get(std::ffi::OsStr::new(key)).copied();
+        assert_eq!(
+            edit("CODEX_API_KEY"),
+            Some(Some("bridge-codex-key".as_ref()))
+        );
+        assert_eq!(edit("HGL_AI_HUB_CREDENTIAL"), Some(None));
     }
 
     #[test]

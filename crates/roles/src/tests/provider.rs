@@ -192,7 +192,7 @@ cat '{}'
         "w1",
         note(Kind::Assign, "w1", 17, "[codex] Assign: demo#17 Seventeen"),
     );
-    eventually("codex login assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    h.bus.wait_until(|| h.bus.events(a) == [Ev::Ack]).await;
     stop(tx, j).await;
     let saved = hgl_ai_tree::read_task(&h.work().join("w1/demo-17")).unwrap();
     assert_eq!(saved.sessions["codex@codex-b"], super::THREAD);
@@ -275,24 +275,22 @@ async fn codex_login_refusal_and_failover_use_each_account() {
         "w1",
         note(Kind::Assign, "w1", 18, "[codex] Assign: demo#18 Eighteen"),
     );
-    eventually("codex login failover completed", || {
-        h.bus.events(a) == [Ev::Ack]
-    })
-    .await;
+    h.bus.wait_until(|| h.bus.events(a) == [Ev::Ack]).await;
     // Both rows come from the turns' collection requests: the periodic collection
     // (15 minutes) does not run within the test.
-    eventually("codex refusal and both logins' usage", || {
-        h.bus.quota_refusals().len() == 1
-            && h.bus
-                .usage()
-                .iter()
-                .any(|r| r.profile.as_deref() == Some("first"))
-            && h.bus
-                .usage()
-                .iter()
-                .any(|r| r.profile.as_deref() == Some("second"))
-    })
-    .await;
+    h.bus
+        .wait_until(|| {
+            h.bus.quota_refusals().len() == 1
+                && h.bus
+                    .usage()
+                    .iter()
+                    .any(|r| r.profile.as_deref() == Some("first"))
+                && h.bus
+                    .usage()
+                    .iter()
+                    .any(|r| r.profile.as_deref() == Some("second"))
+        })
+        .await;
     stop(tx, j).await;
     let refusal = &h.bus.quota_refusals()[0];
     assert_eq!(refusal.runtime, Runtime::Codex);
@@ -339,12 +337,13 @@ async fn codex_login_failover_skips_same_account() {
         "w1",
         note(Kind::Assign, "w1", 19, "[codex] Assign: demo#19 Nineteen"),
     );
-    eventually("same codex account skipped", || {
-        !h.bus
-            .sent_containing("same or unresolved account")
-            .is_empty()
-    })
-    .await;
+    h.bus
+        .wait_until(|| {
+            !h.bus
+                .sent_containing("same or unresolved account")
+                .is_empty()
+        })
+        .await;
     stop(tx, j).await;
     assert_eq!(h.calls("codex").len(), 1);
     assert!(
@@ -401,10 +400,7 @@ esac
         "w1",
         note(Kind::Assign, "w1", 20, "[claude] Assign: demo#20 Twenty"),
     );
-    eventually("failover reached the signed-in login", || {
-        h.bus.events(a) == [Ev::Ack]
-    })
-    .await;
+    h.bus.wait_until(|| h.bus.events(a) == [Ev::Ack]).await;
     stop(tx, j).await;
     assert!(
         h.bus

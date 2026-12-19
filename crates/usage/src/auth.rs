@@ -182,12 +182,14 @@ pub fn login_refusal(cfg: &hgl_ai_config::Config, name: &str) -> Option<String> 
     match hgl_ai_config::login::checked_dir(cfg, name) {
         Err(why) => {
             let path = hgl_ai_config::expand(dir).ok();
-            // Only a directory that does not exist yet takes the create-and-sign-in
-            // fix; another refusal (platform, overlap, mode) names its own cause.
+            // Only a valid directory that does not exist yet takes the create-and-
+            // sign-in fix; another refusal (platform, path form, overlap, mode) names
+            // its own cause.
             let missing = cfg!(target_os = "linux")
                 && path.as_deref().is_some_and(|p| {
-                    std::fs::symlink_metadata(p)
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    hgl_ai_config::provider::plain_absolute(p)
+                        && std::fs::symlink_metadata(p)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
                 });
             let shown = path.as_deref().unwrap_or(Path::new(dir)).display();
             Some(match path.as_deref().filter(|_| missing) {
@@ -305,6 +307,33 @@ mod tests {
         .unwrap();
         assert_eq!(login_refusal(&cfg, "codex-b"), None);
         assert_eq!(login_refusal(&cfg, "unknown"), None);
+        // A relative path that does not exist names the path rule, not mkdir.
+        let relative: hgl_ai_config::Config = toml::from_str(
+            "host = \"test\"\n[profile.codex-r]\nruntime = \"codex\"\nconfig_dir = \"no-such-login-dir\"\n",
+        )
+        .unwrap();
+        let why = login_refusal(&relative, "codex-r").unwrap();
+        assert!(why.contains("absolute path"), "{why}");
+        assert!(
+            !why.contains("mkdir") && !why.contains("codex login"),
+            "{why}"
+        );
+    }
+
+    /// `CODEX_API_KEY` alone is a native codex login; the seat's filtered
+    /// environment keeps it (`seats::proc`). A login profile still drops it.
+    #[test]
+    fn a_codex_api_key_alone_is_a_native_login() {
+        let d = tempfile::tempdir().unwrap();
+        let native = ProbeCredentials::new(Some(d.path()), |k| {
+            (k == "CODEX_API_KEY").then(|| "fixture".into())
+        });
+        assert!(native.present(Runtime::Codex));
+        assert!(
+            !native
+                .login(Runtime::Codex, d.path())
+                .present(Runtime::Codex)
+        );
     }
 
     #[test]

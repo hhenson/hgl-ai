@@ -283,17 +283,26 @@ pub async fn configure(
         ));
     }
 
-    for (name, file, before) in skill::install_profiles(sys, &cfg)? {
-        let what = match before {
-            None => {
+    for (name, outcome) in skill::install_profiles(sys, &cfg)? {
+        let (file, before) = match outcome {
+            Ok(done) => done,
+            Err(skill::Skipped::NoDir) => {
                 sys.say(&format!(
                     "skill: profile {name} skipped (no login directory yet; sign it in and rerun)"
                 ));
                 continue;
             }
-            Some(Status::Missing) => "installed",
-            Some(Status::Stale) => "updated",
-            Some(Status::Current) => "current",
+            Err(skill::Skipped::Refused(why)) => {
+                sys.say(&format!(
+                    "skill: profile {name} skipped ({why}; fix the login directory and rerun)"
+                ));
+                continue;
+            }
+        };
+        let what = match before {
+            Status::Missing => "installed",
+            Status::Stale => "updated",
+            Status::Current => "current",
         };
         sys.say(&format!(
             "skill: {} ({what}; profile {name})",
@@ -412,6 +421,12 @@ pub fn uninstall(sys: &dyn System, purge: bool) -> Result<()> {
                 "skill: removed {}",
                 env.contract(&skill::skill_dir(env, *rt))
             ));
+        }
+    }
+    // Login profiles' copies (hgl-ai#2453); their logins stay.
+    if let Ok(Some(cfg)) = load_config(sys, env) {
+        for dir in skill::remove_profiles(sys, &cfg)? {
+            sys.say(&format!("skill: removed {}", env.contract(&dir)));
         }
     }
     let token = env.client_token_path();
@@ -1033,6 +1048,65 @@ mod tests {
         uninstall(&f, true).unwrap();
         assert!(!f.env.config_path.exists());
         assert!(!home.join(".config/hgl-ai/hub.token").exists());
+    }
+
+    /// hgl-ai#2453: `client install` writes the skill only under a checked login
+    /// directory (a relative one is refused, nothing written under the working
+    /// directory); `uninstall` removes those copies and keeps the login.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn login_profile_skills_round_trip_and_keep_the_login() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path());
+        let dir = f.env.home.join("logins/codex-b");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(dir.join("auth.json"), "{}").unwrap();
+        // An existing configuration's profiles and seats are kept by `client install`.
+        std::fs::create_dir_all(f.env.config_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &f.env.config_path,
+            r#"host = "build-1"
+
+[profile.codex-b]
+runtime = "codex"
+config_dir = "~/logins/codex-b"
+
+[profile.codex-rel]
+runtime = "codex"
+config_dir = "logins/codex-rel"
+
+[[seat]]
+name = "w1"
+role = "implementor"
+runtime = "codex"
+profile = "codex-b"
+model = "gpt-test"
+fallback = [{runtime = "codex", profile = "codex-rel", model = "gpt-test"}]
+"#,
+        )
+        .unwrap();
+        install(&f, &FakeHub::up(), &opts()).await.unwrap();
+        let skill = dir.join("skills/hgl-ai/SKILL.md");
+        assert!(skill.is_file());
+        let said = f.said.borrow().join("\n");
+        assert!(said.contains("(installed; profile codex-b)"), "{said}");
+        assert!(
+            said.contains(
+                "skill: profile codex-rel skipped (login directory must be an absolute path"
+            ),
+            "{said}"
+        );
+        assert!(!std::path::Path::new("logins/codex-rel").exists());
+        uninstall(&f, false).unwrap();
+        assert!(!dir.join("skills/hgl-ai").exists());
+        assert!(dir.join("auth.json").is_file());
+        let said = f.said.borrow().join("\n");
+        assert!(
+            said.contains("skill: removed ~/logins/codex-b/skills/hgl-ai"),
+            "{said}"
+        );
     }
 
     /// hgl-ai#1194: `client install --wait` waits for the outgoing bridge to exit instead

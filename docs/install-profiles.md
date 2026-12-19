@@ -2112,8 +2112,8 @@ fails when it is not JDK 25, so the builder service needs no `JAVA_HOME`, extra
 `[builder] toolchains` with the symlink's `bin` on the service `PATH` to report
 the version in `hgl-ai builder list`.
 
-`client uninstall` removes the services and the skills, keeping the
-configuration unless `--purge`. Both installers take `--dry-run`, and
+`client uninstall` removes the services and the skills, login profiles' copies
+included (their logins stay), keeping the configuration unless `--purge`. Both installers take `--dry-run`, and
 `--linger` to run `loginctl enable-linger` on Linux so services survive logout.
 
 ## Forge (hub host)

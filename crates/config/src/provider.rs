@@ -37,6 +37,15 @@ impl ProviderEnv {
     }
 }
 
+/// An absolute path without `..`: the one form that resolves alike for the bridge,
+/// `seat add` and the installer, whatever their working directory (hgl-ai#2453).
+pub fn plain_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
 #[cfg(unix)]
 pub fn canonical_or_missing(path: &Path) -> Result<PathBuf, &'static str> {
     if !path.is_absolute()
@@ -330,11 +339,7 @@ pub fn login_dir(
 ) -> Result<PathBuf, &'static str> {
     // The same path rule as every other profile's directory: a relative path or `..`
     // would resolve differently for the bridge and for `seat add` (hgl-ai#2453).
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+    if !plain_absolute(path) {
         return Err("login directory must be an absolute path without `..`");
     }
     let meta = std::fs::symlink_metadata(path).map_err(|_| "cannot inspect login directory")?;

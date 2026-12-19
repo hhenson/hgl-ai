@@ -1090,10 +1090,11 @@ async fn run_inner(
         }
         // A login profile's CLI reads its skills from the profile's directory
         // (hgl-ai#2453). A warning: a seat still runs, without the fleet skill.
-        for (profile, rt, file, dir) in skill::profile_skill_paths(env, cfg) {
-            if !sys.exists(&dir) {
+        for (profile, rt, file) in skill::profile_skill_paths(env, cfg) {
+            // A refused or missing directory fails its profile check above.
+            let Ok(file) = file else {
                 continue;
-            }
+            };
             let name = format!("skill {rt} (profile {profile})");
             let shown = env.contract(&file);
             out.push(match skill::status_at(sys, &file) {

@@ -46,23 +46,60 @@ pub fn install(sys: &dyn System, rt: Runtime) -> Result<Status> {
     Ok(before)
 }
 
-/// The skill under each login profile directory a seat names (hgl-ai#2453): with
-/// `CODEX_HOME` or `CLAUDE_CONFIG_DIR` set to the profile, the CLI reads its skills
-/// there, not from the native directory. `(profile, runtime, skill file, login dir)`.
+/// Why a login profile gets no skill file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skipped {
+    /// The login directory is not created yet: its sign-in comes first.
+    NoDir,
+    /// The directory fails the bridge's check: nothing is read or written there.
+    Refused(&'static str),
+}
+
+/// A login profile's skill file and its status before the write, or why it has none.
+pub type ProfileInstall = std::result::Result<(PathBuf, Status), Skipped>;
+
+/// The skill file of login profile `name` (hgl-ai#2453): with `CODEX_HOME` or
+/// `CLAUDE_CONFIG_DIR` set to the profile, the CLI reads its skills there, not from
+/// the native directory. Under the directory the bridge's check accepts, so a
+/// relative path never resolves under the installer's working directory.
+fn profile_skill(
+    env: &Env,
+    cfg: &hgl_ai_config::Config,
+    name: &str,
+) -> std::result::Result<PathBuf, Skipped> {
+    let profile = &cfg.profile[name];
+    match hgl_ai_config::login::checked_dir_with(cfg, name, &|p| Some(env.expand(p))) {
+        Ok((rt, dir)) => Ok(dir
+            .join(&hgl_ai_config::account_paths::runtime(rt).skills)
+            .join("hgl-ai")
+            .join("SKILL.md")),
+        Err(why) => {
+            let raw = env.expand(profile.config_dir.as_deref().unwrap_or_default());
+            let missing = hgl_ai_config::provider::plain_absolute(&raw)
+                && std::fs::symlink_metadata(&raw)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            Err(if missing {
+                Skipped::NoDir
+            } else {
+                Skipped::Refused(why)
+            })
+        }
+    }
+}
+
+/// The skill file of each login profile a seat names: `(profile, runtime, file)`.
 pub fn profile_skill_paths(
     env: &Env,
     cfg: &hgl_ai_config::Config,
-) -> Vec<(String, Runtime, PathBuf, PathBuf)> {
+) -> Vec<(String, Runtime, std::result::Result<PathBuf, Skipped>)> {
     hgl_ai_config::login::used(cfg)
         .into_iter()
-        .filter_map(|name| {
-            let profile = &cfg.profile[name];
-            let dir = env.expand(profile.config_dir.as_deref()?);
-            let file = dir
-                .join(&hgl_ai_config::account_paths::runtime(profile.runtime).skills)
-                .join("hgl-ai")
-                .join("SKILL.md");
-            Some((name.to_string(), profile.runtime, file, dir))
+        .map(|name| {
+            (
+                name.to_string(),
+                cfg.profile[name].runtime,
+                profile_skill(env, cfg, name),
+            )
         })
         .collect()
 }
@@ -76,24 +113,49 @@ pub fn status_at(sys: &dyn System, path: &std::path::Path) -> Status {
     }
 }
 
-/// Write the skill into each signed-in login profile directory; a directory not
-/// created yet is skipped (its sign-in comes first). Returns each profile's outcome.
+/// Write the skill into each login profile directory a seat names; a directory not
+/// created yet or refused is skipped. Returns each profile's file and prior status.
 pub fn install_profiles(
     sys: &dyn System,
     cfg: &hgl_ai_config::Config,
-) -> Result<Vec<(String, PathBuf, Option<Status>)>> {
+) -> Result<Vec<(String, ProfileInstall)>> {
     let mut out = Vec::new();
-    for (name, _, file, dir) in profile_skill_paths(sys.env(), cfg) {
-        if !sys.exists(&dir) {
-            out.push((name, file, None));
-            continue;
-        }
+    for (name, _, file) in profile_skill_paths(sys.env(), cfg) {
+        let file = match file {
+            Ok(file) => file,
+            Err(why) => {
+                out.push((name, Err(why)));
+                continue;
+            }
+        };
         let before = status_at(sys, &file);
         if before != Status::Current {
             sys.write(&file, SKILL.as_bytes(), 0o644)
                 .map_err(io_at(&file))?;
         }
-        out.push((name, file, Some(before)));
+        out.push((name, Ok((file, before))));
+    }
+    Ok(out)
+}
+
+/// Remove the skill from every login profile's checked directory, keeping the login;
+/// returns the directories removed.
+pub fn remove_profiles(sys: &dyn System, cfg: &hgl_ai_config::Config) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for (name, profile) in &cfg.profile {
+        if profile.config_dir.is_none() {
+            continue;
+        }
+        let Some(dir) = profile_skill(sys.env(), cfg, name)
+            .ok()
+            .and_then(|f| f.parent().map(PathBuf::from))
+        else {
+            continue;
+        };
+        if sys.exists(&dir) {
+            sys.remove_dir_all(&dir).map_err(io_at(&dir))?;
+            out.push(dir);
+        }
     }
     Ok(out)
 }
