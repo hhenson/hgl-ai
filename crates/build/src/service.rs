@@ -1597,6 +1597,7 @@ async fn run_job(
     budget: &StopBudget,
     seq: u64,
     replay: bool,
+    moved: bool,
     run: &Arc<Mutex<live::Run>>,
     enqueued: &str,
     renew: &mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
@@ -1674,6 +1675,12 @@ async fn run_job(
                     meta.reoffered_from = Some(from.clone());
                     s0.reoffered_from.clone_from(&meta.reoffered_from);
                 }
+                // The queue checked this movement against the exact job and
+                // delivery. Import only the reserved number and diagnostics.
+                if moved && previous.attempt.is_some() {
+                    s0.attempt = previous.attempt;
+                    s0.previous_attempts = crate::summary::portable(previous).previous_attempts;
+                }
                 let stop_progress = |mut fresh: Summary| {
                     let Some(saved) = store::saved_progress(&log_dir, job, &lane.label, seq) else {
                         return fresh;
@@ -1695,8 +1702,8 @@ async fn run_job(
                             Ok(None) => {}
                             Err(_) => return JobOutcome::Retry,
                         }
-                        s0 = driver::cancelled(stop_progress(s0), reason);
                     }
+                    s0 = driver::cancelled(stop_progress(s0), reason);
                     // Construct the refusal from the validated job. Never publish a
                     // verdict or receipt derived from an untrusted hub run summary.
                     return JobOutcome::Publish(Box::new(driver::not_run(s0, reason)));
@@ -1724,8 +1731,13 @@ async fn run_job(
             }
             // Only this delivery's local evidence can enter a builder-authored
             // result. A requeue may have lost its last hub progress write.
-            if let Some(saved) = store::saved_progress(&log_dir, job, &lane.label, seq) {
-                driver::next_attempt(&mut s0, &saved, &utc_now_stamp());
+            match store::load_progress(&log_dir, job, &lane.label, seq) {
+                Ok(Some(saved)) => driver::next_attempt(&mut s0, &saved, &utc_now_stamp()),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!("reading attempt for {}: {e}", job.id);
+                    return JobOutcome::Retry;
+                }
             }
             // Under the stop budget: a claim a cancellation catches waiting on the hub
             // gives up with the rest of the job's writes.
@@ -1861,8 +1873,15 @@ async fn run_job(
                     .then_some("waiting for readmission")
             }) {
                 let mut queued = crate::request::queued(job, &lane.record());
-                let own = claim_progress();
+                let mut own = claim_progress();
                 queued.attempt = own.attempt;
+                if own.ended_at.is_some() {
+                    own.previous_attempts
+                        .push(hgl_ai_build_client::summary::attempt(
+                            &own,
+                            &queued.started_at,
+                        ));
+                }
                 queued.previous_attempts = own.previous_attempts;
                 queued.steps = own.steps;
                 queued.tree = own.tree;
@@ -2073,6 +2092,9 @@ async fn execute_job(
             driver::next_attempt(&mut s0, &previous, &utc_now_stamp());
         }
         let number = *s0.attempt.get_or_insert(1);
+        if let Err(e) = crate::log::reserve_attempt(&log_dir, number) {
+            return Some(driver::not_run(s0, format!("reserving build logs: {e}")));
+        }
         // Reserve the number before writing any logs. Redelivery must never
         // reuse a directory whose first step may already have launched.
         if let Err(e) = store::write_builder_progress(&log_dir, &s0, seq) {
@@ -2406,6 +2428,12 @@ async fn execute_job(
         if driven.unreachable {
             // A census abort uses the fresh retry checkout in serial mode.
             // Only a hard fence requires takeover before another attempt.
+            if !saved && (fenced || !forwarded) {
+                return Some(driver::not_run(
+                    driven.summary,
+                    "could not save interrupted build attempt",
+                ));
+            }
             if fenced {
                 return None;
             }
@@ -2413,12 +2441,6 @@ async fn execute_job(
                 return Some(driver::not_run(
                     driven.summary,
                     "remote unreachable: the connection dropped twice",
-                ));
-            }
-            if !saved && !forwarded {
-                return Some(driver::not_run(
-                    driven.summary,
-                    "could not save interrupted build attempt",
                 ));
             }
             retried = true;
@@ -2446,8 +2468,13 @@ async fn execute_job(
             let now = utc_now_stamp();
             let mut s = driver::interrupted(driven.summary, now.clone());
             if let Err(e) = store::write_builder_progress(&log_dir, &s, seq) {
-                tracing::warn!("saving interrupted attempt for {}: {e}", job.id);
+                return Some(driver::not_run(
+                    s,
+                    format!("saving interrupted attempt: {e}"),
+                ));
             }
+            s.previous_attempts
+                .push(hgl_ai_build_client::summary::attempt(&s, &now));
             s.status = BuildStatus::Queued;
             s.started_at = now;
             s.queued_ms = None;

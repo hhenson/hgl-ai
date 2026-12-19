@@ -491,6 +491,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `previous_attempts` (last two, up to 256 steps each on the hub). Only the
   current steps count toward the result. Read an earlier log with
   `hgl-ai build log ID attempt-N/STEP`. Plain `STEP` selects the current log.
+  On a move, the destination continues the numbering. Each earlier attempt
+  names the builder that serves its logs. The original builder keeps its
+  local index until the logs are pruned.
   A failed step gets one retry before dependency and fail-fast decisions, on
   the same builder in the same checkout under the same caps. Time or memory
   limits, stops and unavailable steps get no retry. Before a gate retry,

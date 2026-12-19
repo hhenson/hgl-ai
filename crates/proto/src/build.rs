@@ -465,6 +465,9 @@ impl SlotUse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildAttempt {
     pub number: u32,
+    /// Builder label serving this attempt's retained logs, even after a move.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host: String,
     pub started_at: String,
     pub ended_at: String,
     pub wall_ms: u64,

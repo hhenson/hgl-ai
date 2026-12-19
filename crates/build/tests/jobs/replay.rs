@@ -108,6 +108,136 @@ async fn redelivered_follower(cancel: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_job_keeps_log_ownership_without_inheriting_a_failure() {
+    use hgl_ai_build::{log, request};
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let job = step_job(&r, "20261219-090008-abcdef", "quick");
+    r.send_to(&job, "builder-lab2").await;
+    let movement = request::BuildMove {
+        through: r.last_seq("builder-lab2").await.unwrap(),
+        job: job.clone(),
+        from: Some("lab2".into()),
+        to: Some(r.lane.label.clone()),
+    };
+    r.bus
+        .state_put(
+            &request::move_key(&job.id),
+            &serde_json::to_string(&movement).unwrap(),
+        )
+        .await
+        .unwrap();
+    let dest = r.lane.record();
+    let mut source = request::queued(&job, &dest);
+    source.host = "lab2".into();
+    source.status = BuildStatus::Running;
+    source.attempt = Some(1);
+    source
+        .steps
+        .push(StepSummary::new("prior", StepStatus::Fail));
+    source.errors_total = 1;
+    let moved = request::handoff(&job, &dest, &source);
+    store::run_put(&r.bus, &moved).await.unwrap();
+    r.send(&job).await;
+    let result = r.receipt(&job.id).await;
+    r.halt().await;
+    assert_eq!(result.status, BuildStatus::Pass);
+    assert_eq!(result.attempt, Some(2));
+    assert_eq!(result.errors_total, 0);
+    assert_eq!(
+        result.previous_attempts[0].steps[0].status,
+        StepStatus::Fail
+    );
+    assert_eq!(log::owner(&result, Some("attempt-1/prior")), "lab2");
+    assert_eq!(log::owner(&result, Some("quick")), "lab1");
+    assert!(
+        r.lane
+            .logs
+            .join(&job.id)
+            .join("attempt-2/quick.log")
+            .is_file()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_refusal_keeps_the_drained_attempt_and_its_log() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let job = step_job(&r, "20261219-090006-abcdef", "long");
+    r.send(&job).await;
+    r.started("go", &job).await;
+    r.halt().await;
+    store::cancel_queued(&r.bus, &job.id).await.unwrap();
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    let result = r.receipt(&job.id).await;
+    r.halt().await;
+    assert_eq!(result.status, BuildStatus::NotRun);
+    assert_eq!(result.reason.as_deref(), Some(store::CANCELLED));
+    assert_eq!(result.attempt, Some(1));
+    assert_eq!(result.steps[0].status, StepStatus::Stopped);
+    let dir = r.lane.logs.join(&job.id);
+    let local = store::read_status(&dir).unwrap();
+    hgl_ai_build::log::read(&dir, &local, Some("long"), None).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_last_status_write_does_not_lose_drained_steps() {
+    checkpoint_failure(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupt_status_does_not_restart_in_the_original_log_directory() {
+    checkpoint_failure(false).await;
+}
+
+async fn checkpoint_failure(block_write: bool) {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let job = step_job(&r, "20261219-090007-abcdef", "long");
+    r.send(&job).await;
+    r.started("go", &job).await;
+    let dir = r.lane.logs.join(&job.id);
+    let tmp = dir.join("status.json.tmp");
+    if block_write {
+        std::fs::create_dir(&tmp).unwrap();
+    }
+    r.halt().await;
+    if block_write {
+        std::fs::remove_dir(tmp).unwrap();
+    } else {
+        std::fs::write(dir.join("status.json"), b"{").unwrap();
+    }
+    std::fs::write(dir.join("long.log"), b"original").unwrap();
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    r.started("go", &job).await;
+    r.release("go");
+    let result = r.receipt(&job.id).await;
+    r.halt().await;
+    assert_eq!(result.status, BuildStatus::Pass);
+    assert_eq!(result.attempt, Some(2));
+    let first = &result.previous_attempts[0];
+    assert_eq!(first.steps[0].status, StepStatus::Stopped);
+    assert!(first.steps[0].exit.is_some());
+    assert_eq!(std::fs::read(dir.join("long.log")).unwrap(), b"original");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_checkpoints_the_drained_attempt_before_requeue() {
     let Some(mut r) = Rig::start().await else {
         return;

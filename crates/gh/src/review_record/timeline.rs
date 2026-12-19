@@ -529,7 +529,11 @@ impl Build<'_> {
             };
             let waiting = matches!(run.status, BuildStatus::Queued | BuildStatus::Paused);
             let started = parse_stamp(&run.started_at).filter(|_| !waiting);
-            let ended = run.ended_at.as_deref().and_then(parse_stamp);
+            let ended = run
+                .ended_at
+                .as_deref()
+                .filter(|_| run.status.is_final())
+                .and_then(parse_stamp);
             self.place(
                 Stage::GateStarted,
                 started,

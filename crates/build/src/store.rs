@@ -81,31 +81,68 @@ pub(crate) fn write_builder_final(dir: &Path, s: &Summary, seq: u64) -> std::io:
     )
 }
 
+pub(crate) const INTERRUPTED: &str = "interrupted.json";
+
 pub(crate) fn write_builder_progress(dir: &Path, s: &Summary, seq: u64) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(&BuilderResult {
         summary: s,
         delivery: Some(seq),
     })
     .map_err(std::io::Error::other)?;
-    write_atomic(&dir.join(STATUS_FILE), &bytes)
+    // A drained drive must survive a failed last status update and remain
+    // recoverable if the next owner cannot decode that file. Write the
+    // independent checkpoint first, before any requeue or wait.
+    let backup = s.ended_at.is_some()
+        && write_atomic(&dir.join(INTERRUPTED), &bytes)
+            .inspect_err(|e| tracing::warn!("saving interrupted attempt for {}: {e}", s.id))
+            .is_ok();
+    match write_atomic(&dir.join(STATUS_FILE), &bytes) {
+        Err(e) if backup => {
+            tracing::warn!("using interrupted checkpoint for {}: {e}", s.id);
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 /// The claim already checked request.json against this exact envelope.
-/// Only this delivery's own local steps can turn a requested stop into a fail.
+/// Only this delivery's local steps can turn a requested stop into a fail.
+pub(crate) fn load_progress(
+    dir: &Path,
+    job: &BuildJob,
+    host: &str,
+    seq: u64,
+) -> std::io::Result<Option<Summary>> {
+    let read = |name: &str| -> std::io::Result<Option<Summary>> {
+        let bytes = match std::fs::read(dir.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let saved: BuilderResult<Summary> = serde_json::from_slice(&bytes)?;
+        let s = saved.summary;
+        Ok((saved.delivery == Some(seq)
+            && s.id == job.id
+            && s.host == host
+            && s.repo == job.repo
+            && s.head.as_ref() == Some(&job.head)
+            && s.base == job.base
+            && s.worktree == job.worktree
+            && s.status == BuildStatus::Running
+            && s.reused.is_none())
+        .then_some(s))
+    };
+    match (read(STATUS_FILE), read(INTERRUPTED)) {
+        (Ok(Some(current)), Ok(Some(backup))) if current.attempt > backup.attempt => {
+            Ok(Some(current))
+        }
+        (_, Ok(Some(backup))) => Ok(Some(backup)),
+        (Ok(None), Err(e)) => Err(e),
+        (status, _) => status,
+    }
+}
+
 pub(crate) fn saved_progress(dir: &Path, job: &BuildJob, host: &str, seq: u64) -> Option<Summary> {
-    let bytes = std::fs::read(dir.join(STATUS_FILE)).ok()?;
-    let saved: BuilderResult<Summary> = serde_json::from_slice(&bytes).ok()?;
-    let s = saved.summary;
-    (saved.delivery == Some(seq)
-        && s.id == job.id
-        && s.host == host
-        && s.repo == job.repo
-        && s.head.as_ref() == Some(&job.head)
-        && s.base == job.base
-        && s.worktree == job.worktree
-        && s.status == BuildStatus::Running
-        && s.reused.is_none())
-    .then_some(s)
+    load_progress(dir, job, host, seq).ok().flatten()
 }
 
 pub(crate) fn matches_request(job: &BuildJob, run: &Summary) -> bool {
@@ -172,6 +209,34 @@ pub fn read_status(log_dir: &Path) -> Option<Summary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_corrupt_checkpoint_is_not_a_new_delivery() {
+        use crate::admit::tests::{job, summary};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let job = job("a");
+        assert!(load_progress(dir, &job, "lab1", 7).unwrap().is_none());
+        let mut first = summary(
+            "a",
+            "lab1",
+            BuildStatus::Running,
+            chrono::DateTime::UNIX_EPOCH,
+        );
+        first.attempt = Some(1);
+        write_builder_progress(dir, &first, 7).unwrap();
+        std::fs::write(dir.join(STATUS_FILE), b"{").unwrap();
+        assert!(load_progress(dir, &job, "lab1", 8).is_err());
+        assert_eq!(
+            load_progress(dir, &job, "lab1", 7).unwrap(),
+            Some(first.clone())
+        );
+        let mut second = first;
+        second.attempt = Some(2);
+        second.ended_at = None;
+        write_builder_progress(dir, &second, 7).unwrap();
+        assert_eq!(load_progress(dir, &job, "lab1", 7).unwrap(), Some(second));
+    }
 
     #[test]
     fn recovery_preserves_a_step_completed_in_the_same_millisecond() {

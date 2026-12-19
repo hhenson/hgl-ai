@@ -645,6 +645,11 @@ async fn moved_gate_build_fences_pending_writes_and_follows_two_hops() {
     let mut run = request::queued(&job, &old);
     run.status = BuildStatus::Running;
     run.recipe_rev = Some(recipe);
+    run.attempt = Some(1);
+    run.steps.push(hgl_ai_proto::build::StepSummary::new(
+        "test",
+        hgl_ai_proto::build::StepStatus::Running,
+    ));
     builds::run_put(&b, &run).await.unwrap();
     let verdict = verdict_key("demo", 7, "macos", HEAD, &base, recipe);
     b.verdict_put(
@@ -724,6 +729,12 @@ async fn moved_gate_build_fences_pending_writes_and_follows_two_hops() {
         Err(hgl_ai_bus::BusError::Conflict { .. })
     ));
     let queued = builds::run_get(&b, id).await.unwrap().unwrap();
+    assert_eq!(queued.attempt, Some(2));
+    assert!(queued.steps.is_empty());
+    assert_eq!(
+        queued.previous_attempts[0].steps[0].status,
+        hgl_ai_proto::build::StepStatus::Stopped
+    );
     assert_eq!(
         (queued.host.as_str(), queued.status),
         ("spare", BuildStatus::Queued)

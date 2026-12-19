@@ -78,6 +78,7 @@ fn read_saved(
     let s = read_status(dir)
         .ok()
         .flatten()
+        .or_else(|| read_summary(dir, crate::store::INTERRUPTED).ok().flatten())
         .filter(|s| s.id == id && s.host == host)?;
     Some(read_in(dir, &s, step, bytes, false))
 }
@@ -137,6 +138,33 @@ pub(crate) fn attempt_dir(root: &Path, number: u32) -> std::path::PathBuf {
     }
 }
 
+/// The run guard excludes other writers. Never open an existing drive's
+/// files for truncation, even if its status was removed or unreadable.
+pub(crate) fn reserve_attempt(root: &Path, number: u32) -> io::Result<()> {
+    if number > 1 {
+        return std::fs::create_dir(attempt_dir(root, number));
+    }
+    for entry in std::fs::read_dir(root)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "log") || path.ends_with("artifacts") {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "first attempt logs exist",
+            ));
+        }
+    }
+    std::fs::File::create_new(root.join("attempt-1")).map(drop)
+}
+
+/// A handoff moves the job, while log files stay on their original builder.
+pub fn owner<'a>(summary: &'a Summary, step: Option<&str>) -> &'a str {
+    step.and_then(|step| step.split_once('/'))
+        .and_then(|(prefix, _)| prefix.strip_prefix("attempt-")?.parse::<u32>().ok())
+        .and_then(|n| summary.previous_attempts.iter().find(|a| a.number == n))
+        .filter(|a| !a.host.is_empty() && hgl_ai_proto::build::builder_inbox(&a.host).is_ok())
+        .map_or(&summary.host, |a| &a.host)
+}
+
 fn read_in(
     dir: &std::fs::File,
     summary: &Summary,
@@ -166,21 +194,24 @@ fn read_in(
         let (stem, first) = name
             .strip_suffix("@first")
             .map_or((name, false), |s| (s, true));
-        if !single_component(stem)
-            || !summary
-                .previous_attempts
-                .iter()
-                .filter(|a| a.number == number)
-                .flat_map(|a| &a.steps)
-                .any(|s| {
-                    s.name == stem
-                        && if first {
-                            s.first_log_bytes.is_some()
-                        } else {
-                            s.log_bytes.is_some()
-                        }
-                })
-        {
+        let current = summary.attempt == Some(number)
+            && summary.steps.iter().any(|s| {
+                s.name == stem && s.log.is_some() && (!first || s.first_attempt.is_some())
+            });
+        let prior = summary
+            .previous_attempts
+            .iter()
+            .filter(|a| a.number == number && (a.host.is_empty() || a.host == summary.host))
+            .flat_map(|a| &a.steps)
+            .any(|s| {
+                s.name == stem
+                    && if first {
+                        s.first_log_bytes.is_some()
+                    } else {
+                        s.log_bytes.is_some()
+                    }
+            });
+        if !single_component(stem) || !(current || prior) {
             return Err("file is not named by the build attempt".into());
         }
         format!("{name}.log")
@@ -317,7 +348,11 @@ fn optional_file(file: io::Result<std::fs::File>) -> io::Result<Option<std::fs::
 }
 
 fn read_status(dir: &std::fs::File) -> io::Result<Option<Summary>> {
-    let Some(file) = optional_file(open_file(dir, Path::new(crate::store::STATUS_FILE)))? else {
+    read_summary(dir, crate::store::STATUS_FILE)
+}
+
+fn read_summary(dir: &std::fs::File, name: &str) -> io::Result<Option<Summary>> {
+    let Some(file) = optional_file(open_file(dir, Path::new(name)))? else {
         return Ok(None);
     };
     let meta = file.metadata()?;
@@ -519,6 +554,17 @@ mod tests {
             "executor": "local", "status": "pass", "started_at": "now", "log_dir": "", "steps": []
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn reservations_never_reuse_an_occupied_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("legacy.log"), "saved").unwrap();
+        assert!(reserve_attempt(root, 1).is_err());
+        reserve_attempt(root, 2).unwrap();
+        assert!(reserve_attempt(root, 2).is_err());
+        assert_eq!(std::fs::read(root.join("legacy.log")).unwrap(), b"saved");
     }
 
     #[test]

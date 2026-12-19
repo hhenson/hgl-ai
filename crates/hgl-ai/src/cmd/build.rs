@@ -2962,11 +2962,16 @@ async fn log(
             "reading build {id} log (use --log-dir DIR on the build host for moved logs, or rerun the build if they expired)"
         )
     };
+    let local_only = log_dir.is_some() || redact;
     let data = if let Some(dir) = find_local(id, log_dir, cfg.as_ref()) {
         let s = local_status(&dir)
             .context("build has no summary")
             .with_context(hint)?;
-        if redact {
+        let owner = hgl_ai_build::log::owner(&s, step.as_deref());
+        if !local_only && owner != s.host {
+            let (cfg, bus) = connect(ctx).await?;
+            hgl_ai_build::log::request(&bus, sender(&cfg)?, owner, id, step, bytes).await
+        } else if redact {
             hgl_ai_build::log::read_redacted(&dir, &s, step.as_deref(), bytes.as_deref())
         } else {
             hgl_ai_build::log::read(&dir, &s, step.as_deref(), bytes.as_deref())
@@ -2984,7 +2989,8 @@ async fn log(
             .await?
             .context("build log is unavailable")
             .with_context(hint)?;
-        hgl_ai_build::log::request(&bus, sender(&cfg)?, &s.host, id, step, bytes).await
+        let owner = hgl_ai_build::log::owner(&s, step.as_deref());
+        hgl_ai_build::log::request(&bus, sender(&cfg)?, owner, id, step, bytes).await
     }
     .map_err(anyhow::Error::msg)
     .with_context(hint)?;

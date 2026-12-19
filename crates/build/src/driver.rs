@@ -185,48 +185,7 @@ pub(crate) fn interrupted(mut s: Summary, now: String) -> Summary {
     s
 }
 
-/// Start with an empty current result. Only prior measurements cross the
-/// boundary, never the checkout, counts or verdict inputs of the old drive.
-pub(crate) fn next_attempt(fresh: &mut Summary, previous: &Summary, now: &str) {
-    use hgl_ai_proto::build::{AttemptStep, BuildAttempt, StepStatus};
-    let number = previous.attempt.unwrap_or(1);
-    fresh.attempt = Some(number + 1);
-    fresh.started_at = now.to_owned();
-    fresh
-        .previous_attempts
-        .clone_from(&previous.previous_attempts);
-    fresh.previous_attempts.push(BuildAttempt {
-        number,
-        started_at: previous.started_at.clone(),
-        ended_at: previous.ended_at.clone().unwrap_or_else(|| now.to_owned()),
-        wall_ms: previous.wall_ms,
-        tree: previous.tree.clone(),
-        total_steps: previous.total_steps,
-        steps: previous
-            .steps
-            .iter()
-            .map(|s| AttemptStep {
-                name: s.name.clone(),
-                index: s.index,
-                status: match s.status {
-                    StepStatus::Running => StepStatus::Stopped,
-                    status => status,
-                },
-                exit: s.exit,
-                wall_ms: s.wall_ms,
-                start_offset_ms: s.start_offset_ms,
-                admission_wait_ms: s.admission_wait_ms,
-                errors: s.errors,
-                warnings: s.warnings,
-                log_bytes: s.log.as_ref().map(|_| s.log_bytes),
-                first_log_bytes: s.first_attempt.as_ref().map(|first| first.log_bytes),
-            })
-            .collect(),
-    });
-    let keep = hgl_ai_build_client::summary::PREVIOUS_ATTEMPTS;
-    let history = &mut fresh.previous_attempts;
-    history.drain(..history.len().saturating_sub(keep));
-}
+pub(crate) use hgl_ai_build_client::summary::next_attempt;
 
 pub(crate) fn sdk_not_run(s: Summary, why: String) -> Summary {
     // Admission reports count the exact host OOM reason, including during preparation.

@@ -759,6 +759,19 @@ fn two_drives_keep_the_interrupted_steps_and_independent_logs() {
         assert!(log::read(root, &result, Some("attempt-1/../unit"), None).is_err());
         assert!(log::read(root, &result, Some("attempt-3/unit"), None).is_err());
 
+        let mut later = result.clone();
+        for _ in 3..=4 {
+            let mut fresh = super::start(&meta, &exec, root, BuildStatus::Running);
+            super::next_attempt(&mut fresh, &later, "20261201T123501Z");
+            later = fresh;
+        }
+        store::write_builder_progress(root, &later, 7).unwrap();
+        assert_eq!(crate::summary::bounded(&later).previous_attempts.len(), 2);
+        assert_eq!(
+            log::read(root, &saved(), Some("attempt-1/unit"), None).unwrap(),
+            b"drive 1"
+        );
+
         // Interrupt the two-file final save after summary.json commits.
         let tmp = root.join("status.json.tmp");
         std::fs::create_dir(&tmp).unwrap();

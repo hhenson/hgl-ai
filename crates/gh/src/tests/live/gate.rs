@@ -2017,6 +2017,11 @@ async fn queued_fenced_gate_gets_a_fresh_offer_window() {
     store::run_put(&r.b, &run).await.unwrap();
     run.status = BuildStatus::Queued;
     run.reason = Some("builder step profile fenced: incomplete census".into());
+    run.attempt = Some(3);
+    run.steps.push(hgl_ai_proto::build::StepSummary::new(
+        "test",
+        hgl_ai_proto::build::StepStatus::Fail,
+    ));
     run.queue_position = Some(1);
     store::run_put(&r.b, &run).await.unwrap();
     let at =
@@ -2032,10 +2037,11 @@ async fn queued_fenced_gate_gets_a_fresh_offer_window() {
         source.label
     );
     reoffer::sweep_at(&r.b, &sender, at + 360).await.unwrap();
-    assert_eq!(
-        store::run_get(&r.b, &job.id).await.unwrap().unwrap().host,
-        peer.label
-    );
+    let moved = store::run_get(&r.b, &job.id).await.unwrap().unwrap();
+    assert_eq!(moved.host, peer.label);
+    assert_eq!(moved.attempt, Some(4));
+    assert!(moved.steps.is_empty());
+    assert_eq!(moved.previous_attempts[0].steps[0].name, "test");
     r.stop().await;
 }
 

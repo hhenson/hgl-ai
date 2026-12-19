@@ -560,6 +560,28 @@ pub fn queued(job: &BuildJob, b: &BuilderRecord) -> Summary {
     }
 }
 
+/// Carry measurements across a change of owner. The destination starts
+/// with a clean queue record, never the source's checkout or verdict inputs.
+pub fn handoff(job: &BuildJob, dest: &BuilderRecord, source: &Summary) -> Summary {
+    let mut next = queued(job, dest);
+    if source.status == BuildStatus::Queued
+        && source.steps.is_empty()
+        && source
+            .previous_attempts
+            .last()
+            .is_some_and(|a| a.number.checked_add(1) == source.attempt)
+    {
+        // A second move before the replacement claimed its slot does not
+        // represent another execution.
+        next.attempt = source.attempt;
+        next.previous_attempts.clone_from(&source.previous_attempts);
+    } else if source.attempt.is_some() {
+        let now = next.started_at.clone();
+        crate::summary::next_attempt(&mut next, source, &now);
+    }
+    crate::summary::bounded(&next)
+}
+
 /// Send `job` from `sender` to builder `b`. The builder creates the run record when it
 /// claims the job, so an ordinary seat needs only its note grant and read access to builds.
 pub async fn send(

@@ -251,6 +251,7 @@ pub(crate) mod tests {
         assert_eq!(current.status, BuildStatus::Pass);
         assert_eq!(step_counts(&current), (1, 0, 0));
         let mut extra = current.previous_attempts[0].clone();
+        extra.host = prior.log_dir.clone();
         extra.tree = Some(prior.log_dir.clone());
         extra.steps[0].name = prior.log_dir.clone();
         current.previous_attempts.extend([extra.clone(), extra]);
