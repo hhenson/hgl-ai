@@ -2496,6 +2496,7 @@ pub(crate) mod dispatch_fixture {
         pub(crate) static BEFORE_APPROVAL_WRITE: Arc<Barrier>;
         pub(crate) static BEFORE_HOLDS: Arc<Barrier>;
         pub(crate) static AFTER_START_PUSH: Arc<Barrier>;
+        pub(crate) static AFTER_DISPATCH_REQUIREMENTS: Arc<Barrier>;
         pub(crate) static AFTER_DISPATCH_READS: Arc<Barrier>;
         pub(crate) static REVIEW_GUARD_COMPLETE: Arc<Barrier>;
         pub(crate) static AFTER_REVIEW_CHECKS: Arc<Barrier>;

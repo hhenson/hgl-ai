@@ -36,12 +36,18 @@ impl<'a> ReviewDispatch<'a> {
         main: &'a str,
     ) -> Result<Box<Self>> {
         let s = review.settings;
-        // The recipe is pinned first: the requirements, the cut and the passes are all read
+        // The build streams' identities come first: the revision numbers of the recipe, of
+        // the requirements read under it and of the passes are local to these streams, and
+        // `validate` reads the identities again. A stream replaced after this point, by one
+        // whose recipe reuses a revision number, is no match.
+        let streams = Box::pin(bus.build_evidence_identities()).await?;
+        // The recipe is pinned next: the requirements, the cut and the passes are all read
         // under it, and `validate` reads it again.
         let revision = Box::pin(recipe(bus, repo)).await?;
         let required =
             Box::pin(review.review_requirements(forge, bus, repo, main, revision)).await?;
-        let streams = Box::pin(bus.build_evidence_identities()).await?;
+        #[cfg(all(test, feature = "integration-tests"))]
+        dispatch_fixture::pause(&dispatch_fixture::AFTER_DISPATCH_REQUIREMENTS).await;
         let passes =
             Box::pin(review.review_passes(forge, bus, repo, main, &required, revision)).await?;
         let hosts = Box::pin(bus.dispatch_hosts(chrono::Utc::now())).await?;

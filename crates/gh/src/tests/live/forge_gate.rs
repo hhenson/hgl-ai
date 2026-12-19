@@ -1082,9 +1082,9 @@ async fn dispatch_follows_the_gate_on_a_release_cut() {
     gate.verdicts = vec![r.name.into()];
     gate.verdicts_skip_paths = vec![r"^g\.txt$".into()];
 
-    // The head adds g.txt to m1. `reduced_base` holds that same file already, so the head
-    // adds nothing there; `main` is m1 and an empty commit: the same landing tree as the
-    // head's own, with the file as the change.
+    // The head adds g.txt to m1. A `reduced_base` holds that same file already, so the head
+    // adds nothing there; a `release_base` is m1 and an empty commit, where the file is the
+    // change; `main` is another such commit. All give the head's own landing tree.
     let (m1, head) = (r.m1.clone(), r.head.clone());
     let recipe = format!(
         "{GATE_RECIPE}[[step]]\nname = \"full\"\non = [\"nightly\"]\nrun = \"true\"\nmemcap_gb = 1\ntime = \"2m\"\n\
@@ -1094,23 +1094,41 @@ async fn dispatch_follows_the_gate_on_a_release_cut() {
         .await
         .unwrap();
     let revision = r.rev().await;
-    // The verdict lookup lists keys, which hash head, base and recipe revision: pick a base
-    // whose key sorts before the release pass's, so that the reduced pass is the first
-    // candidate of the tree and only the release filter can choose the other.
-    let release_key = r.key(&head, &m1).await;
-    let reduced_base = (0..64)
-        .map(|i| commit_on(&r.seed, &format!("reduced-base-{i}"), &m1, "g.txt", "g\n"))
-        .find(|base| {
-            hgl_ai_proto::build::verdict_key("demo", 7, r.name, &head, base, revision) < release_key
+    // The verdict lookup lists keys, which hash head, base and recipe revision. Candidates
+    // are made until a pair has the reduced pass's key before the release pass's, so that
+    // the reduced pass is the first candidate of the tree and only the release filter can
+    // choose the other. The search ends: each pair is a coin toss.
+    let empty = |branch: &str| {
+        git(&r.seed, &["checkout", "--quiet", "-B", branch, &m1]);
+        git(
+            &r.seed,
+            &["commit", "--quiet", "--allow-empty", "-m", branch],
+        );
+        git(&r.seed, &["push", "--quiet", "--force", "origin", branch]);
+        git(&r.seed, &["rev-parse", "HEAD"])
+    };
+    let key =
+        |base: &str| hgl_ai_proto::build::verdict_key("demo", 7, r.name, &head, base, revision);
+    let (mut reduced, mut release) = (Vec::new(), Vec::new());
+    let (reduced_base, release_base) = (0..)
+        .find_map(|i| {
+            reduced.push(commit_on(
+                &r.seed,
+                &format!("reduced-base-{i}"),
+                &m1,
+                "g.txt",
+                "g\n",
+            ));
+            release.push(empty(&format!("release-base-{i}")));
+            reduced.iter().find_map(|early| {
+                release
+                    .iter()
+                    .find(|late| key(early) < key(late))
+                    .map(|late| (early.clone(), late.clone()))
+            })
         })
-        .expect("a base whose key sorts before the release pass's");
-    git(&r.seed, &["checkout", "--quiet", "-B", "main2", &m1]);
-    git(
-        &r.seed,
-        &["commit", "--quiet", "--allow-empty", "-m", "empty"],
-    );
-    git(&r.seed, &["push", "--quiet", "--force", "origin", "main2"]);
-    let main = git(&r.seed, &["rev-parse", "HEAD"]);
+        .unwrap();
+    let main = empty("main2");
     fx.api.set(|repo| {
         repo.main = main.clone();
         repo.commit(&head, &main);
@@ -1121,7 +1139,7 @@ async fn dispatch_follows_the_gate_on_a_release_cut() {
     });
     let builds = controller_builds();
     let reduced = judged(&r.b, &builds, r.name, &head, &reduced_base).await;
-    let release = judged(&r.b, &builds, r.name, &head, &m1).await;
+    let release = judged(&r.b, &builds, r.name, &head, &release_base).await;
     let (VerdictState::Pass(reduced), VerdictState::Pass(release)) = (reduced, release) else {
         panic!("both builds pass");
     };

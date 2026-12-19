@@ -349,6 +349,51 @@ async fn final_dispatch_rejudges_hosted_checks_and_path_relaxation() {
     }
 }
 
+/// hgl-ai#2441: the build streams' identities are read before the recipe, so a bucket
+/// replaced between the requirements and the identity read cannot lend its recipe's reused
+/// revision number to an exemption read from the old one.
+#[tokio::test]
+async fn final_dispatch_stops_when_the_build_bucket_is_replaced_during_capture() {
+    use crate::land::check::dispatch_fixture::AFTER_DISPATCH_REQUIREMENTS;
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+    let r = Box::pin(prepare_review("exempt bucket")).await;
+    let barrier = Arc::new(Barrier::new(2));
+    let mut pass = Box::pin(AFTER_DISPATCH_REQUIREMENTS.scope(barrier.clone(), r.round()));
+    tokio::select! {
+        _ = &mut pass => panic!("missed dispatch: {:?}", Box::pin(r.records()).await),
+        _ = barrier.wait() => {}
+    }
+    // JetStream replaces HGL_BUILD, and the new recipe, with the same number as the old,
+    // names the exempt path a release path.
+    let hgl_ai_bus::Credential::Nkey { seed, .. } = &r.admin else {
+        unreachable!()
+    };
+    let client = async_nats::ConnectOptions::with_nkey(seed.clone())
+        .connect(r.b.url())
+        .await
+        .unwrap();
+    async_nats::jetstream::new(client)
+        .delete_key_value(hgl_ai_proto::build::KV_BUILD)
+        .await
+        .unwrap();
+    let admin = Bus::connect_with(r.b.url(), Some(r.admin.clone()))
+        .await
+        .unwrap();
+    admin.provision().await.unwrap();
+    let (_, revision) = hgl_ai_build::store::recipe_put(
+        &admin,
+        "repo = 'alpha'\n[release]\npaths = ['b.txt']\nsteps = ['changed']\n\
+         [[step]]\nname = 'changed'\nrun = 'true'\n",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(revision, r.rev);
+    tokio::join!(barrier.wait(), pass);
+    Box::pin(check_dispatch(&r, "exempt bucket")).await;
+}
+
 #[tokio::test]
 async fn final_dispatch_pins_the_shared_mac_origin_and_verdict() {
     use crate::land::check::dispatch_fixture::BEFORE_REVIEW_LEASE_REFRESH;
@@ -473,7 +518,7 @@ async fn prepare_review(change: &str) -> Box<Rig> {
         .await
         .unwrap();
     }
-    if change.starts_with("hosted ") || change == "exempt recipe" {
+    if change.starts_with("hosted ") || change.starts_with("exempt ") {
         use hgl_ai_config::github::HostedChecks;
         let gate = r.s.gates.get_mut("alpha").unwrap();
         gate.hosted = HostedChecks::Required;
@@ -486,12 +531,9 @@ async fn prepare_review(change: &str) -> Box<Rig> {
         } else {
             path.clone()
         }];
-        if matches!(
-            change,
-            "hosted advisory" | "hosted skipped" | "exempt recipe"
-        ) {
+        if change.starts_with("exempt ") || matches!(change, "hosted advisory" | "hosted skipped") {
             gate.hosted = HostedChecks::Advisory;
-            if matches!(change, "hosted skipped" | "exempt recipe") {
+            if change.starts_with("exempt ") || change == "hosted skipped" {
                 gate.verdicts_skip_paths = vec![path];
             }
         }
