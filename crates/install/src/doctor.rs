@@ -3031,7 +3031,14 @@ Max locked memory         8388608              8388608              bytes
                 "{c:?}"
             );
         }
-        let skill = check("skill codex (profile codex-b)").unwrap();
+        let skill = check("skill codex (profile codex-b)");
+        if !cfg!(target_os = "linux") {
+            // The bridge's directory check refuses login profiles off Linux (it reads
+            // the build target, not the fake host), so doctor checks no profile skill.
+            assert!(skill.is_none(), "{skill:?}");
+            return;
+        }
+        let skill = skill.unwrap();
         assert_eq!(skill.level, Level::Warn, "{skill:?}");
         skill::install_profiles(&f, &cfg).unwrap();
         assert!(dir.join("skills/hgl-ai/SKILL.md").is_file());
