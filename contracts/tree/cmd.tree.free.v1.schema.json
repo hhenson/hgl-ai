@@ -173,35 +173,6 @@
     {
       "properties": {
         "exit": {
-          "const": 1
-        },
-        "result": {
-          "type": "object",
-          "properties": {
-            "error": {
-              "type": "string",
-              "minLength": 1,
-              "description": "Names the other user that still holds the tree, as in tree make."
-            },
-            "code": {
-              "const": "in-use"
-            }
-          },
-          "required": [
-            "error",
-            "code"
-          ]
-        }
-      },
-      "required": [
-        "request",
-        "result"
-      ],
-      "description": "Another user holds the tree. Refuse the request and leave that user's claim intact."
-    },
-    {
-      "properties": {
-        "exit": {
           "enum": [
             1,
             2,
@@ -219,7 +190,7 @@
             "code": {
               "type": "string",
               "minLength": 1,
-              "description": "A short stable reason, such as `bad-request`."
+              "description": "A short stable reason. With `in-use` (exit 1), `error` names the other user who still holds the tree. `bad-request` means the request was invalid."
             },
             "id": {
               "type": "string",
@@ -231,12 +202,9 @@
             "error"
           ],
           "description": "What went wrong, for a person and a reader."
-        },
-        "request": {
-          "type": "null"
         }
       },
-      "description": "An error without a request, for example if FILE is missing or invalid. Exit 2 prints usage on stderr with no result."
+      "description": "An error may include the parsed request. Exit 2 prints usage on stderr with no result."
     }
   ]
 }
