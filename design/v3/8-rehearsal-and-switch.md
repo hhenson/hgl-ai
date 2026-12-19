@@ -508,15 +508,34 @@ repository.
   conversation, and what the adaptor answered. The key and what was asked go in by one
   write.
 
-  **A resolving's key says which key it follows.** That is the last key of the thread's
-  document, as the command read it in the adaptor's list of the threads when it made the
-  key. The key carries this itself, so a run that is given the key cannot ask with
-  another. How a key carries it within its form is the contract task's. Under a key that
-  the document does not have, the adaptor takes a resolving only where the key that it
-  follows is still the document's last. Where another came after, the adaptor refuses the
-  request and writes no key: an act came between that this resolving did not know of. The
-  operator cannot tell a request that was lost from a reply that was lost, and this
-  covers the first. A resolving that arrives late, or that never arrived and is run
+  **A resolving's key says what the resolving is for, and which key it follows.** These
+  are the head and the conversation that the resolving names, and the last key of the
+  thread's document, all three as the command read them in the adaptor's list of the
+  threads when it made the key. The key carries the three itself. What the command prints
+  for a resolving is enough to ask again: a run that is given it reads none of the three
+  again, and asks with what the first run read. The adaptor can tell from the key whether
+  a request names what the key was made for. It refuses one that does not, and writes no
+  key for it. How a key carries the three within its form, and what the command prints
+  with it, is the contract task's. So a resolving that is run again is for the head and
+  the conversation that the operator's first run read, whether the first request arrived
+  or not, and for no other. After a push, or after a change of the opening comment, the
+  adaptor takes it as any resolving for that head and conversation and checks it against
+  the forge as above: the thread counts as open, and the reply names what moved. The
+  record then has the resolving for the old head and conversation, as after a first run
+  that a push overtook, and it counts only where both stand again. After a new comment
+  the thread counts as open too. Under a key that the document does not have, the adaptor
+  refuses the resolving, as it refuses every resolving of the operator's on such a
+  thread, and a second run of a resolving that was done is answered with the thread as
+  open. The operator reads the thread as it then is. It resolves by a new act, with a new
+  key, or it opens the thread again where the block is to stay whatever comes back.
+
+  Under a key that the document does not have, the adaptor takes a resolving only where
+  the key that it follows is still the document's last. Where another came after, the
+  adaptor refuses the request and writes no key: an act came between that this resolving
+  did not know of. The operator cannot tell a request that was lost from a reply that was
+  lost, and the key covers the first with what it carries: the key that it follows, for
+  an act that came between, and the head and the conversation, for a push or a change
+  that left no key. A resolving that arrives late, or that never arrived and is run
   again, resolves nothing once the thread was opened again. An opening again needs no
   such check. It only puts the block back, and the adaptor takes a new one whatever came
   before it. So an opening again that arrives late can put the block back after a later
@@ -536,16 +555,17 @@ repository.
   nothing.
 
   A request under the last key of the document is a second run of that act, and it alone
-  writes no key. It is the act that stands beside the key, for the head and the
-  conversation there, whatever the second request names: the command reads both from the
-  list again, and after a push it would name the new head. The adaptor does what the
-  first run left undone. It checks and publishes again, since the first run can have
-  broken off before the count, and answers with the state. Where the first run refused
-  the act, it answers with the same refusal: the operator's next try is a new act, with a
-  new key. A request under an earlier key of a resolving or an opening again is refused:
-  that act is over, and another came after it. So a run that is given an old resolving's
-  key after the thread was opened again resolves nothing. That holds as well where the
-  old resolving found the thread resolved and changed nothing, and where it was refused.
+  writes no key. It is the act that stands beside the key. For a resolving the head and
+  the conversation there are the ones that the key has, so a second run names what the
+  first named, after a push or a change of the opening comment too. The adaptor does
+  what the first run left undone. It checks and publishes again, since the first run can
+  have broken off before the count, and answers with the state. Where the first run
+  refused the act, it answers with the same refusal: the operator's next try is a new
+  act, with a new key. A request under an earlier key of a resolving or an opening again
+  is refused: that act is over, and another came after it. So a run that is given an old
+  resolving's key after the thread was opened again resolves nothing. That holds as well
+  where the old resolving found the thread resolved and changed nothing, and where it
+  was refused.
 - **Where the service does not serve it, the command writes itself, with v2's account.**
   That is every repository that is still v2's, and one that v3 only follows. Where no
   service answers, the command fails and writes nothing, unless the operator's option
@@ -882,7 +902,11 @@ pilot is live on v3 by then, so each step covers both stacks.
      resolves the thread, and opens it again, by a request of its own each time, with a
      key of its own. Each names the thread by the key of the opening, and a resolving
      names the head and the conversation as well. So a task has one thread, and never
-     two.
+     two. A resolving's key has that head and that conversation, as the operator's run
+     read them. A run again under that key asks for those and reads neither again,
+     whether the first request arrived or not. So after a push, or after a change of the
+     opening comment, such a run resolves nothing that the first did not read: the
+     thread still blocks, and the operator reads it again and resolves by a new act.
 
      No receipt resolves the thread. It stays through a receipt with findings, a sendback
      and each new head. The operator gives the review of each head by `step TASK review`,
@@ -1204,8 +1228,9 @@ off. The webhooks and the protection are the forge's configuration, and install'
   It writes what it decided in the row and closes the row only then, and the label goes
   when the row is closed, as for every row of the holds. A thread that the controller
   does not resolve on the row's word is done when it is resolved as any open finding of
-  v2's is. A comment or a push that comes after the command opens the thread again by
-  v2's own rule.
+  v2's is. One that v2 does not find under the row's name is finished as the paragraphs
+  on `gone` have it (below). A comment or a push that comes after the command opens the
+  thread again by v2's own rule.
   All of this is for a command that printed `resolved`. The command ends in the same way
   for `resolved` and for `already resolved` (`docs/protocol.md`), so the controller goes
   by the word. Any other answer is a refusal, or says that the command cannot tell what
@@ -1213,17 +1238,50 @@ off. The webhooks and the protection are the forge's configuration, and install'
   then stays open, with the `hold`. The controller checks the thread and the head before
   another run, as v2's protocol has it, and the thread is finished from the run that
   gives one of the two words. One answer never becomes one of them: that the thread is
-  not found. v2 names a thread by its first comment, and it takes the comments at one
-  file and line as one thread (`crates/forge/src/forge/forgejo.rs`). So the name that the
-  row has can be none of v2's. Either the first comment was deleted, or v2 has the
-  thread's comments under an earlier comment at that line. The controller's read of the
-  pull request's review comments shows which. The row then says that the thread is gone,
-  or names it as v2 does. No record of v2's covers the comments that stand there, so they
-  are an open finding as any, and the row is done when that is resolved as one.
+  not found. v2 names a thread by its first comment. It takes the comments at one file
+  and line as one thread, and it joins a reply of its own to the thread that its record
+  has it under (`conversations`, `crates/forge/src/forge/forgejo.rs`). So the name that
+  the row has can be none of v2's: the first comment was deleted, or v2 has the thread's
+  comments under another comment. The controller's first read, before any run, can show
+  the same. No run under the row's name finishes such a thread. It is finished by what is
+  left of it and by v2's own count, as follows. The controller reads the pull request's
+  review comments, and the read counts only where the forge gave the whole list. It looks
+  for the comments that the row has for the thread, each by its number: those that the
+  row covers, and a disposition.
+
+  **Where none of them is left, the row gets `gone` for the thread,** with the time of
+  the read. That is so where the thread's only comment was deleted. Nothing is left to
+  judge on the row's word, and no run can give one of the two words.
+
+  **Where some are left, the row says which, and it is no evidence for them.** v2 has
+  them under another comment, in one thread or in more. What v3's resolving judged was
+  the thread whole, so what is left is an open finding as any, whatever the row covered.
+  The controller judges it and writes what it decided in the row. Or it sends the change
+  back for it, and the row then stays open, with the `hold`, until a head that answers it
+  has a clean review: v2's own record can have such a thread as resolved, at a later head
+  too (the paragraph on `already resolved`, below).
+
+  **In both cases v2's own count ends it.** A comment that the row never had can stand
+  where the thread stood: a question on an operator's thread, or the controller's own
+  disposition from a run that then lost the thread. v2 has every comment that is left in
+  a thread under some comment's name. It reads that thread by its own record, and as open
+  where it has none (`review_threads`). The controller resolves each as any open finding
+  of v2's, by its command under v2's name. The row's thread is done when the row has
+  `gone` or what the controller decided, and the findings line of `hgl-ai land check` for
+  the pull request's head then says `no unresolved review thread` (`docs/protocol.md`).
+  The line has those words only where it holds whole (`crates/gh/src/land/check.rs`). One
+  that fails, or that says that the threads were not read, is no such word. That line is
+  for every thread of the pull request, and it asks no more than a landing does: the
+  `hold` only keeps v2 from landing, and v2 lands nothing while that line fails. So a
+  thread that is gone, on a pull request where the line holds, is done at that read. The
+  row is closed, and the label goes, when nothing else that it names is open: another
+  thread, a question, or families that wait for a review, as for every row of the holds.
+  A comment that comes after that is a thread without a row.
 
   **The command can find the thread resolved already.** It then answers
   `already resolved` and posts nothing (`resolve`, `crates/gh/src/thread_resolve.rs`), so
-  no disposition of the controller's follows the comments, and neither case above fits. A
+  no disposition of the controller's follows the comments, and neither case of a
+  `resolved` fits. A
   second run of the controller's own command gives that answer. The read after it finds
   the disposition of the first run, and the thread is judged as above. The other source
   is a record that v2 wrote before the switch. v3 took no word of it (the table after the
