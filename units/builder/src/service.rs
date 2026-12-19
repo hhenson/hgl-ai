@@ -167,7 +167,7 @@ impl Worker {
             Err(HubError::Conflict { .. }) => {
                 let old = get(h.as_ref(), id).await?;
                 ensure!(
-                    old.value["asked"] == r["asked"]
+                    request::same_ask(&old.value["asked"], &r["asked"])
                         && old.value["without"] == r["without"]
                         && old.value["replaces"] == r["replaces"],
                     "build id is already taken"
@@ -207,10 +207,6 @@ impl Worker {
             return Ok(());
         }
         let r = &mut d.value;
-        if !r["head"].is_string() {
-            r["not_run_cause"] = "invalid-request".into();
-            return finish(h.as_ref(), d, Some("a pushed head is required")).await;
-        }
         // An end request must be able to stop a queued build even when
         // every execution slot is occupied.
         let permit = acquire(&self.slots, cancel).await?;

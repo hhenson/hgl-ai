@@ -163,3 +163,70 @@ pub fn handoff(body: &Value) -> Option<Value> {
         _ => Some(json!({"release":true})),
     }
 }
+
+/// Delivery ids, deadlines and reply subjects may change on retry. Keep
+/// the first ask for publication. A seat cannot take over another's id.
+pub(crate) fn same_ask(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    let (a, b) = (&a["request"], &b["request"]);
+    a.is_object()
+        && b.is_object()
+        && ["kind", "v", "sender", "role", "seat", "about"]
+            .iter()
+            .all(|k| a["env"][k] == b["env"][k])
+        && [
+            "measurement",
+            "id",
+            "repo",
+            "head",
+            "base",
+            "issue",
+            "steps",
+            "recipe_rev",
+            "keep_going",
+            "cold",
+            "tree",
+            "worktree_trigger",
+            "full",
+            "notify",
+            "requester",
+            "purpose",
+            "unit",
+            "platform",
+            "arch",
+            "host",
+            "for",
+            "test",
+        ]
+        .iter()
+        .all(|k| a["body"][k] == b["body"][k])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_retry_changes_delivery_but_not_the_ask() {
+        let first = json!({"request":{"env":{"sender":"bridge.host-a","seat":"seat-a","reply":"first"},"body":{"purpose":"ready","unit":"builder"}}});
+        let mut next = first.clone();
+        next["request"]["env"]["reply"] = "another".into();
+        next["request"]["body"]["future"] = "ignored".into();
+        assert!(same_ask(&first, &next));
+        for (part, key) in [
+            ("env", "seat"),
+            ("env", "role"),
+            ("env", "sender"),
+            ("env", "about"),
+            ("body", "unit"),
+            ("body", "test"),
+            ("body", "head"),
+            ("body", "tree"),
+        ] {
+            let mut changed = next.clone();
+            changed["request"][part][key] = "other".into();
+            assert!(!same_ask(&first, &changed));
+        }
+    }
+}

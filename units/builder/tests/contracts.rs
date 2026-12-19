@@ -1,6 +1,8 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use hgl_ai_builder::service::{Builder, Jobs};
+use hgl_ai_builder::service::{Builder, Jobs, Worker};
+#[path = "support/state.rs"]
+mod state;
 use hgl_ai_kit::{
     Changed, Hub, Message, Override, Reply,
     testing::{contract, player::Contracts},
@@ -9,20 +11,25 @@ use std::sync::Arc;
 #[path = "support/examples.rs"]
 mod examples;
 
-// These examples describe separate requests, several for the same id.
-// Play the execution side at the acceptance boundary. The integration
-// tier runs the actual worker through the same service.
-struct Accept;
+// Keep the real worker behind the player. Administrative commands
+// that would launch tree and Git use a stand-in in the unit tier.
+struct Played(Worker);
 #[async_trait]
-impl Jobs for Accept {
-    async fn request(&self, _: Arc<dyn Hub>, _: &Message) -> Result<Reply> {
-        Ok(Reply::accepted())
+impl Jobs for Played {
+    async fn request(&self, h: Arc<dyn Hub>, m: &Message) -> Result<Reply> {
+        self.0.request(h, m).await
     }
-    async fn handle(&self, _: Arc<dyn Hub>, _: &Message) -> Result<()> {
-        Ok(())
+    async fn handle(&self, h: Arc<dyn Hub>, m: &Message) -> Result<()> {
+        self.0.handle(h, m).await
     }
-    async fn way(&self, _: Arc<dyn Hub>, _: &Message, _: &Override) -> Result<Changed> {
-        Ok(Changed::default())
+    async fn way(&self, h: Arc<dyn Hub>, m: &Message, ov: &Override) -> Result<Changed> {
+        match ov.way.as_str() {
+            "tree-remove" | "recipe" => Ok(Changed {
+                before: Some(m.body["item"].clone()),
+                ..Default::default()
+            }),
+            _ => self.0.way(h, m, ov).await,
+        }
     }
 }
 
@@ -31,11 +38,20 @@ async fn service() {
     let e = examples::Examples::new();
     let manifest = e.manifest();
     let roots = e.roots();
-    contract::service(&e.roots(), &manifest, |hub| async move {
-        Builder::<Accept>::service(hub)
-            .start(Builder::new(Contracts::open(&roots).unwrap(), Accept))
-            .await
-    })
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_path_buf();
+    contract::service_with(
+        &e.roots(),
+        &manifest,
+        |_| {},
+        |hub| async move {
+            let contracts = Contracts::open(&roots).unwrap();
+            let worker = state::seed(hub.as_ref(), &path, &contracts).await;
+            Builder::<Played>::service(hub)
+                .start(Builder::new(contracts, Played(worker)))
+                .await
+        },
+    )
     .await
     .assert_clean();
 }

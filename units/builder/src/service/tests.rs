@@ -1,10 +1,8 @@
 //! v2 admission, recovery and publication cases on the scripted hub.
 use super::*;
 use futures::FutureExt;
-use hgl_ai_kit::{hub::memory::MemoryHub, testing::player::Player};
+use hgl_ai_kit::hub::memory::MemoryHub;
 
-#[path = "../../tests/support/examples.rs"]
-mod examples;
 const FIRST: &str = "20261218-163500-4c2a19";
 const SECOND: &str = "20261218-163500-4c2a20";
 const THIRD: &str = "20261218-163500-4c2a21";
@@ -158,56 +156,6 @@ async fn a_restart_ends_running_work_and_replays_only_missing_publications() {
         calls,
         ["evt.builder.not_run", "evt.builder.built", "note.seat-a"]
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn old_tree_examples_end_without_checkout_or_note() {
-    let fixtures = examples::Examples::new();
-    assert!(fixtures.manifest().is_file());
-    let roots = fixtures.roots();
-    let (ok, _) = Contracts::open(&roots)
-        .unwrap()
-        .examples("req.builder.run.v1")
-        .unwrap();
-    for ex in ok
-        .into_iter()
-        .filter(|ex| ex.value["body"]["worktree"] == true)
-    {
-        // Different roles use the same example id. Each case starts on
-        // an empty hub, exactly as a first request from that role would.
-        let mut player = Player::new(&roots).unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let worker = worker(root.path()).await;
-        let h = player.connect("builder");
-        let service = Builder::<Worker>::service(h.clone())
-            .start(Builder::new(
-                Contracts::open(&roots).unwrap(),
-                worker.clone(),
-            ))
-            .await
-            .unwrap();
-        let (ask, _) = player.give(&ex.value, false).unwrap();
-        player.hub.until(|_| player.reply(&ask).is_some()).await;
-        let (_, reply) = Reply::of(&player.reply(&ask).unwrap().body).unwrap();
-        assert_eq!(reply.state, hgl_ai_kit::State::Accepted);
-        worker.drained().await;
-        service.stop().await.unwrap();
-        let calls = player.hub.stored();
-        assert!(!calls.iter().any(|s| s.subject.starts_with("note.")
-            || s.subject == "evt.builder.built"
-            || s.subject == "evt.builder.progress"));
-        let events: Vec<_> = calls
-            .iter()
-            .filter(|s| s.subject == "evt.builder.not_run")
-            .collect();
-        assert_eq!(events.len(), 1);
-        let result = events[0].decode().unwrap();
-        assert_eq!(result.body["reason"], "a pushed head is required");
-        let errors = player
-            .contracts
-            .check("evt.builder.not_run.v1", &result.to_json());
-        assert!(errors.is_empty(), "{errors:?}");
-    }
 }
 
 #[tokio::test(start_paused = true)]

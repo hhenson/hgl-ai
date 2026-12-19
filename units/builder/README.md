@@ -42,7 +42,7 @@ A run returns the build id. There is no foreground build or wait command.
 Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
 and child programs, one worker and the kit's hub in memory. The cap,
 checks and tree programs are fixtures. No live JetStream is needed.
-The player exercises contract acceptance separately because unrelated
-examples use the same build ids. The executable tests cover the durable
+The player asks one worker with saved build records, logs and artifacts.
+The executable tests cover the durable
 records, progress, one result, fetching a program, reuse, replacement
 and asking again. A failing test recipe is packed and never executed.
