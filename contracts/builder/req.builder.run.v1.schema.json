@@ -41,9 +41,9 @@
       "type": "boolean"
     },
     "tree": {
-      "description": "Added (cards: a debugger or a test writer works in a copy and has it built as any role does; #2416's `cmd.tree.record` and relay `send.tree`): the key of the copy that the role's build runs in, `<host>=<repo>=<issue>=<purpose>-<n>`. A key, where `summary.v1`'s `tree` is a git tree. Only with `worktree: true`. The builder runs `tree record TREE --build ID` with it, and uses the task's tree where it is absent. It refuses a key whose host is not its own or whose repository and issue are not the envelope's task.",
+      "description": "Added (cards: a debugger or a test writer works in a copy and has it built as any role does; #2416's `cmd.tree.record` and relay `send.tree`): the key of the copy that the role's build runs in, `<host>=<repo>=<issue>=<purpose>-<n>`, the host as v2's `check_host` (`[a-z0-9-]`, at most 32, no leading `-`), the same pattern as #2416's copy key. A key, where `summary.v1`'s `tree` is a git tree. Only with `worktree: true`. The builder runs `tree record TREE --build ID` with it, and uses the task's tree where it is absent. It refuses a key whose host is not its own or whose repository and issue are not the envelope's task.",
       "type": "string",
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$"
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$"
     },
     "worktree_trigger": {
       "description": "v2 `Trigger`, under v2's wire name `worktree_trigger` (a name from before v2's version 5, when only a worktree build named one): which steps run by their `on`. As v2's `BuildJob::check`, only a build of the role's tree (`worktree: true`, no `base`) names one: a `pull_request` trigger with no `base` and `full` false, and `manual` only with named `steps`. Without one the builder selects as v2's `job_trigger`: a gate, Ready and any build naming an `issue` as `pull_request`, with `full` the request's (true: none left out by path), so every step with `on = [\"pull-request\"]`, #2419's v3 checks among them, runs in each gate and Ready build; a release as `release_tag`; an artifact, a commit of `main` with no issue, as `full` (v2's push to `main`).",
