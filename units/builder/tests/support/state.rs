@@ -1,7 +1,13 @@
 //! Existing builds for the log, artifact, again and override requests.
-use hgl_ai_builder::{lane::Lane, service::Worker, store};
+use anyhow::{Result, ensure};
+use hgl_ai_builder::{
+    lane::Lane,
+    service::{Admin, Worker},
+    store,
+};
 use hgl_ai_kit::{Hub, testing::player::Contracts};
-use serde_json::json;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 use std::{fs, path::Path};
 
 pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
@@ -33,9 +39,22 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
     let clippy_id = "20261218-170511-b07e42";
     let skipped_id = "20261218-172959-0c1d2e";
     let artifact_id = "20261218-160000-7a6b5c";
-    for id in [gate_id, probe_id, clippy_id, skipped_id, artifact_id] {
+    let replaced = "20261126-101500-6c3d1e";
+    let fresh = "20261218-153000-2b9d4f";
+    let replacement = gate["replaced"]["by"].as_str().unwrap();
+    for id in [
+        gate_id,
+        probe_id,
+        clippy_id,
+        skipped_id,
+        artifact_id,
+        replaced,
+        replacement,
+        fresh,
+    ] {
         let mut doc = gate.clone();
         let mut ask = match id {
+            i if [replaced, replacement, fresh].contains(&i) => request(gate_id),
             i if i == skipped_id => request(clippy_id),
             i if i == artifact_id => request("20261218-171920-5d1a08"),
             _ => request(id),
@@ -51,10 +70,12 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
         }
         doc["asked"] = json!({"request":ask});
         doc["host"] = "host-a".into();
-        // The kit plays the ways before again in unit.toml order.
-        // Start with the gate in force. The real fresh request marks
-        // it replaced before deploy asks for that build again.
-        doc.as_object_mut().unwrap().remove("replaced");
+        if id != replaced {
+            doc.as_object_mut().unwrap().remove("replaced");
+        }
+        if id == replacement {
+            doc["replaces"] = replaced.into();
+        }
         if id == skipped_id || id == clippy_id {
             doc["status"] = "not-run".into();
             doc["reason"] = "ended".into();
@@ -83,5 +104,45 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
             .await
             .unwrap();
     }
-    Worker::new(lane)
+    Worker::new(lane).with_admin(Arc::new(Played::new()))
+}
+
+// Only the neighbouring commands are played. The worker checks the
+// host, task, key, kind, head and user before it requests removal.
+struct Played(Mutex<Vec<Value>>);
+impl Played {
+    fn new() -> Self {
+        Self(Mutex::new(vec![
+            json!({"host":"host-a","key":"host-a=hgl-ai=2387","task":{"repo":"hgl-ai","issue":2387},
+                "kind":"task","path":"work/hgl-ai-2387","branch":"q2387","review":false,
+                "created_at":"20261218T163300Z","age_secs":3600}),
+            json!({"host":"host-a","key":"host-a=demo=31=gate","task":{"repo":"demo","issue":31},
+                "kind":"gate","path":"work/demo-31-gate","branch":null,"review":true,
+                "created_at":"20261218T163300Z","age_secs":3600}),
+        ]))
+    }
+}
+impl Admin for Played {
+    fn list(&self) -> Result<Value> {
+        Ok(Value::Array(self.0.lock().unwrap().clone()))
+    }
+    fn head(&self, path: &str) -> Result<String> {
+        Ok(match path {
+            "work/hgl-ai-2387" => "081758b904176822cd468d609fe391b124fd07d3",
+            "work/demo-31-gate" => "5d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e",
+            _ => anyhow::bail!("no checkout"),
+        }
+        .into())
+    }
+    fn remove_place(&self, place: &str) -> Result<()> {
+        let mut trees = self.0.lock().unwrap();
+        let len = trees.len();
+        trees.retain(|row| row["key"] != place && row["key"] != format!("{place}=gate"));
+        ensure!(trees.len() + 1 == len, "unknown place");
+        Ok(())
+    }
+    fn refresh(&self, unit: &str) -> Result<()> {
+        ensure!(unit == "builder", "unknown unit");
+        Ok(())
+    }
 }

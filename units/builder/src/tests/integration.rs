@@ -131,7 +131,7 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     let cfg:crate::lane::Settings=serde_json::from_value(json!({"host":"host-a","root":root.join("service"),"contracts":roots[0],"tree":tree,"checks":checks,"toolchain":"example"})).unwrap();
     let worker = Worker::new(Lane::new(cfg).await.unwrap());
     let ownership = worker.start(hub.clone()).await.unwrap();
-    let service = Builder::<Worker>::service(hub.clone())
+    let service = Builder::service(hub.clone())
         .start(Builder::new(
             Contracts::open(&roots).unwrap(),
             worker.clone(),

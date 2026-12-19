@@ -123,7 +123,7 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     }
     let worker = Worker::new(lane);
     let mut ownership = worker.start(h.clone()).await?;
-    let running = Builder::<Worker>::service(h.clone())
+    let running = Builder::service(h.clone())
         .start(Builder::new(contracts, worker.clone()))
         .await?;
     let mut control = h.doc_watch(&key).await?;

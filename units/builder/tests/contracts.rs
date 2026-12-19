@@ -1,37 +1,9 @@
-use anyhow::Result;
-use async_trait::async_trait;
-use hgl_ai_builder::service::{Builder, Jobs, Worker};
+use hgl_ai_builder::service::Builder;
 #[path = "support/state.rs"]
 mod state;
-use hgl_ai_kit::{
-    Changed, Hub, Message, Override, Reply,
-    testing::{contract, player::Contracts},
-};
-use std::sync::Arc;
+use hgl_ai_kit::testing::{contract, player::Contracts};
 #[path = "support/examples.rs"]
 mod examples;
-
-// Keep the real worker behind the player. Administrative commands
-// that would launch tree and Git use a stand-in in the unit tier.
-struct Played(Worker);
-#[async_trait]
-impl Jobs for Played {
-    async fn request(&self, h: Arc<dyn Hub>, m: &Message) -> Result<Reply> {
-        self.0.request(h, m).await
-    }
-    async fn handle(&self, h: Arc<dyn Hub>, m: &Message) -> Result<()> {
-        self.0.handle(h, m).await
-    }
-    async fn way(&self, h: Arc<dyn Hub>, m: &Message, ov: &Override) -> Result<Changed> {
-        match ov.way.as_str() {
-            "tree-remove" | "recipe" => Ok(Changed {
-                before: Some(m.body["item"].clone()),
-                ..Default::default()
-            }),
-            _ => self.0.way(h, m, ov).await,
-        }
-    }
-}
 
 #[tokio::test(start_paused = true)]
 async fn service() {
@@ -47,8 +19,8 @@ async fn service() {
         |hub| async move {
             let contracts = Contracts::open(&roots).unwrap();
             let worker = state::seed(hub.as_ref(), &path, &contracts).await;
-            Builder::<Played>::service(hub)
-                .start(Builder::new(contracts, Played(worker)))
+            Builder::service(hub)
+                .start(Builder::new(contracts, worker))
                 .await
         },
     )

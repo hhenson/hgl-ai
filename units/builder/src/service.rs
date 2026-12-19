@@ -21,6 +21,8 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
+mod admin;
+pub use admin::Admin;
 mod landing;
 mod owner;
 mod progress;
@@ -56,19 +58,12 @@ fn next_id(m: &Message, part: &str) -> String {
     )
 }
 
-#[async_trait]
-pub trait Jobs: Send + Sync + 'static {
-    async fn request(&self, hub: Bus, msg: &Message) -> Result<Reply>;
-    async fn handle(&self, hub: Bus, msg: &Message) -> Result<()>;
-    async fn way(&self, hub: Bus, msg: &Message, ov: &Override) -> Result<Changed>;
-}
-
-pub struct Builder<J> {
+pub struct Builder {
     contracts: Mutex<Contracts>,
-    jobs: J,
+    jobs: Worker,
 }
-impl<J: Jobs> Builder<J> {
-    pub fn new(contracts: Contracts, jobs: J) -> Self {
+impl Builder {
+    pub fn new(contracts: Contracts, jobs: Worker) -> Self {
         Self {
             contracts: Mutex::new(contracts),
             jobs,
@@ -94,7 +89,7 @@ impl<J: Jobs> Builder<J> {
     }
 }
 #[async_trait]
-impl<J: Jobs> Unit for Builder<J> {
+impl Unit for Builder {
     async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
         if let Err(e) = self.check(m) {
             return Reply::refused(e.to_string());
@@ -127,6 +122,7 @@ impl<J: Jobs> Unit for Builder<J> {
 #[derive(Clone)]
 pub struct Worker {
     lane: Arc<Lane>,
+    admin: Arc<dyn Admin>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: Arc<tokio::sync::Semaphore>,
     main_tree: Arc<tokio::sync::Semaphore>,
@@ -137,15 +133,21 @@ pub struct Worker {
 impl Worker {
     pub fn new(lane: Lane) -> Self {
         let slots = lane.cfg.resources.concurrency.max(1) as usize;
+        let lane = Arc::new(lane);
         Self {
             finished: Default::default(),
-            lane: Arc::new(lane),
+            admin: lane.clone(),
+            lane,
             active: Default::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             main_tree: Arc::new(tokio::sync::Semaphore::new(1)),
             cleanup: Default::default(),
             shutdown: Cancel::default(),
         }
+    }
+    pub fn with_admin(mut self, admin: Arc<dyn Admin>) -> Self {
+        self.admin = admin;
+        self
     }
     fn initial(&self, h: &dyn Hub, id: &str, asked: Value) -> Value {
         let b = asked_body(&asked);
@@ -801,6 +803,12 @@ impl Worker {
         }
         let place = format!("{}={repo}={issue}", self.lane.cfg.host);
         self.lane.tree("remove", &[&place], None)?;
+        self.forget(h, repo, issue).await
+    }
+    async fn forget(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<()> {
+        let own = |r: &&Value| {
+            r["repo"] == repo && r["issue"] == issue && r["host"] == self.lane.cfg.host
+        };
         let rows = records(h).await?;
         for r in rows.iter().filter(own) {
             let id = field(r, "id")?;
@@ -822,8 +830,7 @@ impl Worker {
     }
 }
 
-#[async_trait]
-impl Jobs for Worker {
+impl Worker {
     async fn request(&self, h: Bus, m: &Message) -> Result<Reply> {
         match m.env.kind.as_str() {
             "req.builder.run" => {
@@ -910,8 +917,14 @@ impl Jobs for Worker {
         let mut change = Changed::default();
         match ov.way.as_str() {
             "tree-remove" => {
-                ensure!(item["host"] == self.lane.cfg.host, "different host");
-                self.remove(
+                let host = self.lane.cfg.host.clone();
+                let admin = self.admin.clone();
+                let target = item.clone();
+                tokio::task::spawn_blocking(move || {
+                    admin::remove_idle(admin.as_ref(), &host, &target)
+                })
+                .await??;
+                self.forget(
                     h.as_ref(),
                     field(item, "repo")?,
                     item["issue"].as_u64().context("no task")?,
@@ -922,10 +935,10 @@ impl Jobs for Worker {
             }
             "recipe" => {
                 let unit = field(item, "id")?;
-                let lane = self.lane.clone();
+                let admin = self.admin.clone();
                 let unit = unit.to_owned();
                 let name = unit.clone();
-                tokio::task::spawn_blocking(move || lane.refresh_recipe(&name)).await??;
+                tokio::task::spawn_blocking(move || admin.refresh(&name)).await??;
                 change.after = Some(json!({"unit":unit}));
             }
             way => {
