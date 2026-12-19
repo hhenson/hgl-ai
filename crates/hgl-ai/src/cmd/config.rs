@@ -162,6 +162,12 @@ fn check(
                 problems.push(format!("missing {}: {}; fix: {}", m.name, m.detail, m.fix));
             }
             problems.extend(snapshot_reach(cfg));
+            // A seat bound to a login nobody signed in fails every turn (hgl-ai#2433).
+            problems.extend(
+                hgl_ai_config::login::used(cfg)
+                    .into_iter()
+                    .filter_map(|name| hgl_ai_usage::auth::login_refusal(cfg, name)),
+            );
         }
         Err(e) => problems.push(e.to_string()),
     }

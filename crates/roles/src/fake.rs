@@ -1930,10 +1930,12 @@ impl HostBus for FakeBus {
     }
     async fn usage_put(&self, rec: UsageRecord) -> Result<()> {
         g(&self.0.usage).push(rec);
+        self.0.watch.bump();
         Ok(())
     }
     async fn quota_refusal(&self, event: &QuotaRefusal, turn_id: &str) -> Result<()> {
         g(&self.0.quota_refusals).push(event.clone());
+        self.0.watch.bump();
         self.publish_event_best_effort(hgl_ai_proto::Event::for_refusal(turn_id, event))
             .await;
         Ok(())

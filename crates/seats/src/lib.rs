@@ -37,7 +37,8 @@ pub fn runtime_program(runtime: Runtime) -> PathBuf {
 pub enum TurnAuth {
     Native,
     Provider(ProviderEnv),
-    Login(PathBuf),
+    /// A login profile's checked directory, for the runtime's login variable.
+    Login(Runtime, PathBuf),
     Token(OauthToken),
 }
 
@@ -61,9 +62,12 @@ impl TurnAuth {
             let path = hgl_ai_config::expand(env_file).map_err(|_| "invalid provider env path")?;
             Self::Provider(provider::load(&path, writable).map_err(|e| format!("provider: {e}"))?)
         } else {
-            Self::Login(
-                seatbelt::checked_login_dir(cfg, name).map_err(|e| format!("profile: {e}"))?,
-            )
+            let (runtime, dir) = hgl_ai_config::login::checked_dir(cfg, name)
+                .map_err(|e| format!("profile: {e}"))?;
+            if runtime != resolved.runtime {
+                return Err(format!("profile: {name} is a {runtime} login"));
+            }
+            Self::Login(runtime, dir)
         };
         if let Some(selected) = auth.state() {
             let selected = selected
@@ -81,7 +85,7 @@ impl TurnAuth {
     fn state(&self) -> Option<&Path> {
         match self {
             Self::Provider(env) => Some(Path::new(env.config_dir())),
-            Self::Login(path) => Some(path),
+            Self::Login(_, path) => Some(path),
             Self::Native | Self::Token(_) => None,
         }
     }
@@ -93,7 +97,11 @@ impl TurnAuth {
             Self::Provider(env) => spec
                 .env
                 .extend(env.entries().map(|(k, v)| (k.into(), v.into()))),
-            Self::Login(dir) => spec.env.push(("CLAUDE_CONFIG_DIR".into(), dir.into())),
+            Self::Login(runtime, dir) => {
+                if let Some(key) = hgl_ai_config::login::variable(*runtime) {
+                    spec.env.push((key.into(), dir.into()));
+                }
+            }
             Self::Token(token) => spec
                 .env
                 .push((OauthToken::ENV.into(), token.value().into())),
@@ -167,8 +175,8 @@ impl<'a> Turn<'a> {
         let auth = match self.auth {
             TurnAuth::Native => Auth::Native(credentials),
             TurnAuth::Provider(env) => Auth::Provider(env),
-            TurnAuth::Login(dir) => {
-                login = credentials.claude_login(dir);
+            TurnAuth::Login(runtime, dir) => {
+                login = credentials.login(*runtime, dir);
                 Auth::Login(&login)
             }
             TurnAuth::Token(token) => Auth::Token(token),

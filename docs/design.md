@@ -715,6 +715,22 @@ variables unset. `hgl-ai doctor` prints the sign-in commands when needed. Login
 profiles currently run on Linux only. Usage and quota refusals use the login's
 account fingerprint; a fallback to the same account is skipped.
 
+A separate Codex account is a login profile of runtime `codex` (hgl-ai#2453). The
+bridge runs the seat's codex with `CODEX_HOME` set to the directory and drops any
+inherited `CODEX_HOME` and `OPENAI_API_KEY`; sessions use `codex@<profile>`:
+
+```toml
+[profile.codex-b]
+runtime = "codex"
+config_dir = "<bridge-config-dir>/logins/codex-b"
+```
+
+The bridge and `usage collect` publish one usage row per login profile a seat
+names. `config check` and `seat add` refuse a seat bound to a login profile whose
+directory is missing or holds no saved login (hgl-ai#2433). agy has no login
+profile: its CLI reads its login under `HOME` only, whatever
+`ANTIGRAVITY_CONFIG_REL_DIR` or `ANTIGRAVITY_EXECUTABLE_DATA_DIR` say (hgl-ai#2453).
+
 A native Claude seat whose daemon cannot use the login keychain uses
 `oauth_token_file` instead:
 
