@@ -138,6 +138,10 @@ fn a_task_counts_once_from_assignment_through_rework_and_landing() {
 #[test]
 fn seven_pending_plus_a_draft_block_the_ninth_but_allow_followups() {
     let mut f = fixtures();
+    // The existing seven tasks have room for all their reviews.
+    for a in ["a", "b", "c"] {
+        f.limit(a, 20);
+    }
     f.rules.tasks_in_hand = Some(10);
     f.rules.fleet.open_prs.insert("demo".into(), 8);
     f.snapshot
@@ -160,10 +164,21 @@ fn seven_pending_plus_a_draft_block_the_ninth_but_allow_followups() {
     assert!(f.select(9, "impl").unwrap_err().contains("cap reached"));
     assert!(f.select(1, "review").is_ok());
     f.snapshot.task_prs.insert(task(1), 100);
-    for a in ["a", "b", "c"] {
-        f.limit(a, 20);
-    }
+    f.snapshot.slots.extend([task(1), task(2)]);
     assert!(f.select(9, "impl").is_ok());
+}
+
+#[test]
+fn sequential_review_picks_leave_the_final_its_only_account() {
+    let mut f = fixtures();
+    f.limit("b", 1);
+    f.limit("c", 1);
+    let author = f.select(1, "impl").unwrap();
+    f.snapshot.pending.insert(task(1).worker("impl"), author);
+    let first = f.select(1, "review").unwrap();
+    assert_eq!(first.host, "c");
+    f.snapshot.pending.insert(task(1).worker("review"), first);
+    assert_eq!(f.select(1, "review-final").unwrap().host, "b");
 }
 
 #[test]
@@ -405,6 +420,42 @@ fn a_class_upgrade_follows_the_new_mix_even_when_the_old_model_is_available() {
         )
         .unwrap();
     assert_eq!(pick.binding.model.as_deref(), Some("frontier"));
+    let reviewer = task(1).worker("review");
+    f.bound(1, "review", "c", "frontier");
+    let upgrade = |f: &Fixture| {
+        f.pool()
+            .recommend(
+                &task(1).worker("impl"),
+                Complexity::Complex,
+                Request::Rebind,
+                None,
+            )
+            .unwrap()
+            .binding
+    };
+    assert_eq!(upgrade(&f).model.as_deref(), Some("balanced"));
+    let old = f.snapshot.workers.remove(&reviewer).unwrap();
+    f.snapshot.pending.insert(reviewer, old.current.unwrap());
+    assert_eq!(upgrade(&f).model.as_deref(), Some("balanced"));
+}
+
+#[test]
+fn an_open_ask_allows_failover_but_no_rebind_for_a_later_build() {
+    let mut f = fixtures();
+    f.bound(1, "debug", "b", "frontier");
+    f.rules.mix[3].models[0].accounts.push("c".into());
+    let helper = task(1).worker("debug");
+    f.snapshot
+        .tasks
+        .get_mut(&task(1))
+        .unwrap()
+        .asks
+        .insert("debug".into(), ["first".into()].into());
+    let on_c = |f: &Fixture, request| f.pool().recommend(&helper, CLASS, request, Some("c"));
+    assert_eq!(on_c(&f, Request::Rebind).unwrap_err(), "earlier ask open");
+    assert!(on_c(&f, Request::Failover).is_ok());
+    f.snapshot.tasks.get_mut(&task(1)).unwrap().asks.clear();
+    assert!(on_c(&f, Request::Rebind).is_ok());
 }
 
 #[test]
@@ -442,6 +493,29 @@ fn only_the_all_models_week_bucket_counts_for_a_weekly_guard() {
     assert!(f.select(1, "impl").is_ok());
     f.usage[0].buckets.remove(0);
     assert!(f.select(1, "impl").is_err());
+}
+
+#[test]
+fn a_window_without_a_threshold_still_needs_unused_allowance() {
+    for limit in [
+        json!({"scope":"all","window":"session"}),
+        json!({"scope":"all","window":"session","stop_at_pct":null}),
+    ] {
+        let mut f = fixtures();
+        f.rules.usage_dispatch = serde_json::from_value(json!({"guards":{"a":{
+            "runtime":"codex","profile":"a","model":"balanced","account":"0123456789ab","max_age_s":1800,
+            "limits":[{"scope":"all","window":"week","stop_at_pct":85},limit]
+        }}})).unwrap();
+        assert!(f.select(1, "impl").is_err());
+        f.usage[0].buckets.push(Bucket {
+            scope: "all".into(),
+            window: "session".into(),
+            used_pct: 100.,
+        });
+        assert!(f.select(1, "impl").is_err());
+        f.usage[0].buckets.last_mut().unwrap().used_pct = 99.;
+        assert!(f.select(1, "impl").is_ok());
+    }
 }
 
 #[test]
@@ -522,6 +596,21 @@ fn sleeping_workers_are_excluded_even_when_preferred() {
 }
 
 #[test]
+fn a_hold_applies_until_the_rules_revision_that_removes_it() {
+    let mut f = fixtures();
+    f.rules.mix.truncate(1);
+    for hold in [
+        json!({"covers":{"kind":"host","host":"a"},"until":"20261201T000000Z"}),
+        json!({"host":"a","seats":[]}),
+    ] {
+        f.rules.dispatch_hold.holds = vec![hold];
+        assert_eq!(f.select(1, "impl").unwrap().host, "b");
+    }
+    f.rules.dispatch_hold = serde_json::from_value(json!({"next":4})).unwrap();
+    assert_eq!(f.select(1, "impl").unwrap().host, "a");
+}
+
+#[test]
 fn account_order_then_usage_then_history_load_and_name() {
     let mut f = fixtures();
     let choose = |f: &Fixture| f.select(1, "review").unwrap().host;
@@ -589,6 +678,11 @@ fn key_tokens_keep_worker_names_distinct() {
         t.worker("review-final").address(),
         "worker.review-final.x_2ey_5fz.3"
     );
+    let escaped = Task {
+        repo: "x_2ey_5fz".into(),
+        issue: 3,
+    };
+    assert_ne!(t.worker("impl").address(), escaped.worker("impl").address());
     let other = Task {
         repo: "final-x.y_z".into(),
         issue: 3,

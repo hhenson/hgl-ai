@@ -117,12 +117,13 @@ impl Policy {
             return Err("account reserved".into());
         }
         let applies = |scope: &str| scope == "all" || scope == model;
-        if record.limit_reached.is_some()
-            || record
+        let exhausted = |scope: &str| {
+            record
                 .exhaustion
                 .iter()
-                .any(|e| applies(&e.scope) && parse_stamp(&e.resets_at).is_none_or(|t| now < t))
-        {
+                .any(|e| e.scope == scope && parse_stamp(&e.resets_at).is_none_or(|t| now < t))
+        };
+        if record.limit_reached.is_some() || exhausted("all") || exhausted(model) {
             return Err("account spent".into());
         }
         for guard in self
@@ -137,9 +138,6 @@ impl Policy {
                 return Err(stale.into());
             }
             for limit in &guard.limits {
-                let Some(stop) = limit.stop_at_pct else {
-                    continue;
-                };
                 let pct = used(
                     record
                         .buckets
@@ -147,7 +145,12 @@ impl Policy {
                         .filter(|b| b.scope == limit.scope && b.window == limit.window)
                         .map(|b| b.used_pct),
                 )?;
-                if pct >= stop {
+                if exhausted(&limit.scope) || pct >= 100.0 {
+                    return Err("account spent".into());
+                }
+                if let Some(stop) = limit.stop_at_pct
+                    && pct >= stop
+                {
                     return Err(format!(
                         "{} {} is {pct}% used (rotation limit {stop}%)",
                         limit.scope, limit.window

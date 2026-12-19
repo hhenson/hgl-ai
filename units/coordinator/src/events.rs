@@ -13,9 +13,19 @@ use serde_json::{Value, json};
 pub(crate) enum Fact {
     Labelled(Task, Option<Complexity>),
     Closed(Task),
-    Turn,
+    Turn(Task),
     Done(Worker, String),
     Other,
+}
+
+impl Fact {
+    pub(crate) fn task(&self) -> Option<&Task> {
+        match self {
+            Self::Labelled(t, _) | Self::Closed(t) | Self::Turn(t) => Some(t),
+            Self::Done(w, _) => Some(&w.task),
+            Self::Other => None,
+        }
+    }
 }
 
 fn timestamp(v: &Value) -> bool {
@@ -199,7 +209,11 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
         }
         ("evt.bridge.turn", 2) => {
             turn(b)?;
-            Ok(Fact::Turn)
+            match crate::cap::turn_task(b) {
+                Ok(task) => Ok(Fact::Turn(task)),
+                Err(_) if b["can_write"] != true => Ok(Fact::Other),
+                Err(e) => Err(e.into()),
+            }
         }
         ("evt.roles.done", 2) => {
             ensure!(

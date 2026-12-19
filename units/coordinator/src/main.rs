@@ -7,6 +7,10 @@ struct WorkerNotes;
 
 #[async_trait::async_trait]
 impl Notes for WorkerNotes {
+    fn addressed_to(&self, worker: &Worker, recipient: Option<&str>) -> bool {
+        recipient == Some(worker.address().as_str())
+    }
+
     async fn send(&self, hub: &dyn Hub, worker: &Worker, note: Draft) -> Result<()> {
         // seat-parts.v1, key-token.v1. No fallback to a legacy seat name.
         hub.send_note(&worker.address(), note).await?;

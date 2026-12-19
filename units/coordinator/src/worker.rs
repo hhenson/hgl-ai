@@ -1,7 +1,7 @@
 //! The read-only picker from routing/worker.rs. Each offer in the mix is
 //! an ordered group of eligible accounts, in place of a standing seat pool.
 use crate::{Complexity, Counts, Policy, Snapshot, Task, UsageRecord};
-use hgl_ai_kit::{Time, clock::parse_stamp};
+use hgl_ai_kit::Time;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,19 +99,14 @@ pub struct Control {
 
 #[derive(Default, Debug, Deserialize)]
 pub struct Holds {
+    #[serde(default)]
     pub holds: Vec<Value>,
 }
 
 impl Holds {
-    fn covers(&self, worker: &Worker, host: &str, login: Option<&str>, now: Time) -> bool {
+    fn covers(&self, worker: &Worker, host: &str, login: Option<&str>) -> bool {
+        // Rules owns expiry. Only the revision removing a hold releases it.
         self.holds.iter().any(|hold| {
-            if hold["until"]
-                .as_str()
-                .and_then(parse_stamp)
-                .is_some_and(|t| t <= now)
-            {
-                return false;
-            }
             let target = &hold["covers"];
             match target["kind"].as_str() {
                 Some("fleet") => true,
@@ -127,7 +122,10 @@ impl Holds {
                         && serde_json::from_value::<Worker>(target["seat"].clone())
                             .is_ok_and(|w| w == *worker)
                 }
-                _ => hold.get("seats").is_none() && hold["host"].as_str().is_none_or(|h| h == host),
+                _ => {
+                    hold["seats"].as_array().is_none_or(Vec::is_empty)
+                        && hold["host"].as_str().is_none_or(|h| h == host)
+                }
             }
         })
     }
@@ -234,7 +232,7 @@ impl Pool<'_> {
                 .accounts
                 .values()
                 .map(|a| &a.host)
-                .filter(|h| permitted(h) && !self.rules.dispatch_hold.covers(w, h, None, self.now))
+                .filter(|h| permitted(h) && !self.rules.dispatch_hold.covers(w, h, None))
                 .min_by_key(|h| (load(h), *h))
                 .ok_or("no host for pin")?;
             return Ok(vec![Binding {
@@ -268,11 +266,7 @@ impl Pool<'_> {
                             owed.or(required_host).unwrap_or_default()
                         ));
                     }
-                    if self
-                        .rules
-                        .dispatch_hold
-                        .covers(w, host, Some(login), self.now)
-                    {
+                    if self.rules.dispatch_hold.covers(w, host, Some(login)) {
                         return Err("dispatch hold".into());
                     }
                     let mut continuity = 0;
@@ -386,7 +380,7 @@ impl Pool<'_> {
         if s.pending.contains_key(w) {
             return Err("binding pending".into());
         }
-        if request == Request::Bind && w.helper() && s.ask_open(w) {
+        if request != Request::Failover && w.helper() && s.ask_open(w) {
             return Err("earlier ask open".into());
         }
         let mut active = s.in_hand();
@@ -408,15 +402,17 @@ impl Pool<'_> {
         let eligible = self.pick(w, class, request, &counts, &writers, host)?;
         let mut refusal = String::new();
         for binding in eligible {
-            if w.role == "impl" {
+            if w.role == "impl" || (review(&w.role) && active.contains(&w.task)) {
                 let mut after = counts.clone();
                 after.bind(&binding);
                 let mut authors = writers.clone();
-                authors.insert(
-                    self.family(binding.model.as_deref().expect("model worker"))?
-                        .into(),
-                );
-                if let Err(why) = self.review_room(&active, &w.task, class, &authors, &after) {
+                if w.role == "impl" {
+                    authors.insert(
+                        self.family(binding.model.as_deref().expect("model worker"))?
+                            .into(),
+                    );
+                }
+                if let Err(why) = self.review_room(&active, w, class, &authors, &after) {
                     if refusal.is_empty() {
                         refusal = why;
                     }
@@ -438,12 +434,13 @@ impl Pool<'_> {
     fn review_room(
         &self,
         active: &BTreeSet<Task>,
-        task: &Task,
+        candidate: &Worker,
         class: Complexity,
         authors: &BTreeSet<String>,
         counts: &Counts,
     ) -> Result<(), String> {
         let s = self.snapshot;
+        let task = &candidate.task;
         let mut stages = Vec::new();
         for t in active {
             let class = if t == task {
@@ -459,15 +456,28 @@ impl Pool<'_> {
             } else {
                 self.writers(t)?
             };
+            // A class change does not release a bound or pending reviewer.
+            let current = s
+                .workers
+                .keys()
+                .chain(s.pending.keys())
+                .filter(|w| w.task == *t && review(&w.role) && s.binding(w).is_some())
+                .map(|w| &w.role);
             let roles: BTreeSet<_> = self
                 .rules
                 .mix
                 .iter()
                 .filter(|r| review(&r.role) && r.class == class)
                 .map(|r| &r.role)
+                .chain(current)
                 .collect();
             for role in roles {
                 let w = t.worker(role);
+                // The proposed reviewer is already charged in counts and
+                // checked for independence in pick.
+                if w == *candidate {
+                    continue;
+                }
                 if let Some(b) = s.binding(&w) {
                     let model = b.model.as_deref().ok_or("missing review model")?;
                     if writers.contains(self.family(model)?) {
@@ -498,16 +508,23 @@ impl Pool<'_> {
 
 impl Worker {
     pub fn address(&self) -> String {
+        format!("worker.{}.{}", self.role, self.task.key())
+    }
+}
+
+impl Task {
+    // key-token.v1 until the kit exposes its encoder (#2493).
+    pub(crate) fn key(&self) -> String {
         use std::fmt::Write;
-        let mut key = format!("worker.{}.", self.role);
-        for byte in self.task.repo.bytes() {
+        let mut key = String::new();
+        for byte in self.repo.bytes() {
             if byte.is_ascii_alphanumeric() || byte == b'-' {
                 key.push(char::from(byte));
             } else {
                 write!(key, "_{byte:02x}").unwrap();
             }
         }
-        format!("{key}.{}", self.task.issue)
+        format!("{key}.{}", self.issue)
     }
 }
 

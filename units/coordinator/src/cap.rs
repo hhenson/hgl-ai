@@ -67,7 +67,18 @@ pub struct Snapshot {
     pub workers: BTreeMap<Worker, History>,
     pub pending: BTreeMap<Worker, Binding>,
     pub pulls: BTreeMap<String, BTreeSet<u64>>,
+    pub slots: BTreeSet<Task>,
     pub task_prs: BTreeMap<Task, u64>,
+}
+
+pub(crate) fn turn_task(body: &serde_json::Value) -> serde_json::Result<Task> {
+    let task = body
+        .get("task")
+        .unwrap_or_else(|| match body["seat"]["kind"].as_str() {
+            Some("worker" | "topic") => &body["seat"],
+            _ => &body["target"],
+        });
+    serde_json::from_value(task.clone())
 }
 
 impl Snapshot {
@@ -129,13 +140,7 @@ impl Snapshot {
 
     pub fn record_turn(&mut self, body: &serde_json::Value) -> anyhow::Result<()> {
         if body["can_write"] == true {
-            let task = body
-                .get("task")
-                .unwrap_or_else(|| match body["seat"]["kind"].as_str() {
-                    Some("worker" | "topic") => &body["seat"],
-                    _ => &body["target"],
-                });
-            let task: Task = serde_json::from_value(task.clone())?;
+            let task = turn_task(body)?;
             let writers = &mut self.tasks.entry(task).or_default().writers;
             if let Some(family) = body["family"].as_str() {
                 writers.insert(family.into());
@@ -281,9 +286,10 @@ impl Pool<'_> {
         let pulls = s.pulls.get(repo);
         let count = pulls.map_or(0, BTreeSet::len)
             + active
-                .iter()
+                .union(&s.slots)
                 .filter(|t| {
                     t.repo == *repo
+                        && !s.ended(t)
                         && !s
                             .task_prs
                             .get(t)

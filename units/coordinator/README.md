@@ -11,14 +11,21 @@ The kit runs the service. The host file supplies `[coordinator.hub]`,
 The rules supply the mix and limits. Offers are ordered. Within one offer,
 accounts compete by remaining allowance, task and worker history, host load,
 host name and login. Each review row for the class requires a distinct
-worker. Admission matches those workers against both limits together.
+worker. Admission and reviewer selection check that the remaining stages
+fit both limits. A class change still checks every bound or pending reviewer.
 
-An issue label change supplies the class. State supplies queue membership
-and open pull requests. Bridge documents and the coordinator's pending
-reservations supply the counts. The private `doc.coordinator.pool` revision
-serializes admission. Each retry uses a fresh bind request ID for the same
-step. An unanswered bind keeps its reservation until resolved or the task
-ends. A refusal releases it. Decision and note IDs survive redelivery.
+An issue label change supplies the class. To start a task, its queue row
+must name that label event in `folded`. A later fold alone cannot prove
+the class. State slots and open pull requests count toward the repository
+cap. Bridge bindings and live reservations supply the pool counts.
+
+The revision of `doc.coordinator.pool` serializes admission. It holds live
+reservations and the latest task row. Before changing tasks the coordinator
+copies that row to its own document, preserving replay and closure history.
+Retries keep the step and use fresh request IDs. A refusal releases room
+unless the bridge already wrote the binding. A running turn defers the
+choice until its end. Recovery checks the decision and assignment by ID
+before publishing either again.
 
 Run `sh ci/v3-gate.sh --hub coordinator` on Linux. Tests use the kit in
 memory. The player supplies a worker inbox after checking its parts against
