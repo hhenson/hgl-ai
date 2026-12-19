@@ -128,11 +128,7 @@ pub(crate) fn admission_plan<'a>(
     platform: hgl_ai_proto::build::Platform,
 ) -> Option<Vec<&'a crate::Step>> {
     let plan = recipe.plan(platform, job.steps.as_deref()).ok()?;
-    if (job.verdict.is_some() || job.base.is_none())
-        && plan
-            .iter()
-            .any(|s| s.env.contains_key(crate::selection::REQUIRES_BASE))
-    {
+    if (job.verdict.is_some() || job.base.is_none()) && plan.iter().any(|s| s.requires_base()) {
         return None;
     }
     Some(plan)

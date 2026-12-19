@@ -484,6 +484,12 @@ fn generated_path_ok(path: &str) -> bool {
 }
 
 impl Step {
+    /// The step receives the comparison commit, so its pass cannot follow a
+    /// head or tree across bases. Both builder admission and gate reuse check it.
+    pub fn requires_base(&self) -> bool {
+        self.env.contains_key("HGL_AI_REQUIRES_BASE")
+    }
+
     pub fn job_bytes(&self) -> u64 {
         u64::from(self.memory_per_job_mib.unwrap_or(1024)) << 20
     }

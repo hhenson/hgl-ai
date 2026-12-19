@@ -96,7 +96,7 @@ impl StepContext<'_> {
         // Use the prepared commit even for manual steps. Only a local PR build
         // gets its base from the trigger (--pr-base). Reserve the variable so a
         // missing base cannot inherit one from the builder or the recipe.
-        if step.env.contains_key(crate::selection::REQUIRES_BASE) {
+        if step.requires_base() {
             let base = match (&self.ws.base_sha, &self.opts.trigger) {
                 (Some(sha), _) => Some(sha),
                 (None, super::Trigger::PullRequest { base, .. }) if !self.builder_job => {

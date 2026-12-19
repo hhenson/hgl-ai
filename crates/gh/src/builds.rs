@@ -707,7 +707,7 @@ impl LandingTrees {
 
 /// hgl-ai#600: a `pass` this pull request's builder wrote under the current recipe for a
 /// build whose merged tree is the tree `w.head` on `w.main` would land: the same content
-/// built the same way, whatever head and `main` it was asked for. Each candidate must sit
+/// built the same way, including the same base when a step requires it. Each candidate must sit
 /// in its own (head, `main`, recipe) key and be its build's current writer's, as the
 /// exact key reads it ([`hgl_ai_build_client::store::effective_verdict`]). A `fail` of that tree under the recipe refuses
 /// reuse, so the gate builds again as it would without this. Git is read only when a
@@ -769,6 +769,23 @@ async fn tree_verdicts(
             } else {
                 found.push((raw, v));
             }
+        }
+    }
+    // Both landing and ahead use these candidates. Read the exact recipe only
+    // for a pass across bases. Never discard a failure that would veto reuse.
+    let across_bases = |v: &VerdictValue| v.word == VerdictWord::Pass && v.main != w.main;
+    if found.iter().any(|(_, v)| across_bases(v)) {
+        let stored = store::recipe_get(bus, w.repo, Some(w.recipe))
+            .await
+            .map_err(store_err)?;
+        let platform = verdict_platform(w.name);
+        if stored.is_none_or(|r| {
+            r.recipe
+                .steps
+                .iter()
+                .any(|step| step.requires_base() && platform.is_none_or(|p| step.applies(p)))
+        }) {
+            found.retain(|(_, v)| !across_bases(v));
         }
     }
     Ok(found)
@@ -2350,6 +2367,59 @@ pub async fn gate<G: crate::exec::Gh>(
         lock.release().await;
     }
     result
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+mod live_tests {
+    use super::*;
+
+    /// Both the landing gate and the ahead queue see the same PR and tree after
+    /// B2 lands. A pass against B1 only covers B2 if the plan ignores its base.
+    #[tokio::test]
+    async fn same_tree_reuse_respects_the_recipe_base_at_landing_and_ahead() {
+        let hub = crate::live_tests::hub().unwrap();
+        let bus = crate::live_tests::bus(&hub).await;
+        let (head, b1, b2, tree) = (
+            "1".repeat(40),
+            "2".repeat(40),
+            "3".repeat(40),
+            "4".repeat(40),
+        );
+        let trees = LandingTrees::local(String::new());
+        trees.remember(&head, &b2, Some(tree.clone()));
+        for (marker, reusable) in [("", true), ("env = { HGL_AI_REQUIRES_BASE = '1' }", false)] {
+            let text = format!("repo = 'demo'\n[[step]]\nname = 'guard'\nrun = 'true'\n{marker}\n");
+            let (_, recipe) = store::recipe_put(&bus, &text, None).await.unwrap();
+            let want = Want {
+                forge: None,
+                repo: "demo",
+                pr: 7,
+                name: "linux",
+                head: &head,
+                main: &b2,
+                recipe,
+            };
+            let key = Want { main: &b1, ..want }.key();
+            let pass = format!("{head} {b1} pass build1 lab1 r{recipe} tree={tree}");
+            bus.verdict_put(&key, &pass).await.unwrap();
+            let expected = reusable.then_some(VerdictState::Pass(pass));
+            assert_eq!(same_tree(&bus, &trees, &want).await.unwrap(), expected);
+            let ahead = tree_verdicts(&bus, &want, true).await.unwrap();
+            assert_eq!(reuse(&ahead, &tree), expected);
+            // A different head with the same base and tree can reuse either plan.
+            let other = "5".repeat(40);
+            let same_base = Want {
+                head: &other,
+                main: &b1,
+                ..want
+            };
+            trees.remember(&other, &b1, Some(tree.clone()));
+            assert!(matches!(
+                same_tree(&bus, &trees, &same_base).await.unwrap(),
+                Some(VerdictState::Pass(_))
+            ));
+        }
+    }
 }
 
 #[cfg(test)]

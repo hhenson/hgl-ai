@@ -105,8 +105,6 @@ fn diff_status(
 /// (hgl-ai#1698). An existing recipe field, so builders without this support still
 /// parse the recipe and run the step in full.
 pub const SELECT_ENV: &str = "HGL_AI_TEST_SELECT";
-/// A step requesting the comparison commit must also opt out of head-only reuse.
-pub(crate) const REQUIRES_BASE: &str = "HGL_AI_REQUIRES_BASE";
 /// The only [`SELECT_ENV`] value understood.
 pub const SELECT_CHANGED: &str = "changed-paths";
 /// The changed paths an iteration step may choose its tests from: those under its own
