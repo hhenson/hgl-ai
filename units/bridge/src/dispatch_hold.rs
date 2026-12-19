@@ -15,6 +15,14 @@ impl SeatConfig {
         json!({"kind":"control","name":self.name})
     }
 
+    pub fn stamp_binding(&self, event: &mut Value) {
+        for key in ["host", "runtime", "family", "model", "account", "effort"] {
+            if let Some(value) = self.binding.get(key) {
+                event[key] = value.clone();
+            }
+        }
+    }
+
     fn resolve(row: &Value, rules: &Value, opts: &Options) -> Result<Option<Self>> {
         let host = opts.host.as_str();
         let name = row["name"].as_str().context("no name")?;
@@ -62,6 +70,7 @@ impl SeatConfig {
         let mut binding = json!({"index":0,"host":host,"runtime":runtime,"family":family,"model":model,"account":account});
         for key in ["effort", "profile"] {
             if let Some(v) = row.get(key) {
+                ensure!(v != "", "empty {key}");
                 binding[key] = v.clone();
             }
         }

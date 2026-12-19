@@ -1,6 +1,7 @@
 //! The seat document is the outbox. The end id is fixed before admission,
 //! including for a crash and for a lost acknowledgement of publication.
 use super::*;
+use sha2::{Digest, Sha256};
 
 impl Job {
     pub fn new(cfg: &SeatConfig, revision: u64, msg: &Message, delivered: u64, now: Time) -> Self {
@@ -40,6 +41,15 @@ fn notice(cfg: &SeatConfig, msg: &Message) -> Value {
     body
 }
 
+pub(super) async fn taken(bus: &Bus, cfg: &SeatConfig, msg: &Message) -> Result<()> {
+    // A note id alone can fill the envelope id limit. Scope the event
+    // to the seat across redelivery, takeover and rolled-back admissions.
+    let digest = Sha256::digest(format!("{}\0{}", cfg.name, msg.env.id));
+    let id = format!("take-{digest:x}");
+    bus.publish_once("evt.bridge.note", 1, &id, &notice(cfg, msg))
+        .await
+}
+
 fn start_event(cfg: &SeatConfig, turn: &Value, msg: Option<&Message>) -> Value {
     let mut note = json!({"id":turn["notes"][0]});
     if let Some(m) = msg {
@@ -48,9 +58,7 @@ fn start_event(cfg: &SeatConfig, turn: &Value, msg: Option<&Message>) -> Value {
     }
     let mut event = json!({"id":turn["id"],"seat":cfg.seat(),"role":cfg.role,"started_at":turn["started_at"],
         "phase":"started","can_write":false,"notes":[note]});
-    for k in ["host", "runtime", "family", "account", "model"] {
-        event[k] = cfg.binding[k].clone();
-    }
+    cfg.stamp_binding(&mut event);
     if let Some(task) = turn.get("task") {
         event["task"] = task.clone();
     }
@@ -74,8 +82,6 @@ async fn publish_start(bus: &Bus, turn: &Value) -> Result<()> {
                 && body["state"] == "taken",
             "wrong notice"
         );
-        bus.publish_once("evt.bridge.note", 1, &format!("take-{id}"), body)
-            .await?;
         let mut end = body.clone();
         end["state"] = json!("ended");
         end["end"] = json!("turn");

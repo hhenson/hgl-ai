@@ -12,7 +12,10 @@ The host loop watches `doc.rules.rules` in order. A control seat consumes
 its own inbox, keeping each delivery until the command ends and the
 outcome is published and marked. The kit routes notes by bare name.
 The bridge also accepts the parts subject `note.control.<name>`.
-Only the envelope is inspected. The control seat has no topic here.
+Only the envelope is inspected. The bridge publishes `taken` as it
+queues a local note. Its id hashes the control seat and note id so a
+restart during a hold preserves the event without exceeding the hub
+id limit. The control seat has no topic here.
 
 ## Source and changes
 

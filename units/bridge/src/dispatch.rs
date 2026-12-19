@@ -10,9 +10,12 @@ impl Bridge {
     pub(super) async fn recover_retired(&mut self) -> Result<()> {
         for key in std::mem::take(&mut self.state.retiring_docs) {
             let name = &key[CONTROL.len()..];
-            if self.seats.contains_key(name)
-                || self.state.unavailable.iter().any(|s| s.name == name)
-            {
+            if self.seats.contains_key(name) {
+                continue;
+            }
+            if self.state.unavailable.iter().any(|s| s.name == name) {
+                // A reload can remove this seat before the next takeover.
+                self.state.retiring_docs.push(key);
                 continue;
             }
             let Some(old) = self.bus.hub.doc_get(&key).await? else {
@@ -235,7 +238,11 @@ impl SeatRt {
         let Ok(msg) = &d.message else {
             return Ok(d.term().await?);
         };
-        if msg.env.to.as_ref() != Some(&self.cfg.name) || !msg.env.kind.starts_with("note.") {
+        let addressed = match &msg.env.to {
+            Some(name) => *name == self.cfg.name,
+            None => d.subject == format!("note.control.{}", self.cfg.name),
+        };
+        if !addressed || !msg.env.kind.starts_with("note.") {
             return Ok(d.term().await?);
         }
         // Redelivery replaces the handle, even while the command is out.
@@ -252,7 +259,12 @@ impl SeatRt {
                 if existing.value.get("end").is_some() {
                     return Ok(d.ack().await?);
                 }
+                if existing.value["seat"] != self.cfg.seat() {
+                    self.pending.push_back(d);
+                    return Ok(());
+                }
             }
+            completion::taken(bus, &self.cfg, msg).await?;
             self.pending.push_back(d);
         }
         Ok(())
@@ -260,14 +272,12 @@ impl SeatRt {
 
     pub async fn beat(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
         let record = self.doc.lock().await;
-        let mut body = json!({"seat":self.cfg.seat(),"host":self.cfg.binding["host"],"role":self.cfg.role,
+        let mut body = json!({"seat":self.cfg.seat(),"role":self.cfg.role,
             "activity":self.activity.advertise()});
-        let task = self
-            .pending
-            .front()
-            .and_then(|d| d.message.as_ref().ok())
-            .map(task)
-            .unwrap_or_default();
+        self.cfg.stamp_binding(&mut body);
+        if let Some(profile) = self.cfg.binding.get("profile") {
+            body["profile"] = profile.clone();
+        }
         let status = if self.running.is_some() {
             body["turn"] = record.value["turn"].clone();
             "busy"
@@ -279,7 +289,11 @@ impl SeatRt {
             body["held"] =
                 json!({"reason":"the rules could not be read","queued":self.pending.len()});
             "held"
-        } else if let Some(h) = state.holding(&self.cfg, &task) {
+        } else if let Some(h) = state.holding(&self.cfg, &Value::Null).or_else(|| {
+            self.pending
+                .iter()
+                .find_map(|d| state.holding(&self.cfg, &task(d.message.as_ref().ok()?)))
+        }) {
             body["held"] = json!({"id":h.id,"rules":state.revision,"reason":h.reason,"queued":self.pending.len()});
             "held"
         } else if record.value["asks"]
@@ -339,6 +353,8 @@ impl SeatRt {
                 i += 1;
                 continue;
             }
+            // A moved note can return to this seat while still queued.
+            completion::taken(bus, &self.cfg, msg).await?;
             break (key, Some(old.revision), old.value);
         };
         let d = self.pending.remove(i).unwrap();
