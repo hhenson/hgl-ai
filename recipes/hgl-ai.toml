@@ -187,8 +187,8 @@ needs = ["tool:cargo", "tool:git"]
 # The gate of a v3 change (hgl-ai#2382): `contracts/`, `kit/` and `units/<unit>/` are
 # packages beside the workspace, and no v2 step builds them. Pull requests only, so a
 # build of main, a nightly and a release run no v3. Skip only on proof that the checkout,
-# its own recipe and its base (a builder merge's first parent, else the merge base) all
-# predate the script: deleting the script, or a read that fails, fails the step.
+# its own recipe and its merge base all predate the script: deleting the script, or a
+# read that fails, fails the step.
 [[step]]
 name = "v3"
 # The contracts, the kit and every unit that ci/v3-hub-units.txt does not list.
@@ -197,14 +197,13 @@ run = """
 if [ -f ci/v3-gate.sh ]; then
   sh ci/v3-gate.sh
 else
-  if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
-    base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE" 2>/dev/null)
-  else
-    case $(git log -1 --format=%s HEAD 2>/dev/null) in
-      "Build merge of "*" onto "*) base=$(git rev-parse --verify -q 'HEAD^1') ;;
-      *) base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null) ;;
-    esac
+  # The gate's base: origin/main gives way to main only when it does not exist.
+  ref=${HGL_AI_STRUCTURE_BASE:-origin/main}
+  if [ -z "${HGL_AI_STRUCTURE_BASE:-}" ]; then
+    git rev-parse --verify -q origin/main >/dev/null
+    [ "$?" != 1 ] || ref=main
   fi
+  base=$(git merge-base HEAD "$ref" 2>/dev/null) || base=
   named=2
   [ ! -f recipes/hgl-ai.toml ] || { grep -Fq 'ci/v3-gate.sh' recipes/hgl-ai.toml; named=$?; }
   at_base=unread
@@ -234,14 +233,13 @@ run = """
 if [ -f ci/v3-gate.sh ]; then
   sh ci/v3-gate.sh --hub
 else
-  if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
-    base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE" 2>/dev/null)
-  else
-    case $(git log -1 --format=%s HEAD 2>/dev/null) in
-      "Build merge of "*" onto "*) base=$(git rev-parse --verify -q 'HEAD^1') ;;
-      *) base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null) ;;
-    esac
+  # The gate's base: origin/main gives way to main only when it does not exist.
+  ref=${HGL_AI_STRUCTURE_BASE:-origin/main}
+  if [ -z "${HGL_AI_STRUCTURE_BASE:-}" ]; then
+    git rev-parse --verify -q origin/main >/dev/null
+    [ "$?" != 1 ] || ref=main
   fi
+  base=$(git merge-base HEAD "$ref" 2>/dev/null) || base=
   named=2
   [ ! -f recipes/hgl-ai.toml ] || { grep -Fq 'ci/v3-gate.sh' recipes/hgl-ai.toml; named=$?; }
   at_base=unread

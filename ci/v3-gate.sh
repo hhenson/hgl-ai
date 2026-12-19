@@ -74,8 +74,8 @@ matches() {
 # quote, a backslash or a control character even with core.quotepath=false, and -z
 # does not. A path with a newline cannot be one line: it is refused.
 lines_of() {
-  newlines=$(tr -cd '\n' <"$1" | wc -c) || die "cannot read $1"
-  [ "$newlines" -eq 0 ] || die "a path holds a newline; rename it"
+  tr -cd '\n' <"$1" >"$2.newlines" || die "cannot read $1"
+  [ ! -s "$2.newlines" ] || die "a path holds a newline; rename it"
   tr '\0' '\n' <"$1" >"$2" || die "cannot read $1"
 }
 sorted() { sort -u "$1" >"$2" || die "cannot sort $1"; }
@@ -119,28 +119,6 @@ areas_of() {
     esac
   done
 }
-# A builder job checks out its prepared base (main, or the projected train ahead of
-# the change) and merges the head onto it as "Build merge of <head> onto <base>"
-# (crates/build/src/exec/mod.rs). origin/main can be behind that base, so the
-# merge's first parent is the base the change is judged against.
-prepared_base() {
-  subject=$(git log -1 --format=%s HEAD) || return 1
-  case $subject in
-    "Build merge of "*" onto "*) ;;
-    *) return 1 ;;
-  esac
-  of=${subject#Build merge of }
-  of=${of%% *}
-  onto=${subject##* onto }
-  first=$(git rev-parse --verify -q 'HEAD^1') || return 1
-  second=$(git rev-parse --verify -q 'HEAD^2') || return 1
-  case $of$onto in *[!0-9a-f]*) return 1 ;; esac
-  [ "${#of}" -ge 7 ] && [ "${#onto}" -ge 7 ] || return 1
-  case $first in "$onto"*) ;; *) return 1 ;; esac
-  case $second in "$of"*) ;; *) return 1 ;; esac
-  printf '%s\n' "$first"
-}
-
 ci() {
   if [ -n "${HGL_AI_CI:-}" ]; then
     "$HGL_AI_CI" "$@"
@@ -178,19 +156,25 @@ if [ -n "$name" ]; then
   esac
   say "target $name; the change rule is not judged for a named target"
 else
-  if [ -z "${HGL_AI_STRUCTURE_BASE:-}" ] && prepared=$(prepared_base); then
-    base=$prepared
-    say "the builder's merge: judged against its first parent"
+  # The base is the `structure` step's: the merge base with HGL_AI_STRUCTURE_BASE if
+  # set, else with origin/main, else with main. origin/main gives way to main only
+  # when it does not exist; a read that fails stops the run, and is never a fallback
+  # to an older base. A builder job's prepared base reaches a step through
+  # HGL_AI_STRUCTURE_BASE only (hgl-ai#2439): HEAD's commits are the change's own.
+  if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
+    ref=$HGL_AI_STRUCTURE_BASE
   else
-    if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
-      base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE" 2>/dev/null)
-    else
-      base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null)
-    fi
+    git rev-parse --verify -q origin/main >/dev/null
+    case $? in
+      0) ref=origin/main ;;
+      1) ref=main ;;
+      *) die "cannot read origin/main" ;;
+    esac
   fi
-  [ -n "$base" ] || usage "no merge base with ${HGL_AI_STRUCTURE_BASE:-origin/main or main}; name a target"
+  base=$(git merge-base HEAD "$ref") && [ -n "$base" ] ||
+    die "cannot find the merge base of HEAD and $ref; name a target"
   git diff --name-only -z --no-renames "$base" HEAD >"$scratch/changed.z" ||
-    usage "cannot compare HEAD with $base"
+    die "cannot compare HEAD with $base"
   lines_of "$scratch/changed.z" "$scratch/changed"
   if [ ! -s "$scratch/changed" ]; then
     say "nothing changed against $base"

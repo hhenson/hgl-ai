@@ -119,6 +119,18 @@ impl Gate {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    /// Commits what is staged and written under `message`.
+    fn commit_as(&self, message: &str) {
+        self.repo.stage();
+        self.repo.git(&["commit", "-qm", message, "--allow-empty"]);
+    }
+
+    /// Makes `origin/main` the current commit.
+    fn set_origin_main(&self) {
+        self.repo
+            .git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    }
+
     fn rev(&self, rev: &str) -> String {
         let out = Command::new("git")
             .args(["rev-parse", rev])
@@ -154,7 +166,11 @@ impl Gate {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.sh(&[&["ci/v3-gate.sh"][..], args].concat())
+        self.run_env(args, &[])
+    }
+
+    fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        self.sh(&[&["ci/v3-gate.sh"][..], args].concat(), env)
     }
 
     /// The `run` text of a step of this repository's recipe, in the fixture.
@@ -166,10 +182,10 @@ impl Gate {
             .iter()
             .find(|step| step["name"].as_str() == Some(name))
             .unwrap_or_else(|| panic!("no {name} step"));
-        self.sh(&["-c", step["run"].as_str().unwrap()])
+        self.sh(&["-c", step["run"].as_str().unwrap()], &[])
     }
 
-    fn sh(&self, args: &[&str]) -> Output {
+    fn sh(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let _ = fs::remove_file(self.bin.path().join("log"));
         let path = format!(
             "{}:{}",
@@ -186,6 +202,7 @@ impl Gate {
             .env("ROOT", &self.root)
             .env("LOG", self.bin.path().join("log"))
             .env("HGL_AI_CI", env!("CARGO_BIN_EXE_hgl-ai-ci"))
+            .envs(env.iter().copied())
             .output()
             .unwrap()
     }
@@ -539,68 +556,137 @@ fn the_v3_steps_skip_only_a_checkout_older_than_the_gate() {
     }
 }
 
-/// The script finds its base as the `structure` step does: its merge-base lines are
-/// that step's, word for word (hgl-ai#2382, "Source in v2").
+/// The script finds its base as the `structure` step does: the merge base with
+/// HGL_AI_STRUCTURE_BASE if set, else with origin/main, else with main (hgl-ai#2382,
+/// "Source in v2").
 #[test]
 fn the_gate_takes_its_base_as_the_structure_step_does() {
-    let recipe = repo_file("recipes/hgl-ai.toml");
-    let step = recipe.split("name = \"structure\"").nth(1).unwrap();
-    let script = repo_file("ci/v3-gate.sh");
-    let lines: Vec<_> = script.lines().map(str::trim).collect();
-    let base: Vec<_> = step
-        .lines()
-        .map(str::trim)
-        .skip_while(|l| !l.starts_with("if [ -n \"${HGL_AI_STRUCTURE_BASE:-}\" ]"))
-        .take(5)
-        .collect();
-    assert_eq!(base.last(), Some(&"fi"), "{base:?}");
-    assert!(
-        lines.windows(base.len()).any(|w| w == base.as_slice()),
-        "ci/v3-gate.sh lacks the structure step's base lines: {base:?}"
-    );
-}
-
-/// A builder job merges the change onto its prepared base, which can hold changes
-/// ahead of `origin/main` (a projected train): the change is judged against that
-/// base, so a change ahead of it is not counted (Astra r6, P2 1).
-#[test]
-fn a_builder_merge_is_judged_against_its_prepared_base() {
     let gate = Gate::new();
+    gate.change(&[("units/cap/src/lib.rs", "// landed\n")]);
+    let landed = gate.rev("HEAD");
+    gate.set_origin_main();
     gate.change(&[("units/tree/src/lib.rs", "// change\n")]);
-    gate.builder_merge(&[("units/cap/src/lib.rs", "// ahead\n")]);
     assert_output(
         gate.run(&[]),
         0,
-        &["the builder's merge", "gates: units/tree", "v3-gate: pass"],
+        &[&format!("base {landed}"), "gates: units/tree"],
+    );
+    assert_output(
+        gate.run_env(&[], &[("HGL_AI_STRUCTURE_BASE", "main")]),
+        1,
+        &["FAIL refused", "units/cap units/tree"],
+    );
+    gate.repo
+        .git(&["update-ref", "-d", "refs/remotes/origin/main"]);
+    assert_output(gate.run(&[]), 1, &["FAIL refused", "units/cap units/tree"]);
+    assert_output(
+        gate.run_env(&[], &[("HGL_AI_STRUCTURE_BASE", &landed)]),
+        0,
+        &["gates: units/tree"],
+    );
+}
+
+/// A builder job's prepared base, a projected train ahead of origin/main, reaches
+/// the gate through HGL_AI_STRUCTURE_BASE alone (hgl-ai#2439). Without it the
+/// change ahead is counted, and the change is refused, never passed (Astra r6, P2 1).
+#[test]
+fn a_projected_base_is_read_from_the_structure_base() {
+    let gate = Gate::new();
+    gate.change(&[("units/tree/src/lib.rs", "// change\n")]);
+    gate.builder_merge(&[("units/cap/src/lib.rs", "// ahead\n")]);
+    let projected = gate.rev("HEAD^1");
+    let based = [("HGL_AI_STRUCTURE_BASE", projected.as_str())];
+    assert_output(
+        gate.run_env(&[], &based),
+        0,
+        &["gates: units/tree", "v3-gate: pass"],
     );
     assert_eq!(gate.log(), gated("units/tree"));
-    for step in ["v3", "v3-hub"] {
-        assert_output(gate.run_step(step), 0, &["the builder's merge"]);
+    assert_output(gate.run(&[]), 1, &["FAIL refused"]);
+    assert_eq!(gate.log(), "");
+}
+
+/// A commit's subject and parents are the change's own, so they never name the base:
+/// the builder's merge can fast-forward to the head (Astra r6, round 2, P2 1).
+#[test]
+fn a_commit_subject_never_names_the_base() {
+    // A head that is a merge under the builder's subject, with matching parents.
+    let gate = Gate::new();
+    gate.change(&[("units/cap/src/lib.rs", "// change\n")]);
+    let first = gate.rev("HEAD");
+    gate.repo.git(&["checkout", "-q", "-b", "side", "main"]);
+    gate.change(&[("units/tree/src/lib.rs", "// change\n")]);
+    let second = gate.rev("HEAD");
+    gate.repo.git(&["checkout", "-q", "change"]);
+    let message = format!("Build merge of {} onto {}", &second[..12], &first[..12]);
+    gate.repo
+        .git(&["merge", "-q", "--no-edit", "-m", &message, "side"]);
+    for args in [&[][..], &["--hub"]] {
+        assert_output(gate.run(args), 1, &["FAIL refused", "units/cap units/tree"]);
+        assert_eq!(gate.log(), "");
     }
-    // The skip guard reads the same base: the script is there, so a change that
-    // deletes it with its recipe's steps is not skipped.
+    // A one-parent tip under that subject, after its parent deleted the script and
+    // the recipe's steps: the merge base still has the script.
     let gate = Gate::new();
     gate.change(&[("recipes/hgl-ai.toml", "[[step]]\nname = \"structure\"\n")]);
     gate.repo.git(&["rm", "-q", "ci/v3-gate.sh"]);
     gate.repo.commit();
-    gate.builder_merge(&[("units/cap/src/lib.rs", "// ahead\n")]);
+    gate.repo.write("README.md", "tip\n");
+    gate.commit_as("Build merge of feature onto main");
     for step in ["v3", "v3-hub"] {
         let (stdout, _) = assert_output(gate.run_step(step), 1, &["v3: FAIL"]);
         assert!(!stdout.contains(SKIPPED), "{step}: {stdout}");
     }
 }
 
-/// The builder's message is the one the script and the recipe read.
+/// A read of the base that fails stops the run; it never falls back to an older
+/// base, which could grant the bootstrap or the skip (Astra r6, round 2, P2 2).
 #[test]
-fn the_gate_reads_the_builders_merge_message() {
-    let builder = repo_file("crates/build/src/exec/mod.rs");
-    assert!(builder.contains("\"Build merge of {} onto {}\""));
-    assert!(repo_file("ci/v3-gate.sh").contains("\"Build merge of \"*\" onto \"*)"));
-    let recipe = repo_file("recipes/hgl-ai.toml");
-    assert_eq!(
-        recipe.matches("\"Build merge of \"*\" onto \"*)").count(),
-        2
-    );
+fn a_failed_base_read_never_falls_back() {
+    // origin/main holds the gate, added ahead of a local main that predates it.
+    let ahead = |change: &[(&str, &str)]| {
+        let gate = Gate::with_base(false);
+        gate.change(&[("ci/v3-gate.sh", &repo_file("ci/v3-gate.sh"))]);
+        gate.set_origin_main();
+        gate.change(change);
+        gate
+    };
+    let two = [
+        ("units/tree/src/lib.rs", "// change\n"),
+        ("units/cap/src/lib.rs", "// change\n"),
+    ];
+    assert_output(ahead(&two).run(&[]), 1, &["FAIL refused"]);
+    for (arms, said) in [
+        (
+            "'rev-parse --verify -q origin/main') exit 128 ;;",
+            "FAIL cannot read origin/main",
+        ),
+        (
+            "merge-base*) exit 128 ;;",
+            "FAIL cannot find the merge base",
+        ),
+    ] {
+        let gate = ahead(&two);
+        gate.wrap("git", arms);
+        let (stdout, _) = assert_output(gate.run(&[]), 1, &[said]);
+        assert!(!stdout.contains("adds the gate script"), "{stdout}");
+        assert_eq!(gate.log(), "");
+    }
+    // The change deletes the gate and its steps: the base read fails, and the step
+    // fails rather than skip against the older main.
+    for step in ["v3", "v3-hub"] {
+        for arms in [
+            "'rev-parse --verify -q origin/main') exit 128 ;;",
+            "merge-base*) exit 128 ;;",
+        ] {
+            let gate = ahead(&[("recipes/hgl-ai.toml", "[[step]]\nname = \"structure\"\n")]);
+            gate.repo.git(&["rm", "-q", "ci/v3-gate.sh"]);
+            gate.repo.commit();
+            gate.wrap("git", arms);
+            let (stdout, _) = assert_output(gate.run_step(step), 1, &["v3: FAIL"]);
+            assert!(!stdout.contains(SKIPPED), "{step} {arms}: {stdout}");
+        }
+    }
 }
 
 /// Git quotes a path with a quote, a backslash or a tab even with core.quotepath
@@ -650,15 +736,7 @@ fn a_failed_inventory_fails_the_run() {
         gate.wrap(tool, arms);
         let output = gate.run(&[]);
         assert_ne!(output.status.code(), Some(0), "{tool} {arms}");
-        assert_output(
-            output,
-            if tool == "git" && arms.starts_with("diff") {
-                2
-            } else {
-                1
-            },
-            &[said],
-        );
+        assert_output(output, 1, &[said]);
         assert_eq!(gate.log(), "", "{tool} {arms}");
     }
     for tool in ["sort", "tr", "sed"] {
@@ -668,6 +746,13 @@ fn a_failed_inventory_fails_the_run() {
         assert_output(gate.run(&[]), 1, &["FAIL cannot"]);
         assert_eq!(gate.log(), "", "{tool}");
     }
+    // Only the newline filter fails, on a path with a newline: the run still stops
+    // (Astra r6, round 2, P3 3).
+    let gate = Gate::new();
+    gate.change(&[("units/tree\nalias/src/lib.rs", "// change\n")]);
+    gate.wrap("tr", "-cd*) exit 1 ;;");
+    assert_output(gate.run(&[]), 1, &["FAIL cannot read"]);
+    assert_eq!(gate.log(), "");
 }
 
 /// The script's absence at the base is read; a failed read grants no bootstrap, in
