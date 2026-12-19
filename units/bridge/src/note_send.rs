@@ -29,11 +29,8 @@ pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
         "evt.roles.signoff" if role == "architect" => Some(2),
         "evt.roles.escaped" if role == "triage" => Some(1),
         "evt.roles.done" | "evt.roles.run" | "req.builder.run" => Some(2),
-        "req.rules.set"
-        | "req.bridge.run"
-        | "req.builder.again"
-        | "req.tester.again"
-        | "req.scheduler.trigger"
+        "req.builder.again" if role == "controller" => Some(2),
+        "req.rules.set" | "req.bridge.run" | "req.tester.again" | "req.scheduler.trigger"
             if role == "controller" =>
         {
             Some(1)
@@ -449,14 +446,14 @@ mod relay_tests {
 
     #[test]
     fn a_role_cannot_impersonate_another_role() {
-        for kind in [
-            "req.rules.set",
-            "req.scheduler.trigger",
-            "req.bridge.run",
-            "req.builder.again",
-            "req.tester.again",
+        for (kind, expected) in [
+            ("req.rules.set", 1),
+            ("req.scheduler.trigger", 1),
+            ("req.bridge.run", 1),
+            ("req.builder.again", 2),
+            ("req.tester.again", 1),
         ] {
-            assert!(version("controller", kind).is_some());
+            assert_eq!(version("controller", kind), Some(expected), "{kind}");
             assert!(version("architect", kind).is_none());
         }
         for kind in [
