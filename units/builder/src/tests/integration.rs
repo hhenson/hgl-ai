@@ -43,7 +43,29 @@ async fn builds_packs_and_hands_off_without_testing() {
     let root = place.path().canonicalize().unwrap();
     let src = root.join("src");
     let unit = src.join("units/demo");
-    fs::create_dir_all(&unit).unwrap();
+    fs::create_dir_all(unit.join("src")).unwrap();
+    fs::create_dir_all(unit.join("tests")).unwrap();
+    fs::write(
+        unit.join("Cargo.toml"),
+        "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        unit.join("Cargo.lock"),
+        "version=3\n[[package]]\nname='demo'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    fs::write(unit.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        unit.join("tests/proof.rs"),
+        r#"#[test]
+fn never_executed() {
+    std::fs::write("TESTED", b"ran").unwrap();
+    panic!("the builder ran a test");
+}
+"#,
+    )
+    .unwrap();
     fs::write(
         unit.join("unit.toml"),
         "name='demo'\nconsumes=['note.build.v1']\n",
@@ -66,7 +88,8 @@ repo="hgl-ai"
 unit="demo"
 [[step]]
 name="compile"
-run="printf demo > $HGL_AI_BUILD_DIR/demo && chmod +x $HGL_AI_BUILD_DIR/demo"
+parser="cargo"
+run="cargo build --offline --locked --bins --tests --message-format=json && printf demo > $HGL_AI_BUILD_DIR/demo && chmod +x $HGL_AI_BUILD_DIR/demo"
 artifacts=["$HGL_AI_BUILD_DIR/demo"]
 "#,
     )
@@ -158,6 +181,13 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         assert!(errors.is_empty(), "{errors:?} {}", event.body);
     }
     assert!(!unit.join("TESTED").exists());
+    let packed = root
+        .join("service/artifacts")
+        .join(id.as_str().unwrap())
+        .join("pack");
+    for name in ["bin/demo", "tests/proof", "tests.toml", "tests/proof.rs"] {
+        assert!(packed.join(name).is_file(), "missing {name}");
+    }
     assert_eq!(
         fs::read_to_string(root.join("build/checked")).unwrap(),
         "change\ncontracts\nunits\nliterals\n"
