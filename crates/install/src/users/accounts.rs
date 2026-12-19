@@ -168,6 +168,7 @@ pub const WRITE_NARROWED: &[&str] = &[
     hgl_ai_proto::capacity::KEY,
     hgl_ai_proto::KEY_COORD_OPERATOR,
     hgl_ai_proto::KEY_COORD_TASK_HEADS,
+    hgl_ai_proto::GATE_ANSWER_KEYS,
     hgl_ai_proto::GATE_SPEED_KEYS,
     hgl_ai_proto::GATE_SPEED_CONSOLE,
     hgl_ai_proto::OWNER_LAND_KEYS,

@@ -63,6 +63,12 @@ pub(super) fn rows() -> Vec<Row> {
             keys(KV_STATE, hgl_ai_proto::KEY_COORD_TASK_HEADS),
             [R, RW, R, R, No, R, No, No, No],
         ),
+        // The coordinator's answers to a seat's gate asks (hgl-ai#2471): a seat reads its
+        // own and asks on `gate.ask.>`, which it writes with the rest of the bucket.
+        row(
+            keys(KV_STATE, hgl_ai_proto::GATE_ANSWER_KEYS),
+            [R, RW, R, R, No, R, No, No, No],
+        ),
         row(
             keys(KV_STATE, hgl_ai_proto::GATE_SPEED_KEYS),
             [R, RW, R, R, No, R, No, No, No],

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hgl_ai_bus::Bus;
-use hgl_ai_gh::builds::{ahead, at_ready};
+use hgl_ai_gh::builds::{ahead, at_ready, seat as seat_gate};
 use hgl_ai_gh::exec::{GhCli, GhLaunch, ReadOnly};
 use hgl_ai_gh::gate::GateBuilds;
 use hgl_ai_gh::gate::{Kind, Opts};
@@ -755,6 +755,64 @@ impl at_ready::Ports for AtReady<'_> {
         let (_, main, states) =
             hgl_ai_gh::builds::gate(self.gh, self.s, bus, builds, repo, pr, Some(head)).await?;
         Ok((main, states))
+    }
+}
+
+/// The gates that seats ask for (hgl-ai#2471): a seat holds no forge credential, so the
+/// coordinator reads the forge and starts the builds as its own seat does for a Ready.
+struct SeatGates<'a> {
+    gh: &'a GhCli,
+    s: &'a Settings,
+    /// The seat the gate builds are sent from.
+    sender: Seat,
+    /// Each asking seat's builds so far: a gate asked again attaches to the one it started.
+    builds: std::sync::Mutex<std::collections::BTreeMap<Seat, std::sync::Arc<GateBuilds>>>,
+}
+
+impl SeatGates<'_> {
+    fn builds_of(&self, seat: &Seat) -> std::sync::Arc<GateBuilds> {
+        let mut all = self.builds.lock().unwrap_or_else(|e| e.into_inner());
+        all.entry(seat.clone())
+            .or_insert_with(|| {
+                std::sync::Arc::new(GateBuilds::new(
+                    self.sender.clone(),
+                    format!("{seat}, through the coordinator"),
+                ))
+            })
+            .clone()
+    }
+}
+
+impl seat_gate::Gate for SeatGates<'_> {
+    async fn round(
+        &self,
+        bus: &Bus,
+        seat: &Seat,
+        ask: &seat_gate::Ask,
+    ) -> hgl_ai_gh::Result<seat_gate::Round> {
+        let builds = self.builds_of(seat);
+        seat_gate::round(
+            self.gh,
+            self.s,
+            bus,
+            &builds,
+            &ask.repo,
+            Some(ask.pr),
+            &[],
+            &mut ahead::Queue::default(),
+        )
+        .await
+    }
+}
+
+/// Answer the seats' gate asks until the process ends. A bus failure ends one `serve`;
+/// the next starts when the hub is back.
+async fn answer_seat_gates(bus: &Bus, gates: &SeatGates<'_>) {
+    loop {
+        if let Err(e) = seat_gate::serve(bus, gates).await {
+            tracing::warn!("seat gate asks: {e}");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     }
 }
 
@@ -1545,6 +1603,17 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     {
                         tracing::warn!("gate builds at Ready: {e}");
                     }
+                    let seats = SeatGates {
+                        gh: &gh,
+                        s: &s,
+                        sender: sender.clone(),
+                        builds: Default::default(),
+                    };
+                    if let Err(e) =
+                        seat_gate::look(&bus, &seats, chrono::Utc::now().timestamp()).await
+                    {
+                        tracing::warn!("seat gate asks: {e}");
+                    }
                 } else {
                     // Beside the rounds, every few seconds: each task's last note, and each
                     // Ready's gate builds (hgl-ai#1741).
@@ -1554,9 +1623,16 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         s: &s,
                         ahead: Default::default(),
                     };
+                    let seats = SeatGates {
+                        gh: &gh,
+                        s: &s,
+                        sender: sender.clone(),
+                        builds: Default::default(),
+                    };
                     let routing = hgl_ai_gh::routing::Coordinator::new(&gh, &s, &bus, &judgement);
                     let notes_read = tokio::sync::Notify::new();
                     tokio::select! {
+                        () = answer_seat_gates(&bus, &seats) => {}
                         r = round => r.map_err(lift)?,
                         () = hgl_ai_gh::tasks::run(&bus, &notes_read) => {}
                         () = judgement.shadow_worker(&gh,&bus,&s) => {}

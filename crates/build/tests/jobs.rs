@@ -2143,6 +2143,46 @@ time = "2m"
     r.stop().await;
 }
 
+/// hgl-ai#2471: a seat's build of a pull request with no base is refused as not run, with
+/// the way to ask the gate instead, and runs no step (it would run every one). The same
+/// build with a base, and with named steps, still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seats_pull_request_build_with_no_base_is_refused_and_runs_no_step() {
+    use hgl_ai_proto::build::new_build_id;
+
+    let Some(r) = Rig::start().await else { return };
+    let mut bare = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    bare.verdict = None;
+    bare.base = None;
+    send_pr(&r, &bare).await;
+    let s = r.receipt(&bare.id).await;
+    assert_eq!(s.status, BuildStatus::NotRun, "{s:?}");
+    let reason = s.reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("hgl-ai build gate demo"), "{reason}");
+    assert!(reason.contains("w1"), "{reason}");
+    assert!(
+        s.steps
+            .iter()
+            .all(|x| x.status != hgl_ai_proto::build::StepStatus::Pass),
+        "{s:?}"
+    );
+
+    let mut based = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    based.verdict = None;
+    send_pr(&r, &based).await;
+    let s = r.receipt(&based.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+
+    let mut named = bare.clone();
+    named.id = new_build_id();
+    named.reply_to = reply_seat(&named.id).unwrap();
+    named.steps = Some(vec!["check".into()]);
+    send_pr(&r, &named).await;
+    let s = r.receipt(&named.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    r.stop().await;
+}
+
 /// hgl-ai#1385: a step with `on = ["main", "release"]` is skipped as main/release only on
 /// PR gate builds (including `full = true`), while a full PR gate build still records
 /// `scope=full`, and a main build (no PR head/base/verdict) selects and runs the step.

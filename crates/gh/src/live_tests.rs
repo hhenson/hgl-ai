@@ -886,6 +886,8 @@ mod ready_comment;
 mod retarget;
 #[path = "tests/live/routing.rs"]
 mod routing;
+#[path = "tests/live/seat_gate.rs"]
+mod seat_gate;
 #[path = "tests/live/signoff.rs"]
 mod signoff;
 #[path = "tests/live/table.rs"]

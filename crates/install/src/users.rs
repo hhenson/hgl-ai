@@ -473,7 +473,20 @@ mod tests {
                     .iter()
                     .any(|d| d == "$KV.HGL_STATE.authors.>")
             );
+            // A seat reads its gate answer; only the coordinator writes one (hgl-ai#2471).
+            assert!(
+                p.publish_deny
+                    .iter()
+                    .any(|d| d == "$KV.HGL_STATE.gate.ans.>"),
+                "{role:?}"
+            );
         }
+        assert!(
+            !coord
+                .publish_deny
+                .iter()
+                .any(|d| d == "$KV.HGL_STATE.gate.ans.>")
+        );
         assert!(
             !coord
                 .publish_deny
@@ -1257,6 +1270,8 @@ mod tests {
             "$KV.HGL_STATE.coord.operator".into(),
             "$KV.HGL_STATE.coord.task-heads".into(),
             "$KV.HGL_STATE.coord.gate-speed.>".into(),
+            // The answers to a seat's gate asks (hgl-ai#2471).
+            "$KV.HGL_STATE.gate.ans.>".into(),
             "hgl.events.decision-routing".into(),
             "hgl.events.not-run".into(),
             "hgl.events.question".into(),

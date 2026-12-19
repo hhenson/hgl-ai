@@ -50,6 +50,16 @@ pub const OWNER_LAND_KEYS: &str = "ownland.>";
 /// The protected feed is available and urgent delivery awaits a configured channel.
 pub const GATE_SPEED_NO_CHANNEL: &str = "no-notification-channel";
 
+/// A seat's request for a gate (hgl-ai#2471): `gate.ask.<seat>.<id>` in `HGL_STATE`. A
+/// seat holds no forge credential, so the coordinator reads the forge for it. The shape
+/// is v3's request: an id the asker picks, kept until answered (`req.coordinator.gate`).
+pub const GATE_ASK_PREFIX: &str = "gate.ask.";
+/// The coordinator's answer: `gate.ans.<seat>.<id>`, written once, read by that seat
+/// (`reply.coordinator.gate`). Only the coordinator writes these keys.
+pub const GATE_ANSWER_PREFIX: &str = "gate.ans.";
+/// Every answer key, for the access table.
+pub const GATE_ANSWER_KEYS: &str = "gate.ans.>";
+
 /// Evidence for stopping task builds of replaced PR heads. Only the coordinator writes it.
 pub const KEY_COORD_TASK_HEADS: &str = "coord.task-heads";
 

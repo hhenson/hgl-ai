@@ -211,6 +211,10 @@ pub struct Lane {
     stale_pass: tokio::sync::Mutex<()>,
     /// Job directories of builds running now; no cleanup touches them.
     live: Mutex<std::collections::BTreeSet<String>>,
+    /// Jobs a seat sent that this builder refuses, by id, with the reason (hgl-ai#2471).
+    /// Set when the delivery is checked, read when the job would start, so the seat
+    /// reads a not-run result and no job waits for a receipt that never comes.
+    refused: Mutex<std::collections::BTreeMap<String, String>>,
     cargo_cache: Option<Arc<Cache>>,
     step_pool: Option<Arc<driver::admission::Host>>,
     /// This host's id (`<data_dir>/host-id`), in the lease's holder.
@@ -271,7 +275,26 @@ pub struct LaneEvents {
     pub swept: bool,
 }
 
+/// The most refusals a lane remembers at once; the oldest ids (they start with their
+/// time) go first.
+const REFUSED_KEPT: usize = 256;
+
 impl Lane {
+    /// Remember that the job `id` is refused, for [`Lane::refusal`].
+    fn refuse(&self, id: &str, why: String) {
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        refused.insert(id.to_owned(), why);
+        while refused.len() > REFUSED_KEPT {
+            refused.pop_first();
+        }
+    }
+
+    /// Why the job `id` is refused, if its delivery was.
+    fn refusal(&self, id: &str) -> Option<String> {
+        let refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        refused.get(id).cloned()
+    }
+
     #[cfg(feature = "integration-tests")]
     pub async fn step_blocked(&self) {
         self.step_pool.as_ref().unwrap().blocked.notified().await;
@@ -337,6 +360,7 @@ impl Lane {
             stale: Mutex::new(Vec::new()),
             stale_pass: tokio::sync::Mutex::new(()),
             live: Mutex::new(std::collections::BTreeSet::new()),
+            refused: Mutex::new(std::collections::BTreeMap::new()),
             cargo_cache: None,
             step_pool: None,
             host_id: String::new(),
@@ -1855,6 +1879,9 @@ async fn execute_job(
     submission: &mut Submission,
 ) -> Option<Summary> {
     let log_dir = lane.logs.join(&job.id);
+    if let Some(why) = lane.refusal(&job.id) {
+        return Some(driver::not_run(s0, why));
+    }
     // A worktree build never gives a verdict (hgl-ai#1321), whatever the job says.
     if job.worktree && (job.verdict.is_some() || job.full) {
         return Some(driver::not_run(s0, "a worktree build gives no verdict"));
@@ -3735,6 +3762,9 @@ async fn accept(
         tracing::warn!(builder = %lane.label, seq = d.seq, "invalid build job");
         let _ = d.term().await;
         return None;
+    }
+    if let Some(why) = job.refused_without_base(&d.note.sender) {
+        lane.refuse(&job.id, why);
     }
     // A delivery already in the pull can arrive after the lane retires.
     if lane.gate() == Gate::Retired {

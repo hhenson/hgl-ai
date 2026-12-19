@@ -482,6 +482,59 @@ pub(super) fn installing_owner(sys: &dyn System, s: Service) -> Option<String> {
 const HOME_FIX: &str =
     r#"as the owner, run `chmod 700 "$HOME"` and check any ACLs granting access"#;
 
+/// A forge credential a Seatbelt seat cannot read (hgl-ai#2471). The seat profile
+/// (`role-seat.sb`) lets a seat read its task, its caches and its hub configuration; no
+/// other file. A configured forge token file elsewhere is no mistake: a seat holds none,
+/// and `hgl-ai build gate` in a seat asks the coordinator, which reads the forge. This
+/// says so, once for each such file, so a gate that works for the controller and not for a
+/// seat is not a puzzle. It reads the paths, not the sandbox's answer.
+fn seat_forge_credentials(cfg: &Config) -> Vec<Check> {
+    let hub_dir = cfg
+        .token_file()
+        .ok()
+        .and_then(|t| t.parent().map(Path::to_path_buf));
+    let github = &cfg.github;
+    let files = github
+        .profile_tokens
+        .iter()
+        .map(|(id, file)| (format!("profile {id}"), file))
+        .chain(
+            github
+                .token_file
+                .iter()
+                .map(|f| ("github token".to_owned(), f)),
+        )
+        .chain(
+            github
+                .merge_token_file
+                .iter()
+                .map(|f| ("merge token".to_owned(), f)),
+        );
+    seat_unreadable(files, hub_dir.as_deref())
+}
+
+fn seat_unreadable<'a>(
+    files: impl IntoIterator<Item = (String, &'a String)>,
+    hub_dir: Option<&Path>,
+) -> Vec<Check> {
+    files
+        .into_iter()
+        .filter_map(|(what, file)| {
+            let path = hgl_ai_config::expand(file).ok()?;
+            if hub_dir.is_some_and(|dir| path.starts_with(dir)) {
+                return None;
+            }
+            Some(Check::warn(
+                format!("seat forge credential ({what})"),
+                "configured, and outside what a Seatbelt seat can read: a seat's \
+                 `build gate` asks the coordinator instead",
+                "none for a seat; `hgl-ai gh coord run` answers its gate asks where the \
+                 credential is readable",
+            ))
+        })
+        .collect()
+}
+
 pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -> Vec<Check> {
     let mut out = Vec::new();
     let mut gui_users = std::collections::BTreeSet::new();
@@ -629,6 +682,11 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
             fix,
         ));
     }
+    if let Some(cfg) = cfg
+        && !cfg.seats.is_empty()
+    {
+        out.extend(seat_forge_credentials(cfg));
+    }
     for id in gui_users {
         for s in [Service::Bridge, Service::Builder] {
             if sys.env().install.namespaces().any(|ns| {
@@ -654,6 +712,30 @@ mod tests {
     use super::*;
     use crate::sys::fake::{Fake, dscl_user};
     use crate::{Os, Output};
+
+    /// hgl-ai#2471: a configured forge token file outside the seat's hub configuration is
+    /// reported, once for each file; one inside it is not.
+    #[test]
+    fn a_forge_credential_outside_the_seats_reach_is_reported() {
+        let outside = "/Users/agents/.config/hgl-forge/token".to_owned();
+        let inside = "/Users/agents/.config/hgl-ai/forge-token".to_owned();
+        let hub = Path::new("/Users/agents/.config/hgl-ai");
+        let found = seat_unreadable(
+            [
+                ("profile forge".to_owned(), &outside),
+                ("github token".to_owned(), &inside),
+            ],
+            Some(hub),
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "seat forge credential (profile forge)");
+        assert_eq!(found[0].level, Level::Warn);
+        assert!(
+            !found[0].detail.contains(".config"),
+            "no path in the report"
+        );
+        assert!(seat_unreadable([("profile x".to_owned(), &inside)], Some(hub)).is_empty());
+    }
 
     /// hgl-ai#611: the fetch's tool canaries run on the loaded job's PATH; a skipped tool
     /// is a warning naming it, anything else after the verdict a failure.
