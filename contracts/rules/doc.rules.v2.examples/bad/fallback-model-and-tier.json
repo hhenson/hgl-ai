@@ -1,0 +1,18 @@
+{
+  "seat": [
+    {
+      "name": "rev-1",
+      "role": "reviewer",
+      "runtime": "agy",
+      "model": "model-b",
+      "fallback": [
+        {
+          "runtime": "agy",
+          "family": "gemini",
+          "tier": "frontier",
+          "model": "model-c"
+        }
+      ]
+    }
+  ]
+}

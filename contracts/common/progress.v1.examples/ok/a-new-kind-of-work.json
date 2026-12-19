@@ -1,0 +1,21 @@
+{
+  "work": {
+    "kind": "review",
+    "id": "01JFK0000000000000000000R1"
+  },
+  "task": {
+    "repo": "hgl-ai",
+    "issue": 2448
+  },
+  "fields": [
+    {
+      "name": "round",
+      "value": 2
+    },
+    {
+      "name": "tokens",
+      "value": 41200,
+      "unit": "tokens"
+    }
+  ]
+}

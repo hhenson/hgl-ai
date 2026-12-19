@@ -1,0 +1,32 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000189",
+    "kind": "req.builder.run",
+    "v": 2,
+    "time": "20261218T164107Z",
+    "sender": "bridge.host-a",
+    "seat": "seat-a",
+    "role": "implementor",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2406
+    },
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.bridge.host-a.189"
+  },
+  "body": {
+    "id": "20261218-171500-d4e5f6",
+    "repo": "hgl-ai",
+    "issue": 2406,
+    "head": "ccbf88defa6735783eca30df2ca7b5c14d2f6401",
+    "steps": [
+      "test-schedule"
+    ],
+    "keep_going": true,
+    "notify": "seat-a",
+    "purpose": "iterate",
+    "unit": "builder",
+    "recipe_rev": 41,
+    "platform": "linux"
+  }
+}

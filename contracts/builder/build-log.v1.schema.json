@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "build-log.v1: the value of a `done` reply to req.builder.log (builder card). A part: an example is the value. Either the bytes asked for, v2's log `Response`, `{\"data\": \"<base64>\"}`, at most 64 KiB decoded; or, added (#2445, hgl-ai#2448), that the log went with its task: the log of a task's build is kept in the task's place on the builder's host and goes when the task is over, so the reply says so, with the task, and holds no bytes. A build's record and its result are on the hub and stay. A refusal for any other reason is reply.v1 `refused`, as before.",
+  "type": "object",
+  "properties": {
+    "data": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+      "description": "The bytes, base64 (v2 Response.data)."
+    },
+    "gone": {
+      "const": "with-task",
+      "description": "The log went with its task."
+    },
+    "task": {
+      "type": "object",
+      "description": "With `gone`: the task that it went with.",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The task's issue."
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "description": "The bytes.",
+      "required": [
+        "data"
+      ],
+      "properties": {
+        "gone": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      }
+    },
+    {
+      "description": "The log went with its task.",
+      "required": [
+        "gone",
+        "task"
+      ],
+      "properties": {
+        "data": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      }
+    }
+  ]
+}

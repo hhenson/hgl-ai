@@ -23,7 +23,7 @@ Its name on the hub, with its major version:
 
 A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply.v1`,
 `override.v1`, `override-record.v1`, `aside.v1`, `health.v1`, `up.v1`, `file.unit.v1`,
-`file.hub.v1`. A `unit.toml` names ids. The example names of page 5, such as
+`file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`. A `unit.toml` names ids. The example names of page 5, such as
 `bridge.seat.v1`, are read as ids: `evt.bridge.seat.v1`.
 
 ## Its files
@@ -36,7 +36,9 @@ contracts/<unit>/hub.toml                    the unit's rights on the hub
 ```
 
 Every contract has at least one `ok` and one `bad` example. A `bad` example breaks one
-thing, which its file name says.
+thing, which its file name says. Each example stands alone, but the kit sends a
+unit's `ok` request examples on one hub, so an id names one thing across them
+and the same build id always means the same build.
 
 ## The schema
 
@@ -47,6 +49,11 @@ JSON Schema 2020-12, in these words only: `type`, `properties`, `required`, `ite
 maps, and a map stays a map. `$schema` is at the top. Never `additionalProperties:
 false`: a reader ignores what it does not know. Require only what a reader cannot act
 without, so that a later fix is an addition.
+
+A contract that holds state of a task or of a worker says which of the two levels it is
+of, in its top `description`: `Level: the task's.` or `Level: the model's.` (page 3,
+"What holds for every contract", point 6). A seat, a repository or a host that stands in
+a subject or a key is written part by part, each part in `key-token.v1`.
 
 A contract's first version takes its fields from v2's type where there is one, and
 its `description` names that type, the fields added and the fields left out. A
@@ -83,6 +90,9 @@ common shapes:
 | `up.v1` | a whole message: `evt.<unit>.up` |
 | `file.unit.v1` | the value: `unit.toml` read as JSON |
 | `file.hub.v1` | the value: a `hub.toml` read as JSON |
+| `binding.v1` | the value: a worker's binding, a part |
+| `key-token.v1` | the value: one part of a key, a string |
+| `progress.v1` | the value: the body of an `evt.<unit>.progress` |
 
 ## The hub
 

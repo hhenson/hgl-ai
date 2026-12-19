@@ -1,0 +1,254 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.state.timeline.<repo>.<n>: the history of a task (state card; page 2, the fleet seen by task; #2449): one row for each event that bears on it, in the hub's order, with the time at which the hub took it and the state that the task was in after it. Each event is the fact of the unit that stated it; this is only state's pivot of them by task. A change of state is named on the row of the event that caused it, and state publishes no event for it. A note is in it by the events that name it, the coordinator's decision and the bridge's evt.bridge.note, and its text is in none. Deleted and folded again it comes out the same, with its notes in the order of the events even where the notes have expired. It only grows while its task is open, is held in parts where it is larger than one document (`doc.state.timeline.<repo>.<n>.<part>`, as doc.state.thread), and is kept after the task is over for as long as doc.rules `timeline_kept` says, then removed: it is no record. v2 has no such document. Level: the task's.",
+  "type": "object",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The task's issue."
+    },
+    "part": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Which part this is; 1 where absent."
+    },
+    "parts": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Part 1 only: how many parts there are."
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "place": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The event's place in EVT: rows are in this order."
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The event's envelope id."
+          },
+          "kind": {
+            "type": "string",
+            "pattern": "^evt(\\.[a-z][a-z0-9_-]*){2,}$",
+            "description": "The event's kind."
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "The time at which the hub took it."
+          },
+          "sender": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+            "description": "The event's sender."
+          },
+          "change": {
+            "type": "object",
+            "description": "The change of the task's state that this event caused, where it caused one: from which state to which, and for WAITING for what.",
+            "properties": {
+              "from": {
+                "type": "string",
+                "enum": [
+                  "QUEUED",
+                  "CODING",
+                  "FIXING",
+                  "REVIEWING",
+                  "DEBUGGING",
+                  "BUILDING",
+                  "TESTING",
+                  "LANDING",
+                  "WAITING",
+                  "DONE"
+                ]
+              },
+              "to": {
+                "type": "string",
+                "enum": [
+                  "QUEUED",
+                  "CODING",
+                  "FIXING",
+                  "REVIEWING",
+                  "DEBUGGING",
+                  "BUILDING",
+                  "TESTING",
+                  "LANDING",
+                  "WAITING",
+                  "DONE"
+                ]
+              },
+              "for": {
+                "type": "string",
+                "enum": [
+                  "review",
+                  "signoff",
+                  "build",
+                  "test",
+                  "queue",
+                  "owner",
+                  "hold",
+                  "room",
+                  "allowance",
+                  "family",
+                  "push",
+                  "change",
+                  "turn"
+                ],
+                "description": "The reason for WAITING, as in doc.state.task state.for. Use `turn` only when no more specific reason such as `hold`, `allowance` or `push` applies. The first binding (evt.bridge.seat bound) ends QUEUED even before the assign decision. Later a decision to send a note or the bridge taking it can start the wait. The requested turn starts at evt.bridge.turn started."
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "QUEUED",
+              "CODING",
+              "FIXING",
+              "REVIEWING",
+              "DEBUGGING",
+              "BUILDING",
+              "TESTING",
+              "LANDING",
+              "WAITING",
+              "DONE"
+            ],
+            "description": "The state the task was in after the event."
+          },
+          "note": {
+            "type": "object",
+            "description": "A note, as evt.bridge.note told of it: its kind, its sender, its seat and how it ended. Never its text.",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                "description": "The note's envelope id (evt.bridge.note `note`)."
+              },
+              "kind": {
+                "type": "string",
+                "pattern": "^note\\.[a-z][a-z0-9_-]*$",
+                "description": "Its kind, as envelope.v1 kind (`note.assign`). Absent where evt.bridge.note has none: an end whose note the hub no longer held."
+              },
+              "sender": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+                "description": "Its sender, where evt.bridge.note has it."
+              },
+              "seat": {
+                "$ref": "../bridge/seat-parts.v1.schema.json",
+                "description": "The seat it was for, by its parts."
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "taken",
+                  "ended"
+                ],
+                "description": "As evt.bridge.note: taken for its seat, or ended."
+              },
+              "end": {
+                "type": "string",
+                "enum": [
+                  "turn",
+                  "move",
+                  "drop"
+                ],
+                "description": "ended: as evt.bridge.note, a turn, a move or a drop."
+              }
+            },
+            "required": [
+              "id",
+              "state"
+            ],
+            "oneOf": [
+              {
+                "description": "Taken: its kind and sender, no end.",
+                "properties": {
+                  "state": {
+                    "const": "taken"
+                  },
+                  "end": {
+                    "enum": [],
+                    "description": "Absent: no value passes an empty enum."
+                  }
+                },
+                "required": [
+                  "kind",
+                  "sender"
+                ]
+              },
+              {
+                "description": "Ended: how.",
+                "properties": {
+                  "state": {
+                    "const": "ended"
+                  }
+                },
+                "required": [
+                  "end"
+                ]
+              }
+            ]
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "One line for a person, made from the event: a binding, a handover, a build's progress, a finding."
+          }
+        },
+        "required": [
+          "place",
+          "id",
+          "kind",
+          "at",
+          "state"
+        ]
+      },
+      "description": "The rows, in the hub's order."
+    },
+    "done_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the task was over: the hub's time of its landing or closing. From it doc.rules timeline_kept counts."
+    },
+    "folded": {
+      "type": "object",
+      "description": "The last event folded.",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A place in EVT."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id."
+        }
+      },
+      "required": [
+        "place",
+        "id"
+      ]
+    }
+  },
+  "required": [
+    "repo",
+    "issue",
+    "rows",
+    "folded"
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.usage.model.<account>.<model>: the record of a model on an account (usage card; #2445, #2449), each part of the key in key-token.v1. Its counts are record.v1's. The model mix is set by these figures, and a trial of two models on one class of task is read from them. v2 has no such document. It holds no state of a task or of a worker: it is a sum over tasks, and outlives them.",
+  "$ref": "./record.v1.schema.json",
+  "type": "object",
+  "properties": {
+    "account": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "The account, by its row in doc.rules accounts."
+    },
+    "model": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+      "description": "The model."
+    },
+    "folded": {
+      "type": "object",
+      "description": "The last event folded.",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A place in EVT."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id."
+        }
+      },
+      "required": [
+        "place",
+        "id"
+      ]
+    }
+  },
+  "required": [
+    "account",
+    "model",
+    "folded"
+  ]
+}
