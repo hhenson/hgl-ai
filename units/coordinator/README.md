@@ -12,8 +12,9 @@ The rules supply the mix and limits. Offers are ordered. Within one offer,
 accounts compete by remaining allowance, task and worker history, host load,
 host name and login. Each review row for the class requires a distinct
 worker. Admission requires room for all reviews. If capacity shrinks, a
-first review preserves room for runnable finals and its own final. Finals
-whose first reviews have yet to start get lower priority. A handover checks
+first review preserves room for runnable finals and its own final. If
+its task cannot finish, the pick must also leave every other feasible
+review sequence intact. A handover checks
 independence against both the current and proposed bindings.
 
 An issue label change supplies the class. If the queue has folded later

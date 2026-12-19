@@ -332,28 +332,28 @@ impl Room {
         rules: &crate::Rules,
         counts: &Counts,
         w: &Worker,
-        options: Vec<Binding>,
+        options: &[Binding],
     ) -> bool {
         use Node::*;
         let start = Stage(w.clone());
         for b in options {
-            let (Some(login), Some(model)) = (b.account, b.model) else {
+            let (Some(login), Some(model)) = (&b.account, &b.model) else {
                 continue;
             };
-            let row = &rules.accounts[&login];
+            let row = &rules.accounts[login];
             let model_room = row
                 .models
-                .get(&model)
+                .get(model)
                 .map_or(usize::MAX, |l| l.workers)
-                .saturating_sub(counts.model(&login, &model));
+                .saturating_sub(counts.model(login, model));
             let account_room = row
                 .workers
                 .unwrap_or(usize::MAX)
-                .saturating_sub(counts.account(&login));
-            let offer = Model(login.clone(), model);
+                .saturating_sub(counts.account(login));
+            let offer = Model(login.clone(), model.clone());
             self.edge(start.clone(), offer.clone(), 1);
             self.edge(offer, Account(login.clone()), model_room);
-            self.edge(Account(login), Free, account_room);
+            self.edge(Account(login.clone()), Free, account_room);
         }
         let mut parent = BTreeMap::new();
         let mut queue = std::collections::VecDeque::from([start.clone()]);

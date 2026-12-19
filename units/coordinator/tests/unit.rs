@@ -215,6 +215,61 @@ fn two_first_reviews_share_a_reduced_pool_one_landing_at_a_time() {
 }
 
 #[test]
+fn a_blocked_review_leaves_another_task_room_to_land() {
+    // A needs b then a. B needs both c and b. After the cut the authors
+    // fill a, so only B can finish, whichever stage of B needs b.
+    for (first, last) in [("c", "b"), ("b", "c")] {
+        let mut f = fixtures();
+        f.rules.mix[1].models[0].accounts = vec!["b".into()];
+        f.rules.mix[2].models[0].accounts = vec!["a".into()];
+        for (role, model, login) in [
+            ("review", "frontier", first),
+            ("review-final", "final", last),
+        ] {
+            f.rules.mix.push(Row {
+                role: role.into(),
+                class: Complexity::Complex,
+                models: vec![Offer {
+                    model: model.into(),
+                    accounts: vec![login.into()],
+                }],
+            });
+        }
+        f.limit("a", 3);
+        f.limit("c", 1);
+        f.bound(1, "impl", "a", "balanced");
+        f.bound(2, "impl", "a", "balanced");
+        f.snapshot.tasks.get_mut(&task(2)).unwrap().class = Some(Complexity::Complex);
+        assert_eq!(f.select(1, "review").unwrap().host, "b");
+
+        f.limit("a", 2);
+        f.limit("b", 1);
+        assert_eq!(
+            f.select(1, "review").unwrap_err(),
+            "would block reviews for demo#2"
+        );
+        for (role, login) in [("review", first), ("review-final", last)] {
+            let worker = task(2).worker(role);
+            let pick = f
+                .pool()
+                .recommend(&worker, Complexity::Complex, Request::Bind, None)
+                .unwrap();
+            assert_eq!(pick.binding.host, login);
+            f.snapshot.pending.insert(worker.clone(), pick.binding);
+            assert!(f.select(1, "review").is_err());
+            let bound = f.snapshot.pending.remove(&worker).unwrap();
+            f.snapshot.workers.entry(worker).or_default().current = Some(bound);
+            assert!(f.select(1, "review").is_err());
+        }
+        f.snapshot.tasks.get_mut(&task(2)).unwrap().ended = true;
+        let review = f.select(1, "review").unwrap();
+        assert_eq!(review.host, "b");
+        f.snapshot.pending.insert(task(1).worker("review"), review);
+        assert_eq!(f.select(1, "review-final").unwrap().host, "a");
+    }
+}
+
+#[test]
 fn an_ordinary_review_cannot_take_the_last_feasible_final_after_a_cut() {
     let mut f = fixtures();
     for n in [1, 2] {

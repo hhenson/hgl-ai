@@ -173,6 +173,32 @@ struct ReviewCapacity {
     reviews: usize,
 }
 
+#[derive(Default)]
+struct ReviewPlan {
+    capacity: ReviewCapacity,
+    // Tasks whose own remaining stages cannot fit even in isolation.
+    blocked: BTreeSet<Task>,
+}
+
+impl ReviewPlan {
+    fn check_progress(&self, before: &Self, task: &Task) -> Result<(), String> {
+        if self.capacity.protected_finals < before.capacity.protected_finals {
+            return Err("reserved for a final review".into());
+        }
+        // A first review can use scarce room to finish its own task. If
+        // it cannot, leave every other feasible review sequence intact.
+        if self.blocked.contains(task)
+            && let Some(lost) = self.blocked.difference(&before.blocked).next()
+        {
+            return Err(format!(
+                "would block reviews for {}#{}",
+                lost.repo, lost.issue
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Pool<'_> {
     fn family(&self, model: &str) -> Result<&str, String> {
         self.families
@@ -412,11 +438,10 @@ impl Pool<'_> {
         // Preserve runnable finals and room to finish this task. Reserving
         // every future final after a cut can prevent any first review.
         let reviewing = review(&w.role) && active.contains(&w.task);
-        let protected = if reviewing && w.role != "review-final" {
-            self.review_room(&active, w, class, &writers, &counts)?
-                .protected_finals
+        let before = if reviewing && w.role != "review-final" {
+            Some(self.review_room(&active, w, class, &writers, &counts)?)
         } else {
-            0
+            None
         };
         let mut best = None;
         let mut refusal = String::new();
@@ -432,12 +457,16 @@ impl Pool<'_> {
                             .into(),
                     );
                 }
-                match self.review_room(&active, w, class, &authors, &after) {
-                    Ok(score) if score.protected_finals >= protected => room = score,
-                    Ok(_) => {
-                        refusal = "reserved for a final review".into();
-                        continue;
-                    }
+                let capacity = self
+                    .review_room(&active, w, class, &authors, &after)
+                    .and_then(|plan| {
+                        if let Some(prior) = &before {
+                            plan.check_progress(prior, &w.task)?;
+                        }
+                        Ok(plan.capacity)
+                    });
+                match capacity {
+                    Ok(score) => room = score,
                     Err(why) => {
                         if refusal.is_empty() {
                             refusal = why;
@@ -472,11 +501,13 @@ impl Pool<'_> {
         class: Complexity,
         authors: &BTreeSet<String>,
         counts: &Counts,
-    ) -> Result<ReviewCapacity, String> {
+    ) -> Result<ReviewPlan, String> {
         let s = self.snapshot;
         let task = &candidate.task;
         let mut stages = Vec::new();
         let mut awaiting_review = BTreeSet::new();
+        let mut plan = ReviewPlan::default();
+        let first_review = review(&candidate.role) && candidate.role != "review-final";
         for t in active {
             let class = if t == task {
                 class
@@ -506,6 +537,7 @@ impl Pool<'_> {
                 .map(|r| &r.role)
                 .chain(current)
                 .collect();
+            let mut own_room = crate::cap::Room::default();
             for role in roles {
                 let w = t.worker(role);
                 // The proposed reviewer is already charged in counts and
@@ -525,25 +557,33 @@ impl Pool<'_> {
                     if role != "review-final" {
                         awaiting_review.insert(t);
                     }
-                    stages.push((w, class, writers.clone()));
+                    let options = self.pick(&w, class, Request::Bind, counts, &writers, None);
+                    // A global count can hide the loss of one task's only
+                    // review pair. Match its stages against the same limits.
+                    if first_review
+                        && !options
+                            .as_ref()
+                            .is_ok_and(|choices| own_room.reserve(self.rules, counts, &w, choices))
+                    {
+                        plan.blocked.insert(t.clone());
+                    }
+                    stages.push((w, writers.clone(), options));
                 }
             }
         }
         stages.sort_by_key(|(w, ..)| (w.priority(), awaiting_review.contains(&w.task)));
         let mut room = crate::cap::Room::default();
-        let mut score = ReviewCapacity::default();
-        for (w, class, writers) in stages {
+        let score = &mut plan.capacity;
+        for (w, writers, options) in stages {
             let context = format!(
                 "{}#{} {} needs an independent family outside {:?}",
                 w.task.repo, w.task.issue, w.role, writers
             );
-            let available = self
-                .pick(&w, class, Request::Bind, counts, &writers, None)
-                .and_then(|options| {
-                    room.reserve(self.rules, counts, &w, options)
-                        .then_some(())
-                        .ok_or_else(|| "no room in limits".into())
-                });
+            let available = options.and_then(|options| {
+                room.reserve(self.rules, counts, &w, &options)
+                    .then_some(())
+                    .ok_or_else(|| "no room in limits".into())
+            });
             match available {
                 Err(why) if candidate.role == "impl" => return Err(format!("{context}: {why}")),
                 Err(_) => continue,
@@ -556,7 +596,7 @@ impl Pool<'_> {
                 Ok(()) => score.reviews += 1,
             }
         }
-        Ok(score)
+        Ok(plan)
     }
 }
 
