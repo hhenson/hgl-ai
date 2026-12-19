@@ -2275,6 +2275,7 @@ impl<F: Forge> Gather<'_, F> {
                 self.repo,
                 head,
                 main,
+                None,
             )
             .await
         {

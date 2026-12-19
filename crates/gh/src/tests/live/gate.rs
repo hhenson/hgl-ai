@@ -202,7 +202,7 @@ async fn a_release_cuts_verdict_carries_the_release_scope_the_gate_reads() {
     };
     assert!(VerdictValue::parse(raw).unwrap().release, "{raw}");
     assert_eq!(read().await, cut);
-    assert!(precedes_exemption(Some(b), &trees, "demo", &head, &m1).await);
+    assert!(precedes_exemption(Some(b), &trees, "demo", &head, &m1, None).await);
     let release = hgl_ai_build_client::store::recipe_get(b, "demo", None)
         .await
         .unwrap()
@@ -222,7 +222,7 @@ async fn a_release_cuts_verdict_carries_the_release_scope_the_gate_reads() {
     };
     assert!(!VerdictValue::parse(raw).unwrap().release, "{raw}");
     assert_eq!(read().await, plain);
-    assert!(!precedes_exemption(Some(b), &trees, "demo", &head, &m1).await);
+    assert!(!precedes_exemption(Some(b), &trees, "demo", &head, &m1, None).await);
     r.stop().await;
 }
 

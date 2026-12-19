@@ -617,18 +617,14 @@ impl Recipe {
                     return Err(at(&format!("step {n:?} does not run in the nightly")));
                 }
             }
-            // A build of any platform the nightly runs on must have release steps to hold:
-            // else none of its passes could show the scope the gate asks for.
+            // A build of any platform the recipe has steps for may be asked for a verdict,
+            // and a release cut plans it as the nightly: it needs release steps to hold,
+            // whatever triggers its own steps run on, else none of its passes could show the
+            // scope the gate asks for.
             for p in [Platform::Linux, Platform::Macos, Platform::Windows] {
-                let nightly = self.steps.iter().any(|s| {
-                    s.applies(p)
-                        && s.on
-                            .as_deref()
-                            .is_none_or(|on| on.contains(&StepTrigger::Nightly))
-                });
-                if nightly && release.steps_on(self, p).is_empty() {
+                if self.steps.iter().any(|s| s.applies(p)) && release.steps_on(self, p).is_empty() {
                     return Err(at(&format!(
-                        "no step runs on {}, where the nightly runs",
+                        "no release step runs on {}, where the recipe has steps",
                         p.as_str()
                     )));
                 }
@@ -1014,10 +1010,10 @@ time = "40m"
         }
     }
 
-    /// hgl-ai#2441: every platform the nightly runs on has a release step to hold, so a
-    /// passing build there can show the scope; a platform the nightly does not run on needs none.
+    /// hgl-ai#2441: every platform the recipe has steps for has a release step to hold, so
+    /// that a passing build there can show the scope, whatever triggers its own steps run on.
     #[test]
-    fn a_release_declaration_covers_every_platform_the_nightly_runs_on() {
+    fn a_release_declaration_covers_every_platform_the_recipe_has_steps_for() {
         let head = "repo = \"x\"\n[release]\npaths = [\"docs\"]\nsteps = [\"full\"]\n";
         let linux_full = "[[step]]\nname = \"full\"\nplatforms = [\"linux\"]\nrun = \"x\"\n";
         let mac_check = "[[step]]\nname = \"mac-check\"\nplatforms = [\"macos\"]\nrun = \"x\"\n";
@@ -1025,14 +1021,17 @@ time = "40m"
             .unwrap_err()
             .to_string();
         assert!(err.contains("release") && err.contains("macos"), "{err}");
-        // The step is named, so the macOS build holds it.
+        // Steps of a pull request trigger only are no exception: a cut runs the nightly there.
+        let pr_only = format!("{mac_check}on = [\"pull-request\"]\n");
+        let err = Recipe::parse(&format!("{head}{linux_full}{pr_only}"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("release") && err.contains("macos"), "{err}");
+        // Naming a macOS step of the nightly gives that build its release step.
         let both = head.replace("[\"full\"]", "[\"full\", \"mac-check\"]");
         let r = Recipe::parse(&format!("{both}{linux_full}{mac_check}")).unwrap();
         let release = r.release.as_ref().unwrap();
         assert_eq!(release.steps_on(&r, Platform::Macos), ["mac-check"]);
-        // A macOS step outside the nightly asks nothing of a nightly build there.
-        let pr_only = format!("{mac_check}on = [\"pull-request\"]\n");
-        assert!(Recipe::parse(&format!("{head}{linux_full}{pr_only}")).is_ok());
     }
 
     /// hgl-ai#1750: generated files name a step of the recipe and exact files.

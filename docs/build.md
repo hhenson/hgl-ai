@@ -1919,8 +1919,8 @@ A pull request whose landing tree changes a path under the recipe's `[release]` 
 the head onto the base against that base, as the builder compares it, and a same-head
 rerun counts. The builder plans the gate build as the nightly: `test-full`, `sdk-full`
 and `sdk-sanitize-full` (the `macos-` steps on macOS) replace `test` and the plain SDK
-sample. Placement keeps as hard only the SDKs both plans need. A recipe whose nightly
-runs on a platform with no `[release]` step there is refused. When every `[release]` `steps`
+sample. Placement keeps as hard only the SDKs both plans need. A recipe with steps
+for a platform and no `[release]` step there, on any trigger, is refused. When every `[release]` `steps`
 of its platform passed, the builder writes `scope=release` in its verdict (after
 `scope=full`); that protected value, never the run record, is the evidence. A recipe it
 cannot read stops the write. The merge gate, the land check and the final review dispatch

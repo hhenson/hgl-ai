@@ -1086,11 +1086,24 @@ async fn dispatch_follows_the_gate_on_a_release_cut() {
     // adds nothing there; `main` is m1 and an empty commit: the same landing tree as the
     // head's own, with the file as the change.
     let (m1, head) = (r.m1.clone(), r.head.clone());
-    // Its name sorts before `m1`, so that its reduced pass is the first candidate of the tree.
+    let recipe = format!(
+        "{GATE_RECIPE}[[step]]\nname = \"full\"\non = [\"nightly\"]\nrun = \"true\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         [release]\npaths = [\"g.txt\"]\nsteps = [\"full\"]\n"
+    );
+    hgl_ai_build::store::recipe_put(&r.b, &recipe, None)
+        .await
+        .unwrap();
+    let revision = r.rev().await;
+    // The verdict lookup lists keys, which hash head, base and recipe revision: pick a base
+    // whose key sorts before the release pass's, so that the reduced pass is the first
+    // candidate of the tree and only the release filter can choose the other.
+    let release_key = r.key(&head, &m1).await;
     let reduced_base = (0..64)
         .map(|i| commit_on(&r.seed, &format!("reduced-base-{i}"), &m1, "g.txt", "g\n"))
-        .find(|sha| *sha < m1)
-        .expect("a base that sorts before m1");
+        .find(|base| {
+            hgl_ai_proto::build::verdict_key("demo", 7, r.name, &head, base, revision) < release_key
+        })
+        .expect("a base whose key sorts before the release pass's");
     git(&r.seed, &["checkout", "--quiet", "-B", "main2", &m1]);
     git(
         &r.seed,
@@ -1106,13 +1119,6 @@ async fn dispatch_follows_the_gate_on_a_release_cut() {
         repo.file(&head, "g.txt", "g\n");
         repo.pull(7, &head);
     });
-    let recipe = format!(
-        "{GATE_RECIPE}[[step]]\nname = \"full\"\non = [\"nightly\"]\nrun = \"true\"\nmemcap_gb = 1\ntime = \"2m\"\n\
-         [release]\npaths = [\"g.txt\"]\nsteps = [\"full\"]\n"
-    );
-    hgl_ai_build::store::recipe_put(&r.b, &recipe, None)
-        .await
-        .unwrap();
     let builds = controller_builds();
     let reduced = judged(&r.b, &builds, r.name, &head, &reduced_base).await;
     let release = judged(&r.b, &builds, r.name, &head, &m1).await;
@@ -1121,7 +1127,6 @@ async fn dispatch_follows_the_gate_on_a_release_cut() {
     };
     assert!(!VerdictValue::parse(&reduced).unwrap().release, "{reduced}");
     assert!(VerdictValue::parse(&release).unwrap().release, "{release}");
-    let revision = r.rev().await;
 
     fx.run(async {
         let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
@@ -1138,7 +1143,7 @@ async fn dispatch_follows_the_gate_on_a_release_cut() {
         };
         // The exemption gives way to the release gate: the build is required.
         let required = dispatch
-            .review_requirements(&forge, &r.b, "demo", &main)
+            .review_requirements(&forge, &r.b, "demo", &main, Some(revision))
             .await
             .unwrap();
         assert_eq!(required, [r.name.to_string()]);
@@ -1181,15 +1186,23 @@ async fn dispatch_follows_the_gate_on_a_release_cut() {
             .unwrap();
         assert_eq!(passes[0].raw, release);
 
-        // The recipe revision that declares no release gate leaves the exemption standing.
-        hgl_ai_build::store::recipe_put(&r.b, GATE_RECIPE, None)
+        // The recipe revision that declares no release gate leaves the exemption standing,
+        // and each revision decides for itself: the one pinned at capture, not the active.
+        let (_, plain) = hgl_ai_build::store::recipe_put(&r.b, GATE_RECIPE, None)
             .await
             .unwrap();
-        let required = dispatch
-            .review_requirements(&forge, &r.b, "demo", &main)
-            .await
-            .unwrap();
-        assert!(required.is_empty(), "{required:?}");
+        assert_ne!(plain, revision);
+        for (pinned, expected) in [
+            (Some(plain), Vec::new()),
+            (Some(revision), vec![r.name.to_string()]),
+            (None, Vec::new()),
+        ] {
+            let required = dispatch
+                .review_requirements(&forge, &r.b, "demo", &main, pinned)
+                .await
+                .unwrap();
+            assert_eq!(required, expected, "pinned {pinned:?}");
+        }
     })
     .await;
     r.stop().await;

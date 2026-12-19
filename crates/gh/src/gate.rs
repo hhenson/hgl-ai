@@ -1676,7 +1676,7 @@ async fn same_patch_carry_status_with_forge<F: Forge>(
     }
     let trees = crate::builds::LandingTrees::for_url(s, repo, forge.git_read_token(), url);
     if skip_local_verdicts_with_forge(forge, repo, main, head, &rules.verdicts_skip_paths).await?
-        && !release::precedes_exemption(Some(bus), &trees, repo, head, main).await
+        && !release::precedes_exemption(Some(bus), &trees, repo, head, main, None).await
     {
         return Ok(carry_ask());
     }
@@ -2264,7 +2264,7 @@ async fn fill<F: Forge>(
                     .await?
                 }
                 // A release cut is gated on the nightly's steps whatever the exemption.
-                && !release::precedes_exemption(bus, &trees, repo, &head, base).await
+                && !release::precedes_exemption(bus, &trees, repo, &head, base, None).await
             {
                 rules.verdicts_skipped = true;
                 rules.verdicts.clear();
@@ -3272,6 +3272,7 @@ impl DispatchReview<'_> {
         bus: &Bus,
         repo: &str,
         main: &str,
+        revision: Option<u64>,
     ) -> Result<Vec<String>> {
         let pr = &self.facts.pr;
         let rules = self.settings.gate_rules(repo);
@@ -3287,7 +3288,8 @@ impl DispatchReview<'_> {
         if skip {
             let trees =
                 crate::builds::LandingTrees::for_repo(self.settings, repo, forge.git_read_token());
-            skip = !release::precedes_exemption(Some(bus), &trees, repo, &pr.head, main).await;
+            skip = !release::precedes_exemption(Some(bus), &trees, repo, &pr.head, main, revision)
+                .await;
         }
         Ok(if skip { Vec::new() } else { rules.verdicts })
     }
@@ -3323,7 +3325,7 @@ impl DispatchReview<'_> {
         let cut = if required.is_empty() {
             release::Cut::No
         } else {
-            release::cut_of(bus, &trees, repo, &pr.head, main).await?
+            release::cut_of(bus, &trees, repo, &pr.head, main, revision).await?
         };
         if let release::Cut::Unknown(why) = &cut {
             return Err(Error::LandingStopped(format!(

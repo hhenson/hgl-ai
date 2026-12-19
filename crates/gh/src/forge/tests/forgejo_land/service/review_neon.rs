@@ -343,6 +343,7 @@ async fn final_dispatch_rejudges_hosted_checks_and_path_relaxation() {
         "hosted prerequisite",
         "hosted advisory",
         "hosted skipped",
+        "exempt recipe",
     ] {
         Box::pin(review_change(&BEFORE_REVIEW_LEASE_REFRESH, change)).await;
     }
@@ -472,7 +473,7 @@ async fn prepare_review(change: &str) -> Box<Rig> {
         .await
         .unwrap();
     }
-    if change.starts_with("hosted ") {
+    if change.starts_with("hosted ") || change == "exempt recipe" {
         use hgl_ai_config::github::HostedChecks;
         let gate = r.s.gates.get_mut("alpha").unwrap();
         gate.hosted = HostedChecks::Required;
@@ -485,9 +486,12 @@ async fn prepare_review(change: &str) -> Box<Rig> {
         } else {
             path.clone()
         }];
-        if matches!(change, "hosted advisory" | "hosted skipped") {
+        if matches!(
+            change,
+            "hosted advisory" | "hosted skipped" | "exempt recipe"
+        ) {
             gate.hosted = HostedChecks::Advisory;
-            if change == "hosted skipped" {
+            if matches!(change, "hosted skipped" | "exempt recipe") {
                 gate.verdicts_skip_paths = vec![path];
             }
         }
@@ -615,10 +619,17 @@ async fn change_evidence(r: &Rig, change: &str) {
         controller.seat = r.s.controller.clone();
         host.seats.push(controller);
         r.b.host_put(&host).await.unwrap();
-    } else if change == "recipe" {
+    } else if matches!(change, "recipe" | "exempt recipe") {
+        // An exempt change needs no build under the recipe it was read from; a recipe that
+        // names its path a release path, activated since, needs the nightly's (hgl-ai#2441).
+        let release = if change == "recipe" {
+            ""
+        } else {
+            "[release]\npaths = ['b.txt']\nsteps = ['changed']\n"
+        };
         let (_, revision) = hgl_ai_build::store::recipe_put(
             &r.b,
-            "repo = 'alpha'\n[[step]]\nname = 'changed'\nrun = 'true'\n",
+            &format!("repo = 'alpha'\n{release}[[step]]\nname = 'changed'\nrun = 'true'\n"),
             None,
         )
         .await

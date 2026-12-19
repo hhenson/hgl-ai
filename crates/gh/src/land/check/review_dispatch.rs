@@ -17,15 +17,14 @@ pub(super) struct ReviewDispatch<'a> {
 
 const STEP: &str = "dispatching the checked Land ask";
 
-async fn recipe(bus: &Bus, repo: &str, required: &[String]) -> Result<Option<u64>> {
-    if required.is_empty() {
-        return Ok(None);
-    }
-    let recipe = bus
+/// The revision of the active build recipe, if it has one: pinned whether or not a build is
+/// required, since a path exemption that needs none holds only under the recipe it was
+/// read from (hgl-ai#2441).
+async fn recipe(bus: &Bus, repo: &str) -> Result<Option<u64>> {
+    Ok(bus
         .build_get(&hgl_ai_proto::build::recipe_key(repo))
         .await?
-        .ok_or_else(|| Error::LandingStopped("missing build recipe at dispatch".into()))?;
-    Ok(Some(recipe.revision))
+        .map(|recipe| recipe.revision))
 }
 
 impl<'a> ReviewDispatch<'a> {
@@ -37,9 +36,12 @@ impl<'a> ReviewDispatch<'a> {
         main: &'a str,
     ) -> Result<Box<Self>> {
         let s = review.settings;
-        let required = Box::pin(review.review_requirements(forge, bus, repo, main)).await?;
+        // The recipe is pinned first: the requirements, the cut and the passes are all read
+        // under it, and `validate` reads it again.
+        let revision = Box::pin(recipe(bus, repo)).await?;
+        let required =
+            Box::pin(review.review_requirements(forge, bus, repo, main, revision)).await?;
         let streams = Box::pin(bus.build_evidence_identities()).await?;
-        let revision = Box::pin(recipe(bus, repo, &required)).await?;
         let passes =
             Box::pin(review.review_passes(forge, bus, repo, main, &required, revision)).await?;
         let hosts = Box::pin(bus.dispatch_hosts(chrono::Utc::now())).await?;
@@ -105,7 +107,7 @@ impl<'a> ReviewDispatch<'a> {
         {
             return Err(Error::LandingStopped("review attribution changed".into()));
         }
-        if Box::pin(recipe(bus, repo, &self.required)).await? != self.revision
+        if Box::pin(recipe(bus, repo)).await? != self.revision
             || Box::pin(self.review.review_passes(
                 forge,
                 bus,
