@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "measurement": {
-      "description": "v2: keep this build when its pull request moves to another head. v2 measures only an ordinary pushed build: here an `iterate` build of a pushed `head`.",
+      "description": "Keep this build when its pull request moves to another head. As in v2, only an ordinary pushed build can be a measurement. An `iterate` build may set this to true with no trigger or with `manual`.",
       "type": "boolean"
     },
     "id": {
@@ -19,7 +19,7 @@
       "pattern": "^[0-9a-f]{40}$"
     },
     "base": {
-      "description": "v2: merge `head` onto this branch or commit first. A gate's is the commit of `main`; Ready, a release, an artifact and a build of the role's tree name none. The pattern is v2's `check_base`: no option, space or path escape (no leading `-`, `/` or `.`, no `..`, no `//`).",
+      "description": "Only a gate names a `base`, the commit of `main` onto which the builder merges `head`. A role's build runs in its tree as it stands at `head`.",
       "type": "string",
       "pattern": "^[A-Za-z0-9_][A-Za-z0-9_-]*(?:(?:\\.(?:/\\.)*/?|/(?:\\./)*\\.?)[A-Za-z0-9_-]+)*(?:\\.(?:/\\.)*/?|/(?:\\./)*\\.?)?$",
       "maxLength": 200
@@ -46,7 +46,7 @@
       "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test|debug)$"
     },
     "worktree_trigger": {
-      "description": "v2 `Trigger`, under its wire name `worktree_trigger`. Only a role's `iterate` or `custom` build may select a trigger. `manual` needs at least one named step and bypasses both `on` and path filters, so exactly the named `steps` run. Other explicit triggers take no `base`. An explicit `pull_request` has no base and `full` false. Without one the builder selects as v2's `job_trigger`: a gate, Ready and any build naming an `issue` as `pull_request`, with `full` the request's, or true where a build that gives no verdict names `steps`. `full` bypasses only the path filters, never the `on` match: a named step whose `on` lacks `pull-request` (`test-schedule`, `on = [\"nightly\", \"release\"]`) is skipped (its row's `trigger_skip`), and only `manual` runs it. The request cannot see a step's `on`, which is the recipe's; the result's rows show the selection. With `full` true no step is left out by path, so every step with `on = [\"pull-request\"]`, #2419's v3 checks among them, runs in each gate and Ready build; a release as `release_tag`; an artifact, a commit of `main` with no issue, as `full` (v2's push to `main`).",
+      "description": "v2 `Trigger`, under its wire name `worktree_trigger`. Only `iterate` and `custom` builds may select a trigger. `manual` needs at least one named step and bypasses both `on` and path filters, so exactly the named `steps` run. An explicit `pull_request` has no `base` and `full` false. Without one the builder selects as v2's `job_trigger`: a gate, Ready and any build naming an `issue` as `pull_request`, with `full` the request's, or true where a build that gives no verdict names `steps`. `full` bypasses only the path filters, never the `on` match: a named step whose `on` lacks `pull-request` (`test-schedule`, `on = [\"nightly\", \"release\"]`) is skipped (its row's `trigger_skip`), and only `manual` runs it. The request cannot see a step's `on`, which is the recipe's; the result's rows show the selection. With `full` true no step is left out by path, so every step with `on = [\"pull-request\"]`, #2419's v3 checks among them, runs in each gate and Ready build; a release as `release_tag`; an artifact, a commit of `main` with no issue, as `full` (v2's push to `main`).",
       "oneOf": [
         {"enum": ["full", "release_tag", "workflow_dispatch", "nightly", "manual"]},
         {
@@ -163,14 +163,14 @@
     },
     {
       "description": "A role's `iterate` build of its pushed head for the task. It may name tests.",
-      "properties": {"purpose": {"const": "iterate"}, "full": {"const": false}, "test": {"properties": {"release": {"type": "null"}}, "required": ["steps"]}},
+      "properties": {"purpose": {"const": "iterate"}, "base": {"type": "null"}, "full": {"const": false}, "test": {"properties": {"release": {"type": "null"}}, "required": ["steps"]}},
       "required": ["issue"],
       "oneOf": [
         {"properties": {"worktree_trigger": {"type": "null"}}},
         {"properties": {"worktree_trigger": {"const": "manual"}}, "required": ["worktree_trigger", "steps"]},
         {
           "properties": {
-            "base": {"type": "null"},
+            "measurement": {"const": false},
             "worktree_trigger": {"oneOf": [{"enum": ["full", "release_tag", "workflow_dispatch", "nightly"]}, {"type": "object"}]}
           },
           "required": ["worktree_trigger"]
@@ -179,14 +179,13 @@
     },
     {
       "description": "A role's `custom` build compiles and packs the named tests at its pushed head against the artifacts of `for`.",
-      "properties": {"purpose": {"const": "custom"}, "full": {"const": false}, "measurement": {"const": false}, "test": {"properties": {"release": {"type": "null"}}, "required": ["steps"]}},
+      "properties": {"purpose": {"const": "custom"}, "base": {"type": "null"}, "full": {"const": false}, "measurement": {"const": false}, "test": {"properties": {"release": {"type": "null"}}, "required": ["steps"]}},
       "required": ["issue", "for", "test"],
       "oneOf": [
         {"properties": {"worktree_trigger": {"type": "null"}}},
         {"properties": {"worktree_trigger": {"const": "manual"}}, "required": ["worktree_trigger", "steps"]},
         {
           "properties": {
-            "base": {"type": "null"},
             "worktree_trigger": {"oneOf": [{"enum": ["full", "release_tag", "workflow_dispatch", "nightly"]}, {"type": "object"}]}
           },
           "required": ["worktree_trigger"]
