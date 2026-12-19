@@ -1,7 +1,7 @@
 //! A real `nats-server` for a unit's integration tier.
 //!
-//! Binds ephemeral ports (`-p -1` / `port: -1`) via `--ports_file_dir` instead of
-//! probing `127.0.0.1:0` and releasing the socket before spawning, preventing the
+//! Binds ephemeral ports (`-p -1` / `port: -1`) and reads them from the server's own
+//! log, instead of probing `127.0.0.1:0` and releasing the socket before spawning, preventing the
 //! port-steal race tracked in `hgl-ai#196`.
 //!
 //! `crates/test-hub/src/lib.rs` (`TestHub`, `HubOptions`, `nats_server`, `on_path`),
@@ -13,11 +13,12 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Child, ChildStderr, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// A scratch directory under `TMPDIR`, removed with what it holds when dropped.
 #[derive(Debug)]
@@ -42,8 +43,9 @@ impl Drop for OwnedDir {
     }
 }
 
+/// Hang guards only: a start or a graceful stop waits on the child's own events.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
-const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const STOP_GUARD: Duration = Duration::from_secs(5);
 /// How long a readiness attempt waits to connect and to read the NATS greeting.
 const GREETING_TIMEOUT: Duration = Duration::from_secs(1);
 /// A NATS `INFO` line is far smaller; the cap only bounds a peer that never ends it.
@@ -100,7 +102,6 @@ pub struct HubOptions {
     dir: Option<PathBuf>,
     ports_dir: Option<PathBuf>,
     conf_path: Option<PathBuf>,
-    log_file: Option<PathBuf>,
     require: bool,
 }
 
@@ -121,7 +122,6 @@ impl HubOptions {
             dir: None,
             ports_dir: None,
             conf_path: None,
-            log_file: None,
             require: false,
         }
     }
@@ -139,7 +139,6 @@ impl HubOptions {
             dir: None,
             ports_dir: None,
             conf_path: None,
-            log_file: None,
             require: false,
         }
     }
@@ -175,12 +174,6 @@ impl HubOptions {
     /// Override the configuration file path (defaults to `<dir>/nats.conf`).
     pub fn conf_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.conf_path = Some(path.into());
-        self
-    }
-
-    /// Redirect `nats-server` log output to `path`.
-    pub fn log_file(mut self, path: impl Into<PathBuf>) -> Self {
-        self.log_file = Some(path.into());
         self
     }
 
@@ -226,7 +219,6 @@ impl HubOptions {
             dir: root,
             ports_dir,
             conf_path,
-            log_file: self.log_file,
             child: None,
             url: String::new(),
             port: 0,
@@ -246,7 +238,6 @@ pub struct TestHub {
     dir: PathBuf,
     ports_dir: PathBuf,
     conf_path: PathBuf,
-    log_file: Option<PathBuf>,
     child: Option<Child>,
     url: String,
     port: u16,
@@ -294,11 +285,6 @@ impl TestHub {
         &self.conf_path
     }
 
-    /// The log file path if [`HubOptions::log_file`] was configured.
-    pub fn log_path(&self) -> Option<&Path> {
-        self.log_file.as_deref()
-    }
-
     /// The OS process ID of the running `nats-server`.
     pub fn pid(&self) -> u32 {
         self.child.as_ref().expect("nats-server is stopped").id()
@@ -313,25 +299,35 @@ impl TestHub {
     }
 
     /// Gracefully stop the running `nats-server` (`SIGTERM` on Unix) so it flushes
-    /// JetStream state before exiting, falling back to `SIGKILL` after 5 seconds.
+    /// JetStream state before exiting: its exit is waited on, and it is killed if it has
+    /// not exited in 5 s.
     pub fn stop_graceful(&mut self) {
         let Some(mut child) = self.child.take() else {
             return;
         };
         #[cfg(unix)]
         {
-            // SAFETY: `child.id()` is the live PID of the process spawned by this fixture.
-            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                if let Ok(Some(_)) = child.try_wait() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(10));
+            let pid = child.id() as libc::pid_t;
+            // SAFETY: `pid` is the live PID of the process spawned by this fixture, not
+            // yet reaped, so no other process holds it.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            // Its exit is the event; the time is a hang guard, after which it is killed.
+            let (exited, wait) = std::sync::mpsc::channel();
+            let reaper = std::thread::spawn(move || {
+                let _ = child.wait();
+                let _ = exited.send(());
+            });
+            if wait.recv_timeout(STOP_GUARD).is_err() {
+                // SAFETY: as above; the reaper has not reaped it.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
             }
+            let _ = reaper.join();
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        #[cfg(not(unix))]
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     /// Restart `nats-server` on a new ephemeral port, keeping the same directory and store.
@@ -385,19 +381,11 @@ impl TestHub {
                 cmd.args(["-js", "-a", "127.0.0.1", "-p", &port_arg])
                     .arg("-sd")
                     .arg(store);
-                if let Some(log) = &self.log_file {
-                    cmd.arg("-l").arg(log);
-                }
                 cmd.arg("--ports_file_dir").arg(&self.ports_dir);
             }
             LaunchMode::Conf { template } => {
-                let text = render_conf_for_launch(
-                    template,
-                    &self.ports_dir,
-                    self.log_file.as_deref(),
-                    pinned_port,
-                    pinned_ws_port,
-                );
+                let text =
+                    render_conf_for_launch(template, &self.ports_dir, pinned_port, pinned_ws_port);
                 if let Some(parent) = self.conf_path.parent() {
                     fs::create_dir_all(parent).expect("create conf parent dir");
                 }
@@ -410,19 +398,13 @@ impl TestHub {
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr_file))
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn nats-server");
 
-        let ports_path = self
-            .ports_dir
-            .join(format!("nats-server_{}.ports", child.id()));
-        let (url, port, ws_port) = wait_for_ports(
-            &mut child,
-            &ports_path,
-            &stderr_path,
-            self.log_file.as_deref(),
-        );
+        let stderr = child.stderr.take().expect("the piped stderr");
+        let started = watch_startup(stderr, stderr_file);
+        let (url, port, ws_port) = wait_until_ready(&mut child, started, &stderr_path);
         self.child = Some(child);
         self.url = url;
         self.port = port;
@@ -456,15 +438,11 @@ fn ensure_conf_path(text: &mut String, key: &str, path: &Path) {
 fn render_conf_for_launch(
     template: &str,
     ports_dir: &Path,
-    log_file: Option<&Path>,
     port: Option<u16>,
     ws_port: Option<u16>,
 ) -> String {
     let mut text = rewrite_ports(template, port, ws_port);
     ensure_conf_path(&mut text, "ports_file_dir", ports_dir);
-    if let Some(log) = log_file {
-        ensure_conf_path(&mut text, "logfile", log);
-    }
     text
 }
 
@@ -500,56 +478,94 @@ fn rewrite_ports(template: &str, port: Option<u16>, ws_port: Option<u16>) -> Str
     out
 }
 
-fn parse_ports_file(bytes: &[u8]) -> Option<(String, u16, Option<u16>)> {
-    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let url = v["nats"][0].as_str()?.to_string();
-    let port = url.rsplit_once(':')?.1.parse::<u16>().ok()?;
-    let ws_port = v
-        .get("websocket")
-        .and_then(|arr| arr.get(0))
-        .and_then(|s| s.as_str())
-        .and_then(|u| u.rsplit_once(':'))
-        .and_then(|(_, p)| p.parse::<u16>().ok());
-    Some((url, port, ws_port))
+/// What the child says on stderr as it starts: its client address, its websocket port,
+/// and that it is ready.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Startup {
+    url: Option<String>,
+    port: Option<u16>,
+    ws_port: Option<u16>,
+    ready: bool,
 }
 
-/// Wait for the child's ports file and then for its NATS `INFO` greeting on the URL it
-/// reports.
-///
-/// The ports file proves the listener exists, not that the server answers the
-/// protocol: a connection made in that window can be closed before the greeting
-/// (hgl-ai#897). Waiting for the greeting is what lets a caller connect as soon as
-/// this returns without racing the child's listener. The file is re-read each round so
-/// a stale file (a reused pid on a restart) cannot pin the wait to a dead port.
-fn wait_for_ports(
-    child: &mut Child,
-    ports_path: &Path,
-    stderr_path: &Path,
-    log_path: Option<&Path>,
-) -> (String, u16, Option<u16>) {
-    let deadline = Instant::now() + START_TIMEOUT;
-    loop {
-        if let Ok(bytes) = fs::read(ports_path)
-            && let Some(parsed) = parse_ports_file(&bytes)
-            && greeting_addr(&parsed.0).is_some_and(greeted)
-        {
-            return parsed;
+impl Startup {
+    /// Read one line of `nats-server`'s log.
+    fn read(&mut self, line: &str) {
+        const CLIENTS: &str = "Listening for client connections on ";
+        const WEBSOCKET: &str = "Listening for websocket clients on ";
+        let port_of = |addr: &str| addr.trim().rsplit_once(':')?.1.parse::<u16>().ok();
+        if let Some((_, addr)) = line.split_once(CLIENTS) {
+            let addr = addr.trim();
+            self.url = Some(format!("nats://{addr}"));
+            self.port = port_of(addr);
+        } else if let Some((_, url)) = line.split_once(WEBSOCKET) {
+            self.ws_port = port_of(url);
+        } else if line.ends_with("Server is ready") {
+            self.ready = true;
         }
-        if !startup_still_running(child, deadline) {
-            startup_failed(child, deadline, stderr_path, log_path);
-        }
-        std::thread::sleep(POLL_INTERVAL);
     }
 }
 
-/// The address [`greeted`] reads from a `nats://host:port` URL the ports file reports.
+/// Copy the child's stderr to `file`, line by line, on a thread of its own; the
+/// addresses are sent once the child says it is ready, and the channel closes when its
+/// stderr does, as when it exits.
+fn watch_startup(stderr: ChildStderr, mut file: fs::File) -> Started {
+    let (tx, rx) = mpsc::channel();
+    let copier = std::thread::spawn(move || {
+        let mut startup = Startup::default();
+        let mut tx = Some(tx);
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            let _ = writeln!(file, "{line}");
+            startup.read(&line);
+            if startup.ready
+                && let Some(tx) = tx.take()
+            {
+                let _ = tx.send(std::mem::take(&mut startup));
+            }
+        }
+    });
+    Started { rx, copier }
+}
+
+/// The startup that [`watch_startup`] follows.
+struct Started {
+    rx: mpsc::Receiver<Startup>,
+    copier: std::thread::JoinHandle<()>,
+}
+
+/// Wait for the child to say that it is ready, then for its NATS `INFO` greeting on the
+/// address it gave. A connection made before the server speaks the protocol can be
+/// closed without one (hgl-ai#897). The time is a hang guard only.
+fn wait_until_ready(
+    child: &mut Child,
+    started: Started,
+    stderr_path: &Path,
+) -> (String, u16, Option<u16>) {
+    match started.rx.recv_timeout(START_TIMEOUT) {
+        Ok(Startup {
+            url: Some(url),
+            port: Some(port),
+            ws_port,
+            ..
+        }) if greeting_addr(&url).is_some_and(greeted) => (url, port, ws_port),
+        Ok(_) => startup_failed(child, started, stderr_path, "ready, but not greeting"),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            startup_failed(child, started, stderr_path, "not ready in time")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            startup_failed(child, started, stderr_path, "stopped before it was ready")
+        }
+    }
+}
+
+/// The address [`greeted`] reads from a `nats://host:port` URL that the server reports.
 fn greeting_addr(url: &str) -> Option<SocketAddr> {
     url.strip_prefix("nats://")?.parse().ok()
 }
 
 /// Whether `addr` accepts a connection and speaks the NATS protocol, i.e. sends the
-/// `INFO` greeting every server sends before a client identifies itself. A connection
-/// accepted and closed without one is not ready; the caller retries until its deadline.
+/// `INFO` greeting every server sends before a client identifies itself.
 fn greeted(addr: SocketAddr) -> bool {
     let Ok(stream) = TcpStream::connect_timeout(&addr, GREETING_TIMEOUT) else {
         return false;
@@ -563,30 +579,20 @@ fn greeted(addr: SocketAddr) -> bool {
     }
 }
 
-/// Whether the child is still starting: running and inside the startup deadline.
-fn startup_still_running(child: &mut Child, deadline: Instant) -> bool {
-    let status = child.try_wait().expect("check nats-server status");
-    status.is_none() && Instant::now() < deadline
-}
-
-/// Panic with the child's exit status, whether the deadline passed, and its diagnostics.
-fn startup_failed(
-    child: &mut Child,
-    deadline: Instant,
-    stderr_path: &Path,
-    log_path: Option<&Path>,
-) -> ! {
-    let timed_out = Instant::now() >= deadline;
-    let status = child.try_wait().expect("check nats-server status");
-    if status.is_none() {
+/// Panic with the child's exit status, why the start failed, and its stderr.
+fn startup_failed(child: &mut Child, started: Started, stderr_path: &Path, why: &str) -> ! {
+    if child
+        .try_wait()
+        .expect("check nats-server status")
+        .is_none()
+    {
         let _ = child.kill();
     }
-    let status = status.unwrap_or_else(|| child.wait().expect("reap nats-server"));
+    let status = child.wait().expect("reap nats-server");
+    // Its stderr is closed with it: the copy is whole.
+    let _ = started.copier.join();
     let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
-    let log = log_path
-        .and_then(|p| fs::read_to_string(p).ok())
-        .unwrap_or_default();
-    panic!("nats-server startup failed (status: {status}; timeout: {timed_out}):\n{stderr}{log}");
+    panic!("nats-server startup failed (status: {status}; {why}):\n{stderr}");
 }
 
 #[cfg(test)]
@@ -607,16 +613,27 @@ mod tests {
     }
 
     #[test]
-    fn parse_ports_extracts_nats_and_websocket_ports() {
-        let json = br#"{"nats":["nats://127.0.0.1:41234"],"websocket":["ws://127.0.0.1:41235"]}"#;
-        assert_eq!(
-            parse_ports_file(json),
-            Some(("nats://127.0.0.1:41234".into(), 41234, Some(41235)))
-        );
+    fn the_startup_lines_give_the_addresses_and_readiness() {
+        let mut s = Startup::default();
+        for line in [
+            "[1] 2026/12/19 16:37:23.168131 [INF] Listening for websocket clients on ws://0.0.0.0:41235",
+            "[1] 2026/12/19 16:37:23.168580 [INF] Listening for client connections on 127.0.0.1:41234",
+        ] {
+            s.read(line);
+        }
+        assert!(!s.ready);
+        s.read("[1] 2026/12/19 16:37:23.168584 [INF] Server is ready");
+        let want = Startup {
+            url: Some("nats://127.0.0.1:41234".into()),
+            port: Some(41234),
+            ws_port: Some(41235),
+            ready: true,
+        };
+        assert_eq!(s, want);
     }
 
     #[test]
-    fn greeting_addr_reads_the_ports_file_url() {
+    fn greeting_addr_reads_the_reported_url() {
         assert_eq!(
             greeting_addr("nats://127.0.0.1:41234"),
             Some("127.0.0.1:41234".parse().unwrap())
@@ -629,8 +646,9 @@ mod tests {
         assert_eq!(greeting_addr("nats://127.0.0.1"), None);
     }
 
-    /// hgl-ai#897: a listener that accepts and closes before `INFO` is not ready; the
-    /// fixture must keep waiting until the server actually greets.
+    /// hgl-ai#897: a listener that accepts and closes before `INFO` is not ready. Real
+    /// sockets, so in the integration tier.
+    #[cfg(feature = "integration")]
     #[test]
     fn greeting_waits_past_a_connection_closed_before_info() {
         use std::io::Write as _;
