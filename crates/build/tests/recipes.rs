@@ -2077,6 +2077,67 @@ fn hgl_ai_shared_rust_inputs_select_the_test_step_with_git_exclusions() {
     assert_eq!(selected(&r, Platform::Linux, &["unknown"]), ["test"]);
 }
 
+/// hgl-ai#2382: a v3 change runs the two v3 steps and, of v2's, only the two that run
+/// for every change; a v2 change runs neither v3 step; and only a pull request runs
+/// them, so a build of main, a nightly and a release run no v3.
+#[test]
+fn hgl_ai_v3_steps_gate_a_v3_change_alone() {
+    use hgl_ai_proto::build::{Platform, Trigger};
+    let r = Recipe::parse(include_str!("../../../recipes/hgl-ai.toml")).unwrap();
+    let always = ["deployment-literals", "structure"];
+    for (changed, linux, macos) in [
+        ("units/tree/src/lib.rs", &["v3", "v3-hub"][..], &["v3"][..]),
+        ("units/rules/Cargo.lock", &["v3", "v3-hub"], &["v3"]),
+        ("kit/src/lib.rs", &["v3", "v3-hub"], &["v3"]),
+        ("contracts/common/envelope.v1.schema.json", &["v3"], &["v3"]),
+        ("units/README.md", &["v3", "v3-hub"], &["v3"]),
+    ] {
+        for (platform, v3) in [(Platform::Linux, linux), (Platform::Macos, macos)] {
+            let mut wanted: Vec<_> = always.iter().chain(v3).map(|s| s.to_string()).collect();
+            wanted.sort();
+            let mut picked = selected(&r, platform, &[changed]);
+            picked.sort();
+            assert_eq!(picked, wanted, "{changed} on {platform}");
+        }
+    }
+    for changed in [
+        "crates/bus/src/lib.rs",
+        "Cargo.lock",
+        "ci/fixtures.sh",
+        "docs/build.md",
+    ] {
+        let picked = selected(&r, Platform::Linux, &[changed]);
+        assert!(
+            !picked.iter().any(|s| s.starts_with("v3")),
+            "{changed}: {picked:?}"
+        );
+    }
+    for name in ["v3", "v3-hub"] {
+        let step = step_of(&r, name);
+        let pr = Trigger::PullRequest {
+            base: None,
+            full: true,
+        };
+        assert!(step.trigger_skip(&pr).is_none(), "{name}");
+        for trigger in [Trigger::Full, Trigger::Nightly, Trigger::ReleaseTag] {
+            assert!(
+                step.trigger_skip(&trigger).is_some(),
+                "{name} on {trigger:?}"
+            );
+        }
+        let run = step.run_for(Platform::Linux).unwrap();
+        assert!(
+            run.contains("skipped: no v3 gate script in this checkout"),
+            "{run}"
+        );
+        assert_eq!(run.contains("sh ci/v3-gate.sh --hub"), name == "v3-hub");
+    }
+    assert_eq!(
+        step_of(&r, "v3-hub").platforms.as_deref(),
+        Some(&[Platform::Linux][..])
+    );
+}
+
 /// hgl-ai#1449 (owner ruling on hgl-ai#1444): hgl-ai's own farm code is Rust, so no
 /// step of its recipe declares or runs Python or Perl.
 #[test]
@@ -2551,8 +2612,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        73,
-        "73 Linux steps in recipes/hgl-ai.toml"
+        75,
+        "75 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()
@@ -2564,8 +2625,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
         .collect();
     assert_eq!(
         pr_applicable.len(),
-        71,
-        "71 applicable Linux steps for PR builds (excluding musl and test-schedule)"
+        73,
+        "73 applicable Linux steps for PR builds (excluding musl and test-schedule)"
     );
     for name in [
         "release-back-credentials",

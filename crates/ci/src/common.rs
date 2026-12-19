@@ -51,6 +51,11 @@ pub(crate) fn nul_fields(output: &str) -> impl Iterator<Item = &str> {
     output.split_terminator('\0')
 }
 
+/// v3's packages beside the workspace (hgl-ai#2379). v3's `checks` holds the rules
+/// of `deployment-literals` and the `gh-fake` count of `structure` for them: code
+/// copied from `crates/` would fail a baseline kept by path (hgl-ai#2382).
+pub(crate) const V3_DIRS: &[&str] = &["contracts/", "kit/", "units/"];
+
 pub(crate) fn tracked(root: &Path, paths: &[&str]) -> Result<BTreeSet<String>> {
     let mut args = vec!["ls-files", "-z", "--"];
     args.extend_from_slice(paths);

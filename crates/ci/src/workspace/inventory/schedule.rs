@@ -15,11 +15,10 @@ fn check_plan(step: &Step, dir: &str, target: &str) -> Result<()> {
         "{}: unsupported pathspec",
         step.name
     );
+    // Every Rust file of the workspace is under `crates/`; v3's packages beside it
+    // are gated by the `v3` steps (hgl-ai#2382).
     if step.name == "test" {
-        ensure!(
-            has("crates/**") && has("**/*.rs"),
-            "workspace test paths omit Rust inputs"
-        );
+        ensure!(has("crates/**"), "workspace test paths omit Rust inputs");
         return Ok(());
     }
     if (dir.starts_with("crates/") && has("crates/**")) || has(&format!("{dir}/**")) {
@@ -192,6 +191,23 @@ mod tests {
         check_plan(&step, "crates/build", "lib:hgl_ai_build").unwrap();
         step.on = Some(vec!["main".into()]);
         assert!(check_plan(&step, "crates/build", "lib:hgl_ai_build").is_err());
+    }
+
+    // hgl-ai#2382: `**/*.rs` would select the workspace suite for each v3 change.
+    #[test]
+    fn the_workspace_step_needs_every_crate_and_not_every_rust_file() {
+        let mut step: Step = toml::from_str(
+            r#"
+            name = "test"
+            run = ""
+            platforms = ["linux"]
+            paths = ["crates/**", "Cargo.*"]
+        "#,
+        )
+        .unwrap();
+        check_plan(&step, "", "").unwrap();
+        step.paths = Some(vec!["**/*.rs".into(), "Cargo.*".into()]);
+        assert!(check_plan(&step, "", "").is_err());
     }
 
     #[test]

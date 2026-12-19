@@ -8,8 +8,8 @@ use regex::Match;
 
 use crate::{
     common::{
-        at, git, git_output, key_union, line_of, nul_fields, optional, parent, positive, read,
-        report, rust_files, tracked,
+        V3_DIRS, at, git, git_output, key_union, line_of, nul_fields, optional, parent, positive,
+        read, report, rust_files, tracked,
     },
     rust_source::{Source, crate_of, production_files, skip_space, strip_comments},
     scripts,
@@ -283,6 +283,7 @@ fn fake_counts(root: &Path, revision: Option<&str>) -> Result<Scan> {
         };
         if path == "crates/forge/src/exec.rs"
             || starts_with_any(path, &["crates/release/", "crates/forge/src/exec/"])
+            || starts_with_any(path, V3_DIRS)
         {
             continue;
         }
