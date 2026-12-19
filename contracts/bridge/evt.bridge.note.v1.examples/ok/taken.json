@@ -3,7 +3,7 @@
     "id": "evt-0301-7c1e",
     "kind": "evt.bridge.note",
     "v": 1,
-    "time": "20261219T090000Z",
+    "time": "20261219T100000Z",
     "sender": "bridge.host-a",
     "about": {
       "repo": "demo",
@@ -11,7 +11,7 @@
     }
   },
   "body": {
-    "note": "note-0110-7c1e",
+    "note": "note-0150-7c1e",
     "kind": "note.review",
     "sender": "coordinator",
     "seat": {

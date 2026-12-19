@@ -1,15 +1,14 @@
 {
   "env": {
-    "id": "evt-0008-7c1e",
+    "id": "evt-0108-7c1e",
     "kind": "evt.roles.receipt",
     "v": 1,
     "time": "20261218T163400Z",
     "sender": "bridge.host-a",
     "about": {
       "repo": "demo",
-      "issue": 12,
-      "pr": 40,
-      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+      "pr": 41,
+      "head": "e625abc6ceb1411eb28c91bf21266330d8c5e157"
     },
     "seat": "seat-r",
     "role": "reviewer"
@@ -17,12 +16,12 @@
   "body": {
     "repo": "demo",
     "batch": 3,
-    "tip": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "tip": "e625abc6ceb1411eb28c91bf21266330d8c5e157",
     "main": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344",
     "members": [
       {
         "pr": 41,
-        "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+        "head": "e625abc6ceb1411eb28c91bf21266330d8c5e157",
         "verdict": "clean",
         "evidence": "Read whole."
       }

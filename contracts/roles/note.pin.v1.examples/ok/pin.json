@@ -1,21 +1,22 @@
 {
   "env": {
-    "id": "note-0017-7c1e",
+    "id": "note-0200-7c1e",
     "kind": "note.pin",
     "v": 1,
     "time": "20261218T163400Z",
     "sender": "coordinator",
     "about": {
-      "repo": "app"
+      "repo": "app",
+      "issue": 13
     },
-    "to": "seat-pin"
+    "to": "seat-p"
   },
   "body": {
-    "text": "[coord] Pin demo at 0e9d8c7b in app.\n",
+    "text": "[coord] Pin demo at 2c2d6c6f in app.\n",
     "want": [
       {
         "path": "vendor/demo",
-        "sha": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+        "sha": "2c2d6c6fe25b39721abd419a26d0e02e56d000b6",
         "source": "demo main"
       }
     ],

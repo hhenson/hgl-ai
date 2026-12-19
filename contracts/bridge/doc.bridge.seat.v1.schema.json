@@ -92,7 +92,7 @@
             "pattern": "^[A-Za-z0-9_-]{1,160}$",
             "description": "A note's envelope id."
           },
-          "description": "Added: every note the turn admitted, written before it starts, so a restart failure names them (evt.bridge.turn notes). Empty only for a turn that the `ready` override started; `override` then names its request."
+          "description": "Added: every note the turn admitted, written before it starts, so a restart failure names them (evt.bridge.turn notes). Empty only for a turn with no note: a probe, a round end alone, and a turn that the `ready` override started (`override` then names its request)."
         },
         "end_id": {
           "type": "string",
@@ -116,7 +116,7 @@
         "notes",
         "end_id"
       ],
-      "description": "The turn that runs, from v2 SeatTurn, written before it starts (the start is guarded: the document must show no other turn running and, for a worker, the binding in force naming this host). It leaves `turn` when its end is marked published in `turns`."
+      "description": "The turn that runs, from v2 SeatTurn, written before it starts (the start is guarded: the document must show no other turn running and, for a worker, the binding in force naming this host). It leaves `turn` in the write that decides its end, which adds that end to `turns`; the end is published and marked published after."
     },
     "asks": {
       "type": "array",
@@ -177,7 +177,7 @@
           },
           "model": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+            "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
             "description": "The model. None for the pin updater's worker."
           },
           "session": {
@@ -338,6 +338,11 @@
                 "type": "string",
                 "minLength": 1,
                 "description": "The forge's refusal, given to the next turn's prompt."
+              },
+              "committed": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$",
+                "description": "The head committed for the owing turn that the forge does not have yet, a full hash, written when the forge refuses the push (bridge card: a run alone that commits and is refused the push writes the committed head in the document and publishes nothing yet). None where the work was left uncommitted."
               },
               "done": {
                 "type": "object",

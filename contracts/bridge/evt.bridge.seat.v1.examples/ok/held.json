@@ -3,7 +3,7 @@
     "id": "evt-0003-7c1e",
     "kind": "evt.bridge.seat",
     "v": 1,
-    "time": "20261218T163400Z",
+    "time": "20261219T085500Z",
     "sender": "bridge.host-a"
   },
   "body": {
@@ -15,9 +15,9 @@
       "issue": 12
     },
     "role": "implementor",
-    "runtime": "codex",
-    "family": "gpt",
-    "model": "test-model",
+    "runtime": "claude",
+    "family": "claude",
+    "model": "claude-opus-5-5",
     "state": "held",
     "held": {
       "id": 4,
@@ -28,6 +28,7 @@
     "task": {
       "repo": "demo",
       "issue": 12
-    }
+    },
+    "account": "claude-a"
   }
 }

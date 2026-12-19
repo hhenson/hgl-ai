@@ -64,7 +64,7 @@
             },
             "model": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+              "pattern": "^[A-Za-z0-9._:/+-]{1,128}$"
             },
             "account": {
               "type": "string",
@@ -81,7 +81,7 @@
         },
         "model": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
           "description": "Added (#2445): the new binding's model, as `accepts` names it. At `replay` the session is made for this model from the text of the first; at `full` it is the tags' model."
         }
       },

@@ -7,8 +7,9 @@
     "sender": "coordinator",
     "about": {
       "repo": "demo",
-      "issue": 40,
-      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+      "issue": 12,
+      "pr": 40,
+      "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
     },
     "to": "seat-r"
   },

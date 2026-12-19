@@ -4,7 +4,7 @@
     "send": {
       "kind": "req.builder.run",
       "body": {
-        "id": "20261218-170511-b07e42",
+        "id": "20261218-170600-c18f53",
         "repo": "demo",
         "issue": 12,
         "worktree": true,
@@ -28,7 +28,7 @@
   },
   "reply": {
     "ok": {
-      "id": "req-0100-7c1e",
+      "id": "req-0102-7c1e",
       "state": "refused",
       "reason": "the recipe of unit demo has no step clippy"
     }

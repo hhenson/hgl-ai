@@ -11,21 +11,23 @@
       },
       "body": {
         "of": "debug",
-        "ask": "evt-0021-7c1e",
+        "ask": "evt-0034-7c1e",
         "run": "20261218-170500-9c2e41",
-        "text": "The clear is read before the drain ends; the change in the copy moves the read after it.\n"
+        "text": "Cause: the clear is read after the answer. Change on the branch.\n",
+        "branch": "probe/q12-drain",
+        "head": "2c8908646124f5464f66c838e992815b4cc4bc23"
       },
       "about": {
         "repo": "demo",
         "issue": 12,
-        "ask": "evt-0021-7c1e"
+        "ask": "evt-0034-7c1e"
       },
-      "tree": "host-a=demo=12=debug"
+      "tree": "host-b=demo=12=debug"
     }
   },
   "reply": {
     "ok": {
-      "id": "note-0041-7c1e"
+      "id": "note-0034-7c1e"
     }
   }
 }

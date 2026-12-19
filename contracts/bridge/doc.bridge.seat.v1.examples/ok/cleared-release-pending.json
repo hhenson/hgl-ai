@@ -3,94 +3,179 @@
     "kind": "worker",
     "role": "impl",
     "repo": "demo",
-    "issue": 12
+    "issue": 20
   },
   "repo": "demo",
-  "issue": 12,
-  "asks": [
-    {
-      "id": "req-0104-7c1e",
-      "kind": "build",
-      "turn": "20261219T083000Z-host-a-impl-demo-12-1-1"
-    }
-  ],
+  "issue": 20,
+  "asks": [],
   "bindings": [
     {
       "number": 1,
       "host": "host-a",
       "account": "claude-a",
       "model": "claude-opus-5-5",
-      "session": "claude-opus-5-5-[impl-demo#12]",
+      "session": "claude-opus-5-5-[impl-demo#20]",
       "level": "task-only",
       "level_reason": "first binding: no session before it",
       "proven": true,
-      "proven_by": "evt-0101-7c1e",
-      "step": "dec-0007-7c1e",
-      "request": "req-0008-7c1e",
-      "released": true
+      "proven_by": "evt-2011-7c1e",
+      "step": "dec-2007-7c1e",
+      "request": "req-2008-7c1e",
+      "released": false
     },
     {
       "number": 2,
       "host": "host-b",
-      "account": "claude-b",
-      "model": "claude-opus-5-5",
-      "session": "claude-opus-5-5-[impl-demo#12]",
-      "level": "full",
-      "proven": true,
-      "proven_by": "evt-0120-7c1e",
-      "step": "dec-0115-7c1e",
-      "request": "req-0116-7c1e",
-      "released": false
+      "account": "codex-b",
+      "model": "gpt-5",
+      "session": "gpt-5-[impl-demo#20]",
+      "level": "task-only",
+      "level_reason": "another runtime: claude-a's allowance is spent",
+      "proven": false,
+      "step": "dec-2015-7c1e",
+      "request": "req-2016-7c1e",
+      "released": true
     }
   ],
   "turns": [
     {
-      "id": "evt-0101-7c1e",
+      "id": "evt-2011-7c1e",
       "body": {
         "phase": "ended",
-        "id": "20261219T083000Z-host-a-impl-demo-12-1-1",
+        "id": "20261219T080000Z-host-a-impl-demo-20-1-1",
         "host": "host-a",
         "seat": {
           "kind": "worker",
           "role": "impl",
           "repo": "demo",
-          "issue": 12
+          "issue": 20
         },
         "role": "implementor",
+        "runtime": "claude",
         "family": "claude",
-        "started_at": "20261219T083000Z",
+        "model": "claude-opus-5-5",
+        "target": {
+          "kind": "tree",
+          "repo": "demo",
+          "issue": 20
+        },
+        "started_at": "20261219T080000Z",
         "ended_at": "20261219T083000Z",
         "duration_ms": 1800000,
         "outcome": "clean",
+        "files_changed": 4,
         "notes": [
           {
-            "id": "note-0007-7c1e"
+            "id": "note-2001-7c1e",
+            "seq": 116001,
+            "kind": "assign",
+            "from": "coordinator"
           }
         ],
         "task": {
           "repo": "demo",
-          "issue": 12
+          "issue": 20
         },
         "binding": 1,
+        "account": "claude-a",
         "can_write": true,
-        "start_head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-        "end_head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+        "start_head": "8d05484c71890d1b9ae61ed14a0bc0f8df630648",
+        "end_head": "9719108f6da622018606042f41b768ffb03039b5",
         "forge_has": true
       },
       "model_ran": true,
       "published": true
+    },
+    {
+      "id": "evt-2021-7c1e",
+      "body": {
+        "phase": "ended",
+        "id": "20261219T093000Z-host-b-impl-demo-20-1-1",
+        "host": "host-b",
+        "seat": {
+          "kind": "worker",
+          "role": "impl",
+          "repo": "demo",
+          "issue": 20
+        },
+        "role": "implementor",
+        "family": null,
+        "target": {
+          "kind": "tree",
+          "repo": "demo",
+          "issue": 20
+        },
+        "started_at": "20261219T093000Z",
+        "ended_at": "20261219T093100Z",
+        "duration_ms": 60000,
+        "outcome": "clean",
+        "files_changed": 0,
+        "notes": [
+          {
+            "id": "note-2020-7c1e",
+            "seq": 116020,
+            "kind": "build",
+            "from": "builder"
+          }
+        ],
+        "task": {
+          "repo": "demo",
+          "issue": 20
+        },
+        "binding": 2,
+        "start_head": "9719108f6da622018606042f41b768ffb03039b5",
+        "can_write": false
+      },
+      "model_ran": false,
+      "published": true
+    },
+    {
+      "id": "evt-2031-7c1e",
+      "body": {
+        "phase": "ended",
+        "id": "20261219T100000Z-host-b-impl-demo-20-1-2",
+        "host": "host-b",
+        "seat": {
+          "kind": "worker",
+          "role": "impl",
+          "repo": "demo",
+          "issue": 20
+        },
+        "role": "implementor",
+        "family": null,
+        "target": {
+          "kind": "tree",
+          "repo": "demo",
+          "issue": 20
+        },
+        "started_at": "20261219T100000Z",
+        "ended_at": "20261219T100100Z",
+        "duration_ms": 60000,
+        "outcome": "clean",
+        "files_changed": 0,
+        "notes": [
+          {
+            "id": "note-2030-7c1e",
+            "seq": 116030,
+            "kind": "landed",
+            "from": "coordinator"
+          }
+        ],
+        "task": {
+          "repo": "demo",
+          "issue": 20
+        },
+        "binding": 2,
+        "start_head": "9719108f6da622018606042f41b768ffb03039b5",
+        "can_write": false
+      },
+      "model_ran": false,
+      "published": true
     }
-  ],
-  "handoff": {
-    "revision": 4,
-    "turn": "20261219T083000Z-host-a-impl-demo-12-1-1"
-  },
-  "voided": [
-    3
   ],
   "cleared": true,
   "ended": {
-    "seq": 119400,
-    "ended_at": "20261219T100000Z"
+    "seq": 116030,
+    "ended_at": "20261219T100100Z"
   }
 }

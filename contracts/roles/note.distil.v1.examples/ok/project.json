@@ -1,14 +1,16 @@
 {
   "env": {
-    "id": "note-0310-7c1e",
+    "id": "note-0300-7c1e",
     "kind": "note.distil",
     "v": 1,
-    "time": "20261219T090000Z",
-    "sender": "bridge.host-a",
+    "time": "20261219T110100Z",
+    "sender": "bridge.host-b",
     "about": {
       "repo": "demo"
     },
-    "to": "architect"
+    "to": "architect",
+    "seat": "seat-a",
+    "role": "implementor"
   },
   "body": {
     "layer": "project",
@@ -19,6 +21,6 @@
         "rests_on": "demo#12"
       }
     ],
-    "from": "impl-demo#12, record 4"
+    "from": "impl-demo#12, record 5"
   }
 }

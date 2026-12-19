@@ -1,37 +1,37 @@
 {
   "env": {
-    "id": "evt-0403-7c1e",
+    "id": "evt-2032-7c1e",
     "kind": "evt.bridge.seat",
     "v": 1,
-    "time": "20261218T163400Z",
-    "sender": "bridge.host-a"
+    "time": "20261219T100100Z",
+    "sender": "bridge.host-b"
   },
   "body": {
-    "host": "host-a",
+    "host": "host-b",
     "seat": {
       "kind": "worker",
       "role": "impl",
       "repo": "demo",
-      "issue": 12
+      "issue": 20
     },
     "role": "implementor",
     "runtime": "codex",
     "family": "gpt",
-    "model": "test-model",
+    "model": "gpt-5",
     "state": "cleared",
     "activity": {
-      "observed_since": "20261218T120000Z",
-      "last_turn_ended_at": "20261218T163300Z"
+      "observed_since": "20261219T093000Z",
+      "last_turn_ended_at": "20261219T100100Z"
     },
     "task": {
       "repo": "demo",
-      "issue": 12
+      "issue": 20
     },
-    "account": "claude-b",
+    "account": "codex-b",
     "pending": [
       {
         "number": 1,
-        "host": "host-b"
+        "host": "host-a"
       }
     ]
   }

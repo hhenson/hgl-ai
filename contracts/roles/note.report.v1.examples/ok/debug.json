@@ -3,12 +3,12 @@
     "id": "note-0034-7c1e",
     "kind": "note.report",
     "v": 1,
-    "time": "20261218T163400Z",
+    "time": "20261218T172000Z",
     "sender": "bridge.host-b",
     "about": {
       "repo": "demo",
       "issue": 12,
-      "ask": "evt-0021-7c1e"
+      "ask": "evt-0034-7c1e"
     },
     "to": "seat-a",
     "seat": "seat-d",
@@ -16,10 +16,10 @@
   },
   "body": {
     "of": "debug",
-    "ask": "evt-0021-7c1e",
+    "ask": "evt-0034-7c1e",
     "run": "20261218-170500-9c2e41",
     "text": "Cause: the clear is read after the answer. Change on the branch.\n",
     "branch": "probe/q12-drain",
-    "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+    "head": "2c8908646124f5464f66c838e992815b4cc4bc23"
   }
 }

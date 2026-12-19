@@ -6,12 +6,12 @@
   ],
   "exit": 0,
   "request": {
-    "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "turn_id": "20261219T091000Z-host-a-pin-app-13-1-1",
     "notes_stream": 1734500000000000000,
     "seat": {
       "kind": "worker",
       "role": "pin",
-      "repo": "demo",
+      "repo": "app",
       "issue": 13
     },
     "role": "pin-updater",
@@ -21,33 +21,39 @@
     },
     "target": {
       "kind": "tree",
-      "repo": "demo",
+      "repo": "app",
       "issue": 13
     },
     "notes": [
       {
-        "seq": 115923,
+        "seq": 116200,
         "delivery": 1,
         "note": {
           "env": {
             "id": "note-0200-7c1e",
             "kind": "note.pin",
             "v": 1,
-            "time": "20261218T163000Z",
+            "time": "20261218T163400Z",
             "sender": "coordinator",
-            "to": "seat-a",
             "about": {
-              "repo": "demo",
+              "repo": "app",
               "issue": 13
-            }
+            },
+            "to": "seat-p"
           },
           "body": {
-            "text": "[coord] Pin demo at 0e9d8c7b in app.\n",
+            "text": "[coord] Pin demo at 2c2d6c6f in app.\n",
             "want": [
               {
                 "path": "vendor/demo",
-                "sha": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+                "sha": "2c2d6c6fe25b39721abd419a26d0e02e56d000b6",
                 "source": "demo main"
+              }
+            ],
+            "have": [
+              {
+                "path": "vendor/demo",
+                "sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344"
               }
             ]
           }
@@ -59,7 +65,7 @@
     "outcome": "clean",
     "messages": [],
     "round_end": {
-      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+      "head": "05f6811c308e8fe47a2ce6224bda092361a8dba4",
       "branch": "task",
       "pushed": true
     }

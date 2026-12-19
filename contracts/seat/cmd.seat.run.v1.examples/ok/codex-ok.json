@@ -1,9 +1,9 @@
 {
   "args": [
     "--account",
-    "claude-a",
+    "codex-a",
     "--serves",
-    "impl-demo#12",
+    "impl-demo#14",
     "--binding",
     "binding.json",
     "--cwd",
@@ -18,14 +18,14 @@
       "kind": "worker",
       "role": "impl",
       "repo": "demo",
-      "issue": 12
+      "issue": 14
     },
-    "number": 1
+    "number": 2
   },
   "env": {
     "HGL_AI_SEAT": "seat-a",
     "HGL_AI_ROLE": "implementor",
-    "HGL_AI_TASK_DIR": "work/demo-12",
+    "HGL_AI_TASK_DIR": "work/demo-14",
     "HGL_AI_NOTE_KIND": "note.build"
   },
   "exit": 0,

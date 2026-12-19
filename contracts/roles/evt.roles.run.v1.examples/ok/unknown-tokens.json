@@ -3,7 +3,7 @@
     "id": "evt-0027-7c1e",
     "kind": "evt.roles.run",
     "v": 1,
-    "time": "20261218T163400Z",
+    "time": "20261219T093000Z",
     "sender": "bridge.host-a",
     "about": {
       "repo": "demo",
@@ -20,8 +20,8 @@
     "seat": "seat-a",
     "provider": "claude",
     "family": "claude",
-    "model": "opus",
-    "at": "20261218T171000Z",
+    "model": "claude-opus-5-5",
+    "at": "20261219T093000Z",
     "input_tokens": null,
     "output_tokens": null
   }

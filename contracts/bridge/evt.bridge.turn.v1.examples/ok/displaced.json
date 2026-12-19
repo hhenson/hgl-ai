@@ -1,94 +1,54 @@
 {
   "env": {
-    "id": "evt-0503-7c1e",
+    "id": "evt-1811-7c1e",
     "kind": "evt.bridge.turn",
     "v": 1,
-    "time": "20261218T163400Z",
-    "sender": "bridge.host-a",
+    "time": "20261219T123700Z",
+    "sender": "bridge.host-b",
     "about": {
       "repo": "demo",
-      "issue": 12
+      "issue": 18
     }
   },
   "body": {
-    "id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "id": "20261219T120000Z-host-a-impl-demo-18-1-1",
     "host": "host-a",
     "seat": {
       "kind": "worker",
       "role": "impl",
       "repo": "demo",
-      "issue": 12
+      "issue": 18
     },
     "role": "implementor",
     "runtime": "claude",
     "family": "claude",
-    "model": "opus",
+    "model": "claude-opus-5-5",
     "target": {
       "kind": "tree",
       "repo": "demo",
-      "issue": 12,
+      "issue": 18,
       "review": false
     },
-    "started_at": "20261218T163300Z",
+    "started_at": "20261219T120000Z",
     "phase": "ended",
-    "ended_at": "20261218T171000Z",
+    "ended_at": "20261219T123700Z",
     "duration_ms": 2220000,
     "outcome": "displaced",
-    "trigger": [
-      {
-        "seq": 115923,
-        "delivery": 1,
-        "kind": "assign",
-        "from": "coordinator",
-        "to": "seat-a",
-        "repo": "demo",
-        "issue": 12,
-        "at": "20261218T163300Z",
-        "preview": "Read the issue body."
-      },
-      {
-        "seq": 115925,
-        "delivery": 1,
-        "kind": "said",
-        "from": "owner",
-        "to": "seat-a",
-        "repo": "demo",
-        "issue": 12,
-        "at": "20261218T163300Z",
-        "preview": "Mind the docs."
-      }
-    ],
-    "actions": [
-      {
-        "kind": "command",
-        "at": "20261218T163300Z",
-        "argv": "hgl-ai build run",
-        "exit": 0
-      }
-    ],
-    "files_changed": 14,
     "notes": [
       {
-        "id": "note-0007-7c1e",
+        "id": "note-1801-7c1e",
         "seq": 115923,
         "kind": "assign",
         "from": "coordinator"
-      },
-      {
-        "id": "note-0008-7c1e",
-        "seq": 115925,
-        "kind": "said",
-        "from": "owner"
       }
     ],
     "task": {
       "repo": "demo",
-      "issue": 12
+      "issue": 18
     },
     "binding": 1,
-    "start_head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "start_head": "85e8437be903a2dc721360183493268674d80a5d",
     "can_write": true,
-    "end_head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
-    "forge_has": true
+    "account": "claude-a"
   }
 }

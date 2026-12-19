@@ -8,7 +8,9 @@
     "about": {
       "repo": "demo"
     },
-    "to": "architect"
+    "to": "architect",
+    "seat": "seat-r",
+    "role": "reviewer"
   },
   "body": {
     "layer": "role",

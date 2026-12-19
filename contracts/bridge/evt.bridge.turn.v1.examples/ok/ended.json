@@ -1,9 +1,9 @@
 {
   "env": {
-    "id": "evt-0012-7c1e",
+    "id": "evt-0101-7c1e",
     "kind": "evt.bridge.turn",
     "v": 1,
-    "time": "20261218T163400Z",
+    "time": "20261219T085000Z",
     "sender": "bridge.host-a",
     "about": {
       "repo": "demo",
@@ -11,7 +11,8 @@
     }
   },
   "body": {
-    "id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "phase": "ended",
+    "id": "20261219T083000Z-host-a-impl-demo-12-1-1",
     "host": "host-a",
     "seat": {
       "kind": "worker",
@@ -22,17 +23,15 @@
     "role": "implementor",
     "runtime": "claude",
     "family": "claude",
-    "model": "opus",
+    "model": "claude-opus-5-5",
     "target": {
       "kind": "tree",
       "repo": "demo",
-      "issue": 12,
-      "review": false
+      "issue": 12
     },
-    "started_at": "20261218T163300Z",
-    "phase": "ended",
-    "ended_at": "20261218T171000Z",
-    "duration_ms": 2220000,
+    "started_at": "20261219T083000Z",
+    "ended_at": "20261219T085000Z",
+    "duration_ms": 1200000,
     "outcome": "clean",
     "trigger": [
       {
@@ -43,25 +42,14 @@
         "to": "seat-a",
         "repo": "demo",
         "issue": 12,
-        "at": "20261218T163300Z",
-        "preview": "Read the issue body."
-      },
-      {
-        "seq": 115925,
-        "delivery": 1,
-        "kind": "said",
-        "from": "owner",
-        "to": "seat-a",
-        "repo": "demo",
-        "issue": 12,
-        "at": "20261218T163300Z",
-        "preview": "Mind the docs."
+        "at": "20261219T082900Z",
+        "preview": "Read the issue body in full."
       }
     ],
     "actions": [
       {
         "kind": "command",
-        "at": "20261218T163300Z",
+        "at": "20261219T084500Z",
         "argv": "hgl-ai build run",
         "exit": 0
       }
@@ -73,12 +61,6 @@
         "seq": 115923,
         "kind": "assign",
         "from": "coordinator"
-      },
-      {
-        "id": "note-0008-7c1e",
-        "seq": 115925,
-        "kind": "said",
-        "from": "owner"
       }
     ],
     "task": {
@@ -86,8 +68,9 @@
       "issue": 12
     },
     "binding": 1,
-    "start_head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "account": "claude-a",
     "can_write": true,
+    "start_head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
     "end_head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
     "forge_has": true
   }

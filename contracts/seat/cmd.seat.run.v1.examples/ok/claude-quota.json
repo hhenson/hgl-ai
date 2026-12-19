@@ -9,7 +9,7 @@
     "--cwd",
     "src",
     "--model",
-    "opus",
+    "claude-opus-5-5",
     "--resume",
     "s-9a1"
   ],

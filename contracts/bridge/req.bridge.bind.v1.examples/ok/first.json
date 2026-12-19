@@ -1,9 +1,9 @@
 {
   "env": {
-    "id": "req-0108-7c1e",
+    "id": "req-0008-7c1e",
     "kind": "req.bridge.bind",
     "v": 1,
-    "time": "20261219T090000Z",
+    "time": "20261219T082500Z",
     "sender": "coordinator",
     "about": {
       "repo": "demo",

@@ -383,7 +383,7 @@
         ],
         "description": "v2 EventNoteRef, with the note's envelope id added."
       },
-      "description": "Added (card): every note the turn admitted, by envelope id, in the order admitted: each note of a coalesced turn, and for a restart failure each note that doc.bridge.seat's turn lists. Empty only for a turn with no note: a probe, a round end alone (`from_turn` names the turn that owed), and a turn that the `ready` override started (`override` names it). Reader check: a turn without `override` names at least one note, and each named note's doc.bridge.note.<id> has this turn as its end; a turn with `override` and no note is over by its ended or failed alone. The coordinator holds a note over only when a turn's ended or failed names it."
+      "description": "Added (card): every note the turn admitted, by envelope id, in the order admitted: each note of a coalesced turn, and for a restart failure each note that doc.bridge.seat's turn lists. Empty only for a turn with no note: a probe, a round end alone (`from_turn` names the turn that owed), and a turn that the `ready` override started (`override` names it). Reader check: a turn that a note started names at least one note, and each named note's doc.bridge.note.<id> has this turn as its end; a probe, a round end alone and a turn with `override` name none, and each is over by its ended or failed alone. The coordinator holds a note over only when a turn's ended or failed names it."
     },
     "override": {
       "type": "string",

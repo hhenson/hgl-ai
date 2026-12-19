@@ -1,3 +1,4 @@
 # A seat adaptor is a command: no hub identity, and it touches neither the hub nor the
-# forge. roles runs it and reads its lines.
+# forge. roles runs `run` and `where`; the bridge runs `describe`, `usage`, `export`,
+# `accepts`, `import` and `forget`; install runs `login`. Each reads its lines.
 unit = "seat"

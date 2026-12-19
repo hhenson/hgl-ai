@@ -63,7 +63,7 @@
       "required": [
         "kind"
       ],
-      "description": "Added (card): the note's one durable end, a turn or a drop (by an override, or at the clearing of its seat). Written once; the coordinator reads a note as over only by it.",
+      "description": "Added (card): the note's one durable end, a turn or a drop (by an override, or at the clearing of its seat). Written once. A `turn` end says that the note's turn started; the coordinator counts the note as over on that turn's ended or failed (evt.bridge.turn), or on a drop here.",
       "oneOf": [
         {
           "properties": {

@@ -1,0 +1,46 @@
+{
+  "args": [
+    "--request",
+    "make.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "user": {
+      "kind": "build",
+      "build": "20261219-102000-ef56a7"
+    },
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "create": {
+      "kind": "pull-request",
+      "branch": "q12-fix",
+      "verdict_heads": [
+        "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
+      ]
+    },
+    "merge": {
+      "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
+      "base": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432"
+    }
+  },
+  "result": {
+    "key": "host-b=demo=12",
+    "dir": "build/demo-12",
+    "file": {
+      "repo": "demo",
+      "issue": 12,
+      "review": false,
+      "branch": "q12-fix",
+      "base": "origin/main",
+      "main": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432",
+      "start": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432",
+      "created_at": "20261219T102000Z",
+      "sessions": {},
+      "class": "complex"
+    },
+    "reused": false
+  }
+}

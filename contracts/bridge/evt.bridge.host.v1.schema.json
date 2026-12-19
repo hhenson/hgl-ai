@@ -360,5 +360,5 @@
     "work_root_free_gb",
     "trees"
   ],
-  "description": "evt.bridge.host: the host's room, for the watcher's disk check (#2391). From v2 HostRecord (crates/proto/src/records.rs), the heartbeat less its seats. Left out: seats (evt.bridge.seat has each), updated_at (env.time), down_since (the monitor's, not the bridge's). Added: trees, one row per tree as `tree list --local` gives it (key, kind, purpose, repo, user), each with build_bytes (#2431)."
+  "description": "evt.bridge.host: the host's room, for the watcher's disk check (#2391). From v2 HostRecord (crates/proto/src/records.rs), the heartbeat less its seats. Left out: seats (evt.bridge.seat has each), updated_at (env.time), down_since (the monitor's, not the bridge's). Added: trees, one row per tree as `tree list --local` gives it (key, kind, repo, user), each with build_bytes (#2431)."
 }

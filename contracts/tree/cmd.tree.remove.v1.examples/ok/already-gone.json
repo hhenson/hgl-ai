@@ -1,18 +1,11 @@
 {
   "args": [
-    "seat-a",
-    "demo",
-    "12",
+    "host-a=demo=12",
     "--json"
   ],
-  "exit": 0,
+  "exit": 1,
   "result": {
-    "key": "host-a=demo=12",
-    "dir": "work/demo-12",
-    "branch": null,
-    "local_branch": null,
-    "freed_bytes": 0,
-    "salvage": null,
-    "deregistered": true
+    "error": "the place host-a=demo=12 was removed at its end",
+    "code": "gone"
   }
 }

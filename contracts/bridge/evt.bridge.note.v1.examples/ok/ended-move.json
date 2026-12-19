@@ -3,26 +3,26 @@
     "id": "evt-0303-7c1e",
     "kind": "evt.bridge.note",
     "v": 1,
-    "time": "20261219T090000Z",
+    "time": "20261219T124000Z",
     "sender": "bridge.host-a",
     "about": {
       "repo": "demo",
-      "issue": 12
+      "issue": 16
     }
   },
   "body": {
-    "note": "note-0110-7c1e",
+    "note": "note-1650-7c1e",
     "kind": "note.build",
     "sender": "builder",
     "seat": {
       "kind": "worker",
       "role": "impl",
       "repo": "demo",
-      "issue": 12
+      "issue": 16
     },
     "task": {
       "repo": "demo",
-      "issue": 12
+      "issue": 16
     },
     "state": "ended",
     "end": "move",

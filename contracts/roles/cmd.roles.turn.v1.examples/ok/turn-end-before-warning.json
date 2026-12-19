@@ -6,19 +6,19 @@
   ],
   "exit": 0,
   "request": {
-    "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "turn_id": "20261219T120000Z-host-a-impl-demo-23-1-1",
     "seat": {
       "kind": "worker",
       "role": "impl",
       "repo": "demo",
-      "issue": 12
+      "issue": 23
     },
     "role": "implementor",
     "binding": {
       "index": 0,
       "runtime": "claude",
       "family": "claude",
-      "model": "opus",
+      "model": "claude-opus-5-5",
       "number": 1,
       "host": "host-a",
       "account": "claude-a"
@@ -26,7 +26,7 @@
     "target": {
       "kind": "tree",
       "repo": "demo",
-      "issue": 12
+      "issue": 23
     },
     "notes": [
       {
@@ -34,15 +34,15 @@
         "delivery": 2,
         "note": {
           "env": {
-            "id": "note-0007-7c1e",
+            "id": "note-2301-7c1e",
             "kind": "note.assign",
             "v": 1,
-            "time": "20261218T163000Z",
+            "time": "20261219T115900Z",
             "sender": "coordinator",
             "to": "seat-a",
             "about": {
               "repo": "demo",
-              "issue": 12
+              "issue": 23
             }
           },
           "body": {
@@ -58,7 +58,7 @@
     "in": [
       {
         "v": 1,
-        "turn": "20261218T163300Z-host-a-seat-a-4242-7",
+        "turn": "20261219T120000Z-host-a-impl-demo-23-1-1",
         "by": "coordinator",
         "decision": {
           "action": "end"
@@ -76,10 +76,10 @@
         "kind": "controller-ended",
         "reason": "the task was released to another seat"
       },
-      "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
+      "turn_id": "20261219T120000Z-host-a-impl-demo-23-1-1",
       "task": {
         "repo": "demo",
-        "issue": 12
+        "issue": 23
       }
     }
   }

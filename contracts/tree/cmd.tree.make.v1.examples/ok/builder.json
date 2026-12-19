@@ -8,7 +8,7 @@
   "request": {
     "user": {
       "kind": "build",
-      "build": "20261219-090500-ab12cd"
+      "build": "20261219-091500-cd34ef"
     },
     "task": {
       "repo": "demo",
@@ -18,7 +18,7 @@
       "kind": "pull-request",
       "branch": "q12-fix",
       "verdict_heads": [
-        "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+        "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
       ]
     }
   },

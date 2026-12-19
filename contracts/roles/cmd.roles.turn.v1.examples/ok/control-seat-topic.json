@@ -6,7 +6,7 @@
   ],
   "exit": 0,
   "request": {
-    "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "turn_id": "20261219T080000Z-host-a-designer-hgl-ai-2445-1-1",
     "notes_stream": 1734500000000000000,
     "seat": {
       "kind": "control",
@@ -17,7 +17,7 @@
       "index": 0,
       "runtime": "claude",
       "family": "claude",
-      "model": "opus",
+      "model": "claude-opus-5-5",
       "number": 1,
       "host": "host-a",
       "account": "claude-a"
@@ -27,16 +27,16 @@
     },
     "notes": [
       {
-        "seq": 115923,
+        "seq": 115900,
         "delivery": 1,
         "note": {
           "env": {
-            "id": "note-0007-7c1e",
+            "id": "note-0600-7c1e",
             "kind": "note.assign",
             "v": 1,
-            "time": "20261218T163000Z",
+            "time": "20261219T075900Z",
             "sender": "coordinator",
-            "to": "seat-a",
+            "to": "designer",
             "about": {
               "repo": "hgl-ai",
               "issue": 2445
@@ -56,7 +56,7 @@
         "repo": "hgl-ai",
         "issue": 2445
       },
-      "session": "opus-[designer-hgl-ai#2445]"
+      "session": "claude-opus-5-5-[designer-hgl-ai#2445]"
     },
     "topics": [
       {

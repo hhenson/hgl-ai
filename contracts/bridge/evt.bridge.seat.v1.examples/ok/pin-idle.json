@@ -11,7 +11,7 @@
     "seat": {
       "kind": "worker",
       "role": "pin",
-      "repo": "demo",
+      "repo": "app",
       "issue": 13
     },
     "role": "pin-updater",
@@ -21,7 +21,7 @@
       "last_turn_ended_at": "20261218T163300Z"
     },
     "task": {
-      "repo": "demo",
+      "repo": "app",
       "issue": 13
     }
   }

@@ -3,15 +3,15 @@
     "id": "req-0021-7c1e",
     "kind": "req.bridge.run",
     "v": 1,
-    "time": "20261218T163400Z",
+    "time": "20261219T123000Z",
     "sender": "bridge.host-a",
     "seat": "seat-ctl",
     "role": "controller",
-    "until": "20261218T163900Z",
+    "until": "20261219T123500Z",
     "reply": "_INBOX.coordinator.7c1e"
   },
   "body": {
-    "turn": "20261218T163300Z-host-a-seat-a-4242-7",
+    "turn": "20261219T120000Z-host-a-impl-demo-23-1-1",
     "warning": "soft-limit-a",
     "decision": {
       "action": "go-on",

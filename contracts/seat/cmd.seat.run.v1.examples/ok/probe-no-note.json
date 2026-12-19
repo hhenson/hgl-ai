@@ -1,7 +1,7 @@
 {
   "args": [
     "--account",
-    "claude-a",
+    "claude-b",
     "--serves",
     "impl-demo#12",
     "--binding",
@@ -9,9 +9,9 @@
     "--cwd",
     "src",
     "--model",
-    "gpt-5",
-    "--effort",
-    "high"
+    "claude-opus-5-5",
+    "--resume",
+    "s-9a1"
   ],
   "binding": {
     "seat": {
@@ -20,7 +20,7 @@
       "repo": "demo",
       "issue": 12
     },
-    "number": 1
+    "number": 2
   },
   "env": {
     "HGL_AI_SEAT": "seat-a",
@@ -31,7 +31,7 @@
   "lines": [
     {
       "line": "started",
-      "session_id": "00000000-0000-4000-8000-000000000002"
+      "session_id": "s-9a1"
     },
     {
       "line": "usage",
@@ -41,7 +41,7 @@
   ],
   "result": {
     "line": "result",
-    "session_id": "00000000-0000-4000-8000-000000000002",
+    "session_id": "s-9a1",
     "result_ok": true,
     "quota": false,
     "rate_limit": false,

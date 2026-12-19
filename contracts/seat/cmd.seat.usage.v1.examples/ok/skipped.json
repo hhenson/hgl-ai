@@ -1,12 +1,12 @@
 {
   "args": [
     "--account",
-    "claude-a",
+    "codex-a",
     "--json"
   ],
   "exit": 1,
   "result": {
-    "error": "codex: not logged in",
-    "code": "skipped"
+    "error": "codex: not installed",
+    "code": "not-installed"
   }
 }

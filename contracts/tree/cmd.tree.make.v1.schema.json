@@ -205,9 +205,29 @@
           "type": "string",
           "pattern": "^[0-9a-f]{40}$",
           "description": "Added (card), for a reviewer's turn: the head that the turn names. The tree is given only clean and at this head: on a host where the task is not worked tree puts it there; on the host where it is worked a tree that stands elsewhere is refused (`not-at-head`), and the turn fails with that reason."
+        },
+        "merge": {
+          "type": "object",
+          "properties": {
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The task's head."
+            },
+            "base": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The commit of `main` that the gate names, a full hash; never the moving branch."
+            }
+          },
+          "required": [
+            "head",
+            "base"
+          ],
+          "description": "Added (#2445), for a gate's build on a host where the task is not worked: the merge of these two commits, which tree makes in the task's tree (workflow 4; the builder card), as cmd.tree.copy has it."
         }
       },
-      "description": "What to make or take: v2 Trees::create(seat, task, what); `kind`, `repo`, `user` and `at` are added. A task's tree names its task, its user and what to create; a main tree names its repository and its build.",
+      "description": "What to make or take: v2 Trees::create(seat, task, what); `kind`, `repo`, `user`, `at` and `merge` are added. A task's tree names its task, its user and what to create; a main tree names its repository and its build.",
       "oneOf": [
         {
           "properties": {

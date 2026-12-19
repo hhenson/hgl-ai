@@ -1,37 +1,37 @@
 {
   "env": {
-    "id": "evt-0506-7c1e",
+    "id": "evt-2104-7c1e",
     "kind": "evt.bridge.turn",
     "v": 1,
-    "time": "20261218T163400Z",
+    "time": "20261219T120000Z",
     "sender": "bridge.host-a",
     "about": {
       "repo": "demo",
-      "issue": 12
+      "issue": 21
     },
     "seat": "seat-a",
     "role": "implementor"
   },
   "body": {
-    "id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "id": "20261219T120000Z-host-a-impl-demo-21-1-1",
     "host": "host-a",
     "seat": {
       "kind": "worker",
       "role": "impl",
       "repo": "demo",
-      "issue": 12
+      "issue": 21
     },
     "role": "implementor",
     "runtime": "claude",
     "family": "claude",
-    "model": "opus",
+    "model": "claude-opus-5-5",
     "target": {
       "kind": "tree",
       "repo": "demo",
-      "issue": 12,
+      "issue": 21,
       "review": false
     },
-    "started_at": "20261218T163300Z",
+    "started_at": "20261219T120000Z",
     "phase": "started",
     "note": {
       "seq": 115923,
@@ -40,7 +40,7 @@
     },
     "notes": [
       {
-        "id": "note-0007-7c1e",
+        "id": "note-2103-7c1e",
         "seq": 115923,
         "kind": "assign",
         "from": "coordinator"
@@ -48,15 +48,16 @@
     ],
     "task": {
       "repo": "demo",
-      "issue": 12
+      "issue": 21
     },
     "binding": 1,
-    "start_head": "5d4c3b2a19087f6e5d4c3b2a19087f6e5d4c3b2a",
+    "start_head": "c34185852cc04766a30e52305d53a19a0049484e",
     "can_write": true,
-    "carried": "5d4c3b2a19087f6e5d4c3b2a19087f6e5d4c3b2a",
+    "carried": "c34185852cc04766a30e52305d53a19a0049484e",
     "wrote": [
       "claude",
       "gpt"
-    ]
+    ],
+    "account": "claude-a"
   }
 }

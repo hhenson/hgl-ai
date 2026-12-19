@@ -6,7 +6,7 @@
   ],
   "exit": 0,
   "request": {
-    "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "turn_id": "20261219T094000Z-host-a-impl-demo-12-1-4",
     "notes_stream": 1734500000000000000,
     "seat": {
       "kind": "worker",
@@ -20,7 +20,7 @@
       "host": "host-a",
       "runtime": "claude",
       "family": "claude",
-      "model": "opus",
+      "model": "claude-opus-5-5",
       "account": "claude-a"
     },
     "target": {
@@ -36,18 +36,24 @@
       "revision": 4,
       "record": {
         "model": {
-          "turn": "20261218T163300Z-host-a-seat-a-4242-7",
-          "done": "Drain answers once.",
+          "turn": "20261219T083000Z-host-a-impl-demo-12-1-1",
+          "done": "Drain answers once; test added.",
           "next": "Ready build.",
           "open": "",
-          "found": "",
-          "layer": []
+          "found": "The ack path had no retry.",
+          "layer": [
+            {
+              "layer": "project",
+              "line": "Drain: ack after publish, key by id.",
+              "rests_on": "demo#12"
+            }
+          ]
         },
         "role": {
-          "turn": "20261218T163300Z-host-a-seat-a-4242-7",
-          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+          "turn": "20261219T083000Z-host-a-impl-demo-12-1-1",
+          "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
           "commits": [
-            "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+            "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
           ],
           "asked": [
             "req-0104-7c1e"
@@ -61,10 +67,10 @@
     "messages": [],
     "handoff": {
       "role": {
-        "turn": "20261218T163300Z-host-a-seat-a-4242-7",
-        "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+        "turn": "20261219T094000Z-host-a-impl-demo-12-1-4",
+        "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
         "commits": [
-          "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+          "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
         ],
         "asked": [
           "req-0104-7c1e"
@@ -73,11 +79,11 @@
     },
     "owed_end": {
       "turn": "evt-0111-7c1e",
-      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+      "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
       "branch": "task",
       "pushed": true,
       "commits": [
-        "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+        "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
       ]
     }
   }

@@ -12,7 +12,7 @@
     "wait": {
       "seat": {
         "kind": "worker",
-        "role": "impl",
+        "role": "debug",
         "repo": "demo",
         "issue": 12
       },

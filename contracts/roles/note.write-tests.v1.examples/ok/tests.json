@@ -8,7 +8,7 @@
     "about": {
       "repo": "demo",
       "issue": 12,
-      "ask": "evt-0023-7c1e",
+      "ask": "evt-0035-7c1e",
       "step": "dec-312"
     },
     "to": "seat-tw"
@@ -17,7 +17,12 @@
     "text": "Tests for build 20261218-164657-83181b.\n",
     "build": "20261218-164657-83181b",
     "times": 5,
-    "asker": "seat-a",
-    "ask": "evt-0023-7c1e"
+    "asker": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "ask": "evt-0035-7c1e"
   }
 }

@@ -7,13 +7,14 @@
     "sender": "coordinator",
     "about": {
       "repo": "demo",
-      "issue": 40,
-      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+      "issue": 12,
+      "pr": 40,
+      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
     },
     "to": "seat-r"
   },
   "body": {
-    "text": "[coord] Review demo#40 at 4f1c0b9a.\n",
+    "text": "[coord] Review demo#40 at 0e9d8c7b.\n",
     "review": {
       "round": 1
     }

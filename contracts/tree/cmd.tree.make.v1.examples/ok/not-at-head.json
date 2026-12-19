@@ -14,13 +14,13 @@
         "repo": "demo",
         "issue": 12
       },
-      "turn": "20261219T091000Z-host-b-review-demo-12-1-1"
+      "turn": "20261219T103000Z-host-a-review-demo-12-1-2"
     },
     "task": {
       "repo": "demo",
       "issue": 12
     },
-    "at": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+    "at": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
   },
   "result": {
     "error": "the task's tree stands at 0e9d8c7b, not at the head the turn names",

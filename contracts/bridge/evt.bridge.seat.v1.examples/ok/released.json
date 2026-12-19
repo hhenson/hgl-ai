@@ -1,9 +1,9 @@
 {
   "env": {
-    "id": "evt-0404-7c1e",
+    "id": "evt-2041-7c1e",
     "kind": "evt.bridge.seat",
     "v": 1,
-    "time": "20261218T163400Z",
+    "time": "20261219T120000Z",
     "sender": "bridge.host-a"
   },
   "body": {
@@ -12,22 +12,22 @@
       "kind": "worker",
       "role": "impl",
       "repo": "demo",
-      "issue": 12
+      "issue": 20
     },
     "role": "implementor",
-    "runtime": "codex",
-    "family": "gpt",
-    "model": "test-model",
+    "runtime": "claude",
+    "family": "claude",
+    "model": "claude-opus-5-5",
     "state": "released",
     "activity": {
-      "observed_since": "20261218T120000Z",
-      "last_turn_ended_at": "20261218T163300Z"
+      "observed_since": "20261219T115500Z",
+      "last_turn_ended_at": "20261219T083000Z"
     },
     "task": {
       "repo": "demo",
-      "issue": 12
+      "issue": 20
     },
-    "account": "claude-b",
+    "account": "claude-a",
     "binding": {
       "number": 1,
       "host": "host-a"

@@ -4,7 +4,7 @@
     "draft": {
       "kind": "report",
       "to": "seat-a",
-      "body": "Cause: the clear is read after the answer.\n"
+      "body": "Cause: the clear is read after the answer. Change on the branch.\n"
     }
   },
   "reply": {
@@ -13,28 +13,31 @@
       "duplicate": false,
       "note": {
         "env": {
-          "id": "note-0020-7c1e",
+          "id": "note-0034-7c1e",
           "kind": "note.report",
           "v": 1,
-          "time": "20261218T170000Z",
+          "time": "20261218T172000Z",
           "sender": "bridge.host-b",
           "about": {
             "repo": "demo",
             "issue": 12,
-            "ask": "evt-0021-7c1e"
+            "ask": "evt-0034-7c1e"
           },
           "to": "seat-a",
-          "seat": "seat-b",
+          "seat": "seat-d",
           "role": "debugger"
         },
         "body": {
           "of": "debug",
-          "ask": "evt-0021-7c1e",
-          "text": "Cause: the clear is read after the answer.\n"
+          "ask": "evt-0034-7c1e",
+          "run": "20261218-170500-9c2e41",
+          "text": "Cause: the clear is read after the answer. Change on the branch.\n",
+          "branch": "probe/q12-drain",
+          "head": "2c8908646124f5464f66c838e992815b4cc4bc23"
         }
       },
       "family": "claude",
-      "model": "opus",
+      "model": "claude-opus-5-5",
       "runtime": "claude"
     }
   }

@@ -36,7 +36,7 @@
     "item",
     "reason"
   ],
-  "description": "override.bridge: the ways of req.bridge.override and what each names, in override.v1's shape: `way`, `item`, `reason`, `thread`, `value`. From v2 ResendArgs (crates/hgl-ai/src/cmd/note/resend.rs) for a note, and the tree RemoveArgs and SetBranchArgs (crates/hgl-ai/src/cmd/tree.rs). A note's way names it by `item.id` and `item.at`; a tree's by `item.id`, its key, and `item.host`; `ready` by the task, the pull request and the head; `turns` by the task. Left out: a way's `options` (a move's seat and a branch are `value`).",
+  "description": "override.bridge: the ways of req.bridge.override and what each names, in override.v1's shape: `way`, `item`, `reason`, `thread`, `value`. From v2 ResendArgs (crates/hgl-ai/src/cmd/note/resend.rs) for a note, and the tree RemoveArgs and SetBranchArgs (crates/hgl-ai/src/cmd/tree.rs). A note's way names it by `item.id` and `item.at`; a tree's by `item.id`, its key, and `item.host`; `ready` by the task, the pull request and the head; `turns` by the task. `skip` and `unskip` are the kit's (common override.v1), not ways of this unit. Left out: a way's `options` (a move's seat and a branch are `value`).",
   "oneOf": [
     {
       "properties": {

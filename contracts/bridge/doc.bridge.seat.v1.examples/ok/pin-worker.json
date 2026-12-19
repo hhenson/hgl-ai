@@ -2,10 +2,10 @@
   "seat": {
     "kind": "worker",
     "role": "pin",
-    "repo": "demo",
+    "repo": "app",
     "issue": 13
   },
-  "repo": "demo",
+  "repo": "app",
   "issue": 13,
   "bindings": [
     {
@@ -20,12 +20,12 @@
       "id": "evt-0202-7c1e",
       "body": {
         "phase": "ended",
-        "id": "20261219T091000Z-host-a-pin-demo-13-1-1",
+        "id": "20261219T091000Z-host-a-pin-app-13-1-1",
         "host": "host-a",
         "seat": {
           "kind": "worker",
           "role": "pin",
-          "repo": "demo",
+          "repo": "app",
           "issue": 13
         },
         "role": "pin-updater",
@@ -36,21 +36,27 @@
         "outcome": "clean",
         "notes": [
           {
-            "id": "note-0200-7c1e"
+            "id": "note-0200-7c1e",
+            "seq": 116200,
+            "kind": "pin",
+            "from": "coordinator"
           }
         ],
         "task": {
-          "repo": "demo",
+          "repo": "app",
           "issue": 13
         },
         "binding": 1,
         "can_write": true,
-        "start_head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-        "end_head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+        "start_head": "3cdeaeec0c8f2b3f704c83737d79b3dda294ce12",
+        "end_head": "05f6811c308e8fe47a2ce6224bda092361a8dba4",
         "forge_has": true
       },
       "model_ran": false,
       "published": true
     }
+  ],
+  "voided": [
+    2
   ]
 }

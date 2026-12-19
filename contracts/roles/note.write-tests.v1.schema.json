@@ -19,9 +19,8 @@
       "description": "Added (workflow 9): how many times each test is run, as the ask's `times`; 1 where absent."
     },
     "asker": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-      "description": "The seat that asked."
+      "$ref": "../bridge/seat-parts.v1.schema.json",
+      "description": "The worker that asked, by its parts (rule 8); the report goes to it."
     },
     "ask": {
       "type": "string",

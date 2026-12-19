@@ -1,9 +1,9 @@
 {
   "env": {
-    "id": "evt-0402-7c1e",
+    "id": "evt-1418-7c1e",
     "kind": "evt.bridge.seat",
     "v": 1,
-    "time": "20261218T163400Z",
+    "time": "20261219T120000Z",
     "sender": "bridge.host-a"
   },
   "body": {
@@ -12,7 +12,7 @@
       "kind": "worker",
       "role": "impl",
       "repo": "demo",
-      "issue": 12
+      "issue": 14
     },
     "role": "implementor",
     "runtime": "codex",
@@ -20,16 +20,15 @@
     "model": "gpt-5",
     "state": "bound",
     "activity": {
-      "observed_since": "20261218T120000Z",
-      "last_turn_ended_at": "20261218T163300Z"
+      "observed_since": "20261219T115500Z"
     },
     "task": {
       "repo": "demo",
-      "issue": 12
+      "issue": 14
     },
     "account": "codex-a",
     "binding": {
-      "number": 3,
+      "number": 2,
       "account": "codex-a",
       "model": "gpt-5",
       "level": "task-only",

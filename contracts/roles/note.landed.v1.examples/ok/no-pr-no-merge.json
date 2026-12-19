@@ -7,12 +7,12 @@
     "sender": "coordinator",
     "about": {
       "repo": "demo",
-      "issue": 12,
-      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+      "issue": 26,
+      "head": "c96eccd171be8ab590fb91c71d17758869876a81"
     },
     "to": "seat-a"
   },
   "body": {
-    "text": "[claude] Landed on demo main: #40 at cccccccc (drain answer). Closes #12. Heads are in state/main.\n"
+    "text": "[claude] Landed on demo main: demo#26 at c96eccd1. Closes #26. Heads are in state/main.\n"
   }
 }

@@ -1,13 +1,13 @@
 {
   "env": {
-    "id": "evt-0401-7c1e",
+    "id": "evt-0118-7c1e",
     "kind": "evt.bridge.seat",
     "v": 1,
-    "time": "20261218T163400Z",
-    "sender": "bridge.host-a"
+    "time": "20261219T100400Z",
+    "sender": "bridge.host-b"
   },
   "body": {
-    "host": "host-a",
+    "host": "host-b",
     "seat": {
       "kind": "worker",
       "role": "impl",
@@ -20,8 +20,7 @@
     "model": "claude-opus-5-5",
     "state": "bound",
     "activity": {
-      "observed_since": "20261218T120000Z",
-      "last_turn_ended_at": "20261218T163300Z"
+      "observed_since": "20261219T100000Z"
     },
     "task": {
       "repo": "demo",
@@ -33,7 +32,7 @@
       "account": "claude-b",
       "model": "claude-opus-5-5",
       "level": "full",
-      "host": "host-a"
+      "host": "host-b"
     }
   }
 }

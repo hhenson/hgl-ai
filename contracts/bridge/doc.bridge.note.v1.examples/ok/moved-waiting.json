@@ -2,32 +2,28 @@
   "note": "note-0011-7c1e",
   "seq": 115930,
   "seat": {
-    "kind": "worker",
-    "role": "impl",
-    "repo": "demo",
-    "issue": 12
+    "kind": "control",
+    "name": "controller"
   },
   "moves": [
     {
       "from": {
         "kind": "worker",
-        "role": "impl",
+        "role": "debug",
         "repo": "demo",
         "issue": 12
       },
       "to": {
-        "kind": "worker",
-        "role": "impl",
-        "repo": "demo",
-        "issue": 12
+        "kind": "control",
+        "name": "controller"
       },
-      "request": "req-0090-7c1e",
-      "at": "20261218T164000Z"
+      "request": "req-0032-7c1e",
+      "at": "20261219T092000Z"
     }
   ],
   "overrides": [
     {
-      "request": "req-0090-7c1e",
+      "request": "req-0032-7c1e",
       "way": "move",
       "outcome": "done"
     }

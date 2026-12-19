@@ -6,21 +6,21 @@
     "time": "20261219T090000Z",
     "sender": "coordinator",
     "about": {
-      "repo": "demo",
+      "repo": "app",
       "issue": 13,
-      "step": "dec-0201-7c1e"
+      "step": "dec-0203-7c1e"
     }
   },
   "body": {
     "worker": {
       "kind": "worker",
       "role": "pin",
-      "repo": "demo",
+      "repo": "app",
       "issue": 13
     },
     "number": 2,
     "host": "host-a",
-    "step": "dec-0201-7c1e",
+    "step": "dec-0203-7c1e",
     "void": true
   }
 }

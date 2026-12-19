@@ -6,7 +6,7 @@
   ],
   "exit": 0,
   "request": {
-    "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "turn_id": "20261219T100500Z-host-b-impl-demo-12-1-1",
     "notes_stream": 1734500000000000000,
     "seat": {
       "kind": "worker",
@@ -19,11 +19,11 @@
       "index": 0,
       "runtime": "claude",
       "family": "claude",
-      "model": "opus",
+      "model": "claude-opus-5-5",
       "number": 2,
-      "host": "host-a",
+      "host": "host-b",
       "account": "claude-b",
-      "session": "opus-[impl-demo#12]",
+      "session": "claude-opus-5-5-[impl-demo#12]",
       "level": "full"
     },
     "target": {
@@ -32,24 +32,30 @@
       "issue": 12
     },
     "probe": {
-      "expect": "note-0007-7c1e"
+      "expect": "note-0110-7c1e"
     },
     "handoff": {
-      "revision": 4,
+      "revision": 5,
       "record": {
         "model": {
-          "turn": "20261218T163300Z-host-a-seat-a-4242-7",
-          "done": "Drain answers once.",
+          "turn": "20261219T083000Z-host-a-impl-demo-12-1-1",
+          "done": "Drain answers once; test added.",
           "next": "Ready build.",
           "open": "",
-          "found": "",
-          "layer": []
+          "found": "The ack path had no retry.",
+          "layer": [
+            {
+              "layer": "project",
+              "line": "Drain: ack after publish, key by id.",
+              "rests_on": "demo#12"
+            }
+          ]
         },
         "role": {
-          "turn": "20261218T163300Z-host-a-seat-a-4242-7",
-          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+          "turn": "20261219T094000Z-host-a-impl-demo-12-1-4",
+          "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
           "commits": [
-            "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+            "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
           ],
           "asked": [
             "req-0104-7c1e"

@@ -14,8 +14,8 @@
       "properties": {
         "HGL_AI_SEAT": {
           "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9_#.-]{0,159}$",
-          "description": "The seat whose turn it is: v2's seat name, or a worker's written name (`impl-hgl-ai#2734`), for the vendor's program and a person only; no reader takes a seat from it (point 8)."
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_#.-]{0,159}$",
+          "description": "The seat whose turn it is: v2's seat name, or a worker's written name (`impl-hgl-ai#2734`), for the vendor's program and a person only; no reader takes a seat from it (point 8). Upper case where the repository has it (`impl-Demo#12`)."
         },
         "HGL_AI_ROLE": {
           "type": "string",
@@ -283,7 +283,7 @@
     "lines",
     "result"
   ],
-  "description": "cmd.seat.run: `<adaptor> run --account NAME --serves NAME --binding FILE --cwd DIR --model MODEL [--effort E] [--resume SESSION] [--writable DIR]... [--capture] < PROMPT`, in the environment `env`: one vendor run (v2 TurnInput, crates/seats/src/adapter.rs). Lines out: started, usage, limit, and last, once, the result with its session. A spent allowance (quota), a refusal (result_ok false) and a crash (ended exited non-zero) are told apart. Exit 0 exactly where v2's success holds (result_ok true and ended exited 0), else 1; the schema ties the exit to the result. Every run writes its result, also one that cannot start. Added (#2445): `--account`, the login it runs under, whose directory the adaptor places by the account's name (no contract holds a path); `--serves`, the written name of the worker or topic that the session serves, for its name only, `<model>-[impl-hgl-ai#2734]`, no account in it, and read by no reader as a seat; `--binding FILE`, the binding whose own directory keeps this copy of the session, by the seat's parts and the number, as `where` and `forget` name it (`binding`), so the three agree on one directory; `--serves` is the session's name only. The account and the model come with each run, so one adaptor on a host serves every seat of its vendor. Where the runtime can fork a session that already holds the base layers, a new topic may start from such a fork. Level: the model's (the session that it continues or begins, and returns).",
+  "description": "cmd.seat.run: `<adaptor> run --account NAME --serves NAME --binding FILE --cwd DIR --model MODEL [--effort E] [--resume SESSION] [--writable DIR]... [--capture] < PROMPT`, in the environment `env`: one vendor run (v2 TurnInput, crates/seats/src/adapter.rs). Lines out: started, usage, limit, and last, once, the result with its session. A spent allowance (quota), a refusal (`refused`) and a crash (ended exited non-zero) are told apart. Exit 0 exactly where v2's success holds (result_ok true and ended exited 0), else 1; the schema ties the exit to the result. Every run writes its result, also one that cannot start. Added (#2445): `--account`, the login it runs under, whose directory the adaptor places by the account's name (no contract holds a path); `--serves`, the written name of the worker or topic that the session serves, for its name only, `<model>-[impl-hgl-ai#2734]`, no account in it, and read by no reader as a seat; `--binding FILE`, the binding whose own directory keeps this copy of the session, by the seat's parts and the number, as `where` and `forget` name it (`binding`), so the three agree on one directory; `--serves` is the session's name only. The account and the model come with each run, so one adaptor on a host serves every seat of its vendor. Where the runtime can fork a session that already holds the base layers, a new topic may start from such a fork. Level: the model's (the session that it continues or begins, and returns).",
   "oneOf": [
     {
       "properties": {

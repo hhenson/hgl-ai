@@ -1,20 +1,20 @@
 {
   "args": [
     "--account",
-    "claude-a",
+    "codex-a",
     "--serves",
-    "impl-demo#12",
+    "review-demo#12",
     "--binding",
     "binding.json",
     "--cwd",
     "src",
     "--model",
-    "opus"
+    "gpt-5"
   ],
   "binding": {
     "seat": {
       "kind": "worker",
-      "role": "impl",
+      "role": "review",
       "repo": "demo",
       "issue": 12
     },
@@ -23,7 +23,7 @@
   "env": {
     "HGL_AI_SEAT": "seat-r",
     "HGL_AI_ROLE": "reviewer",
-    "HGL_AI_TASK_DIR": "work/demo-40.review",
+    "HGL_AI_TASK_DIR": "work/demo-12",
     "HGL_AI_NOTE_KIND": "note.review"
   },
   "exit": 1,

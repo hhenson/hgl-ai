@@ -26,4 +26,4 @@ note = "A bridge sends it for its controller role only."
 [[request]]
 name = "req.bridge.bind"
 senders = ["coordinator"]
-note = "The coordinator binds a worker, after its decision is published (#2445)."
+note = "The coordinator binds a worker, then publishes its decision on the answer (#2445)."

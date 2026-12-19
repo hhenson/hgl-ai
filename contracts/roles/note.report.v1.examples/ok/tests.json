@@ -20,6 +20,6 @@
     "build": "20261218-164657-83181b",
     "text": "Three tests of the drain answer; one fails one time in five (run 20261218-171000-1a2b3c).\n",
     "branch": "probe/q12-drain-tests",
-    "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+    "head": "c24c9e7d6fadf2473599f00a9adc37b132fc6253"
   }
 }

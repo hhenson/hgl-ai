@@ -1,14 +1,14 @@
 {
   "env": {
-    "id": "req-0205-7c1e",
+    "id": "req-2102-7c1e",
     "kind": "req.bridge.bind",
     "v": 1,
     "time": "20261219T090000Z",
     "sender": "coordinator",
     "about": {
       "repo": "demo",
-      "issue": 12,
-      "step": "dec-0007-7c1e"
+      "issue": 21,
+      "step": "dec-2101-7c1e"
     }
   },
   "body": {
@@ -16,14 +16,14 @@
       "kind": "worker",
       "role": "impl",
       "repo": "demo",
-      "issue": 12
+      "issue": 21
     },
     "number": 1,
     "account": "claude-a",
     "model": "claude-opus-5-5",
     "host": "host-a",
-    "step": "dec-0007-7c1e",
-    "carried": "5d4c3b2a19087f6e5d4c3b2a19087f6e5d4c3b2a",
+    "step": "dec-2101-7c1e",
+    "carried": "c34185852cc04766a30e52305d53a19a0049484e",
     "wrote": [
       "claude",
       "gpt"

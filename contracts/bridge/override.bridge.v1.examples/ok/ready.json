@@ -1,26 +1,26 @@
 {
   "env": {
-    "id": "req-0033-7c1e",
+    "id": "req-2495-7c1e",
     "kind": "req.bridge.override",
     "v": 1,
-    "time": "20261218T163400Z",
+    "time": "20261219T125500Z",
     "sender": "operator",
     "about": {
       "repo": "demo",
-      "issue": 12,
-      "pr": 31,
-      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+      "issue": 24,
+      "pr": 44,
+      "head": "fa523356b2ef823f75069e9e779c685c9378be58"
     },
-    "until": "20261218T163900Z",
+    "until": "20261219T130000Z",
     "reply": "_INBOX.operator.7c1e"
   },
   "body": {
     "way": "ready",
     "item": {
       "repo": "demo",
-      "issue": 12,
-      "pr": 31,
-      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+      "issue": 24,
+      "pr": 44,
+      "head": "fa523356b2ef823f75069e9e779c685c9378be58"
     },
     "reason": "the release test is at fault",
     "thread": "q-0124abcd"

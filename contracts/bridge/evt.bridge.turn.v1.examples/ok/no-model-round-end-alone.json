@@ -1,9 +1,9 @@
 {
   "env": {
-    "id": "evt-0504-7c1e",
+    "id": "evt-0113-7c1e",
     "kind": "evt.bridge.turn",
     "v": 1,
-    "time": "20261218T163400Z",
+    "time": "20261219T094030Z",
     "sender": "bridge.host-a",
     "about": {
       "repo": "demo",
@@ -11,7 +11,8 @@
     }
   },
   "body": {
-    "id": "20261218T172000Z-host-a-seat-a-4242-8",
+    "phase": "ended",
+    "id": "20261219T094000Z-host-a-impl-demo-12-1-4",
     "host": "host-a",
     "seat": {
       "kind": "worker",
@@ -24,46 +25,12 @@
     "target": {
       "kind": "tree",
       "repo": "demo",
-      "issue": 12,
-      "review": false
+      "issue": 12
     },
-    "started_at": "20261218T172000Z",
-    "phase": "ended",
-    "ended_at": "20261218T172030Z",
+    "started_at": "20261219T094000Z",
+    "ended_at": "20261219T094030Z",
     "duration_ms": 30000,
     "outcome": "clean",
-    "trigger": [
-      {
-        "seq": 115923,
-        "delivery": 1,
-        "kind": "assign",
-        "from": "coordinator",
-        "to": "seat-a",
-        "repo": "demo",
-        "issue": 12,
-        "at": "20261218T163300Z",
-        "preview": "Read the issue body."
-      },
-      {
-        "seq": 115925,
-        "delivery": 1,
-        "kind": "said",
-        "from": "owner",
-        "to": "seat-a",
-        "repo": "demo",
-        "issue": 12,
-        "at": "20261218T163300Z",
-        "preview": "Mind the docs."
-      }
-    ],
-    "actions": [
-      {
-        "kind": "command",
-        "at": "20261218T163300Z",
-        "argv": "hgl-ai build run",
-        "exit": 0
-      }
-    ],
     "files_changed": 0,
     "notes": [],
     "task": {
@@ -71,8 +38,8 @@
       "issue": 12
     },
     "binding": 1,
-    "start_head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+    "start_head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
     "can_write": false,
-    "from_turn": "evt-0501-7c1e"
+    "from_turn": "evt-0111-7c1e"
   }
 }

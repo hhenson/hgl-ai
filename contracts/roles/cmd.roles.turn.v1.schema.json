@@ -67,7 +67,7 @@
             "number": {
               "type": "integer",
               "minimum": 1,
-              "description": "Added (#2445): the binding's number (doc.bridge.seat), the one in force."
+              "description": "Added (#2445): the binding's number (doc.bridge.seat), the one in force. A worker's and a topic's binding has one; a control seat's turn that has no topic (a `distil` note's) has none."
             },
             "account": {
               "type": "string",
@@ -94,10 +94,9 @@
             }
           },
           "required": [
-            "number",
             "host"
           ],
-          "description": "v2 Resolved (crates/config/src/lib.rs) of the binding, with the worker's binding (#2445): its number, account, session and level, or for the pin updater's worker the host alone. Roles runs this binding and chooses none. v2's `index` (Job.binding_idx) and `profile` are kept for v2; a v3 binding is one account, chosen by the coordinator.",
+          "description": "v2 Resolved (crates/config/src/lib.rs) of the binding, with the worker's binding (#2445): its number (none for a control seat's turn that has no topic), account, session and level, or for the pin updater's worker the host alone. Roles runs this binding and chooses none. v2's `index` (Job.binding_idx) and `profile` are kept for v2; a v3 binding is one account, chosen by the coordinator.",
           "oneOf": [
             {
               "required": [
@@ -568,10 +567,20 @@
         "history": {
           "type": "array",
           "items": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            "type": "object",
+            "properties": {
+              "env": {
+                "type": "object"
+              },
+              "body": {}
+            },
+            "required": [
+              "env",
+              "body"
+            ],
+            "description": "The note itself, as notes[].note has it."
           },
-          "description": "Added (#2445), for a new session: the ids of the notes of the worker's earlier turns that the hub still holds, added where it holds them; none is needed, since what a note asked for is on the thread or in the handoff record."
+          "description": "Added (#2445), for a new session: the notes of the worker's earlier turns that the hub still holds, each whole ({env, body}), added where it holds them; the role never reads the hub, so the bridge gives them. None is needed, since what a note asked for is on the thread or in the handoff record."
         },
         "probe": {
           "type": "object",

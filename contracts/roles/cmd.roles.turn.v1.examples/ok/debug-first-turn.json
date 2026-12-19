@@ -6,7 +6,7 @@
   ],
   "exit": 0,
   "request": {
-    "turn_id": "20261218T170000Z-host-a-seat-d-5151-1",
+    "turn_id": "20261218T171000Z-host-b-debug-demo-12-1-1",
     "seat": {
       "kind": "worker",
       "role": "debug",
@@ -18,16 +18,16 @@
       "index": 0,
       "runtime": "claude",
       "family": "claude",
-      "model": "opus",
+      "model": "claude-opus-5-5",
       "number": 1,
-      "host": "host-a",
-      "account": "claude-a"
+      "host": "host-b",
+      "account": "claude-b"
     },
     "target": {
       "kind": "tree",
       "repo": "demo",
       "issue": 12,
-      "tree": "host-a=demo=12=debug"
+      "tree": "host-b=demo=12=debug"
     },
     "notes": [
       {
@@ -43,7 +43,7 @@
             "about": {
               "repo": "demo",
               "issue": 12,
-              "ask": "evt-0021-7c1e",
+              "ask": "evt-0034-7c1e",
               "step": "dec-311"
             },
             "to": "seat-d"
@@ -51,8 +51,13 @@
           "body": {
             "text": "Debug run 20261218-170500-9c2e41 for seat-a.\n",
             "run": "20261218-170500-9c2e41",
-            "asker": "seat-a",
-            "ask": "evt-0021-7c1e"
+            "asker": {
+              "kind": "worker",
+              "role": "impl",
+              "repo": "demo",
+              "issue": 12
+            },
+            "ask": "evt-0034-7c1e"
           }
         }
       }
