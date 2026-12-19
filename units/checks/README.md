@@ -5,7 +5,8 @@ on the kit's command part: `hgl-ai checks change|contracts|units|literals`. It b
 unit and runs in seconds. Its contracts are `contracts/checks/cmd.checks.*.v1`: a run
 reads a checkout (`--root DIR`, `--base REV`) or the trees that a request gives, and
 prints findings, each of which names the rule and the file; exit 0 passes, 3 is a
-finding, 1 a run that could not judge.
+finding, 1 a run that could not judge. A finding may be advisory (`unprovided`,
+`lock-lag`): it is reported and does not fail the run, since units land one at a time.
 
 | Command | Rules |
 | --- | --- |
