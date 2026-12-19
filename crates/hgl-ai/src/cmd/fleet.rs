@@ -289,7 +289,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 &settings,
                 chrono::Utc::now(),
             )
-            .await?;
+            .await
+            .map_err(super::gh::lift)?;
             if ctx.json {
                 println!("{}", serde_json::to_string(&report)?);
             } else {

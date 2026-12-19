@@ -652,12 +652,15 @@ hgl-ai fleet idle                  idle implementor seats against free repositor
 
 `hgl-ai fleet health` reads bridge, builder and retained build records from the hub.
 It exits 0 when healthy. With `--json` it returns an array of structured findings.
-`hgl-ai fleet idle` is read-only and always exits 0 (`--json` for the structured form).
-It lists implementor seats with no live turn, dispatch hold or held task, each
-`[fleet.open_prs]` repository's open count against its cap, and the seat/repository
-pairs dispatchable now (none under `drain` or paused feature intake). A tree holds a task only while its issue is open and not
-labelled blocked; trees on a retired `hub.` host never hold one. The alerts stay with
-the idle-seat and idle-intake watchers.
+`hgl-ai fleet idle` is read-only (`--json` for the structured form). It exits 0 on a
+successful read, whether or not a pair is dispatchable; 1 when `[fleet.open_prs]` is
+unconfigured; 10 when the hub is unreachable. It lists implementor seats with no live
+turn, dispatch hold or full set of held tasks, each `[fleet.open_prs]` repository's open
+count against its cap, and the seat/repository pairs dispatchable now (none under
+`drain`; pairs that paused feature intake alone holds back are `withheld` in the JSON).
+A seat holds what `pick-worker` counts: trees and assignments as dispatch observes them.
+A seat holding only blocked tasks is `parked`, a candidate with `--second-task` and
+never a pair. The alerts stay with the idle-seat and idle-intake watchers.
 
 Set the expected inventory in the configuration used to run the command so a
 bridge that stops reporting still counts. Document planned builder drains while

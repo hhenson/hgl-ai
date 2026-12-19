@@ -74,64 +74,159 @@ fn why<'a>(report: &'a Report, name: &str) -> &'a str {
         .why
 }
 
-fn state_of(open: &[u64], blocked: &[u64]) -> impl Fn(&TaskKey) -> TaskState {
-    let open = open.to_vec();
-    let blocked = blocked.to_vec();
-    move |t| {
-        if blocked.contains(&t.issue) {
-            TaskState::Blocked
-        } else if open.contains(&t.issue) {
-            TaskState::Open
-        } else {
-            TaskState::Closed
-        }
+fn held_by(entries: &[(&str, &[(&str, u64)])]) -> BTreeMap<Seat, Vec<Held>> {
+    entries
+        .iter()
+        .map(|(name, tasks)| {
+            (
+                seat(name),
+                tasks
+                    .iter()
+                    .map(|(repo, issue)| Held {
+                        task: TaskKey {
+                            repo: (*repo).into(),
+                            issue: *issue,
+                        },
+                        assigned_only: false,
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn key(repo: &str, issue: u64) -> TaskKey {
+    TaskKey {
+        repo: repo.into(),
+        issue,
     }
 }
 
+fn run(
+    s: &Settings,
+    f: &Fleet,
+    held: &BTreeMap<Seat, Vec<Held>>,
+    blocked: &[TaskKey],
+    repos: Vec<RepoSlots>,
+) -> Report {
+    assemble(s, f, held, &blocked.iter().cloned().collect(), repos, false)
+}
+
 #[test]
-fn a_tree_holds_only_while_its_issue_is_open_and_not_blocked() {
+fn held_tasks_are_the_trees_round_limit_counts_plus_assignments() {
     let trees = vec![
         tree("linux1", "w1", "hgl-ai", 10, false),
-        tree("linux1", "w2", "hgl-ai", 11, false),
-        tree("linux1", "w3", "hgl-ai", 12, false),
         // A reviewer's tree is not work.
         tree("linux1", "w4", "hgl-ai", 10, true),
+        // No host is special: a tree on any host holds, as `round_limit` counts it.
+        tree("retired", "w5", "hgl-ai", 12, false),
     ];
-    let held = held_tasks(&trees, &[], state_of(&[10], &[11]));
-    assert_eq!(held.keys().map(Seat::as_str).collect::<Vec<_>>(), ["w1"]);
-    assert_eq!(held[&seat("w1")], ["hgl-ai#10"]);
-}
-
-#[test]
-fn a_tree_on_a_retired_hub_host_never_holds() {
-    let trees = vec![
-        tree("hub.old", "w1", "hgl_core", 276, false),
-        tree("linux1", "w2", "hgl-ai", 10, false),
-    ];
-    let held = held_tasks(&trees, &[], |_| TaskState::Open);
-    assert_eq!(held.keys().map(Seat::as_str).collect::<Vec<_>>(), ["w2"]);
-}
-
-#[test]
-fn an_unread_task_stays_held_and_says_so() {
-    let trees = vec![tree("linux1", "w1", "hgl-ai", 10, false)];
-    let held = held_tasks(&trees, &[], |_| TaskState::Unread);
-    assert_eq!(held[&seat("w1")], ["hgl-ai#10 (unreadable)"]);
-}
-
-#[test]
-fn an_assignment_without_a_tree_holds_once() {
     let pending: Vec<Assignment> = serde_json::from_value(json!([
-        {"task": {"repo": "hgl-ai", "issue": 20}, "seat": "w1", "seq": 5, "class": null},
-        {"task": {"repo": "hgl-ai", "issue": 20}, "seat": "w1", "seq": 6, "class": null},
+        {"task": {"repo": "hgl-ai", "issue": 20}, "seat": "w2", "seq": 5, "class": null},
+        {"task": {"repo": "hgl-ai", "issue": 20}, "seat": "w2", "seq": 6, "class": null},
         // The tree already holds this one.
-        {"task": {"repo": "hgl-ai", "issue": 10}, "seat": "w2", "seq": 7, "class": null},
+        {"task": {"repo": "hgl-ai", "issue": 10}, "seat": "w1", "seq": 7, "class": null},
     ]))
     .unwrap();
-    let trees = vec![tree("linux1", "w2", "hgl-ai", 10, false)];
-    let held = held_tasks(&trees, &pending, state_of(&[10], &[]));
-    assert_eq!(held[&seat("w1")], ["hgl-ai#20 (assigned)"]);
-    assert_eq!(held[&seat("w2")], ["hgl-ai#10"]);
+    let held = held_tasks(&trees, &pending);
+    let names = |seat_name: &str| {
+        held[&seat(seat_name)]
+            .iter()
+            .map(Held::name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names("w1"), ["hgl-ai#10"]);
+    assert_eq!(names("w2"), ["hgl-ai#20 (assigned)"]);
+    assert_eq!(names("w5"), ["hgl-ai#12"]);
+    assert!(!held.contains_key(&seat("w4")));
+}
+
+#[test]
+fn a_tree_whose_task_closed_with_its_pull_request_open_still_holds() {
+    // `held_tasks` reads no issue state: `cap::observe` already reconciled the trees and
+    // keeps a closed issue's task while its pull request is open.
+    let held = held_tasks(&[tree("linux1", "w1", "hgl-ai", 10, false)], &[]);
+    let s = settings(&["w1"], &[("hgl-ai", 8)]);
+    let f = fleet(&["w1"], &[], Vec::new(), Holds::default());
+    let r = run(
+        &s,
+        &f,
+        &held,
+        &[],
+        vec![slots("hgl-ai", 8, Some(&row(8, 6)), false)],
+    );
+    assert!(r.idle.is_empty() && r.pairs.is_empty());
+    assert_eq!(why(&r, "w1"), "holds hgl-ai#10");
+}
+
+#[test]
+fn a_seat_holding_only_blocked_tasks_is_parked_and_never_paired() {
+    let s = settings(&["w1", "w2", "w3"], &[("hgl-ai", 8)]);
+    let f = fleet(&["w1", "w2", "w3"], &[], Vec::new(), Holds::default());
+    let held = held_by(&[
+        ("w1", &[("hgl-ai", 9)]),
+        ("w2", &[("hgl-ai", 8), ("hgl-ai", 7)]),
+    ]);
+    // w1 holds only a blocked task; w2 holds a blocked and an unblocked one.
+    let blocked = [key("hgl-ai", 9), key("hgl-ai", 8)];
+    let mut s2 = s;
+    s2.implementor_pool.max_active = 1;
+    let r = run(
+        &s2,
+        &f,
+        &held,
+        &blocked,
+        vec![slots("hgl-ai", 8, Some(&row(8, 6)), false)],
+    );
+    assert_eq!(names(&r), ["w3"]);
+    assert_eq!(
+        r.parked,
+        [ParkedSeat {
+            seat: seat("w1"),
+            family: Family::Gpt,
+            holds: vec!["blocked hgl-ai#9".into()],
+        }]
+    );
+    assert_eq!(why(&r, "w2"), "holds hgl-ai#8, hgl-ai#7");
+    assert_eq!(
+        r.pairs,
+        [Pair {
+            seat: seat("w3"),
+            repo: "hgl-ai".into()
+        }]
+    );
+    let text = r.to_string();
+    assert!(text.contains("parked seats (needs --second-task): w1 (gpt) holds blocked hgl-ai#9\n"));
+}
+
+#[test]
+fn an_assigned_task_or_a_held_hold_never_parks() {
+    let s = settings(&["w1", "w2"], &[("hgl-ai", 8)]);
+    let holds = Holds {
+        next: 2,
+        holds: vec![Hold {
+            id: 1,
+            host: None,
+            seats: vec![seat("w2")],
+            reason: "maintenance".into(),
+            by: "operator".into(),
+            at: "20261219T120000Z".into(),
+        }],
+    };
+    let f = fleet(&["w1", "w2"], &[], Vec::new(), holds);
+    let mut held = held_by(&[("w2", &[("hgl-ai", 9)])]);
+    held.insert(
+        seat("w1"),
+        vec![Held {
+            task: key("hgl-ai", 5),
+            assigned_only: true,
+        }],
+    );
+    let blocked = [key("hgl-ai", 9), key("hgl-ai", 5)];
+    let r = run(&s, &f, &held, &blocked, Vec::new());
+    assert!(r.parked.is_empty() && r.idle.is_empty());
+    assert_eq!(why(&r, "w1"), "holds hgl-ai#5 (assigned)");
+    assert_eq!(why(&r, "w2"), "dispatch hold #1");
 }
 
 #[test]
@@ -149,13 +244,13 @@ fn only_seats_without_turn_hold_or_task_are_idle() {
         }],
     };
     let f = fleet(&["w1", "w2", "w3", "w4", "w5"], &["w2"], Vec::new(), holds);
-    let held = BTreeMap::from([(seat("w3"), vec!["hgl-ai#9".to_owned()])]);
-    let r = assemble(
+    let held = held_by(&[("w3", &[("hgl-ai", 9)])]);
+    let r = run(
         &s,
         &f,
         &held,
+        &[],
         vec![slots("hgl-ai", 8, Some(&row(8, 6)), false)],
-        false,
     );
     assert_eq!(names(&r), ["w1", "w5"]);
     assert_eq!(why(&r, "w2"), "live turn");
@@ -167,7 +262,7 @@ fn only_seats_without_turn_hold_or_task_are_idle() {
 fn a_seat_outside_the_pool_is_not_idle() {
     let s = settings(&["w1"], &[("hgl-ai", 8)]);
     let f = fleet(&["w1", "w9"], &[], Vec::new(), Holds::default());
-    let r = assemble(&s, &f, &BTreeMap::new(), Vec::new(), false);
+    let r = run(&s, &f, &BTreeMap::new(), &[], Vec::new());
     assert_eq!(names(&r), ["w1"]);
     assert_eq!(why(&r, "w9"), "outside the enabled implementor pool");
 }
@@ -177,12 +272,12 @@ fn max_active_allows_a_second_task() {
     let mut s = settings(&["w1"], &[]);
     s.implementor_pool.max_active = 2;
     let f = fleet(&["w1"], &[], Vec::new(), Holds::default());
-    let held = BTreeMap::from([(seat("w1"), vec!["hgl-ai#9".to_owned()])]);
-    assert_eq!(names(&assemble(&s, &f, &held, Vec::new(), false)), ["w1"]);
-    let two = BTreeMap::from([(seat("w1"), vec!["hgl-ai#9".into(), "hgl-ai#8".into()])]);
-    assert!(assemble(&s, &f, &two, Vec::new(), false).idle.is_empty());
+    let held = held_by(&[("w1", &[("hgl-ai", 9)])]);
+    assert_eq!(names(&run(&s, &f, &held, &[], Vec::new())), ["w1"]);
+    let two = held_by(&[("w1", &[("hgl-ai", 9), ("hgl-ai", 8)])]);
+    assert!(run(&s, &f, &two, &[], Vec::new()).idle.is_empty());
     s.implementor_pool.max_active = 0;
-    let r = assemble(&s, &f, &BTreeMap::new(), Vec::new(), false);
+    let r = run(&s, &f, &BTreeMap::new(), &[], Vec::new());
     assert_eq!(why(&r, "w1"), "disabled by max_active");
 }
 
@@ -198,7 +293,7 @@ fn pairs_cross_idle_seats_with_repos_that_have_a_free_slot() {
         slots("hgl-ai", 8, Some(&row(8, 6)), false),
         slots("plugin", 2, Some(&row(2, 2)), false),
     ];
-    let r = assemble(&s, &f, &BTreeMap::new(), repos, false);
+    let r = run(&s, &f, &BTreeMap::new(), &[], repos);
     let pairs: Vec<_> = r
         .pairs
         .iter()
@@ -217,7 +312,7 @@ fn intake_seats_narrow_a_repository_and_drain_empties_the_pairs() {
     s.intake_seats = BTreeMap::from([("hgl-ai".into(), [seat("w2")].into())]);
     let f = fleet(&["w1", "w2"], &[], Vec::new(), Holds::default());
     let repos = || vec![slots("hgl-ai", 8, Some(&row(8, 6)), false)];
-    let r = assemble(&s, &f, &BTreeMap::new(), repos(), false);
+    let r = run(&s, &f, &BTreeMap::new(), &[], repos());
     assert_eq!(names(&r), ["w1", "w2"]);
     assert_eq!(
         r.pairs,
@@ -226,7 +321,7 @@ fn intake_seats_narrow_a_repository_and_drain_empties_the_pairs() {
             repo: "hgl-ai".into()
         }]
     );
-    let drain = assemble(&s, &f, &BTreeMap::new(), repos(), true);
+    let drain = assemble(&s, &f, &BTreeMap::new(), &BTreeSet::new(), repos(), true);
     assert!(drain.pairs.is_empty() && drain.draining);
 }
 
@@ -244,12 +339,12 @@ fn an_unread_count_offers_no_slot() {
 fn the_tick_note_text_and_json_are_fixed() {
     let s = settings(&["w1", "w2", "w3"], &[("compiler", 6), ("hgl-ai", 8)]);
     let f = fleet(&["w1", "w2", "w3"], &["w3"], Vec::new(), Holds::default());
-    let held = BTreeMap::from([(seat("w2"), vec!["hgl-ai#9".to_owned()])]);
+    let held = held_by(&[("w2", &[("hgl-ai", 9)])]);
     let repos = vec![
         slots("compiler", 6, Some(&row(6, 6)), false),
         slots("hgl-ai", 8, Some(&row(8, 6)), false),
     ];
-    let r = assemble(&s, &f, &held, repos, false);
+    let r = run(&s, &f, &held, &[], repos);
     assert_eq!(
         r.to_string(),
         "idle seats: w1 (gpt)\n\
@@ -270,7 +365,7 @@ fn the_tick_note_text_and_json_are_fixed() {
             "pairs": [{"seat": "w1", "repo": "hgl-ai"}],
         })
     );
-    let empty = assemble(&s, &f, &BTreeMap::new(), Vec::new(), true);
+    let empty = assemble(&s, &f, &BTreeMap::new(), &BTreeSet::new(), Vec::new(), true);
     assert!(
         empty
             .to_string()
@@ -292,22 +387,15 @@ fn issue(state: &str, labels: &[&str]) -> IssueSummary {
 }
 
 #[test]
-fn the_forge_answer_decides_whether_a_task_holds() {
+fn only_an_open_issue_with_the_blocked_label_is_blocked() {
     let labels = hgl_ai_config::WorkLabels::defaults();
     let blocked = labels.name(WorkLabel::Blocked).to_owned();
-    let found = |r| classify(r, labels);
-    assert_eq!(found(Ok(Some(issue("open", &[])))), TaskState::Open);
-    assert_eq!(
-        found(Ok(Some(issue("open", &["priority"])))),
-        TaskState::Open
-    );
-    assert_eq!(
-        found(Ok(Some(issue("open", &[blocked.as_str()])))),
-        TaskState::Blocked
-    );
-    assert_eq!(found(Ok(Some(issue("closed", &[])))), TaskState::Closed);
-    assert_eq!(found(Ok(None)), TaskState::Closed);
-    assert_eq!(found(Err(crate::invalid("down"))), TaskState::Unread);
+    let found = |r| is_blocked(r, labels);
+    assert!(found(Ok(Some(issue("open", &[blocked.as_str()])))));
+    assert!(!found(Ok(Some(issue("open", &["priority"])))));
+    assert!(!found(Ok(Some(issue("closed", &[blocked.as_str()])))));
+    assert!(!found(Ok(None)));
+    assert!(!found(Err(crate::invalid("down"))));
 }
 
 #[test]
@@ -347,14 +435,14 @@ fn the_snapshot_row_is_found_by_the_lower_case_key() {
 }
 
 #[test]
-fn paused_intake_offers_no_pair_and_says_so() {
+fn paused_intake_withholds_pairs_and_says_so_only_when_unpausing_would_help() {
     let s = settings(&["w1"], &[("hgl-ai", 8), ("plugin", 4)]);
     let f = fleet(&["w1"], &[], Vec::new(), Holds::default());
     let repos = vec![
         slots("hgl-ai", 8, Some(&row(8, 6)), true),
         slots("plugin", 4, Some(&row(4, 1)), false),
     ];
-    let r = assemble(&s, &f, &BTreeMap::new(), repos, false);
+    let r = run(&s, &f, &BTreeMap::new(), &[], repos);
     assert_eq!(
         r.pairs,
         [Pair {
@@ -362,16 +450,18 @@ fn paused_intake_offers_no_pair_and_says_so() {
             repo: "plugin".into()
         }]
     );
+    assert_eq!(
+        r.withheld,
+        [Pair {
+            seat: seat("w1"),
+            repo: "hgl-ai".into()
+        }]
+    );
     let text = r.to_string();
     assert!(text.contains("hgl-ai 6/8 (2 free, intake paused), plugin 1/4 (3 free)"));
     assert!(text.ends_with("dispatchable now: plugin <- w1\n"));
-    let all = assemble(
-        &s,
-        &f,
-        &BTreeMap::new(),
-        vec![slots("hgl-ai", 8, Some(&row(8, 6)), true)],
-        false,
-    );
+    let paused = || vec![slots("hgl-ai", 8, Some(&row(8, 6)), true)];
+    let all = run(&s, &f, &BTreeMap::new(), &[], paused());
     assert!(all.pairs.is_empty());
     assert!(
         all.to_string()
@@ -381,4 +471,21 @@ fn paused_intake_offers_no_pair_and_says_so() {
         serde_json::to_value(&all.repos[0]).unwrap(),
         json!({"repo": "hgl-ai", "cap": 8, "open": 6, "free": 2, "paused": true})
     );
+    // No idle seat: pausing is not the reason nothing is dispatchable.
+    let busy = fleet(&["w1"], &["w1"], Vec::new(), Holds::default());
+    let r = run(&s, &busy, &BTreeMap::new(), &[], paused());
+    assert!(r.withheld.is_empty());
+    assert!(r.to_string().ends_with("dispatchable now: none\n"));
+    // No free slot: likewise.
+    let full = vec![slots("hgl-ai", 8, Some(&row(8, 8)), true)];
+    let r = run(&s, &f, &BTreeMap::new(), &[], full);
+    assert!(r.withheld.is_empty());
+    assert!(r.to_string().ends_with("dispatchable now: none\n"));
+}
+
+#[test]
+fn an_unread_row_is_not_marked_paused() {
+    assert!(!slots("hgl-ai", 8, None, true).paused);
+    assert!(!slots("hgl-ai", 8, Some(&row(4, 1)), true).paused);
+    assert!(slots("hgl-ai", 8, Some(&row(8, 1)), true).paused);
 }

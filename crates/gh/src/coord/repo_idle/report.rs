@@ -3,8 +3,11 @@
 //! could be dispatched now. A snapshot: read-only, deterministic, nothing reserved.
 //!
 //! A seat is idle when it is a live implementor of the enabled pool with no turn, no
-//! dispatch hold and no held task. A tree holds a task only while its issue is open and
-//! not labelled blocked; a tree on a retired `hub.` host never holds one.
+//! dispatch hold and fewer held tasks than `max_active`. What it holds is what
+//! `worker::round_limit` counts (trees and assignments as `cap::observe` leaves them), so
+//! the report agrees with `pick-worker` and dispatch. A seat whose held tasks are all
+//! labelled blocked is listed apart as parked: it is a candidate only with
+//! `--second-task`, never a dispatchable pair.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -21,23 +24,33 @@ use crate::forge::{Forge, IssueSummary};
 use crate::routing::worker;
 use crate::{Result, Settings};
 
-/// Hosts with this prefix are retired; their trees are leftovers, not work.
-const RETIRED_HOST_PREFIX: &str = "hub.";
-
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
     /// Hub `mode` is `drain`: nothing new is taken, so no pair is dispatchable.
     pub draining: bool,
     pub idle: Vec<IdleSeat>,
+    /// Seats holding only blocked tasks: a candidate with `--second-task`, not a pair.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parked: Vec<ParkedSeat>,
     pub busy: Vec<BusySeat>,
     pub repos: Vec<RepoSlots>,
     pub pairs: Vec<Pair>,
+    /// Pairs that paused feature intake alone holds back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub withheld: Vec<Pair>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct IdleSeat {
     pub seat: Seat,
     pub family: Family,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct ParkedSeat {
+    pub seat: Seat,
+    pub family: Family,
+    pub holds: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -54,6 +67,7 @@ pub struct RepoSlots {
     pub open: Option<usize>,
     pub free: usize,
     /// Feature intake is paused: dispatch refuses ordinary assignments, so no slot is offered.
+    /// Set only for a count that was read.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
     /// Why the count is unusable.
@@ -67,76 +81,67 @@ pub struct Pair {
     pub repo: String,
 }
 
-/// What the forge says of a task a tree holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskState {
-    Open,
-    Blocked,
-    Closed,
-    /// The forge could not be read; the task stays held rather than guessed free.
-    Unread,
+/// A task a seat holds: a tree's task, or an assignment that has no tree yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub task: TaskKey,
+    pub assigned_only: bool,
 }
 
-impl TaskState {
-    fn holds(self) -> bool {
-        matches!(self, Self::Open | Self::Unread)
+impl Held {
+    fn name(&self) -> String {
+        let mark = if self.assigned_only {
+            " (assigned)"
+        } else {
+            ""
+        };
+        format!("{}#{}{mark}", self.task.repo, self.task.issue)
     }
 }
 
-/// The tasks each seat holds, as `repo#issue` (marked when unread or only assigned).
-/// `state` answers for every task of a non-review tree; `pending` adds assignments
-/// that have no tree yet.
-pub fn held_tasks(
-    trees: &[TreeRecord],
-    pending: &[Assignment],
-    state: impl Fn(&TaskKey) -> TaskState,
-) -> BTreeMap<Seat, Vec<String>> {
-    let live: Vec<TreeRecord> = trees
+/// The tasks each seat holds, as `worker::round_limit` counts them: the current owner's
+/// implementor trees, plus assignments with no tree. No filter of its own.
+pub fn held_tasks(trees: &[TreeRecord], pending: &[Assignment]) -> BTreeMap<Seat, Vec<Held>> {
+    let mut held = BTreeMap::<Seat, Vec<Held>>::new();
+    let seats: BTreeSet<&Seat> = trees
         .iter()
-        .filter(|t| !t.host.starts_with(RETIRED_HOST_PREFIX))
-        .cloned()
+        .filter(|t| !t.review)
+        .map(|t| &t.seat)
         .collect();
-    let seats: BTreeSet<&Seat> = live.iter().filter(|t| !t.review).map(|t| &t.seat).collect();
-    let mut held = BTreeMap::<Seat, Vec<String>>::new();
-    let mut tasks = BTreeMap::<Seat, BTreeSet<&TaskKey>>::new();
     for seat in seats {
-        for task in worker::assigned_tasks(seat, &live).into_keys() {
-            tasks.entry(seat.clone()).or_default().insert(task);
-            let (holds, mark) = match state(task) {
-                s if !s.holds() => (false, ""),
-                TaskState::Unread => (true, " (unreadable)"),
-                _ => (true, ""),
-            };
-            if holds {
-                held.entry(seat.clone())
-                    .or_default()
-                    .push(format!("{}#{}{mark}", task.repo, task.issue));
-            }
+        for task in worker::assigned_tasks(seat, trees).into_keys() {
+            held.entry(seat.clone()).or_default().push(Held {
+                task: task.clone(),
+                assigned_only: false,
+            });
         }
     }
     for a in pending {
-        let known = tasks.get(&a.seat).is_some_and(|t| t.contains(&a.task));
         let list = held.entry(a.seat.clone()).or_default();
-        let name = format!("{}#{} (assigned)", a.task.repo, a.task.issue);
-        if !known && !list.contains(&name) {
-            list.push(name);
+        if !list.iter().any(|h| h.task == a.task) {
+            list.push(Held {
+                task: a.task.clone(),
+                assigned_only: true,
+            });
         }
     }
     for list in held.values_mut() {
-        list.sort();
+        list.sort_by_key(Held::name);
     }
-    held.retain(|_, list| !list.is_empty());
     held
 }
 
 /// Why `seat` holds work: the pool's `max_active` against the tasks it holds.
-fn limit(s: &Settings, held: &BTreeMap<Seat, Vec<String>>, seat: &Seat) -> Option<String> {
+fn limit(s: &Settings, held: &BTreeMap<Seat, Vec<Held>>, seat: &Seat) -> Option<String> {
     let pool = &s.implementor_pool;
     if pool.max_active == 0 {
         return Some("disabled by max_active".into());
     }
     let tasks = held.get(seat).map_or(&[][..], Vec::as_slice);
-    (tasks.len() >= pool.max_active).then(|| format!("holds {}", tasks.join(", ")))
+    (tasks.len() >= pool.max_active).then(|| {
+        let names: Vec<_> = tasks.iter().map(Held::name).collect();
+        format!("holds {}", names.join(", "))
+    })
 }
 
 /// The row the snapshot keeps for `repo`: keyed by the lower-cased name, as dispatch does.
@@ -157,28 +162,66 @@ fn slots(repo: &str, cap: u32, row: Option<&capacity::Row>, paused: bool) -> Rep
         cap,
         open,
         free: open.map_or(0, |n| (cap as usize).saturating_sub(n)),
-        paused,
+        // A missing or mismatched row says nothing about intake (cf. `policy_refusal`).
+        paused: paused && open.is_some(),
         unread,
     }
+}
+
+/// Seats that `limit` holds back only through blocked tasks they hold by a tree.
+fn parkable<'a>(
+    s: &Settings,
+    held: &'a BTreeMap<Seat, Vec<Held>>,
+    blocked: &BTreeSet<TaskKey>,
+) -> BTreeSet<&'a Seat> {
+    held.iter()
+        .filter(|(seat, tasks)| {
+            limit(s, held, seat).is_some()
+                && s.implementor_pool.max_active > 0
+                && tasks
+                    .iter()
+                    .all(|h| !h.assigned_only && blocked.contains(&h.task))
+        })
+        .map(|(seat, _)| seat)
+        .collect()
 }
 
 /// Assemble the report from what was read. Pure, so fixtures decide every case.
 pub(super) fn assemble(
     s: &Settings,
     fleet: &Fleet,
-    held: &BTreeMap<Seat, Vec<String>>,
+    held: &BTreeMap<Seat, Vec<Held>>,
+    blocked: &BTreeSet<TaskKey>,
     repos: Vec<RepoSlots>,
     draining: bool,
 ) -> Report {
-    let seats: Seats = fleet.seats_with(s, None, |seat| limit(s, held, seat));
-    let idle: Vec<IdleSeat> = seats
-        .free
-        .iter()
-        .map(|(seat, family)| IdleSeat {
-            seat: seat.clone(),
-            family: *family,
-        })
-        .collect();
+    let parkable = parkable(s, held, blocked);
+    let seats: Seats = fleet.seats_with(s, None, |seat| {
+        if parkable.contains(seat) {
+            None
+        } else {
+            limit(s, held, seat)
+        }
+    });
+    let mut idle = Vec::new();
+    let mut parked = Vec::new();
+    for (seat, family) in &seats.free {
+        if parkable.contains(seat) {
+            parked.push(ParkedSeat {
+                seat: seat.clone(),
+                family: *family,
+                holds: held[seat]
+                    .iter()
+                    .map(|h| format!("blocked {}", h.name()))
+                    .collect(),
+            });
+        } else {
+            idle.push(IdleSeat {
+                seat: seat.clone(),
+                family: *family,
+            });
+        }
+    }
     let busy = seats
         .not_free()
         .into_iter()
@@ -188,15 +231,21 @@ pub(super) fn assemble(
         })
         .collect();
     let mut pairs = Vec::new();
+    let mut withheld = Vec::new();
     if !draining {
-        for repo in repos.iter().filter(|r| r.free > 0 && !r.paused) {
+        for repo in repos.iter().filter(|r| r.free > 0) {
             let allowed = s.intake_seats.get(&repo.repo);
             for seat in idle.iter().map(|i| &i.seat) {
                 if allowed.is_none_or(|a| a.contains(seat)) {
-                    pairs.push(Pair {
+                    let pair = Pair {
                         seat: seat.clone(),
                         repo: repo.repo.clone(),
-                    });
+                    };
+                    if repo.paused {
+                        withheld.push(pair);
+                    } else {
+                        pairs.push(pair);
+                    }
                 }
             }
         }
@@ -204,38 +253,25 @@ pub(super) fn assemble(
     Report {
         draining,
         idle,
+        parked,
         busy,
         repos,
         pairs,
+        withheld,
     }
 }
 
-/// What the forge answered for a task's issue. A closed or missing issue, or one labelled
-/// blocked, holds nothing; an unread one stays held.
-fn classify(found: Result<Option<IssueSummary>>, labels: &hgl_ai_config::WorkLabels) -> TaskState {
-    let item = match found {
-        Ok(Some(item)) => item,
-        Ok(None) => return TaskState::Closed,
-        Err(_) => return TaskState::Unread,
-    };
-    if item.state != "open" {
-        TaskState::Closed
-    } else if item
-        .labels
-        .iter()
-        .any(|l| labels.kind(l) == Some(WorkLabel::Blocked))
-    {
-        TaskState::Blocked
-    } else {
-        TaskState::Open
-    }
-}
-
-async fn task_state<F: Forge>(forge: &F, s: &Settings, task: &TaskKey) -> TaskState {
-    classify(
-        forge.issue(&task.repo, task.issue).await,
-        s.work_labels(&task.repo),
-    )
+/// Whether the forge's answer for a held task's issue says it is open and labelled blocked.
+/// Only a label read: it never decides whether the task is held. An unread or closed
+/// issue is not blocked, so its seat stays plainly busy.
+fn is_blocked(found: Result<Option<IssueSummary>>, labels: &hgl_ai_config::WorkLabels) -> bool {
+    found.ok().flatten().is_some_and(|item| {
+        item.state == "open"
+            && item
+                .labels
+                .iter()
+                .any(|l| labels.kind(l) == Some(WorkLabel::Blocked))
+    })
 }
 
 /// The trees and assignments the held-task rule reads, each as the observation of its own
@@ -304,28 +340,29 @@ pub async fn read<F: Forge>(
             !snapshot.feature_intake,
         ));
     }
-    let mut states = BTreeMap::<TaskKey, TaskState>::new();
-    let tasks: BTreeSet<&TaskKey> = observed
-        .trees
-        .iter()
-        .filter(|t| !t.review && !t.host.starts_with(RETIRED_HOST_PREFIX))
-        .map(|t| &t.task)
-        .collect();
-    for task in tasks {
-        let state = match forge_for(&task.repo) {
-            Ok(forge) => task_state(&forge, s, task).await,
-            Err(_) => TaskState::Unread,
-        };
-        states.insert(task.clone(), state);
+    let held = held_tasks(&observed.trees, &observed.pending);
+    // Labels only, and only where they could park a seat: one issue read for each task
+    // of a seat whose limit is reached by tree tasks alone.
+    let mut blocked = BTreeSet::new();
+    for (seat, tasks) in &held {
+        if limit(s, &held, seat).is_none() || tasks.iter().any(|h| h.assigned_only) {
+            continue;
+        }
+        for h in tasks {
+            let found = match forge_for(&h.task.repo) {
+                Ok(forge) => forge.issue(&h.task.repo, h.task.issue).await,
+                Err(e) => Err(e),
+            };
+            if is_blocked(found, s.work_labels(&h.task.repo)) {
+                blocked.insert(h.task.clone());
+            }
+        }
     }
-    let held = held_tasks(&observed.trees, &observed.pending, |t| {
-        states.get(t).copied().unwrap_or(TaskState::Unread)
-    });
-    Ok(assemble(s, &fleet, &held, repos, draining))
+    Ok(assemble(s, &fleet, &held, &blocked, repos, draining))
 }
 
 impl fmt::Display for Report {
-    /// Four lines the controller pastes into its tick note.
+    /// Lines the controller puts in its tick's decision or status.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let list = |items: Vec<String>| {
             if items.is_empty() {
@@ -344,6 +381,18 @@ impl fmt::Display for Report {
                     .collect()
             )
         )?;
+        if !self.parked.is_empty() {
+            writeln!(
+                f,
+                "parked seats (needs --second-task): {}",
+                list(
+                    self.parked
+                        .iter()
+                        .map(|p| format!("{} ({}) holds {}", p.seat, p.family, p.holds.join(", ")))
+                        .collect()
+                )
+            )?;
+        }
         writeln!(
             f,
             "busy seats: {}",
@@ -381,7 +430,7 @@ impl fmt::Display for Report {
         if self.draining {
             return writeln!(f, "dispatchable now: none (mode drain)");
         }
-        if self.pairs.is_empty() && self.repos.iter().any(|r| r.paused) {
+        if self.pairs.is_empty() && !self.withheld.is_empty() {
             return writeln!(f, "dispatchable now: none (feature intake paused)");
         }
         let mut by_repo = BTreeMap::<&str, Vec<&str>>::new();
