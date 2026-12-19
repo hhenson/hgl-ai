@@ -231,7 +231,7 @@ impl Counts {
 }
 
 impl Pool<'_> {
-    pub(crate) fn counts(&self, replacing: &Worker) -> Counts {
+    pub(crate) fn counts(&self, replacing: &Worker, landed: &BTreeSet<Task>) -> Counts {
         let mut counts = Counts::default();
         for seat in &self.rules.seat {
             if let (Some(account), Some(model)) = (&seat.account, &seat.model) {
@@ -240,7 +240,7 @@ impl Pool<'_> {
         }
         let s = self.snapshot;
         for (w, h) in &s.workers {
-            if w == replacing || h.cleared || s.ended(&w.task) {
+            if w == replacing || h.cleared || s.ended(&w.task) || landed.contains(&w.task) {
                 continue;
             }
             let Some(b) = &h.current else { continue };
@@ -252,6 +252,7 @@ impl Pool<'_> {
         }
         for (w, b) in &s.pending {
             if !s.ended(&w.task)
+                && !landed.contains(&w.task)
                 && !s
                     .workers
                     .get(w)

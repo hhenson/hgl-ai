@@ -164,11 +164,13 @@ struct Candidate {
     host_rank: (bool, bool, usize),
 }
 
-// Compare allocations in workflow order. A final is protected once its
-// earlier reviews are bound, pending, or covered by the proposed pick.
+// A review failover must preserve a landing order for all tasks whenever
+// possible, then favor runnable finals and whole tasks over partial reviews.
 #[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
 struct ReviewCapacity {
+    all_can_land: bool,
     protected_finals: usize,
+    ready_tasks: usize,
     finals: usize,
     reviews: usize,
 }
@@ -181,14 +183,21 @@ struct ReviewPlan {
 }
 
 impl ReviewPlan {
-    fn check_progress(&self, before: &Self, task: &Task) -> Result<(), String> {
+    fn check_progress(&self, before: &Self, task: &Task, failover: bool) -> Result<(), String> {
+        if self.capacity.all_can_land {
+            return Ok(());
+        }
         if self.capacity.protected_finals < before.capacity.protected_finals {
             return Err("reserved for a final review".into());
         }
         // A first review can use scarce room to finish its own task. If
         // it cannot, leave every other feasible review sequence intact.
+        let trade = failover && !before.blocked.is_subset(&self.blocked);
         if self.blocked.contains(task)
-            && let Some(lost) = self.blocked.difference(&before.blocked).next()
+            && let Some(lost) = self
+                .blocked
+                .difference(&before.blocked)
+                .find(|lost| *lost != task || !trade)
         {
             return Err(format!(
                 "would block reviews for {}#{}",
@@ -423,7 +432,7 @@ impl Pool<'_> {
             self.check_admission(&w.task, &active)?;
             active.insert(w.task.clone());
         }
-        let counts = self.counts(w);
+        let counts = self.counts(w, &BTreeSet::new());
         let writers = match w.role.as_str() {
             "pin" => BTreeSet::new(),
             // Replace the prospective author. Actual writers survive a rebind.
@@ -438,6 +447,7 @@ impl Pool<'_> {
         // Preserve runnable finals and room to finish this task. Reserving
         // every future final after a cut can prevent any first review.
         let reviewing = review(&w.role) && active.contains(&w.task);
+        let failover = reviewing && request == Request::Failover;
         let before = if reviewing && w.role != "review-final" {
             // counts(w) leaves room for the replacement. Until it takes
             // effect, other tasks still compete with the current reviewer.
@@ -465,9 +475,20 @@ impl Pool<'_> {
                 }
                 let capacity = self
                     .review_room(&active, w, class, &authors, &after)
-                    .and_then(|plan| {
+                    .and_then(|mut plan| {
+                        if failover {
+                            plan.capacity.ready_tasks = active.len() - plan.blocked.len();
+                            plan.capacity.all_can_land = self.can_land_all(
+                                &active,
+                                w,
+                                class,
+                                &authors,
+                                &binding,
+                                &plan.blocked,
+                            )?;
+                        }
                         if let Some(prior) = &before {
-                            plan.check_progress(prior, &w.task)?;
+                            plan.check_progress(prior, &w.task, failover)?;
                         }
                         Ok(plan.capacity)
                     });
@@ -492,12 +513,39 @@ impl Pool<'_> {
             if !reviewing {
                 return Ok(pick);
             }
-            // Keep mix order for ties. A complete allocation always wins.
+            // Keep the order from pick for ties.
             if best.as_ref().is_none_or(|(score, _)| room > *score) {
                 best = Some((room, pick));
             }
         }
         best.map(|(_, pick)| pick).ok_or(refusal)
+    }
+
+    // Each task that can fit its own remaining stages can finish in turn.
+    // Landing only releases capacity, so no ordering search is needed.
+    fn can_land_all(
+        &self,
+        active: &BTreeSet<Task>,
+        worker: &Worker,
+        class: Complexity,
+        authors: &BTreeSet<String>,
+        binding: &Binding,
+        blocked: &BTreeSet<Task>,
+    ) -> Result<bool, String> {
+        let mut remaining = active.len();
+        let mut waiting = blocked.clone();
+        while !waiting.is_empty() && waiting.len() < remaining {
+            remaining = waiting.len();
+            let landed = active.difference(&waiting).cloned().collect();
+            let mut counts = self.counts(worker, &landed);
+            if waiting.contains(&worker.task) {
+                counts.bind(binding);
+            }
+            waiting = self
+                .review_room(&waiting, worker, class, authors, &counts)?
+                .blocked;
+        }
+        Ok(waiting.is_empty())
     }
 
     fn review_room(
@@ -513,7 +561,7 @@ impl Pool<'_> {
         let mut stages = Vec::new();
         let mut awaiting_review = BTreeSet::new();
         let mut plan = ReviewPlan::default();
-        let first_review = review(&candidate.role) && candidate.role != "review-final";
+        let reviewing = review(&candidate.role);
         for t in active {
             let class = if t == task {
                 class
@@ -566,7 +614,7 @@ impl Pool<'_> {
                     let options = self.pick(&w, class, Request::Bind, counts, &writers, None);
                     // A global count can hide the loss of one task's only
                     // review pair. Match its stages against the same limits.
-                    if first_review
+                    if reviewing
                         && !options
                             .as_ref()
                             .is_ok_and(|choices| own_room.reserve(self.rules, counts, &w, choices))

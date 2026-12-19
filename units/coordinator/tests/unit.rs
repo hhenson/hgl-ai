@@ -4,6 +4,9 @@ use hgl_ai_kit::clock::parse_stamp;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+#[path = "unit/review_failover.rs"]
+mod review_failover;
+
 const NOW: &str = "20261214T180000Z";
 const CLASS: Complexity = Complexity::Standard;
 

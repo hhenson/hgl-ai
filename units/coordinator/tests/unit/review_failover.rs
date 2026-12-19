@@ -1,0 +1,186 @@
+use super::*;
+
+fn add_reviews(f: &mut Fixture, n: u64, class: Complexity, stages: [(&str, &str); 2]) {
+    f.bound(n, "impl", "a", "balanced");
+    f.snapshot.tasks.get_mut(&task(n)).unwrap().class = Some(class);
+    for (role, (model, account)) in ["review", "review-final"].into_iter().zip(stages) {
+        f.rules.mix.push(Row {
+            role: role.into(),
+            class,
+            models: vec![serde_json::from_value(offer(model, &[account])).unwrap()],
+        });
+    }
+}
+
+fn cut(f: &mut Fixture, a: usize) {
+    f.limit("a", a);
+    f.limit("b", 1);
+    f.limit("c", 1);
+    if f.rules.accounts.contains_key("d") {
+        f.limit("d", 1);
+    }
+    f.usage[1].exhaustion = serde_json::from_value(json!([
+        {"scope":"frontier","resets_at":"20261215T000000Z"}
+    ]))
+    .unwrap();
+}
+
+fn three_tasks(a_final: &str, b: [&str; 2], c: [&str; 2]) -> Fixture {
+    let mut f = fixtures();
+    f.rules.tasks_in_hand = Some(3);
+    f.rules.accounts.insert(
+        "d".into(),
+        serde_json::from_value(json!({
+            "host":"d","user":"user","runtime":"codex","workers":1
+        }))
+        .unwrap(),
+    );
+    f.usage.push(record("d", "d", 50., NOW, NOW));
+    // Before the cut, every review fits alongside the three authors.
+    let demand = ["a", "a", "a", "b", a_final, b[0], b[1], c[0], c[1]];
+    for (login, limit) in [("a", 5), ("b", 2), ("c", 1), ("d", 1)] {
+        f.limit(
+            login,
+            demand.iter().filter(|&&s| s == login).count().max(limit),
+        );
+    }
+    f.rules.mix[1].models[0].accounts.push("d".into());
+    f.rules.mix[2].models[0].accounts = vec![a_final.into()];
+    f.bound(1, "impl", "a", "balanced");
+    add_reviews(
+        &mut f,
+        2,
+        Complexity::Complex,
+        [("final", b[0]), ("frontier", b[1])],
+    );
+    add_reviews(
+        &mut f,
+        3,
+        Complexity::Simple,
+        [("final", c[0]), ("frontier", c[1])],
+    );
+    assert_eq!(f.select(1, "review").unwrap().host, "b");
+    f.bound(1, "review", "b", "frontier");
+    f
+}
+
+fn move_reviewer(f: &Fixture) -> Result<Binding, String> {
+    f.pool()
+        .recommend(&task(1).worker("review"), CLASS, Request::Failover, None)
+        .map(|pick| pick.binding)
+}
+
+fn handover(f: &mut Fixture, host: &str) {
+    let w = task(1).worker("review");
+    let next = move_reviewer(f).unwrap();
+    assert_eq!(next.host, host);
+    let first = &f.snapshot.workers[&w].current;
+    f.snapshot
+        .seat(json!({"seat":w.parts(),"bindings":[first,next]}))
+        .unwrap();
+}
+
+fn land(f: &mut Fixture, n: u64, stages: &[(&str, &str)]) {
+    for &(role, host) in stages {
+        let w = task(n).worker(role);
+        let class = f.snapshot.tasks[&task(n)].class.unwrap();
+        let pick = f.pool().recommend(&w, class, Request::Bind, None).unwrap();
+        assert_eq!(pick.binding.host, host);
+        f.snapshot
+            .seat(json!({"seat":w.parts(),"bindings":[pick.binding]}))
+            .unwrap();
+    }
+    f.snapshot.tasks.get_mut(&task(n)).unwrap().ended = true;
+}
+
+#[test]
+fn a_complete_review_pair_beats_two_unrelated_stages() {
+    let mut f = three_tasks("a", ["b", "c"], ["a", "d"]);
+    cut(&mut f, 3);
+    handover(&mut f, "d");
+    land(&mut f, 2, &[("review", "b"), ("review-final", "c")]);
+    land(&mut f, 1, &[("review-final", "a")]);
+    land(&mut f, 3, &[("review", "a"), ("review-final", "d")]);
+}
+
+#[test]
+fn a_spent_reviewer_can_trade_its_final_slot_for_another_tasks_final() {
+    let mut f = fixtures();
+    f.limit("a", 4);
+    f.limit("c", 1);
+    f.rules.mix[2].models[0].accounts = vec!["a".into(), "c".into()];
+    f.bound(1, "impl", "a", "balanced");
+    f.bound(1, "review", "b", "frontier");
+    f.bound(2, "review", "a", "frontier");
+    add_reviews(
+        &mut f,
+        2,
+        Complexity::Complex,
+        [("frontier", "a"), ("final", "b")],
+    );
+    cut(&mut f, 3);
+    handover(&mut f, "c");
+    land(&mut f, 2, &[("review-final", "b")]);
+    land(&mut f, 1, &[("review-final", "a")]);
+}
+
+// Independent oracle: try all six orders. A task holds all its stages
+// together and releases them, its author, and any existing review on landing.
+fn can_finish(target: usize, free_a: usize, stages: [&[usize]; 3]) -> bool {
+    [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ]
+    .into_iter()
+    .any(|order| {
+        let mut free = [free_a, 1, 1, 1];
+        free[target] -= 1;
+        for n in order {
+            let mut room = free;
+            for &account in stages[n] {
+                if room[account] == 0 {
+                    return false;
+                }
+                room[account] -= 1;
+            }
+            free[0] += 1;
+            if n == 0 {
+                free[target] += 1;
+            }
+        }
+        true
+    })
+}
+
+#[test]
+fn failover_keeps_a_landing_order_whenever_one_exists() {
+    const HOSTS: [&str; 4] = ["a", "b", "c", "d"];
+    // Only frontier on b is spent. B and C use frontier for their finals.
+    let pairs: Vec<_> = (0..4).flat_map(|i| [0, 2, 3].map(|j| [i, j])).collect();
+    for (a, host) in HOSTS.into_iter().enumerate() {
+        for &b in &pairs {
+            for &c in &pairs {
+                for free in [0, 1] {
+                    let safe = [2, 3].map(|target| can_finish(target, free, [&[a], &b, &c]));
+                    if !safe.contains(&true) {
+                        continue;
+                    }
+                    let mut f = three_tasks(host, b.map(|i| HOSTS[i]), c.map(|i| HOSTS[i]));
+                    cut(&mut f, 3 + free);
+                    let pick = move_reviewer(&f).map(|binding| binding.host);
+                    assert!(
+                        [2, 3]
+                            .into_iter()
+                            .zip(safe)
+                            .any(|(i, ok)| ok && pick.as_deref() == Ok(HOSTS[i])),
+                        "A={a}, B={b:?}, C={c:?}, free={free}, safe={safe:?}, pick={pick:?}"
+                    );
+                }
+            }
+        }
+    }
+}
