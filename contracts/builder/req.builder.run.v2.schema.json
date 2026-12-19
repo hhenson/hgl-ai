@@ -124,6 +124,7 @@
       "description": "A gate, Ready, a release or an artifact runs the current recipe with every step it selects. Where named, `test` asks for the release tests alone.",
       "properties": {
         "tree": {"type": "null"},
+        "for": {"type": "null"},
         "steps": {"type": "null"},
         "recipe_rev": {"type": "null"},
         "worktree_trigger": {"type": "null"},
@@ -163,7 +164,14 @@
     },
     {
       "description": "A role's `iterate` build of its pushed head for the task. It may name tests.",
-      "properties": {"purpose": {"const": "iterate"}, "base": {"type": "null"}, "full": {"const": false}, "test": {"properties": {"release": {"type": "null"}}, "required": ["steps"]}},
+      "properties": {
+        "purpose": {"const": "iterate"},
+        "issue": {"minimum": 1},
+        "base": {"type": "null"},
+        "for": {"type": "null"},
+        "full": {"const": false},
+        "test": {"properties": {"release": {"type": "null"}}, "required": ["steps"]}
+      },
       "required": ["issue"],
       "oneOf": [
         {"properties": {"worktree_trigger": {"type": "null"}}},
@@ -179,7 +187,14 @@
     },
     {
       "description": "A role's `custom` build compiles and packs the named tests at its pushed head against the artifacts of `for`.",
-      "properties": {"purpose": {"const": "custom"}, "base": {"type": "null"}, "full": {"const": false}, "measurement": {"const": false}, "test": {"properties": {"release": {"type": "null"}}, "required": ["steps"]}},
+      "properties": {
+        "purpose": {"const": "custom"},
+        "issue": {"minimum": 1},
+        "base": {"type": "null"},
+        "full": {"const": false},
+        "measurement": {"const": false},
+        "test": {"properties": {"release": {"type": "null"}}, "required": ["steps"]}
+      },
       "required": ["issue", "for", "test"],
       "oneOf": [
         {"properties": {"worktree_trigger": {"type": "null"}}},
