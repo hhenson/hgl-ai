@@ -474,6 +474,21 @@ fn hgl_compiler_checks_layers_only_for_analyser_pull_requests() {
     }
 }
 
+/// Windows PowerShell 5.1 can lose embedded quotes when passing a script
+/// to cmd.exe. Give the output path directly to PowerShell as one argument.
+#[test]
+fn windows_layer_table_path_stays_out_of_the_native_command_line() {
+    use hgl_ai_proto::build::Platform;
+    let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+    let run = step_of(&recipe, "check-analyser-layers")
+        .run_for(Platform::Windows)
+        .unwrap();
+    assert!(!run.contains("cmd /"));
+    assert!(run.contains("-RedirectStandardOutput $table"));
+    assert!(run.contains("check-analyser-layers --base $table"));
+    assert!(run.contains("exit $show.ExitCode"));
+}
+
 /// A multi-commit fast-forward must compare against the pre-merge table,
 /// even when the last commit leaves the raised counts unchanged.
 #[cfg(feature = "integration-tests")]

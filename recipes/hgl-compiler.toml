@@ -104,10 +104,11 @@ if (!$ref -and $env:HGL_AI_BUILD_COLD -eq '1') { $ref = 'ORIG_HEAD' }
 if (!$ref -or $ref -eq 'none') { throw 'check-analyser-layers requires a build base' }
 $base = git merge-base HEAD $ref
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
-# Redirect bytes directly, avoiding Windows PowerShell's UTF-16 output.
-cmd /d /c ('git show {0}:crates/hgl_analyser/layers.toml > "%HGL_AI_BUILD_DIR%/base-layers.toml"' -f $base)
-if ($LASTEXITCODE) { exit $LASTEXITCODE }
-cargo run --locked --quiet -p hgl_build_tool -- check-analyser-layers --base "$env:HGL_AI_BUILD_DIR/base-layers.toml"
+# Redirect bytes without PowerShell's UTF-16 conversion or cmd.exe quoting.
+$table = Join-Path $env:HGL_AI_BUILD_DIR 'base layers.toml'
+$show = Start-Process git -ArgumentList 'show', "${base}:crates/hgl_analyser/layers.toml" -RedirectStandardOutput $table -NoNewWindow -Wait -PassThru -ErrorAction Stop
+if ($show.ExitCode) { exit $show.ExitCode }
+cargo run --locked --quiet -p hgl_build_tool -- check-analyser-layers --base $table
 '''
 cargo_group = "core"
 parallel_safe = true
