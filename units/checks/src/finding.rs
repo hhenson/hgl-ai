@@ -10,6 +10,8 @@ pub struct Finding {
     pub line: Option<usize>,
     pub rule: &'static str,
     pub message: String,
+    /// Reported, and does not fail the run.
+    pub advisory: bool,
 }
 
 impl Finding {
@@ -19,7 +21,14 @@ impl Finding {
             line: None,
             rule,
             message: message.into(),
+            advisory: false,
         }
+    }
+
+    /// A finding that is reported and does not fail the run (`unprovided`, `lock-lag`).
+    pub fn advisory(mut self) -> Self {
+        self.advisory = true;
+        self
     }
 
     pub fn at(mut self, line: usize) -> Self {
@@ -32,13 +41,20 @@ impl Finding {
         if let Some(line) = self.line {
             v["line"] = json!(line);
         }
+        if self.advisory {
+            v["advisory"] = json!(true);
+        }
         v
     }
 
     fn line_text(&self) -> String {
+        let note = if self.advisory { " (advisory)" } else { "" };
         match self.line {
-            Some(line) => format!("{}:{line}: {}: {}", self.file, self.rule, self.message),
-            None => format!("{}: {}: {}", self.file, self.rule, self.message),
+            Some(line) => format!(
+                "{}:{line}: {}{note}: {}",
+                self.file, self.rule, self.message
+            ),
+            None => format!("{}: {}{note}: {}", self.file, self.rule, self.message),
         }
     }
 }
@@ -96,20 +112,51 @@ impl Report {
         value.insert("files".into(), json!(files));
         value.extend(self.extra);
         let value = Value::Object(value);
-        if self.findings.is_empty() {
-            return Ok(Done::new(value, format!("{}: pass", self.label)));
-        }
+        let failing = self.findings.iter().filter(|f| !f.advisory).count();
         let mut lines: Vec<String> = self.findings.iter().map(Finding::line_text).collect();
-        lines.push(format!(
-            "{}: {} finding(s)",
-            self.label,
-            self.findings.len()
-        ));
-        let n = self.findings.len();
+        if failing == 0 {
+            let text = if lines.is_empty() {
+                format!("{}: pass", self.label)
+            } else {
+                lines.push(format!(
+                    "{}: pass, with {} advisory finding(s)",
+                    self.label,
+                    self.findings.len()
+                ));
+                lines.join("\n")
+            };
+            return Ok(Done::new(value, text));
+        }
+        lines.push(format!("{}: {failing} finding(s)", self.label));
+        let n = failing;
         Err(
             WithValue::new(NotReady(format!("{} found {n}", self.label)), value)
                 .text(lines.join("\n"))
                 .into(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_advisory_finding_is_reported_and_does_not_fail_the_run() {
+        let mut report = Report::new("units");
+        report.push(Finding::new("unprovided", "units/a/unit.toml", "x").advisory());
+        let done = report.finish().expect("only advisory findings: exit 0");
+        assert_eq!(done.value["rules"], json!(["unprovided"]));
+        assert_eq!(done.value["findings"][0]["advisory"], json!(true));
+        assert!(done.text.contains("(advisory)"), "{}", done.text);
+
+        let mut mixed = Report::new("units");
+        mixed.push(Finding::new("unprovided", "units/a/unit.toml", "x").advisory());
+        mixed.push(Finding::new("recipe", "units/a/recipe.toml", "y"));
+        let error = mixed
+            .finish()
+            .expect_err("a finding that is not advisory fails");
+        let value = &error.downcast_ref::<WithValue>().unwrap().value;
+        assert_eq!(value["rules"], json!(["recipe", "unprovided"]));
     }
 }

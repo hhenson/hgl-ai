@@ -25,7 +25,13 @@ use crate::{
 /// diff; the name stays for the runners that read it.
 pub const CHANGED_ALL_ENV: &str = "HGL_AI_CHANGED_ALL";
 
-/// The unit that a change must add to be exempt from the rule: it takes the rule over.
+/// The one change that is exempt from the rule is the one that introduces this unit: it
+/// adds `units/checks/Cargo.toml`, which the base lacks, and so cannot be one area (the
+/// contracts it judges, the unit, the gate that calls it), as the change that added the
+/// gate script was not (hgl-ai#2382). It is read from the diff of that change alone, no
+/// contract states it, and it is spent once the unit has landed: only a change that adds
+/// the manifest again, after it was deleted, can use it. A later change to this unit may
+/// remove it.
 const CHECKS_MANIFEST: &str = "units/checks/Cargo.toml";
 
 pub fn run(ctx: &Ctx) -> Result<Done> {

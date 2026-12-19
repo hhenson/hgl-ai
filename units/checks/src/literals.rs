@@ -64,6 +64,8 @@ const DOMAIN_TLDS: &[&str] = &[
     "systems", "uk", "us", "xyz", "example", "invalid", "test",
 ];
 const NON_OWNERS: &[&str] = &[
+    // The path of the JSON Schema dialect identifier that every `$schema` names.
+    "draft",
     "api",
     "assets",
     "archive",
@@ -616,7 +618,15 @@ fn file_findings(path: &str, text: &str, protocol: &BTreeSet<String>) -> Vec<Hit
     } else {
         normalize(text)
     };
-    findings(&text, protocol)
+    let mut hits = findings(&text, protocol);
+    // The `repo` of a recipe.toml and a tests.toml is this repository's name
+    // (file.builder.recipe.v1 requires it): in those two files alone.
+    if matches!(path.rsplit('/').next(), Some("recipe.toml" | "tests.toml")) {
+        hits.retain(|hit| {
+            !(hit.category == "repository" && hit.literal.eq_ignore_ascii_case("hgl-ai"))
+        });
+    }
+    hits
 }
 
 pub fn run(ctx: &Ctx) -> Result<Done> {
@@ -833,6 +843,29 @@ const WINDOWS: &str = "C:\\Users\\actual\\project";
         assert!(found.is_empty(), "{found:#?}");
         let found = found_one("const A: &str = \"https://build01.corp.com/\";\n");
         assert!(has(&found, "build01.corp.com"), "{found:#?}");
+    }
+
+    #[test]
+    fn what_holds_in_one_kind_of_file_is_not_global() {
+        // The repo of a recipe.toml and a tests.toml is the repository's own name there...
+        for file in ["recipe.toml", "tests.toml"] {
+            let path = format!("units/demo/{file}");
+            let found = found(&[(path.as_str(), "repo = \"hgl-ai\"\nunit = \"demo\"\n")]);
+            assert!(found.is_empty(), "{file}: {found:#?}");
+        }
+        // ...and nowhere else: not in source, and not as another field.
+        let in_source = found_one("const REPO: &str = \"hgl-ai\";\nlet repo = \"hgl-ai\";\n");
+        assert!(has(&in_source, "hgl-ai"), "{in_source:#?}");
+        let in_unit = found(&[("units/demo/unit.toml", "repo = \"hgl-ai\"\n")]);
+        assert!(has(&in_unit, "hgl-ai"), "{in_unit:#?}");
+        // The dialect's path is no owner of a URL; an owner field that says it is one.
+        assert!(
+            found_one("owner = \"draft\"\n")
+                .iter()
+                .any(|f| f.contains("draft"))
+        );
+        // A GraphQL alias of v2 is a seat here, as any role id is.
+        assert!(has(&found_one("let seat = \"r1\";\n"), "r1"));
     }
 
     fn found_one(text: &str) -> Vec<String> {

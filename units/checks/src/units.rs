@@ -197,11 +197,14 @@ pub fn check(input: &Input) -> Result<Report> {
                 && !common.contains(id.as_str())
                 && !provided.contains(id.as_str())
             {
-                out.push(Finding::new(
-                    "unprovided",
-                    &path,
-                    format!("consumes {id}, which no unit provides"),
-                ));
+                out.push(
+                    Finding::new(
+                        "unprovided",
+                        &path,
+                        format!("consumes {id}, which no unit provides"),
+                    )
+                    .advisory(),
+                );
             }
         }
     }

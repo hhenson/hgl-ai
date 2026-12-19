@@ -101,3 +101,38 @@ fn a_file_that_is_not_json_is_found_without_a_base() {
     repo.stage();
     assert_output(repo.check("contracts", &[]), 3, &["not-json"]);
 }
+
+/// A contract that is deleted while a kept one takes its place at the kept path: whatever
+/// git shows for it (a rename onto the path, a change), the kept schema and example are
+/// still compared with the base's, content for content.
+#[test]
+fn a_kept_file_that_takes_the_place_of_a_deleted_one_is_still_compared() {
+    let repo = Fixture::new();
+    repo.init();
+    let old = "contracts/demo/evt.demo.old.v1";
+    let wide = r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"n":{"type":"integer"},"m":{"type":"integer"}}}"#;
+    repo.write(&format!("{old}.schema.json"), wide);
+    repo.write(&format!("{old}.examples/ok/one.json"), r#"{"id":"a"}"#);
+    repo.write(&format!("{old}.examples/bad/one.json"), "{}");
+    repo.write(&format!("{ID}.schema.json"), wide);
+    repo.write(&format!("{ID}.examples/ok/one.json"), r#"{"id":"b"}"#);
+    repo.write(&format!("{ID}.examples/bad/one.json"), "{}");
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+    // The old contract goes (no unit names it); the kept one loses a field and its example
+    // is changed to what the deleted one had.
+    for file in ["schema", "examples/ok/one", "examples/bad/one"] {
+        let name = if file == "schema" {
+            format!("{old}.schema.json")
+        } else {
+            format!("{old}.{file}.json")
+        };
+        std::fs::remove_file(repo.root().join(name)).unwrap();
+    }
+    repo.write(
+        &format!("{ID}.schema.json"),
+        &wide.replace(r#","m":{"type":"integer"}"#, ""),
+    );
+    repo.write(&format!("{ID}.examples/ok/one.json"), r#"{"id":"a"}"#);
+    run(&repo, 3, &["field-removed", "example-changed"]);
+}

@@ -78,14 +78,17 @@ pub fn lock_errors(lock: &str, text: &str, known: &BTreeSet<Package>) -> Vec<Fin
 }
 
 /// A version's numbers and the range that a semver-compatible update stays in: its major
-/// version, or for `0.x` its minor.
+/// version, or for `0.x` its minor, or for `0.0.x` its patch.
 fn numbers(version: &str) -> Option<([u64; 3], String)> {
     let core = version.split(['-', '+']).next()?;
     let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
     let major = parts.next()??;
     let minor = parts.next()??;
     let patch = parts.next()??;
-    let range = if major == 0 {
+    // Cargo's compatible range: a major version, a minor below 1, a patch below 0.1.
+    let range = if major == 0 && minor == 0 {
+        format!("0.0.{patch}")
+    } else if major == 0 {
         format!("0.{minor}")
     } else {
         major.to_string()
@@ -133,6 +136,7 @@ pub fn lagging(locks: &[(String, String)], known: &BTreeSet<Package>) -> Vec<Fin
                         key.0, key.0
                     ),
                 )
+                .advisory()
             })
         })
         .collect()
@@ -245,6 +249,8 @@ mod tests {
         assert!(lagging(&locks("1.9.0", "2.0.0")).is_empty());
         assert!(lagging(&locks("0.3.9", "0.4.0")).is_empty());
         assert_eq!(lagging(&locks("0.4.1", "0.4.2")).len(), 1);
+        // 0.0.1 and 0.0.2 are incompatible: two ranges.
+        assert!(lagging(&locks("0.0.1", "0.0.2")).is_empty());
         // A path package has no source and is never third-party.
         let path = lock(&[("demo", "0.1.0", None)]);
         assert!(lagging(&[("a".into(), path.clone()), ("b".into(), path)]).is_empty());

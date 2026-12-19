@@ -377,3 +377,25 @@ fn a_refused_change_runs_no_other_check() {
         );
     }
 }
+
+#[test]
+fn a_consumed_contract_that_no_unit_provides_is_reported_and_does_not_fail_the_gate() {
+    let gate = Gate::new();
+    // Units land one at a time: a unit may read a contract before its provider has landed.
+    gate.change(&[(
+        "units/tree/unit.toml",
+        "name = \"tree\"\njob = \"Does tree.\"\nplatforms = [\"linux-x86_64\"]\nprovides = []\nconsumes = [\"evt.tree.changed.v1\"]\n",
+    )]);
+    let out = gate.run(&[]);
+    let all = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    assert!(
+        all.lines()
+            .any(|l| l.starts_with("units/tree/unit.toml: unprovided (advisory)")),
+        "the advisory is not shown:\n{all}"
+    );
+}

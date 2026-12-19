@@ -65,7 +65,12 @@ pub fn renames(root: &Path, commit: &str) -> Result<Diff> {
             "--",
         ],
     )?;
-    let mut fields = nul_fields(&output);
+    parse_name_status(&output)
+}
+
+/// Git's `--name-status -z` output: a status, then one path, or two for a rename or a copy.
+pub fn parse_name_status(output: &str) -> Result<Diff> {
+    let mut fields = nul_fields(output);
     let mut diff = Diff::default();
     while let Some(status) = fields.next() {
         let old = fields
@@ -84,8 +89,14 @@ pub fn renames(root: &Path, commit: &str) -> Result<Diff> {
             Some(b'D') => {
                 diff.removed.insert(old);
             }
-            Some(b'M') => {
+            // A typechange (a file that became a link, or the reverse) changes the path.
+            Some(b'M' | b'T') => {
                 diff.modified.insert(old);
+            }
+            // A copy names a second path, which is new; the first stays as it was.
+            Some(b'C') => {
+                let new = fields.next().context("missing copied path in git diff")?;
+                diff.added.insert(new.to_owned());
             }
             _ => {}
         }
@@ -152,5 +163,21 @@ mod tests {
             diff.touched().into_iter().collect::<Vec<_>>(),
             ["new", "old"]
         );
+    }
+
+    #[test]
+    fn every_status_of_git_is_read_and_a_copy_consumes_both_paths() {
+        // A rename over a kept path, a typechange, a copy (two paths), then an addition:
+        // had the copy's second path stayed unread, `new.txt` would be a status.
+        let out = "R100\0old\0kept\0T\0link\0C75\0from\0to\0A\0new.txt\0M\0m\0D\0gone\0";
+        let diff = parse_name_status(out).unwrap();
+        assert_eq!(
+            diff.moved,
+            BTreeMap::from([("kept".to_owned(), "old".to_owned())])
+        );
+        assert_eq!(diff.removed, set(&["old", "gone"]));
+        assert_eq!(diff.modified, set(&["link", "m"]));
+        assert_eq!(diff.added, set(&["to", "new.txt"]));
+        assert!(parse_name_status("C75\0from\0").is_err());
     }
 }

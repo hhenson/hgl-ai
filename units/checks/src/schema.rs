@@ -201,11 +201,34 @@ fn node(old: &Value, new: &Value, at: &str, out: &mut Comparison) {
     }
 }
 
-/// Whether `value` holds `key` as a property name, at any depth.
-pub fn carries(value: &Value, key: &str) -> bool {
-    match value {
-        Value::Object(map) => map.contains_key(key) || map.values().any(|v| carries(v, key)),
-        Value::Array(items) => items.iter().any(|v| carries(v, key)),
+/// Whether `value`, an example, holds the property that `compare` listed in `added` by
+/// its path (`properties.a.properties.x`, through `items`, `additionalProperties` and
+/// the branches of `oneOf`), at that place and not elsewhere. An example that is a whole
+/// message (exactly `env` and `body`) is read by its `body`, as the schema describes it.
+/// A property name with a `.` in it cannot be told from a path: it is not found.
+pub fn carries_at(value: &Value, path: &str) -> bool {
+    let value = match value {
+        Value::Object(map) if map.len() == 2 && map.contains_key("env") => {
+            map.get("body").unwrap_or(value)
+        }
+        _ => value,
+    };
+    let tokens: Vec<&str> = path.split('.').collect();
+    reach(value, &tokens)
+}
+
+fn reach(value: &Value, tokens: &[&str]) -> bool {
+    let Some((&token, rest)) = tokens.split_first() else {
+        return true;
+    };
+    match (token, value) {
+        ("properties", Value::Object(map)) => match rest.split_first() {
+            Some((name, rest)) => map.get(*name).is_some_and(|v| reach(v, rest)),
+            None => false,
+        },
+        ("items", Value::Array(items)) => items.iter().any(|v| reach(v, rest)),
+        ("additionalProperties", Value::Object(map)) => map.values().any(|v| reach(v, rest)),
+        (branch, _) if branch.starts_with("oneOf[") => reach(value, rest),
         _ => false,
     }
 }
@@ -322,9 +345,28 @@ mod tests {
     }
 
     #[test]
-    fn an_example_carries_a_key_at_any_depth() {
-        let v = json!({"a": [{"b": {"note": 1}}]});
-        assert!(carries(&v, "note"));
-        assert!(!carries(&v, "other"));
+    fn an_example_carries_a_property_at_its_path_only() {
+        let v = json!({"a": [{"b": {"note": 1}}], "env": {"id": "x"}});
+        assert!(carries_at(
+            &v,
+            "properties.a.items.properties.b.properties.note"
+        ));
+        assert!(!carries_at(&v, "properties.note"));
+        assert!(!carries_at(&v, "properties.b.properties.note"));
+        // A key of the envelope is no mask for a new field of the body.
+        let message = json!({"env": {"id": "x", "kind": "k"}, "body": {"n": 1}});
+        assert!(carries_at(&message, "properties.n"));
+        assert!(!carries_at(&message, "properties.id"));
+        assert!(!carries_at(&message, "properties.env"));
+        // A map's values, and a branch of oneOf, stand for the same place.
+        let map = json!({"m": {"k": {"x": 1}}});
+        assert!(carries_at(
+            &map,
+            "properties.m.additionalProperties.properties.x"
+        ));
+        assert!(carries_at(
+            &map,
+            "properties.m.oneOf[0].additionalProperties.properties.x"
+        ));
     }
 }

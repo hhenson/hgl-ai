@@ -19,6 +19,7 @@ use hgl_ai_kit::command::{Ctx, Done};
 use serde_json::{Value, json};
 
 use crate::{
+    diff::Diff,
     finding::{Finding, Report},
     options::Options,
     schema,
@@ -117,6 +118,16 @@ fn named_ids(head: &dyn Source) -> Result<BTreeSet<String>> {
 
 /// The file checks of `ci v3-contracts`, and with a base the comparison.
 pub fn check(input: &Input) -> Result<Report> {
+    let diff = if input.base.is_some() {
+        input.diff()?
+    } else {
+        Diff::default()
+    };
+    check_with(input, &diff)
+}
+
+/// `check`, against the change `diff` that the base and the head make.
+fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
     let mut report = Report::new("contracts");
     let head = input.head.as_ref();
     let head_paths = contract_paths(head)?;
@@ -162,7 +173,6 @@ pub fn check(input: &Input) -> Result<Report> {
         base_paths.iter().map(String::as_str),
         head_paths.iter().map(String::as_str),
     );
-    let diff = input.diff()?;
     let named = named_ids(head)?;
     // Files that are gone: an example of a contract that stays is a changed example; a
     // contract that is gone, with its files, is a major version that went.
@@ -207,7 +217,9 @@ pub fn check(input: &Input) -> Result<Report> {
         let Some((id, kind)) = classify(path) else {
             continue;
         };
-        if diff.modified.contains(path) {
+        // A kept file that the change touched and that differs: whether git shows it as
+        // modified, typechanged or the target of a rename over it.
+        if base.read(path)? != head.read(path)? {
             if kind == "schema" {
                 changed_schema(&mut report, input, path, &id, &new_examples)?;
             } else {
@@ -248,15 +260,14 @@ fn changed_schema(
     }
     let ok_dir = format!("{id}.examples/ok/");
     for property in found.added {
-        let name = property.rsplit('.').next().unwrap_or(&property);
         let has_origin = new_examples
             .iter()
-            .any(|(p, v)| p.starts_with(&ok_dir) && schema::carries(v, name));
+            .any(|(p, v)| p.starts_with(&ok_dir) && schema::carries_at(v, &property));
         if !has_origin {
             report.push(Finding::new(
                 "no-example",
                 path,
-                format!("{property} is new and no new ok example carries {name}"),
+                format!("{property} is new and no new ok example carries it at that place"),
             ));
         }
     }
@@ -267,6 +278,33 @@ fn changed_schema(
 mod tests {
     use super::*;
     use crate::source::Mem;
+
+    #[test]
+    fn a_kept_file_that_git_shows_as_a_rename_target_is_still_compared() {
+        // Git reports a deleted file and a kept one it resembles as `R old -> kept`: the
+        // kept path is then in `moved` and not in `modified`. Its content decides.
+        let base = contract(&schema(""));
+        let mut head = contract(&schema("").replace(r#""id":{"type":"string"},"#, ""));
+        head[1].1 = r#"{"id":"b"}"#.into();
+        let diff = Diff {
+            moved: [(
+                format!("{ID}.schema.json"),
+                "contracts/demo/gone".to_owned(),
+            )]
+            .into(),
+            removed: ["contracts/demo/gone".to_owned()].into(),
+            ..Diff::default()
+        };
+        let mut both = diff;
+        both.moved.insert(
+            format!("{ID}.examples/ok/one.json"),
+            "contracts/demo/gone2".into(),
+        );
+        let report = check_with(&input(head, Some(base)), &both).unwrap();
+        let rules: Vec<&str> = report.findings().iter().map(|f| f.rule).collect();
+        assert!(rules.contains(&"field-removed"), "{rules:?}");
+        assert!(rules.contains(&"example-changed"), "{rules:?}");
+    }
 
     const ID: &str = "contracts/demo/evt.demo.done.v1";
 
