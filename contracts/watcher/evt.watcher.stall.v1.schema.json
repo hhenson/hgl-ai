@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.watcher.stall: one thing past its limit. v2 has no such message (kind stall has no publisher); each watcher reports by note. The kinds are v2's fleet-health Finding (crates/build-client/src/fleet_health.rs, tag kind, snake_case; an absent Option is null), the disk watcher's level (crates/watchers/src/host_disk.rs), the Ready watchdog (crates/gh/src/routing/watchdog.rs), and the card's cases that v2 lacks, marked added. `limit` is added to each, and `since` to each but stuck_bridge and dispatch_idle, whose `since` is v2's. Timed kinds, each a wait past a limit, require `since` and `limit`: nightly, stale_bridge, stuck_bridge, queued_build, idle_priority_seat, priority_activity_unknown, dispatch_idle, ready_stalled, unread_inbox, schedule_missed, restart_hold, reboot_pending, not_run_wait, forge_aside; overdue_build requires `since`, its limit being the recipe's run time-out in timeout_secs. Kinds with no time keep both optional: missing_bridge, unreachable_builder, non_active_builder, builder_restarts, shutdown_requeues (a count in REQUEUE_WINDOW), priority_evidence_unavailable, disk (a level under min_free_gb). not_run_wait names the work to try again by `target` (added): a build (build_id), a test run (run_id) or a gate (pr and head), and carries no other target's fields.",
+  "description": "evt.watcher.stall: one thing past its limit. v2 has no such message (kind stall has no publisher); each watcher reports by note. The kinds are v2's fleet-health Finding (crates/build-client/src/fleet_health.rs, tag kind, snake_case; an absent Option is null), the disk watcher's level (crates/watchers/src/host_disk.rs), the Ready watchdog (crates/gh/src/routing/watchdog.rs), and the card's cases that v2 lacks, marked added. `limit` is added to each, and `since` to each but stuck_bridge and dispatch_idle, whose `since` is v2's. Timed kinds, each a wait past a limit, require `since` and `limit`: nightly, stale_bridge, stuck_bridge, queued_build, idle_priority_seat, priority_activity_unknown, dispatch_idle, ready_stalled, unread_inbox, schedule_missed, scheduler_stale, restart_hold, reboot_pending, not_run_wait, forge_aside; overdue_build requires `since`, its limit being the recipe's run time-out in timeout_secs. Kinds with no time keep both optional: missing_bridge, unreachable_builder, non_active_builder, builder_restarts, shutdown_requeues (a count in REQUEUE_WINDOW), priority_evidence_unavailable, disk (a level under min_free_gb). not_run_wait names the work to try again by `target` (added): a build (build_id), a test run (run_id) or a gate (pr and head), and carries no other target's fields; its source is the seat's not-run wait in doc.state.seat.",
   "oneOf": [
     {
       "type": "object",
@@ -38,8 +38,8 @@
             "string",
             "null"
           ],
-          "pattern": "^[A-Za-z0-9_-]{1,64}$",
-          "description": "A build id."
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "A build id: v2's check_build_id (crates/proto/src/build.rs), as req.builder.again's id (#2428)."
         },
         "problem": {
           "type": "string",
@@ -448,8 +448,8 @@
           "type": "array",
           "items": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9_-]{1,64}$",
-            "description": "A build id."
+            "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+            "description": "A build id: v2's check_build_id (crates/proto/src/build.rs), as req.builder.again's id (#2428)."
           }
         },
         "since": {
@@ -494,8 +494,8 @@
         },
         "build_id": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{1,64}$",
-          "description": "A build id."
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "A build id: v2's check_build_id (crates/proto/src/build.rs), as req.builder.again's id (#2428)."
         },
         "elapsed_secs": {
           "type": "integer",
@@ -546,8 +546,8 @@
         },
         "build_id": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{1,64}$",
-          "description": "A build id."
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "A build id: v2's check_build_id (crates/proto/src/build.rs), as req.builder.again's id (#2428)."
         },
         "elapsed_secs": {
           "type": "integer",
@@ -1113,6 +1113,101 @@
     },
     {
       "type": "object",
+      "description": "v2's stale scheduler heartbeat (HB_STALE, crates/proto/src/timer/wire.rs; checked by doctor, scheduler_check_at in crates/install/src/doctor.rs), which #2399 moves to the watcher. Its limit is scheduler_stale. The signal is the scheduler's heartbeat document, doc.scheduler.heartbeat (v2's Hb at HGL_TIMERS/hb, written every HB_EVERY, 30 s, while it holds the lease). A stopped scheduler sends no tick, so the watcher checks the heartbeat's age on each tick of its schedule and also on each change of a doc.state.host document (a bridge heartbeat that state folded), which arrives with no tick: no timer of its own. Stale: the check's time less the heartbeat's at is over the limit, or there is no heartbeat.",
+      "properties": {
+        "kind": {
+          "const": "scheduler_stale"
+        },
+        "instance": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "v2 Hb.instance, <host>:<pid>, cut at 128 as the console shows it (crates/console/src/schedules.rs)."
+        },
+        "lease": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "v2 Hb.lease: the token of the lease the scheduler holds."
+        },
+        "last_heartbeat": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "v2 Hb.at, as a stamp: when the last heartbeat was written."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when): last_heartbeat; with no heartbeat, the first check that found none."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,31}$",
+              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "instance",
+        "lease",
+        "last_heartbeat",
+        "since",
+        "limit"
+      ],
+      "oneOf": [
+        {
+          "description": "A heartbeat is recorded and is older than the limit.",
+          "properties": {
+            "instance": {
+              "type": "string"
+            },
+            "lease": {
+              "type": "integer"
+            },
+            "last_heartbeat": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "description": "No heartbeat is recorded (v2: `no scheduler heartbeat recorded`): instance, lease and last_heartbeat are null.",
+          "properties": {
+            "instance": {
+              "const": null
+            },
+            "lease": {
+              "const": null
+            },
+            "last_heartbeat": {
+              "const": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "type": "object",
       "description": "Added (the card): a restart hold that was not cleared.",
       "properties": {
         "kind": {
@@ -1208,7 +1303,7 @@
     },
     {
       "type": "object",
-      "description": "Added (the card): a seat that waits on a role's build that was not run. The coordinator asks it again with req.builder.again (coordinator card). The other targets' fields are absent.",
+      "description": "Added (the card): a seat that waits on a role's build that was not run. Source: doc.state.seat waits with on build and result not-run; build_id is its build_id, since its since, task the seat's task. The coordinator asks it again with req.builder.again (coordinator card). The other targets' fields are absent.",
       "properties": {
         "kind": {
           "const": "not_run_wait"
@@ -1263,8 +1358,8 @@
         },
         "build_id": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{1,64}$",
-          "description": "A build id."
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "A build id: v2's check_build_id (crates/proto/src/build.rs), as req.builder.again's id (#2428)."
         },
         "target": {
           "const": "build",
@@ -1294,7 +1389,7 @@
     },
     {
       "type": "object",
-      "description": "Added (the card): a seat that waits on a role's test run that was not run. The coordinator asks it again with req.tester.again (coordinator card). The other targets' fields are absent.",
+      "description": "Added (the card): a seat that waits on a role's test run that was not run. Source: doc.state.seat waits with on test and result not-run; run_id is its run_id, since its since. The coordinator asks it again with req.tester.again (coordinator card). The other targets' fields are absent.",
       "properties": {
         "kind": {
           "const": "not_run_wait"
@@ -1349,8 +1444,8 @@
         },
         "run_id": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_-]{1,64}$",
-          "description": "A test run id."
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "A test run id: v2's check_build_id (crates/proto/src/build.rs), as req.tester.again's id (#2428)."
         },
         "target": {
           "const": "run",
@@ -1380,7 +1475,7 @@
     },
     {
       "type": "object",
-      "description": "Added (the card): a gate whose build or tests were not run, which the lander waits on. The coordinator asks it again with a new req.lander.land for the pull request at the head (coordinator card); the task gives the repository. It names no build or run: build_id and run_id are absent.",
+      "description": "Added (the card): a gate whose build or tests were not run, which the lander waits on. Source: doc.state.seat waits with on gate and result not-run; task, pr, head and since are its own, seat the seat that has the task. The coordinator asks it again with a new req.lander.land for the pull request at the head (coordinator card); the task gives the repository. It names no build or run: build_id and run_id are absent.",
       "properties": {
         "kind": {
           "const": "not_run_wait"

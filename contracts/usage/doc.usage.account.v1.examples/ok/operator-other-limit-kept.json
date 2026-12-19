@@ -1,0 +1,48 @@
+{
+  "runtime": "codex",
+  "account": "0a1b2c3d4e5f",
+  "host": "host-1",
+  "observed_at": "20261218T193000Z",
+  "collected_at": "20261218T193100Z",
+  "source_age_s": 60,
+  "buckets": [
+    {
+      "scope": "all",
+      "window": "5h",
+      "used_pct": 100,
+      "resets_at": "20261218T200000Z"
+    },
+    {
+      "scope": "all",
+      "window": "week",
+      "used_pct": 40,
+      "resets_at": "20261221T000000Z"
+    }
+  ],
+  "exhaustion": [
+    {
+      "scope": "all",
+      "window": "5h",
+      "observed_at": "20261218T173000Z",
+      "resets_at": "20261218T200000Z"
+    }
+  ],
+  "limit_reached": "primary",
+  "place": 88960,
+  "operator": {
+    "windows": [
+      {
+        "scope": "all",
+        "window": "week",
+        "until": "20261221T000000Z",
+        "request": "ov-20261218-080",
+        "place": 88910
+      }
+    ],
+    "limit_reached": {
+      "limit": "secondary",
+      "request": "ov-20261218-080",
+      "place": 88910
+    }
+  }
+}

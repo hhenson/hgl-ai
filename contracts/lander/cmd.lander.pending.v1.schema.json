@@ -1,15 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "cmd.lander.pending: `hgl-ai land pending`, read by the operator before drop and by the controller role. It takes no request file. An example is one run.",
+  "description": "cmd.lander.pending: `hgl-ai land pending`, read by the operator before drop and by the controller role. An example is one run, as the kit plays it (#2418 kit/src/testing/contract.rs command, command_player.rs): an ok one is run and what it printed is checked against this schema, so a malformed result is found there; a bad one is a malformed invocation, which must fail with its exit (1 where it names none). The player answers a run with the first ok example, by file name, whose args are the run's: [\"pending\"] is two-asks; an outcome that the arguments do not select, such as hub-away, is chosen by name (CommandPlayer::answer).",
   "properties": {
     "args": {
       "type": "array",
       "items": {
         "type": "string",
-        "minLength": 1
+        "pattern": "^(--host-file|[A-Za-z0-9_][A-Za-z0-9_.-]{0,99})$"
       },
-      "description": "After `hgl-ai`: land pending [REPO] --json."
+      "description": "After `hgl-ai land`, as the kit runs a unit's command (health is [\"health\"]): pending [REPO]. REPO is v2's check_repo with no leading - (crates/hgl-ai/src/cmd/gh/crossing.rs check_repo), so an option is never a repository. The kit adds --json and takes it and --host-file FILE out before it matches a run to an example (kit command::parse), so an example names no --json. --host-file names the host file whose hub the command reads: hub-away names one whose hub is not there."
     },
     "result": {
       "oneOf": [
@@ -42,12 +42,12 @@
               "revision": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Added (the card: drop names the revision of its entry): rises at each change of the entry."
+                "description": "Added (the card: drop names the revision of its entry): rises at each change of the entry. It counts within the entry only, as doc.lander.queue has it: drop names request too."
               },
               "request": {
                 "type": "string",
                 "pattern": "^[A-Za-z0-9_-]{1,160}$",
-                "description": "Added: the req.lander.land or override that made the ask (v2 names it by notes stream and seq)."
+                "description": "Added: the req.lander.land or override that made the ask (v2 names it by notes stream and seq); doc.lander.queue's request, which drop names."
               },
               "under_way": {
                 "type": "boolean",
@@ -89,7 +89,7 @@
           ]
         }
       ],
-      "description": "The JSON result, or the error."
+      "description": "The JSON result, or the error: where exit is not 0 the kit prints {error}, whose text is the command's, so an example need not give it."
     },
     "exit": {
       "enum": [
@@ -97,12 +97,15 @@
         1,
         10
       ],
-      "description": "0 done, 1 failed, 10 the hub cannot be reached. oneOf binds each to its result: 0 with the list, 1 and 10 with the error."
+      "description": "0 done, 1 failed (or a malformed invocation), 10 the hub cannot be reached. oneOf binds each to its result: 0 with the list, 1 and 10 with the error where there is one."
+    },
+    "request": {
+      "enum": [],
+      "description": "It takes no request file."
     }
   },
   "required": [
     "args",
-    "result",
     "exit"
   ],
   "oneOf": [
@@ -115,7 +118,10 @@
         "exit": {
           "const": 0
         }
-      }
+      },
+      "required": [
+        "result"
+      ]
     },
     {
       "description": "Failed, or the hub cannot be reached: the error.",

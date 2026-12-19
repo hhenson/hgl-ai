@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "merged-6ce3e09259a08d6b5be3ec83",
+    "id": "merged-41fdf0408b02ab4ff0be2c90",
     "kind": "evt.lander.landed",
     "v": 1,
     "time": "20261218T170000Z",
@@ -21,13 +21,13 @@
       {
         "unit": "rules",
         "platforms": [
-          "linux"
+          "linux-x86_64"
         ]
       },
       {
         "unit": "state",
         "platforms": [
-          "linux"
+          "linux-x86_64"
         ]
       }
     ],

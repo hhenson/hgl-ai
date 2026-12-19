@@ -1,12 +1,9 @@
 {
   "args": [
-    "coordinator",
     "why",
     "hgl-ai#2391",
-    "--json"
+    "--host-file",
+    "hub-away.toml"
   ],
-  "result": {
-    "error": "the hub cannot be reached"
-  },
   "exit": 10
 }

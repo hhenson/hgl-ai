@@ -55,6 +55,30 @@
       "type": "integer",
       "minimum": 1,
       "description": "Added: for a revert, the revision taken again."
+    },
+    "renumbered": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "One hold brought back.",
+        "properties": {
+          "was": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Its id in the document taken."
+          },
+          "id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The fresh id rules gave it, from dispatch_hold.next."
+          }
+        },
+        "required": [
+          "was",
+          "id"
+        ]
+      },
+      "description": "Added (req.rules.set: dispatch_hold.next is a high-water mark): for a revert or a write of the whole dispatch_hold section, each hold brought back that was not in force, with its fresh id. Absent: none."
     }
   },
   "required": [

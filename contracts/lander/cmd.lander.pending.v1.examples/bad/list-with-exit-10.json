@@ -1,9 +1,0 @@
-{
-  "args": [
-    "land",
-    "pending",
-    "--json"
-  ],
-  "result": [],
-  "exit": 10
-}

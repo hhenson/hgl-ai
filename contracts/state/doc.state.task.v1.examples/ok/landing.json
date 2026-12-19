@@ -16,12 +16,33 @@
       "recipient": "coordinator",
       "at": "20261218T190000Z"
     },
+    "builder-b1": {
+      "seq": 116052,
+      "kind": "receipt",
+      "sender": "builder-b1",
+      "recipient": "impl-1",
+      "at": "20261218T165624Z"
+    },
     "seat-ctl": {
       "seq": 116068,
       "kind": "note",
       "sender": "impl-1",
       "recipient": "seat-ctl",
       "at": "20261218T171000Z"
+    },
+    "coordinator": {
+      "seq": 116900,
+      "kind": "approved",
+      "sender": "coordinator",
+      "recipient": "lander",
+      "at": "20261219T090000Z"
+    },
+    "arch-1": {
+      "seq": 116300,
+      "kind": "signoff",
+      "sender": "coordinator",
+      "recipient": "arch-1",
+      "at": "20261218T180000Z"
     },
     "lander": {
       "seq": 116900,
@@ -38,10 +59,14 @@
       "review": false,
       "created_at": "20261218T163400Z",
       "last": {
+        "seq": 116420,
+        "kind": "ready",
+        "sender": "impl-1",
+        "recipient": "coordinator",
+        "at": "20261218T190000Z"
+      },
+      "handoff": {
         "seq": 115922,
-        "kind": "assign",
-        "sender": "seat-ctl",
-        "recipient": "impl-1",
         "at": "20261218T163359Z"
       }
     }
@@ -55,7 +80,7 @@
     "since": "20261219T090000Z"
   },
   "folded": {
-    "place": 116900,
-    "id": "coordinator-20261219T090000Z-approved-2385"
+    "place": 116904,
+    "id": "route-e74119515b6ab568067f23720f3220f4b403cde29a0e835ef9fd4ef435892c83"
   }
 }

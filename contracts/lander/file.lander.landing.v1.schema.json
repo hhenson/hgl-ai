@@ -39,7 +39,10 @@
               },
               "gpt_review_waiver": {
                 "type": "boolean",
-                "description": "Always refused when true."
+                "enum": [
+                  false
+                ],
+                "description": "v2's validate_gates refuses true (crates/config/src/github.rs:688: no batch review support), so only false is allowed."
               },
               "carry_same_patch": {
                 "type": "boolean"
@@ -105,10 +108,25 @@
               "verdicts": {
                 "type": "array",
                 "items": {
-                  "type": "string",
-                  "minLength": 1
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "enum": [
+                        "linux",
+                        "mac",
+                        "macos",
+                        "windows"
+                      ],
+                      "description": "v2's name, an OS only (crates/proto/src/build.rs verdict_platform: mac is macOS). It names one platform: linux is linux-x86_64, mac and macos are macos-arm64 (5-build-and-change.md: Linux and macOS for short are x86_64 Linux and arm64 macOS, the two with builders), windows is windows-x86_64 (the one Windows platform that page names)."
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
+                      "description": "A platform: an operating system and a processor, as file.unit.v1 names it (5-build-and-change.md: x86_64 Linux and arm64 Linux are two platforms). v2 names an OS only (crates/proto/src/build.rs Platform, verdict_platform); file.lander.landing's verdicts maps those names."
+                    }
+                  ]
                 },
-                "description": "The gate's platforms (v2 checks no form)."
+                "description": "The gate's platforms: v2's OS-only names, each mapped to one platform, or platforms by name."
               },
               "at_ready": {
                 "type": "boolean"
@@ -185,15 +203,19 @@
                       "type": "array",
                       "items": {
                         "type": "string",
-                        "minLength": 1
-                      }
+                        "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
+                        "description": "A platform: an operating system and a processor, as file.unit.v1 names it (5-build-and-change.md: x86_64 Linux and arm64 Linux are two platforms). v2 names an OS only (crates/proto/src/build.rs Platform, verdict_platform); file.lander.landing's verdicts maps those names."
+                      },
+                      "description": "The platforms of its gate."
                     },
                     "left_out": {
                       "type": "array",
                       "items": {
                         "type": "string",
-                        "minLength": 1
-                      }
+                        "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
+                        "description": "A platform: an operating system and a processor, as file.unit.v1 names it (5-build-and-change.md: x86_64 Linux and arm64 Linux are two platforms). v2 names an OS only (crates/proto/src/build.rs Platform, verdict_platform); file.lander.landing's verdicts maps those names."
+                      },
+                      "description": "The platforms of its gate that the settings leave out (the row of 5-build-and-change.md)."
                     }
                   },
                   "required": [

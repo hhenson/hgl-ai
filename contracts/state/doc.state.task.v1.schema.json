@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.state.task.<repo>.<n>: one task. v2 keeps every task in one text table, state key tasks (crates/gh/src/tasks.rs NotesIndex, render); this is one row of it, with its trees, folded from events. Added: its row of the claimable queue, its open work and its closing (queue, pending, slot, landed, closed_at), which v2 keeps in the backlog and caps keys (#2391).",
+  "description": "doc.state.task.<repo>.<n>: one task. v2 keeps every task in one text table, state key tasks (crates/gh/src/tasks.rs NotesIndex, render); this is one row of it, with its trees, folded from events. Added: its row of the claimable queue, its priority, its open work and its closing (queue, priority, pending, slot, landed, closed_at), which v2 keeps in the backlog and caps keys (#2391). Two streams give places (contracts/common/hub.toml): every `seq` here is a note's place in NOTE (note.>), as v2's are seqs of its notes stream; `folded.place` and `landed.place` are places in EVT (evt.>). State folds events: it takes a note from the event that names it, the evt.coordinator.decision that issued it (its `note`) or the evt.bridge.turn that admitted it (its trigger), and keys it by its NOTE place, so a note named by both is folded once.",
   "properties": {
     "repo": {
       "type": "string",
@@ -15,12 +15,12 @@
     },
     "last": {
       "type": "object",
-      "description": "v2's by_task: the task's last note.",
+      "description": "v2's by_task: the task's last note, whichever seats it is between (NotesIndex::add).",
       "properties": {
         "seq": {
           "type": "integer",
           "minimum": 1,
-          "description": "The note's place."
+          "description": "The note's place: its number in NOTE (note.>), never in EVT."
         },
         "kind": {
           "type": "string",
@@ -85,7 +85,7 @@
           "seq": {
             "type": "integer",
             "minimum": 1,
-            "description": "The note's place."
+            "description": "The note's place: its number in NOTE (note.>), never in EVT."
           },
           "kind": {
             "type": "string",
@@ -141,7 +141,7 @@
           "at"
         ]
       },
-      "description": "v2's by_seat: the last note of the task at each seat, by seat."
+      "description": "v2's by_seat: the last note of the task at each seat, by seat. NotesIndex::add files each note under both its sender and its recipient (`all` for a note to every seat), so the newest note is at both, and `last` is that note too."
     },
     "trees": {
       "type": "array",
@@ -170,12 +170,12 @@
           },
           "last": {
             "type": "object",
-            "description": "v2's LastNote (crates/gh/src/tasks.rs).",
+            "description": "v2's LastNote (crates/gh/src/tasks.rs) of the tree's seat, as render takes it (NotesIndex::get_seat): the newer of `seats`' entry for this seat and for `all`. Each such note refreshes it; absent while neither has one (v2's `-`).",
             "properties": {
               "seq": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "The note's place."
+                "description": "The note's place: its number in NOTE (note.>), never in EVT."
               },
               "kind": {
                 "type": "string",
@@ -230,6 +230,26 @@
               "recipient",
               "at"
             ]
+          },
+          "handoff": {
+            "type": "object",
+            "description": "Added (#2399: v2's fleet_priority.rs join, which times an idle priority seat's assignment, moves to these documents): the assignment that this tree works, v2's TreeRecord handoff_seq, or seq where it has none (join: handoff_seq.max(seq)), with that note's time, which v2's gather reads from the notes stream by its seq. From the evt.bridge.turn of a turn in this tree: the newest assign or sendback in its trigger, or the note whose turn made the tree. A later note of another kind, a review or an end does not change it; a newer assign or sendback that a turn in this tree runs (a handoff) replaces it, and a handoff to another seat is that seat's tree's. The watcher's assignment time is the later of `at` and created_at (join's assigned_at), and the assignment is `note #seq`; absent, the tree's created_at (join's `tree CREATED`).",
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The note's place: its number in NOTE (note.>), never in EVT."
+              },
+              "at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "The note's time, v2's Note.created_at, as the turn's trigger has it."
+              }
+            },
+            "required": [
+              "seq",
+              "at"
+            ]
           }
         },
         "required": [
@@ -247,7 +267,7 @@
       "properties": {
         "priority": {
           "type": "boolean",
-          "description": "v2's QueueRow.priority: the repository's priority label is present; false, its ready label."
+          "description": "v2's QueueRow.priority: the repository's priority label is present; false, its ready label. While the row is present it equals `priority`."
         },
         "created_at": {
           "type": "string",
@@ -259,6 +279,10 @@
         "priority",
         "created_at"
       ]
+    },
+    "priority": {
+      "type": "boolean",
+      "description": "Added (#2399: v2's fleet_priority.rs join, which finds an idle seat that holds an owner-priority task, moves to this document): the open issue carries its repository's priority label (v2 WorkLabel::Priority), as the names of the last evt.forge.issue issue-labelled folded have it; absent, false. It does not follow claimability, as `queue` does: a claim, a block, an assignment, a note or a handoff leaves it, and only the next issue-labelled changes it. join counts it only while the task is open (no closed_at). v2's other source, a task sequence's priority (crates/gh/src/sequence.rs recorded_priority), has no event in v3: not folded."
     },
     "pending": {
       "type": "array",
@@ -274,7 +298,7 @@
           "seq": {
             "type": "integer",
             "minimum": 1,
-            "description": "The place of the assign or sendback note."
+            "description": "The place in NOTE of the assign or sendback note: v2's Assignment.seq, the seq of that note in its notes stream, which cap.rs fold keys the row by. Before admission it is the `note.seq` of the evt.coordinator.decision that issued the note; at admission the evt.bridge.turn names the same place in its trigger."
           },
           "class": {
             "type": "string",
@@ -291,7 +315,7 @@
           },
           "in_flight": {
             "type": "boolean",
-            "description": "v2's in_flight: a note not yet admitted at its seat; absent, false."
+            "description": "v2's in_flight: a note not yet admitted at its seat; absent, false. True from the decision that issued the note until an evt.bridge.turn of that seat names its place in its trigger."
           }
         },
         "required": [
@@ -337,7 +361,7 @@
         "place": {
           "type": "integer",
           "minimum": 1,
-          "description": "A place in the hub's stream: a number that only rises."
+          "description": "The place in EVT (evt.>) of the last event folded, a number that only rises there; never a note's NOTE place."
         },
         "id": {
           "type": "string",
@@ -357,7 +381,7 @@
         "seq": {
           "type": "integer",
           "minimum": 1,
-          "description": "The place of the assign or sendback note that took the slot."
+          "description": "The place in NOTE of the assign or sendback note that took the slot, as `pending` has it."
         }
       },
       "required": [
@@ -371,7 +395,7 @@
         "place": {
           "type": "integer",
           "minimum": 1,
-          "description": "The place of the evt.lander.landed message."
+          "description": "The place in EVT of the evt.lander.landed message."
         }
       },
       "required": [

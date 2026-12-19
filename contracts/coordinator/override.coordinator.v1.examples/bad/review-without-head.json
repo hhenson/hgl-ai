@@ -12,7 +12,8 @@
     "way": "step",
     "item": {
       "repo": "hgl-ai",
-      "issue": 2385
+      "issue": 2385,
+      "pr": 2431
     },
     "value": {
       "step": "review",

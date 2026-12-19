@@ -6,7 +6,7 @@
     "trigger": {
       "type": "integer",
       "minimum": 0,
-      "description": "v2's trigger: the place of the message the decision answers, or 0."
+      "description": "v2's trigger: the place of the message the decision answers, or 0. Here a place in EVT (evt.>): the coordinator reads events, where v2's trigger is a seq of its notes stream. The note that the decision issues is `note`, a place in NOTE."
     },
     "rule": {
       "type": "string",
@@ -92,6 +92,51 @@
       "required": [
         "request"
       ]
+    },
+    "note": {
+      "type": "object",
+      "description": "Added (#2391: state folds doc.state.task's pending and slot from events, and before a turn admits it an assign or sendback is in no other event): the note that this decision issued, as the hub acknowledged it. v2's cap.rs fold keys a pending row by that note's seq in its notes stream, and evt.bridge.turn names the note by the same place in its trigger, so state keys the row by it and admission finds it. The coordinator publishes the note first, its about.step naming this decision's id, and then this decision with the note's place; a step cut short between the two finds its note by that id and does not publish a second one. Required for an applied assign or sendback; absent where the decision was not acted on.",
+      "properties": {
+        "stream": {
+          "const": "NOTE",
+          "description": "The stream of note.> (contracts/common/hub.toml)."
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The note's number in NOTE: v2's Assignment.seq, doc.state.task's pending and slot seq."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The note's envelope id: v2's event id rule."
+        },
+        "time": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "The note's env.time, v2's Note.created_at: the `at` of doc.state.task's last and seats for this note."
+        },
+        "class": {
+          "type": "string",
+          "enum": [
+            "simple",
+            "standard",
+            "complex"
+          ],
+          "description": "The note's class where it sets one (note.assign, note.sendback): v2's Assignment.class, as cap.rs fold takes it from the note."
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The note's branch where it names one (note.sendback): v2's Assignment.branch."
+        }
+      },
+      "required": [
+        "stream",
+        "seq",
+        "id",
+        "time"
+      ]
     }
   },
   "required": [
@@ -102,5 +147,67 @@
     "reason",
     "candidates",
     "state"
+  ],
+  "oneOf": [
+    {
+      "description": "An applied assign or sendback: it names its note.",
+      "properties": {
+        "state": {
+          "const": "applied"
+        },
+        "action": {
+          "enum": [
+            "assign",
+            "sendback"
+          ]
+        }
+      },
+      "required": [
+        "note"
+      ]
+    },
+    {
+      "description": "An applied step of another action: it names its note where it issued one (review, signoff, landed, closed, pin, debug, write-tests, a pass to the controller seat), and none where it asks or records only.",
+      "properties": {
+        "state": {
+          "const": "applied"
+        },
+        "action": {
+          "enum": [
+            "review",
+            "escalate",
+            "forward",
+            "rejected_receipt",
+            "candidate",
+            "superseded",
+            "carried",
+            "park",
+            "alert",
+            "signoff",
+            "land",
+            "landed",
+            "closed",
+            "pin",
+            "debug",
+            "write-tests",
+            "again",
+            "release",
+            "block",
+            "unblock"
+          ]
+        }
+      }
+    },
+    {
+      "description": "Not acted on: no note was issued.",
+      "properties": {
+        "state": {
+          "const": "not-acted"
+        },
+        "note": {
+          "enum": []
+        }
+      }
+    }
   ]
 }

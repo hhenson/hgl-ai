@@ -36,14 +36,15 @@
         "body": {
           "merge": {
             "merge_commit": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
-            "resulting_main": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+            "resulting_main": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            "previous_main": "9b8a7c6d5e4f30211203f4e5d6c7b8a9f0e1d2c3"
           },
           "units": [
             {
               "unit": "contracts",
               "platforms": [
-                "linux",
-                "macos"
+                "linux-x86_64",
+                "macos-arm64"
               ]
             }
           ],

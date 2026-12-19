@@ -115,9 +115,10 @@
             "type": "array",
             "items": {
               "type": "string",
-              "minLength": 1
+              "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
+              "description": "A platform: an operating system and a processor, as file.unit.v1 names it (5-build-and-change.md: x86_64 Linux and arm64 Linux are two platforms). v2 names an OS only (crates/proto/src/build.rs Platform, verdict_platform); file.lander.landing's verdicts maps those names."
             },
-            "description": "The platforms of its gate, as v2's verdicts name them (v2 checks no form)."
+            "description": "The platforms of its gate."
           }
         },
         "required": [

@@ -48,9 +48,10 @@
             "type": "array",
             "items": {
               "type": "string",
-              "minLength": 1
+              "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
+              "description": "A platform: an operating system and a processor, as file.unit.v1 names it (5-build-and-change.md: x86_64 Linux and arm64 Linux are two platforms). v2 names an OS only (crates/proto/src/build.rs Platform, verdict_platform); file.lander.landing's verdicts maps those names."
             },
-            "description": "The platforms of its gate, as v2's verdicts name them (v2 checks no form)."
+            "description": "The platforms of its gate."
           }
         },
         "required": [
@@ -117,11 +118,10 @@
               "status": {
                 "type": "string",
                 "enum": [
-                  "holds",
                   "missing",
                   "fails"
                 ],
-                "description": "v2's Status."
+                "description": "v2's Status, less holds: a line that held is not unmet."
               },
               "record": {
                 "type": "string",
@@ -153,7 +153,7 @@
   ],
   "oneOf": [
     {
-      "description": "By the landing rules: mark rules or absent.",
+      "description": "By the landing rules: mark rules or absent, and no override record.",
       "properties": {
         "mark": {
           "const": "rules"
@@ -162,6 +162,10 @@
           "required": [
             "previous_main"
           ]
+        },
+        "override": {
+          "enum": [],
+          "description": "Absent: the record is an override's alone."
         }
       }
     },
@@ -183,10 +187,14 @@
       ]
     },
     {
-      "description": "By the owner's own hand.",
+      "description": "By the owner's own hand, and no override record.",
       "properties": {
         "mark": {
           "const": "owner"
+        },
+        "override": {
+          "enum": [],
+          "description": "Absent: the record is an override's alone."
         }
       },
       "required": [

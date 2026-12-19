@@ -56,9 +56,13 @@
               "architect",
               "triage",
               "implementor",
-              "reviewer"
+              "reviewer",
+              "debugger",
+              "test-writer",
+              "pin-updater",
+              "screen"
             ],
-            "description": "A role: v2's roles."
+            "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408)."
           },
           "runtime": {
             "type": "string",

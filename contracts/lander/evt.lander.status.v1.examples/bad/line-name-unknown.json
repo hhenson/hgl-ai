@@ -48,7 +48,7 @@
         "item": 5,
         "name": "gate",
         "status": "missing",
-        "record": "macos: not run: no builder of the platform is up"
+        "record": "macos-arm64: not run: no builder of the platform is up"
       },
       {
         "item": 6,
@@ -79,8 +79,8 @@
       {
         "unit": "contracts",
         "platforms": [
-          "linux",
-          "macos"
+          "linux-x86_64",
+          "macos-arm64"
         ]
       }
     ],

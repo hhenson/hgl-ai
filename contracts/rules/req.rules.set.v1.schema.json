@@ -9,7 +9,7 @@
       "description": "A key of doc.rules: a section (`fleet`); for a map section, a section and one key of it (`caps.impl-1.implementor`); for a map field of a section that is not a map, the section, the field and one key of it (`fleet.open_prs.hgl-ai`, one repository's cap; `fleet.open_prs` alone is not a key), added for workflow 8, which sets one cap and keeps the other rules; or `dispatch_hold.<id>` for one hold. The map key's part is v2's check_repo (crates/proto/src/build.rs), with `=` for a schedule's name (v2's timer names)."
     },
     "value": {
-      "description": "The new value, checked against doc.rules before it is written: for a section, the section; for a key of a map, its value; for a hold, the Hold, whose id must be the document's next (rules then raises next). null removes it (v2's state del, caps_unset, hold clear)."
+      "description": "The new value, checked against doc.rules before it is written: for a section, the section; for a key of a map, its value; for a hold, the Hold, whose id must be the document's next (rules then raises next). null removes it (v2's state del, caps_unset, hold clear). Added for the whole dispatch_hold section (doc.rules: next is never lowered): rules writes next as the larger of its current next and the value's, keeps the id of each hold in force now, gives each other hold a fresh id from next in id order (v2's Holds::add), and names them in evt.rules.changed's renumbered; null clears every hold and keeps next."
     },
     "reason": {
       "type": "string",
@@ -25,7 +25,7 @@
     "revert": {
       "type": "integer",
       "minimum": 1,
-      "description": "Added (`hgl-ai rules revert`): in place of key and value, the document as it stood at this revision becomes a new revision."
+      "description": "Added (`hgl-ai rules revert`): in place of key and value, the document as it stood at this revision becomes a new revision, save dispatch_hold.next, a high-water mark (doc.rules): rules keeps the larger of the current next and the reverted one, keeps the id of each hold in force now, and gives each hold the revert brings back a fresh id from next in id order, named in evt.rules.changed's renumbered. A clear of a hold's old id then clears nothing."
     },
     "by": {
       "type": "string",

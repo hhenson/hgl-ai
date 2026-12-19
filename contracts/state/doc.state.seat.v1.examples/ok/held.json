@@ -7,7 +7,8 @@
   "held": {
     "id": 7,
     "reason": "disk check",
-    "queued": 2
+    "queued": 2,
+    "rules": 41
   },
   "state": "held",
   "activity": {

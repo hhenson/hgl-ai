@@ -14,10 +14,10 @@
   "body": {
     "failure": "build_not_run",
     "kind": "WAIT",
-    "line": "hgl-ai#2410: macos not run WAIT",
+    "line": "hgl-ai#2410: macos-arm64 not run WAIT",
     "retry": true,
     "missing_platforms": [
-      "macos"
+      "macos-arm64"
     ],
     "main": "2e1f00112233445566778899aabbccddeeff0011",
     "request": "land-2410-2"

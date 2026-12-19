@@ -10,7 +10,7 @@
         "next": {
           "type": "integer",
           "minimum": 0,
-          "description": "The next id to give; kept after the last clear, so an id is never reused."
+          "description": "The next id to give (v2's Holds.next); kept after the last clear, so an id is never reused. Never lowered: a revert or a write of the whole section keeps the larger of the current next and the new one, and gives each hold it brings back a fresh id from next (req.rules.set)."
         },
         "holds": {
           "type": "array",
@@ -21,7 +21,7 @@
               "id": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "v2's hold id: rules gives the next one."
+                "description": "v2's hold id: rules gives the next one. Unique while the hold is in force; a hold a revert or a section write brings back is given a fresh one (req.rules.set)."
               },
               "host": {
                 "type": "string",
@@ -35,7 +35,7 @@
                   "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
                   "description": "A seat name: v2's seat rule."
                 },
-                "description": "The seats it covers; absent, every seat but the controller."
+                "description": "The seats it covers; absent, every seat but the controller (v2's Hold::covers). A restart hold names none and covers every seat of its host, the controller too."
               },
               "reason": {
                 "type": "string",
@@ -61,7 +61,7 @@
               },
               "restart": {
                 "type": "boolean",
-                "description": "Added (the card: deploy's restart hold, which has no end and which the bridge answers with evt.bridge.drain)."
+                "description": "Added (the card: deploy's restart hold, which has no end and which the bridge answers with evt.bridge.drain): workflow 7 stops every seat of one named host."
               }
             },
             "required": [
@@ -72,22 +72,31 @@
             ],
             "oneOf": [
               {
-                "description": "A restart hold (deploy's): it has no end, and stays until it is cleared.",
+                "description": "A restart hold (deploy's, workflow 7): one named host, every seat it serves, the controller too, so no seats; no end, it stays until deploy clears it.",
                 "properties": {
                   "restart": {
                     "const": true
                   },
+                  "host": {
+                    "type": "string",
+                    "description": "Required: the host to stop."
+                  },
+                  "seats": {
+                    "enum": [],
+                    "description": "Absent: the hold covers every seat of the host, the controller too (unlike v2's default, which spares the controller)."
+                  },
                   "until": {
-                    "type": "null",
-                    "description": "No until (the card: a restart hold stays through the reboot until deploy clears it). With the field's string type above, no value passes: until is absent."
+                    "enum": [],
+                    "description": "Absent: a restart hold stays through the reboot until deploy clears it (the card)."
                   }
                 },
                 "required": [
-                  "restart"
+                  "restart",
+                  "host"
                 ]
               },
               {
-                "description": "Any other hold: restart is false or absent, and until may be set.",
+                "description": "Any other hold: restart is false or absent; host, seats and until as v2's Hold, with v2's default seat scope.",
                 "properties": {
                   "restart": {
                     "const": false
@@ -104,7 +113,7 @@
       "type": "object",
       "additionalProperties": {
         "type": "object",
-        "description": "v2's Capability (crates/proto/src/caps.rs). An implementor or reviewer cell has complexity and risk; the other roles have neither.",
+        "description": "v2's Capability (crates/proto/src/caps.rs). Capability::check: an implementor or reviewer cell has complexity and risk; the other roles have neither.",
         "properties": {
           "v": {
             "const": 1
@@ -121,9 +130,13 @@
               "architect",
               "triage",
               "implementor",
-              "reviewer"
+              "reviewer",
+              "debugger",
+              "test-writer",
+              "pin-updater",
+              "screen"
             ],
-            "description": "A role: v2's roles."
+            "description": "A role: v2's Role (crates/proto/src/kinds.rs); debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408), as #2416's evt.bridge.seat."
           },
           "complexity": {
             "type": "string",
@@ -153,6 +166,47 @@
           "v",
           "seat",
           "role"
+        ],
+        "oneOf": [
+          {
+            "description": "Graded: an implementor or a reviewer names a complexity and a risk (Capability::check).",
+            "properties": {
+              "role": {
+                "enum": [
+                  "implementor",
+                  "reviewer"
+                ]
+              }
+            },
+            "required": [
+              "complexity",
+              "risk"
+            ]
+          },
+          {
+            "description": "Any other role carries neither (Capability::check).",
+            "properties": {
+              "role": {
+                "enum": [
+                  "controller",
+                  "architect",
+                  "triage",
+                  "debugger",
+                  "test-writer",
+                  "pin-updater",
+                  "screen"
+                ]
+              },
+              "complexity": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "risk": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              }
+            }
+          }
         ]
       },
       "description": "The capability cells, by `<seat>.<role>`: v2's HGL_CAPS bucket, key cap.<seat>.<role>."
@@ -217,9 +271,20 @@
                         "number",
                         "null"
                       ],
-                      "minimum": 0,
-                      "maximum": 100,
-                      "description": "Stop at this percent used (more than 0), or null."
+                      "description": "Stop at this percent used, more than 0 and at most 100 (Policy::validate, crates/proto/src/usage_dispatch.rs: 0.0 < p && p <= 100.0), or null or absent: none. 0 passes both of the last two branches, so oneOf refuses it.",
+                      "oneOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 100
+                        },
+                        {
+                          "const": 0
+                        }
+                      ]
                     }
                   },
                   "required": [
@@ -765,7 +830,7 @@
       "type": "array",
       "items": {
         "type": "object",
-        "description": "v2's SeatConfig ([[seat]], crates/config/src/lib.rs), Binding flattened in.",
+        "description": "v2's SeatConfig ([[seat]], crates/config/src/lib.rs), Binding flattened in. A seat of a model role has v2's binding, exactly one of model and tier (Config::resolve); a pin-updater seat runs no model (page 2) and has no binding.",
         "properties": {
           "name": {
             "type": "string",
@@ -779,9 +844,13 @@
               "architect",
               "triage",
               "implementor",
-              "reviewer"
+              "reviewer",
+              "debugger",
+              "test-writer",
+              "pin-updater",
+              "screen"
             ],
-            "description": "A role: v2's roles."
+            "description": "A role: v2's Role (crates/proto/src/kinds.rs); debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408), as #2416's evt.bridge.seat."
           },
           "runtime": {
             "type": "string",
@@ -839,7 +908,7 @@
             "type": "array",
             "items": {
               "type": "object",
-              "description": "v2's Binding: exactly one of model and tier.",
+              "description": "v2's Binding: exactly one of model and tier (Config::resolve, crates/config/src/lib.rs: give `model` or `tier`, not both).",
               "properties": {
                 "runtime": {
                   "type": "string",
@@ -880,6 +949,32 @@
               },
               "required": [
                 "runtime"
+              ],
+              "oneOf": [
+                {
+                  "description": "A pinned model, no tier.",
+                  "properties": {
+                    "tier": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    }
+                  },
+                  "required": [
+                    "model"
+                  ]
+                },
+                {
+                  "description": "A tier of a family, no model.",
+                  "properties": {
+                    "model": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    }
+                  },
+                  "required": [
+                    "tier"
+                  ]
+                }
               ]
             }
           },
@@ -894,8 +989,95 @@
         },
         "required": [
           "name",
-          "role",
-          "runtime"
+          "role"
+        ],
+        "oneOf": [
+          {
+            "description": "A model role with a pinned model, no tier (Config::resolve).",
+            "properties": {
+              "role": {
+                "enum": [
+                  "controller",
+                  "architect",
+                  "triage",
+                  "implementor",
+                  "reviewer",
+                  "debugger",
+                  "test-writer",
+                  "screen"
+                ]
+              },
+              "tier": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              }
+            },
+            "required": [
+              "runtime",
+              "model"
+            ]
+          },
+          {
+            "description": "A model role with a tier of a family, no model (Config::resolve).",
+            "properties": {
+              "role": {
+                "enum": [
+                  "controller",
+                  "architect",
+                  "triage",
+                  "implementor",
+                  "reviewer",
+                  "debugger",
+                  "test-writer",
+                  "screen"
+                ]
+              },
+              "model": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              }
+            },
+            "required": [
+              "runtime",
+              "tier"
+            ]
+          },
+          {
+            "description": "Added (page 2: the pin updater is a role that runs no model): a pin-updater seat has no binding and no fallback.",
+            "properties": {
+              "role": {
+                "const": "pin-updater"
+              },
+              "runtime": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "profile": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "family": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "tier": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "model": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "effort": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "fallback": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              }
+            }
+          }
         ]
       },
       "description": "v2's [[seat]] tables: the card's seats (model, account, role). v2's field `seats` is `seat` on the wire (#[serde(rename = \"seat\")], crates/config/src/lib.rs)."
@@ -1058,8 +1240,8 @@
           },
           "build": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9_-]{1,64}$",
-            "description": "Where deploy set the pin after a roll-back: the build put back."
+            "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+            "description": "Where deploy set the pin after a roll-back: the build put back, a build id (v2's check_build_id, crates/proto/src/build.rs)."
           },
           "until": {
             "type": "string",
@@ -1287,7 +1469,7 @@
           },
           "roles": {
             "type": "array",
-            "description": "The roles whose notes it reads (v2's Role), each once, at least one.",
+            "description": "The roles whose notes it reads (v2's Role, with #2416's added roles), each once, at least one.",
             "items": {
               "type": "string",
               "enum": [
@@ -1295,7 +1477,11 @@
                 "architect",
                 "triage",
                 "implementor",
-                "reviewer"
+                "reviewer",
+                "debugger",
+                "test-writer",
+                "pin-updater",
+                "screen"
               ]
             }
           },
@@ -1312,15 +1498,13 @@
               "review",
               "sendback",
               "land-ask",
-              "batch",
-              "wake",
-              "defer"
+              "batch"
             ],
-            "description": "v2's ScreenAction. `answer` has a reply; close, review, sendback, land-ask and batch have none."
+            "description": "v2's ScreenAction, as ScreenRule::validate (crates/proto/src/screen.rs:102-116) takes it in a rule: `answer` has a nonblank reply; close, review, sendback, land-ask and batch have none. wake and defer are decisions of the log (ScreenLog), never a rule's."
           },
           "reply": {
             "type": "string",
-            "description": "The answer's text; empty or absent unless `action` is answer."
+            "description": "The answer's text, not blank; empty or absent unless `action` is answer (ScreenRule::validate)."
           },
           "cites": {
             "type": "string",
@@ -1372,7 +1556,7 @@
             "type": "string",
             "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$",
             "maxLength": 200,
-            "description": "Why the rule was last moved back to shadow; one nonempty line of at most MAX_REASON (200) bytes in v2, on a rule in shadow."
+            "description": "Why the rule was last moved back to shadow; one nonempty line of at most MAX_REASON (200) bytes, only on a rule in shadow (ScreenRule::validate, screen.rs:137-146)."
           }
         },
         "required": [
@@ -1386,27 +1570,100 @@
         ],
         "oneOf": [
           {
-            "description": "In act: act_thread is required (ScreenRule::validate, crates/proto/src/screen.rs:128: a rule in act needs the owner thread that names it).",
+            "description": "In act: act_thread is required (ScreenRule::validate, crates/proto/src/screen.rs:128: a rule in act needs the owner thread that names it), and no shadow_reason (screen.rs:137: a shadow reason is on a rule in shadow). Then the action's reply rule.",
             "properties": {
               "mode": {
                 "const": "act"
+              },
+              "shadow_reason": {
+                "enum": [],
+                "description": "Absent."
               }
             },
             "required": [
               "mode",
               "act_thread"
+            ],
+            "oneOf": [
+              {
+                "description": "answer: a reply that is not blank (ScreenRule::validate, screen.rs:103).",
+                "properties": {
+                  "action": {
+                    "const": "answer"
+                  },
+                  "reply": {
+                    "type": "string",
+                    "pattern": "[^\\s]"
+                  }
+                },
+                "required": [
+                  "reply"
+                ]
+              },
+              {
+                "description": "close, review, sendback, land-ask or batch: no reply, empty or absent (ScreenRule::validate, screen.rs:104-109).",
+                "properties": {
+                  "action": {
+                    "enum": [
+                      "close",
+                      "review",
+                      "sendback",
+                      "land-ask",
+                      "batch"
+                    ]
+                  },
+                  "reply": {
+                    "const": ""
+                  }
+                }
+              }
             ]
           },
           {
-            "description": "In shadow, or mode absent (shadow): no act_thread (ScreenRule::validate, crates/proto/src/screen.rs:134: a rule in shadow has no act thread). With the field's string type above, no value passes: act_thread is absent.",
+            "description": "In shadow, or mode absent (shadow): no act_thread (ScreenRule::validate, crates/proto/src/screen.rs:134: a rule in shadow has no act thread). Then the action's reply rule.",
             "properties": {
               "mode": {
                 "const": "shadow"
               },
               "act_thread": {
-                "type": "null"
+                "enum": [],
+                "description": "Absent."
               }
-            }
+            },
+            "oneOf": [
+              {
+                "description": "answer: a reply that is not blank (ScreenRule::validate, screen.rs:103).",
+                "properties": {
+                  "action": {
+                    "const": "answer"
+                  },
+                  "reply": {
+                    "type": "string",
+                    "pattern": "[^\\s]"
+                  }
+                },
+                "required": [
+                  "reply"
+                ]
+              },
+              {
+                "description": "close, review, sendback, land-ask or batch: no reply, empty or absent (ScreenRule::validate, screen.rs:104-109).",
+                "properties": {
+                  "action": {
+                    "enum": [
+                      "close",
+                      "review",
+                      "sendback",
+                      "land-ask",
+                      "batch"
+                    ]
+                  },
+                  "reply": {
+                    "const": ""
+                  }
+                }
+              }
+            ]
           }
         ]
       }

@@ -1,8 +1,7 @@
 {
   "args": [
-    "land",
     "pending",
-    "--json"
+    "demo"
   ],
   "result": [],
   "exit": 0

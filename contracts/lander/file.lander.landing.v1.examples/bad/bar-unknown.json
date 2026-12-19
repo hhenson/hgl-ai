@@ -30,17 +30,17 @@
         "units": {
           "contracts": {
             "verdicts": [
-              "linux",
-              "macos"
+              "linux-x86_64",
+              "macos-arm64"
             ]
           },
           "lander": {
             "verdicts": [
-              "linux",
-              "macos"
+              "linux-x86_64",
+              "macos-arm64"
             ],
             "left_out": [
-              "macos"
+              "macos-arm64"
             ]
           }
         }

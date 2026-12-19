@@ -1,9 +1,8 @@
 {
   "args": [
-    "coordinator",
     "why",
     "hgl-ai#2391",
-    "--json"
+    "--all"
   ],
-  "exit": 0
+  "exit": 1
 }

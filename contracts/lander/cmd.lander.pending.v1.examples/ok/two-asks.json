@@ -1,8 +1,6 @@
 {
   "args": [
-    "land",
-    "pending",
-    "--json"
+    "pending"
   ],
   "result": [
     {

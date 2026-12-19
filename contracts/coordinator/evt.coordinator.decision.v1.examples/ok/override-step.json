@@ -22,6 +22,13 @@
     "override": {
       "request": "ov-20261218-030",
       "over": "impl-1"
+    },
+    "note": {
+      "stream": "NOTE",
+      "seq": 116071,
+      "id": "coordinator-20261218T170000Z-assign-2385",
+      "time": "20261218T170000Z",
+      "class": "complex"
     }
   }
 }

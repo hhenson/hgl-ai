@@ -1,9 +1,7 @@
 {
   "args": [
-    "coordinator",
     "why",
-    "hgl-ai#2391",
-    "--json"
+    "hgl-ai#2391"
   ],
   "result": {
     "task": {
@@ -28,6 +26,7 @@
         "reason": "waits on hgl-ai#2410"
       }
     ],
+    "taken": [],
     "blocked": {
       "task": {
         "repo": "hgl-ai",

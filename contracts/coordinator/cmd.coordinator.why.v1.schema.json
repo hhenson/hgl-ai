@@ -1,17 +1,18 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "cmd.coordinator.why: `hgl-ai coordinator why TASK`, read by the operator before an override. v2 has two commands: `route list` and `sequence status`; neither gives a revision. It takes no request file. An example is one run.",
+  "description": "cmd.coordinator.why: `hgl-ai coordinator why TASK`, read by the operator before an override. v2 has two commands: `route list` and `sequence status`; neither gives a revision. An example is one run, as the kit plays it (#2418 kit/src/testing/contract.rs command, command_player.rs): an ok one is run and what it printed is checked against this schema, so a malformed result is found there; a bad one is a malformed invocation, which must fail with its exit (1 where it names none). The player answers a run with the first ok example, by file name, whose args are the run's; an outcome that the arguments do not select, such as hub-away, is chosen by name (CommandPlayer::answer).",
   "properties": {
     "args": {
       "type": "array",
       "items": {
-        "type": "string"
+        "type": "string",
+        "pattern": "^(why|--host-file|[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}\\.toml|[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}#[1-9][0-9]{0,18})$"
       },
-      "description": "After `hgl-ai`: coordinator why TASK [--json]; TASK is REPO#N."
+      "description": "After `hgl-ai coordinator`, as the kit runs a unit's command (health is [\"health\"]): why TASK, TASK is REPO#N. The kit adds --json and takes it and --host-file FILE out before it matches a run to an example (kit command::parse), so an example names no --json. --host-file names the host file whose hub the command reads: hub-away names one whose hub is not there."
     },
     "result": {
-      "description": "The JSON result where exit is 0, and the error where it is not (the branches below bind them)."
+      "description": "The JSON result where exit is 0; where it is not, the kit prints {error}, whose text is the command's, so an example need not give it (the branches below bind them)."
     },
     "exit": {
       "enum": [
@@ -19,12 +20,15 @@
         1,
         10
       ],
-      "description": "0 done, 1 failed (no such task), 10 the hub cannot be reached."
+      "description": "0 done, 1 failed (no such task, or a malformed invocation), 10 the hub cannot be reached."
+    },
+    "request": {
+      "enum": [],
+      "description": "It takes no request file."
     }
   },
   "required": [
     "args",
-    "result",
     "exit"
   ],
   "oneOf": [
@@ -358,18 +362,62 @@
                 }
               ],
               "description": "v2's `sequence status` dispatch where it is blocked, with the document's revision; null where the task is not blocked."
+            },
+            "taken": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "description": "A release in force: the bridge's task document of the task at that seat (#2416 doc.bridge.task.<seat>.<repo>.<n> taken).",
+                "properties": {
+                  "seat": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                    "description": "The seat the bridge took the task from. No note of another writer starts a turn of the task there until a decision gives it a step again."
+                  },
+                  "step": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                    "description": "The step that the release names (taken.step): the id of the coordinator's decision for that step."
+                  },
+                  "release": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                    "description": "The req.bridge.release that wrote it (taken.request)."
+                  },
+                  "at": {
+                    "type": "string",
+                    "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                    "description": "taken.at."
+                  },
+                  "published": {
+                    "type": "boolean",
+                    "description": "A decision with the step's id is on record (decisions lists it). false: the coordinator refused the step after the bridge took the task, or has not published it yet. The coordinator then passes the task to the controller seat (an escalate decision, in decisions), and the next `step` takes the task on, to another seat or back to this one."
+                  }
+                },
+                "required": [
+                  "seat",
+                  "step",
+                  "release",
+                  "published"
+                ]
+              },
+              "description": "Added (the card, way out: a release written for a step that was refused does no harm, and `why` shows it): every seat the task is taken from, [] where none, with or without a block."
             }
           },
           "required": [
             "task",
             "decisions",
+            "taken",
             "blocked"
           ]
         }
-      }
+      },
+      "required": [
+        "result"
+      ]
     },
     {
-      "description": "Not done: exit 1 (no such task) or 10 (the hub cannot be reached), with the error, as contracts/README.md has a command's exit code.",
+      "description": "Not done: exit 1 (no such task, or a malformed invocation) or 10 (the hub cannot be reached), with the error where the example gives it, as contracts/README.md has a command's exit code.",
       "properties": {
         "exit": {
           "enum": [

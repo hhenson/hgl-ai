@@ -1,11 +1,8 @@
 {
   "args": [
-    "land",
     "pending",
-    "--json"
+    "--host-file",
+    "hub-away.toml"
   ],
-  "result": {
-    "error": "the hub cannot be reached"
-  },
   "exit": 10
 }

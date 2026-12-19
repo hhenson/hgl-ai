@@ -22,8 +22,8 @@
       {
         "unit": "contracts",
         "platforms": [
-          "linux",
-          "macos"
+          "linux-x86_64",
+          "macos-arm64"
         ]
       }
     ],

@@ -36,12 +36,12 @@
           "revision": {
             "type": "integer",
             "minimum": 1,
-            "description": "Added (the card: drop names the revision of its entry): rises at each change of the entry."
+            "description": "Added (the card: drop names the revision of its entry): rises at each change of the entry. It counts within the entry only: a new entry for the same PR and head can have the same revision, and request tells them apart."
           },
           "request": {
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]{1,160}$",
-            "description": "Added: the req.lander.land or override that made the ask (v2 names it by notes stream and seq)."
+            "description": "Added: the req.lander.land or override that made the ask (v2 names it by notes stream and seq). An ask for the same head while the entry is listed changes the entry and keeps its request, as v2's fold keeps the first seq (crates/gh/src/land/queue.rs apply); an ask after the entry left the queue is a new entry with its own. drop names it."
           },
           "under_way": {
             "type": "boolean",

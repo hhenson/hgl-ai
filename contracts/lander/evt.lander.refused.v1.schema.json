@@ -41,9 +41,10 @@
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^[a-z0-9_-]{1,32}$"
+        "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
+        "description": "A platform: an operating system and a processor, as file.unit.v1 names it (5-build-and-change.md: x86_64 Linux and arm64 Linux are two platforms). v2 names an OS only (crates/proto/src/build.rs Platform, verdict_platform); file.lander.landing's verdicts maps those names."
       },
-      "description": "v2's missing_platforms."
+      "description": "v2's missing_platforms, each a platform: v2's OS-only name is mapped as file.lander.landing's verdicts has it."
     },
     "main": {
       "type": "string",

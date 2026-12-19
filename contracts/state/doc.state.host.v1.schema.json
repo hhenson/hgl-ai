@@ -135,9 +135,13 @@
               "architect",
               "triage",
               "implementor",
-              "reviewer"
+              "reviewer",
+              "debugger",
+              "test-writer",
+              "pin-updater",
+              "screen"
             ],
-            "description": "A role: v2's roles."
+            "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408)."
           },
           "runtime": {
             "type": "string",
@@ -229,11 +233,12 @@
           },
           "held": {
             "type": "object",
-            "description": "v2's SeatHeld.",
+            "description": "v2's SeatHeld, as evt.bridge.seat has it (#2416). Either the hold was read, and it names the hold and the rules revision; or, v2's exception, it could not be read: no id, and no revision need be given.",
             "properties": {
               "id": {
                 "type": "integer",
-                "minimum": 0
+                "minimum": 0,
+                "description": "v2 SeatHeld.id: the hold's id; absent only where the hold could not be read (held to be safe)."
               },
               "reason": {
                 "type": "string",
@@ -244,11 +249,34 @@
               "queued": {
                 "type": "integer",
                 "minimum": 0
+              },
+              "rules": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Added (card): the revision of the rules document the hold acts on, folded from evt.bridge.seat held.rules (#2416). Required where the hold was read."
               }
             },
             "required": [
               "reason",
               "queued"
+            ],
+            "oneOf": [
+              {
+                "required": [
+                  "id",
+                  "rules"
+                ],
+                "description": "The hold was read."
+              },
+              {
+                "properties": {
+                  "id": {
+                    "enum": [],
+                    "description": "Absent (no value passes an empty enum)."
+                  }
+                },
+                "description": "The hold could not be read (v2's `the dispatch hold could not be read: ...`)."
+              }
             ]
           },
           "activity": {

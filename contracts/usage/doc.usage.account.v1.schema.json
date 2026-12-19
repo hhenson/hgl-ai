@@ -115,11 +115,13 @@
           "observed_at",
           "resets_at"
         ]
-      }
+      },
+      "description": "v2's exhaustion, kept by inherit_exhaustion (crates/proto/src/usage.rs) at each reading: from the document before it, each window at 100% with a reset and each entry, whose reset is after the reading's observed_at, the latest reset per window. v2 dispatch stops the window on it before its bucket (crates/gh/src/sequence/dispatch/usage.rs observation). A held window (operator) has none: a rewrite removes that window's entry, and a reading in the hold adds none for it, since the operator's figure is its source and the reading's figure for it is not kept. Every other window's entry stands. From the hold's until a reading supplies the window again, and v2's rule holds for it."
     },
     "limit_reached": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "description": "v2's limit_reached: the limit that the reading's source says was reached (codex rate_limit_reached_type), naming no window; v2 dispatch stops the account on it before any window. Each reading sets or clears it. A rewrite sets it aside (operator.limit_reached): the document then has none, and while any window is held a reading's limit of that name is not kept, while one of another name is."
     },
     "unparsed": {
       "type": "array",
@@ -163,7 +165,7 @@
     },
     "operator": {
       "type": "object",
-      "description": "Added (the card's rewrite): the windows whose figures are the operator's, each held with its own source. The fold, in place order: a rewrite (override.usage) sets the windows it names, each with that rewrite's request and place, and leaves every other hold as it was; a reading replaces the buckets of the windows not held and leaves each held window's figure; a hold ends at its own until (override.usage: each bucket holds until its resets_at), and from then a reading supplies that window. So after a 5-hour hold ends, a later reading supplies the 5-hour bucket while the weekly bucket keeps the first rewrite's figure, and a second rewrite of the 5-hour window leaves the first rewrite's weekly hold. Absent when no window is held.",
+      "description": "Added (the card's rewrite): the windows whose figures are the operator's, each held with its own source. The fold, in place order: a rewrite (override.usage) sets the windows it names, each with that rewrite's request and place, and leaves every other hold as it was; a reading replaces the buckets of the windows not held and leaves each held window's figure; a hold ends at its own until (override.usage: each bucket holds until its resets_at), and from then a reading supplies that window. So after a 5-hour hold ends, a later reading supplies the 5-hour bucket while the weekly bucket keeps the first rewrite's figure, and a second rewrite of the 5-hour window leaves the first rewrite's weekly hold. Precedence for a held window until its until, as v2 dispatch checks (limit_reached, then exhaustion, then the bucket): the operator's figure alone. A rewrite removes the window's exhaustion and sets limit_reached aside; a reading in the hold brings neither back for it, nor its own figure. So a rewrite that corrects a false exhaustion reopens the window, also after another reading. Every other stop stands: another window's exhaustion or bucket, and a limit of another name. A rewrite to 100% stops the window by its own figure. Absent when no window is held.",
       "properties": {
         "windows": {
           "type": "array",
@@ -203,6 +205,32 @@
             ]
           },
           "description": "The windows held, by scope and window as buckets name them, each with its own hold and source."
+        },
+        "limit_reached": {
+          "type": "object",
+          "description": "The provider's limit that a rewrite set aside: a rewrite folded while the document has a limit_reached sets that limit aside, in place of any earlier one. While this object is present a reading's limit_reached of this name is not kept, and one of another name is. It ends with the holds (operator absent), and from then a reading's limit counts again. Absent where no limit was set aside.",
+          "properties": {
+            "limit": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The limit's name, as limit_reached had it."
+            },
+            "request": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "A message id: v2's event id rule. The override.usage request that set it aside."
+            },
+            "place": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The place of that rewrite's override record (page 3)."
+            }
+          },
+          "required": [
+            "limit",
+            "request",
+            "place"
+          ]
         }
       },
       "required": [

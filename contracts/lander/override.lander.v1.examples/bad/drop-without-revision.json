@@ -13,7 +13,8 @@
     "item": {
       "repo": "hgl-ai",
       "pr": 2376,
-      "head": "2e1f00112233445566778899aabbccddeeff0011"
+      "head": "2e1f00112233445566778899aabbccddeeff0011",
+      "id": "land-2376-4"
     },
     "reason": "the head is gone"
   }

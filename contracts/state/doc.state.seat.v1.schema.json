@@ -20,9 +20,13 @@
         "architect",
         "triage",
         "implementor",
-        "reviewer"
+        "reviewer",
+        "debugger",
+        "test-writer",
+        "pin-updater",
+        "screen"
       ],
-      "description": "A role: v2's roles."
+      "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408)."
     },
     "runtime": {
       "type": "string",
@@ -114,11 +118,12 @@
     },
     "held": {
       "type": "object",
-      "description": "v2's SeatHeld.",
+      "description": "v2's SeatHeld, as evt.bridge.seat has it (#2416). Either the hold was read, and it names the hold and the rules revision; or, v2's exception, it could not be read: no id, and no revision need be given.",
       "properties": {
         "id": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "v2 SeatHeld.id: the hold's id; absent only where the hold could not be read (held to be safe)."
         },
         "reason": {
           "type": "string",
@@ -129,11 +134,34 @@
         "queued": {
           "type": "integer",
           "minimum": 0
+        },
+        "rules": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Added (card): the revision of the rules document the hold acts on, folded from evt.bridge.seat held.rules (#2416). Required where the hold was read."
         }
       },
       "required": [
         "reason",
         "queued"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "id",
+            "rules"
+          ],
+          "description": "The hold was read."
+        },
+        {
+          "properties": {
+            "id": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            }
+          },
+          "description": "The hold could not be read (v2's `the dispatch hold could not be read: ...`)."
+        }
       ]
     },
     "activity": {
@@ -175,12 +203,12 @@
     },
     "waits": {
       "type": "object",
-      "description": "Added (the card: each waiting item says what it waits for).",
+      "description": "Added (the card: each waiting item says what it waits for). A build, test or gate wait says whether its work runs or was not run (`result`). A not-run wait names the work to ask again, so the watcher's not_run_wait (#2399) takes its target from here: `build_id` (the id of req.builder.again), `run_id` (the id of req.tester.again), or for a gate `pr` and `head` (a new req.lander.land). A running wait names no work to ask again and is no not_run_wait. Other waits carry no `result`.",
       "properties": {
         "on": {
           "type": "string",
           "pattern": "^[a-z][a-z0-9_-]{0,31}$",
-          "description": "What the item waits for: a seat, a review, a build, a gate, a landing, the owner, a change."
+          "description": "What the item waits for: a seat, a review, a build, a test run, a gate, a landing, the owner, a change, a hold."
         },
         "detail": {
           "type": "string",
@@ -189,12 +217,332 @@
         "since": {
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps. A not-run wait: the not-run event's env.time."
+        },
+        "result": {
+          "enum": [
+            "running",
+            "not-run"
+          ],
+          "description": "Added (#2399, not_run_wait): running, the work is asked or under way and has no result; not-run, evt.builder.not_run or evt.tester.not_run (#2428) said it was not run (summary.v1 status not-run or stopped). A later result for the same ask, or for the gate at the same head, ends or replaces the wait."
+        },
+        "ask": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The envelope id of the seat's req.builder.run or req.tester.run that the wait is for: the result's env.about.ask (#2428), the same after again and fresh."
+        },
+        "build_id": {
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "The build: the not-run event's summary.v1 id, the id req.builder.again takes. v2's check_build_id (crates/proto/src/build.rs)."
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "The test run: the not-run event's summary.v1 id, the id req.tester.again takes. v2's check_build_id (crates/proto/src/build.rs)."
+        },
+        "builder": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,24}$",
+          "description": "The builder that said not run: the event's summary.v1 host."
+        },
+        "tester": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,24}$",
+          "description": "The tester that said not run: the event's summary.v1 host."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "summary.v1 reason: why it was not run."
+        },
+        "cause": {
+          "enum": [
+            "invalid-request",
+            "no-builder",
+            "no-tester",
+            "ended"
+          ],
+          "description": "summary.v1 not_run_cause. Absent: another cause, in reason."
+        },
+        "task": {
+          "type": "object",
+          "description": "A task: its repository and issue.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "An issue or pull request number."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The pull request whose gate the wait is for: the not-run event's env.about.pr."
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "The head the gate is for, a full commit: the not-run event's env.about.head."
         }
       },
       "required": [
         "on",
         "since"
+      ],
+      "oneOf": [
+        {
+          "description": "A build the seat asked that runs or is queued: no result for its ask yet.",
+          "properties": {
+            "on": {
+              "const": "build"
+            },
+            "result": {
+              "const": "running"
+            },
+            "run_id": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            },
+            "pr": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            },
+            "head": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            },
+            "reason": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            },
+            "cause": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            }
+          },
+          "required": [
+            "result"
+          ]
+        },
+        {
+          "description": "A build the seat asked that was not run: evt.builder.not_run whose notify is this seat.",
+          "properties": {
+            "on": {
+              "const": "build"
+            },
+            "result": {
+              "const": "not-run"
+            },
+            "run_id": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            },
+            "pr": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            },
+            "head": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            }
+          },
+          "required": [
+            "result",
+            "ask",
+            "build_id",
+            "builder",
+            "reason"
+          ]
+        },
+        {
+          "description": "A test run the seat asked that runs or is queued: no verdict for its ask yet.",
+          "properties": {
+            "on": {
+              "const": "test"
+            },
+            "result": {
+              "const": "running"
+            },
+            "build_id": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            },
+            "pr": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            },
+            "head": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            },
+            "reason": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            },
+            "cause": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            }
+          },
+          "required": [
+            "result"
+          ]
+        },
+        {
+          "description": "A test run the seat asked that was not run: evt.tester.not_run whose notify is this seat.",
+          "properties": {
+            "on": {
+              "const": "test"
+            },
+            "result": {
+              "const": "not-run"
+            },
+            "build_id": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            },
+            "pr": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            },
+            "head": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            }
+          },
+          "required": [
+            "result",
+            "ask",
+            "run_id",
+            "tester",
+            "reason"
+          ]
+        },
+        {
+          "description": "The gate of the seat's task's pull request at a head, asked and with no result yet.",
+          "properties": {
+            "on": {
+              "const": "gate"
+            },
+            "result": {
+              "const": "running"
+            },
+            "build_id": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            },
+            "run_id": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            },
+            "reason": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            },
+            "cause": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            }
+          },
+          "required": [
+            "result",
+            "task",
+            "pr",
+            "head"
+          ]
+        },
+        {
+          "description": "The gate of the seat's task's pull request at a head, whose build or tests were not run: evt.builder.not_run or evt.tester.not_run of purpose gate whose env.about names the pull request and head, folded into the seat that has the task. It names no build or run: the gate is asked again whole.",
+          "properties": {
+            "on": {
+              "const": "gate"
+            },
+            "result": {
+              "const": "not-run"
+            },
+            "build_id": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            },
+            "run_id": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            }
+          },
+          "required": [
+            "result",
+            "task",
+            "pr",
+            "head",
+            "reason"
+          ]
+        },
+        {
+          "description": "Any other wait. It has no result and names no work.",
+          "properties": {
+            "on": {
+              "enum": [
+                "seat",
+                "review",
+                "landing",
+                "owner",
+                "change",
+                "hold"
+              ]
+            },
+            "result": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            },
+            "ask": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            },
+            "build_id": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            },
+            "run_id": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            },
+            "builder": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            },
+            "tester": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            },
+            "reason": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            },
+            "cause": {
+              "enum": [],
+              "description": "Absent (no value passes an empty enum)."
+            },
+            "pr": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            },
+            "head": {
+              "enum": [],
+              "description": "Absent: another target's field (no value passes an empty enum)."
+            }
+          }
+        }
       ]
     },
     "folded": {
