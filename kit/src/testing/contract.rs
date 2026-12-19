@@ -15,6 +15,12 @@ use crate::service::{Handled, Running, Status};
 use crate::testing::player::{Answering, Contracts, Player, UnitToml};
 use crate::way::{Reply, State};
 
+/// `contracts/common/` of the checkout: the shapes every unit reads (`envelope.v1`,
+/// `reply.v1`, `health.v1`, ...). A test that has contracts of its own lists them beside it.
+pub fn common() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts/common")
+}
+
 /// What a contract test played and found. Empty findings: it passed.
 #[derive(Debug, Default)]
 pub struct Report {
@@ -511,6 +517,11 @@ mod tests {
     use super::*;
     use crate::service::{Service, Unit};
 
+    fn roots() -> Vec<PathBuf> {
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
+        vec![common(), PathBuf::from(fixtures)]
+    }
+
     struct Idle;
 
     #[async_trait::async_trait]
@@ -520,8 +531,7 @@ mod tests {
     /// as the unit's own wait on that answer would not on a clock that stands still.
     #[tokio::test]
     async fn a_wait_ends_where_the_player_cannot_answer() {
-        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
-        let player = Player::new(&[PathBuf::from(fixtures)]).unwrap();
+        let player = Player::new(&roots()).unwrap();
         let unit = UnitToml {
             name: "asker".into(),
             job: String::new(),
@@ -570,8 +580,7 @@ mod tests {
     /// stopped, ends the service rather than the stop waiting for that work.
     #[tokio::test]
     async fn a_failed_answer_ends_a_service_as_it_stops() {
-        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
-        let player = Player::new(&[PathBuf::from(fixtures)]).unwrap();
+        let player = Player::new(&roots()).unwrap();
         let unit = UnitToml {
             name: "asker".into(),
             job: String::new(),

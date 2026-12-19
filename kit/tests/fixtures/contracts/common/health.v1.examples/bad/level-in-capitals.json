@@ -1,9 +1,0 @@
-{
-  "version": "3.0.0",
-  "checks": [
-    {
-      "name": "hub",
-      "level": "FAIL"
-    }
-  ]
-}

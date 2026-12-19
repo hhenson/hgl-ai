@@ -798,7 +798,7 @@ mod tests {
     fn an_envelope_that_envelope_v1_refuses_is_not_read() {
         let dir = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/contracts/common/envelope.v1.examples"
+            "/../contracts/common/envelope.v1.examples"
         );
         let mut seen = 0;
         for (kind, good) in [("ok", true), ("bad", false)] {
