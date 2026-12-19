@@ -1,0 +1,2196 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional. Added (#2445, #2452, decision 15; hgl-ai#2448): tasks_in_hand (N), accounts with their limits, mix, context, timeline_kept, a hold's `covers`, a control seat's `account`, the designer role, and the stall rows handover, unbound_work, bound_after_task and round_end_owed. v2 (hgl-ai#2448; the designer's ruling, PR #2478 comment 88713): a seat row gains a v3 arm and the role designer, so the document takes the next major number. doc.rules.v1 stays unchanged beside it, as kit code and a file.unit.v1 example name it; both describe the one document `rules`.",
+  "properties": {
+    "dispatch_hold": {
+      "type": "object",
+      "description": "v2's Holds, the value of state key dispatch.hold.",
+      "properties": {
+        "next": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The next id to give (v2's Holds.next); kept after the last clear, so an id is never reused. Never lowered: a revert or a write of the whole section keeps the larger of the current next and the new one, and gives each hold it brings back a fresh id from next (req.rules.set)."
+        },
+        "holds": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "v2's Hold (crates/proto/src/dispatch_hold.rs).",
+            "properties": {
+              "id": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "v2's hold id: rules gives the next one. Unique while the hold is in force; a hold a revert or a section write brings back is given a fresh one (req.rules.set)."
+              },
+              "host": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+                "description": "The host the hold covers; absent, every host."
+              },
+              "seats": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                  "description": "A seat name: v2's seat rule."
+                },
+                "description": "The seats it covers; absent, every seat but the controller (v2's Hold::covers). A restart hold names none and covers every seat of its host, the controller too."
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "One line, 1 to 200 bytes: v2's MAX_REASON, 200, after escaping (dispatch_hold.rs)."
+              },
+              "by": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "description": "Who asked: v2's MAX_BY, 64, after escaping (dispatch_hold.rs)."
+              },
+              "at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+              },
+              "until": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "Added (the card: a hold has an end, where one is set): rules removes it then, as a new revision."
+              },
+              "restart": {
+                "type": "boolean",
+                "description": "Added (the card: deploy's restart hold, which has no end and which the bridge answers with evt.bridge.drain): workflow 7 stops every seat of one named host."
+              },
+              "covers": {
+                "type": "object",
+                "description": "Added (rules card; #2445): what the hold covers: the fleet, a host, an account, a role, a task or one seat. It stops the start of a turn of what it covers, and the coordinator binds no worker that it covers. Absent: v2's `host` and `seats` say, as before.",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "fleet",
+                      "host",
+                      "account",
+                      "role",
+                      "task",
+                      "seat"
+                    ],
+                    "description": "What the hold covers."
+                  },
+                  "host": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+                    "description": "kind host: the host."
+                  },
+                  "account": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                    "description": "kind account: the account, by its row in `accounts`."
+                  },
+                  "role": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{0,31}$",
+                    "description": "kind role: a control role of a seat row, or a worker's role as seat-parts.v1 names it (`impl`, `review-final`)."
+                  },
+                  "task": {
+                    "type": "object",
+                    "description": "A task: its repository and issue.",
+                    "properties": {
+                      "repo": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                        "description": "A repository name: v2's check_repo."
+                      },
+                      "issue": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "The task's issue."
+                      }
+                    },
+                    "required": [
+                      "repo",
+                      "issue"
+                    ]
+                  },
+                  "seat": {
+                    "$ref": "../bridge/seat-parts.v1.schema.json",
+                    "description": "kind seat: one seat, by its parts."
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "oneOf": [
+                  {
+                    "description": "Every seat and worker.",
+                    "properties": {
+                      "kind": {
+                        "const": "fleet"
+                      },
+                      "host": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "account": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "role": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "task": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "seat": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      }
+                    }
+                  },
+                  {
+                    "description": "One host.",
+                    "properties": {
+                      "kind": {
+                        "const": "host"
+                      },
+                      "account": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "role": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "task": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "seat": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      }
+                    },
+                    "required": [
+                      "host"
+                    ]
+                  },
+                  {
+                    "description": "One account.",
+                    "properties": {
+                      "kind": {
+                        "const": "account"
+                      },
+                      "host": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "role": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "task": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "seat": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      }
+                    },
+                    "required": [
+                      "account"
+                    ]
+                  },
+                  {
+                    "description": "One role.",
+                    "properties": {
+                      "kind": {
+                        "const": "role"
+                      },
+                      "host": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "account": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "task": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "seat": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      }
+                    },
+                    "required": [
+                      "role"
+                    ]
+                  },
+                  {
+                    "description": "One task.",
+                    "properties": {
+                      "kind": {
+                        "const": "task"
+                      },
+                      "host": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "account": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "role": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "seat": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      }
+                    },
+                    "required": [
+                      "task"
+                    ]
+                  },
+                  {
+                    "description": "One seat.",
+                    "properties": {
+                      "kind": {
+                        "const": "seat"
+                      },
+                      "host": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "account": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "role": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "task": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      }
+                    },
+                    "required": [
+                      "seat"
+                    ]
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "reason",
+              "by",
+              "at"
+            ],
+            "oneOf": [
+              {
+                "description": "A restart hold (deploy's, workflow 7): one named host, every seat it serves, the controller too, so no seats; no end, it stays until deploy clears it.",
+                "properties": {
+                  "restart": {
+                    "const": true
+                  },
+                  "host": {
+                    "type": "string",
+                    "description": "Required: the host to stop."
+                  },
+                  "seats": {
+                    "enum": [],
+                    "description": "Absent: the hold covers every seat of the host, the controller too (unlike v2's default, which spares the controller)."
+                  },
+                  "until": {
+                    "enum": [],
+                    "description": "Absent: a restart hold stays through the reboot until deploy clears it (the card)."
+                  }
+                },
+                "required": [
+                  "restart",
+                  "host"
+                ]
+              },
+              {
+                "description": "Any other hold: restart is false or absent; host, seats and until as v2's Hold, with v2's default seat scope.",
+                "properties": {
+                  "restart": {
+                    "const": false
+                  }
+                }
+              }
+            ]
+          },
+          "description": "Every hold in force, at most 64."
+        }
+      }
+    },
+    "caps": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "description": "v2's Capability (crates/proto/src/caps.rs). Capability::check: an implementor or reviewer cell has complexity and risk; the other roles have neither.",
+        "properties": {
+          "v": {
+            "const": 1
+          },
+          "seat": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "controller",
+              "architect",
+              "triage",
+              "implementor",
+              "reviewer",
+              "debugger",
+              "test-writer",
+              "pin-updater",
+              "screen"
+            ],
+            "description": "A role: v2's Role (crates/proto/src/kinds.rs); debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408), as #2416's evt.bridge.seat."
+          },
+          "complexity": {
+            "type": "string",
+            "enum": [
+              "simple",
+              "standard",
+              "complex",
+              "any"
+            ]
+          },
+          "risk": {
+            "type": "string",
+            "enum": [
+              "low",
+              "ordinary",
+              "sensitive",
+              "any"
+            ]
+          },
+          "family": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "description": "A model family: v2's family rule."
+          }
+        },
+        "required": [
+          "v",
+          "seat",
+          "role"
+        ],
+        "oneOf": [
+          {
+            "description": "Graded: an implementor or a reviewer names a complexity and a risk (Capability::check).",
+            "properties": {
+              "role": {
+                "enum": [
+                  "implementor",
+                  "reviewer"
+                ]
+              }
+            },
+            "required": [
+              "complexity",
+              "risk"
+            ]
+          },
+          {
+            "description": "Any other role carries neither (Capability::check).",
+            "properties": {
+              "role": {
+                "enum": [
+                  "controller",
+                  "architect",
+                  "triage",
+                  "debugger",
+                  "test-writer",
+                  "pin-updater",
+                  "screen"
+                ]
+              },
+              "complexity": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "risk": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              }
+            }
+          }
+        ]
+      },
+      "description": "The capability cells, by `<seat>.<role>`: v2's HGL_CAPS bucket, key cap.<seat>.<role>."
+    },
+    "usage_dispatch": {
+      "type": "object",
+      "description": "v2's Policy (crates/proto/src/usage_dispatch.rs), the value of state key usage.dispatch: the card's account order and stops.",
+      "properties": {
+        "guards": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "description": "v2's Guard.",
+            "properties": {
+              "runtime": {
+                "type": "string",
+                "enum": [
+                  "claude",
+                  "codex",
+                  "agy",
+                  "kimi"
+                ],
+                "description": "v2's Runtime."
+              },
+              "profile": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+                "description": "v2's identifier(): 1 to 128 of letters, digits and ._:/+-."
+              },
+              "model": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+                "description": "v2's identifier(): 1 to 128 of letters, digits and ._:/+-."
+              },
+              "account": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{12}$",
+                "description": "v2's 12-hex fingerprint of the runtime's account id."
+              },
+              "max_age_s": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "limits": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "description": "v2's Limit.",
+                  "properties": {
+                    "scope": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+                      "description": "v2's identifier(): 1 to 128 of letters, digits and ._:/+-."
+                    },
+                    "window": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+                      "description": "v2's identifier(): 1 to 128 of letters, digits and ._:/+-."
+                    },
+                    "stop_at_pct": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "description": "Stop at this percent used, more than 0 and at most 100 (Policy::validate, crates/proto/src/usage_dispatch.rs: 0.0 < p && p <= 100.0), or null or absent: none. 0 passes both of the last two branches, so oneOf refuses it.",
+                      "oneOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "number",
+                          "minimum": 0,
+                          "maximum": 100
+                        },
+                        {
+                          "const": 0
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "scope",
+                    "window"
+                  ]
+                },
+                "oneOf": [
+                  {
+                    "const": [],
+                    "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf. v2 refuses a guard with no limit (Policy::validate, crates/proto/src/usage_dispatch.rs: guard.limits.is_empty())."
+                  },
+                  {
+                    "type": "array",
+                    "description": "A list with at least one item."
+                  }
+                ],
+                "description": "At least one."
+              },
+              "waivers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "description": "v2's Waiver.",
+                  "properties": {
+                    "task": {
+                      "type": "object",
+                      "description": "A task: its repository and issue.",
+                      "properties": {
+                        "repo": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+                          "description": "A repository name: v2's check_repo."
+                        },
+                        "issue": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "An issue or pull request number."
+                        }
+                      },
+                      "required": [
+                        "repo",
+                        "issue"
+                      ]
+                    },
+                    "account": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{12}$",
+                      "description": "v2's 12-hex fingerprint of the runtime's account id."
+                    },
+                    "owner_comment": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "The owner's comment that granted it."
+                    },
+                    "require_seat": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "task",
+                    "account",
+                    "owner_comment"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "runtime",
+              "profile",
+              "model",
+              "account",
+              "max_age_s",
+              "limits"
+            ]
+          },
+          "description": "By seat."
+        },
+        "reservations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "v2's Reservation.",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+                "description": "v2's identifier(): 1 to 128 of letters, digits and ._:/+-."
+              },
+              "runtime": {
+                "type": "string",
+                "enum": [
+                  "claude",
+                  "codex",
+                  "agy",
+                  "kimi"
+                ],
+                "description": "v2's Runtime."
+              },
+              "account": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{12}$",
+                "description": "v2's 12-hex fingerprint of the runtime's account id."
+              },
+              "seat": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                "description": "A seat name: v2's seat rule."
+              },
+              "since": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+              },
+              "until": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "A stamp, or null."
+              }
+            },
+            "required": [
+              "id",
+              "runtime",
+              "account",
+              "seat",
+              "since"
+            ]
+          }
+        }
+      },
+      "required": [
+        "guards",
+        "reservations"
+      ]
+    },
+    "runbook": {
+      "type": "object",
+      "description": "v2's Runbook (crates/proto/src/runbook.rs), key controller.runbook: the controller's standing rules as text.",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "author": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "One line: v2's MAX_FIELD, 512 (runbook.rs)."
+        },
+        "date": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "One line: v2's MAX_FIELD, 512 (runbook.rs)."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "One line: v2's MAX_FIELD, 512 (runbook.rs)."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32768,
+          "description": "Markdown, 1 to 32768 bytes: v2's MAX_TEXT, 32 << 10 (runbook.rs)."
+        },
+        "status_post_secs": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "v",
+        "revision",
+        "author",
+        "date",
+        "source",
+        "reason",
+        "text"
+      ]
+    },
+    "schedules": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "description": "v2's ScheduleDef (crates/proto/src/timer/wire.rs), key schedule.def.<name>.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_=-]{0,63}$",
+            "description": "A schedule's name: v2's TimerName."
+          },
+          "spec": {
+            "type": "object",
+            "description": "v2's ScheduleSpec.",
+            "properties": {
+              "schedule": {
+                "description": "v2's Schedule, externally tagged and lowercase, in the forms ScheduleSpec::check takes (not `after`). Times are seconds since the epoch (Secs).",
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "every": {
+                        "type": "object",
+                        "properties": {
+                          "period": {
+                            "type": "integer",
+                            "minimum": 10,
+                            "description": "At least v2's MIN_PERIOD, 10 s (ScheduleSpec::check, crates/proto/src/timer/wire.rs:197)."
+                          },
+                          "offset": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "period",
+                          "offset"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "every"
+                    ]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "cron": {
+                        "type": "object",
+                        "properties": {
+                          "expr": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Five cron fields (v2's Cron::new); v2 bounds no length."
+                          },
+                          "tz": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "An IANA zone (v2's chrono-tz parse); v2 bounds no length."
+                          }
+                        },
+                        "required": [
+                          "expr",
+                          "tz"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "cron"
+                    ]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "at": {
+                        "type": "object",
+                        "properties": {
+                          "at": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "at"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "at"
+                    ]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "window": {
+                        "type": "object",
+                        "properties": {
+                          "tz": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "An IANA zone (v2's chrono-tz parse); v2 bounds no length."
+                          },
+                          "spans": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "days": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 255,
+                                  "description": "Bit 0 is Monday, bit 6 Sunday: v2's u8 Span.days, not zero."
+                                },
+                                "start": {
+                                  "type": "integer",
+                                  "minimum": 0,
+                                  "maximum": 1439
+                                },
+                                "end": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 1440
+                                }
+                              },
+                              "required": [
+                                "days",
+                                "start",
+                                "end"
+                              ]
+                            }
+                          },
+                          "except": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "pattern": "^\\s*[+-]?[0-9]{1,6}\\s*-\\s*[0-9]{1,2}\\s*-\\s*[0-9]{1,2}\\s*$",
+                              "description": "A local date: v2's chrono NaiveDate, which also takes a one-digit month or day, a signed year and spaces."
+                            }
+                          }
+                        },
+                        "required": [
+                          "tz",
+                          "spans"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "window"
+                    ]
+                  }
+                ]
+              },
+              "not_after": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Seconds a tick stays fresh."
+              },
+              "grace": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Seconds a missed slot may be late."
+              }
+            },
+            "required": [
+              "schedule",
+              "not_after",
+              "grace"
+            ]
+          },
+          "by": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "Who added it: v2's ScheduleDef::check, 1 to 64 bytes."
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          }
+        },
+        "required": [
+          "name",
+          "spec",
+          "by",
+          "at"
+        ]
+      },
+      "description": "By name."
+    },
+    "fleet": {
+      "type": "object",
+      "description": "v2's Fleet ([fleet] of the fleet file, crates/config/src/fleet.rs). v2's two review-publisher fields, review_registry and review_coordinator_user, are not carried: the hub checks each message's sender, and the coordinator's identity is its hub.toml's (the designer's ruling on #2385, F14).",
+      "properties": {
+        "nightly_repos": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+            "description": "A repository name: v2's check_repo."
+          }
+        },
+        "open_prs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "description": "The caps: open work at once, by repository (at most 64)."
+        },
+        "feature_intake": {
+          "type": "boolean"
+        },
+        "idle_intake_minutes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "intake_seats": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat name: v2's seat rule."
+            }
+          },
+          "description": "By repository."
+        },
+        "prefer": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "v2's Preference ([[fleet.prefer]]): a work preference; a `review:` row says who reviews what.",
+            "properties": {
+              "outside_cap": {
+                "type": "boolean",
+                "description": "Obsolete in v2; kept."
+              },
+              "class": {
+                "type": "string",
+                "enum": [
+                  "simple",
+                  "standard",
+                  "complex"
+                ]
+              },
+              "work": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "One line, 1 to 200 bytes: v2's MAX_TEXT (fleet.rs)."
+              },
+              "seats": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                  "description": "A seat name: v2's seat rule."
+                }
+              },
+              "models": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200,
+                  "description": "One line, 1 to 200 bytes: v2's MAX_TEXT (fleet.rs)."
+                }
+              },
+              "hours": {
+                "type": "string",
+                "pattern": "^[0-9]{2}:[0-9]{2}-[0-9]{2}:[0-9]{2}$",
+                "description": "HH:MM-HH:MM; may wrap midnight."
+              },
+              "note": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "One line, 1 to 200 bytes: v2's MAX_TEXT (fleet.rs)."
+              }
+            }
+          },
+          "description": "At most 32 rows."
+        },
+        "track": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "v2's Track ([[fleet.track]]).",
+            "properties": {
+              "issue": {
+                "type": "string",
+                "pattern": "^[a-z0-9._-]+#[1-9][0-9]*$",
+                "maxLength": 100,
+                "description": "repo#N: v2's issue_ok, at most MAX_ISSUE (100) bytes (fleet.rs)."
+              },
+              "through": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "note": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "One line, 1 to 200 bytes: v2's MAX_TEXT (fleet.rs)."
+              }
+            },
+            "required": [
+              "issue"
+            ]
+          },
+          "description": "At most 8."
+        },
+        "owner_only": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "One line, 1 to 200 bytes: v2's MAX_TEXT (fleet.rs)."
+          },
+          "description": "What only the owner does: at most 32 lines."
+        },
+        "status_post_every": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Such as 3h: v2's parse_duration, which trims spaces."
+        },
+        "bridge_hosts": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat name: v2's seat rule."
+            }
+          },
+          "description": "By host: the seats it serves."
+        },
+        "foreground_recipe_alerts": {
+          "type": "boolean"
+        },
+        "builder_drains": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "One line, 1 to 200 bytes: v2's MAX_TEXT (fleet.rs)."
+          },
+          "description": "By builder label: the reason."
+        },
+        "priority_idle_minutes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "seat": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "v2's SeatConfig ([[seat]], crates/config/src/lib.rs), Binding flattened in. A seat of a model role has v2's binding, exactly one of model and tier (Config::resolve); a pin-updater seat runs no model (page 2) and has no binding.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "controller",
+              "architect",
+              "triage",
+              "implementor",
+              "reviewer",
+              "debugger",
+              "test-writer",
+              "pin-updater",
+              "screen",
+              "designer"
+            ],
+            "description": "A role: v2's Role (crates/proto/src/kinds.rs); debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408), as #2416's evt.bridge.seat. designer is added (#2445: a control role of its own, which states no sign-off)."
+          },
+          "runtime": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "agy",
+              "kimi"
+            ],
+            "description": "v2's Runtime."
+          },
+          "profile": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "description": "A provider profile: v2's resolve parses its name as a family (lib.rs)."
+          },
+          "family": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "description": "A model family: v2's family rule."
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "frontier",
+              "balanced",
+              "fast"
+            ]
+          },
+          "model": {
+            "type": "string",
+            "description": "A model slug; v2 checks no length."
+          },
+          "effort": {
+            "type": "string",
+            "description": "v2 checks it only for kimi: low, medium, high, xhigh or max (EFFORTS)."
+          },
+          "cost": {
+            "type": "string",
+            "enum": [
+              "scarce",
+              "plentiful"
+            ]
+          },
+          "qualities": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "description": "One line, 1 to 200 bytes: v2's fleet::MAX_TEXT (lib.rs)."
+            }
+          },
+          "fallback": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "v2's Binding: exactly one of model and tier (Config::resolve, crates/config/src/lib.rs: give `model` or `tier`, not both).",
+              "properties": {
+                "runtime": {
+                  "type": "string",
+                  "enum": [
+                    "claude",
+                    "codex",
+                    "agy",
+                    "kimi"
+                  ],
+                  "description": "v2's Runtime."
+                },
+                "profile": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9-]{0,22}$",
+                  "description": "A provider profile: v2's resolve parses its name as a family (lib.rs)."
+                },
+                "family": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9-]{0,22}$",
+                  "description": "A model family: v2's family rule."
+                },
+                "tier": {
+                  "type": "string",
+                  "enum": [
+                    "frontier",
+                    "balanced",
+                    "fast"
+                  ]
+                },
+                "model": {
+                  "type": "string",
+                  "description": "A model slug; v2 checks no length."
+                },
+                "effort": {
+                  "type": "string",
+                  "description": "v2 checks it only for kimi: low, medium, high, xhigh or max (EFFORTS)."
+                }
+              },
+              "required": [
+                "runtime"
+              ],
+              "oneOf": [
+                {
+                  "description": "A pinned model, no tier.",
+                  "properties": {
+                    "tier": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    }
+                  },
+                  "required": [
+                    "model"
+                  ]
+                },
+                {
+                  "description": "A tier of a family, no model.",
+                  "properties": {
+                    "model": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    }
+                  },
+                  "required": [
+                    "tier"
+                  ]
+                }
+              ]
+            }
+          },
+          "memcap_gb": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "Only for the controller role."
+          },
+          "account": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "Added (#2445, decision 15): the control seat's account, a row of `accounts`, which places it: its host and its user are the account's. Absent: v2's placement, by fleet.bridge_hosts."
+          }
+        },
+        "required": [
+          "name",
+          "role"
+        ],
+        "oneOf": [
+          {
+            "description": "A model role with a pinned model, no tier (Config::resolve).",
+            "properties": {
+              "role": {
+                "enum": [
+                  "controller",
+                  "architect",
+                  "triage",
+                  "implementor",
+                  "reviewer",
+                  "debugger",
+                  "test-writer",
+                  "screen",
+                  "designer"
+                ]
+              },
+              "tier": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              }
+            },
+            "required": [
+              "runtime",
+              "model"
+            ]
+          },
+          {
+            "description": "A model role with a tier of a family, no model (Config::resolve).",
+            "properties": {
+              "role": {
+                "enum": [
+                  "controller",
+                  "architect",
+                  "triage",
+                  "implementor",
+                  "reviewer",
+                  "debugger",
+                  "test-writer",
+                  "screen",
+                  "designer"
+                ]
+              },
+              "model": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              }
+            },
+            "required": [
+              "runtime",
+              "tier"
+            ]
+          },
+          {
+            "description": "Added (page 2: the pin updater is a role that runs no model): a pin-updater seat has no binding and no fallback.",
+            "properties": {
+              "role": {
+                "const": "pin-updater"
+              },
+              "runtime": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "profile": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "family": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "tier": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "model": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "effort": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "fallback": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              }
+            }
+          },
+          {
+            "description": "Added (#2445, decision 15): a v3 control seat, placed by its account: the account (a row of `accounts`) and the model, and no runtime, tier, host or user of its own: the account gives the runtime, the host and the user.",
+            "properties": {
+              "role": {
+                "enum": [
+                  "controller",
+                  "architect",
+                  "triage",
+                  "implementor",
+                  "reviewer",
+                  "debugger",
+                  "test-writer",
+                  "screen",
+                  "designer"
+                ]
+              },
+              "runtime": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "tier": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "profile": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "fallback": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "host": {
+                "enum": [],
+                "description": "Added (#2445): absent: a control seat's host is its account's; the row names none."
+              },
+              "user": {
+                "enum": [],
+                "description": "Added (#2445): absent: a control seat's user is its account's; the row names none."
+              }
+            },
+            "required": [
+              "account",
+              "model"
+            ]
+          }
+        ]
+      },
+      "description": "v2's [[seat]] tables: the card's seats (model, account, role). v2's field `seats` is `seat` on the wire (#[serde(rename = \"seat\")], crates/config/src/lib.rs). In v3 (#2445) the rows are the control seats: a worker has no row, and is bound to a task by the coordinator. A control seat is placed by its account (`account`): its host and its user are the account's, and the row names none of its own. The designer is a role of its own."
+    },
+    "review_pools": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "description": "v2's ReviewPool ([github.review_pools.<repo>], crates/config/src/github.rs).",
+        "properties": {
+          "seats": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat name: v2's seat rule."
+            }
+          },
+          "tier1": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat name: v2's seat rule."
+            }
+          },
+          "tier2": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat name: v2's seat rule."
+            }
+          },
+          "tier3": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "A seat name: v2's seat rule."
+            }
+          },
+          "manual": {
+            "type": "boolean"
+          },
+          "review_window_minutes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "review_set_max": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          }
+        }
+      },
+      "description": "By repository: who reviews what, with fleet.prefer's review rows."
+    },
+    "implementor_pool": {
+      "type": "object",
+      "description": "v2's ImplementorPool ([github.implementor_pool]).",
+      "properties": {
+        "seats": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          }
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          }
+        },
+        "max_active": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "free_when": {
+          "type": "string",
+          "enum": [
+            "ready",
+            "clean",
+            "closed"
+          ]
+        },
+        "prefer_balanced": {
+          "type": "boolean"
+        },
+        "balanced_models": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "A model slug; v2 checks none."
+          }
+        },
+        "frontier_models": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "A model slug; v2 checks none."
+          }
+        }
+      }
+    },
+    "queue_priority": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[^A-Z]*$",
+        "description": "A repository name: v2's validate_repo_names, lower case (lib.rs); v2 also needs it in github.repos."
+      },
+      "description": "v2's [github] queue_priority: the owner's priorities, first first."
+    },
+    "freezes": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "until": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "Where set, its end."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "description": "One line."
+          },
+          "by": {
+            "type": "string",
+            "minLength": 1
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          }
+        },
+        "required": [
+          "reason",
+          "by",
+          "at"
+        ]
+      },
+      "description": "No v2 source. By repository: no new task and no landing."
+    },
+    "pins": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "Added (card): the unit's version pinned, the commit of `main` that last changed the unit (5-build-and-change.md: a unit's version is a commit of main), as #2428's evt.builder.built version names it."
+          },
+          "build": {
+            "type": "string",
+            "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+            "description": "Where deploy set the pin after a roll-back: the build put back, a build id (v2's check_build_id, crates/proto/src/build.rs)."
+          },
+          "until": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "Where set, its end."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "description": "One line."
+          },
+          "by": {
+            "type": "string",
+            "minLength": 1
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          }
+        },
+        "required": [
+          "version",
+          "reason",
+          "by",
+          "at"
+        ]
+      },
+      "description": "No v2 source (v2's Pin is a submodule pin). Version pins, by unit."
+    },
+    "stall_limits": {
+      "type": "object",
+      "description": "The watcher's and the coordinator's limits, each a named row (the designer's read on hgl-ai#2385). A row that v2's configuration has keeps its name and its value type; a constant in v2's code is a row in the same duration form, its description naming the constant. A duration is v2's parse_duration form (crates/config/src/lib.rs): a number of s, m, h or d, bare seconds. evt.watcher.stall's limit.name is a row's name. The two idle limits of v2's fleet section stay there: fleet.idle_intake_minutes and fleet.priority_idle_minutes. v2's OVERDUE_AFTER (crates/gh/src/land/queue.rs:461) has no row: only the overdue flag of land pending reads it, which cmd.lander.pending keeps, and the lander reads no row of doc.rules.",
+      "properties": {
+        "stale_after": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's [limits] stale_after (crates/config/src/lib.rs, Limits): a task tree unused this long is stale. v2's value: 3d."
+        },
+        "turn_timeout": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's [limits] turn_timeout (Limits): the hard limit of an agent turn. v2's value: 2h."
+        },
+        "disk_alert_every": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's [limits] disk_alert_every (Limits, default 1h): how often a low or critical disk alert repeats while it holds. v2's value: 1h."
+        },
+        "controller_inbox_overdue": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's [github] controller_inbox_overdue (crates/config/src/lib.rs, default 20m, longer than zero): how long the oldest unread controller note may wait before the coordinator alerts. v2's value: 20m."
+        },
+        "controller_inbox_alert_every": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant INBOX_ALERT_EVERY (crates/gh/src/tasks.rs): how often the overdue-inbox alert repeats. v2's value: 1h."
+        },
+        "operator_silent": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant SILENT_AFTER (crates/gh/src/coord/operator.rs): an operator ask unacknowledged this long is alerted. v2's value: 20m."
+        },
+        "idle_intake_controller": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant CONTROLLER_AFTER (crates/gh/src/coord/idle.rs): spare intake this long alerts the controller. v2's value: 30m."
+        },
+        "idle_intake_owner": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant OWNER_AFTER (crates/gh/src/coord/idle.rs): spare intake this long alerts the owner. v2's value: 60m."
+        },
+        "table_stale": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant STALE_AFTER (crates/gh/src/table.rs): a state table older than this decides nothing. v2's value: 15m."
+        },
+        "build_request_grace": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant REQUEST_GRACE (crates/gh/src/coord/build_speed.rs): the slack around a build-speed window for its requests. v2's value: 5m."
+        },
+        "backlog_max_age": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant BACKLOG_MAX_AGE (crates/roles/src/screen/policy.rs): a backlog read older than this is not screened from. v2's value: 20m."
+        },
+        "stale_bridge": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant HEARTBEAT_LIMIT (crates/build-client/src/fleet_health.rs): a bridge heartbeat older than this. v2's value: 5m."
+        },
+        "stuck_bridge": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant DRAIN_LIMIT (crates/build-client/src/fleet_health.rs): a bridge draining longer than this. v2's value: 30m."
+        },
+        "queued_build": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant QUEUE_LIMIT (crates/build-client/src/fleet_health.rs): a build queued longer than this. v2's value: 15m."
+        },
+        "shutdown_requeues": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant REQUEUE_WINDOW (crates/build-client/src/fleet_health.rs): the window in which shutdown requeues are counted. v2's value: 1h."
+        },
+        "ready_stalled": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant READY_ALERT_AFTER (crates/gh/src/routing/watchdog.rs): a Ready with no review request this long. v2's value: 15m."
+        },
+        "nightly": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant DAY (crates/gh/src/coord/nightly.rs): a nightly batch with no result a day after it was due. v2's value: 1d."
+        },
+        "min_free_gb": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "v2's [limits] min_free_gb (Limits): decimal GB free under the work root; below it no new tree is made."
+        },
+        "scheduler_stale": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "v2's constant HB_STALE (crates/proto/src/timer/wire.rs): a scheduler heartbeat older than this is stale (hgl-ai#2399 moves it to doc.rules). v2's value: 2m."
+        },
+        "target_budget_gb": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "v2's [limits] target_budget_gb (Limits, default 50): decimal GB a task tree's build directory may use before disk alerts name it (hgl-ai#2399: the budget is a row of doc.rules)."
+        },
+        "schedule_missed": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Added (the watcher card: a schedule that did not run): how long past its due time. No v2 value."
+        },
+        "restart_hold": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Added (the watcher card: a restart hold that was not cleared). No v2 value."
+        },
+        "reboot_pending": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Added (the watcher card: a host stopped for a reboot and not rebooted). No v2 value."
+        },
+        "not_run_wait": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Added (the watcher card: a seat that waits on a build or a test run that was not run, or a pull request whose gate was not run, doc.state.pr waits). No v2 value."
+        },
+        "forge_aside": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Added (the watcher card: a record that the forge adaptor set aside and has not written). No v2 value."
+        },
+        "handover": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Added (rules card: the limit of a handover; the watcher card): a handover of a worker's state that is not over this long, from the binding's write, is a stall. No v2 value."
+        },
+        "unbound_work": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Added (the watcher card): ready work that has no worker this long, though the count and the limits have room. No v2 value."
+        },
+        "bound_after_task": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Added (the watcher card): a worker still bound, or whose clearing is not over, this long after its task is over. No v2 value."
+        },
+        "round_end_owed": {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+          "description": "Added (the watcher card): a round end owed this long (evt.bridge.turn). No v2 value."
+        }
+      }
+    },
+    "urgent": {
+      "type": "array",
+      "description": "Which events are urgent for the owner: the notifier sends a matching one at once. v2's source is where the console sets NPriority::Urgent (crates/console/src/service.rs): a p1 question (on_new_question), a critical disk alert, an operator alert (an unacknowledged Land ask, OperatorAlert) and the gate-speed lift (GateSpeedAlert) (on_status_from). The first three have a v3 event: the operator alert is evt.watcher.stall's ready_stalled with on landing. GateSpeedAlert has none: the notifier makes that report itself and reads no event for it (#2400). An event that matches no row goes to the digest.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "event": {
+            "type": "string",
+            "pattern": "^evt\\.[a-z][a-z0-9-]*\\.[a-z][a-z0-9_.-]*$",
+            "description": "The event's kind."
+          },
+          "when": {
+            "type": "object",
+            "description": "Body fields and the values that make the event urgent; every field must match one of its values. Absent: every such event.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "required": [
+          "event"
+        ]
+      }
+    },
+    "screen_rules": {
+      "type": "object",
+      "description": "v2's screen rules (crates/proto/src/screen.rs), the rule records of the HGL_SCREEN bucket that `screen_rules` lists, by rule id: each value is v2's ScreenRule, whose `id` is its key. Bounds and patterns are ScreenRule::validate's.",
+      "additionalProperties": {
+        "type": "object",
+        "description": "v2's ScreenRule.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+            "description": "v2's check_rule_id; the key it is held under."
+          },
+          "kinds": {
+            "type": "array",
+            "description": "The note kinds the rule reads (v2's Kind), each once, at least one.",
+            "oneOf": [
+              {
+                "const": [],
+                "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf. v2 refuses a rule with no kind (ScreenRule::validate, crates/proto/src/screen.rs: unique_nonempty kinds)."
+              },
+              {
+                "type": "array",
+                "description": "A list with at least one item."
+              }
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "assign",
+                "ready",
+                "blocked",
+                "question",
+                "answer",
+                "review",
+                "receipt",
+                "sendback",
+                "approved",
+                "landed",
+                "closed",
+                "done",
+                "note",
+                "build",
+                "tick",
+                "unknown"
+              ]
+            }
+          },
+          "roles": {
+            "type": "array",
+            "description": "The roles whose notes it reads (v2's Role, with #2416's added roles), each once, at least one.",
+            "oneOf": [
+              {
+                "const": [],
+                "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf. v2 refuses a rule with no role (ScreenRule::validate, crates/proto/src/screen.rs: unique_nonempty roles)."
+              },
+              {
+                "type": "array",
+                "description": "A list with at least one item."
+              }
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "controller",
+                "architect",
+                "triage",
+                "implementor",
+                "reviewer",
+                "debugger",
+                "test-writer",
+                "pin-updater",
+                "screen"
+              ]
+            }
+          },
+          "when": {
+            "type": "string",
+            "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$",
+            "description": "One nonempty line."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "close",
+              "answer",
+              "review",
+              "sendback",
+              "land-ask",
+              "batch"
+            ],
+            "description": "v2's ScreenAction, as ScreenRule::validate (crates/proto/src/screen.rs:102-116) takes it in a rule: `answer` has a nonblank reply; close, review, sendback, land-ask and batch have none. wake and defer are decisions of the log (ScreenLog), never a rule's."
+          },
+          "reply": {
+            "type": "string",
+            "description": "The answer's text, not blank; empty or absent unless `action` is answer (ScreenRule::validate)."
+          },
+          "cites": {
+            "type": "string",
+            "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$",
+            "description": "One nonempty line: what the rule rests on."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "shadow",
+              "act"
+            ],
+            "description": "v2's ScreenMode; absent is shadow."
+          },
+          "expires": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          },
+          "retired_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          },
+          "checks": {
+            "type": "string",
+            "pattern": "^[^\\n\\r]*$",
+            "maxLength": 1024,
+            "description": "What code checks before the action; one line of at most MAX_TEXT (1024) bytes in v2."
+          },
+          "does": {
+            "type": "string",
+            "pattern": "^[^\\n\\r]*$",
+            "maxLength": 1024,
+            "description": "What is done, in a sentence; one line of at most MAX_TEXT (1024) bytes in v2."
+          },
+          "escalate": {
+            "type": "string",
+            "pattern": "^[^\\n\\r]*$",
+            "maxLength": 1024,
+            "description": "When the note goes to the main controller instead; one line of at most MAX_TEXT (1024) bytes in v2."
+          },
+          "act_thread": {
+            "type": "string",
+            "pattern": "^q-[0-9a-f]{8}$",
+            "description": "The owner thread whose answer put the rule in act; present exactly when `mode` is act (v2's check_thread_id)."
+          },
+          "shadow_reason": {
+            "type": "string",
+            "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$",
+            "maxLength": 200,
+            "description": "Why the rule was last moved back to shadow; one nonempty line of at most MAX_REASON (200) bytes, only on a rule in shadow (ScreenRule::validate, screen.rs:137-146)."
+          }
+        },
+        "required": [
+          "id",
+          "kinds",
+          "roles",
+          "when",
+          "action",
+          "cites",
+          "expires"
+        ],
+        "oneOf": [
+          {
+            "description": "In act: act_thread is required (ScreenRule::validate, crates/proto/src/screen.rs:128: a rule in act needs the owner thread that names it), and no shadow_reason (screen.rs:137: a shadow reason is on a rule in shadow). Then the action's reply rule.",
+            "properties": {
+              "mode": {
+                "const": "act"
+              },
+              "shadow_reason": {
+                "enum": [],
+                "description": "Absent."
+              }
+            },
+            "required": [
+              "mode",
+              "act_thread"
+            ],
+            "oneOf": [
+              {
+                "description": "answer: a reply that is not blank (ScreenRule::validate, screen.rs:103).",
+                "properties": {
+                  "action": {
+                    "const": "answer"
+                  },
+                  "reply": {
+                    "type": "string",
+                    "pattern": "[^\\s]"
+                  }
+                },
+                "required": [
+                  "reply"
+                ]
+              },
+              {
+                "description": "close, review, sendback, land-ask or batch: no reply, empty or absent (ScreenRule::validate, screen.rs:104-109).",
+                "properties": {
+                  "action": {
+                    "enum": [
+                      "close",
+                      "review",
+                      "sendback",
+                      "land-ask",
+                      "batch"
+                    ]
+                  },
+                  "reply": {
+                    "const": ""
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "description": "In shadow, or mode absent (shadow): no act_thread (ScreenRule::validate, crates/proto/src/screen.rs:134: a rule in shadow has no act thread). Then the action's reply rule.",
+            "properties": {
+              "mode": {
+                "const": "shadow"
+              },
+              "act_thread": {
+                "enum": [],
+                "description": "Absent."
+              }
+            },
+            "oneOf": [
+              {
+                "description": "answer: a reply that is not blank (ScreenRule::validate, screen.rs:103).",
+                "properties": {
+                  "action": {
+                    "const": "answer"
+                  },
+                  "reply": {
+                    "type": "string",
+                    "pattern": "[^\\s]"
+                  }
+                },
+                "required": [
+                  "reply"
+                ]
+              },
+              {
+                "description": "close, review, sendback, land-ask or batch: no reply, empty or absent (ScreenRule::validate, screen.rs:104-109).",
+                "properties": {
+                  "action": {
+                    "enum": [
+                      "close",
+                      "review",
+                      "sendback",
+                      "land-ask",
+                      "batch"
+                    ]
+                  },
+                  "reply": {
+                    "const": ""
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "tasks_in_hand": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Added (coordinator card; the owner, 2026-12-19, hgl-ai#2452): the count N, of the tasks in hand for the whole fleet, and not of their workers. A task takes one place from the decision that starts it until it lands or closes. A pin update takes none until it becomes a task. Beside it, fleet.open_prs is the cap of open pull requests for a repository. Absent: no task is started."
+    },
+    "accounts": {
+      "type": "object",
+      "description": "Added (rules card; the owner, 2026-12-19, decision 15): the accounts, by name, each one login. The name is the login's in the host's set-up and in evt.bridge.account `login` (form `^[a-z0-9][a-z0-9_-]{0,31}$`); req.bridge.bind, binding.v1 and the envelope name an account by it. rules refuses a row whose login its host's bridge does not report, or reports as not signed in (hgl-ai#2433), and a second login of one runtime under one user of a host where that runtime's adaptor declares no login_dir. A control seat's row and a row of the mix name only an account that has a row here.",
+      "additionalProperties": {
+        "type": "object",
+        "description": "One account: one login, with its host, the user there, its runtime, its plan and its limits.",
+        "properties": {
+          "host": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+            "description": "The host of the login: v2 check_host."
+          },
+          "user": {
+            "type": "string",
+            "pattern": "^[a-z_][a-z0-9_-]{0,31}$",
+            "description": "The user of that host that the login is under, as evt.bridge.account `user`: the bridge starts the account's turns under it."
+          },
+          "runtime": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "agy",
+              "kimi"
+            ],
+            "description": "The runtime that the login was set up for."
+          },
+          "plan": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "The vendor's plan, as evt.bridge.account `plan`."
+          },
+          "workers": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The limit of the account, in workers: the workers bound to it, from their binding until their task is over, less the debuggers and test writers with no ask open, and the control seats placed on it. Absent: no limit of its own."
+          },
+          "models": {
+            "type": "object",
+            "description": "The limit of one model on the account, in workers, by the model's name.",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "workers": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "The limit, in workers, of that model on this account."
+                }
+              },
+              "required": [
+                "workers"
+              ]
+            }
+          }
+        },
+        "required": [
+          "host",
+          "user",
+          "runtime"
+        ]
+      }
+    },
+    "mix": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "One row of the mix: for one role and one class of task, the models that take the work.",
+        "properties": {
+          "role": {
+            "type": "string",
+            "pattern": "^(impl|review|debug|test|review-[a-z][a-z0-9-]{0,30})$",
+            "description": "A worker's role, as seat-parts.v1 names it: `impl`, `review`, `debug`, `test`, or `review-<stage>` for a stage of review. The pin updater runs no model and has no row."
+          },
+          "class": {
+            "type": "string",
+            "enum": [
+              "simple",
+              "standard",
+              "complex"
+            ],
+            "description": "The task's class, as v2's TaskClass."
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "model": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+                  "description": "The model."
+                },
+                "accounts": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                    "description": "An account, by its row in `accounts`."
+                  },
+                  "description": "The accounts that offer the model, each a row of `accounts`; the coordinator takes among them by the account order and by what each has left."
+                }
+              },
+              "required": [
+                "model",
+                "accounts"
+              ]
+            },
+            "description": "The models that take the work, first first."
+          }
+        },
+        "required": [
+          "role",
+          "class",
+          "models"
+        ]
+      },
+      "description": "Added (rules and coordinator cards): the model mix. For a review the coordinator also keeps to a family that wrote none of the change."
+    },
+    "context": {
+      "type": "object",
+      "description": "Added (rules card; page 2, context in layers): the places of the context layers.",
+      "properties": {
+        "core": {
+          "type": "object",
+          "description": "Where the core layer is.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "path": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}){0,15}$",
+              "description": "A path in that repository, relative: no leading `/`, and no part that starts with `.`, so no `..`."
+            }
+          },
+          "required": [
+            "repo",
+            "path"
+          ]
+        },
+        "layers": {
+          "type": "object",
+          "description": "The place of each role's layer, by role (doc.rules seat roles and the worker roles of seat-parts.v1).",
+          "additionalProperties": {
+            "type": "object",
+            "description": "A place: a repository and a path in it.",
+            "properties": {
+              "repo": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                "description": "A repository name: v2's check_repo."
+              },
+              "path": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}){0,15}$",
+                "description": "A path in that repository, relative: no leading `/`, and no part that starts with `.`, so no `..`."
+              }
+            },
+            "required": [
+              "repo",
+              "path"
+            ]
+          }
+        },
+        "distil": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "controller",
+              "architect",
+              "designer",
+              "triage",
+              "screen"
+            ],
+            "description": "A control role."
+          },
+          "description": "The control roles that distil when a topic closes, in their order: the architect and the designer first."
+        }
+      }
+    },
+    "timeline_kept": {
+      "type": "string",
+      "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
+      "description": "Added (rules and state cards): how long a task's timeline (doc.state.timeline) is kept after the task is over, in v2's parse_duration form; then state removes it. Absent: it is removed when the task is over."
+    }
+  }
+}

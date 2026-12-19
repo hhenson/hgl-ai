@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional. Added (#2445, #2452, decision 15; hgl-ai#2448): tasks_in_hand (N), accounts with their limits, mix, context, timeline_kept, a hold's `covers`, a control seat's `account`, the designer role, and the stall rows handover, unbound_work, bound_after_task and round_end_owed.",
+  "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional.",
   "properties": {
     "dispatch_hold": {
       "type": "object",
@@ -62,231 +62,6 @@
               "restart": {
                 "type": "boolean",
                 "description": "Added (the card: deploy's restart hold, which has no end and which the bridge answers with evt.bridge.drain): workflow 7 stops every seat of one named host."
-              },
-              "covers": {
-                "type": "object",
-                "description": "Added (rules card; #2445): what the hold covers: the fleet, a host, an account, a role, a task or one seat. It stops the start of a turn of what it covers, and the coordinator binds no worker that it covers. Absent: v2's `host` and `seats` say, as before.",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "enum": [
-                      "fleet",
-                      "host",
-                      "account",
-                      "role",
-                      "task",
-                      "seat"
-                    ],
-                    "description": "What the hold covers."
-                  },
-                  "host": {
-                    "type": "string",
-                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-                    "description": "kind host: the host."
-                  },
-                  "account": {
-                    "type": "string",
-                    "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-                    "description": "kind account: the account, by its row in `accounts`."
-                  },
-                  "role": {
-                    "type": "string",
-                    "pattern": "^[a-z][a-z0-9-]{0,31}$",
-                    "description": "kind role: a control role of a seat row, or a worker's role as seat-parts.v1 names it (`impl`, `review-final`)."
-                  },
-                  "task": {
-                    "type": "object",
-                    "description": "A task: its repository and issue.",
-                    "properties": {
-                      "repo": {
-                        "type": "string",
-                        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
-                        "description": "A repository name: v2's check_repo."
-                      },
-                      "issue": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "The task's issue."
-                      }
-                    },
-                    "required": [
-                      "repo",
-                      "issue"
-                    ]
-                  },
-                  "seat": {
-                    "$ref": "../bridge/seat-parts.v1.schema.json",
-                    "description": "kind seat: one seat, by its parts."
-                  }
-                },
-                "required": [
-                  "kind"
-                ],
-                "oneOf": [
-                  {
-                    "description": "Every seat and worker.",
-                    "properties": {
-                      "kind": {
-                        "const": "fleet"
-                      },
-                      "host": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "account": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "role": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "task": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "seat": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      }
-                    }
-                  },
-                  {
-                    "description": "One host.",
-                    "properties": {
-                      "kind": {
-                        "const": "host"
-                      },
-                      "account": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "role": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "task": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "seat": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      }
-                    },
-                    "required": [
-                      "host"
-                    ]
-                  },
-                  {
-                    "description": "One account.",
-                    "properties": {
-                      "kind": {
-                        "const": "account"
-                      },
-                      "host": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "role": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "task": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "seat": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      }
-                    },
-                    "required": [
-                      "account"
-                    ]
-                  },
-                  {
-                    "description": "One role.",
-                    "properties": {
-                      "kind": {
-                        "const": "role"
-                      },
-                      "host": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "account": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "task": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "seat": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      }
-                    },
-                    "required": [
-                      "role"
-                    ]
-                  },
-                  {
-                    "description": "One task.",
-                    "properties": {
-                      "kind": {
-                        "const": "task"
-                      },
-                      "host": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "account": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "role": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "seat": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      }
-                    },
-                    "required": [
-                      "task"
-                    ]
-                  },
-                  {
-                    "description": "One seat.",
-                    "properties": {
-                      "kind": {
-                        "const": "seat"
-                      },
-                      "host": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "account": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "role": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      },
-                      "task": {
-                        "enum": [],
-                        "description": "Absent: no value passes an empty enum."
-                      }
-                    },
-                    "required": [
-                      "seat"
-                    ]
-                  }
-                ]
               }
             },
             "required": [
@@ -1083,10 +858,9 @@
               "debugger",
               "test-writer",
               "pin-updater",
-              "screen",
-              "designer"
+              "screen"
             ],
-            "description": "A role: v2's Role (crates/proto/src/kinds.rs); debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408), as #2416's evt.bridge.seat. designer is added (#2445: a control role of its own, which states no sign-off)."
+            "description": "A role: v2's Role (crates/proto/src/kinds.rs); debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408), as #2416's evt.bridge.seat."
           },
           "runtime": {
             "type": "string",
@@ -1221,19 +995,6 @@
           "headless": {
             "type": "boolean",
             "description": "Only for the controller role."
-          },
-          "account": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-            "description": "Added (#2445, decision 15): the control seat's account, a row of `accounts`, which places it: its host and its user are the account's. Absent: v2's placement, by fleet.bridge_hosts."
-          },
-          "host": {
-            "enum": [],
-            "description": "Added (#2445): absent: a control seat's host is its account's; the row names none."
-          },
-          "user": {
-            "enum": [],
-            "description": "Added (#2445): absent: a control seat's user is its account's; the row names none."
           }
         },
         "required": [
@@ -1253,8 +1014,7 @@
                   "reviewer",
                   "debugger",
                   "test-writer",
-                  "screen",
-                  "designer"
+                  "screen"
                 ]
               },
               "tier": {
@@ -1279,8 +1039,7 @@
                   "reviewer",
                   "debugger",
                   "test-writer",
-                  "screen",
-                  "designer"
+                  "screen"
                 ]
               },
               "model": {
@@ -1328,48 +1087,10 @@
                 "description": "Absent: no value passes an empty enum."
               }
             }
-          },
-          {
-            "description": "Added (#2445, decision 15): a v3 control seat, placed by its account: the account (a row of `accounts`) and the model, and no runtime, tier, host or user of its own: the account gives the runtime, the host and the user.",
-            "properties": {
-              "role": {
-                "enum": [
-                  "controller",
-                  "architect",
-                  "triage",
-                  "implementor",
-                  "reviewer",
-                  "debugger",
-                  "test-writer",
-                  "screen",
-                  "designer"
-                ]
-              },
-              "runtime": {
-                "enum": [],
-                "description": "Absent: no value passes an empty enum."
-              },
-              "tier": {
-                "enum": [],
-                "description": "Absent: no value passes an empty enum."
-              },
-              "profile": {
-                "enum": [],
-                "description": "Absent: no value passes an empty enum."
-              },
-              "fallback": {
-                "enum": [],
-                "description": "Absent: no value passes an empty enum."
-              }
-            },
-            "required": [
-              "account",
-              "model"
-            ]
           }
         ]
       },
-      "description": "v2's [[seat]] tables: the card's seats (model, account, role). v2's field `seats` is `seat` on the wire (#[serde(rename = \"seat\")], crates/config/src/lib.rs). In v3 (#2445) the rows are the control seats: a worker has no row, and is bound to a task by the coordinator. A control seat is placed by its account (`account`): its host and its user are the account's, and the row names none of its own. The designer is a role of its own."
+      "description": "v2's [[seat]] tables: the card's seats (model, account, role). v2's field `seats` is `seat` on the wire (#[serde(rename = \"seat\")], crates/config/src/lib.rs)."
     },
     "review_pools": {
       "type": "object",
@@ -1690,26 +1411,6 @@
           "type": "string",
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
           "description": "Added (the watcher card: a record that the forge adaptor set aside and has not written). No v2 value."
-        },
-        "handover": {
-          "type": "string",
-          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
-          "description": "Added (rules card: the limit of a handover; the watcher card): a handover of a worker's state that is not over this long, from the binding's write, is a stall. No v2 value."
-        },
-        "unbound_work": {
-          "type": "string",
-          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
-          "description": "Added (the watcher card): ready work that has no worker this long, though the count and the limits have room. No v2 value."
-        },
-        "bound_after_task": {
-          "type": "string",
-          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
-          "description": "Added (the watcher card): a worker still bound, or whose clearing is not over, this long after its task is over. No v2 value."
-        },
-        "round_end_owed": {
-          "type": "string",
-          "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
-          "description": "Added (the watcher card): a round end owed this long (evt.bridge.turn). No v2 value."
         }
       }
     },
@@ -1997,200 +1698,6 @@
           }
         ]
       }
-    },
-    "tasks_in_hand": {
-      "type": "integer",
-      "minimum": 0,
-      "description": "Added (coordinator card; the owner, 2026-12-19, hgl-ai#2452): the count N, of the tasks in hand for the whole fleet, and not of their workers. A task takes one place from the decision that starts it until it lands or closes. A pin update takes none until it becomes a task. Beside it, fleet.open_prs is the cap of open pull requests for a repository. Absent: no task is started."
-    },
-    "accounts": {
-      "type": "object",
-      "description": "Added (rules card; the owner, 2026-12-19, decision 15): the accounts, by name, each one login. The name is the login's in the host's set-up and in evt.bridge.account `login` (form `^[a-z0-9][a-z0-9_-]{0,31}$`); req.bridge.bind, binding.v1 and the envelope name an account by it. rules refuses a row whose login its host's bridge does not report, or reports as not signed in (hgl-ai#2433), and a second login of one runtime under one user of a host where that runtime's adaptor declares no login_dir. A control seat's row and a row of the mix name only an account that has a row here.",
-      "additionalProperties": {
-        "type": "object",
-        "description": "One account: one login, with its host, the user there, its runtime, its plan and its limits.",
-        "properties": {
-          "host": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-            "description": "The host of the login: v2 check_host."
-          },
-          "user": {
-            "type": "string",
-            "pattern": "^[a-z_][a-z0-9_-]{0,31}$",
-            "description": "The user of that host that the login is under, as evt.bridge.account `user`: the bridge starts the account's turns under it."
-          },
-          "runtime": {
-            "type": "string",
-            "enum": [
-              "claude",
-              "codex",
-              "agy",
-              "kimi"
-            ],
-            "description": "The runtime that the login was set up for."
-          },
-          "plan": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 64,
-            "description": "The vendor's plan, as evt.bridge.account `plan`."
-          },
-          "workers": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "The limit of the account, in workers: the workers bound to it, from their binding until their task is over, less the debuggers and test writers with no ask open, and the control seats placed on it. Absent: no limit of its own."
-          },
-          "models": {
-            "type": "object",
-            "description": "The limit of one model on the account, in workers, by the model's name.",
-            "additionalProperties": {
-              "type": "object",
-              "properties": {
-                "workers": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "description": "The limit, in workers, of that model on this account."
-                }
-              },
-              "required": [
-                "workers"
-              ]
-            }
-          }
-        },
-        "required": [
-          "host",
-          "user",
-          "runtime"
-        ]
-      }
-    },
-    "mix": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "description": "One row of the mix: for one role and one class of task, the models that take the work.",
-        "properties": {
-          "role": {
-            "type": "string",
-            "pattern": "^(impl|review|debug|test|review-[a-z][a-z0-9-]{0,30})$",
-            "description": "A worker's role, as seat-parts.v1 names it: `impl`, `review`, `debug`, `test`, or `review-<stage>` for a stage of review. The pin updater runs no model and has no row."
-          },
-          "class": {
-            "type": "string",
-            "enum": [
-              "simple",
-              "standard",
-              "complex"
-            ],
-            "description": "The task's class, as v2's TaskClass."
-          },
-          "models": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "model": {
-                  "type": "string",
-                  "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
-                  "description": "The model."
-                },
-                "accounts": {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-                    "description": "An account, by its row in `accounts`."
-                  },
-                  "description": "The accounts that offer the model, each a row of `accounts`; the coordinator takes among them by the account order and by what each has left."
-                }
-              },
-              "required": [
-                "model",
-                "accounts"
-              ]
-            },
-            "description": "The models that take the work, first first."
-          }
-        },
-        "required": [
-          "role",
-          "class",
-          "models"
-        ]
-      },
-      "description": "Added (rules and coordinator cards): the model mix. For a review the coordinator also keeps to a family that wrote none of the change."
-    },
-    "context": {
-      "type": "object",
-      "description": "Added (rules card; page 2, context in layers): the places of the context layers.",
-      "properties": {
-        "core": {
-          "type": "object",
-          "description": "Where the core layer is.",
-          "properties": {
-            "repo": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
-              "description": "A repository name: v2's check_repo."
-            },
-            "path": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}){0,15}$",
-              "description": "A path in that repository, relative: no leading `/`, and no part that starts with `.`, so no `..`."
-            }
-          },
-          "required": [
-            "repo",
-            "path"
-          ]
-        },
-        "layers": {
-          "type": "object",
-          "description": "The place of each role's layer, by role (doc.rules seat roles and the worker roles of seat-parts.v1).",
-          "additionalProperties": {
-            "type": "object",
-            "description": "A place: a repository and a path in it.",
-            "properties": {
-              "repo": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
-                "description": "A repository name: v2's check_repo."
-              },
-              "path": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}){0,15}$",
-                "description": "A path in that repository, relative: no leading `/`, and no part that starts with `.`, so no `..`."
-              }
-            },
-            "required": [
-              "repo",
-              "path"
-            ]
-          }
-        },
-        "distil": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "enum": [
-              "controller",
-              "architect",
-              "designer",
-              "triage",
-              "screen"
-            ],
-            "description": "A control role."
-          },
-          "description": "The control roles that distil when a topic closes, in their order: the architect and the designer first."
-        }
-      }
-    },
-    "timeline_kept": {
-      "type": "string",
-      "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
-      "description": "Added (rules and state cards): how long a task's timeline (doc.state.timeline) is kept after the task is over, in v2's parse_duration form; then state removes it. Absent: it is removed when the task is over."
     }
   }
 }

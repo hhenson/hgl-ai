@@ -1,0 +1,21 @@
+{
+  "screen_rules": {
+    "r1": {
+      "id": "r1",
+      "kinds": [
+        "ready",
+        "note"
+      ],
+      "roles": [
+        "implementor"
+      ],
+      "when": "A Ready (typed, or a note that opens \"Ready:\") names a pull request and a full head.",
+      "checks": "The pull request is open at that head; no review was asked at this head; it is round 1 or 2.",
+      "action": "merge",
+      "does": "Round 1 joins the repository's waiting set and starts the gate's builds; code sends the set as one review request to one reviewer when the window ends or it holds five. Round 2 goes at once to the reviewer who gave the findings. Members whose diff changes a sign-off path go to the architect in one request.",
+      "escalate": "No one reviewer is eligible for a member, or it is round 3.",
+      "cites": "hgl-ai#1751",
+      "expires": "20270630T000000Z"
+    }
+  }
+}

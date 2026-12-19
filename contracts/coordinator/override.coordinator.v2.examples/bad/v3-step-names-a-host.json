@@ -1,0 +1,27 @@
+{
+  "env": {
+    "id": "ov-20261219-001",
+    "kind": "req.coordinator.override",
+    "v": 2,
+    "time": "20261218T170000Z",
+    "sender": "operator",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.operator.ov-20261219-001"
+  },
+  "body": {
+    "way": "step",
+    "item": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    },
+    "value": {
+      "step": "assign",
+      "account": "claude-b",
+      "model": "claude-opus-5-5",
+      "over": true,
+      "host": "host-b"
+    },
+    "reason": "host-a's bridge does not answer; bind on claude-b",
+    "thread": "q-7a1b2c3d"
+  }
+}
