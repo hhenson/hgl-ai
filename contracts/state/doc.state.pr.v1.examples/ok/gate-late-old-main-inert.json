@@ -19,21 +19,23 @@
         "platform": "macos-arm64",
         "id": "20261218-181502-7a8b9c",
         "reason": "no tester on macos arm64 has nats-server",
-        "cause": "no-tester",
-        "main": "4e7f1a2c3b5d6e8f90a1b2c3d4e5f60718293a4b"
-      },
-      {
-        "work": "build",
-        "platform": "linux-arm64",
-        "id": "20261218-190110-1d2e3f",
-        "reason": "no builder of linux aarch64",
-        "cause": "no-builder",
-        "main": "dd89230b3cad6c215c3fa63ace259db25906413a"
+        "cause": "no-tester"
       }
     ]
   },
   "folded": {
     "place": 88130,
     "id": "01JFH000000000000000000056"
-  }
+  },
+  "gate_held": [
+    {
+      "work": "build",
+      "platform": "linux-arm64",
+      "id": "20261218-190110-1d2e3f",
+      "reason": "no builder of linux aarch64",
+      "cause": "no-builder",
+      "main": "dd89230b3cad6c215c3fa63ace259db25906413a",
+      "since": "20261218T190110Z"
+    }
+  ]
 }

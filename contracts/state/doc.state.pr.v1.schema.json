@@ -134,20 +134,20 @@
         "since": {
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps. A gate not-run wait: the env.time of the attempt's first not-run event."
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps. A gate not-run wait: the env.time of the attempt's first not-run event; for items promoted from `gate_held`, the earliest of their `since`."
         },
         "result": {
           "const": "not-run",
-          "description": "Added (#2399, not_run_wait): evt.builder.not_run or evt.tester.not_run (#2428) of purpose gate, whose env.about names this repository, pull request and the row's head, said a platform of the gate was not run (summary.v1 status not-run or stopped). Every such fact is kept as an item with its own `main`, whichever main it names, until the lander settles which main is active, so no evidence of an attempt the lander has not named yet is lost. The active attempt is `waits.main`: `gate_main` when the lander has named one, else the main of the first item folded. The watcher's retry takes only the items of the active main; items of another main are kept and inert. When an evt.lander.status or evt.lander.refused for the head names a main M (`gate_main` moves to M), the items of every other main are dropped and those of M stay, so the wait now stands on M: a gate not-run on B folded before the lander's not_ready status naming B survives that status, and one on A folded after the lander named B stays inert until the next lander fact drops it. Each item is settled only by a result of the same kind of work, head, main and platform: evt.builder.built of purpose gate (by base_sha, platform and arch) settles a `build` item, evt.tester.verdict of purpose gate a `test` item; a result of the other kind, another platform or another main leaves it. The wait ends when no item is left, or with the whole gate: the lander's outcome for the head and main (evt.lander.status with outcome ready or fails; evt.lander.refused with a failure other than build_not_run, which restates the wait on its main); evt.lander.landed for the pull request; a new head of the row."
+          "description": "Added (#2399, not_run_wait): evt.builder.not_run or evt.tester.not_run (#2428) of purpose gate, whose env.about names this repository, pull request and the row's head, said a platform of the gate was not run (summary.v1 status not-run or stopped). Each such fact is kept, whichever main it names, until the lander settles which main is active, so no evidence of an attempt the lander has not named yet is lost; but only the active attempt's facts are in the wait. A fact of main m goes into `waits.platforms` when the gate wait stands on m, or opens the wait on m (`since` its env.time) when there is no gate wait and `gate_main` is absent or m; otherwise it goes into `gate_held`, inert. So the wait holds only the active main's items, and `gate_held` never holds one of `waits.main`. When an evt.lander.status or evt.lander.refused for the head names a main M (`gate_main` moves to M), the items of every other main, in the wait and in `gate_held`, are dropped, and M's held items move into the wait in their order, `since` the earliest of their `since`: a gate not-run on B held before the lander's not_ready status naming B survives that status and becomes the wait, and one on A folded after the lander named B stays held, never a wait, until the next lander fact drops it. Each item is settled only by a result of the same kind of work, head, main and platform: evt.builder.built of purpose gate (by base_sha, platform and arch) settles a `build` item, evt.tester.verdict of purpose gate a `test` item; a result of the other kind, another platform or another main leaves it. The wait ends when its last item settles; then, while `gate_main` is absent, the main of the first held item is promoted the same way, and when `gate_main` is set, held items stay inert and open no wait. The gate ends, wait and `gate_held` both, with the lander's outcome for the head and main (evt.lander.status with outcome ready or fails; evt.lander.refused with a failure other than build_not_run, which restates the wait on its main), evt.lander.landed for the pull request, or a new head of the row."
         },
         "main": {
           "type": "string",
           "pattern": "^[0-9a-f]{40}$",
-          "description": "The active gate attempt: the commit of main the head was merged onto, as the not-run event's summary.v1 base_sha gives it (the gate req.builder.run's base); evt.lander.status and evt.lander.refused name it as main, evt.lander.landed as merge.previous_main. It is `gate_main` when the lander has named one for the head, else the `main` of the first item folded (`waits.result`)."
+          "description": "The active gate attempt: the commit of main the head was merged onto, as the not-run event's summary.v1 base_sha gives it (the gate req.builder.run's base); evt.lander.status and evt.lander.refused name it as main, evt.lander.landed as merge.previous_main. It is `gate_main` when the lander has named one for the head, else the main of the not-run that opened the wait or of the held items promoted into it (`waits.result`)."
         },
         "platforms": {
           "type": "array",
-          "description": "The work not run, one item for each main, kind and platform, in the order their not-run events were folded; never empty (an empty list ends the wait). Those of `waits.main` are the active attempt's.",
+          "description": "The active attempt's work not run, one item for each kind and platform of `waits.main`, in the order their not-run events were folded; never empty (an empty list ends the wait). Every item is of `waits.main` and names no main of its own; work of another main is in `gate_held`, never here, so the wait is never a stall source for an attempt other than its own.",
           "items": {
             "type": "object",
             "properties": {
@@ -183,17 +183,15 @@
                 "description": "The kind of work not run: build from evt.builder.not_run, test from evt.tester.not_run. Only a result of the same kind settles the item: evt.builder.built a build, evt.tester.verdict a test, so a build that succeeds does not settle a test not run on that platform."
               },
               "main": {
-                "type": "string",
-                "pattern": "^[0-9a-f]{40}$",
-                "description": "The attempt this item belongs to: its not-run event's summary.v1 base_sha. An item of a main other than `waits.main` is kept, inert, until a lander fact names a main (`waits.result`)."
+                "enum": [],
+                "description": "Absent: every item of the wait is of `waits.main` (no value passes an empty enum); an item of another main is in `gate_held`."
               }
             },
             "required": [
               "platform",
               "id",
               "reason",
-              "work",
-              "main"
+              "work"
             ]
           }
         }
@@ -258,7 +256,65 @@
     "gate_main": {
       "type": "string",
       "pattern": "^[0-9a-f]{40}$",
-      "description": "Added (#2399: a gate not-run wait follows the attempt in force): the main of the latest evt.lander.status or evt.lander.refused folded for the row's head, the commit the lander gates that head on. Naming it drops the wait's items of every other main (`waits.result`). Absent before the lander names one for the head; a new head clears it."
+      "description": "Added (#2399: a gate not-run wait follows the attempt in force): the main of the latest evt.lander.status or evt.lander.refused folded for the row's head, the commit the lander gates that head on. Naming it drops the items of every other main, in the wait and in `gate_held`, and moves its own held items into the wait (`waits.result`). Absent before the lander names one for the head; a new head clears it."
+    },
+    "gate_held": {
+      "type": "array",
+      "description": "Added (#2399): gate not-run facts of a main that is not the active attempt, one item for each main, kind and platform, in the order folded. Inert: the watcher never takes a stall from them, and they open no wait while `gate_main` names another main; a lander fact naming their main moves them into `waits`, and one naming another main drops them (`waits.result`). Absent or empty: none held.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "platform": {
+            "type": "string",
+            "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
+            "description": "The platform not run, as file.unit.v1 and evt.lander.refused's missing_platforms name it: the not-run event's summary.v1 platform and arch joined by `-`, `aarch64` written `arm64` (summary.v1 arch, #2428)."
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+            "description": "The build or test run not run: the not-run event's summary.v1 id. v2's check_build_id (crates/proto/src/build.rs)."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "description": "summary.v1 reason: why it was not run."
+          },
+          "cause": {
+            "enum": [
+              "invalid-request",
+              "no-builder",
+              "no-tester",
+              "ended"
+            ],
+            "description": "summary.v1 not_run_cause. Absent: another cause, in reason."
+          },
+          "work": {
+            "enum": [
+              "build",
+              "test"
+            ],
+            "description": "The kind of work not run: build from evt.builder.not_run, test from evt.tester.not_run. Only a result of the same kind settles the item: evt.builder.built a build, evt.tester.verdict a test, so a build that succeeds does not settle a test not run on that platform."
+          },
+          "main": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "The attempt this item belongs to: its not-run event's summary.v1 base_sha. Never `waits.main`."
+          },
+          "since": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "The env.time of the item's not-run event, kept so that promotion sets `waits.since` from the held items, the earliest of its main's."
+          }
+        },
+        "required": [
+          "platform",
+          "id",
+          "reason",
+          "work",
+          "main",
+          "since"
+        ]
+      }
     }
   },
   "required": [

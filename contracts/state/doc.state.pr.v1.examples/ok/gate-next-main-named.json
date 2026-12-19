@@ -19,8 +19,14 @@
         "platform": "macos-arm64",
         "id": "20261218-181502-7a8b9c",
         "reason": "no tester on macos arm64 has nats-server",
-        "cause": "no-tester",
-        "main": "4e7f1a2c3b5d6e8f90a1b2c3d4e5f60718293a4b"
+        "cause": "no-tester"
+      },
+      {
+        "work": "build",
+        "platform": "windows-x86_64",
+        "id": "20261218-183020-5e6f70",
+        "reason": "no builder of windows x86_64",
+        "cause": "no-builder"
       }
     ]
   },

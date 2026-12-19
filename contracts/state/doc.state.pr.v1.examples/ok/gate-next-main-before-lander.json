@@ -19,29 +19,39 @@
         "platform": "linux-arm64",
         "id": "20261218-172959-0c1d2e",
         "reason": "no builder of linux aarch64",
-        "cause": "no-builder",
-        "main": "dd89230b3cad6c215c3fa63ace259db25906413a"
+        "cause": "no-builder"
       },
       {
         "work": "test",
         "platform": "linux-x86_64",
         "id": "20261218-172240-4b5c6d",
         "reason": "no tester on linux x86_64 has nats-server",
-        "cause": "no-tester",
-        "main": "dd89230b3cad6c215c3fa63ace259db25906413a"
-      },
-      {
-        "work": "test",
-        "platform": "macos-arm64",
-        "id": "20261218-181502-7a8b9c",
-        "reason": "no tester on macos arm64 has nats-server",
-        "cause": "no-tester",
-        "main": "4e7f1a2c3b5d6e8f90a1b2c3d4e5f60718293a4b"
+        "cause": "no-tester"
       }
     ]
   },
   "folded": {
     "place": 88130,
     "id": "01JFH000000000000000000056"
-  }
+  },
+  "gate_held": [
+    {
+      "work": "test",
+      "platform": "macos-arm64",
+      "id": "20261218-181502-7a8b9c",
+      "reason": "no tester on macos arm64 has nats-server",
+      "cause": "no-tester",
+      "main": "4e7f1a2c3b5d6e8f90a1b2c3d4e5f60718293a4b",
+      "since": "20261218T181502Z"
+    },
+    {
+      "work": "build",
+      "platform": "windows-x86_64",
+      "id": "20261218-183020-5e6f70",
+      "reason": "no builder of windows x86_64",
+      "cause": "no-builder",
+      "main": "4e7f1a2c3b5d6e8f90a1b2c3d4e5f60718293a4b",
+      "since": "20261218T183020Z"
+    }
+  ]
 }

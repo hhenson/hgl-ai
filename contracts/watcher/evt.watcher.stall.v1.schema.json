@@ -1573,7 +1573,7 @@
         },
         "platforms": {
           "type": "array",
-          "description": "The platforms of the attempt not run: the platforms of doc.state.pr waits platforms whose main is waits.main, the active attempt; items of another main are inert and not retried.",
+          "description": "The platforms of the attempt not run: doc.state.pr waits platforms, all of waits.main, the active attempt; doc.state.pr gate_held, work of another main, is never a source.",
           "items": {
             "type": "string",
             "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",

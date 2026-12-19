@@ -7,26 +7,19 @@
   "unresolved": 0,
   "checks": "pass",
   "updated": "20261218T163000Z",
-  "gate_main": "dd89230b3cad6c215c3fa63ace259db25906413a",
+  "gate_main": "4e7f1a2c3b5d6e8f90a1b2c3d4e5f60718293a4b",
   "waits": {
     "on": "gate",
-    "since": "20261218T164107Z",
+    "since": "20261218T181502Z",
     "result": "not-run",
-    "main": "dd89230b3cad6c215c3fa63ace259db25906413a",
+    "main": "4e7f1a2c3b5d6e8f90a1b2c3d4e5f60718293a4b",
     "platforms": [
       {
         "work": "build",
         "platform": "linux-arm64",
-        "id": "20261218-172959-0c1d2e",
+        "id": "20261218-190110-1d2e3f",
         "reason": "no builder of linux aarch64",
-        "cause": "no-builder"
-      },
-      {
-        "work": "test",
-        "platform": "linux-x86_64",
-        "id": "20261218-172240-4b5c6d",
-        "reason": "no tester on linux x86_64 has nats-server",
-        "cause": "no-tester",
+        "cause": "no-builder",
         "main": "dd89230b3cad6c215c3fa63ace259db25906413a"
       }
     ]
