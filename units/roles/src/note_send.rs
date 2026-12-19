@@ -1,0 +1,300 @@
+//! Inside a task turn the endpoint owns every header. The agent can only
+//! request a Ready build. A subsequent tester delivery is the proof.
+use crate::{
+    Trees,
+    endpoint::{self, ENDPOINT_ENV, TOKEN_ENV},
+    job::{Job, build_id, matches},
+    utc_now_stamp,
+};
+use anyhow::{Context, Result, bail, ensure};
+use hgl_ai_kit::command::{self, Done, MAX_REQUEST_BYTES};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{cell::RefCell, collections::BTreeMap, ffi::OsStr};
+
+#[derive(Deserialize, Serialize)]
+pub struct Draft {
+    kind: String,
+    body: String,
+    to: Option<String>,
+    priority: Option<String>,
+    build: Option<String>,
+    run: Option<String>,
+    times: Option<u64>,
+    unit: Option<String>,
+}
+
+struct TurnSend<'a> {
+    endpoint: &'a str,
+    token: &'a str,
+}
+
+impl<'a> TurnSend<'a> {
+    fn detect(env: &'a crate::Env) -> Result<Self> {
+        let get = |key: &str| {
+            env.get(OsStr::new(key))
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .context("note send needs a running turn")
+        };
+        Ok(Self {
+            endpoint: get(ENDPOINT_ENV)?,
+            token: get(TOKEN_ENV)?,
+        })
+    }
+}
+
+pub async fn send_in_turn(env: &crate::Env, args: &[String]) -> Result<Done> {
+    let turn = TurnSend::detect(env)?;
+    let draft = parse(args)?;
+    let sent = endpoint::submit(turn.endpoint, turn.token, draft).await?;
+    let text = if sent["deferred"] == true {
+        "Ready build requested at round end"
+    } else {
+        "message accepted for this turn"
+    };
+    Ok(Done::new(sent, text))
+}
+
+fn parse(args: &[String]) -> Result<Draft> {
+    let mut opts = BTreeMap::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let (name, value) = if let Some(pair) = arg.split_once('=') {
+            pair
+        } else {
+            (
+                arg.as_str(),
+                it.next().context("missing flag value")?.as_str(),
+            )
+        };
+        match name {
+            // A task turn always drops these claims.
+            "--repo" | "--issue" | "--head" | "--from" => continue,
+            "--kind" | "--to" | "--body" | "--body-file" | "--priority" | "--build" | "--run"
+            | "--times" | "--unit" => {}
+            _ => bail!("unsupported note option"),
+        }
+        ensure!(
+            opts.insert(name, value.to_string()).is_none(),
+            "duplicate flag"
+        );
+    }
+    let body = match (opts.remove("--body"), opts.remove("--body-file")) {
+        (Some(s), None) => s,
+        (None, Some(p)) => {
+            command::read_bounded(std::fs::File::open(p)?, "body file", MAX_REQUEST_BYTES)?
+        }
+        _ => bail!("give one of --body and --body-file"),
+    };
+    Ok(Draft {
+        kind: opts.remove("--kind").context("missing kind")?,
+        body,
+        to: opts.remove("--to"),
+        priority: opts.remove("--priority"),
+        build: opts.remove("--build"),
+        run: opts.remove("--run"),
+        times: opts.remove("--times").map(|s| s.parse()).transpose()?,
+        unit: opts.remove("--unit"),
+    })
+}
+
+fn check_target(d: &Draft) -> Result<()> {
+    ensure!(
+        d.priority.as_deref().is_none_or(|p| p == "normal"),
+        "an implementor cannot prioritize"
+    );
+    ensure!(
+        !d.body.trim().is_empty() && d.body.len() <= MAX_REQUEST_BYTES,
+        "empty or oversized body"
+    );
+    if matches!(d.kind.as_str(), "debug" | "write-tests") {
+        ensure!(
+            d.to.is_none()
+                && d.unit.is_none()
+                && d.build.is_some() != d.run.is_some()
+                && d.build.iter().chain(&d.run).all(|s| build_id(s)),
+            "name a build or run and no seat"
+        );
+        ensure!(
+            if d.kind == "debug" {
+                d.times.is_none()
+            } else {
+                d.build.is_some() && d.times.is_none_or(|n| (1..=1000).contains(&n))
+            },
+            "invalid ask"
+        );
+    } else {
+        ensure!(
+            matches!(d.kind.as_str(), "ready" | "blocked" | "done")
+                && matches!(d.to.as_deref(), None | Some("controller" | "coordinator"))
+                && d.build.is_none()
+                && d.run.is_none()
+                && d.times.is_none()
+                && (d.unit.is_none() || d.kind == "ready"),
+            "invalid implementor message or target"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct Outbox {
+    pub messages: Vec<Value>,
+    pub ready_unit: Option<String>,
+}
+
+pub struct TurnHandler<'a> {
+    pub job: &'a Job,
+    pub trees: &'a Trees,
+    pub out: RefCell<Outbox>,
+}
+
+fn new_id(prefix: &str) -> String {
+    format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
+}
+
+impl TurnHandler<'_> {
+    pub fn send(&self, d: Draft) -> Result<Value, String> {
+        self.publish_for_task(d).map_err(|e| e.to_string())
+    }
+
+    fn publish_for_task(&self, d: Draft) -> Result<Value> {
+        check_target(&d)?;
+        let j = self.job;
+        let b = &j.binding;
+        let head = self.trees.head()?;
+        let mut about = j.task();
+        about["head"] = json!(head);
+        let mut out = self.out.borrow_mut();
+        let deferred = d.kind == "ready";
+        let mut body = json!({"text":d.body});
+        let kind = match d.kind.as_str() {
+            "debug" | "write-tests" => {
+                body["ask"] = json!(if d.kind == "debug" { "debug" } else { "tests" });
+                if let Some(build) = d.build {
+                    body["build"] = json!(build);
+                }
+                if let Some(run) = d.run {
+                    body["run"] = json!(run);
+                }
+                if let Some(times) = d.times {
+                    body["times"] = json!(times);
+                }
+                "evt.roles.asked"
+            }
+            "ready" => {
+                let unit = d.unit.unwrap_or_else(|| j.repo().to_string());
+                ensure!(
+                    matches(&unit, r"^[a-z][a-z0-9-]{0,31}$"),
+                    "name the build unit with --unit"
+                );
+                ensure!(out.ready_unit.is_none(), "already requested a Ready build");
+                out.ready_unit = Some(unit);
+                "evt.roles.ready"
+            }
+            "blocked" => "evt.roles.blocked",
+            "done" => "evt.roles.done",
+            _ => bail!("bad kind"),
+        };
+        let id = new_id("evt");
+        if !deferred {
+            out.messages
+                .push(json!({"id":id,"kind":kind,"body":body,"about":about}));
+        }
+        // A local acknowledgement of the draft. No stream sequence or Ready
+        // comment is available before the bridge publishes.
+        let env = json!({"id":id,"kind":kind,"v":if d.kind=="done"{2}else{1},"about":about,
+            "time":utc_now_stamp(),"sender":format!("bridge.{}",b.host),"seat":"impl",
+            "worker":j.seat,"role":"implementor"});
+        Ok(
+            json!({"seq":0,"duplicate":false,"note":{"env":env,"body":body},"repo":j.repo(),
+            "issue":j.issue(),"head":head,"family":b.family,"model":b.model,"runtime":b.runtime,
+            "comment_head":null,"deferred":deferred}),
+        )
+    }
+}
+
+pub fn ready_build(job: &Job, head: &str, unit: &str) -> Value {
+    let now = utc_now_stamp();
+    let id = format!(
+        "{}-{}-{}",
+        &now[..8],
+        &now[9..15],
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    );
+    let mut about = job.task();
+    about["head"] = json!(head);
+    let mut body = about.clone();
+    body["id"] = json!(id);
+    body["unit"] = json!(unit);
+    body["purpose"] = json!("ready");
+    body["test"] = json!({"release":true});
+    json!({"id":new_id("req"),"kind":"req.builder.run","about":about,"body":body})
+}
+
+pub fn stamp_ready(job: &Job, head: &str) -> Value {
+    let note = job.pass().unwrap();
+    let mut about = job.task();
+    about["head"] = json!(head);
+    if let Some(pr) = note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0) {
+        about["pr"] = json!(pr);
+    }
+    let b = &job.binding;
+    let text = format!(
+        "[{}] Ready: {}#{} at {head}\n\nFamily {}, model {}. Release tests passed on build {}.",
+        b.runtime,
+        job.repo(),
+        about["pr"].as_u64().unwrap_or(job.issue()),
+        b.family,
+        b.model,
+        note["body"]["build"].as_str().unwrap()
+    );
+    json!({"kind":"evt.roles.ready","about":about,"body":{"text":text}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_task_headers_are_dropped() {
+        let args = "--kind blocked --body text --repo bad --issue 54 --from other --head forged"
+            .split_whitespace()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        let d = parse(&args).unwrap();
+        check_target(&d).unwrap();
+        let v = serde_json::to_value(d).unwrap();
+        for k in ["repo", "issue", "from", "head"] {
+            assert!(v.get(k).is_none());
+        }
+    }
+    #[test]
+    fn refuses_foreign_targets_and_priority_and_fabricated_asks() {
+        for draft in [
+            "--kind ready --to other",
+            "--kind blocked --priority high",
+            "--kind assign",
+            "--kind receipt",
+            "--kind debug --run x",
+            "--kind write-tests --run 20261218-170500-9c2e41",
+        ] {
+            let args = format!("{draft} --body x")
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            assert!(check_target(&parse(&args).unwrap()).is_err(), "{draft}");
+        }
+    }
+    #[tokio::test]
+    async fn submit_refuses_an_endpoint_off_loopback() {
+        let d = parse(&["--kind", "ready", "--body", "text"].map(String::from)).unwrap();
+        assert!(
+            endpoint::submit("192.0.2.1:1", "t", d)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("loopback")
+        );
+    }
+}

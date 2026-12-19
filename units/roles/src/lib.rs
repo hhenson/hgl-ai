@@ -1,0 +1,229 @@
+//! One turn, including the work left by an interrupted turn.
+use hgl_ai_kit::clock::{Clock, UtcClock, utc_stamp};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+mod endpoint;
+mod git;
+mod job;
+mod launch;
+mod note_checks;
+mod note_send;
+mod prompt;
+mod record;
+mod redact;
+#[cfg(test)]
+mod scripted;
+mod soft_limit;
+mod turn;
+pub mod work;
+pub use git::Git;
+
+fn utc_now_stamp() -> String {
+    utc_stamp(UtcClock.now())
+}
+
+fn check_head(head: &str) -> Result<()> {
+    if head.len() == 40
+        && head
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        Ok(())
+    } else {
+        Err(TreeError::Invalid("expected a full commit id".into()))
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct TaskFile {
+    pub repo: String,
+    pub issue: u64,
+    pub start: String,
+    pub branch: Option<String>,
+    pub local_branch: Option<String>,
+    #[serde(default)]
+    pub review: bool,
+}
+
+impl TaskFile {
+    fn local(&self) -> Option<&str> {
+        self.local_branch.as_deref().or(self.branch.as_deref())
+    }
+}
+
+#[derive(Debug)]
+pub struct Trees {
+    git: git::TreeGit,
+    checkout: PathBuf,
+}
+
+impl Trees {
+    pub fn new(checkout: PathBuf, git: Git) -> Self {
+        Self {
+            checkout,
+            git: git::TreeGit { git },
+        }
+    }
+    fn rev(&self, cwd: &Path, rev: impl AsRef<OsStr>) -> Result<String> {
+        let mut commit = rev.as_ref().to_os_string();
+        commit.push("^{commit}");
+        Ok(self
+            .git
+            .run(
+                cwd,
+                [OsStr::new("rev-parse"), OsStr::new("--verify"), &commit],
+            )?
+            .trim()
+            .to_string())
+    }
+}
+#[derive(Debug, thiserror::Error)]
+pub enum TreeError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("git {args} failed ({code:?}): {stderr}")]
+    Git {
+        args: String,
+        code: Option<i32>,
+        stderr: String,
+    },
+    #[error("{path}: {source}")]
+    Json {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+}
+impl TreeError {
+    pub fn io(path: &Path, source: std::io::Error) -> Self {
+        TreeError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, TreeError>;
+fn nul_paths(out: &[u8]) -> impl Iterator<Item = &[u8]> {
+    out.split(|b| *b == 0).filter(|p| !p.is_empty())
+}
+fn git_dir(src: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(src.join(".git")).ok()?;
+    let p = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    Some(if p.is_absolute() { p } else { src.join(p) })
+}
+pub(crate) fn read_regular(p: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts.open(p)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut text = String::new();
+    f.take(1 << 20).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+#[cfg(all(test, feature = "integration"))]
+pub mod testing {
+    use std::path::{Path, PathBuf};
+
+    use crate::Git;
+
+    pub const IDENTITY: [&str; 6] = [
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+    ];
+
+    /// A git runner isolated from the user's configuration, with its empty config in `dir`.
+    pub fn git(dir: &Path) -> Git {
+        let cfg = dir.join("gitconfig");
+        std::fs::write(&cfg, "").unwrap();
+        Git::isolated(&cfg)
+    }
+
+    /// `<dir>/<repo>.git` (bare, branch `main` with one commit) and its seed checkout `<dir>/<repo>-seed`.
+    pub fn remote(git: &Git, dir: &Path, repo: &str) -> (PathBuf, PathBuf) {
+        let bare = dir.join(format!("{repo}.git"));
+        let seed = dir.join(format!("{repo}-seed"));
+        std::fs::create_dir_all(&bare).unwrap();
+        git.run(&bare, ["init", "--quiet", "--bare", "-b", "main"])
+            .unwrap();
+        git.run(
+            dir,
+            [
+                "clone".as_ref(),
+                "--quiet".as_ref(),
+                bare.as_os_str(),
+                seed.as_os_str(),
+            ],
+        )
+        .unwrap();
+        git.run(&seed, ["checkout", "--quiet", "-b", "main"])
+            .unwrap();
+        commit(git, &seed, "README", "hello\n", "initial");
+        git.run(&seed, ["push", "--quiet", "origin", "main"])
+            .unwrap();
+        (bare, seed)
+    }
+
+    /// Write `file` and commit it in `repo`; returns the new HEAD.
+    pub fn commit(git: &Git, repo: &Path, file: &str, text: &str, msg: &str) -> String {
+        std::fs::write(repo.join(file), text).unwrap();
+        git.run(repo, ["add", file]).unwrap();
+        let mut args = IDENTITY.to_vec();
+        args.extend(["commit", "--quiet", "-m", msg]);
+        git.run(repo, args).unwrap();
+        git.run(repo, ["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+}
+
+type Env = std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>;
+
+#[derive(Default)]
+pub struct Roles {
+    pub env: Env,
+}
+
+impl hgl_ai_kit::command::Command for Roles {
+    fn unit(&self) -> &str {
+        "roles"
+    }
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn run(&self, ctx: &hgl_ai_kit::command::Ctx) -> anyhow::Result<hgl_ai_kit::command::Done> {
+        use anyhow::Context;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let args = ctx.args.as_slice();
+        if args == ["roles", "turn"] || args == ["turn"] {
+            let j = job::Job::parse(ctx.request.as_ref().context("missing request")?)?;
+            let result = rt.block_on(turn::turn(&self.env, &j, &mut std::io::stdout()));
+            Ok(hgl_ai_kit::command::Done::new(result, ""))
+        } else if args.starts_with(&["note".into(), "send".into()]) {
+            rt.block_on(note_send::send_in_turn(&self.env, &args[2..]))
+        } else {
+            anyhow::bail!("expected roles turn or note send")
+        }
+    }
+}

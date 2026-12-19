@@ -1,0 +1,300 @@
+//! A bridge job becomes one checked request, with the binding already chosen.
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+pub struct Binding {
+    pub host: String,
+    pub number: u64,
+    pub family: String,
+    pub runtime: String,
+    pub model: String,
+    pub account: String,
+    pub effort: Option<String>,
+    pub session: Option<String>,
+    pub level: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Item {
+    pub seq: u64,
+    pub delivery: u64,
+    pub note: Value,
+}
+
+#[derive(Deserialize)]
+pub struct Owed {
+    pub turn: String,
+    pub refusal: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Job {
+    pub turn_id: String,
+    pub binding: Binding,
+    pub seat: Value,
+    pub target: Value,
+    role: String,
+    pub create: Option<Value>,
+    pub notes: Option<Vec<Item>>,
+    pub owed: Option<Owed>,
+    pub thread: Option<Value>,
+    pub history: Option<Vec<Value>>,
+    pub handoff: Option<Value>,
+    pub notes_stream: Option<i128>,
+    pub hold: Option<String>,
+    pub mode: Option<String>,
+}
+
+pub fn matches(s: &str, pattern: &str) -> bool {
+    regex::Regex::new(pattern)
+        .expect("static pattern")
+        .is_match(s)
+}
+pub fn id(s: &str) -> bool {
+    matches(s, r"^[A-Za-z0-9_-]{1,160}$")
+}
+pub fn turn_id(s: &str) -> bool {
+    matches(s, r"^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$")
+}
+pub fn build_id(s: &str) -> bool {
+    matches(s, r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
+}
+
+impl Job {
+    pub fn parse(v: &Value) -> Result<Self> {
+        let j: Self = serde_json::from_value(v.clone()).context("invalid implementor request")?;
+        let b = &j.binding;
+        ensure!(
+            j.role == "implementor"
+                && j.seat["kind"] == "worker"
+                && j.seat["role"] == "impl"
+                && j.seat.get("name").is_none()
+                && j.target["kind"] == "tree"
+                && j.target.get("review").is_none_or(|r| r == false)
+                && j.target.get("tree").is_none()
+                && j.target["repo"] == j.seat["repo"]
+                && j.target["issue"] == j.seat["issue"]
+                && matches(j.repo(), r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$")
+                && j.issue() > 0,
+            "expected the worker's own task tree"
+        );
+        ensure!(
+            turn_id(&j.turn_id)
+                && b.number > 0
+                && matches(&b.host, r"^[a-z0-9][a-z0-9-]{0,31}$")
+                && matches(&b.account, r"^[a-z0-9][a-z0-9_-]{0,31}$")
+                && matches(&b.family, r"^[a-z][a-z0-9-]{0,22}$")
+                && matches!(b.runtime.as_str(), "claude" | "codex" | "agy" | "kimi")
+                && (1..=128).contains(&b.model.chars().count())
+                && !b.model.contains(char::is_control)
+                && b.effort
+                    .iter()
+                    .chain(&b.session)
+                    .all(|s| !s.is_empty() && !s.contains(char::is_control))
+                && matches!(
+                    b.level.as_deref(),
+                    None | Some("full" | "replay" | "task-only")
+                ),
+            "invalid turn id or binding"
+        );
+        ensure!(
+            v["probe"].is_null()
+                && v["override"].is_null()
+                && v["topic"].is_null()
+                && v["set_trees"].is_null(),
+            "expected an implementor turn"
+        );
+        if let Some(owed) = &j.owed {
+            ensure!(
+                id(&owed.turn) && owed.refusal.as_deref() != Some(""),
+                "invalid debt"
+            );
+        }
+        if let Some(h) = &j.handoff {
+            let role = &h["record"]["role"];
+            ensure!(
+                h["revision"].is_u64()
+                    && role["turn"].as_str().is_some_and(turn_id)
+                    && role.get("asked").is_none_or(|v| v
+                        .as_array()
+                        .is_some_and(|a| a.iter().all(|i| i.as_str().is_some_and(id))))
+                    && role
+                        .get("commits")
+                        .is_none_or(|v| v.as_array().is_some_and(|a| a
+                            .iter()
+                            .all(|i| i.as_str().is_some_and(|s| crate::check_head(s).is_ok()))))
+                    && role.get("owed").is_none_or(Value::is_boolean)
+                    && h["record"]
+                        .get("model")
+                        .is_none_or(|m| m["turn"].as_str().is_some_and(turn_id))
+                    && role["head"]
+                        .as_str()
+                        .is_some_and(|s| crate::check_head(s).is_ok()),
+                "bad handoff record"
+            );
+        }
+        if let Some(t) = &j.thread {
+            ensure!(
+                t["revision"].is_u64() && t["text"].is_object(),
+                "bad thread"
+            );
+        }
+        if let Some(h) = &j.history {
+            ensure!(
+                h.iter()
+                    .all(|n| n["env"].is_object() && n.get("body").is_some()),
+                "bad history"
+            );
+        }
+        if let Some(create) = &j.create {
+            let d = &create["delivery"];
+            ensure!(
+                d["seq"].is_u64()
+                    && (d["stream_created"].is_u64() || d["stream_created"].is_i64())
+                    && ((create["kind"] == "implement" && create["title"].is_string())
+                        || (create["kind"] == "pull-request"
+                            && create["branch"].as_str().is_some_and(|s| !s.is_empty())
+                            && create["verdict_heads"]
+                                .as_array()
+                                .is_some_and(|a| a.iter().all(|h| h
+                                    .as_str()
+                                    .is_some_and(|s| crate::check_head(s).is_ok()))))),
+                "invalid tree creation"
+            );
+        }
+        if let Some(notes) = &j.notes {
+            ensure!(!notes.is_empty(), "empty note batch");
+            for item in notes {
+                let e = &item.note["env"];
+                let about = &e["about"];
+                ensure!(
+                    item.delivery > 0
+                        && e["id"].as_str().is_some_and(id)
+                        && matches!(
+                            e["kind"].as_str(),
+                            Some(
+                                "note.assign"
+                                    | "note.said"
+                                    | "note.answer"
+                                    | "note.build"
+                                    | "note.test"
+                                    | "note.sendback"
+                                    | "note.report"
+                            )
+                        )
+                        && about.get("repo").is_none_or(|r| r == j.repo())
+                        && about.get("issue").is_none_or(|n| n == j.issue())
+                        && item.note["body"].is_object(),
+                    "bad or foreign delivery"
+                );
+                if e["kind"] == "note.test" {
+                    ensure!(
+                        e["sender"] == "tester"
+                            && about["repo"] == j.repo()
+                            && about["issue"] == j.issue()
+                            && item.note["body"]["repo"] == j.repo(),
+                        "foreign test note"
+                    );
+                }
+            }
+            ensure!(
+                j.pass().is_some() || !j.new_session() || j.thread.is_some(),
+                "new session needs the task thread"
+            );
+        } else {
+            ensure!(j.owed.is_some(), "no note or owed round end");
+        }
+        Ok(j)
+    }
+    pub fn new_session(&self) -> bool {
+        self.binding.session.is_none()
+    }
+    pub fn repo(&self) -> &str {
+        self.seat["repo"].as_str().unwrap_or_default()
+    }
+    pub fn issue(&self) -> u64 {
+        self.seat["issue"].as_u64().unwrap_or_default()
+    }
+    pub fn serves(&self) -> String {
+        format!("impl-{}#{}", self.repo(), self.issue())
+    }
+    pub fn task(&self) -> Value {
+        json!({"repo":self.repo(),"issue":self.issue()})
+    }
+    pub fn copy(&self) -> Value {
+        json!({"seat":self.seat,"number":self.binding.number})
+    }
+    pub fn items(&self) -> &[Item] {
+        self.notes.as_deref().unwrap_or_default()
+    }
+    pub fn pass(&self) -> Option<&Value> {
+        let [item] = self.items() else { return None };
+        let n = &item.note;
+        let b = &n["body"];
+        (n["env"]["kind"] == "note.test"
+            && b["kind"] == "release"
+            && b["purpose"] == "ready"
+            && b["status"] == "pass")
+            .then_some(n)
+    }
+    pub fn make(&self) -> Value {
+        // An implementor takes the existing tree, even with an unpaid push. "at"
+        // would ask for a clean review checkout and make recovery impossible.
+        let create = self.create.clone().unwrap_or_else(|| {
+            let mut d = json!({"seq":self.items().first().map_or(0,|i|i.seq)});
+            if let Some(stream) = self.notes_stream {
+                d["stream_created"] = json!(stream);
+            }
+            let title = self
+                .thread
+                .as_ref()
+                .and_then(|t| t["text"]["issue"]["title"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    self.items().first()?.note["body"]["text"]
+                        .as_str()?
+                        .lines()
+                        .next()
+                })
+                .unwrap_or_default();
+            json!({"kind":"implement","title":title,"delivery":d})
+        });
+        json!({"kind":"task","task":self.task(),"user":{"kind":"turn","seat":self.seat,"turn":self.turn_id},"create":create})
+    }
+}
+
+#[cfg(test)]
+pub fn example(name: &str) -> Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../contracts/roles/cmd.roles.turn.v2.examples/ok")
+        .join(format!("{name}.json"));
+    serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap()["request"].take()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_worker_needs_its_number_and_model_and_a_new_session_needs_its_thread() {
+        let v = example("assign");
+        assert!(Job::parse(&v).is_ok());
+        for field in ["number", "runtime", "family", "model", "account"] {
+            let mut bad = v.clone();
+            bad["binding"].as_object_mut().unwrap().remove(field);
+            assert!(Job::parse(&bad).is_err(), "{field}");
+        }
+        let mut bad = v.clone();
+        bad["binding"] = json!({"number":1,"host":"host-a"});
+        assert!(Job::parse(&bad).is_err());
+        let mut resume = v;
+        resume.as_object_mut().unwrap().remove("thread");
+        assert!(Job::parse(&resume).is_err());
+        resume["binding"]["session"] = "continued".into();
+        assert!(Job::parse(&resume).is_ok());
+        assert!(Job::parse(&example("round-end-alone")).is_ok());
+        assert!(Job::parse(&example("pin-worker")).is_err());
+    }
+}
