@@ -45,9 +45,10 @@ document. A remote owner receives the request by revision through
 a revision or slot expiry. A pending build or test ask retains its
 draft until a confirmed reply or durable cancellation. After a move,
 the new lease holder sends the seat and ask ID to the original bridge
-via `doc.bridge.replay.<host>`. That bridge reads the saved draft and
-resubmits under its original ID and identity. Only the current holder
-updates the seat. An uncertain outcome leaves the draft for recovery.
+via `doc.bridge.replay.<host>`. Each attempt has a separate entry.
+The sender replays the saved drafts concurrently under their original
+IDs and identity. Only the current holder updates the seat. An
+uncertain outcome leaves the draft for recovery.
 
 The contract tests use the kit command player and memory hub. The
 manifest names the six note kinds used for answer and closure checks.

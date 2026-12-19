@@ -166,30 +166,106 @@ async fn resend(bus: &Bus, reference: &Value, until: Time) -> Result<Value> {
     Ok(reply.to_json())
 }
 
-// The sender may no longer serve any seats. Keep its replay listener
-// independent of the lease loop and of the mailbox for turn controls.
+fn expiry(entry: &Value) -> Option<Time> {
+    kit::clock::parse_stamp(entry["until"].as_str()?)
+}
+
+// Each exchange has its own entry, including while the sender is down.
+// Reapply only that entry after a concurrent write. Reclaim expired
+// requests and replies on the next write to the mailbox.
+async fn update_mailbox(bus: &Bus, key: &str, attempt: &str, entry: Value) -> Result<()> {
+    loop {
+        let old = bus.hub.doc_get(key).await?;
+        let revision = old.as_ref().map(|doc| doc.revision);
+        let mut entries = old.map_or_else(|| json!({}), |doc| doc.value);
+        let now = bus.hub.clock().now();
+        if expiry(&entry).is_none_or(|until| until <= now) {
+            return Ok(());
+        }
+        entries
+            .as_object_mut()
+            .context("invalid replay mailbox")?
+            .retain(|_, row| expiry(row).is_some_and(|until| until > now));
+        if entry.get("reply").is_some() && entries[attempt].get("request").is_none() {
+            return Ok(());
+        }
+        entries[attempt] = entry.clone();
+        match bus.put(key, entries, revision).await {
+            Ok(_) => return Ok(()),
+            Err(kit::HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+async fn exchange(bus: &Bus, key: &str, reference: Value) -> Result<Value> {
+    let clock = bus.hub.clock();
+    let until = kit::clock::whole_second_up(clock.now() + chrono::Duration::seconds(60));
+    let attempt = new_id();
+    let wait = async {
+        let entry = json!({"request":reference,"until":utc_stamp(until)});
+        update_mailbox(bus, key, &attempt, entry).await?;
+        // A watch starts at the current revision, including an early reply.
+        let mut watch = bus.hub.doc_watch(key).await?;
+        while let Some(doc) = watch.next().await {
+            if let Some(reply) = doc?.value[&attempt].get("reply") {
+                return Ok(reply.clone());
+            }
+        }
+        anyhow::bail!("replay mailbox closed")
+    };
+    tokio::select! {
+        result = wait => result,
+        () = clock.until(until) => anyhow::bail!("unanswered replay"),
+    }
+}
+
+async fn answer_attempt(
+    bus: &Bus,
+    key: &str,
+    id: String,
+    request: Value,
+    until: Time,
+) -> Result<()> {
+    // Uncertain replies leave the seat's journal intact.
+    let answer = resend(bus, &request, until).await.unwrap_or(Value::Null);
+    let entry = json!({"reply":answer,"until":utc_stamp(until)});
+    update_mailbox(bus, key, &id, entry).await
+}
+
+// A silent service must not delay other requests to the original sender.
+// Watch revisions repeat the pending entries, so start each attempt once.
 pub(super) async fn serve_replays(bus: Bus) -> Result<()> {
     let key = mailbox(bus.hub.identity())?;
     let mut inbox = bus.hub.doc_watch(&key).await?;
-    while let Some(doc) = inbox.next().await {
-        let doc = doc?;
-        let Some(request) = doc.value.get("request") else {
-            continue;
+    let mut started = std::collections::BTreeSet::<String>::new();
+    let mut pending = FuturesUnordered::new();
+    loop {
+        let doc = tokio::select! {
+            next = inbox.next() => next.context("replay mailbox closed")??,
+            Some(done) = pending.next() => {
+                done?;
+                continue;
+            }
         };
-        let Some(until) = doc.value["until"]
-            .as_str()
-            .and_then(kit::clock::parse_stamp)
-        else {
-            continue;
-        };
-        if until <= bus.hub.clock().now() {
-            continue;
+        let entries = doc.value.as_object().context("invalid replay mailbox")?;
+        started.retain(|id| entries.contains_key(id));
+        for (id, entry) in entries {
+            let (Some(request), Some(until)) = (entry.get("request"), expiry(entry)) else {
+                continue;
+            };
+            if until <= bus.hub.clock().now() || !started.insert(id.clone()) {
+                continue;
+            }
+            pending.push(answer_attempt(
+                &bus,
+                &key,
+                id.clone(),
+                request.clone(),
+                until,
+            ));
         }
-        // A missing or uncertain reply leaves the owner's journal intact.
-        let answer = resend(&bus, request, until).await.unwrap_or(Value::Null);
-        routing::respond(&bus, &doc, answer).await?;
     }
-    anyhow::bail!("replay mailbox closed")
 }
 
 async fn replay(bus: &Bus, record: &Document, seat: &str, id: &str) -> Result<()> {
@@ -219,8 +295,7 @@ async fn replay(bus: &Bus, record: &Document, seat: &str, id: &str) -> Result<()
             .strip_prefix("bridge.")
             .context("invalid owner")?;
         let reference = json!({"seat":seat,"owner":owner,"id":id});
-        let until = bus.hub.clock().now() + chrono::Duration::seconds(60);
-        let reply = routing::exchange(bus, &key, reference, until)
+        let reply = exchange(bus, &key, reference)
             .await
             .map_err(|_| Unknown(id.into()))?;
         let message = Message::decode(&serde_json::to_vec(&reply)?, kit::Place::new("replies", 0))

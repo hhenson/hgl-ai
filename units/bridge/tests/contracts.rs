@@ -1210,6 +1210,107 @@ async fn a_moved_seat_replays_unsent_and_unconfirmed_asks_through_the_original_s
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
+    use futures::StreamExt;
+    let mut h = H::new(json!([])).await;
+    let sender = h.p.identity("bridge");
+    let row = |id: &str, kind: &str, issue: u64, body: Value| {
+        json!({"id":id,"kind":kind,"task":{"repo":"demo","issue":issue},"ref":body["id"],
+            "request":{"sender":sender,"role":"designer",
+                "about":{"repo":"demo","issue":issue,"ask":id},"body":body}})
+    };
+    let build = row(
+        "build-x",
+        "build",
+        11,
+        json!({
+            "id":"20261219-085000-4c2a19","repo":"demo","issue":11,
+            "head":"0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+            "purpose":"ready","unit":"demo","test":{"release":true},"notify":"desk"
+        }),
+    );
+    let test = row(
+        "test-y",
+        "test",
+        12,
+        json!({
+            "repo":"demo","id":"20261218-170500-9c2e41","kind":"custom",
+            "build":"20261127-083000-3fa9c1","steps":["unit"],"notify":"desk"
+        }),
+    );
+    h.p.connect(&sender)
+        .doc_create(
+            SEAT,
+            json!({
+                "seat":{"kind":"control","name":"desk"},"serving":PLAYED_HOST,"asks":[build,test]
+            }),
+        )
+        .await
+        .unwrap();
+    let mut config = rules(json!([]));
+    config["accounts"]["login"]["host"] = json!("second");
+    h.change(config).await;
+    let mut first = h.start().await;
+    h.check_loop(&mut first).await;
+    assert!(h.record().await.get("serving").is_none());
+
+    let builder = h.p.connect(&h.p.identity("builder"));
+    let mut builds = builder.requests("builder").await.unwrap();
+    let tester = h.p.connect(&h.p.identity("tester"));
+    let mut tests = tester.requests("tester").await.unwrap();
+    let mut opts = h.opts.clone();
+    opts.host = "second".into();
+    opts.data_dir.push("second");
+    let second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
+        .await
+        .unwrap();
+
+    // Neither service replies until both drafts arrive on the same clock tick.
+    let silent = builds.next().await.unwrap().unwrap();
+    assert_eq!(silent.message.as_ref().unwrap().env.id, "build-x");
+    let delivery = tests.next().await.unwrap().unwrap();
+    let m = delivery.message.as_ref().unwrap();
+    assert_eq!(m.env.sender, sender);
+    assert_eq!(m.env.id, "test-y");
+    let queued = h.send("queued-y").await;
+    tester
+        .answer(
+            m,
+            json!({"id":m.env.id,"state":"accepted","value":{"id":m.body["id"]}}),
+        )
+        .await
+        .unwrap();
+    delivery.ack().await.unwrap();
+    h.p.hub
+        .until(|hub| {
+            hub.writes().iter().any(|w| {
+                w.name == SEAT
+                    && w.value["asks"][1]["id"] == "test-y"
+                    && w.value["asks"][1].get("request").is_none()
+            })
+        })
+        .await;
+    assert!(h.roles.runs().is_empty());
+    let (examples, _) = h.p.contracts.examples("note.test.v1").unwrap();
+    let mut answer = examples[0].value.clone();
+    answer["env"]["about"]["ask"] = json!("test-y");
+    h.p.seat = "desk".into();
+    let (_, place) = h.p.give(&answer, false).unwrap();
+    h.ack(&place).await;
+    h.ack(&queued).await;
+    let runs = h.roles.runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        runs[1]["request"]["notes"][0]["note"]["env"]["id"],
+        "queued-y"
+    );
+    assert_eq!(h.record().await["asks"], json!([build]));
+    second.stop().await.unwrap();
+    first.stop().await.unwrap();
+    h.check();
+}
+
 async fn replay_after_cut(sent: bool, moved: bool) {
     use futures::StreamExt;
     let mut h = H::new(json!([])).await;
@@ -1254,7 +1355,11 @@ async fn replay_after_cut(sent: bool, moved: bool) {
                 .until(|hub| {
                     hub.writes().iter().any(|w| {
                         w.name == format!("doc.bridge.replay.{PLAYED_HOST}")
-                            && w.value["request"]["id"] == ask["id"]
+                            && w.value
+                                .as_object()
+                                .unwrap()
+                                .values()
+                                .any(|entry| entry["request"]["id"] == ask["id"])
                     })
                 })
                 .await;
