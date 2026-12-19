@@ -1056,6 +1056,172 @@ async fn land_check_gates_a_release_cut_before_a_path_exemption() {
     r.stop().await;
 }
 
+/// The commits of the dispatch fixture, pinned (fixed metadata and messages) so that their
+/// object names, and with them the verdict keys over them, are the same in every run: a
+/// root, the head that adds g.txt to it, `reduced_base` that holds the same file already
+/// (the head adds nothing there), `release_base` that is the root and an empty commit (the
+/// file is the change), and `main`, another such commit. All give the head's own landing
+/// tree.
+struct PinnedCommits {
+    root: String,
+    head: String,
+    reduced_base: String,
+    release_base: String,
+    main: String,
+}
+
+/// One Git command in `dir` that depends on nothing inherited: no `GIT_*` variable of this
+/// process reaches it (identity, dates, configuration entries, repository and index
+/// locations alike), no system or global configuration is read, and the identity and dates
+/// are set here. `leak` are variables an environment may hold, put in place and then
+/// removed with the rest, so that a test can show the removal.
+fn pinned_git(dir: &std::path::Path, leak: &[(&str, &str)], args: &[&str]) -> String {
+    let date = "2026-12-19T08:00:00+0000";
+    let mut git = std::process::Command::new("git");
+    git.args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir);
+    for (name, value) in leak {
+        git.env(name, value);
+    }
+    let inherited: Vec<String> = std::env::vars()
+        .map(|(name, _)| name)
+        .chain(leak.iter().map(|(name, _)| (*name).to_owned()))
+        .filter(|name| name.starts_with("GIT_"))
+        .collect();
+    for name in inherited {
+        git.env_remove(name);
+    }
+    let output = git
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// The [`PinnedCommits`] made in `seed` (a clone with an `origin`) and pushed.
+fn pinned_commits(seed: &std::path::Path, leak: &[(&str, &str)]) -> PinnedCommits {
+    let git = |args: &[&str]| pinned_git(seed, leak, args);
+    let commit = |branch: &str, from: Option<&str>, file: Option<(&str, &str)>, message: &str| {
+        match from {
+            Some(from) => git(&["checkout", "--quiet", "-B", branch, from]),
+            None => git(&["checkout", "--quiet", "--orphan", branch]),
+        };
+        if from.is_none() {
+            git(&["rm", "-rf", "--quiet", "--ignore-unmatch", "."]);
+        }
+        if let Some((name, text)) = file {
+            std::fs::write(seed.join(name), text).unwrap();
+            git(&["add", name]);
+        }
+        git(&["commit", "--quiet", "--allow-empty", "-m", message]);
+        git(&["push", "--quiet", "--force", "origin", branch]);
+        git(&["rev-parse", "HEAD"])
+    };
+    let root = commit("pin-root", None, Some(("f.txt", "one\n")), "root");
+    let head = commit("pin-head", Some(&root), Some(("g.txt", "g\n")), "head");
+    let reduced_base = commit(
+        "pin-reduced",
+        Some(&root),
+        Some(("g.txt", "g\n")),
+        "reduced base 0",
+    );
+    let release_base = commit("pin-release", Some(&root), None, "release base");
+    let main = commit("pin-main", Some(&root), None, "main");
+    let pinned = PinnedCommits {
+        root,
+        head,
+        reduced_base,
+        release_base,
+        main,
+    };
+    // The names of every object are fixed: a change of Git's object format, or of one
+    // setting above, is seen here and not as a reversed key order in a test further on.
+    for (name, id, expected) in [
+        (
+            "root",
+            &pinned.root,
+            "b14081d493c2b1aa2929c5540fee91374095df40",
+        ),
+        (
+            "head",
+            &pinned.head,
+            "75db8d84a860142783a2bf6997cec3585e79c8ca",
+        ),
+        (
+            "reduced base",
+            &pinned.reduced_base,
+            "332edd050d0813b4ed0b02f1de42901988ff03de",
+        ),
+        (
+            "release base",
+            &pinned.release_base,
+            "a277fed9fc3665c655661d42f9d710945cc1e8e5",
+        ),
+        (
+            "main",
+            &pinned.main,
+            "661e6e453664038c29c28054d74ce4ef9aff28ed",
+        ),
+    ] {
+        assert_eq!(id, expected, "the pinned {name}");
+    }
+    pinned
+}
+
+/// hgl-ai#2441: the fixture's object names do not depend on the environment it runs in,
+/// whatever a `GIT_*` variable says (here a commit encoding, which adds a header to every
+/// commit), and the reduced pass's verdict key sorts before the release pass's.
+#[test]
+fn the_dispatch_fixtures_commits_and_key_order_ignore_the_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    // A seed clone with its own origin, for each run.
+    let seed = |name: &str| {
+        let bare = dir.path().join(format!("{name}.git"));
+        std::fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "--quiet", "--bare", "-b", "main"]);
+        git(
+            dir.path(),
+            &["clone", "--quiet", bare.to_str().unwrap(), name],
+        );
+        dir.path().join(name)
+    };
+    let leak = [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "i18n.commitEncoding"),
+        ("GIT_CONFIG_VALUE_0", "windows-1252"),
+        ("GIT_AUTHOR_NAME", "Test User"),
+        ("GIT_COMMITTER_EMAIL", "other@example.invalid"),
+    ];
+    let (leaked, seed) = (seed("leaked"), seed("plain"));
+    let pinned = pinned_commits(&leaked, &leak);
+    let again = pinned_commits(&seed, &[]);
+    for (a, b) in [
+        (&pinned.root, &again.root),
+        (&pinned.head, &again.head),
+        (&pinned.reduced_base, &again.reduced_base),
+        (&pinned.release_base, &again.release_base),
+        (&pinned.main, &again.main),
+    ] {
+        assert_eq!(a, b);
+    }
+    let key =
+        |base: &str| hgl_ai_proto::build::verdict_key("demo", 7, "linux", &pinned.head, base, 2);
+    assert!(key(&pinned.reduced_base) < key(&pinned.release_base));
+}
+
 /// hgl-ai#2441: the final dispatch decides as the gate does on a release cut. The cut
 /// matches a path exemption, which the gate and the dispatch both set aside; and a tree with
 /// a reduced pass (made where its pair was no cut) and a release pass (from another base)
@@ -1082,65 +1248,13 @@ async fn dispatch_follows_the_gate_on_a_release_cut() {
     gate.verdicts = vec![r.name.into()];
     gate.verdicts_skip_paths = vec![r"^g\.txt$".into()];
 
-    // Pinned commits (fixed metadata, fixed messages), so that the object names, and with
-    // them the verdict keys, are the same in every run: a root, the head that adds g.txt to
-    // it, `reduced_base` that holds the same file already (the head adds nothing there),
-    // `release_base` that is the root and an empty commit (the file is the change), and
-    // `main`, another such commit. All give the head's own landing tree.
-    let pinned = |args: &[&str]| -> String {
-        let date = "2026-12-19T08:00:00+0000";
-        let o = std::process::Command::new("git")
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .current_dir(&r.seed)
-            .env("GIT_AUTHOR_DATE", date)
-            .env("GIT_COMMITTER_DATE", date)
-            // The environment outranks `-c`: both identities are set here, and the caller's
-            // Git configuration is not read, so no setting of theirs reaches an object name.
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        String::from_utf8_lossy(&o.stdout).trim().to_string()
-    };
-    let commit = |branch: &str, from: Option<&str>, file: Option<(&str, &str)>, message: &str| {
-        match from {
-            Some(from) => pinned(&["checkout", "--quiet", "-B", branch, from]),
-            None => pinned(&["checkout", "--quiet", "--orphan", branch]),
-        };
-        if from.is_none() {
-            pinned(&["rm", "-rf", "--quiet", "."]);
-        }
-        if let Some((name, text)) = file {
-            std::fs::write(r.seed.join(name), text).unwrap();
-            pinned(&["add", name]);
-        }
-        pinned(&["commit", "--quiet", "--allow-empty", "-m", message]);
-        pinned(&["push", "--quiet", "--force", "origin", branch]);
-        pinned(&["rev-parse", "HEAD"])
-    };
-    let root = commit("pin-root", None, Some(("f.txt", "one\n")), "root");
-    let head = commit("pin-head", Some(&root), Some(("g.txt", "g\n")), "head");
-    let reduced_base = commit(
-        "pin-reduced",
-        Some(&root),
-        Some(("g.txt", "g\n")),
-        "reduced base 0",
-    );
-    let release_base = commit("pin-release", Some(&root), None, "release base");
-    let main = commit("pin-main", Some(&root), None, "main");
+    let PinnedCommits {
+        head,
+        reduced_base,
+        release_base,
+        main,
+        ..
+    } = pinned_commits(&r.seed, &[]);
     let recipe = format!(
         "{GATE_RECIPE}[[step]]\nname = \"full\"\non = [\"nightly\"]\nrun = \"true\"\nmemcap_gb = 1\ntime = \"2m\"\n\
          [release]\npaths = [\"g.txt\"]\nsteps = [\"full\"]\n"
