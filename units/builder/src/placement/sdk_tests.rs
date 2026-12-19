@@ -74,7 +74,7 @@ fn checkout_tag_miss_retries_only_on_a_matching_peer_or_provisioner() {
 fn recipe() -> Recipe {
     Recipe::parse(
         r#"
-repo = "hgl_core"
+repo = "demo"
 [[step]]
 name = "unit"
 run = "true"
@@ -110,7 +110,7 @@ needs = ["sdk:linux-sdk"]
 
 #[test]
 fn a_measurement_needs_an_explicit_capability_for_placement_and_reoffer() {
-    let recipe = Recipe::parse("repo = 'hgl_core'\n[[step]]\nname = 'unit'\nrun = 'true'").unwrap();
+    let recipe = Recipe::parse("repo = 'demo'\n[[step]]\nname = 'unit'\nrun = 'true'").unwrap();
     let legacy = builder("legacy", 0, None);
     let mut current = builder("current", 1, None);
     current.measurement_jobs = true;
@@ -460,7 +460,7 @@ fn builder_records_carry_sdk_key_names() {
 fn explicit_jobs_ignore_paths_and_never_give_a_gate_verdict() {
     let recipe = Recipe::parse(
         r#"
-repo = "hgl_core"
+repo = "demo"
 [[step]]
 name = "integration"
 on = ["nightly", "release"]
