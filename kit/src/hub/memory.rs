@@ -124,7 +124,8 @@ struct State {
 }
 
 /// A point where the hub holds one call until a test opens it: `get:<doc>`, after the
-/// read and before it returns; `put:<doc>`, an update before it is written;
+/// read and before it returns; `put:<doc>`, an update before it is written, and
+/// `wrote:<doc>`, after it is written and before it returns;
 /// `term:<stream>/<seq>`, before the delivery is settled.
 #[derive(Clone, Default)]
 pub struct Gate(Arc<(watch::Sender<bool>, tokio::sync::Notify)>);
@@ -944,7 +945,9 @@ impl Hub for MemoryClient {
 
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
         self.hub.pass(&format!("put:{name}")).await;
-        self.write(name, value, Some(revision))
+        let written = self.write(name, value, Some(revision));
+        self.hub.pass(&format!("wrote:{name}")).await;
+        written
     }
 
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {

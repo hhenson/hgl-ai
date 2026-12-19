@@ -1202,7 +1202,7 @@ async fn a_spent_unskip_asked_again_meanwhile_answers_its_refusal() {
 /// An `unskip` of an aside that no committed skip of the kit's set down is refused: one
 /// whose published skip was refused, or done of another message; one that names no
 /// skip, one whose skip the kit has no claim of, one whose claim it cannot read, and one
-/// whose claim is of another way.
+/// whose claim is of another way; and one that holds another message than its key names.
 #[tokio::test]
 async fn an_unskip_of_an_aside_no_kit_skip_set_down_is_refused() {
     let player = Player::new(&contracts()).unwrap();
@@ -1229,6 +1229,15 @@ async fn an_unskip_of_an_aside_no_kit_skip_set_down_is_refused() {
             .await
             .unwrap();
     }
+    // An aside of m37, by a done skip of m37, that holds the message m38.
+    let mut other = aside_of("m38", "again");
+    other["skip"] = json!("s-m37");
+    seed_aside(&player, "m37", &other).await;
+    let reply = override_reply(&player, &mut running, "v9", unskip_of("m37")).await;
+    assert_eq!(
+        reply,
+        Reply::refused("doc.sample.aside.m37 holds m38, not m37")
+    );
     let not_kit = "was not set aside by a skip that the kit recorded";
     let cases = [
         ("m34", Some("s5"), not_kit),
@@ -1351,4 +1360,76 @@ async fn an_unskip_whose_renewal_stalls_stops_before_another_takes_it_over() {
     assert_eq!(reply.state, State::Done);
     assert_eq!(*b.said.lock().unwrap(), ["m23"]);
     assert_eq!(a.entered.load(Ordering::SeqCst), 1);
+}
+
+/// PC-11: an `unskip` whose take of the aside comes back after its lease ended, and
+/// after another attempt took the aside over, does not give the unit the message.
+#[tokio::test]
+async fn an_unskip_whose_take_comes_back_late_does_not_give_the_message() {
+    let player = Player::new(&contracts()).unwrap();
+    let a = Slow::default();
+    let mut first = slow(&player, a.clone()).await;
+    seed_aside(&player, "m24", &aside_of("m24", "slow")).await;
+    let late = player.hub.gate("wrote:doc.sample.aside.m24");
+    let request = override_request("u10", "20261218T010000Z", unskip_of("m24"));
+    player.hub.inject("req.sample.override", request.clone());
+    // The take is written; its answer is held.
+    late.reached().await;
+    player.clock.advance(chrono::Duration::seconds(90));
+    let b = Slow::default();
+    let mut second = slow(&player, b.clone()).await;
+    player.hub.inject("req.sample.override", request);
+    second.wait(|s| s.answered.iter().any(|a| a == "u10")).await;
+    assert_eq!(b.entered.load(Ordering::SeqCst), 1);
+    late.open();
+    first.wait(|s| s.deferred.iter().any(|d| d == "u10")).await;
+    assert_eq!(a.entered.load(Ordering::SeqCst), 0);
+    assert_eq!(*b.said.lock().unwrap(), ["m24"]);
+}
+
+/// A unit that leaves work running past its handler, which publishes once told to.
+#[derive(Clone, Default)]
+struct Later {
+    go: Arc<tokio::sync::Notify>,
+    done: Arc<Mutex<Option<tokio::sync::oneshot::Sender<bool>>>>,
+}
+
+#[async_trait::async_trait]
+impl Unit for Later {
+    async fn handle(&self, ctx: &Ctx, _: &Message) -> Handled {
+        let (hub, go, done) = (ctx.hub.clone(), self.go.clone(), self.done.clone());
+        tokio::spawn(async move {
+            go.notified().await;
+            let said = hgl_ai_kit::Draft::new("evt.sample.later", json!({}));
+            let published = hub.publish(said).await.is_ok();
+            if let Some(tx) = done.lock().unwrap().take() {
+                let _ = tx.send(published);
+            }
+        });
+        Handled::Done
+    }
+}
+
+/// PC-11: work that a unit given a message by `unskip` leaves running has its effects
+/// refused once that unskip is over.
+#[tokio::test]
+async fn work_left_running_by_an_unskip_is_fenced_once_it_ends() {
+    let player = Player::new(&contracts()).unwrap();
+    let unit = Later::default();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    *unit.done.lock().unwrap() = Some(tx);
+    let go = unit.go.clone();
+    let mut running = Service::new("sample", "v1", player.connect("sample"))
+        .boot(chrono::DateTime::UNIX_EPOCH, None)
+        .started(chrono::DateTime::UNIX_EPOCH)
+        .start(unit)
+        .await
+        .unwrap();
+    seed_aside(&player, "m25", &aside_of("m25", "later")).await;
+    let reply = override_reply(&player, &mut running, "u11", unskip_of("m25")).await;
+    assert_eq!(reply, Reply::done());
+    go.notify_one();
+    assert!(!rx.await.unwrap());
+    let stored = player.hub.stored().into_iter();
+    assert!(!stored.into_iter().any(|m| m.subject == "evt.sample.later"));
 }

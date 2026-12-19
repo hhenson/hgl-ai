@@ -20,8 +20,8 @@ use tokio::sync::{oneshot, watch};
 
 use crate::clock::{Clock, UtcClock, utc_stamp};
 use crate::hub::{
-    Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result, Revision, is_id,
-    new_id,
+    Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result, Revision,
+    Revisions, SendReceipt, is_id, new_id,
 };
 use crate::way::{
     self, Aside, Changed, Check, Claim, NO_REASON, Outcome, Override, Record, Reply, SKIP, Taken,
@@ -1141,6 +1141,10 @@ impl<U: Unit> Runner<U> {
             Ok(both) => both,
             Err(e) => return refused(format!("{name}: {e}")),
         };
+        // The skip is recorded of the message by its id: the aside holds that message.
+        if message.env.id != id {
+            return refused(format!("{name} holds {}, not {id}", message.env.id));
+        }
         match self.committed(&id, &aside).await? {
             Ok(true) => {}
             Ok(false) => return Ok(None),
@@ -1191,34 +1195,57 @@ impl<U: Unit> Runner<U> {
         let Some(revision) = self.put_at(&name, &aside, doc.revision).await? else {
             return Ok(None);
         };
+        let clock = self.ctx.hub.clock();
+        // Its lease ended as the write came back: another attempt may have it.
+        if clock.now() >= taken.until {
+            return Ok(None);
+        }
+        // The unit's effects go through a hub that refuses them once the lease is over,
+        // also those of work that outlives the handler.
+        let fence = Arc::new(Fence {
+            hub: self.ctx.hub.clone(),
+            until: std::sync::Mutex::new(Some(taken.until)),
+        });
+        let ctx = Ctx {
+            unit: self.ctx.unit.clone(),
+            hub: fence.clone(),
+        };
         let this = &*self;
         let keep = async {
-            let (clock, mut at, mut kept) = (this.ctx.hub.clock(), revision, aside.clone());
+            let (mut at, mut kept) = (revision, aside.clone());
             loop {
                 let until = kept.unskip.as_ref().expect("taken").until;
                 clock.until(until - this.retry).await;
                 let next = whole_second_up(clock.now() + lease);
                 kept.unskip.as_mut().expect("taken").until = next;
                 tokio::select! {
-                    renewed = this.put_at(&name, &kept, at) => match renewed {
-                        Ok(Some(r)) => at = r,
-                        // Taken over: the unit's work stops here.
-                        Ok(None) => return Ok(()),
-                        Err(e) => return Err(e),
-                    },
+                    biased;
                     // Not renewed by the end of its lease: the unit's work stops, a retry
                     // before another attempt may take the aside over.
                     () = clock.until(until) => return Ok(()),
+                    renewed = this.put_at(&name, &kept, at) => match renewed {
+                        Ok(Some(r)) if clock.now() < until => {
+                            at = r;
+                            fence.renew(next);
+                        }
+                        // Taken over, or come back too late: the unit's work stops here.
+                        Ok(_) => return Ok(()),
+                        Err(e) => return Err(e),
+                    },
                 }
             }
         };
+        // The lease first: the handler is not polled once it is over.
         let handled = tokio::select! {
-            handled = this.unit.handle(&this.ctx, &message) => handled,
+            biased;
             kept = keep => {
+                fence.close();
                 tracing::warn!(unit = %this.ctx.unit, %id, "unskip: its lease is over");
                 return kept.map(|()| None);
             }
+            handled = this.unit.handle(&ctx, &message) => handled,
         };
+        fence.close();
         let unit = &self.ctx.unit;
         match &handled {
             Handled::Done => taken.given = true,
@@ -1256,6 +1283,109 @@ impl<U: Unit> Runner<U> {
         let (place, mid) = (message.place, message.env.id);
         self.note(|s| s.handled.push((place, mid, handled)));
         Ok(Some(done))
+    }
+}
+
+/// The hub that a unit given a message by `unskip` has: its effects (publish, note,
+/// request, answer, write) are refused once the attempt's lease is over or the attempt
+/// has ended; its reads go through.
+struct Fence {
+    hub: Arc<dyn Hub>,
+    until: std::sync::Mutex<Option<crate::Time>>,
+}
+
+impl Fence {
+    fn renew(&self, until: crate::Time) {
+        if let Some(t) = self.until.lock().expect("fence").as_mut() {
+            *t = until;
+        }
+    }
+
+    fn close(&self) {
+        *self.until.lock().expect("fence") = None;
+    }
+
+    fn open(&self, what: &str) -> Result<()> {
+        let until = *self.until.lock().expect("fence");
+        match until {
+            Some(t) if self.hub.clock().now() < t => Ok(()),
+            _ => Err(HubError::Invalid(format!(
+                "{what}: the unskip that gave this message is over"
+            ))),
+        }
+    }
+}
+
+#[async_trait]
+impl Hub for Fence {
+    fn identity(&self) -> &str {
+        self.hub.identity()
+    }
+
+    fn clock(&self) -> Arc<dyn Clock> {
+        self.hub.clock()
+    }
+
+    async fn publish(&self, event: Draft) -> Result<SendReceipt> {
+        self.open(&event.kind)?;
+        self.hub.publish(event).await
+    }
+
+    async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
+        self.open(&note.kind)?;
+        self.hub.send_note(seat, note).await
+    }
+
+    async fn request(&self, request: Draft, until: crate::Time) -> Result<Answer> {
+        self.open(&request.kind)?;
+        self.hub.request(request, until).await
+    }
+
+    async fn requests(&self, unit: &str) -> Result<Deliveries> {
+        self.hub.requests(unit).await
+    }
+
+    async fn answer(&self, request: &Message, body: Value) -> Result<()> {
+        self.open(&request.env.kind)?;
+        self.hub.answer(request, body).await
+    }
+
+    async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        self.hub.consume(durable, filters).await
+    }
+
+    async fn fetch(&self, id: &str) -> Result<Option<Message>> {
+        self.hub.fetch(id).await
+    }
+
+    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
+        self.hub.settled(identity, durable, place).await
+    }
+
+    async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        self.hub.doc_get(name).await
+    }
+
+    async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+        self.hub.doc_get_at(name, revision).await
+    }
+
+    async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+        self.open(name)?;
+        self.hub.doc_create(name, value).await
+    }
+
+    async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
+        self.open(name)?;
+        self.hub.doc_update(name, value, revision).await
+    }
+
+    async fn doc_watch(&self, name: &str) -> Result<Revisions> {
+        self.hub.doc_watch(name).await
+    }
+
+    async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.hub.doc_keys(prefix).await
     }
 }
 
