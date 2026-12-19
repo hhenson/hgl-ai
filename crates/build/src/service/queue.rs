@@ -548,6 +548,7 @@ impl Queue {
                             &lane,
                             &settings,
                             &job,
+                            &d.note.sender,
                             &cancel,
                             &budget,
                             d.seq,

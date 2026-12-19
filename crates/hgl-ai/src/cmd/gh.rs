@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hgl_ai_bus::Bus;
-use hgl_ai_gh::builds::{ahead, at_ready};
+use hgl_ai_gh::builds::{ahead, at_ready, seat as seat_gate};
 use hgl_ai_gh::exec::{GhCli, GhLaunch, ReadOnly};
 use hgl_ai_gh::gate::GateBuilds;
 use hgl_ai_gh::gate::{Kind, Opts};
@@ -720,6 +720,19 @@ impl at_ready::Ports for AtReady<'_> {
         let mut coordinator = self.ahead.lock().await;
         for repo in self.s.repos.iter().filter(|r| self.s.gate_ahead(r)) {
             let result = async {
+                // A merged or closed PR left in the persisted order holds every
+                // manual gate until the projection is rebuilt (hgl-ai#2463). Read
+                // nothing from the forge while a hold is active.
+                if hgl_ai_gh::guard::hold_now(bus).await?.is_none()
+                    && let Err(e) =
+                        hgl_ai_gh::train::prune_order(self.gh, self.s, bus, repo, None).await
+                    && !matches!(
+                        e,
+                        hgl_ai_gh::Error::Held { .. } | hgl_ai_gh::Error::Locked(_)
+                    )
+                {
+                    tracing::warn!(repo, "prune stale train order: {e}");
+                }
                 let forge = hgl_ai_gh::forge::for_repo(self.gh, self.s, repo)?;
                 let forge = hgl_ai_gh::forge::Guarded::new(
                     &forge,
@@ -734,6 +747,11 @@ impl at_ready::Ports for AtReady<'_> {
             }
         }
         deferred
+    }
+
+    /// A seat's gate asks left past their keep are swept while no one asks (hgl-ai#2471).
+    async fn idle(&self, bus: &Bus) -> hgl_ai_gh::Result<()> {
+        seat_gate::sweep(bus, chrono::Utc::now().timestamp()).await
     }
 
     async fn pull(&self, repo: &str, pr: u64) -> hgl_ai_gh::Result<at_ready::Pull> {
@@ -755,6 +773,56 @@ impl at_ready::Ports for AtReady<'_> {
         let (_, main, states) =
             hgl_ai_gh::builds::gate(self.gh, self.s, bus, builds, repo, pr, Some(head)).await?;
         Ok((main, states))
+    }
+}
+
+/// The gates that seats ask for (hgl-ai#2471): a seat holds no forge credential, so the
+/// coordinator reads the forge and starts the builds as its own seat does for a Ready.
+struct SeatGates<'a> {
+    gh: &'a GhCli,
+    s: &'a Settings,
+    /// The builds asked for every seat, sent from the coordinator's seat: a gate asked
+    /// again attaches to the one it started, and no seat's name is kept (a fabricated
+    /// one grows nothing).
+    builds: GateBuilds,
+}
+
+impl<'a> SeatGates<'a> {
+    fn new(gh: &'a GhCli, s: &'a Settings, sender: Seat) -> Self {
+        Self {
+            gh,
+            s,
+            builds: GateBuilds::new(sender, "a seat, through the coordinator"),
+        }
+    }
+}
+
+impl seat_gate::Gate for SeatGates<'_> {
+    async fn round(
+        &self,
+        bus: &Bus,
+        _seat: &Seat,
+        ask: &seat_gate::Ask,
+    ) -> hgl_ai_gh::Result<seat_gate::Round> {
+        // A repository the configuration names, spelt as it names it: the forge, the
+        // locks and the verdict keys are made from this text.
+        if !self.s.repos.iter().any(|r| r == &ask.repo) {
+            return Err(hgl_ai_gh::Error::Invalid(format!(
+                "{} is no repository of this coordinator",
+                ask.repo
+            )));
+        }
+        super::build::gate_round(
+            self.gh,
+            self.s,
+            bus,
+            &self.builds,
+            &ask.repo,
+            Some(ask.pr),
+            &[],
+            &mut ahead::Queue::default(),
+        )
+        .await
     }
 }
 
@@ -1545,6 +1613,12 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     {
                         tracing::warn!("gate builds at Ready: {e}");
                     }
+                    let seats = SeatGates::new(&gh, &s, sender.clone());
+                    if let Err(e) =
+                        seat_gate::look(&bus, &seats, chrono::Utc::now().timestamp()).await
+                    {
+                        tracing::warn!("seat gate asks: {e}");
+                    }
                 } else {
                     // Beside the rounds, every few seconds: each task's last note, and each
                     // Ready's gate builds (hgl-ai#1741).
@@ -1554,9 +1628,11 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         s: &s,
                         ahead: Default::default(),
                     };
+                    let seats = SeatGates::new(&gh, &s, sender.clone());
                     let routing = hgl_ai_gh::routing::Coordinator::new(&gh, &s, &bus, &judgement);
                     let notes_read = tokio::sync::Notify::new();
                     tokio::select! {
+                        r = seat_gate::serve(&bus, &seats) => r.map_err(lift)?,
                         r = round => r.map_err(lift)?,
                         () = hgl_ai_gh::tasks::run(&bus, &notes_read) => {}
                         () = judgement.shadow_worker(&gh,&bus,&s) => {}

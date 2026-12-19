@@ -214,11 +214,15 @@ pub trait NoteBus: StateRead + EventBus {
         None
     }
     fn send(&self, note: &Note) -> impl Future<Output = Result<()>> + Send;
-    /// Send and report the stream sequence (the turn send endpoint, hgl-ai#475).
+    /// Send and report the stream sequence (the turn send endpoint, hgl-ai#475). A
+    /// lost broker acknowledgement is [`hgl_ai_bus::NoteSendError::Unconfirmed`]: the
+    /// note may be stored (hgl-ai#2275).
     fn send_receipt(
         &self,
         note: &Note,
-    ) -> impl Future<Output = Result<hgl_ai_bus::SendReceipt>> + Send {
+    ) -> impl Future<
+        Output = std::result::Result<hgl_ai_bus::SendReceipt, hgl_ai_bus::NoteSendError>,
+    > + Send {
         async {
             self.send(note).await?;
             Ok(hgl_ai_bus::SendReceipt {
@@ -646,8 +650,11 @@ impl NoteBus for hgl_ai_bus::Bus {
     async fn send(&self, note: &Note) -> Result<()> {
         hgl_ai_bus::Bus::send(self, note).await.map(|_| ())
     }
-    async fn send_receipt(&self, note: &Note) -> Result<hgl_ai_bus::SendReceipt> {
-        hgl_ai_bus::Bus::send(self, note).await
+    async fn send_receipt(
+        &self,
+        note: &Note,
+    ) -> std::result::Result<hgl_ai_bus::SendReceipt, hgl_ai_bus::NoteSendError> {
+        self.send_tracked(note).await
     }
 }
 

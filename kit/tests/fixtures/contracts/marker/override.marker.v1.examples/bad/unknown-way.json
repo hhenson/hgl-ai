@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "m3",
+    "kind": "req.marker.override",
+    "v": 1,
+    "time": "20261218T000000Z",
+    "sender": "operator",
+    "until": "20261218T010000Z",
+    "reply": "_INBOX.operator.m3"
+  },
+  "body": {"way": "merge", "item": {"id": "x"}, "reason": "not a way of the marker"}
+}

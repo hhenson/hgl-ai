@@ -978,6 +978,9 @@ async fn forgejo_generated_carry_and_proof_fetch_with_profile_header() {
     r.stop().await;
 }
 
+/// hgl-ai#2275: a Land check over a target and 17 peers on shared unlanded history
+/// lists the open heads once and reads every commit range from its own checkout. The
+/// forge is asked for no range, and each peer is still judged.
 #[tokio::test]
 async fn land_check_shares_ancestry_across_target_and_peers() {
     use crate::testutil::forgejo::Fixture;
@@ -993,17 +996,27 @@ async fn land_check_shares_ancestry_across_target_and_peers() {
 
     let shared = &r.head;
     let head = commit_on(&r.seed, "target", shared, "target.txt", "target\n");
-    let peer = commit_on(&r.seed, "peer", shared, "peer.txt", "peer\n");
+    let peers: Vec<(u64, String)> = (10..27)
+        .map(|n| {
+            let file = format!("peer{n}.txt");
+            (
+                n,
+                commit_on(&r.seed, &format!("peer{n}"), shared, &file, "peer\n"),
+            )
+        })
+        .collect();
     fx.api.set(|repo| {
         repo.main = r.m1.clone();
         repo.commit(shared, &r.m1);
         repo.commit(&head, shared);
-        repo.commit(&peer, shared);
         repo.pull(9, &head);
-        repo.pull(4, &peer);
+        for (n, peer) in &peers {
+            repo.commit(peer, shared);
+            repo.pull(*n, peer);
+        }
     });
 
-    r.b.state_put("train.order.demo", "9 4").await.unwrap();
+    r.b.state_put("train.order.demo", "9 10").await.unwrap();
     fx.run(async {
         let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
         let report = Box::pin(crate::land::check::check(
@@ -1018,21 +1031,178 @@ async fn land_check_shares_ancestry_across_target_and_peers() {
         .unwrap();
         let gate = report.lines.iter().find(|l| l.name == "gate").unwrap();
         assert!(gate.record.contains("not stacked"), "{}", report.text());
+        let batch = report.lines.iter().find(|l| l.name == "batch").unwrap();
+        for (n, _) in &peers {
+            assert!(batch.record.contains(&format!("#{n}")), "{}", report.text());
+        }
     })
     .await;
-
     let calls = fx.api.calls();
-    for sha in [&head, &peer] {
-        let route = format!("commits?sha={sha}");
-        assert_eq!(calls.iter().filter(|c| c.url.contains(&route)).count(), 1);
-    }
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.url.contains("commits?sha="))
+            .count(),
+        0,
+        "every range comes from the checkout"
+    );
     assert_eq!(
         calls
             .iter()
             .filter(|c| c.url.contains("pulls?state=open"))
             .count(),
-        3,
-        "the peer scan and both stack guards read the open PR heads"
+        1,
+        "the target and every peer rank against one open-head list"
+    );
+
+    // A peer behind the target on the shared history is still held by it.
+    let (behind, behind_head) = &peers[0];
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+        let report = Box::pin(crate::land::check::check(
+            &forge,
+            &fx.s,
+            &r.b,
+            "demo",
+            *behind,
+            Some(behind_head),
+        ))
+        .await
+        .unwrap();
+        let gate = report.lines.iter().find(|l| l.name == "gate").unwrap();
+        assert!(gate.record.contains("stacked on #9"), "{}", report.text());
+    })
+    .await;
+    r.stop().await;
+}
+
+/// hgl-ai#2275 r1: candidates rank against the listed heads, so a peer whose pull read
+/// shows another head moved during the check. Here #4 moves from an unrelated tip onto
+/// an unlanded ancestor of the target, under an unchanged order. The check scans again
+/// and finds the target stacked on #4.
+#[tokio::test]
+async fn land_check_rescans_when_a_peer_moves_between_the_list_and_its_read() {
+    use crate::testutil::forgejo::{Fixture, Hook};
+
+    let r = GateRig::start_with_slots(0).await.unwrap();
+    let bare = r._tmp.path().join("origin.git");
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let mut fx = Fixture::new(&["demo"]);
+    let owner = fx.s.owner_for("demo").to_owned();
+    let header = crate::forge::git_read_header(&fx.s, "demo").unwrap();
+    let remote = GitHttp::serve(&bare, &format!("{owner}/demo.git"), header).await;
+    fx.s.resolved_repos.get_mut("demo").unwrap().clone_url = remote.url.clone();
+
+    let ancestor = commit_on(&r.seed, "ancestor", &r.m1, "ancestor.txt", "a\n");
+    let head = commit_on(&r.seed, "target", &ancestor, "target.txt", "target\n");
+    let unrelated = commit_on(&r.seed, "peer", &r.m1, "peer.txt", "peer\n");
+    fx.api.set(|repo| {
+        repo.main = r.m1.clone();
+        repo.commit(&ancestor, &r.m1);
+        repo.commit(&head, &ancestor);
+        repo.commit(&unrelated, &r.m1);
+        repo.pull(9, &head);
+        repo.pull(4, &unrelated);
+    });
+    r.b.state_put("train.order.demo", "9 4").await.unwrap();
+    let (arrived, held) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    fx.api
+        .on(Method::Get, "pulls/4", 1, Hook::Hold(arrived, wait));
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+        let mut check = Box::pin(crate::land::check::check(
+            &forge,
+            &fx.s,
+            &r.b,
+            "demo",
+            9,
+            Some(&head),
+        ));
+        tokio::select! {
+            result = &mut check => panic!("missed the peer read: {:?}", result.err()),
+            arrived = held => arrived.unwrap(),
+        }
+        fx.api.set(|repo| {
+            repo.pull(4, &ancestor);
+        });
+        resume.send(()).unwrap();
+        let report = check.await.unwrap();
+        let gate = report.lines.iter().find(|l| l.name == "gate").unwrap();
+        assert!(gate.record.contains("stacked on #4"), "{}", report.text());
+    })
+    .await;
+    assert_eq!(
+        fx.api
+            .calls()
+            .iter()
+            .filter(|c| c.url.contains("pulls?state=open"))
+            .count(),
+        2,
+        "the moved head made the check list and scan again"
+    );
+    r.stop().await;
+}
+
+/// hgl-ai#2275 r2: open membership counts as well as heads. #4 is listed open at an
+/// unlanded ancestor of the target, then closes unmerged at the same SHA before its own
+/// read. The check scans again, so the closed PR no longer stacks the target.
+#[tokio::test]
+async fn land_check_rescans_when_a_listed_peer_closes_before_its_read() {
+    use crate::testutil::forgejo::{Fixture, Hook};
+
+    let r = GateRig::start_with_slots(0).await.unwrap();
+    let bare = r._tmp.path().join("origin.git");
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let mut fx = Fixture::new(&["demo"]);
+    let owner = fx.s.owner_for("demo").to_owned();
+    let header = crate::forge::git_read_header(&fx.s, "demo").unwrap();
+    let remote = GitHttp::serve(&bare, &format!("{owner}/demo.git"), header).await;
+    fx.s.resolved_repos.get_mut("demo").unwrap().clone_url = remote.url.clone();
+
+    let ancestor = commit_on(&r.seed, "ancestor", &r.m1, "ancestor.txt", "a\n");
+    let head = commit_on(&r.seed, "target", &ancestor, "target.txt", "target\n");
+    fx.api.set(|repo| {
+        repo.main = r.m1.clone();
+        repo.commit(&ancestor, &r.m1);
+        repo.commit(&head, &ancestor);
+        repo.pull(9, &head);
+        repo.pull(4, &ancestor);
+    });
+    r.b.state_put("train.order.demo", "4 9").await.unwrap();
+    let (arrived, held) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    fx.api
+        .on(Method::Get, "pulls/4", 1, Hook::Hold(arrived, wait));
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+        let mut check = Box::pin(crate::land::check::check(
+            &forge,
+            &fx.s,
+            &r.b,
+            "demo",
+            9,
+            Some(&head),
+        ));
+        tokio::select! {
+            result = &mut check => panic!("missed the peer read: {:?}", result.err()),
+            arrived = held => arrived.unwrap(),
+        }
+        fx.api.set(|repo| repo.issue(4).closed = true);
+        resume.send(()).unwrap();
+        let report = check.await.unwrap();
+        let gate = report.lines.iter().find(|l| l.name == "gate").unwrap();
+        assert!(gate.record.contains("not stacked"), "{}", report.text());
+    })
+    .await;
+    assert_eq!(
+        fx.api
+            .calls()
+            .iter()
+            .filter(|c| c.url.contains("pulls?state=open"))
+            .count(),
+        2,
+        "the closed peer made the check list and scan again"
     );
     r.stop().await;
 }

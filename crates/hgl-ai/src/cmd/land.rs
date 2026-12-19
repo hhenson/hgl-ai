@@ -279,24 +279,9 @@ pub(super) async fn check_note(
     let gh = super::gh::repo_gh(cfg, &settings, &parsed.ask.repo, GhLaunch::Operator)?;
     let forge =
         hgl_ai_gh::forge::for_repo(&gh, &settings, &parsed.ask.repo).map_err(super::gh::lift)?;
-    let forge =
-        hgl_ai_gh::forge::Guarded::new(&forge, hgl_ai_gh::guard::Guard::new(Some(bus), None));
-    let verified = Box::pin(citations::verify_ask(&forge, &settings, bus, &parsed))
+    citations::guard_ask(&forge, &settings, bus, &parsed)
         .await
-        .map_err(super::gh::lift)?;
-    if let Some(report) = &verified {
-        tracing::info!("{}", report.text());
-    }
-    Box::pin(land_check::record_ask_review(
-        &forge,
-        &settings,
-        bus,
-        &parsed.ask,
-        verified.as_ref().map(|v| v.main.as_str()),
-    ))
-    .await
-    .map_err(super::gh::lift)?;
-    Ok(())
+        .map_err(super::gh::lift)
 }
 
 async fn verify(

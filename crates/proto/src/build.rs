@@ -1605,6 +1605,36 @@ impl BuildJob {
         !self.worktree && self.worktree_trigger == Some(Trigger::ReleaseTag)
     }
 
+    /// A pull request's build with no base, no verdict, no named steps and no worktree
+    /// (hgl-ai#2471). Nothing is compared, so path selection is unavailable and every step
+    /// runs (a 23 minute run for a change in one directory).
+    pub fn is_bare_pull_request(&self) -> bool {
+        self.verdict.is_none()
+            && !self.full
+            && !self.measurement
+            && self.base.is_none()
+            && self.issue > 0
+            && self.steps.is_none()
+            && self.worktree_trigger.is_none()
+            && !self.worktree
+            && self.source.is_none()
+    }
+
+    /// Why a builder refuses this job from `sender`, which the caller says is a seat
+    /// other than the controller's (`is_seat`): a seat's bare pull request build
+    /// ([`BuildJob::is_bare_pull_request`]). The controller, an operator's host and the
+    /// other jobs are no such sender. A seat asks `hgl-ai build gate`, whose answer has
+    /// the base.
+    pub fn refused_without_base(&self, sender: &Seat, is_seat: bool) -> Option<String> {
+        (is_seat && self.is_bare_pull_request()).then(|| {
+            format!(
+                "refused: {sender} asked a build of {} #{} with no base, which would run every \
+                 step; ask `hgl-ai build gate {} <PR>`, or name the steps",
+                self.repo, self.issue, self.repo
+            )
+        })
+    }
+
     /// Why this job, from the note `n`, cannot be run (it is then terminated): a version,
     /// id, head, repository or base of the wrong form, a disagreement with the note, a
     /// reply address other than its own, or a `notify` seat that may not get receipts.
@@ -2937,6 +2967,40 @@ mod tests {
 
     fn sample_summary(job: &BuildJob, host: &str, status: BuildStatus) -> Summary {
         crate::build_fixture::summary(job, host, status, 60_000)
+    }
+
+    /// hgl-ai#2471: a seat's build of a pull request with no base would run every step.
+    /// Only that job is refused, and only for a sender that is a seat.
+    #[test]
+    fn a_seats_pull_request_build_with_no_base_is_refused() {
+        let mut job = sample_job("20261219-120000-aaaaaa", None);
+        job.issue = 2470;
+        job.base = None;
+        job.steps = None;
+        job.verdict = None;
+        let seat = Seat::new("w44").unwrap();
+        let why = job.refused_without_base(&seat, true).expect("refused");
+        assert!(why.contains("hgl-ai build gate"), "{why}");
+        assert!(why.contains("w44"), "{why}");
+        // The base, a named step list, a gate, a worktree, no pull request or a
+        // measurement is another job.
+        let other = |f: &dyn Fn(&mut BuildJob)| {
+            let mut j = job.clone();
+            f(&mut j);
+            assert_eq!(j.refused_without_base(&seat, true), None);
+        };
+        other(&|j| j.base = Some("a".repeat(40)));
+        other(&|j| j.steps = Some(vec!["v3".into()]));
+        other(&|j| {
+            j.verdict = Some("linux".into());
+            j.base = Some("main".into());
+        });
+        other(&|j| j.worktree = true);
+        other(&|j| j.issue = 0);
+        other(&|j| j.measurement = true);
+        other(&|j| j.worktree_trigger = Some(Trigger::Nightly));
+        // The controller, an operator's host and every other sender that is no seat.
+        assert_eq!(job.refused_without_base(&seat, false), None);
     }
 
     /// hgl-ai#1712: a running build's elapsed time counts on from its start between the
