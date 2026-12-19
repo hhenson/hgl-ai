@@ -647,10 +647,18 @@ hgl-ai status list [--days N]
 hgl-ai decision add LINE           a controller judgement (OWN-8)
 hgl-ai decision tail [N]
 hgl-ai fleet health                report fleet faults and exit 1 when found
+hgl-ai fleet idle                  idle implementor seats against free repository slots
 ```
 
 `hgl-ai fleet health` reads bridge, builder and retained build records from the hub.
 It exits 0 when healthy. With `--json` it returns an array of structured findings.
+`hgl-ai fleet idle` is read-only and always exits 0 (`--json` for the structured form).
+It lists implementor seats with no live turn, dispatch hold or held task, each
+`[fleet.open_prs]` repository's open count against its cap, and the seat/repository
+pairs dispatchable now. A tree holds a task only while its issue is open and not
+labelled blocked; trees on a retired `hub.` host never hold one. The alerts stay with
+the idle-seat and idle-intake watchers.
+
 Set the expected inventory in the configuration used to run the command so a
 bridge that stops reporting still counts. Document planned builder drains while
 they are in effect.
