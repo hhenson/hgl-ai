@@ -29,6 +29,8 @@ use hgl_ai_tree::layout::{CLONES, INBOX, SALVAGE, SNAPSHOTS, parse_task_dir_name
 use super::note::{duration, read_bounded};
 use super::{Ctx, EXIT_FAIL, EXIT_OK, NotReady};
 
+#[cfg(test)]
+mod base_tests;
 mod cargo_home;
 
 #[derive(clap::Args)]
@@ -1663,10 +1665,40 @@ fn pushed_task_head(a: &RunArgs) -> Option<String> {
 /// remote cannot be read.
 fn default_head(src: &Path, repo: &str) -> Option<request::DefaultBase> {
     let origin = git_out(src, &["remote", "get-url", "origin"])?;
-    if driver::repo_from_url(&origin)? != repo {
+    if !same_repo(&driver::repo_from_url(&origin)?, repo) {
         return None;
     }
     request::parse_default_head(&git_out(src, &["ls-remote", "--symref", "origin", "HEAD"])?)
+}
+
+/// Repository names compare by their one key ([`hgl_ai_proto::repo_key`]).
+fn same_repo(a: &str, b: &str) -> bool {
+    hgl_ai_proto::repo_key(a) == hgl_ai_proto::repo_key(b)
+}
+
+/// The base a pushed request takes at admission (hgl-ai#2497): `--base none` and a
+/// `--recipe-rev` run with no `--steps` (it names every step of the revision) keep none;
+/// otherwise [`request::admit_base`] decides, with the checkout's branch and the default
+/// head read only when the job wants a base. Err (exit 3): a pull request still base-less.
+fn admit_request_base(
+    job: &mut BuildJob,
+    base: Option<&str>,
+    recipe_rev: Option<u64>,
+    branch: impl FnOnce() -> Option<String>,
+    default: impl FnOnce() -> Option<request::DefaultBase>,
+) -> anyhow::Result<Option<request::DefaultBase>> {
+    if base == Some(request::NO_BASE)
+        || recipe_rev.is_some() && job.steps.is_none()
+        || !request::wants_base(job, true)
+    {
+        return Ok(None);
+    }
+    let default = default();
+    let off = match (branch(), &default) {
+        (Some(b), Some(d)) => b != d.branch,
+        _ => true,
+    };
+    request::admit_base(job, off, default).map_err(|why| NotReady(why).into())
 }
 
 // Apply before explicit selection and the SDK fallback too. Older builders
@@ -1774,16 +1806,14 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     };
     // With no base nothing is compared and every step runs (hgl-ai#2497): a pull request,
     // or a branch other than the default, merges onto the default branch's head.
-    if a.base.as_deref() != Some(request::NO_BASE) && request::wants_base(&job, true) {
-        let default = default_head(&src, &repo);
-        let branch = git_out(&src, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
-        let off = match (&branch, &default) {
-            (Some(b), Some(d)) => *b != d.branch,
-            _ => true,
-        };
-        if let Some(d) = request::admit_base(&mut job, off, default).map_err(NotReady)? {
-            eprintln!("hgl-ai: {}", d.line());
-        }
+    if let Some(d) = admit_request_base(
+        &mut job,
+        a.base.as_deref(),
+        a.recipe_rev,
+        || git_out(&src, &["symbolic-ref", "--quiet", "--short", "HEAD"]),
+        || default_head(&src, &repo),
+    )? {
+        eprintln!("hgl-ai: {}", d.line());
     }
     // An ordinary request carries no caller-supplied train parts. The builder
     // recovers them from the gate completion and verifies the projected SHA.

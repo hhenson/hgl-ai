@@ -63,9 +63,10 @@ pub fn wants_base(job: &BuildJob, off_default_branch: bool) -> bool {
 }
 
 /// Admit `job`'s base: set it to `default`'s head where [`wants_base`] holds, and say which
-/// was chosen. A head that is the default branch's own head has nothing to compare and is
-/// left as it is. Err: a pull-request build that still has no base, which is refused
-/// rather than run in full.
+/// was chosen. A head that is the default branch's own head, with no pull request, is a
+/// build of that branch and keeps none; a pull request at that head takes it (nothing
+/// changed, so path-filtered steps are unrelated). Err: a pull-request build that still
+/// has no base, which is refused rather than run in full.
 pub fn admit_base(
     job: &mut BuildJob,
     off_default_branch: bool,
@@ -75,7 +76,7 @@ pub fn admit_base(
         return Ok(None);
     }
     match default {
-        Some(d) if d.sha == job.head => Ok(None),
+        Some(d) if d.sha == job.head && job.issue == 0 => Ok(None),
         Some(d) => {
             job.base = Some(d.sha.clone());
             Ok(Some(d))
@@ -186,11 +187,22 @@ mod tests {
         assert_eq!(admit_base(&mut j, false, Some(main())), Ok(None));
         assert_eq!(admit_base(&mut j, false, None), Ok(None));
         assert_eq!(j.base, None);
-        // The default branch's own head has nothing to compare against it.
+        // The default branch's own head, with no pull request, is a build of that branch.
         let mut j = job();
-        j.head = MAIN.into();
+        (j.head, j.issue) = (MAIN.into(), 0);
         assert_eq!(admit_base(&mut j, true, Some(main())), Ok(None));
         assert_eq!(j.base, None);
+    }
+
+    /// r26: a pull request at the default branch's head is never sent base-less.
+    #[test]
+    fn a_pull_request_at_the_default_head_takes_it_as_its_base() {
+        for off in [false, true] {
+            let mut j = job();
+            j.head = MAIN.into();
+            assert_eq!(admit_base(&mut j, off, Some(main())), Ok(Some(main())));
+            assert_eq!(j.base.as_deref(), Some(MAIN));
+        }
     }
 
     #[test]

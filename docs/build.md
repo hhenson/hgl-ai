@@ -552,7 +552,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     pull request or is built off the default branch merges onto the default branch's
     head, read from `origin` when the request is admitted; it prints `base: main <sha>
     (defaulted)` and the job carries that commit, so any builder selects its steps by
-    path. Gate, named-step, full, measurement and worktree jobs keep theirs.
+    path. Gate, named-step (`--recipe-rev` too), full, measurement and worktree jobs
+    keep theirs.
     `--base none` builds with no base on purpose (every step runs). A pull-request
     request whose default head cannot be read is refused instead of running unselected.
   - `--platform auto` selects across platforms for iteration and pre-Ready checks
