@@ -1874,12 +1874,12 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
     };
     let initial = [
         "fmt",
+        "check-analyser-layers",
         "test",
         "runtime-plain",
         "runtime-sanitize",
         "sdk-plain",
         "sdk-sanitize",
-        "build-tool-test",
         "core-doc-examples",
     ];
     let release = Gate::new();
@@ -1924,7 +1924,7 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
         .summary;
     assert!(released);
     summary.steps.retain(|s| s.trigger_skip.is_none());
-    assert_eq!(statuses(&summary), [StepStatus::Pass; 12]);
+    assert_eq!(statuses(&summary), [StepStatus::Pass; 13]);
     assert!(summary.steps.iter().all(|s| s.admission_wait_ms.is_some()));
     assert!(summary.steps.iter().all(|s| s.cmake_jobs.is_none()));
     assert_eq!(
