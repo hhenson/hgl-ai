@@ -27,7 +27,13 @@
                         "path": { "type": "string" },
                         "packages": { "description": "cargo-lock.", "type": "array", "items": { "type": "string" } },
                         "key": { "description": "toml-key.", "type": "string" }
-                      }
+                      },
+                      "oneOf": [
+                        { "description": "v2 `Source::CargoWorkspace`.", "properties": { "kind": { "const": "cargo-workspace" } } },
+                        { "description": "v2 `Source::CargoLock`.", "properties": { "kind": { "const": "cargo-lock" } }, "required": ["packages"] },
+                        { "description": "v2 `Source::TomlKey`.", "properties": { "kind": { "const": "toml-key" } }, "required": ["key"] },
+                        { "description": "v2 `Source::File`.", "properties": { "kind": { "const": "file" } } }
+                      ]
                     }
                   }
                 }

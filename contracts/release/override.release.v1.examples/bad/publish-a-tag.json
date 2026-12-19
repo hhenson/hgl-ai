@@ -10,6 +10,7 @@
   "body": {
     "way": "publish",
     "item": {
+      "repo": "example-repo",
       "head": "2026.12.13"
     },
     "reason": "a tag is not a commit"

@@ -14,7 +14,7 @@
         ]
       },
       "trigger": {
-        "kind": "workflow-dispatch"
+        "kind": "tag"
       }
     }
   ]

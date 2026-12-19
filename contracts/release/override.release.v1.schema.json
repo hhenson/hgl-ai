@@ -1,12 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "override.release: the ways of req.release.override, the body of the request. From v2's `PublishArgs` and `SupersedeArgs` (crates/hgl-ai/src/cmd/gh/release_back.rs), an ordinary command in v2: `publish COMMIT` (override a constraint) publishes that commit of `main` though an integration step is missing or fails; the record names each one. Only at the owner's tag, which no way out stands in for. Kept from `PublishArgs`: `repo` (in `item`) and `history`; `once` is a run mode of the command and is left out, as is `SupersedeArgs` (a version recorded as never published is the release unit's own command). `skip` and `unskip` are the kit's. Command: `hgl-ai release override publish COMMIT [--history full|squash] --reason R [--thread ID] [--id ID]`. The body is override.v1 (contracts/common) with `item` as that shape's object.",
+  "description": "override.release.v1: the ways of req.release.override, the body of the request: `override.v1` (contracts/common), by `$ref`, with what each way names. From v2's `PublishArgs` and `SupersedeArgs` (crates/hgl-ai/src/cmd/gh/release_back.rs), an ordinary command in v2: `publish REPO COMMIT` (override a constraint) publishes that commit of `main` though an integration step is missing or fails; the record names each one. Only at the owner's tag, which no way out stands in for. Kept from `PublishArgs`: `repo` (in `item`, required, as `PublishArgs.repo` is) and `history`; `once` is a run mode of the command and is left out, as is `SupersedeArgs` (a version recorded as never published is the release unit's own command). `skip` and `unskip` are the kit's. Command: `hgl-ai release override publish REPO COMMIT [--history full|squash] --reason R [--thread ID] [--id ID]`. `skip MESSAGE` and `unskip MESSAGE` name the message by its envelope id.",
+  "$ref": "../common/override.v1.schema.json",
   "type": "object",
-  "required": [
-    "way",
-    "item",
-    "reason"
-  ],
   "properties": {
     "way": {
       "type": "string",
@@ -17,25 +13,8 @@
       ]
     },
     "item": {
-      "description": "publish: `head` the commit of `main`, with `repo` (PublishArgs.repo). skip, unskip: `id` the message.",
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "repo": {
-          "type": "string"
-        },
-        "head": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{40}$"
-        }
-      }
-    },
-    "reason": {
-      "type": "string",
-      "minLength": 1
+      "description": "publish: `repo` (PublishArgs.repo) and `head`, the commit of `main`. skip, unskip: `id`, the message's envelope id.",
+      "type": "object"
     },
     "thread": {
       "description": "The thread of the owner's direction, where there is one.",
@@ -53,18 +32,32 @@
   },
   "oneOf": [
     {
+      "description": "`publish REPO COMMIT`.",
       "properties": {
         "way": {
           "const": "publish"
         },
         "item": {
+          "type": "object",
           "required": [
+            "repo",
             "head"
-          ]
+          ],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            }
+          }
         }
       }
     },
     {
+      "description": "`skip MESSAGE`, `unskip MESSAGE`: the kit's.",
       "properties": {
         "way": {
           "enum": [
@@ -73,9 +66,16 @@
           ]
         },
         "item": {
+          "type": "object",
           "required": [
             "id"
-          ]
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            }
+          }
         }
       }
     }
