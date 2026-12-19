@@ -4620,6 +4620,38 @@ async fn preferred_order_prunes_only_confirmed_closed_prs() {
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
+async fn gate_order_prune_drops_a_merged_pr_and_yields_to_a_held_landing() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    b.state_put("train.order.alpha", "1 2").await.unwrap();
+    let pr = |number, state: &str, merged| {
+        serde_json::json!({"number":number,"state":state,"merged":merged,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":"a".repeat(40),"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string()
+    };
+    let gh = FakeGh::default()
+        .on("pulls/1", &pr(1, "closed", true))
+        .on("pulls/2", &pr(2, "open", false));
+    let held = LandLock::acquire(&b, "alpha", "landing", Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        train::prune_stale_order(&gh, &s, &b, "alpha")
+            .await
+            .unwrap(),
+        [1, 2]
+    );
+    held.release().await;
+    assert_eq!(
+        train::prune_stale_order(&gh, &s, &b, "alpha")
+            .await
+            .unwrap(),
+        [2]
+    );
+    assert_eq!(train::preferred_order(&b, "alpha").await.unwrap(), [2]);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
 async fn preferred_ready_admission_skips_waiting_and_appends_late_ready() {
     use crate::{bot::NoteState, candidates::Candidate};
     struct Gate(bool);

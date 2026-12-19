@@ -720,6 +720,14 @@ impl at_ready::Ports for AtReady<'_> {
         let mut coordinator = self.ahead.lock().await;
         for repo in self.s.repos.iter().filter(|r| self.s.gate_ahead(r)) {
             let result = async {
+                // A merged or closed PR left in the persisted order holds every
+                // manual gate until the projection is rebuilt (hgl-ai#2463).
+                if let Err(e) =
+                    hgl_ai_gh::train::prune_stale_order(self.gh, self.s, bus, repo).await
+                    && !matches!(e, hgl_ai_gh::Error::Locked(_))
+                {
+                    tracing::warn!(repo, "prune stale train order: {e}");
+                }
                 let forge = hgl_ai_gh::forge::for_repo(self.gh, self.s, repo)?;
                 let forge = hgl_ai_gh::forge::Guarded::new(
                     &forge,

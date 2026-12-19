@@ -2329,6 +2329,7 @@ async fn gate(
     // each round, as `gh land` does.
     let deadline = Instant::now() + timeout;
     let mut shown = String::new();
+    let mut refreshing_since: Option<Instant> = None;
     let mut queue = ahead::Queue::default();
     let single = pr.map(ahead::Target::from);
     let subject = pr.map_or_else(|| format!("{repo} --ahead"), |n| format!("{repo} #{n}"));
@@ -2337,6 +2338,7 @@ async fn gate(
         let mut states = Vec::new();
         let mut stopped = None;
         let mut awaiting_refill = false;
+        let mut order = Vec::new();
         let rows = if let Some(pr) = pr.filter(|_| !s.gate_ahead(repo)) {
             let (head, main, states) =
                 hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr, None)
@@ -2354,6 +2356,7 @@ async fn gate(
                 .map_err(super::gh::lift)?;
             stopped = report.stopped;
             awaiting_refill = report.awaiting_refill;
+            order = report.order;
             for message in report.messages {
                 lines.push_str(&message);
                 lines.push('\n');
@@ -2412,6 +2415,25 @@ async fn gate(
             print!("{lines}");
             shown = lines;
         }
+        // A stale landing order is the coordinator's to rebuild. Give it a
+        // bounded time, then say what the gate waits on (hgl-ai#2463).
+        let refreshing = stopped.is_some() && awaiting_refill;
+        let now = Instant::now();
+        let since = if refreshing {
+            *refreshing_since.get_or_insert(now)
+        } else {
+            refreshing_since = None;
+            now
+        };
+        if wait && refreshing && refresh_expired(since, now, deadline) {
+            return Err(NotReady(refresh_timeout(
+                &subject,
+                &order,
+                now.duration_since(since),
+                stopped.as_deref().unwrap_or_default(),
+            ))
+            .into());
+        }
         if let Some(code) = gate_result(
             &states,
             stopped.is_some(),
@@ -2427,6 +2449,26 @@ async fn gate(
         }
         tokio::time::sleep(Duration::from_secs(30)).await;
     }
+}
+
+/// The longest the gate waits for the coordinator to refresh its projection.
+const REFRESH_WAIT: Duration = Duration::from_secs(600);
+
+fn refresh_expired(since: Instant, now: Instant, deadline: Instant) -> bool {
+    now >= deadline || now.duration_since(since) >= REFRESH_WAIT
+}
+
+fn refresh_timeout(subject: &str, order: &[u64], waited: Duration, why: &str) -> String {
+    let order = order
+        .iter()
+        .map(|n| format!("#{n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "{subject}: gave up after {}s waiting for the coordinator to project landing order [{order}] ({why}); \
+         a merged or closed PR in the order, or a stopped coordinator, holds it",
+        waited.as_secs()
+    )
 }
 
 /// A blocked follower prevents success but does not shorten the wait for
@@ -3790,6 +3832,31 @@ mod tests {
         );
         assert_eq!(result(Fail("A".into()), true, true), Some(EXIT_FAIL));
         assert_eq!(result(Pass("A".into()), false, true), Some(EXIT_OK));
+    }
+
+    #[test]
+    fn stale_order_wait_ends_with_an_error_naming_the_order() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(7200);
+        assert!(!refresh_expired(start, start, deadline));
+        assert!(!refresh_expired(
+            start,
+            start + REFRESH_WAIT - Duration::from_secs(1),
+            deadline
+        ));
+        assert!(refresh_expired(start, start + REFRESH_WAIT, deadline));
+        // The overall bound still ends a wait that began just before it.
+        assert!(refresh_expired(deadline, deadline, deadline));
+        let message = refresh_timeout(
+            "hgl-compiler #1908",
+            &[1867, 1908],
+            REFRESH_WAIT,
+            "waiting for the coordinator to refresh its queue",
+        );
+        assert!(message.contains("hgl-compiler #1908"), "{message}");
+        assert!(message.contains("[#1867 #1908]"), "{message}");
+        assert!(message.contains("600s"), "{message}");
+        assert!(message.contains("refresh its queue"), "{message}");
     }
 
     #[test]
