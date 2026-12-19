@@ -4606,7 +4606,7 @@ async fn preferred_order_prunes_only_confirmed_closed_prs() {
         .await
         .unwrap();
     assert_eq!(
-        train::prune_order(&gh, &s, &b, "alpha", &lock)
+        train::prune_order(&gh, &s, &b, "alpha", Some(&lock))
             .await
             .unwrap(),
         [2]
@@ -4618,6 +4618,36 @@ async fn preferred_order_prunes_only_confirmed_closed_prs() {
             .unwrap(),
         [2]
     );
+    // The gate coordinator prunes without holding the lease while it reads.
+    // A landing that holds it keeps the order; a free lease lets the write through.
+    b.state_put("train.order.alpha", "1 2 3").await.unwrap();
+    let landing = LandLock::acquire(&b, "alpha", "landing", Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        train::prune_order(&gh, &s, &b, "alpha", None)
+            .await
+            .unwrap(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        train::preferred_order(&b, "alpha").await.unwrap(),
+        [1, 2, 3]
+    );
+    landing.release().await;
+    assert_eq!(
+        train::prune_order(&gh, &s, &b, "alpha", None)
+            .await
+            .unwrap(),
+        [2]
+    );
+    assert_eq!(train::preferred_order(&b, "alpha").await.unwrap(), [2]);
+    // The lease is free again once the prune is done.
+    LandLock::acquire(&b, "alpha", "next", Duration::ZERO)
+        .await
+        .unwrap()
+        .release()
+        .await;
 }
 
 #[cfg(feature = "integration-tests")]

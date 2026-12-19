@@ -682,16 +682,19 @@ pub async fn edit_order(
     result
 }
 
-/// Prune only PRs positively observed closed, using the revision read under the train lease.
-/// The gate coordinator also calls it, for a repository whose train pass never runs (hgl-ai#2463).
+/// Prune only PRs positively observed closed. The order is read and the pulls
+/// fetched without a lease. With `Some(lock)` (the train pass) that lease is
+/// already held and the write uses it. With `None` (the gate coordinator,
+/// hgl-ai#2463) the landing lock is taken only to write, with no wait: a held
+/// landing owns the order, and a revision that moved since the read is left.
 pub async fn prune_order<G: crate::exec::Gh>(
     gh: &G,
     settings: &crate::Settings,
     bus: &Bus,
     repo: &str,
-    lock: &LandLock,
+    lock: Option<&LandLock>,
 ) -> Result<Vec<u64>> {
-    if lock.name() != hgl_ai_proto::land_lock_key(repo) {
+    if lock.is_some_and(|l| l.name() != hgl_ai_proto::land_lock_key(repo)) {
         return Err(Error::Invalid("wrong landing lock for train order".into()));
     }
     let key = format!("train.order.{repo}");
@@ -706,7 +709,27 @@ pub async fn prune_order<G: crate::exec::Gh>(
             open.push(*number);
         }
     }
-    if open != order {
+    if open == order {
+        return Ok(open);
+    }
+    let taken = if lock.is_some() {
+        None
+    } else {
+        match LandLock::acquire(bus, repo, "gate order", std::time::Duration::ZERO).await {
+            Ok(lock) => Some(lock),
+            Err(Error::Locked(_)) => return Ok(order),
+            Err(e) => return Err(e),
+        }
+    };
+    let lock = lock
+        .or(taken.as_ref())
+        .expect("a held or taken landing lock");
+    let result = async {
+        // Another writer may have edited the order while the pulls were read.
+        let current = bus.state_get(&key).await?;
+        if current.as_ref().map(|e| e.revision) != Some(entry.revision) {
+            return Ok(order.clone());
+        }
         let value = open
             .iter()
             .map(u64::to_string)
@@ -714,7 +737,7 @@ pub async fn prune_order<G: crate::exec::Gh>(
             .join(" ");
         let value = if value.is_empty() { " " } else { &value };
         let queue = queue_lock(bus, repo).await?;
-        let result = Box::pin(commit_queue_write(
+        let written = Box::pin(commit_queue_write(
             bus,
             repo,
             lock,
@@ -724,9 +747,13 @@ pub async fn prune_order<G: crate::exec::Gh>(
         ))
         .await;
         queue.release().await;
-        result?;
+        written.map(|()| open.clone())
     }
-    Ok(open)
+    .await;
+    if let Some(taken) = taken {
+        taken.release().await;
+    }
+    result
 }
 
 pub(crate) fn prioritize(candidates: &mut [crate::candidates::Candidate], order: &[u64]) {
@@ -6083,7 +6110,7 @@ async fn step_pass<G: crate::exec::Gh>(
             );
         }
         let mut infos = open_prs(gh, settings, repo).await?;
-        let order = prune_order(gh, settings, bus, repo, &lock).await?;
+        let order = prune_order(gh, settings, bus, repo, Some(&lock)).await?;
         // Reconcile the durable preference after an interrupted edit or a change to the train.
         Box::pin(gate.reorder_locked(&lock, &mut snapshot, &order, None)).await?;
         if snapshot
