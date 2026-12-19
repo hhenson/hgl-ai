@@ -89,8 +89,15 @@ common shapes:
   the envelope's `time`.
 - A request is `req.<unit>.<name>`. The hub keeps it until its unit has taken it, and
   the reply (`reply.v1`) returns on the subject that the envelope's `reply` names. A
-  reply's kind is the request's with `reply.` for `req.`. How the kit does both on NATS
-  is hgl-ai#2384's to settle and to write here.
+  reply's kind is the request's with `reply.` for `req.`. On NATS the kit keeps a
+  request in the stream `REQ` (`req.>`, work-queue retention) until the unit's one
+  durable consumer, `req_<unit>`, has taken and acknowledged it. Its `Nats-Msg-Id` is
+  its subject and id, so an ask again under the id within a day stores nothing new. The
+  reply goes to the stream `REPLY` on `_reply.<unit>.<asker's public key>.<digest of
+  kind and id>`: one subject for every ask under the id, which only the unit publishes
+  and only the asker reads; the last reply on it is kept a day, so an ask again after
+  the reply finds it. The kit's layout makes both streams; `common/hub.toml` names
+  neither.
 - `doc.<unit>.<key>` is key `<key>` of the bucket `doc_<unit>`, and its revision is the
   bucket's.
 
