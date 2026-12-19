@@ -1,0 +1,23 @@
+{
+  "args": [
+    "change"
+  ],
+  "request": {
+    "tree": {
+      "units/tree/src/lib.rs": "b",
+      "README.md": "x\n"
+    },
+    "base": {
+      "units/tree/src/lib.rs": "a",
+      "README.md": "x\n"
+    }
+  },
+  "exit": 0,
+  "result": {
+    "rules": [],
+    "files": [],
+    "areas": [
+      "units/tree"
+    ]
+  }
+}

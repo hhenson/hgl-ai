@@ -1,0 +1,401 @@
+//! `ci/v3-gate.sh` in fixture repositories, with the real program of this unit
+//! (hgl-ai#2438; the two file checks of hgl-ai#2382, moved from v2's
+//! `crates/ci/tests/structure/v3_gate.rs`). A stub `cargo` runs `hgl-ai-checks` for the
+//! script's `cargo run --manifest-path units/checks/Cargo.toml -- ARGS` and only logs the
+//! rest, so no fixture unit is compiled. Each case is a change on a branch of a fixture
+//! `main`; a rule must reject it by its name and the file, and a clean control passes.
+//! Integration tier: it starts git, sh and the program.
+
+mod support;
+
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use support::Fixture;
+
+const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+/// What the script and git need.
+const TOOLS: &[&str] = &[
+    "sh", "git", "grep", "sed", "sort", "tr", "wc", "mktemp", "rm", "cat",
+];
+const SCHEMA: &str = "contracts/tree/evt.tree.changed.v1.schema.json";
+const OK_EXAMPLE: &str = "contracts/tree/evt.tree.changed.v1.examples/ok/one.json";
+const BAD_EXAMPLE: &str = "contracts/tree/evt.tree.changed.v1.examples/bad/one.json";
+const LIB: &str = "units/tree/src/lib.rs";
+
+/// A host that the literals rule refuses, built so that a scan of this file reads none.
+fn corp_host() -> String {
+    format!("build01{0}corp{0}com", '.')
+}
+
+fn repo_file(path: &str) -> String {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    fs::read_to_string(root.join(path)).unwrap()
+}
+
+fn lock(packages: &[(&str, &str)]) -> String {
+    let mut text = String::from("version = 4\n");
+    for (name, version) in packages {
+        text += &format!(
+            "\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\nsource = \"{REGISTRY}\"\n"
+        );
+    }
+    text
+}
+
+fn schema(props: &str, required: &str) -> String {
+    format!(
+        "{{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\
+         \"required\":[{required}],\"properties\":{{{props}}}}}"
+    )
+}
+
+const PROPS: &str = "\"id\":{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"},\"n\":{\"type\":\"integer\",\"minimum\":0}";
+
+struct Gate {
+    repo: Fixture,
+    root: PathBuf,
+    bin: tempfile::TempDir,
+}
+
+impl Gate {
+    /// A `main` with the gate, a root lock, the kit, the checks unit, one unit and one
+    /// contract; the change is then made on a branch.
+    fn new() -> Self {
+        let repo = Fixture::new();
+        repo.init();
+        let root = repo.root().canonicalize().unwrap();
+        repo.write("ci/v3-gate.sh", &repo_file("ci/v3-gate.sh"));
+        repo.write("ci/v3-hub-units.txt", &repo_file("ci/v3-hub-units.txt"));
+        repo.write("Cargo.lock", &lock(&[("serde", "1.0.0")]));
+        repo.write("README.md", "fixture\n");
+        repo.write("units/README.md", "units\n");
+        repo.write("kit/Cargo.toml", "[package]\n[workspace]\n");
+        repo.write("kit/Cargo.lock", &lock(&[("serde", "1.0.0")]));
+        repo.write("kit/src/lib.rs", "");
+        for unit in ["checks", "tree"] {
+            let provides = if unit == "tree" {
+                "[\"evt.tree.changed.v1\"]"
+            } else {
+                "[]"
+            };
+            repo.write(
+                &format!("units/{unit}/unit.toml"),
+                &format!(
+                    "name = \"{unit}\"\njob = \"Does {unit}.\"\nplatforms = [\"linux-x86_64\"]\nprovides = {provides}\nconsumes = []\n"
+                ),
+            );
+            repo.write(
+                &format!("units/{unit}/recipe.toml"),
+                &format!("repo = \"hgl-ai\"\nunit = \"{unit}\"\n\n[[step]]\nname = \"fmt\"\nrun = \"cargo fmt --check\"\n"),
+            );
+            repo.write(
+                &format!("units/{unit}/tests.toml"),
+                &format!("repo = \"hgl-ai\"\nunit = \"{unit}\"\n\n[[step]]\nname = \"unit\"\nrun = \"tests/unit --format=json\"\n"),
+            );
+            repo.write(
+                &format!("units/{unit}/Cargo.toml"),
+                "[package]\n[workspace]\n",
+            );
+            repo.write(
+                &format!("units/{unit}/Cargo.lock"),
+                &lock(&[("serde", "1.0.0")]),
+            );
+            repo.write(&format!("units/{unit}/src/lib.rs"), "");
+        }
+        repo.write(SCHEMA, &schema(PROPS, "\"id\",\"n\""));
+        repo.write(OK_EXAMPLE, "{\"id\":\"abc\",\"n\":1}");
+        repo.write(BAD_EXAMPLE, "{\"n\":1}");
+        repo.write("contracts/tree/hub.toml", "unit = \"tree\"\n");
+        repo.commit();
+        // The fixture's main is also its origin/main, as in a builder's clone.
+        repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        repo.git(&["checkout", "-q", "-b", "change"]);
+        let bin = tempfile::tempdir().unwrap();
+        let gate = Self { repo, root, bin };
+        // Only what the script and git need, so a missing stub is a missing tool.
+        let tools = gate.bin.path().join("tools");
+        fs::create_dir_all(&tools).unwrap();
+        for tool in TOOLS {
+            let found = Command::new("sh")
+                .args(["-c", &format!("command -v {tool}")])
+                .output()
+                .unwrap();
+            let path = String::from_utf8(found.stdout).unwrap();
+            symlink(path.trim(), tools.join(tool)).unwrap();
+        }
+        let stubs = gate.bin.path().join("stubs");
+        fs::create_dir_all(&stubs).unwrap();
+        // `cargo run ... --manifest-path units/checks/Cargo.toml -- ARGS` is the program;
+        // every other call is only logged.
+        gate.stub(
+            "cargo",
+            "case \"$*\" in\n*--manifest-path\\ units/checks/Cargo.toml\\ --\\ *)\nfor a; do shift; [ \"$a\" = -- ] && break; done\nexec \"$CHECKS\" \"$@\";;\nesac",
+        );
+        for name in ["nats-server", "forgejo", "node", "npm"] {
+            gate.stub(name, "");
+        }
+        gate
+    }
+
+    /// A stub that logs its directory and arguments, then runs `then`.
+    fn stub(&self, name: &str, then: &str) {
+        let file = self.bin.path().join("stubs").join(name);
+        let script = format!(
+            "#!/bin/sh\nd=${{PWD#\"$ROOT\"}}\nd=${{d#/}}\nprintf '%s: {name} %s\\n' \"${{d:-.}}\" \"$*\" >> \"$LOG\"\n{then}\n"
+        );
+        fs::write(&file, script).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Commits `files` as the change.
+    fn change(&self, files: &[(&str, &str)]) {
+        for (path, text) in files {
+            self.repo.write(path, text);
+        }
+        self.repo.commit();
+    }
+
+    fn remove(&self, paths: &[&str]) {
+        for path in paths {
+            fs::remove_file(self.root.join(path)).unwrap();
+        }
+        self.repo.commit();
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.bin.path().join("log")).unwrap_or_default()
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let _ = fs::remove_file(self.bin.path().join("log"));
+        let path = format!(
+            "{}:{}",
+            self.bin.path().join("stubs").display(),
+            self.bin.path().join("tools").display()
+        );
+        Command::new(self.bin.path().join("tools/sh"))
+            .arg("ci/v3-gate.sh")
+            .args(args)
+            .current_dir(&self.root)
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", self.bin.path())
+            .env("TMPDIR", self.bin.path())
+            .env("ROOT", &self.root)
+            .env("LOG", self.bin.path().join("log"))
+            .env("CHECKS", env!("CARGO_BIN_EXE_hgl-ai-checks"))
+            .output()
+            .unwrap()
+    }
+
+    /// The gate refuses the change, by `rule` and `file`; its output says so.
+    fn rejects(&self, rule: &str, file: &str) {
+        let out = self.run(&[]);
+        let all = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(1), "{all}");
+        assert!(
+            all.lines()
+                .any(|l| l.starts_with(file) && l.contains(&format!(": {rule}: "))),
+            "no finding of {rule} on {file}:\n{all}"
+        );
+    }
+
+    /// The gate takes the change.
+    fn accepts(&self) {
+        let out = self.run(&[]);
+        let all = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(0), "{all}");
+        assert!(all.contains("v3-gate: pass"), "{all}");
+    }
+}
+
+#[test]
+fn the_gate_runs_the_four_commands_of_the_unit() {
+    let gate = Gate::new();
+    gate.change(&[(LIB, "pub fn id() -> u32 {\n    1\n}\n")]);
+    gate.accepts();
+    let run = "cargo run --quiet --locked --manifest-path units/checks/Cargo.toml --";
+    let log = gate.log();
+    let calls: Vec<&str> = log.lines().filter(|l| l.contains(run)).collect();
+    let base = gate.repo.root().join(".git"); // only the order and the arguments matter
+    drop(base);
+    assert_eq!(calls.len(), 4, "{log}");
+    for (call, want) in
+        calls
+            .iter()
+            .zip(["change --base ", "contracts --base ", "units", "literals"])
+    {
+        assert!(call.contains(&format!("-- {want}")), "{call} lacks {want}");
+    }
+    // A named target has no base: the contracts' files are judged alone.
+    let out = gate.run(&["checks"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let log = gate.log();
+    let calls: Vec<&str> = log.lines().filter(|l| l.contains(run)).collect();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|c| c.split("-- ").nth(1).unwrap())
+            .collect::<Vec<_>>(),
+        ["contracts", "units", "literals"],
+        "{log}"
+    );
+}
+
+#[test]
+fn a_clean_change_to_a_contract_is_accepted() {
+    let gate = Gate::new();
+    // The control of the compatibility cases: a field added, with an example that has it.
+    gate.change(&[
+        (
+            SCHEMA,
+            &schema(
+                &format!("{PROPS},\"note\":{{\"type\":\"string\"}}"),
+                "\"id\",\"n\"",
+            ),
+        ),
+        (
+            "contracts/tree/evt.tree.changed.v1.examples/ok/two.json",
+            "{\"id\":\"abc\",\"n\":1,\"note\":\"x\"}",
+        ),
+    ]);
+    gate.accepts();
+}
+
+#[test]
+fn a_removed_required_field_is_rejected_by_its_rule() {
+    let gate = Gate::new();
+    gate.change(&[(
+        SCHEMA,
+        &schema(
+            "\"id\":{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"}",
+            "\"id\"",
+        ),
+    )]);
+    gate.rejects("field-removed", SCHEMA);
+}
+
+#[test]
+fn a_tightened_contract_is_rejected_by_its_rule() {
+    let gate = Gate::new();
+    let tighter = PROPS.replace("\"minimum\":0", "\"minimum\":1");
+    gate.change(&[(SCHEMA, &schema(&tighter, "\"id\",\"n\""))]);
+    gate.rejects("stricter", SCHEMA);
+}
+
+#[test]
+fn a_new_required_field_is_rejected_by_its_rule() {
+    let gate = Gate::new();
+    let props = format!("{PROPS},\"note\":{{\"type\":\"string\"}}");
+    gate.change(&[
+        (SCHEMA, &schema(&props, "\"id\",\"n\",\"note\"")),
+        (
+            "contracts/tree/evt.tree.changed.v1.examples/ok/two.json",
+            "{\"id\":\"abc\",\"n\":1,\"note\":\"x\"}",
+        ),
+    ]);
+    gate.rejects("required-added", SCHEMA);
+}
+
+#[test]
+fn a_changed_example_is_rejected_by_its_rule() {
+    let gate = Gate::new();
+    gate.change(&[(OK_EXAMPLE, "{\"id\":\"abcd\",\"n\":1}")]);
+    gate.rejects("example-changed", OK_EXAMPLE);
+}
+
+#[test]
+fn each_contract_needs_an_ok_and_a_bad_example() {
+    let gate = Gate::new();
+    gate.remove(&[BAD_EXAMPLE]);
+    gate.rejects("no-example", SCHEMA);
+}
+
+#[test]
+fn a_deployment_literal_in_a_unit_is_rejected_by_its_rule() {
+    let gate = Gate::new();
+    let host = corp_host();
+    gate.change(&[(
+        LIB,
+        &format!("pub const HOST: &str = \"https://{host}/x\";\n"),
+    )]);
+    gate.rejects("deployment-literal", LIB);
+}
+
+#[test]
+fn a_synthetic_host_in_a_unit_is_accepted() {
+    let gate = Gate::new();
+    gate.change(&[(
+        LIB,
+        "pub const HOST: &str = \"https://build.example.com/x\";\n",
+    )]);
+    gate.accepts();
+}
+
+#[test]
+fn a_deployment_literal_in_the_contracts_is_rejected_by_its_rule() {
+    let gate = Gate::new();
+    let host = corp_host();
+    gate.change(&[(
+        "contracts/tree/hub.toml",
+        &format!("unit = \"tree\"\n# see https://{host}/x\n"),
+    )]);
+    gate.rejects("deployment-literal", "contracts/tree/hub.toml");
+}
+
+#[test]
+fn a_lock_entry_outside_the_root_lock_fails() {
+    let gate = Gate::new();
+    gate.change(&[("units/tree/Cargo.lock", &lock(&[("serde", "1.0.1")]))]);
+    gate.rejects("lock-source", "units/tree/Cargo.lock");
+}
+
+#[test]
+fn a_refused_change_runs_no_other_check() {
+    let gate = Gate::new();
+    gate.change(&[(LIB, "// change\n"), ("kit/src/lib.rs", "// change\n")]);
+    gate.rejects("one-area", "units/tree/src/lib.rs");
+    let log = gate.log();
+    assert!(log.contains(" change --base "), "{log}");
+    for later in ["-- contracts", "-- units", "-- literals"] {
+        assert!(
+            !log.contains(later),
+            "{later} ran after a refused change:\n{log}"
+        );
+    }
+}
+
+#[test]
+fn a_consumed_contract_that_no_unit_provides_is_reported_and_does_not_fail_the_gate() {
+    let gate = Gate::new();
+    // Units land one at a time: a unit may read a contract before its provider has landed.
+    gate.change(&[(
+        "units/tree/unit.toml",
+        "name = \"tree\"\njob = \"Does tree.\"\nplatforms = [\"linux-x86_64\"]\nprovides = []\nconsumes = [\"evt.tree.changed.v1\"]\n",
+    )]);
+    let out = gate.run(&[]);
+    let all = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    assert!(
+        all.lines()
+            .any(|l| l.starts_with("units/tree/unit.toml: unprovided (advisory)")),
+        "the advisory is not shown:\n{all}"
+    );
+}

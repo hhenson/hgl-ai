@@ -1,0 +1,265 @@
+//! Where a rule reads a tree from. v2's `crates/ci/src/common.rs`: `git`, `git_output`,
+//! `at`, `tracked`, `nul_fields` and `optional`, moved; `CountCheck` and `rust_files`
+//! are not carried (a baseline and a count check are v2's; the rules here have none).
+//!
+//! A tree is the checkout (git's tracked files, read from disk), a revision of it (read
+//! with git), or the files that a request gives (`Mem`), so that a fixture is an example.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use anyhow::{Context, Result, bail};
+use hgl_ai_kit::command::Ctx;
+use serde_json::Value;
+
+use crate::{
+    change::usable,
+    diff::{self, Diff},
+    options::Options,
+};
+
+/// A tree of files, by their paths from the repository root with `/`.
+pub trait Source {
+    /// Every file of the tree, sorted.
+    fn paths(&self) -> Result<Vec<String>>;
+    /// A file as text (invalid UTF-8 read lossily), or `None` where the tree has none.
+    fn read(&self, path: &str) -> Result<Option<String>>;
+}
+
+pub fn git_output(root: &Path, args: &[&str]) -> Result<Output> {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .with_context(|| format!("git {}", args.join(" ")))
+}
+
+pub fn git(root: &Path, args: &[&str]) -> Result<String> {
+    let output = git_output(root, args)?;
+    if !output.status.success() {
+        bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// A file at a commit, or `None` where the commit has none. Absence is git's word, from
+/// `ls-tree`; a blob that is listed and cannot be read, or a commit that cannot be
+/// listed, is an error (the check could not judge), never an absence.
+pub fn at(root: &Path, commit: &str, path: &str) -> Result<Option<String>> {
+    let listed = git(root, &["ls-tree", "-z", commit, "--", path])?;
+    let Some(entry) = nul_fields(&listed).next() else {
+        return Ok(None);
+    };
+    // `<mode> SP <type> SP <object> TAB <name>`: only a blob is a file (a directory or a
+    // submodule at the path is none).
+    let Some((meta, name)) = entry.split_once('\t') else {
+        bail!("git ls-tree {commit} {path}: unreadable entry");
+    };
+    if name != path {
+        return Ok(None);
+    }
+    let mut meta = meta.split(' ');
+    let (Some(_mode), Some(kind), Some(object)) = (meta.next(), meta.next(), meta.next()) else {
+        bail!("git ls-tree {commit} {path}: unreadable entry");
+    };
+    if kind != "blob" {
+        return Ok(None);
+    }
+    let out = git_output(root, &["cat-file", "blob", object])?;
+    if !out.status.success() {
+        bail!(
+            "git cat-file blob {object} ({commit}:{path}): {}",
+            String::from_utf8_lossy(&out.stderr).trim_end()
+        );
+    }
+    Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+}
+
+pub fn nul_fields(output: &str) -> impl Iterator<Item = &str> {
+    output.split_terminator('\0')
+}
+
+/// The tracked files of the checkout, read from disk.
+pub struct Checkout(pub PathBuf);
+
+impl Source for Checkout {
+    fn paths(&self) -> Result<Vec<String>> {
+        let mut paths: Vec<String> = nul_fields(&git(&self.0, &["ls-files", "-z"])?)
+            .map(str::to_owned)
+            .collect();
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    /// A symlink is read as git stores it, its target's text (a 120000 blob), and never
+    /// followed: a link to a host file shows none of the host. A path that is not a plain
+    /// repository path, or that runs through a link, is none.
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        if !usable(path) {
+            return Ok(None);
+        }
+        let mut here = self.0.clone();
+        let parts: Vec<&str> = path.split('/').collect();
+        for (i, part) in parts.iter().enumerate() {
+            here.push(part);
+            let meta = match fs::symlink_metadata(&here) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e).with_context(|| format!("read {path}")),
+            };
+            let last = i + 1 == parts.len();
+            if meta.file_type().is_symlink() {
+                if !last {
+                    return Ok(None);
+                }
+                let target = fs::read_link(&here).with_context(|| format!("read {path}"))?;
+                return Ok(Some(target.to_string_lossy().into_owned()));
+            }
+            if last && !meta.is_file() {
+                // A tracked directory (a submodule) is no file.
+                return Ok(None);
+            }
+            if !last && !meta.is_dir() {
+                return Ok(None);
+            }
+        }
+        let data = fs::read(&here).with_context(|| format!("read {path}"))?;
+        Ok(Some(String::from_utf8_lossy(&data).into_owned()))
+    }
+}
+
+/// The files of a commit, read with git.
+pub struct Rev {
+    pub root: PathBuf,
+    pub commit: String,
+}
+
+impl Source for Rev {
+    fn paths(&self) -> Result<Vec<String>> {
+        let out = git(
+            &self.root,
+            &["ls-tree", "-r", "-z", "--name-only", &self.commit],
+        )?;
+        let mut paths: Vec<String> = nul_fields(&out).map(str::to_owned).collect();
+        paths.sort();
+        Ok(paths)
+    }
+
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        at(&self.root, &self.commit, path)
+    }
+}
+
+/// The files that a request gives.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Mem(pub BTreeMap<String, String>);
+
+impl Mem {
+    pub fn new<P: Into<String>, T: Into<String>>(files: impl IntoIterator<Item = (P, T)>) -> Self {
+        Self(
+            files
+                .into_iter()
+                .map(|(p, t)| (p.into(), t.into()))
+                .collect(),
+        )
+    }
+
+    /// A tree from the JSON object of a request: each value is a file's text.
+    pub fn from_value(what: &str, value: &Value) -> Result<Self> {
+        let Value::Object(map) = value else {
+            bail!("the request's {what} is not an object of file texts");
+        };
+        let mut files = BTreeMap::new();
+        for (path, text) in map {
+            let Value::String(text) = text else {
+                bail!("the request's {what} has a file that is not text: {path}");
+            };
+            files.insert(path.clone(), text.clone());
+        }
+        Ok(Self(files))
+    }
+}
+
+impl Source for Mem {
+    fn paths(&self) -> Result<Vec<String>> {
+        Ok(self.0.keys().cloned().collect())
+    }
+
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        Ok(self.0.get(path).cloned())
+    }
+}
+
+/// What one run reads: the head, and where there is one the base.
+pub struct Input {
+    pub head: Box<dyn Source>,
+    pub base: Option<Box<dyn Source>>,
+    /// The checkout and the commit that its change is judged against, where git has them:
+    /// the change is then read with git's own renames, not by comparing every file.
+    pub git: Option<(PathBuf, String)>,
+}
+
+impl Input {
+    /// A request's trees, or the checkout and its base. `default_base`: with no `--base`,
+    /// the merge base with `origin/main`, then `main`, as v2 (the change rule); else none.
+    pub fn read(ctx: &Ctx, options: &Options, default_base: bool) -> Result<Self> {
+        if let Some(request) = &ctx.request {
+            let Value::Object(request) = request else {
+                bail!("the request is not an object");
+            };
+            let head = match request.get("tree") {
+                Some(tree) => Mem::from_value("tree", tree)?,
+                None => Mem::default(),
+            };
+            let base = request
+                .get("base")
+                .map(|b| Mem::from_value("base", b))
+                .transpose()?;
+            return Ok(Self {
+                head: Box::new(head),
+                base: base.map(|b| Box::new(b) as Box<dyn Source>),
+                git: None,
+            });
+        }
+        let root = match &options.root {
+            Some(root) => root.clone(),
+            None => PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim()),
+        };
+        let base = match (&options.base, default_base) {
+            (Some(reference), _) => Some(diff::merge_base(&root, Some(reference))?.0),
+            (None, true) => Some(diff::merge_base(&root, None)?.0),
+            (None, false) => None,
+        };
+        Ok(Self {
+            base: base.as_ref().map(|commit| {
+                Box::new(Rev {
+                    root: root.clone(),
+                    commit: commit.clone(),
+                }) as Box<dyn Source>
+            }),
+            git: base.map(|commit| (root.clone(), commit)),
+            head: Box::new(Checkout(root)),
+        })
+    }
+
+    /// The change from the base to the head: its added, removed, modified and moved paths.
+    pub fn diff(&self) -> Result<Diff> {
+        if let Some((root, commit)) = &self.git {
+            return diff::renames(root, commit);
+        }
+        let Some(base) = &self.base else {
+            bail!("there is no base to compare with");
+        };
+        diff::between(self.head.as_ref(), base.as_ref())
+    }
+}

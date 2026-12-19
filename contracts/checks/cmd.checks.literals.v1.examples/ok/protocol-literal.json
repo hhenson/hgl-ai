@@ -1,0 +1,15 @@
+{
+  "args": [
+    "literals"
+  ],
+  "request": {
+    "tree": {
+      "units/tree/src/lib.rs": "const CLAUDE: &str = \".claude/skills\";\n"
+    }
+  },
+  "exit": 0,
+  "result": {
+    "rules": [],
+    "files": []
+  }
+}
