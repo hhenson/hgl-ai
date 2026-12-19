@@ -439,7 +439,13 @@ impl Pool<'_> {
         // every future final after a cut can prevent any first review.
         let reviewing = review(&w.role) && active.contains(&w.task);
         let before = if reviewing && w.role != "review-final" {
-            Some(self.review_room(&active, w, class, &writers, &counts)?)
+            // counts(w) leaves room for the replacement. Until it takes
+            // effect, other tasks still compete with the current reviewer.
+            let mut occupied = counts.clone();
+            for current in s.bindings(w) {
+                occupied.bind(current);
+            }
+            Some(self.review_room(&active, w, class, &writers, &occupied)?)
         } else {
             None
         };

@@ -270,6 +270,92 @@ fn a_blocked_review_leaves_another_task_room_to_land() {
 }
 
 #[test]
+fn review_failover_counts_the_slot_it_is_about_to_free() {
+    let mut f = fixtures();
+    f.rules.tasks_in_hand = Some(3);
+    f.limit("a", 4);
+    f.limit("b", 3);
+    f.limit("c", 1);
+    // A needs b or c, then a. B needs b then c. C needs only b.
+    f.rules.mix[2].models[0].accounts = vec!["a".into()];
+    for (class, role, model, login) in [
+        (Complexity::Complex, "review", "final", "b"),
+        (Complexity::Complex, "review-final", "frontier", "c"),
+        (Complexity::Simple, "review", "final", "b"),
+    ] {
+        f.rules.mix.push(Row {
+            class,
+            role: role.into(),
+            models: vec![Offer {
+                model: model.into(),
+                accounts: vec![login.into()],
+            }],
+        });
+    }
+    for (n, class) in [
+        (1, CLASS),
+        (2, Complexity::Complex),
+        (3, Complexity::Simple),
+    ] {
+        f.bound(n, "impl", "a", "balanced");
+        f.snapshot.tasks.get_mut(&task(n)).unwrap().class = Some(class);
+    }
+    let pick = |f: &Fixture, n, role: &str| {
+        let class = f.snapshot.tasks[&task(n)].class.unwrap();
+        f.pool()
+            .recommend(&task(n).worker(role), class, Request::Bind, None)
+    };
+    let reviewer = task(1).worker("review");
+    let first = pick(&f, 1, "review").unwrap().binding;
+    assert_eq!(first.host, "b");
+    f.snapshot
+        .seat(json!({"seat":reviewer.parts(),"bindings":[first]}))
+        .unwrap();
+
+    f.limit("a", 3);
+    f.limit("b", 1);
+    f.usage[1].exhaustion = serde_json::from_value(json!([
+        {"scope":"frontier","resets_at":"20261215T000000Z"}
+    ]))
+    .unwrap();
+    for n in [2, 3] {
+        assert!(pick(&f, n, "review").unwrap_err().contains("account limit"));
+    }
+    let next = f
+        .pool()
+        .recommend(&reviewer, CLASS, Request::Failover, None)
+        .unwrap()
+        .binding;
+    assert_eq!(next.host, "c");
+    f.snapshot.pending.insert(reviewer.clone(), next.clone());
+    assert!(pick(&f, 3, "review").is_err());
+    f.snapshot.pending.remove(&reviewer);
+    f.snapshot
+        .seat(json!({"seat":reviewer.parts(),"bindings":[first,next]}))
+        .unwrap();
+
+    // C releases an author slot for A's final. A then releases c for B.
+    assert!(pick(&f, 1, "review-final").is_err());
+    assert!(pick(&f, 2, "review").is_err());
+    for (n, role, host) in [
+        (3, "review", "b"),
+        (1, "review-final", "a"),
+        (2, "review", "b"),
+        (2, "review-final", "c"),
+    ] {
+        let binding = pick(&f, n, role).unwrap().binding;
+        assert_eq!(binding.host, host);
+        f.snapshot
+            .seat(json!({"seat":task(n).worker(role).parts(),"bindings":[binding]}))
+            .unwrap();
+        if n == 3 || role == "review-final" {
+            f.snapshot.tasks.get_mut(&task(n)).unwrap().ended = true;
+        }
+    }
+    assert!(f.snapshot.in_hand().is_empty());
+}
+
+#[test]
 fn an_ordinary_review_cannot_take_the_last_feasible_final_after_a_cut() {
     let mut f = fixtures();
     for n in [1, 2] {
