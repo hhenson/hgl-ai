@@ -1,14 +1,18 @@
 //! v2 placement policy. Host forwarding is a separate slice after #2544.
+pub mod sdk;
+#[cfg(test)]
+mod sdk_tests;
+
 use crate::build::Platform;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeSlot {
     pub repo: String,
     pub change: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BuilderRecord {
     pub label: String,
     pub platform: Platform,
@@ -27,7 +31,11 @@ pub struct BuilderRecord {
     pub busy: u32,
     pub slots: u32,
     pub image_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sdks: Option<BTreeSet<String>>,
+    pub hgraph_sdk_tags: Option<BTreeSet<String>>,
+    #[serde(default)]
+    pub measurement_jobs: bool,
     #[serde(default)]
     pub provisions: BTreeSet<String>,
     #[serde(default)]
@@ -278,7 +286,7 @@ mod tests {
         );
     }
 
-    fn builder(label: &str, busy: u32, sdks: Option<&[&str]>) -> BuilderRecord {
+    pub(super) fn builder(label: &str, busy: u32, sdks: Option<&[&str]>) -> BuilderRecord {
         let mut b: BuilderRecord = serde_json::from_value(serde_json::json!({
             "label": label,
             "inbox": format!("builder-{label}"),
@@ -294,11 +302,11 @@ mod tests {
         b.sdks = sdks.map(|keys| keys.iter().map(|k| k.to_string()).collect());
         b
     }
-    fn keys(k: &[&str]) -> BTreeSet<String> {
+    pub(super) fn keys(k: &[&str]) -> BTreeSet<String> {
         k.iter().map(|k| k.to_string()).collect()
     }
 
-    fn needs(hard: &[&str], soft: &[&str]) -> SdkNeeds {
+    pub(super) fn needs(hard: &[&str], soft: &[&str]) -> SdkNeeds {
         SdkNeeds {
             hard: keys(hard),
             soft: keys(soft),
