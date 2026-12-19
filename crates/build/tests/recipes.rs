@@ -465,7 +465,7 @@ fn hgl_compiler_checks_layers_only_for_analyser_pull_requests() {
             );
         }
         let run = step.run_for(platform).unwrap();
-        assert!(run.contains("git merge-base HEAD ORIG_HEAD"));
+        assert!(run.contains("HGL_AI_BASE_SHA") && run.contains("git merge-base HEAD"));
         assert!(run.contains(":crates/hgl_analyser/layers.toml"));
         assert!(run.contains(
             "cargo run --locked --quiet -p hgl_build_tool -- check-analyser-layers --base "
@@ -501,23 +501,42 @@ fn hgl_compiler_layer_check_passes_the_gate_base_and_propagates_failure() {
     git(&["switch", "-q", "-"]);
     git(&["merge", "--ff-only", "change"]);
 
-    let status = Command::new("sh")
-        .args([
-            "-c",
-            &format!(
-                r#"cargo() {{ cat "$9" > received && return 17; }}
+    let check = |base: Option<&str>, cold: bool, expected: Option<&str>| {
+        let mut sh = Command::new("sh");
+        sh.current_dir(dir.path())
+            .env("HGL_AI_BUILD_DIR", dir.path())
+            .env("HGL_AI_BUILD_COLD", if cold { "1" } else { "0" })
+            .env_remove("HGL_AI_BASE_SHA");
+        if let Some(base) = base {
+            sh.env("HGL_AI_BASE_SHA", base);
+        }
+        let script = format!(
+            r#"cargo() {{ cat "$9" && return 17; }}
 {run}"#
-            ),
-        ])
-        .current_dir(dir.path())
-        .env("HGL_AI_BUILD_DIR", dir.path())
-        .status()
-        .unwrap();
-    assert_eq!(status.code(), Some(17));
-    assert_eq!(
-        fs::read_to_string(dir.path().join("received")).unwrap(),
-        "uses = 1\n"
-    );
+        );
+        let result = sh.args(["-c", &script]).output().unwrap();
+        if let Some(table) = expected {
+            assert_eq!(result.status.code(), Some(17), "{result:?}");
+            assert_eq!(result.stdout, table.as_bytes());
+        } else {
+            assert!(
+                !result.status.success() && result.stdout.is_empty(),
+                "{result:?}"
+            );
+        }
+    };
+    // Pre-upgrade builders can use the merge in a fresh checkout only.
+    check(None, true, Some("uses = 1\n"));
+    let base = String::from_utf8(git_in(dir.path(), &["rev-parse", "HEAD~2"]).1).unwrap();
+    check(Some(base.trim()), false, Some("uses = 1\n"));
+    let head = String::from_utf8(git_in(dir.path(), &["rev-parse", "HEAD"]).1).unwrap();
+    // An up-to-date checkout has the head as its base. Ignore stale ORIG_HEAD.
+    check(Some(head.trim()), false, Some("uses = 2\n"));
+    check(None, false, None);
+    check(Some("none"), true, None);
+    git(&["update-ref", "-d", "ORIG_HEAD"]);
+    check(Some(head.trim()), true, Some("uses = 2\n"));
+    check(None, true, None);
 }
 
 /// hgl-ai#1104: the macOS C++ suite of hgl-compiler's release (`cpp-macos`), one

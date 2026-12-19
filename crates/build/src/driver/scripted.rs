@@ -520,6 +520,59 @@ fn another_checkout_cannot_publish_a_pass() {
     assert!(s.tree.is_none());
 }
 
+#[test]
+fn a_marked_step_gets_the_prepared_base_or_the_local_pr_base() {
+    let mut build = Build::new(&[("compare", &[])]);
+    let env = &mut build.recipe.steps[0].env;
+    env.insert("HGL_AI_REQUIRES_BASE".into(), "1".into());
+    env.insert("HGL_AI_BASE_SHA".into(), "forged".into());
+    build
+        .opts
+        .env
+        .push(("hgl_ai_base_sha".into(), "stale".into()));
+    let path = build.tmp.path().display().to_string();
+    let prepared = "a".repeat(40);
+    let local = "b".repeat(40);
+    let pr = |base| Trigger::PullRequest { base, full: true };
+    for (base_sha, trigger, expected) in [
+        (Some(prepared.clone()), Trigger::Manual, prepared.as_str()),
+        (None, pr(Some(local.clone())), local.as_str()),
+        (None, pr(None), "none"),
+        (None, pr(Some("main".into())), "none"),
+    ] {
+        build.opts.trigger = trigger;
+        let ws = Workspace {
+            src: path.clone(),
+            build: path.clone(),
+            tmp: path.clone(),
+            job: None,
+            clone: None,
+            base_sha,
+            slot: false,
+        };
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            let mut bases = step
+                .env
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case("HGL_AI_BASE_SHA"))
+                .map(|(_, value)| value.as_str());
+            assert_eq!(bases.next(), Some(expected));
+            assert_eq!(bases.next(), None);
+            pass()
+        });
+        let done = super::drive(
+            &exec,
+            &ws,
+            &build.recipe,
+            &Meta::default(),
+            &build.opts,
+            &Cancel::default(),
+            &mut |_| {},
+        );
+        assert_eq!(statuses(&done.summary), [StepStatus::Pass]);
+    }
+}
+
 /// The paths the scripted comparison reports as changed.
 const CHANGED: &str = "crates/a/src/lib.rs crates/b/tests/it.rs";
 /// Every changed path, filter or none.

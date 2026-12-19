@@ -131,7 +131,7 @@ pub(crate) fn admission_plan<'a>(
     if (job.verdict.is_some() || job.base.is_none())
         && plan
             .iter()
-            .any(|s| s.env.contains_key("HGL_AI_REQUIRES_BASE"))
+            .any(|s| s.env.contains_key(crate::selection::REQUIRES_BASE))
     {
         return None;
     }

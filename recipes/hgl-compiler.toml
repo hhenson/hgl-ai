@@ -80,8 +80,8 @@ memcap_gb = 8
 time = "40m"
 parser = "cargo"
 
-# The builder merges the PR into the requested base. ORIG_HEAD records that
-# base even on a fast-forward or a projected train, independent of origin/main.
+# Only a cold checkout on a pre-upgrade builder may use ORIG_HEAD.
+# A warm slot's ORIG_HEAD can belong to a previous job.
 # Share the Core target that also runs hgl_build_tool.
 [[step]]
 name = "check-analyser-layers"
@@ -90,13 +90,19 @@ paths = ["crates/hgl_analyser/**"]
 env = { HGL_AI_REQUIRES_BASE = "1" }
 run.default = '''
 set -e
-base=$(git merge-base HEAD ORIG_HEAD)
+ref=${HGL_AI_BASE_SHA:-}
+if [ -z "$ref" ] && [ "${HGL_AI_BUILD_COLD:-}" = 1 ]; then ref=ORIG_HEAD; fi
+case "$ref" in ''|none) echo 'check-analyser-layers requires a build base' >&2; exit 1 ;; esac
+base=$(git merge-base HEAD "$ref")
 table="$HGL_AI_BUILD_DIR/base-layers.toml"
 git show "$base:crates/hgl_analyser/layers.toml" > "$table"
 cargo run --locked --quiet -p hgl_build_tool -- check-analyser-layers --base "$table"
 '''
 run.windows = '''
-$base = git merge-base HEAD ORIG_HEAD
+$ref = $env:HGL_AI_BASE_SHA
+if (!$ref -and $env:HGL_AI_BUILD_COLD -eq '1') { $ref = 'ORIG_HEAD' }
+if (!$ref -or $ref -eq 'none') { throw 'check-analyser-layers requires a build base' }
+$base = git merge-base HEAD $ref
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 # Redirect bytes directly, avoiding Windows PowerShell's UTF-16 output.
 cmd /d /c ('git show {0}:crates/hgl_analyser/layers.toml > "%HGL_AI_BUILD_DIR%/base-layers.toml"' -f $base)
