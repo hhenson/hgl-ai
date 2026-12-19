@@ -24,12 +24,13 @@ use sha2::{Digest, Sha256};
 pub mod ahead;
 pub mod at_ready;
 pub(crate) mod rerun;
+pub mod seat;
 
 use crate::{Error, Result, lock::LandLock, store_err};
 
 /// One local build verdict as the gate reads it, for this head on this `main` under the
 /// current recipe.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VerdictState {
     /// The value.
     Pass(String),
