@@ -181,6 +181,63 @@ pub async fn verify_ask(
     .map(Some)
 }
 
+/// The controller's Land ask guard (hgl-ai#2275): verify the citations and save the
+/// Land decision the ask relies on, through the landing hold. The bridge runs it on the
+/// stamped note before publication and bounds it; the log names where its time went.
+/// The future is erased here: proving `Send` for the whole chain at the bridge's
+/// trait object would exceed the caller's recursion limit.
+pub fn guard_ask<'a, F: Forge + Sync>(
+    forge: &'a F,
+    s: &'a Settings,
+    bus: &'a Bus,
+    parsed: &'a AskCitations,
+) -> futures::future::BoxFuture<'a, Result<()>> {
+    Box::pin(guard_ask_inner(forge, s, bus, parsed))
+}
+
+async fn guard_ask_inner(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    parsed: &AskCitations,
+) -> Result<()> {
+    let forge = forge::Guarded::new(forge, crate::guard::Guard::new(Some(bus), None));
+    // Labelled, so a guard the bridge's bound cancels still logs where its time went.
+    let phases = super::check::Phases::labelled(format!(
+        "Land ask {}#{} guard",
+        parsed.ask.repo, parsed.ask.pr
+    ));
+    let checked = async {
+        let verified = phases
+            .time("citations", Box::pin(verify_ask(&forge, s, bus, parsed)))
+            .await?;
+        if let Some(report) = &verified {
+            tracing::info!("{}", report.text());
+        }
+        phases
+            .time(
+                "review record",
+                Box::pin(super::check::record_ask_review(
+                    &forge,
+                    s,
+                    bus,
+                    &parsed.ask,
+                    verified.as_ref().map(|v| v.main.as_str()),
+                )),
+            )
+            .await
+    }
+    .await;
+    tracing::info!(
+        "Land ask {}#{} checked: {}",
+        parsed.ask.repo,
+        parsed.ask.pr,
+        phases.summary(),
+    );
+    phases.finish();
+    checked
+}
+
 fn resolve(id: &str, keys: &[String]) -> Result<String> {
     if check_build_id(id).is_ok() {
         return Ok(id.into());

@@ -2383,6 +2383,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         .on("reviewThreads", &json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string())
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
+        .on("pulls?state=open", &json!([{"number": 7, "head": {"sha": head}}]).to_string())
         .on("pulls/7", &tiered_pr(&s, head, &main, &["tier-2"]).to_string())
         .on("git/ref/heads/main", &json!({"object": {"sha": main}}).to_string())
         .on(&format!("compare/{main}...{head}?per_page=1"), r#"{"files":[{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0}]}"#)

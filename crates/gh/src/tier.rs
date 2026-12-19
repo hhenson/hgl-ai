@@ -686,11 +686,33 @@ pub(crate) async fn for_landing_with_forge<F: Forge>(
     bus: Option<&hgl_ai_bus::Bus>,
     closes: Option<u64>,
 ) -> Result<LandingTier> {
-    let trees = match bus {
-        Some(bus) => bus.trees().await?,
-        None => Vec::new(),
+    for_landing_with_trees(forge, s, repo, pr, main, (bus, None), closes).await
+}
+
+/// [`for_landing_with_forge`] with the tree registry a Land check already read whole
+/// (hgl-ai#2275). Without one, the registry is read here.
+pub(crate) async fn for_landing_with_trees<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    repo: &str,
+    pr: &crate::gate::Pr,
+    main: &str,
+    (bus, registry): (
+        Option<&hgl_ai_bus::Bus>,
+        Option<&[hgl_ai_proto::TreeRecord]>,
+    ),
+    closes: Option<u64>,
+) -> Result<LandingTier> {
+    let read;
+    let trees = match (registry, bus) {
+        (Some(trees), _) => trees,
+        (None, Some(bus)) => {
+            read = bus.trees().await?;
+            &read
+        }
+        (None, None) => &[],
     };
-    let task = closes.or_else(|| state::registered_pr_task(&trees, repo, &pr.branch, pr.number));
+    let task = closes.or_else(|| state::registered_pr_task(trees, repo, &pr.branch, pr.number));
     let Some((assessment, current)) =
         assess_with_forge(forge, s, repo, pr.number, &pr.head, Some(main), task)
             .await

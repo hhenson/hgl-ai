@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures::StreamExt as _;
 use hgl_ai_bus::{Bus, StreamNote};
 use hgl_ai_proto::dispatch_hold::{self, Holds};
 use hgl_ai_proto::{
@@ -47,6 +48,9 @@ const BLOCK_LABELS: [&str; 2] = ["hold", "freeze"];
 const OPEN_LIST_PAGE: usize = 30;
 
 const PAGE: usize = 1000;
+
+/// Peers of a Land check read at once (hgl-ai#2275).
+const PEER_READS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -1851,6 +1855,9 @@ struct Gather<'a, F> {
     trees: LandingTrees,
     stack_ranges: stack::CommitRanges,
     evidence: &'a BTreeMap<(String, u64), Evidence>,
+    phases: Phases,
+    /// The tree registry, read whole once for every candidate (hgl-ai#2275).
+    registry: tokio::sync::OnceCell<Option<Vec<hgl_ai_proto::TreeRecord>>>,
 }
 
 impl<F: Forge> Gather<'_, F> {
@@ -1873,6 +1880,7 @@ impl<F: Forge> Gather<'_, F> {
         let (changes, merges, bases_on_main) = match (&self.git, &self.main, &head) {
             (Ok(dir), Ok(main), Some(head)) => {
                 let dir = *dir;
+                let start = tokio::time::Instant::now();
                 let changes = signoff::changes_in(dir, main, head)
                     .await
                     .map_err(|e| reason(&e));
@@ -1888,7 +1896,9 @@ impl<F: Forge> Gather<'_, F> {
                     Ok(Prediction::Contained) => Ok(Merge::Clean),
                     Err(e) => Err(reason(&e)),
                 };
-                (changes, merges, bases_on_main(dir, main, &evidence).await)
+                let bases = bases_on_main(dir, main, &evidence).await;
+                self.phases.add("local git", start.elapsed());
+                (changes, merges, bases)
             }
             (Err(e), _, _) | (_, Err(e), _) => (Err(e.clone()), Err(e.clone()), BTreeSet::new()),
             (_, _, None) => (
@@ -1913,7 +1923,15 @@ impl<F: Forge> Gather<'_, F> {
             _ if exempt && !needs_cutoff => Ok(Vec::new()),
             Err(e) => Err(e.clone()),
             Ok(p) => {
-                match crate::authors::authors_or_branch_tasks(self.bus, repo, pr, &p.branch).await {
+                let registry = self.registry().await;
+                match self
+                    .phases
+                    .time(
+                        "authors",
+                        crate::authors::authors_with_trees(self.bus, repo, pr, &p.branch, registry),
+                    )
+                    .await
+                {
                     Ok(bound) => {
                         evidence
                             .reviews
@@ -1921,13 +1939,16 @@ impl<F: Forge> Gather<'_, F> {
                         if policy::gpt(&bound.families)
                             && let (Ok(main), Some(head)) = (&self.main, head.as_deref())
                         {
-                            verified = Box::pin(policy::VerifiedReviews::read(
-                                self.bus,
-                                self.s,
-                                repo,
-                                pr,
-                                (head, main),
-                                evidence.clean_at_head(head),
+                            verified = Box::pin(self.phases.time(
+                                "verified reviews",
+                                policy::VerifiedReviews::read(
+                                    self.bus,
+                                    self.s,
+                                    repo,
+                                    pr,
+                                    (head, main),
+                                    evidence.clean_at_head(head),
+                                ),
                             ))
                             .await?;
                         }
@@ -1947,14 +1968,17 @@ impl<F: Forge> Gather<'_, F> {
                         && evidence.reviews.iter().any(|r| r.clean && r.head != head))
                         || evidence.signoffs.iter().any(|s| s.typed && s.head != head)) =>
             {
-                Box::pin(carry::landing_merge(
-                    self.forge,
-                    dir,
-                    repo,
-                    head,
-                    main,
-                    &self.rules.global_paths,
-                    self.rules.owner_bar && evidence.signoffs.iter().any(|s| s.typed),
+                Box::pin(self.phases.time(
+                    "carry",
+                    carry::landing_merge(
+                        self.forge,
+                        dir,
+                        repo,
+                        head,
+                        main,
+                        &self.rules.global_paths,
+                        self.rules.owner_bar && evidence.signoffs.iter().any(|s| s.typed),
+                    ),
                 ))
                 .await
             }
@@ -2011,9 +2035,12 @@ impl<F: Forge> Gather<'_, F> {
                 if scope.include_gate()
                     && policy::needs_comparison(&self.rules, rest.checks.as_deref().ok()) =>
             {
-                Box::pin(crate::gate::comparison(self.forge, repo, main, head))
-                    .await
-                    .map_err(|e| reason(&e))
+                Box::pin(self.phases.time(
+                    "comparison",
+                    crate::gate::comparison(self.forge, repo, main, head),
+                ))
+                .await
+                .map_err(|e| reason(&e))
             }
             // Ahead compares scratch commits. The shared path rule counts
             // both changed names even if Git paired them as a rename.
@@ -2029,15 +2056,21 @@ impl<F: Forge> Gather<'_, F> {
         let verdicts = if scope.include_gate()
             || (candidate.is_some() && (try_patch || !declared.is_empty()))
         {
-            self.verdicts(pr, head.as_deref(), &comparison).await
+            Box::pin(
+                self.phases
+                    .time("verdicts", self.verdicts(pr, head.as_deref(), &comparison)),
+            )
+            .await
         } else {
             Err("gate not requested".into())
         };
         let (review_chain, same_patch) = if let Some((dir, head, main)) = candidate {
             let candidates = reviews.verdicts();
-            let chain =
-                Box::pin(self.review_chain(dir, head, main, &candidates, &declared, &verdicts))
-                    .await;
+            let chain = Box::pin(self.phases.time(
+                "review chain",
+                self.review_chain(dir, head, main, &candidates, &declared, &verdicts),
+            ))
+            .await;
             let fallback = matches!(
                 &chain,
                 Ok(None)
@@ -2075,14 +2108,22 @@ impl<F: Forge> Gather<'_, F> {
                     .map(|c| &c.ancestors)
             });
         let threads = self
-            .threads(
-                pr,
-                head.as_deref(),
-                parent,
-                ancestors.map(Vec::as_slice).unwrap_or_default(),
+            .phases
+            .time(
+                "threads",
+                self.threads(
+                    pr,
+                    head.as_deref(),
+                    parent,
+                    ancestors.map(Vec::as_slice).unwrap_or_default(),
+                ),
             )
             .await;
-        let owner_question = Box::pin(self.owner_question(&pull)).await;
+        let owner_question = Box::pin(
+            self.phases
+                .time("owner question", self.owner_question(&pull)),
+        )
+        .await;
         Ok(Facts {
             repo: repo.to_owned(),
             pr,
@@ -2205,40 +2246,48 @@ impl<F: Forge> Gather<'_, F> {
         let checks = match &at {
             Err(e) => Err(e.clone()),
             Ok((_, head)) => self
-                .forge
-                .commit_checks(self.repo, head)
+                .phases
+                .time("checks", self.forge.commit_checks(self.repo, head))
                 .await
                 .map_err(|e| reason(&e)),
         };
         let predecessor = match &at {
             Err(e) => Err(e.clone()),
-            Ok((main, head)) => stack::predecessor_with_ranges(
-                self.forge,
-                self.repo,
-                pr,
-                head,
-                main,
-                stack::PredecessorContext {
-                    position: None,
-                    order: self.preference,
-                },
-                Some(&self.stack_ranges),
-            )
-            .await
-            .map_err(|e| reason(&e)),
+            Ok((main, head)) => self
+                .phases
+                .time(
+                    "predecessor",
+                    stack::predecessor_with_ranges(
+                        self.forge,
+                        self.repo,
+                        pr,
+                        head,
+                        main,
+                        stack::PredecessorContext {
+                            position: None,
+                            order: self.preference,
+                        },
+                        Some(&self.stack_ranges),
+                    ),
+                )
+                .await
+                .map_err(|e| reason(&e)),
         };
         let tier = match (pull, &at) {
             (Ok(p), _) if !policy::tiered(self.repo, &p.branch) => None,
             (Err(e), _) | (_, Err(e)) => Some(Err(e.clone())),
             (Ok(p), Ok((main, _))) => Some(
-                Box::pin(tier::for_landing_with_forge(
-                    self.forge,
-                    self.s,
-                    self.repo,
-                    &gate_pr(p),
-                    main,
-                    Some(self.bus),
-                    None,
+                Box::pin(self.phases.time(
+                    "tier",
+                    tier::for_landing_with_trees(
+                        self.forge,
+                        self.s,
+                        self.repo,
+                        &gate_pr(p),
+                        main,
+                        (Some(self.bus), self.registry().await),
+                        None,
+                    ),
                 ))
                 .await
                 .map_err(|e| reason(&e)),
@@ -2300,9 +2349,19 @@ impl<F: Forge> Gather<'_, F> {
         Ok(Verdicts::States(states))
     }
 
+    async fn registry(&self) -> Option<&[hgl_ai_proto::TreeRecord]> {
+        self.registry
+            .get_or_init(|| {
+                self.phases
+                    .time("registry", crate::authors::whole_registry(self.bus))
+            })
+            .await
+            .as_deref()
+    }
+
     async fn pull(&self, pr: u64) -> Read<LandPull> {
-        self.forge
-            .land_pull(self.repo, pr)
+        self.phases
+            .time("pull", self.forge.land_pull(self.repo, pr))
             .await
             .map_err(|e| reason(&e))
     }
@@ -2383,6 +2442,8 @@ pub(crate) async fn current_facts(
         evidence: &BTreeMap::new(),
         trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
         stack_ranges: stack::CommitRanges::default(),
+        phases: Phases::default(),
+        registry: Default::default(),
     };
     let current = gather.pull(pull.number).await;
     let mut facts = Box::pin(gather.facts(
@@ -2445,6 +2506,8 @@ pub(crate) async fn round_facts(
         evidence,
         trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
         stack_ranges: stack::CommitRanges::default(),
+        phases: Phases::default(),
+        registry: Default::default(),
     };
     let mut facts = Vec::new();
     for p in pulls
@@ -2694,6 +2757,8 @@ async fn shared_facts(
 
 mod candidates;
 pub(crate) use candidates::{Candidate, Candidates};
+mod phases;
+pub(crate) use phases::Phases;
 
 /// The operator logs the merge without receipts. Save the Land decision
 /// when publishing its ask, never when merely displaying a read-only check.
@@ -2720,14 +2785,44 @@ pub(crate) async fn record_ask_review_at(
     verified_main: Option<&str>,
     record: Option<hgl_ai_bus::StateEntry>,
 ) -> Result<()> {
-    let LandAsk { repo, pr, head, .. } = ask;
+    let LandAsk { repo, pr, .. } = ask;
     let revision = record.as_ref().map_or(0, |r| r.revision);
     let saved = match &record {
         Some(entry) => serde_json::from_str::<Option<policy::SolApproval>>(&entry.value)
             .map_err(|_| crate::invalid("invalid Sol approval"))?,
         None => None,
     };
-    let mut asks = queue::history(bus, s).await?;
+    let phases = Phases::labelled(format!("land ask {repo}#{pr} review record"));
+    let result = Box::pin(record_ask_decision(
+        forge,
+        s,
+        bus,
+        ask,
+        verified_main,
+        (revision, saved),
+        &phases,
+    ))
+    .await;
+    tracing::info!(
+        target: "hgl_ai_gh::land",
+        "land ask {repo}#{pr} review record: {}",
+        phases.summary()
+    );
+    phases.finish();
+    result
+}
+
+async fn record_ask_decision(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    ask: &LandAsk,
+    verified_main: Option<&str>,
+    (revision, saved): (u64, Option<policy::SolApproval>),
+    phases: &Phases,
+) -> Result<()> {
+    let LandAsk { repo, pr, head, .. } = ask;
+    let mut asks = phases.time("queue", queue::history(bus, s)).await?;
     // The queue coalesces by head. The review decision also depends on
     // the base verified by the build citations (or live main without builds).
     let same_head = |a: &LandAsk| a.repo == *repo && a.pr == *pr && a.head == *head;
@@ -2757,7 +2852,8 @@ pub(crate) async fn record_ask_review_at(
     let mut approval = None;
     if saved.is_some()
         || s.gate_rules(repo).receipt
-            && crate::gate::receipts(bus, s, repo, *pr)
+            && phases
+                .time("receipts", crate::gate::receipts(bus, s, repo, *pr))
                 .await?
                 .iter()
                 .any(|r| {
@@ -2767,16 +2863,18 @@ pub(crate) async fn record_ask_review_at(
                             == Some(policy::Model::Sol)
                 })
     {
-        let (report, _) = Box::pin(check_with_asks(
-            forge,
-            s,
-            bus,
-            repo,
-            *pr,
-            Some(head),
-            (asks, None),
+        let (report, unread) = Box::pin(phases.time(
+            "land check",
+            check_with_asks(forge, s, bus, repo, *pr, Some(head), (asks, None)),
         ))
         .await?;
+        // As the service defers on an unread input, the decision is not saved
+        // on incomplete evidence, such as a peer whose pull could not be read.
+        if let Some(source) = unread {
+            return Err(crate::invalid(format!(
+                "Land verification incomplete: a {source} read failed"
+            )));
+        }
         if let Some(base) = base
             && report.main.as_ref() != Some(&base)
         {
@@ -2849,12 +2947,13 @@ async fn check_with_asks(
     asked: Option<&str>,
     inputs: (Vec<LandAsk>, Option<LandPull>),
 ) -> Result<(Report, Option<&'static str>)> {
-    // A target and its peers must never be judged under different orders.
-    // Retry a concurrent edit once, then fail closed under continued churn.
+    // A target and its peers must never be judged under different orders or
+    // against heads other than the ones listed (hgl-ai#2275). Retry a concurrent
+    // edit or a moved head once, then fail closed under continued churn.
     let train = s.train_allowed(repo);
     let mut preference = Preference::for_gate(bus, repo, train).await?;
     for _ in 0..2 {
-        let report = Box::pin(scan(
+        let (report, moved) = Box::pin(scan(
             forge,
             s,
             bus,
@@ -2866,13 +2965,13 @@ async fn check_with_asks(
         ))
         .await?;
         let current = Preference::for_gate(bus, repo, train).await?;
-        if current == preference {
+        if current == preference && !moved {
             return Ok(report);
         }
         preference = current;
     }
     Err(Error::Locked(format!(
-        "{repo}: landing order changed during land check"
+        "{repo}: landing order or an open head changed during land check"
     )))
 }
 
@@ -2886,25 +2985,34 @@ async fn scan(
     asked: Option<&str>,
     (asks, target): (Vec<LandAsk>, Option<LandPull>),
     preference: &Preference,
-) -> Result<(Report, Option<&'static str>)> {
+) -> Result<((Report, Option<&'static str>), bool)> {
     let asked = asked.map(str::to_ascii_lowercase);
     let rules = s.gate_rules(repo);
     let owner = target.as_ref().and_then(|_| asks.first()?.owner.clone());
+    let phases = Phases::labelled(format!("land check {repo}#{pr}"));
+    let started = tokio::time::Instant::now();
     let hosts = bus.hosts().await?;
     let shared = shared_facts(bus, s, repo, &rules, &hosts, asks).await?;
+    phases.add("hub", started.elapsed());
     // Reuse the service's acknowledgement read. A second pull read here
     // could misclassify a late merge as a refusal and lose recovery.
     let target = match target {
         Some(pull) => pull,
-        None => forge.land_pull(repo, pr).await?,
+        None => phases.time("pull", forge.land_pull(repo, pr)).await?,
     };
-    let open = forge.open_pr_heads(repo).await.map_err(|e| reason(&e));
-    let evidence = read_scoped_evidence(
-        bus,
-        s,
-        &Seats::from_hosts(&hosts),
-        owner.as_ref().map(|a| &a.work.target),
-    )
+    let open = phases
+        .time("open list", forge.open_pr_heads(repo))
+        .await
+        .map_err(|e| reason(&e));
+    let evidence = Box::pin(phases.time(
+        "evidence",
+        read_scoped_evidence(
+            bus,
+            s,
+            &Seats::from_hosts(&hosts),
+            owner.as_ref().map(|a| &a.work.target),
+        ),
+    ))
     .await?;
 
     let url = s.clone_url_for(repo);
@@ -2925,7 +3033,9 @@ async fn scan(
                 None,
             )
             .await?;
-            let main = remote_main(probe.path(), &url, auth.git_read()).await;
+            let main = phases
+                .time("main", remote_main(probe.path(), &url, auth.git_read()))
+                .await;
             let git = match &main {
                 Err(e) => Err(e.clone()),
                 Ok(main) => {
@@ -2934,7 +3044,11 @@ async fn scan(
                     shas.extend(asked.as_deref());
                     shas.sort_unstable();
                     shas.dedup();
-                    history::fetch_commits_as(&url, &shas, auth.git_read())
+                    phases
+                        .time(
+                            "fetch",
+                            history::fetch_commits_as(&url, &shas, auth.git_read()),
+                        )
                         .await
                         .map_err(|e| reason(&e))
                 }
@@ -2971,6 +3085,12 @@ async fn scan(
     } else {
         None
     };
+    // Every candidate ranks against the listed heads, so each pull read must
+    // show its listed head, still open, and an open target must be listed. A
+    // difference means a PR moved, opened or closed during the check.
+    let moved = std::sync::atomic::AtomicBool::new(open.as_ref().is_ok_and(|open| {
+        open.len() < OPEN_LIST_PAGE && !listed_as(&target, open.iter().find(|o| o.number == pr))
+    }));
     let gather = Gather {
         preference,
         forge,
@@ -2980,28 +3100,75 @@ async fn scan(
         main,
         git: git.as_ref().map(|d| d.path()).map_err(Clone::clone),
         trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
-        stack_ranges: stack::CommitRanges::default(),
+        // Every candidate ranks against the list its peers were chosen from, with
+        // ranges read from the checkout that fetched those heads (hgl-ai#2275).
+        stack_ranges: stack::CommitRanges::for_check(
+            Some(format!("land check {repo}#{pr} range reads")),
+            open.as_deref().ok(),
+            git.as_ref().ok().map(|d| d.path()),
+        ),
+        phases: Phases::labelled(format!("land check {repo}#{pr} per call")),
+        registry: Default::default(),
         evidence: &evidence,
         rules,
     };
-    let facts = Box::pin(gather.facts(pr, asked, Ok(target), FactsScope::Land)).await?;
-    let others = match open {
-        Err(e) => Err(e),
-        Ok(open) if open.len() >= OPEN_LIST_PAGE => Err(format!(
-            "{} open pull requests listed; the list may be cut short",
-            open.len()
-        )),
-        Ok(open) => {
-            let mut others = Vec::new();
-            for other in open.iter().filter(|o| o.number != pr) {
-                let pull = gather.pull(other.number).await;
-                others.push(
-                    Box::pin(gather.facts(other.number, None, pull, FactsScope::Land)).await?,
-                );
+    let target = phases.time(
+        "target facts",
+        gather.facts(pr, asked, Ok(target), FactsScope::Land),
+    );
+    let others = phases.time("peer facts", async {
+        match open {
+            Err(e) => Ok(Err(e)),
+            Ok(open) if open.len() >= OPEN_LIST_PAGE => Ok(Err(format!(
+                "{} open pull requests listed; the list may be cut short",
+                open.len()
+            ))),
+            Ok(open) => {
+                // Each peer waits on its own forge, Git and hub reads. Read several
+                // at once so the whole check stays within the bridge exchange.
+                let (gather, moved) = (&gather, &moved);
+                let peers: Vec<_> = open
+                    .iter()
+                    .filter(|o| o.number != pr)
+                    .map(|o| (o.number, o.clone()))
+                    .map(|(number, listed)| async move {
+                        // A failed read leaves the peer unread, which a decision refuses.
+                        let pull = gather.pull(number).await;
+                        if pull.as_ref().is_ok_and(|p| !listed_as(p, Some(&listed))) {
+                            moved.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Box::pin(gather.facts(number, None, pull, FactsScope::Land)).await
+                    })
+                    .collect();
+                futures::stream::iter(peers)
+                    .buffered(PEER_READS)
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .collect::<Result<Vec<_>>>()
+                    .map(Ok)
             }
-            Ok(others)
         }
-    };
+    });
+    let (facts, others) = futures::join!(Box::pin(target), Box::pin(others));
+    let (facts, others) = (facts?, others?);
+    let moved = moved.into_inner();
+    let (ranges, list_reads) = gather.stack_ranges.reads();
+    tracing::info!(
+        target: "hgl_ai_gh::land",
+        "land check {repo}#{pr}: {:.2}s with {} peers{}; {}; per call: {}; range reads {} local, {} forge in {:.2}s; further open-list reads {list_reads}",
+        started.elapsed().as_secs_f64(),
+        others.as_ref().map_or(0, Vec::len),
+        if moved { ", a head moved" } else { "" },
+        phases.summary(),
+        gather.phases.summary(),
+        ranges.local,
+        ranges.forge,
+        ranges.spent.as_secs_f64(),
+    );
+    phases.finish();
+    gather.phases.finish();
+    gather.stack_ranges.finish();
     let unread = std::iter::once(&facts)
         .chain(others.iter().flatten())
         .find_map(|f| {
@@ -3039,9 +3206,22 @@ async fn scan(
         .or_else(|| others.is_err().then_some("forge pull list"))
         .or_else(|| shared.holds.is_err().then_some("hub"));
     Ok((
-        report_with_owner(&facts, &others, &shared, validation),
-        unread,
+        (
+            report_with_owner(&facts, &others, &shared, validation),
+            unread,
+        ),
+        moved,
     ))
+}
+
+/// Whether a pull read agrees with the open list: open at its listed head, or
+/// closed and absent from the list.
+fn listed_as(pull: &LandPull, listed: Option<&crate::forge::OpenPrHead>) -> bool {
+    let open = pull.state == "open" && !pull.merged;
+    match listed {
+        Some(listed) => open && listed.head == pull.head,
+        None => !open,
+    }
 }
 
 #[cfg(test)]
