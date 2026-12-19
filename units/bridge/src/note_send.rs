@@ -24,11 +24,11 @@ pub(super) struct Handler {
 
 // A control seat cannot send a worker's report, distillation, Ready or
 // receipt. In particular no role can send an override or a coordinator note.
-fn version(role: &str, kind: &str) -> Option<u32> {
+pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
     match kind {
         "evt.roles.signoff" if role == "architect" => Some(2),
         "evt.roles.escaped" if role == "triage" => Some(1),
-        "evt.roles.done" | "evt.roles.run" => Some(2),
+        "evt.roles.done" | "evt.roles.run" | "req.builder.run" => Some(2),
         "req.rules.set"
         | "req.bridge.run"
         | "req.builder.again"
@@ -38,10 +38,8 @@ fn version(role: &str, kind: &str) -> Option<u32> {
         {
             Some(1)
         }
-        "req.builder.run" | "req.tester.run" | "req.builder.log" | "req.tester.log"
-        | "req.forge.write" | "evt.roles.blocked" | "evt.roles.asked" | "evt.roles.question" => {
-            Some(1)
-        }
+        "req.tester.run" | "req.builder.log" | "req.tester.log" | "req.forge.write"
+        | "evt.roles.blocked" | "evt.roles.asked" | "evt.roles.question" => Some(1),
         _ => None,
     }
 }

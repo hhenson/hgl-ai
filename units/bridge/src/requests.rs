@@ -115,14 +115,14 @@ fn draft_for(bus: &Bus, seat: &str, ask: &Value) -> Result<Draft> {
         about.ask.as_deref() == Some(id) && body["notify"] == seat && body["id"] == ask["ref"],
         "wrong pending request"
     );
-    bus.check(&format!("{kind}.v1"), body)?;
+    let role = request["role"].as_str().context("missing request role")?;
+    let version = note_send::version(role, kind).context("invalid request role")?;
+    bus.check(&format!("{kind}.v{version}"), body)?;
     Ok(Draft::new(kind, body.clone())
+        .v(version)
         .id(id)
         .about(about)
-        .from_seat(
-            seat,
-            request["role"].as_str().context("missing request role")?,
-        ))
+        .from_seat(seat, role))
 }
 
 fn mailbox(sender: &str) -> Result<String> {

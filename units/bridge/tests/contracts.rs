@@ -1375,6 +1375,7 @@ async fn replay_after_cut(sent: bool, moved: bool) {
     }
     let retried = requests.next().await.unwrap().unwrap();
     let m = retried.message.as_ref().unwrap();
+    assert_eq!(m.env.v, 2);
     assert_eq!(m.env.id, ask["id"]);
     assert_eq!(m.body, ask["request"]["body"]);
     assert_eq!(m.env.sender, h.p.identity("bridge"));
