@@ -171,6 +171,18 @@ impl H {
             .until(|h| h.events(place).contains(&Ev::Ack))
             .await;
     }
+    async fn check_loop(&mut self, running: &mut Running) {
+        let id = self
+            .p
+            .ask(
+                "bridge",
+                "run",
+                json!({"turn":"gone","decision":{"action":"end"},"reason":"cancel"}),
+            )
+            .unwrap();
+        running.wait(|s| s.answered.contains(&id)).await;
+        assert_eq!(self.p.reply(&id).unwrap().body["state"], "done");
+    }
     async fn state(&self, state: &str, queued: Option<u64>) {
         self.p
             .hub
@@ -264,6 +276,53 @@ fn restart() -> Value {
     h.as_object_mut().unwrap().remove("seats");
     h["restart"] = json!(true);
     h
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unfinished_drain_protects_the_boot_that_stops() {
+    let mut h = H::new(json!([restart()])).await;
+    h.p.connect(&h.p.identity("bridge")).doc_create(
+        &format!("doc.bridge.drains.{PLAYED_HOST}"),
+        json!({"7":{"id":"drain-seven","body":{"hold":7,"host":PLAYED_HOST,"boot":"20261217T010000Z"}}})
+    ).await.unwrap();
+    let mut running = h.start().await;
+    h.check_loop(&mut running).await;
+    let drains = h.events("evt.bridge.drain");
+    assert_eq!(drains.len(), 1);
+    assert_eq!(drains[0].body["outcome"], "stopped");
+    assert_eq!(
+        drains[0].body["boot"],
+        kit::clock::utc_stamp(h.p.clock.now())
+    );
+    assert_eq!(
+        h.events("evt.bridge.seat").last().unwrap().body["state"],
+        "stopped"
+    );
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_decided_drain_replays_under_invalid_rules_and_the_first_beat_is_stopped() {
+    let mut h = H::new(json!([])).await;
+    h.change(rules(json!("broken"))).await;
+    h.p.connect(&h.p.identity("bridge"))
+        .doc_create(
+            &format!("doc.bridge.drains.{PLAYED_HOST}"),
+            json!({"7":{"id":"drain-seven","body":{"hold":7,"host":PLAYED_HOST,
+            "boot":kit::clock::utc_stamp(h.p.clock.now()),"outcome":"stopped"}}}),
+        )
+        .await
+        .unwrap();
+    let mut running = h.start().await;
+    h.check_loop(&mut running).await;
+    assert_eq!(h.events("evt.bridge.drain").len(), 1);
+    h.change(rules(json!([restart()]))).await;
+    h.check_loop(&mut running).await;
+    assert_eq!(h.events("evt.bridge.seat")[0].body["state"], "stopped");
+    assert_eq!(h.events("evt.bridge.drain").len(), 1);
+    running.stop().await.unwrap();
+    h.check();
 }
 
 #[tokio::test(start_paused = true)]
@@ -611,6 +670,34 @@ async fn an_unreadable_hold_holds_and_a_fleet_hold_covers_the_seat() {
     assert!(h.roles.runs().is_empty());
     h.change(rules(json!([]))).await;
     h.ack(&place).await;
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_takeover_retries_without_stopping_other_seats() {
+    let mut h = H::new(json!([])).await;
+    let mut config = rules(json!([]));
+    let mut other = config["seat"][0].clone();
+    other["name"] = json!("other");
+    config["seat"].as_array_mut().unwrap().push(other);
+    h.change(config).await;
+    let gate = h.p.hub.gate(&format!("get:{SEAT}"));
+    let mut running = h.start().await;
+    gate.reached().await;
+    h.p.connect("bridge.previous")
+        .doc_create(SEAT, json!({"seat":{"kind":"control","name":"desk"}}))
+        .await
+        .unwrap();
+    gate.open();
+    h.check_loop(&mut running).await;
+    let beats = h.events("evt.bridge.seat");
+    assert!(!beats.is_empty());
+    assert!(beats.iter().all(|e| e.body["seat"]["name"] == "other"));
+    let place = h.send("retry").await;
+    h.p.clock.advance(chrono::Duration::seconds(30));
+    h.ack(&place).await;
+    assert_eq!(h.record().await["serving"], PLAYED_HOST);
     running.stop().await.unwrap();
     h.check();
 }

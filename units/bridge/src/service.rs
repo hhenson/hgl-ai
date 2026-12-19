@@ -72,12 +72,20 @@ pub(super) async fn start(
     let (requests, rx) = mpsc::channel(16);
     let rules = hub.doc_watch(RULES).await?;
     let drain = Drain::load(&bus, &host).await?;
+    let boot_stamp = utc_stamp(boot);
+    let state = RunState {
+        stopped: drain
+            .rows
+            .values()
+            .any(|row| row["body"]["outcome"] == "stopped" && row["body"]["boot"] == boot_stamp),
+        ..Default::default()
+    };
     let bridge = Bridge {
         opts,
         bus: bus.clone(),
-        boot: utc_stamp(boot),
+        boot: boot_stamp,
         seats: BTreeMap::new(),
-        state: RunState::default(),
+        state,
         turns: Turns::new(),
         drain,
     };
@@ -99,8 +107,8 @@ pub(super) async fn start(
         .await
 }
 
-// Private outbox, keyed by host. A hold id is never reused. The boot is
-// captured when the hold is first seen, including if a clear wins the race.
+// Private outbox, keyed by host. A hold id is never reused. A stopped
+// decision protects the boot on which the drain actually finished.
 pub(super) struct Drain {
     name: String,
     revision: Option<Revision>,
@@ -141,7 +149,7 @@ impl Bridge {
             });
         }
         for (id, row) in &mut self.drain.rows {
-            if row["body"].get("outcome").is_none() {
+            if row["body"].get("outcome").is_none() && !self.state.invalid {
                 if !self
                     .state
                     .holds
@@ -150,7 +158,9 @@ impl Bridge {
                 {
                     row["body"]["outcome"] = json!("not-stopped");
                 } else if current && self.turns.is_empty() && self.state.unavailable.is_empty() {
+                    row["body"]["boot"] = json!(self.boot);
                     row["body"]["outcome"] = json!("stopped");
+                    self.state.stopped = true;
                     row["body"]["seats"] = json!(
                         self.seats
                             .values()
@@ -161,9 +171,6 @@ impl Bridge {
                     continue;
                 }
                 changed = true;
-            }
-            if row["body"]["outcome"] == "stopped" && row["body"]["boot"] == self.boot {
-                self.state.stopped = true;
             }
         }
         if changed {
@@ -217,9 +224,8 @@ impl Bridge {
                 s.beat(&self.bus, &self.state).await?;
             }
         }
-        if !self.state.invalid {
-            self.drain(current).await?;
-        }
+        // Invalid rules block new decisions, never replay of a durable one.
+        self.drain(current).await?;
         for seat in self.seats.values_mut() {
             if current && !self.state.stopped {
                 seat.start_next(&self.bus, &self.state, &self.opts, &mut self.turns)

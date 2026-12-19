@@ -96,7 +96,15 @@ impl SeatRt {
             revision: old.map(|d| d.revision),
             value: Value::Null,
         };
-        record.save(bus, value).await?;
+        if let Err(error) = record.save(bus, value).await {
+            if matches!(
+                error.downcast_ref::<kit::HubError>(),
+                Some(kit::HubError::Conflict { .. })
+            ) {
+                return Ok(None);
+            }
+            return Err(error);
+        }
         let activity = Activity::load(
             opts.data_dir
                 .join("activity")
