@@ -126,6 +126,8 @@ pub trait Unit: Send + Sync + 'static {
     }
 
     /// One message that the service consumes. It may come twice: key the work by its id.
+    /// Given by an `unskip`, an effect that the hub applies late may land after another
+    /// attempt took it over; the same keying covers it.
     async fn handle(&self, _ctx: &Ctx, msg: &Message) -> Handled {
         Handled::Refused(format!("{} is not read here", msg.env.kind))
     }
@@ -1121,8 +1123,11 @@ impl<U: Unit> Runner<U> {
     /// hub's clock, in whole seconds, that the attempt renews while the unit has the
     /// message. The attempt whose lease is taken over, or ends unrenewed, stops the unit's
     /// work and writes nothing more; another attempt takes the aside over a retry after
-    /// the lease ends, so that the two never run together. A unit stopped mid-work is given it again by the attempt that takes over: it
-    /// keeps a message idempotent by its id. How it ended is written to the aside before
+    /// the lease ends, so that no two handlers run together. The kit's own outcome is
+    /// written by compare-and-set on the aside, under the attempt that holds it. The
+    /// unit's effects are fenced at the call only (see [`Fence`]). A unit stopped mid-work
+    /// is given it again by the attempt that takes over: it keeps a message idempotent by
+    /// its id. How it ended is written to the aside before
     /// its record: given; or refused, which the record lets go. Asked again, it answers by
     /// what the aside says of it; one whose record is written answers that.
     async fn unskip(&mut self, ov: &Override, request: &str) -> Result<Option<WayOutcome>> {
@@ -1200,8 +1205,8 @@ impl<U: Unit> Runner<U> {
         if clock.now() >= taken.until {
             return Ok(None);
         }
-        // The unit's effects go through a hub that refuses them once the lease is over,
-        // also those of work that outlives the handler.
+        // The unit's effects go through a hub that refuses those that start once the lease
+        // is over, also from work that outlives the handler.
         let fence = Arc::new(Fence {
             hub: self.ctx.hub.clone(),
             until: std::sync::Mutex::new(Some(taken.until)),
@@ -1289,6 +1294,14 @@ impl<U: Unit> Runner<U> {
 /// The hub that a unit given a message by `unskip` has: its effects (publish, note,
 /// request, answer, write) are refused once the attempt's lease is over or the attempt
 /// has ended; its reads go through.
+///
+/// The fence is checked when a call starts, not where the hub applies it: the hub's
+/// compare-and-set covers one document, so a unit's write cannot be tied to the
+/// aside's attempt. A call that starts inside the lease lands before another attempt
+/// may take the aside over, unless the hub takes longer than a retry to apply it.
+/// One slower than that, as one held at a stalled hub, may land after the takeover;
+/// a unit keeps such work idempotent by the message's id, as it does for a handler
+/// that was stopped.
 struct Fence {
     hub: Arc<dyn Hub>,
     until: std::sync::Mutex<Option<crate::Time>>,
