@@ -23,10 +23,8 @@
 //! Notes are not used: a note to a seat starts a turn, and one to the controller starts
 //! an agent's.
 
-use std::time::Duration;
-
 use hgl_ai_bus::{Bus, BusError};
-use hgl_ai_proto::build::{check_build_id, check_repo, new_build_id};
+use hgl_ai_proto::build::{check_build_id, check_repo, may_receive_receipts, new_build_id};
 use hgl_ai_proto::{GATE_ANSWER_PREFIX, GATE_ASK_PREFIX, Seat};
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +41,7 @@ const REASON_MAX: usize = 400;
 pub const KEEP: i64 = 3600;
 /// The seat gives up on the coordinator after this long with no answer (the builds a
 /// later ask finds go on). A watchdog, not an expected wait.
-pub const WATCHDOG: Duration = Duration::from_secs(5 * 60);
+pub const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// A seat's request: the verdicts of one pull request's gate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,9 +120,17 @@ fn parsed(key: &str) -> Option<(Seat, String)> {
     Some((Seat::new(seat).ok()?, id.to_owned()))
 }
 
-/// Ask the coordinator for the gate of `repo#pr` and read its answer. `watchdog` bounds
-/// the wait for it. The ask and its answer are deleted once read.
-pub async fn ask(bus: &Bus, seat: &Seat, repo: &str, pr: u64, watchdog: Duration) -> Result<Round> {
+/// Ask the coordinator for the gate of `repo#pr` and read its answer, giving up at
+/// `until` (one deadline for the whole wait, whatever changes on the way). The ask is
+/// deleted once its answer is read, or when this gives up. The coordinator not answering
+/// is [`Error::Locked`], which the command reports as not ready (exit 3).
+pub async fn ask(
+    bus: &Bus,
+    seat: &Seat,
+    repo: &str,
+    pr: u64,
+    until: tokio::time::Instant,
+) -> Result<Round> {
     check_repo(repo).map_err(|e| invalid(e.to_string()))?;
     let id = new_build_id();
     let (asked, answered) = (ask_key(seat, &id), answer_key(seat, &id));
@@ -141,10 +147,10 @@ pub async fn ask(bus: &Bus, seat: &Seat, repo: &str, pr: u64, watchdog: Duration
         if let Some(entry) = bus.state_get(&answered).await? {
             break entry.value;
         }
-        match tokio::time::timeout(watchdog, watch.next()).await {
+        match tokio::time::timeout_at(until, watch.next()).await {
             Err(_) => {
                 let _ = bus.state_del(&asked).await;
-                return Err(invalid(format!(
+                return Err(Error::Locked(format!(
                     "the coordinator has not answered the gate ask {id}; is `gh coord run` up? \
                      Ask the controller to run the gate"
                 )));
@@ -154,8 +160,8 @@ pub async fn ask(bus: &Bus, seat: &Seat, repo: &str, pr: u64, watchdog: Duration
             Ok(Some(Ok(_))) => {}
         }
     };
-    // The acknowledgement: a look deletes the answer once the ask is gone. A seat never
-    // writes an answer key, so only the ask is its to delete; best effort, as a look
+    // The acknowledgement: a sweep deletes the answer once the ask is gone. A seat never
+    // writes an answer key, so only the ask is its to delete; best effort, as a sweep
     // deletes an ask after [`KEEP`] as well.
     let _ = bus.state_del(&asked).await;
     let answer = decode::<Answer>(&found).map_err(|e| invalid(format!("the answer: {e}")))?;
@@ -179,23 +185,56 @@ pub trait Gate {
     async fn round(&self, bus: &Bus, seat: &Seat, ask: &Ask) -> Result<Round>;
 }
 
-/// One look: answer each ask not yet answered, and sweep at `now` (Unix seconds) each
-/// ask older than [`KEEP`] and each answer whose ask is gone. Returns the asks it
-/// answered. A bus error ends the look and the ask stays for the next; any other error is
-/// the answer.
+/// A key or a value that no answer can mend: a key the hub holds that is no valid state
+/// key, or bytes that are no UTF-8. Anything else (the hub failing) is not poison.
+fn poison(e: &BusError) -> bool {
+    matches!(e, BusError::Undecodable { .. } | BusError::Proto(_))
+}
+
+/// The answer to an ask that is valid as read, or why there is none. What no ask may name
+/// is refused here, before the gate sees it.
+fn vetted(seat: &Seat, text: &str) -> std::result::Result<Ask, String> {
+    if !may_receive_receipts(seat) {
+        return Err(format!("{seat} is no seat"));
+    }
+    let ask = decode::<Ask>(text).map_err(|e| format!("the ask is unreadable: {e}"))?;
+    if ask.v != VERSION {
+        return Err("the ask is of a version unknown here".into());
+    }
+    check_repo(&ask.repo).map_err(|e| e.to_string())?;
+    if ask.pr == 0 {
+        return Err("the ask names no pull request".into());
+    }
+    Ok(ask)
+}
+
+/// One look: answer each ask not yet answered, then [`sweep`] at `now` (Unix seconds).
+/// Returns the asks it answered. A bus failure ends the look and the ask stays for the
+/// next; an ask or a key that can never be read is refused or dropped and the look goes
+/// on (one poison key never stops the others); any other error from the gate is the
+/// answer.
 pub async fn look(bus: &Bus, ports: &impl Gate, now: i64) -> Result<usize> {
     let mut answered = 0;
     for key in bus.state_keys(GATE_ASK_PREFIX).await? {
-        let Some(entry) = bus.state_get(&key).await? else {
+        let Some((seat, id)) = parsed(&key) else {
+            // Not a key an ask can have; the hub may refuse to delete it as well.
+            tracing::warn!("a gate ask key is no ask: {}", key.escape_debug());
+            if hgl_ai_proto::check_state_key(&key).is_ok() {
+                bus.state_del(&key).await?;
+            }
             continue;
         };
-        let Some((seat, id)) = parsed(&key) else {
-            bus.state_del(&key).await?;
-            continue;
+        let entry = match bus.state_get(&key).await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => continue,
+            Err(e) if poison(&e) => {
+                tracing::warn!("a gate ask is unreadable; dropped: {e}");
+                bus.state_del(&key).await?;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
         };
         if now - entry.created > KEEP {
-            // The seat that asked gave up or never read the answer.
-            bus.state_del(&key).await?;
             continue;
         }
         let reply = answer_key(&seat, &id);
@@ -203,9 +242,8 @@ pub async fn look(bus: &Bus, ports: &impl Gate, now: i64) -> Result<usize> {
             // Answered; the seat deletes its ask once it has read the answer.
             continue;
         }
-        let answer = match decode::<Ask>(&entry.value) {
-            Err(e) => Answer::refusing(&format!("the ask is unreadable: {e}")),
-            Ok(ask) if ask.v != VERSION => Answer::refusing("the ask is of a version unknown here"),
+        let answer = match vetted(&seat, &entry.value) {
+            Err(why) => Answer::refusing(&why),
             Ok(ask) => match ports.round(bus, &seat, &ask).await {
                 Ok(round) => Answer::of(round),
                 Err(Error::Bus(e)) => return Err(Error::Bus(e)),
@@ -214,22 +252,43 @@ pub async fn look(bus: &Bus, ports: &impl Gate, now: i64) -> Result<usize> {
         };
         let text = serde_json::to_string(&answer).expect("an answer encodes");
         match bus.state_create(&reply, &text).await {
-            Ok(_) | Err(BusError::Conflict { .. }) => {}
+            Ok(_) => answered += 1,
+            // Another coordinator answered first.
+            Err(BusError::Conflict { .. }) => {}
             Err(e) => return Err(e.into()),
         }
-        answered += 1;
     }
-    for key in bus.state_keys(GATE_ANSWER_PREFIX).await? {
-        let ask = key.replacen(GATE_ANSWER_PREFIX, GATE_ASK_PREFIX, 1);
-        if !bus.state_exists(&ask).await? {
-            bus.state_del(&key).await?;
-        }
-    }
+    sweep(bus, now).await?;
     Ok(answered)
 }
 
+/// Delete at `now` (Unix seconds) each ask older than [`KEEP`], whoever it is from, and
+/// each answer whose ask is gone (its seat has read it, or gave up). The coordinator's
+/// periodic round calls it, so nothing outlives [`KEEP`] while no one asks.
+pub async fn sweep(bus: &Bus, now: i64) -> Result<()> {
+    for key in bus.state_keys(GATE_ASK_PREFIX).await? {
+        if hgl_ai_proto::check_state_key(&key).is_err() {
+            continue;
+        }
+        match bus.state_get(&key).await {
+            Ok(Some(entry)) if now - entry.created > KEEP => bus.state_del(&key).await?,
+            Ok(_) => {}
+            Err(e) if poison(&e) => bus.state_del(&key).await?,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    for key in bus.state_keys(GATE_ANSWER_PREFIX).await? {
+        let ask = key.replacen(GATE_ANSWER_PREFIX, GATE_ASK_PREFIX, 1);
+        if hgl_ai_proto::check_state_key(&key).is_ok() && !bus.state_exists(&ask).await? {
+            bus.state_del(&key).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Answer asks as they come, until the bus fails: each look follows a change to an ask
-/// key, and the first looks at the asks already there (the watch is open before it).
+/// key, and the first looks at the asks already there (the watch is open before it). An
+/// error ends it; the coordinator that runs it stops with the hub it cannot reach.
 pub async fn serve(bus: &Bus, ports: &impl Gate) -> Result<()> {
     let mut watch = bus.state_watch(&[&format!("{GATE_ASK_PREFIX}>")]).await?;
     loop {

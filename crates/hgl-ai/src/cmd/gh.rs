@@ -736,6 +736,11 @@ impl at_ready::Ports for AtReady<'_> {
         deferred
     }
 
+    /// A seat's gate asks left past their keep are swept while no one asks (hgl-ai#2471).
+    async fn idle(&self, bus: &Bus) -> hgl_ai_gh::Result<()> {
+        seat_gate::sweep(bus, chrono::Utc::now().timestamp()).await
+    }
+
     async fn pull(&self, repo: &str, pr: u64) -> hgl_ai_gh::Result<at_ready::Pull> {
         let p = hgl_ai_gh::gate::fetch_pr(self.gh, self.s, repo, pr).await?;
         Ok(at_ready::Pull {
@@ -763,23 +768,19 @@ impl at_ready::Ports for AtReady<'_> {
 struct SeatGates<'a> {
     gh: &'a GhCli,
     s: &'a Settings,
-    /// The seat the gate builds are sent from.
-    sender: Seat,
-    /// Each asking seat's builds so far: a gate asked again attaches to the one it started.
-    builds: std::sync::Mutex<std::collections::BTreeMap<Seat, std::sync::Arc<GateBuilds>>>,
+    /// The builds asked for every seat, sent from the coordinator's seat: a gate asked
+    /// again attaches to the one it started, and no seat's name is kept (a fabricated
+    /// one grows nothing).
+    builds: GateBuilds,
 }
 
-impl SeatGates<'_> {
-    fn builds_of(&self, seat: &Seat) -> std::sync::Arc<GateBuilds> {
-        let mut all = self.builds.lock().unwrap_or_else(|e| e.into_inner());
-        all.entry(seat.clone())
-            .or_insert_with(|| {
-                std::sync::Arc::new(GateBuilds::new(
-                    self.sender.clone(),
-                    format!("{seat}, through the coordinator"),
-                ))
-            })
-            .clone()
+impl<'a> SeatGates<'a> {
+    fn new(gh: &'a GhCli, s: &'a Settings, sender: Seat) -> Self {
+        Self {
+            gh,
+            s,
+            builds: GateBuilds::new(sender, "a seat, through the coordinator"),
+        }
     }
 }
 
@@ -787,32 +788,28 @@ impl seat_gate::Gate for SeatGates<'_> {
     async fn round(
         &self,
         bus: &Bus,
-        seat: &Seat,
+        _seat: &Seat,
         ask: &seat_gate::Ask,
     ) -> hgl_ai_gh::Result<seat_gate::Round> {
-        let builds = self.builds_of(seat);
+        // A repository the configuration names, spelt as it names it: the forge, the
+        // locks and the verdict keys are made from this text.
+        if !self.s.repos.iter().any(|r| r == &ask.repo) {
+            return Err(hgl_ai_gh::Error::Invalid(format!(
+                "{} is no repository of this coordinator",
+                ask.repo
+            )));
+        }
         super::build::gate_round(
             self.gh,
             self.s,
             bus,
-            &builds,
+            &self.builds,
             &ask.repo,
             Some(ask.pr),
             &[],
             &mut ahead::Queue::default(),
         )
         .await
-    }
-}
-
-/// Answer the seats' gate asks until the process ends. A bus failure ends one `serve`;
-/// the next starts when the hub is back.
-async fn answer_seat_gates(bus: &Bus, gates: &SeatGates<'_>) {
-    loop {
-        if let Err(e) = seat_gate::serve(bus, gates).await {
-            tracing::warn!("seat gate asks: {e}");
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     }
 }
 
@@ -1603,12 +1600,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     {
                         tracing::warn!("gate builds at Ready: {e}");
                     }
-                    let seats = SeatGates {
-                        gh: &gh,
-                        s: &s,
-                        sender: sender.clone(),
-                        builds: Default::default(),
-                    };
+                    let seats = SeatGates::new(&gh, &s, sender.clone());
                     if let Err(e) =
                         seat_gate::look(&bus, &seats, chrono::Utc::now().timestamp()).await
                     {
@@ -1623,16 +1615,11 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         s: &s,
                         ahead: Default::default(),
                     };
-                    let seats = SeatGates {
-                        gh: &gh,
-                        s: &s,
-                        sender: sender.clone(),
-                        builds: Default::default(),
-                    };
+                    let seats = SeatGates::new(&gh, &s, sender.clone());
                     let routing = hgl_ai_gh::routing::Coordinator::new(&gh, &s, &bus, &judgement);
                     let notes_read = tokio::sync::Notify::new();
                     tokio::select! {
-                        () = answer_seat_gates(&bus, &seats) => {}
+                        r = seat_gate::serve(&bus, &seats) => r.map_err(lift)?,
                         r = round => r.map_err(lift)?,
                         () = hgl_ai_gh::tasks::run(&bus, &notes_read) => {}
                         () = judgement.shadow_worker(&gh,&bus,&s) => {}

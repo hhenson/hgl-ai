@@ -1760,7 +1760,9 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         requester: requester(Some(&cfg)),
     };
     // The builder refuses it (hgl-ai#2471): say so before a builder is chosen.
-    if let Some(why) = job.refused_without_base(&sender(&cfg)?) {
+    let is_seat =
+        std::env::var("HGL_AI_SEAT").is_ok_and(|me| !me.is_empty() && me != cfg.github.controller);
+    if let Some(why) = job.refused_without_base(&sender(&cfg)?, is_seat) {
         return Err(NotReady(why).into());
     }
     // An ordinary request carries no caller-supplied train parts. The builder
@@ -2357,7 +2359,10 @@ async fn gate(
                 seat,
                 repo,
                 pr,
-                hgl_ai_gh::builds::seat::WATCHDOG,
+                // One deadline: the coordinator's watchdog, or what is left of --timeout.
+                tokio::time::Instant::now()
+                    + hgl_ai_gh::builds::seat::WATCHDOG
+                        .min(deadline.saturating_duration_since(Instant::now())),
             )
             .await
             .map_err(super::gh::lift)?,

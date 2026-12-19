@@ -76,6 +76,11 @@ pub trait Ports {
         pr: u64,
         head: &str,
     ) -> Result<(String, Vec<(String, VerdictState)>)>;
+    /// Work that rides this loop's cadence and needs no cadence of its own: the sweep of a
+    /// seat's gate asks (hgl-ai#2471). A failure is logged and the loop goes on.
+    async fn idle(&self, _bus: &Bus) -> Result<()> {
+        Ok(())
+    }
     /// Called with a build's dispatch read and not yet fenced ([`cancel_obsolete`]). It does
     /// nothing; a test scripts the rest of the world here.
     async fn after_read(&self, _id: &str) {}
@@ -259,6 +264,9 @@ pub async fn watch(ports: &impl Ports, bus: &Bus, s: &Settings, sender: &Seat) {
     loop {
         if let Err(e) = look(ports, bus, s, sender, &Wall).await {
             tracing::warn!("gate builds at Ready: {e}");
+        }
+        if let Err(e) = ports.idle(bus).await {
+            tracing::warn!("gate builds at Ready, idle work: {e}");
         }
         tokio::time::sleep(LOOK).await;
     }

@@ -211,10 +211,6 @@ pub struct Lane {
     stale_pass: tokio::sync::Mutex<()>,
     /// Job directories of builds running now; no cleanup touches them.
     live: Mutex<std::collections::BTreeSet<String>>,
-    /// Jobs a seat sent that this builder refuses, by id, with the reason (hgl-ai#2471).
-    /// Set when the delivery is checked, read when the job would start, so the seat
-    /// reads a not-run result and no job waits for a receipt that never comes.
-    refused: Mutex<std::collections::BTreeMap<String, String>>,
     cargo_cache: Option<Arc<Cache>>,
     step_pool: Option<Arc<driver::admission::Host>>,
     /// This host's id (`<data_dir>/host-id`), in the lease's holder.
@@ -275,26 +271,7 @@ pub struct LaneEvents {
     pub swept: bool,
 }
 
-/// The most refusals a lane remembers at once; the oldest ids (they start with their
-/// time) go first.
-const REFUSED_KEPT: usize = 256;
-
 impl Lane {
-    /// Remember that the job `id` is refused, for [`Lane::refusal`].
-    fn refuse(&self, id: &str, why: String) {
-        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
-        refused.insert(id.to_owned(), why);
-        while refused.len() > REFUSED_KEPT {
-            refused.pop_first();
-        }
-    }
-
-    /// Why the job `id` is refused, if its delivery was.
-    fn refusal(&self, id: &str) -> Option<String> {
-        let refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
-        refused.get(id).cloned()
-    }
-
     #[cfg(feature = "integration-tests")]
     pub async fn step_blocked(&self) {
         self.step_pool.as_ref().unwrap().blocked.notified().await;
@@ -360,7 +337,6 @@ impl Lane {
             stale: Mutex::new(Vec::new()),
             stale_pass: tokio::sync::Mutex::new(()),
             live: Mutex::new(std::collections::BTreeSet::new()),
-            refused: Mutex::new(std::collections::BTreeMap::new()),
             cargo_cache: None,
             step_pool: None,
             host_id: String::new(),
@@ -1608,6 +1584,7 @@ async fn run_job(
     lane: &Arc<Lane>,
     settings: &Settings,
     job: &BuildJob,
+    sender: &Seat,
     cancel: &Cancel,
     budget: &StopBudget,
     seq: u64,
@@ -1815,6 +1792,7 @@ async fn run_job(
         lane,
         settings,
         job,
+        sender,
         &execution,
         cancel,
         budget,
@@ -1869,6 +1847,7 @@ async fn execute_job(
     lane: &Arc<Lane>,
     settings: &Settings,
     job: &BuildJob,
+    sender: &Seat,
     cancel: &Cancel,
     shutdown: &Cancel,
     budget: &StopBudget,
@@ -1879,8 +1858,22 @@ async fn execute_job(
     submission: &mut Submission,
 ) -> Option<Summary> {
     let log_dir = lane.logs.join(&job.id);
-    if let Some(why) = lane.refusal(&job.id) {
-        return Some(driver::not_run(s0, why));
+    if job.is_bare_pull_request() {
+        match sender_is_seat(bus, sender).await {
+            Ok(true) => {
+                if let Some(why) = job.refused_without_base(sender, true) {
+                    return Some(driver::not_run(s0, why));
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(
+                    "reading the hosts for the sender of {}: {e}; retrying",
+                    job.id
+                );
+                return None;
+            }
+        }
     }
     // A worktree build never gives a verdict (hgl-ai#1321), whatever the job says.
     if job.worktree && (job.verdict.is_some() || job.full) {
@@ -3287,6 +3280,17 @@ fn stop_at_deadline(mut s: Summary) -> Summary {
 
 /// A gate build only on a builder of the platform its verdict names: no builder speaks
 /// for another platform.
+/// Whether `sender` is a seat that a bridge advertises, other than the controller's
+/// (hgl-ai#2471): the hub's host records name each seat and its role. The controller, an
+/// operator's host and anything unadvertised are not, and their jobs run as asked.
+async fn sender_is_seat(bus: &Bus, sender: &Seat) -> Result<bool, hgl_ai_bus::BusError> {
+    Ok(bus.hosts().await?.iter().any(|h| {
+        h.seats
+            .iter()
+            .any(|s| &s.seat == sender && s.role != hgl_ai_proto::Role::Controller)
+    }))
+}
+
 fn check_verdict(lane: &Lane, job: &BuildJob) -> Result<(), String> {
     let Some(v) = &job.verdict else {
         return Ok(());
@@ -3762,9 +3766,6 @@ async fn accept(
         tracing::warn!(builder = %lane.label, seq = d.seq, "invalid build job");
         let _ = d.term().await;
         return None;
-    }
-    if let Some(why) = job.refused_without_base(&d.note.sender) {
-        lane.refuse(&job.id, why);
     }
     // A delivery already in the pull can arrive after the lane retires.
     if lane.gate() == Gate::Retired {
