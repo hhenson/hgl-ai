@@ -15,6 +15,12 @@
   },
   "body": {
     "id": "20261218-170500-9c2e41",
+    "v": 1,
+    "host": "tester-a",
+    "platform": "linux",
+    "executor": "local",
+    "started_at": "20261218T164000Z",
+    "log_dir": "",
     "build": "20261127-083000-3fa9c1",
     "kind": "custom",
     "purpose": "custom",

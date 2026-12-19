@@ -192,5 +192,5 @@
     "note",
     "seat"
   ],
-  "description": "doc.bridge.note.<id>: what became of one note. Its one end is `end`, a turn or a drop (card). From v2 ReleaseEntry and ReleaseDecision (crates/bus/src/inbox_release.rs), one entry for each note, kept as `decision` and `decided_at`, diagnostics only; the seat, the moves, the overrides and `end` are added."
+  "description": "doc.bridge.note.<id>: what became of one note. Its one end is `end`, a turn or a drop (card). From v2 ReleaseEntry and ReleaseDecision (crates/bus/src/inbox_release.rs), one entry for each note, kept as `decision` and `decided_at`, diagnostics only; the seat, the moves, the overrides and `end` are added. Left out of `InboxRelease`: `fence` (every write is the kit's put-if-revision); `notices`, `reserved_slots`, `purge_slots` (dead-letter notices to the controller, which in v3 are the coordinator's); `notes_stream`; and from `InboxHeld`, `held`, `settling` and `owed`, the per-delivery transport state, which the kit's consume with acknowledgement replaces."
 }

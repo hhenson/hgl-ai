@@ -42,7 +42,7 @@
       "additionalProperties": {
         "type": "string"
       },
-      "description": "The environment roles gives the run, a map; v2 sets HGL_AI_SEAT, HGL_AI_ROLE and HGL_AI_TASK_DIR (Turn::new's env, crates/roles/src/turn.rs). The adaptor passes it to the vendor's program unchanged and reads none of it; a fake seat reads the role and the note kind here, never from the prompt. Left out (passed on, read by no reader of this contract): TMPDIR, CARGO_TARGET_DIR, the PID namespace, HGL_AI_RUNBOOK_REVISION."
+      "description": "The environment roles gives the run, a map; v2 sets HGL_AI_SEAT, HGL_AI_ROLE and HGL_AI_TASK_DIR (Turn::new's env, crates/roles/src/turn.rs). The adaptor passes it to the vendor's program unchanged and reads none of it; a fake seat reads the role and the note kind here, never from the prompt. Left out (passed on, read by no reader of this contract): TMPDIR, CARGO_TARGET_DIR, the PID namespace, HGL_AI_RUNBOOK_REVISION, and what v2 also sets for the turn's processes: HGL_AI_NOTE_ENDPOINT (the turn's send endpoint, crates/bridge/src/note_send.rs), HGL_AI_NOTE_TOKEN (its per-turn token), HGL_AI_NOTE_ROUTES_READY (`1` where that endpoint routes a task's Ready) and HGL_AI_TURN (the marker of a turn's processes, crates/seats/src/proc.rs)."
     },
     "lines": {
       "type": "array",

@@ -1,0 +1,32 @@
+{
+  "env": {
+    "id": "evt-0045-7c1e",
+    "kind": "evt.bridge.host",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "host": "host-a",
+    "memcap_gb": 32,
+    "work_root_free_gb": 41,
+    "min_free_gb": 20,
+    "free_measured": true,
+    "accounts_capable": true,
+    "seat_builds": "builder",
+    "trees": [
+      {
+        "kind": "copy",
+        "purpose": "gate",
+        "user": "builder",
+        "task": {
+          "repo": "demo",
+          "issue": 40
+        },
+        "review": true,
+        "size_bytes": 470000000,
+        "build_bytes": 231000000
+      }
+    ]
+  }
+}

@@ -20,7 +20,7 @@
       "size_bytes": 912000000,
       "age_secs": 3600,
       "kind": "task",
-      "user": "seat-r",
+      "user": "seat",
       "key": "host-a.seat-r.demo-40-review"
     }
   ]

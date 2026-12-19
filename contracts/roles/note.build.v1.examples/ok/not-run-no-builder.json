@@ -1,0 +1,31 @@
+{
+  "env": {
+    "id": "note-0032-7c1e",
+    "kind": "note.build",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "builder.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 40,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "ask": "req-0031-7c1e"
+    },
+    "to": "seat-a"
+  },
+  "body": {
+    "v": 1,
+    "id": "20261218-163600-8b1d20",
+    "repo": "demo",
+    "host": "lab1",
+    "platform": "macos",
+    "arch": "aarch64",
+    "executor": "container",
+    "status": "not-run",
+    "reason": "no builder of macos aarch64 is up",
+    "not_run_cause": "no-builder",
+    "started_at": "20261218T163600Z",
+    "log_dir": "",
+    "steps": []
+  }
+}

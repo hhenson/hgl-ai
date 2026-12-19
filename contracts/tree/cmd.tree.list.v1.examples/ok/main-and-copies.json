@@ -31,12 +31,11 @@
       "age_secs": 600,
       "kind": "copy",
       "purpose": "debug",
-      "user": "seat-d"
+      "user": "seat"
     },
     {
       "host": "host-a",
       "key": "host-a=demo=12=gate-1",
-      "seat": "builder",
       "task": {
         "repo": "demo",
         "issue": 12

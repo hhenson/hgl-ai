@@ -16,6 +16,9 @@
     "seat_builds": "builder",
     "trees": [
       {
+        "key": "host-a=demo=12",
+        "kind": "task",
+        "user": "seat",
         "seat": "seat-a",
         "task": {
           "repo": "demo",
@@ -27,6 +30,10 @@
         "build_bytes": 456000000
       },
       {
+        "key": "host-a=demo=40=review-1",
+        "kind": "copy",
+        "purpose": "review",
+        "user": "seat",
         "seat": "seat-r",
         "task": {
           "repo": "demo",
@@ -34,6 +41,37 @@
         },
         "review": true,
         "size_bytes": 455000000,
+        "build_bytes": null
+      },
+      {
+        "key": "host-a=demo=40=gate-1",
+        "kind": "copy",
+        "purpose": "gate",
+        "user": "builder",
+        "task": {
+          "repo": "demo",
+          "issue": 40
+        },
+        "review": true,
+        "size_bytes": 470000000,
+        "build_bytes": 231000000
+      },
+      {
+        "key": "host-a=demo",
+        "kind": "main",
+        "user": "builder",
+        "repo": "demo",
+        "size_bytes": 4200000000,
+        "build_bytes": 1900000000
+      },
+      {
+        "seat": "seat-b",
+        "task": {
+          "repo": "demo",
+          "issue": 7
+        },
+        "review": false,
+        "size_bytes": 300000000,
         "build_bytes": null
       }
     ]

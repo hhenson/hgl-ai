@@ -20,7 +20,7 @@
       "size_bytes": 912000000,
       "age_secs": 3600,
       "kind": "task",
-      "user": "seat-a"
+      "user": "seat"
     },
     {
       "host": "host-a",

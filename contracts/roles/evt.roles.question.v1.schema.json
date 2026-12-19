@@ -25,8 +25,7 @@
     },
     "issue": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9._-]+#[1-9][0-9]*$",
-      "description": "R#N, as v2 writes it."
+      "description": "v2 Question.issue, as v2 writes it: v2 checks nothing there (crates/owner/src/event.rs); its writers use `R#N`."
     },
     "context": {
       "type": "string"

@@ -23,7 +23,7 @@
     "key": "host-b=demo=12",
     "dir": "build/demo-12",
     "file": {
-      "seat": "seat-a",
+      "user": "builder",
       "repo": "demo",
       "issue": 12,
       "review": false,

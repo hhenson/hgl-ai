@@ -200,11 +200,11 @@
               "type": "string",
               "oneOf": [
                 {
-                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
                   "description": "v3's key."
                 },
                 {
-                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
                   "description": "v2's tree_key, of a tree v2 made."
                 }
               ],
@@ -238,11 +238,11 @@
               "type": "string",
               "oneOf": [
                 {
-                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
                   "description": "v3's key."
                 },
                 {
-                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
                   "description": "v2's tree_key, of a tree v2 made."
                 }
               ],

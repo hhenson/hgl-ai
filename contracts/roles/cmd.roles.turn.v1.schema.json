@@ -97,8 +97,8 @@
             },
             "tree": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
-              "description": "Added (card): the copy the turn runs in, in the copy form only: set by the bridge for a follow-up turn of a debug or write-tests. Absent: the task's tree; in the first turn of a debug or write-tests, the copy roles makes; or one the role picks from `copies`. How a copy's key reaches its asks and follow-ups (workflows 9 and 10). Naming it: every message a turn sends from a copy names that copy: sent during the turn, in the relay's `send.tree`; queued in the result, under that copy's entry, `copies[].messages`, never in the result's top-level `messages`; for req.builder.run also in its body's `tree`, which must be the same. The copy is the one in `target.tree`, the one the turn made with `tree copy`, or the one of the request's `copies` that the role picked (`--tree KEY`); roles sets it, and a question asked before any build carries it as a build does. Admitting it: the bridge takes a `tree` only after a trusted lookup, `tree list --local` on its own host (tree's record, not the role's word): a copy row with that key whose `seat` is the turn's seat and whose task is the turn's task. In the same put-if-revision of doc.bridge.task, before it forwards the message, it records the copy in `copies` (if new; `note` the note that started the turn) and the ask in `asks` with `tree`. A `tree` the lookup does not show is refused and nothing is forwarded. At the turn's end it takes the result's `copies` by the same lookup: a copy the turn made and sent nothing from is recorded then. A copy removed in the same turn: roles owns the order. Every message from that copy, a debugger's last report among them, is sent once, through the relay, while the copy stands and is admitted by the lookup; roles runs `tree remove` only after the relay answered each, and the result's entry for that copy then says `removed` and queues nothing (the schema refuses a removed entry with a message). So a report is never sent twice and no build or other ask is forwarded for a deleted checkout. A result that breaks this anyway is not forwarded in part: the bridge forwards none of the messages of a removed copy's entry, records each in doc.bridge.task `dropped` with the reason `copy-removed`, and applies the removal; a dropped ask was never made, and a dropped report is the coordinator's to see there. Removing it: when a copy is taken off, the same write marks every outstanding ask with that `tree` `retired`. Following up: the bridge sets a follow-up turn's `target.tree` by the first rule that holds, and checks the copy by the same lookup first: (1) the starting note answers an ask (`env.about.ask`; for an owner `answer` its question's id) that `asks` holds with a `tree`: that copy, unless the ask is retired or the lookup no longer shows the copy; then the turn runs without `target.tree` and the request's `tree_gone` names the copy, so the role makes a new copy or asks again, and no other copy is picked; (2) the note names a copy's note (`env.about.step` or `about.note` is a `copies[].note`): that copy; (3) the seat has exactly one live copy for the task: that copy; (4) none: no `target.tree`, the task's tree. With two or more live copies and neither (1) nor (2), as for an unscoped `said`, the bridge picks none: the turn runs without `target.tree` and the request's `copies` lists them all, so the role picks one. Recording: the builder runs `tree record TREE --build ID` with the request's `tree`. Absent everywhere: the task's tree, `<host>=<repo>=<issue>`."
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
+              "description": "Added (card): the copy the turn runs in, in the copy form only: set by the bridge for a follow-up turn of a debug or write-tests. Absent: the task's tree; in the first turn of a debug or write-tests, the copy roles makes; or one the role picks from `copies`. The copy flow (naming, admitting, removing, following up, recording; workflows 9 and 10) is stated once, in doc.bridge.task `copies`."
             }
           },
           "required": [
@@ -139,7 +139,7 @@
             },
             "title": {
               "type": "string",
-              "minLength": 1
+              "description": "v2 Create::Implement.title: the branch's title, which may be `\"\"` (v2 writes it where the note's text starts with a newline, crates/roles/src/turn.rs)."
             },
             "base": {
               "type": "string",
@@ -165,12 +165,32 @@
             "stamp": {
               "type": "object",
               "description": "v2 ReviewStamp."
+            },
+            "delivery": {
+              "type": "object",
+              "properties": {
+                "stream_created": {
+                  "type": "integer",
+                  "description": "v2 DeliveryStamp.stream_created: v2's HGL_NOTES generation (i128) of the note's stream."
+                },
+                "seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "v2 DeliveryStamp.seq: the note's stream sequence."
+                }
+              },
+              "required": [
+                "stream_created",
+                "seq"
+              ],
+              "description": "Added: v2's DeliveryStamp (crates/bus/src/lib.rs), which v2 carries beside the Create (Job.create, each set_trees entry, crates/bridge/src/turn.rs): the delivery of the note that selected this tree. A new tree writes it to task.json (Trees::create_for_checked, crates/tree/src/lib.rs) as `seq`, `notes_stream` (stream_created) and `created_stream` (the same), which `unfinished_assign` and `effective_seq` read; a kept tree keeps its own. Absent or null `stream_created` in task.json is a legacy tree's."
             }
           },
           "required": [
-            "kind"
+            "kind",
+            "delivery"
           ],
-          "description": "v2 Create (crates/proto/src/task_tree.rs): the tree the turn needs.",
+          "description": "v2 Create (crates/proto/src/task_tree.rs): the tree the turn needs. Added: `delivery`.",
           "oneOf": [
             {
               "properties": {
@@ -279,7 +299,7 @@
                   },
                   "title": {
                     "type": "string",
-                    "minLength": 1
+                    "description": "v2 Create::Implement.title: the branch's title, which may be `\"\"` (v2 writes it where the note's text starts with a newline, crates/roles/src/turn.rs)."
                   },
                   "base": {
                     "type": "string",
@@ -305,12 +325,32 @@
                   "stamp": {
                     "type": "object",
                     "description": "v2 ReviewStamp."
+                  },
+                  "delivery": {
+                    "type": "object",
+                    "properties": {
+                      "stream_created": {
+                        "type": "integer",
+                        "description": "v2 DeliveryStamp.stream_created: v2's HGL_NOTES generation (i128) of the note's stream."
+                      },
+                      "seq": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "v2 DeliveryStamp.seq: the note's stream sequence."
+                      }
+                    },
+                    "required": [
+                      "stream_created",
+                      "seq"
+                    ],
+                    "description": "Added: v2's DeliveryStamp (crates/bus/src/lib.rs), which v2 carries beside the Create (Job.create, each set_trees entry, crates/bridge/src/turn.rs): the delivery of the note that selected this tree. A new tree writes it to task.json (Trees::create_for_checked, crates/tree/src/lib.rs) as `seq`, `notes_stream` (stream_created) and `created_stream` (the same), which `unfinished_assign` and `effective_seq` read; a kept tree keeps its own. Absent or null `stream_created` in task.json is a legacy tree's."
                   }
                 },
                 "required": [
-                  "kind"
+                  "kind",
+                  "delivery"
                 ],
-                "description": "v2 Create (crates/proto/src/task_tree.rs): the tree the turn needs.",
+                "description": "v2 Create (crates/proto/src/task_tree.rs): the tree the turn needs. Added: `delivery`.",
                 "oneOf": [
                   {
                     "properties": {
@@ -446,7 +486,7 @@
             "properties": {
               "key": {
                 "type": "string",
-                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$"
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$"
               },
               "purpose": {
                 "enum": [
@@ -474,7 +514,7 @@
                     "const": "review"
                   },
                   "key": {
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review)-[1-9][0-9]{0,5}$"
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review)-[1-9][0-9]{0,5}$"
                   }
                 },
                 "description": "A review copy."
@@ -485,7 +525,7 @@
                     "const": "debug"
                   },
                   "key": {
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(debug)-[1-9][0-9]{0,5}$"
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(debug)-[1-9][0-9]{0,5}$"
                   }
                 },
                 "description": "A debug copy."
@@ -496,7 +536,7 @@
                     "const": "test"
                   },
                   "key": {
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test)-[1-9][0-9]{0,5}$"
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test)-[1-9][0-9]{0,5}$"
                   }
                 },
                 "description": "A test copy."
@@ -507,19 +547,19 @@
                     "const": "gate"
                   },
                   "key": {
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(gate)-[1-9][0-9]{0,5}$"
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(gate)-[1-9][0-9]{0,5}$"
                   }
                 },
                 "description": "A gate copy."
               }
             ]
           },
-          "description": "Added (card): the seat's live copies for the task, given only where the bridge could not pick one: two or more live copies and a note that names none. Reader check: two or more entries (`minItems` is not one of #2382's words); each entry's purpose is its key's (the schema checks it). How a copy's key reaches its asks and follow-ups (workflows 9 and 10). Naming it: every message a turn sends from a copy names that copy: sent during the turn, in the relay's `send.tree`; queued in the result, under that copy's entry, `copies[].messages`, never in the result's top-level `messages`; for req.builder.run also in its body's `tree`, which must be the same. The copy is the one in `target.tree`, the one the turn made with `tree copy`, or the one of the request's `copies` that the role picked (`--tree KEY`); roles sets it, and a question asked before any build carries it as a build does. Admitting it: the bridge takes a `tree` only after a trusted lookup, `tree list --local` on its own host (tree's record, not the role's word): a copy row with that key whose `seat` is the turn's seat and whose task is the turn's task. In the same put-if-revision of doc.bridge.task, before it forwards the message, it records the copy in `copies` (if new; `note` the note that started the turn) and the ask in `asks` with `tree`. A `tree` the lookup does not show is refused and nothing is forwarded. At the turn's end it takes the result's `copies` by the same lookup: a copy the turn made and sent nothing from is recorded then. A copy removed in the same turn: roles owns the order. Every message from that copy, a debugger's last report among them, is sent once, through the relay, while the copy stands and is admitted by the lookup; roles runs `tree remove` only after the relay answered each, and the result's entry for that copy then says `removed` and queues nothing (the schema refuses a removed entry with a message). So a report is never sent twice and no build or other ask is forwarded for a deleted checkout. A result that breaks this anyway is not forwarded in part: the bridge forwards none of the messages of a removed copy's entry, records each in doc.bridge.task `dropped` with the reason `copy-removed`, and applies the removal; a dropped ask was never made, and a dropped report is the coordinator's to see there. Removing it: when a copy is taken off, the same write marks every outstanding ask with that `tree` `retired`. Following up: the bridge sets a follow-up turn's `target.tree` by the first rule that holds, and checks the copy by the same lookup first: (1) the starting note answers an ask (`env.about.ask`; for an owner `answer` its question's id) that `asks` holds with a `tree`: that copy, unless the ask is retired or the lookup no longer shows the copy; then the turn runs without `target.tree` and the request's `tree_gone` names the copy, so the role makes a new copy or asks again, and no other copy is picked; (2) the note names a copy's note (`env.about.step` or `about.note` is a `copies[].note`): that copy; (3) the seat has exactly one live copy for the task: that copy; (4) none: no `target.tree`, the task's tree. With two or more live copies and neither (1) nor (2), as for an unscoped `said`, the bridge picks none: the turn runs without `target.tree` and the request's `copies` lists them all, so the role picks one. Recording: the builder runs `tree record TREE --build ID` with the request's `tree`. Absent everywhere: the task's tree, `<host>=<repo>=<issue>`."
+          "description": "Added (card): the seat's live copies for the task, given only where the bridge could not pick one: two or more live debug or test copies and a note that names none. Reader check: two or more entries (`minItems` is not one of #2382's words); each entry's purpose is its key's (the schema checks it). The copy flow (naming, admitting, removing, following up, recording; workflows 9 and 10) is stated once, in doc.bridge.task `copies`."
         },
         "tree_gone": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
-          "description": "Added (card): the copy that the starting note's ask belonged to, now removed or no longer shown by `tree list`: the turn runs without `target.tree`, and the role makes a new copy or asks again. How a copy's key reaches its asks and follow-ups (workflows 9 and 10). Naming it: every message a turn sends from a copy names that copy: sent during the turn, in the relay's `send.tree`; queued in the result, under that copy's entry, `copies[].messages`, never in the result's top-level `messages`; for req.builder.run also in its body's `tree`, which must be the same. The copy is the one in `target.tree`, the one the turn made with `tree copy`, or the one of the request's `copies` that the role picked (`--tree KEY`); roles sets it, and a question asked before any build carries it as a build does. Admitting it: the bridge takes a `tree` only after a trusted lookup, `tree list --local` on its own host (tree's record, not the role's word): a copy row with that key whose `seat` is the turn's seat and whose task is the turn's task. In the same put-if-revision of doc.bridge.task, before it forwards the message, it records the copy in `copies` (if new; `note` the note that started the turn) and the ask in `asks` with `tree`. A `tree` the lookup does not show is refused and nothing is forwarded. At the turn's end it takes the result's `copies` by the same lookup: a copy the turn made and sent nothing from is recorded then. A copy removed in the same turn: roles owns the order. Every message from that copy, a debugger's last report among them, is sent once, through the relay, while the copy stands and is admitted by the lookup; roles runs `tree remove` only after the relay answered each, and the result's entry for that copy then says `removed` and queues nothing (the schema refuses a removed entry with a message). So a report is never sent twice and no build or other ask is forwarded for a deleted checkout. A result that breaks this anyway is not forwarded in part: the bridge forwards none of the messages of a removed copy's entry, records each in doc.bridge.task `dropped` with the reason `copy-removed`, and applies the removal; a dropped ask was never made, and a dropped report is the coordinator's to see there. Removing it: when a copy is taken off, the same write marks every outstanding ask with that `tree` `retired`. Following up: the bridge sets a follow-up turn's `target.tree` by the first rule that holds, and checks the copy by the same lookup first: (1) the starting note answers an ask (`env.about.ask`; for an owner `answer` its question's id) that `asks` holds with a `tree`: that copy, unless the ask is retired or the lookup no longer shows the copy; then the turn runs without `target.tree` and the request's `tree_gone` names the copy, so the role makes a new copy or asks again, and no other copy is picked; (2) the note names a copy's note (`env.about.step` or `about.note` is a `copies[].note`): that copy; (3) the seat has exactly one live copy for the task: that copy; (4) none: no `target.tree`, the task's tree. With two or more live copies and neither (1) nor (2), as for an unscoped `said`, the bridge picks none: the turn runs without `target.tree` and the request's `copies` lists them all, so the role picks one. Recording: the builder runs `tree record TREE --build ID` with the request's `tree`. Absent everywhere: the task's tree, `<host>=<repo>=<issue>`."
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
+          "description": "Added (card): the copy that the starting note's ask belonged to, now removed or no longer shown by `tree list`: the turn runs without `target.tree`, and the role makes a new copy or asks again. The copy flow (naming, admitting, removing, following up, recording; workflows 9 and 10) is stated once, in doc.bridge.task `copies`."
         }
       },
       "required": [
@@ -849,7 +889,7 @@
                 "properties": {
                   "key": {
                     "type": "string",
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
                     "description": "The copy's key, as `tree copy` returned it."
                   },
                   "purpose": {
@@ -889,7 +929,7 @@
                         "kind",
                         "body"
                       ],
-                      "description": "Added (card): a checked message from this copy, queued for the bridge to stamp and forward. Added (card): the copy this message belongs to, which roles sets. How a copy's key reaches its asks and follow-ups (workflows 9 and 10). Naming it: every message a turn sends from a copy names that copy: sent during the turn, in the relay's `send.tree`; queued in the result, under that copy's entry, `copies[].messages`, never in the result's top-level `messages`; for req.builder.run also in its body's `tree`, which must be the same. The copy is the one in `target.tree`, the one the turn made with `tree copy`, or the one of the request's `copies` that the role picked (`--tree KEY`); roles sets it, and a question asked before any build carries it as a build does. Admitting it: the bridge takes a `tree` only after a trusted lookup, `tree list --local` on its own host (tree's record, not the role's word): a copy row with that key whose `seat` is the turn's seat and whose task is the turn's task. In the same put-if-revision of doc.bridge.task, before it forwards the message, it records the copy in `copies` (if new; `note` the note that started the turn) and the ask in `asks` with `tree`. A `tree` the lookup does not show is refused and nothing is forwarded. At the turn's end it takes the result's `copies` by the same lookup: a copy the turn made and sent nothing from is recorded then. A copy removed in the same turn: roles owns the order. Every message from that copy, a debugger's last report among them, is sent once, through the relay, while the copy stands and is admitted by the lookup; roles runs `tree remove` only after the relay answered each, and the result's entry for that copy then says `removed` and queues nothing (the schema refuses a removed entry with a message). So a report is never sent twice and no build or other ask is forwarded for a deleted checkout. A result that breaks this anyway is not forwarded in part: the bridge forwards none of the messages of a removed copy's entry, records each in doc.bridge.task `dropped` with the reason `copy-removed`, and applies the removal; a dropped ask was never made, and a dropped report is the coordinator's to see there. Removing it: when a copy is taken off, the same write marks every outstanding ask with that `tree` `retired`. Following up: the bridge sets a follow-up turn's `target.tree` by the first rule that holds, and checks the copy by the same lookup first: (1) the starting note answers an ask (`env.about.ask`; for an owner `answer` its question's id) that `asks` holds with a `tree`: that copy, unless the ask is retired or the lookup no longer shows the copy; then the turn runs without `target.tree` and the request's `tree_gone` names the copy, so the role makes a new copy or asks again, and no other copy is picked; (2) the note names a copy's note (`env.about.step` or `about.note` is a `copies[].note`): that copy; (3) the seat has exactly one live copy for the task: that copy; (4) none: no `target.tree`, the task's tree. With two or more live copies and neither (1) nor (2), as for an unscoped `said`, the bridge picks none: the turn runs without `target.tree` and the request's `copies` lists them all, so the role picks one. Recording: the builder runs `tree record TREE --build ID` with the request's `tree`. Absent everywhere: the task's tree, `<host>=<repo>=<issue>`.",
+                      "description": "Added (card): a checked message from this copy, queued for the bridge to stamp and forward. Added (card): the copy this message belongs to, which roles sets. The copy flow (naming, admitting, removing, following up, recording; workflows 9 and 10) is stated once, in doc.bridge.task `copies`.",
                       "oneOf": [
                         {
                           "properties": {
@@ -928,7 +968,7 @@
                         "const": "review"
                       },
                       "key": {
-                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review)-[1-9][0-9]{0,5}$"
+                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review)-[1-9][0-9]{0,5}$"
                       },
                       "removed": {
                         "const": true
@@ -952,7 +992,7 @@
                         "const": "review"
                       },
                       "key": {
-                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review)-[1-9][0-9]{0,5}$"
+                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review)-[1-9][0-9]{0,5}$"
                       },
                       "removed": {
                         "const": false
@@ -966,7 +1006,7 @@
                         "const": "debug"
                       },
                       "key": {
-                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(debug)-[1-9][0-9]{0,5}$"
+                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(debug)-[1-9][0-9]{0,5}$"
                       },
                       "removed": {
                         "const": true
@@ -990,7 +1030,7 @@
                         "const": "debug"
                       },
                       "key": {
-                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(debug)-[1-9][0-9]{0,5}$"
+                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(debug)-[1-9][0-9]{0,5}$"
                       },
                       "removed": {
                         "const": false
@@ -1004,7 +1044,7 @@
                         "const": "test"
                       },
                       "key": {
-                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test)-[1-9][0-9]{0,5}$"
+                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test)-[1-9][0-9]{0,5}$"
                       },
                       "removed": {
                         "const": true
@@ -1028,7 +1068,7 @@
                         "const": "test"
                       },
                       "key": {
-                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test)-[1-9][0-9]{0,5}$"
+                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test)-[1-9][0-9]{0,5}$"
                       },
                       "removed": {
                         "const": false
@@ -1042,7 +1082,7 @@
                         "const": "gate"
                       },
                       "key": {
-                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(gate)-[1-9][0-9]{0,5}$"
+                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(gate)-[1-9][0-9]{0,5}$"
                       },
                       "removed": {
                         "const": true
@@ -1066,7 +1106,7 @@
                         "const": "gate"
                       },
                       "key": {
-                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(gate)-[1-9][0-9]{0,5}$"
+                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(gate)-[1-9][0-9]{0,5}$"
                       },
                       "removed": {
                         "const": false
@@ -1076,14 +1116,14 @@
                   }
                 ]
               },
-              "description": "Added (card): each copy the turn made, used or removed, with the messages queued from it. The bridge takes them by the trusted lookup at the turn's end: a made copy it did not already record (the turn sent nothing from it) is recorded; a standing copy's messages are admitted as a relay `send` with that `tree` would be; a removed copy is taken off and its outstanding asks retired, and its entry queues nothing. How a copy's key reaches its asks and follow-ups (workflows 9 and 10). Naming it: every message a turn sends from a copy names that copy: sent during the turn, in the relay's `send.tree`; queued in the result, under that copy's entry, `copies[].messages`, never in the result's top-level `messages`; for req.builder.run also in its body's `tree`, which must be the same. The copy is the one in `target.tree`, the one the turn made with `tree copy`, or the one of the request's `copies` that the role picked (`--tree KEY`); roles sets it, and a question asked before any build carries it as a build does. Admitting it: the bridge takes a `tree` only after a trusted lookup, `tree list --local` on its own host (tree's record, not the role's word): a copy row with that key whose `seat` is the turn's seat and whose task is the turn's task. In the same put-if-revision of doc.bridge.task, before it forwards the message, it records the copy in `copies` (if new; `note` the note that started the turn) and the ask in `asks` with `tree`. A `tree` the lookup does not show is refused and nothing is forwarded. At the turn's end it takes the result's `copies` by the same lookup: a copy the turn made and sent nothing from is recorded then. A copy removed in the same turn: roles owns the order. Every message from that copy, a debugger's last report among them, is sent once, through the relay, while the copy stands and is admitted by the lookup; roles runs `tree remove` only after the relay answered each, and the result's entry for that copy then says `removed` and queues nothing (the schema refuses a removed entry with a message). So a report is never sent twice and no build or other ask is forwarded for a deleted checkout. A result that breaks this anyway is not forwarded in part: the bridge forwards none of the messages of a removed copy's entry, records each in doc.bridge.task `dropped` with the reason `copy-removed`, and applies the removal; a dropped ask was never made, and a dropped report is the coordinator's to see there. Removing it: when a copy is taken off, the same write marks every outstanding ask with that `tree` `retired`. Following up: the bridge sets a follow-up turn's `target.tree` by the first rule that holds, and checks the copy by the same lookup first: (1) the starting note answers an ask (`env.about.ask`; for an owner `answer` its question's id) that `asks` holds with a `tree`: that copy, unless the ask is retired or the lookup no longer shows the copy; then the turn runs without `target.tree` and the request's `tree_gone` names the copy, so the role makes a new copy or asks again, and no other copy is picked; (2) the note names a copy's note (`env.about.step` or `about.note` is a `copies[].note`): that copy; (3) the seat has exactly one live copy for the task: that copy; (4) none: no `target.tree`, the task's tree. With two or more live copies and neither (1) nor (2), as for an unscoped `said`, the bridge picks none: the turn runs without `target.tree` and the request's `copies` lists them all, so the role picks one. Recording: the builder runs `tree record TREE --build ID` with the request's `tree`. Absent everywhere: the task's tree, `<host>=<repo>=<issue>`."
+              "description": "Added (card): each copy the turn made, used or removed, with the messages queued from it. The bridge takes them by the trusted lookup at the turn's end: a made copy it did not already record (the turn sent nothing from it) is recorded; a standing copy's messages are admitted as a relay `send` with that `tree` would be; a removed copy is taken off and its outstanding asks retired, and its entry queues nothing. The copy flow (naming, admitting, removing, following up, recording; workflows 9 and 10) is stated once, in doc.bridge.task `copies`."
             }
           },
           "required": [
             "outcome",
             "messages"
           ],
-          "description": "The turn result: v2 TurnOut.outcome, with the checked messages.",
+          "description": "The turn result: v2 TurnOut.outcome, with the checked messages. Left out of `TurnOut`: `binding_idx` (the request's `binding` names it) and `audit_tree` (the review registration captured before the run), the bridge's own.",
           "oneOf": [
             {
               "properties": {

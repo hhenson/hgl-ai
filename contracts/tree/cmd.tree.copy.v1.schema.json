@@ -22,7 +22,7 @@
             "seat",
             "builder"
           ],
-          "description": "Added (card): the tree's one user: the seat (its turns and the builds it asked for), or the builder, on a host where no seat has the task. Absent: the seat."
+          "description": "Added (card): the tree's one user: `seat`, the seat named in `seat` (its turns and the builds it asked for), or `builder`, the builder, on a host where no seat has the task. Absent: `seat`. One name and one value type in every tree contract (cmd.tree.make, cmd.tree.copy, cmd.tree.list, evt.bridge.host)."
         },
         "task": {
           "type": "object",
@@ -56,7 +56,7 @@
             },
             "title": {
               "type": "string",
-              "minLength": 1
+              "description": "v2 Create::Implement.title: the branch's title, which may be `\"\"` (v2 writes it where the note's text starts with a newline, crates/roles/src/turn.rs)."
             },
             "base": {
               "type": "string",
@@ -82,12 +82,30 @@
             "stamp": {
               "type": "object",
               "description": "v2 ReviewStamp (contracts/roles note.review)."
+            },
+            "delivery": {
+              "type": "object",
+              "properties": {
+                "stream_created": {
+                  "type": "integer",
+                  "description": "v2 DeliveryStamp.stream_created: v2's HGL_NOTES generation (i128) of the note's stream."
+                },
+                "seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "v2 DeliveryStamp.seq: the note's stream sequence."
+                }
+              },
+              "required": [
+                "seq"
+              ],
+              "description": "Added: v2's DeliveryStamp, the `seq` that Trees::create_for_checked takes ((stream_created, seq); stream_created absent: Trees::create_for's legacy None) (crates/bus/src/lib.rs), which v2 carries beside the Create (Job.create, each set_trees entry, crates/bridge/src/turn.rs): the delivery of the note that selected this tree. A new tree writes it to task.json (Trees::create_for_checked, crates/tree/src/lib.rs) as `seq`, `notes_stream` (stream_created) and `created_stream` (the same), which `unfinished_assign` and `effective_seq` read; a kept tree keeps its own. Absent or null `stream_created` in task.json is a legacy tree's. Absent: v2 Trees::create, with no note."
             }
           },
           "required": [
             "kind"
           ],
-          "description": "v2 Create.",
+          "description": "v2 Create. Added: `delivery`.",
           "oneOf": [
             {
               "properties": {
@@ -156,7 +174,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.copy: `hgl-ai tree copy --request FILE --json`: a second tree of the task at a commit, sharing its git objects, for one purpose and one user. From v2 Trees::create with Create::Review. The copy is named by its own key: `tree remove KEY` removes it alone, and the task's tree and other copies stay. Exit 0 needs the request and the result; an error (exit 1, 3, 10) may lack the request, where FILE is missing or bad.",
+  "description": "cmd.tree.copy: `hgl-ai tree copy --request FILE --json`: a second tree of the task at a commit, sharing its git objects, for one purpose and one user. From v2 Trees::create with Create::Review. The copy is named by its own key: `tree remove KEY` removes it alone, and the task's tree and other copies stay. Exit 0 needs the request and the result; an error (exit 1, 2, 3, 10) may lack the request, where FILE is missing or bad.",
   "oneOf": [
     {
       "properties": {
@@ -170,7 +188,7 @@
           "properties": {
             "key": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
               "description": "The copy's key, `<host>=<repo>=<issue>=<purpose>-<n>`, n assigned by tree: remove, set-branch and record take it for this copy alone; its purpose is the request's (the schema checks it). Reader check: its repo and issue are the request's task's."
             },
             "dir": {
@@ -188,7 +206,7 @@
                 "seat": {
                   "type": "string",
                   "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-                  "description": "A seat."
+                  "description": "v2 TaskFile.seat: the seat that has the tree. Absent where `user` is `builder`."
                 },
                 "repo": {
                   "type": "string",
@@ -350,17 +368,47 @@
                 "local_branch": {
                   "type": "string",
                   "minLength": 1
+                },
+                "user": {
+                  "enum": [
+                    "seat",
+                    "builder"
+                  ],
+                  "description": "Added (card): the request's `user`, written to task.json, which `tree list` gives as the row's `user`."
                 }
               },
               "required": [
-                "seat",
                 "repo",
                 "issue",
                 "base",
                 "start",
                 "created_at"
               ],
-              "description": "v2 TaskFile, task.json (crates/proto/src/task_tree.rs). Left out: none."
+              "description": "v2 TaskFile, task.json (crates/proto/src/task_tree.rs). Left out: none. Added: `user`. A tree made for the builder (`user` `builder`) has no `seat`: v2's TaskFile requires one, but v2 makes no tree for the builder, so only v3's tree reads such a file, and `builder` in `seat` would name a seat.",
+              "oneOf": [
+                {
+                  "properties": {
+                    "user": {
+                      "const": "seat"
+                    }
+                  },
+                  "required": [
+                    "seat"
+                  ],
+                  "description": "A seat's tree (`user` absent: v2's file): its seat."
+                },
+                {
+                  "properties": {
+                    "user": {
+                      "const": "builder"
+                    }
+                  },
+                  "required": [
+                    "user"
+                  ],
+                  "description": "The builder's tree: no seat."
+                }
+              ]
             },
             "reused": {
               "type": "boolean",
@@ -398,7 +446,7 @@
             "result": {
               "properties": {
                 "key": {
-                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review)-[1-9][0-9]{0,5}$"
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review)-[1-9][0-9]{0,5}$"
                 }
               }
             }
@@ -417,7 +465,7 @@
             "result": {
               "properties": {
                 "key": {
-                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(debug)-[1-9][0-9]{0,5}$"
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(debug)-[1-9][0-9]{0,5}$"
                 }
               }
             }
@@ -436,7 +484,7 @@
             "result": {
               "properties": {
                 "key": {
-                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test)-[1-9][0-9]{0,5}$"
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test)-[1-9][0-9]{0,5}$"
                 }
               }
             }
@@ -455,7 +503,7 @@
             "result": {
               "properties": {
                 "key": {
-                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(gate)-[1-9][0-9]{0,5}$"
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(gate)-[1-9][0-9]{0,5}$"
                 }
               }
             }
@@ -469,6 +517,7 @@
         "exit": {
           "enum": [
             1,
+            2,
             3,
             10
           ]
@@ -496,7 +545,8 @@
           ],
           "description": "What went wrong, for a person and a reader."
         }
-      }
+      },
+      "description": "An error. Exit 2 is a usage error (clap, crates/hgl-ai/src/main.rs): usage on stderr and no `result`."
     }
   ]
 }

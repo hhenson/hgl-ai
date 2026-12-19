@@ -46,11 +46,11 @@
                 "description": "Added (#2386): the row's key (cmd.tree.make, cmd.tree.copy). A tree's key names one checkout on one host, in fields that `=` parts (no host, repository or seat holds `=`), so the three forms never meet: a task's tree `<host>=<repo>=<issue>`, one per task and host, whoever its user (a seat, or the builder), so a handoff keeps it; a copy `<host>=<repo>=<issue>=<purpose>-<n>`, purpose review, debug, test or gate and n assigned by tree; a main tree `<host>=<repo>`. Absent only from a v2 row of a task's tree, whose name is v2's tree_key. Each row kind narrows it to its own form. Reader check: the key names the row: its host is the row's `host`, and its repo and issue are the row's task (its repo, for a main row); for v2's form, also its seat is the row's `seat`, and `-review` is there exactly when `review` is true. A reader refuses a row whose key names another tree, so `tree remove KEY` acts on the row it read.",
                 "oneOf": [
                   {
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
                     "description": "v3's key."
                   },
                   {
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
                     "description": "v2's tree_key, of a tree v2 made (also v2's review tree): a task row only."
                   }
                 ]
@@ -58,7 +58,7 @@
               "seat": {
                 "type": "string",
                 "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-                "description": "A seat."
+                "description": "A seat: v2 TreeRecord.seat, the seat the tree is for; the seat that has it where `user` is `seat`. Absent from a row the builder has (`user` `builder`) where no seat has the task. `builder` here is a seat's name (v2 RESERVED_SEATS does not hold it), never the builder."
               },
               "repo": {
                 "type": "string",
@@ -213,12 +213,14 @@
                 "description": "Added (card): a copy's purpose."
               },
               "user": {
-                "type": "string",
-                "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-                "description": "Added (card): who has the tree now, a seat or `builder`; absent where none has it."
+                "enum": [
+                  "seat",
+                  "builder"
+                ],
+                "description": "Added (card): who has the tree now: `seat`, the seat named in `seat`, or `builder`, the builder, on a host where no seat has the task. Absent: none has it, or v2's row. One name and one value type in every tree contract (cmd.tree.make, cmd.tree.copy, cmd.tree.list, evt.bridge.host)."
               }
             },
-            "description": "v2 TreeRecord (crates/proto/src/records.rs), with list's age_secs and stale. Left out of TreeRecord: none. Added: key (#2386), repo, kind, purpose, user (card).",
+            "description": "v2 TreeRecord (crates/proto/src/records.rs), with list's age_secs and stale. Left out of TreeRecord: none. Added: key (#2386), repo, kind, purpose, user (card). A row requires `seat` where a seat has the tree, not where the builder has it.",
             "oneOf": [
               {
                 "properties": {
@@ -229,11 +231,11 @@
                     "type": "string",
                     "oneOf": [
                       {
-                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}$",
+                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}$",
                         "description": "v3's task tree."
                       },
                       {
-                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
                         "description": "v2's tree_key, of a tree v2 made: also v2's review tree."
                       }
                     ],
@@ -242,14 +244,37 @@
                 },
                 "required": [
                   "host",
-                  "seat",
                   "task",
                   "review",
                   "path",
                   "branch",
                   "created_at"
                 ],
-                "description": "A task's tree, and v2's review tree: v2 TreeRecord whole."
+                "description": "A task's tree, and v2's review tree: v2 TreeRecord whole.",
+                "oneOf": [
+                  {
+                    "properties": {
+                      "user": {
+                        "const": "seat"
+                      }
+                    },
+                    "required": [
+                      "seat"
+                    ],
+                    "description": "A seat has the task's tree, or none does (`user` absent): it names its seat, as v2's row does."
+                  },
+                  {
+                    "properties": {
+                      "user": {
+                        "const": "builder"
+                      }
+                    },
+                    "required": [
+                      "user"
+                    ],
+                    "description": "The builder has the task's tree: `seat` is not required."
+                  }
+                ]
               },
               {
                 "properties": {
@@ -258,7 +283,7 @@
                   },
                   "key": {
                     "type": "string",
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
                     "description": "A copy's key; reader check: its host, repo and issue are the row's, and its purpose is the row's `purpose`."
                   }
                 },
@@ -266,13 +291,36 @@
                   "kind",
                   "key",
                   "host",
-                  "seat",
                   "task",
                   "path",
                   "created_at",
                   "purpose"
                 ],
-                "description": "A copy, by its own key."
+                "description": "A copy, by its own key.",
+                "oneOf": [
+                  {
+                    "properties": {
+                      "user": {
+                        "const": "seat"
+                      }
+                    },
+                    "required": [
+                      "seat"
+                    ],
+                    "description": "A seat has the copy, or none does (`user` absent): it names its seat, as v2's row does."
+                  },
+                  {
+                    "properties": {
+                      "user": {
+                        "const": "builder"
+                      }
+                    },
+                    "required": [
+                      "user"
+                    ],
+                    "description": "The builder has the copy: `seat` is not required."
+                  }
+                ]
               },
               {
                 "properties": {
@@ -281,8 +329,12 @@
                   },
                   "key": {
                     "type": "string",
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
                     "description": "A main tree's key."
+                  },
+                  "user": {
+                    "const": "builder",
+                    "description": "Only the builder has a main tree."
                   }
                 },
                 "required": [
@@ -307,7 +359,10 @@
       "properties": {
         "exit": {
           "enum": [
-            1
+            1,
+            2,
+            3,
+            10
           ]
         },
         "result": {
@@ -333,7 +388,8 @@
           ],
           "description": "What went wrong, for a person and a reader."
         }
-      }
+      },
+      "description": "An error. Exit 2 is a usage error (clap, crates/hgl-ai/src/main.rs): usage on stderr and no `result`."
     }
   ]
 }

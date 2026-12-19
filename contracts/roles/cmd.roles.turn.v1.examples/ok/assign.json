@@ -7,6 +7,7 @@
   "exit": 0,
   "request": {
     "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "notes_stream": 1734500000000000000,
     "seat": "seat-a",
     "role": "implementor",
     "binding": {
@@ -22,7 +23,11 @@
     },
     "create": {
       "kind": "implement",
-      "title": "Fix drain"
+      "title": "Fix drain",
+      "delivery": {
+        "stream_created": 1734500000000000000,
+        "seq": 115923
+      }
     },
     "notes": [
       {

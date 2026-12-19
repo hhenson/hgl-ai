@@ -1,0 +1,25 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": [
+    {
+      "host": "Host_A",
+      "key": "Host_A=demo=12=debug-1",
+      "seat": "seat-d",
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "review": true,
+      "path": "work/demo-12.debug-1",
+      "branch": null,
+      "created_at": "20261218T170100Z",
+      "age_secs": 600,
+      "kind": "copy",
+      "purpose": "debug",
+      "user": "seat"
+    }
+  ]
+}
