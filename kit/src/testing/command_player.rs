@@ -3,19 +3,20 @@
 //!
 //! The program is a small launcher script that runs the test program itself, into the
 //! test that [`command_player_test!`](crate::command_player_test) defines. A test target
-//! that uses a player puts that macro in once. Each `ok` example of the contract is
-//! `{"args": [...], "request": ..., "result": ..., "exit": N}`; a run answers with the
-//! first whose `args` are its own, or with the example that [`CommandPlayer::answer`]
-//! chose. Every run is kept, for the test to check what the unit asked.
+//! that uses a player puts that macro in once. It answers with the first `ok` example
+//! matching the arguments and file contents, or the one [CommandPlayer::answer] chose.
+//! Every run is kept for the test to check what the unit asked.
 
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::command::{self, Arg};
 use crate::testing::player::Contracts;
 
 const DIR_ENV: &str = "HGL_AI_KIT_PLAY";
-const OUT_ENV: &str = "HGL_AI_KIT_PLAY_OUT";
+const ERR_ENV: &str = "HGL_AI_KIT_PLAY_ERR";
 const ARGC_ENV: &str = "HGL_AI_KIT_ARGC";
 const ARG_ENV: &str = "HGL_AI_KIT_ARG_";
 /// The name of the test that a stand-in runs as.
@@ -56,6 +57,7 @@ impl CommandPlayer {
         let write = |name: &str, text: String| {
             std::fs::write(dir.join(name), text).map_err(|e| format!("{name}: {e}"))
         };
+        write("words.json", "[]".into())?;
         write("examples.json", Value::Array(examples).to_string())?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let program = launcher(dir, &exe)?;
@@ -69,12 +71,18 @@ impl CommandPlayer {
         &self.program
     }
 
+    /// The words of this command before its examples' arguments, empty by default.
+    pub fn words(&self, words: &[&str]) -> Result<(), String> {
+        std::fs::write(self.dir.join("words.json"), json!(words).to_string())
+            .map_err(|e| e.to_string())
+    }
+
     /// Answer every later run with the example in the file `name` (`ok/<name>`).
     pub fn answer(&self, name: &str) -> Result<(), String> {
         std::fs::write(self.dir.join("answer"), name).map_err(|e| e.to_string())
     }
 
-    /// Each run so far: `{"args": [...], "request": ...}`, in order.
+    /// Each run's arguments after the words, request, binding and input, in order.
     pub fn runs(&self) -> Vec<Value> {
         std::fs::read_to_string(self.dir.join("runs.jsonl"))
             .unwrap_or_default()
@@ -169,10 +177,10 @@ fn launcher(dir: &Path, exe: &Path) -> Result<PathBuf, String> {
         r#"#!/bin/sh
 i=0
 for a in "$@"; do export "{ARG_ENV}$i=$a"; i=$((i+1)); done
-export {ARGC_ENV}=$i {DIR_ENV}={dir} {OUT_ENV}={dir}/out.$$
-{serve} >/dev/null
+export {ARGC_ENV}=$i {DIR_ENV}={dir} {ERR_ENV}={dir}/out.$$
+{serve} 2>&1 >/dev/null
 code=$?
-if [ -f "${OUT_ENV}" ]; then cat "${OUT_ENV}"; rm -f "${OUT_ENV}"; fi
+if [ -f "${ERR_ENV}" ]; then cat "${ERR_ENV}" >&2; rm -f "${ERR_ENV}"; fi
 exit $code
 "#,
         dir = shell_quote(&dir.display().to_string()),
@@ -192,10 +200,10 @@ fn launcher(dir: &Path, exe: &Path) -> Result<PathBuf, String> {
          set \"{ARG_ENV}%i%=%~1\"\r\nset /a i+=1\r\nshift\r\ngoto args\r\n:run\r\n\
          set {ARGC_ENV}=%i%\r\nset \"{DIR_ENV}={dir}\"\r\n\
          :reserve\r\nset \"out={dir}\\out.%RANDOM%%RANDOM%\"\r\n\
-         mkdir \"%out%\" || if exist \"%out%\" (goto reserve) else (exit /b 1)\r\nset \"{OUT_ENV}=%out%\\out.txt\"\r\n\
-         \"{exe}\" {TEST} --exact --quiet --nocapture --test-threads 1 >nul\r\n\
+         mkdir \"%out%\" || if exist \"%out%\" (goto reserve) else (exit /b 1)\r\nset \"{ERR_ENV}=%out%\\out.txt\"\r\n\
+         \"{exe}\" {TEST} --exact --quiet --nocapture --test-threads 1 2>&1 >nul\r\n\
          set code=%errorlevel%\r\n\
-         if exist \"%{OUT_ENV}%\" type \"%{OUT_ENV}%\"\r\nrmdir /s /q \"%out%\"\r\nexit /b %code%\r\n",
+         if exist \"%{ERR_ENV}%\" type \"%{ERR_ENV}%\" 1>&2\r\nrmdir /s /q \"%out%\"\r\nexit /b %code%\r\n",
         dir = dir.display(),
         exe = exe.display(),
     );
@@ -208,68 +216,108 @@ pub fn serve_if_asked() {
     let Some(dir) = std::env::var_os(DIR_ENV).map(PathBuf::from) else {
         return;
     };
-    let (code, out) = match serve(&dir) {
-        Ok(answer) => answer,
+    // The launcher discards libtest's stdout and gives its own stdout to our stderr.
+    // A caller can read each line before it sends the next line of input.
+    let code = match serve(
+        &dir,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stderr().lock(),
+    ) {
+        Ok(code) => code,
         Err(e) => {
-            eprintln!("command player: {e}");
-            (1, String::new())
+            if let Some(file) = std::env::var_os(ERR_ENV) {
+                let _ = std::fs::write(file, format!("command player: {e:#}\n"));
+            }
+            1
         }
     };
-    if let Some(file) = std::env::var_os(OUT_ENV) {
-        let _ = std::fs::write(file, out);
-    }
     std::process::exit(code);
 }
 
-fn serve(dir: &Path) -> Result<(i32, String), String> {
-    let argc: usize = std::env::var(ARGC_ENV)
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .ok_or("no arguments were passed")?;
+fn serve(dir: &Path, stdin: &mut dyn BufRead, out: &mut dyn Write) -> anyhow::Result<i32> {
+    let argc: usize = std::env::var(ARGC_ENV)?.parse()?;
     let args: Vec<String> = (0..argc)
         .map(|i| std::env::var(format!("{ARG_ENV}{i}")).unwrap_or_default())
         .collect();
-    let (plain, request) = split(&args)?;
-    let mut run = json!({ "args": plain });
-    if let Some(request) = &request {
-        run["request"] = request.clone();
+    let words: Vec<String> = serde_json::from_slice(&std::fs::read(dir.join("words.json"))?)?;
+    let examples: Vec<Value> = serde_json::from_slice(&std::fs::read(dir.join("examples.json"))?)?;
+    let forced = std::fs::read_to_string(dir.join("answer")).ok();
+    let mut run = json!({});
+    let plain = split(&args, |key, path| {
+        run[key] = command::read_json(path, stdin)?;
+        Ok(())
+    })?;
+    let rest = plain.strip_prefix(words.as_slice());
+    run["args"] = json!(rest.unwrap_or(&plain));
+
+    let mut chosen = None;
+    for entry in &examples {
+        let ex = &entry["example"];
+        let matches = match &forced {
+            Some(name) => entry["name"] == name.trim(),
+            None => rest.is_some() && matches_example(ex, &run)?,
+        };
+        if matches {
+            chosen = Some(ex);
+            break;
+        }
+    }
+    if let Some(ex) = chosen {
+        if let Some(lines) = ex["lines"].as_array() {
+            for line in lines {
+                command::write_line(out, line)?;
+            }
+        }
+        if ex.get("input").is_some() {
+            let mut input = String::new();
+            anyhow::ensure!(stdin.read_line(&mut input)? > 0, "missing input");
+            run["input"] = input.trim_end_matches(['\r', '\n']).into();
+        }
     }
     let mut runs = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("runs.jsonl"))
-        .map_err(|e| e.to_string())?;
-    std::io::Write::write_all(&mut runs, format!("{run}\n").as_bytes())
-        .map_err(|e| e.to_string())?;
-    let text = std::fs::read_to_string(dir.join("examples.json")).map_err(|e| e.to_string())?;
-    let examples: Vec<Value> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let forced = std::fs::read_to_string(dir.join("answer")).ok();
-    // By the arguments and the request, unless an answer was chosen.
-    let chosen = examples
-        .iter()
-        .find(|e| match &forced {
-            Some(name) => e["name"] == name.trim(),
-            None => {
-                let ex = &e["example"];
-                ex["args"] == json!(plain) && ex.get("request") == request.as_ref()
-            }
-        })
-        .map(|e| &e["example"])
-        .ok_or_else(|| format!("no example answers {plain:?} with {request:?}"))?;
-    let code = chosen["exit"].as_i64().unwrap_or(0) as i32;
-    let out = match chosen.get("result") {
-        Some(result) => format!("{result}\n"),
-        None => String::new(),
-    };
-    Ok((code, out))
+        .open(dir.join("runs.jsonl"))?;
+    runs.write_all(format!("{run}\n").as_bytes())?;
+    let chosen = chosen.ok_or_else(|| anyhow::anyhow!("no example answers {plain:?}"))?;
+    if let Some(result) = chosen.get("result") {
+        writeln!(out, "{result}")?;
+        out.flush()?;
+    }
+    Ok(chosen["exit"].as_i64().unwrap_or(0) as i32)
 }
 
-/// The arguments and the request, as [`crate::command::parse`] reads them for the
-/// command itself: `--json`, `--host-file FILE` and `--request FILE` taken out, and the
-/// request read within its limit: absent, or present, `null` too.
-fn split(args: &[String]) -> Result<(Vec<String>, Option<Value>), String> {
-    let ctx = crate::command::parse(args, &mut std::io::stdin()).map_err(|e| format!("{e:#}"))?;
-    Ok((ctx.args, ctx.request))
+fn matches_example(ex: &Value, run: &Value) -> anyhow::Result<bool> {
+    let args: Vec<String> = serde_json::from_value(ex["args"].clone())?;
+    let mut complete = true;
+    let plain = split(&args, |key, _| {
+        complete &= ex.get(key).is_some();
+        Ok(())
+    })?;
+    Ok(complete
+        && json!(plain) == run["args"]
+        && ex.get("request") == run.get("request")
+        && ex.get("binding") == run.get("binding"))
+}
+
+/// Read the run's files, never the paths in the example.
+fn split(
+    args: &[String],
+    mut file: impl FnMut(&str, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<String>> {
+    let mut plain = Vec::new();
+    for arg in command::arguments(args, true) {
+        match arg? {
+            Arg::Word(a) => plain.push(a.to_owned()),
+            Arg::Json
+            | Arg::File {
+                flag: "--host-file",
+                ..
+            } => {}
+            Arg::File { flag, path, .. } => file(&flag[2..], path)?,
+        }
+    }
+    Ok(plain)
 }
 
 #[cfg(test)]
@@ -302,9 +350,9 @@ mod tests {
         ];
         let args: Vec<String> = args.map(String::from).to_vec();
         assert_eq!(
-            split(&args).unwrap(),
-            (vec!["say".into(), "--loud".into()], None)
+            split(&args, |_, _| unreachable!()).unwrap(),
+            ["say", "--loud"]
         );
-        assert!(split(&["--host-file".into()]).is_err());
+        assert!(split(&["--host-file".into()], |_, _| unreachable!()).is_err());
     }
 }
