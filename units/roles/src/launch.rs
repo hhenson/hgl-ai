@@ -215,7 +215,9 @@ impl Run {
         }
         if r["quota"] == true {
             ensure!(
-                code == 1 && r["ended"]["kind"] == "exited" && r["result_ok"] == false,
+                code == 1
+                    && r["ended"]["kind"] == "exited"
+                    && matches!(r.get("result_ok"), Some(Value::Bool(false) | Value::Null)),
                 "inconsistent quota result"
             );
             self.quota = true;
@@ -370,7 +372,10 @@ pub async fn launch(
     seat?;
     run.capture = crate::record::capture(&session, &run.result);
     run.complete_adaptor(code)?;
-    written?;
+    // An adaptor can report a spent allowance before reading the prompt.
+    if !run.quota {
+        written?;
+    }
     Ok(())
 }
 

@@ -692,6 +692,42 @@ fn cap_and_pre_spawn_failures_name_the_start_error() {
 }
 
 #[test]
+fn quota_without_a_vendor_result_keeps_result_ok_null() {
+    let f = Fixture::new();
+    f.run.answer("claude-quota.json").unwrap();
+    // A rejected rate_limit_event can be the last vendor event.
+    f.adaptor(
+        r#"run/program "$@" >seat-lines || code=$?
+sed 's/"result_ok":false/"result_ok":null/' seat-lines
+exit "$code""#,
+    );
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "quota", "{r}");
+    assert_eq!(r["run"].get("result_ok"), Some(&Value::Null));
+    assert!(r.get("failure").is_none());
+    f.pushed(&r);
+}
+
+#[test]
+fn quota_before_reading_the_prompt_survives_a_closed_pipe() {
+    let f = Fixture::new();
+    f.run.answer("claude-quota.json").unwrap();
+    script(
+        &f.root.join("bin/seat-claude"),
+        r#"if [ "$1" = where ]; then exec location/program "$@"; fi
+exec run/program "$@" </dev/null"#,
+    );
+    let mut j = assign();
+    // Exceed the pipe capacity so the prompt cannot finish before exit.
+    j["thread"]["text"]["issue"]["body"] = json!("x".repeat(512 * 1024));
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "quota", "{r}");
+    assert_eq!(r["run"]["result_ok"], false);
+    assert!(r.get("failure").is_none());
+    f.pushed(&r);
+}
+
+#[test]
 fn quota_cannot_mask_a_status_mismatch_or_bad_stdout() {
     let f = Fixture::new();
     f.run.answer("claude-quota.json").unwrap();
