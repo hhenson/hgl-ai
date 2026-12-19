@@ -114,6 +114,13 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     let lane = Lane::new(cfg).await?;
     let _lock = crate::lock::FileLock::try_lock(&lane.cfg.root.join("builder.lock"))?
         .context("already serving")?;
+    // Only the successor holding the service lock consumes a handover.
+    if let Some(d) = h.doc_get(&key).await?
+        && d.value["state"] == "handover"
+    {
+        h.doc_update(&key, json!({"state":"active"}), d.revision)
+            .await?;
+    }
     let worker = Worker::new(lane);
     let mut ownership = worker.start(h.clone()).await?;
     let running = Builder::<Worker>::service(h.clone())
@@ -132,6 +139,7 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         }
     }
     running.stop().await?;
+    worker.quiesce();
     worker.drained().await;
     ownership.abort();
     display(json!({"stopped":true}))

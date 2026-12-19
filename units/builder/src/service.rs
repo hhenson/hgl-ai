@@ -24,6 +24,7 @@ use std::{
 mod landing;
 mod owner;
 mod progress;
+mod queue;
 #[cfg(test)]
 mod tests;
 type Bus = Arc<dyn Hub>;
@@ -130,6 +131,7 @@ pub struct Worker {
     slots: Arc<tokio::sync::Semaphore>,
     main_tree: Arc<tokio::sync::Semaphore>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
+    shutdown: Cancel,
     finished: Arc<tokio::sync::Notify>,
 }
 impl Worker {
@@ -142,6 +144,7 @@ impl Worker {
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             main_tree: Arc::new(tokio::sync::Semaphore::new(1)),
             cleanup: Default::default(),
+            shutdown: Cancel::default(),
         }
     }
     fn initial(&self, h: &dyn Hub, id: &str, asked: Value) -> Value {
@@ -215,30 +218,14 @@ impl Worker {
         if d.value["status"] != "queued" {
             return Ok(());
         }
-        let r = &mut d.value;
-        // An end request must be able to stop a queued build even when
-        // every execution slot is occupied.
-        // Every unit of a landing uses the repository's one main tree.
-        // Wait for siblings outside the execution slots.
-        let mut main_guard = if matches!(r["purpose"].as_str(), Some("artifact" | "release")) {
-            Some(acquire(&self.main_tree, cancel).await?)
-        } else {
-            None
+        let Some((mut main_guard, permit)) = self.claim(h.as_ref(), &mut d, cancel).await? else {
+            return Ok(());
         };
-        let permit = acquire(&self.slots, cancel).await?;
-        ensure!(
-            r["status"] == "queued" && r["host"] == self.lane.cfg.host,
-            "not this lane's queued work"
-        );
-        r["status"] = "running".into();
-        d.revision = h.doc_update(&d.name, r.clone(), d.revision).await?;
+        let r = &mut d.value;
         let b = asked_body(&r["asked"]);
-        if h.doc_get(&format!("doc.builder.control.{}", self.lane.cfg.host))
-            .await?
-            .is_some_and(|d| d.value["state"] != "active")
-            || b["platform"]
-                .as_str()
-                .is_some_and(|p| p != self.lane.exec.platform().as_str())
+        if b["platform"]
+            .as_str()
+            .is_some_and(|p| p != self.lane.exec.platform().as_str())
             || b["arch"].as_str().is_some_and(|a| a != self.lane.arch)
             || b["host"].as_str().is_some_and(|a| a != self.lane.cfg.host)
         {

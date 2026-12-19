@@ -266,3 +266,64 @@ async fn task_removal_waits_for_the_landed_artifact_and_survives_restart() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_drain_records_new_builds_and_starts_them_on_resume() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let key_control = "doc.builder.control.host-a";
+    let rev = h
+        .doc_create(key_control, json!({"state":"draining"}))
+        .await
+        .unwrap();
+    let r = record(FIRST, "queued");
+    h.doc_create(&key(FIRST), r).await.unwrap();
+    let mut d = get(h.as_ref(), FIRST).await.unwrap();
+    let stop = Cancel::default();
+    let claim = worker.claim(h.as_ref(), &mut d, &stop);
+    tokio::pin!(claim);
+    assert!(claim.as_mut().now_or_never().is_none());
+    assert_eq!(
+        get(h.as_ref(), FIRST).await.unwrap().value["status"],
+        "queued"
+    );
+    h.doc_update(key_control, json!({"state":"active"}), rev)
+        .await
+        .unwrap();
+    assert!(claim.await.unwrap().is_some());
+    assert_eq!(
+        get(h.as_ref(), FIRST).await.unwrap().value["status"],
+        "running"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let r = record(FIRST, "queued");
+    h.doc_create(&key(FIRST), r).await.unwrap();
+    let mut d = get(h.as_ref(), FIRST).await.unwrap();
+    let permit = worker.slots.acquire().await.unwrap();
+    let stop = Cancel::default();
+    let claim = worker.claim(h.as_ref(), &mut d, &stop);
+    tokio::pin!(claim);
+    assert!(claim.as_mut().now_or_never().is_none());
+    h.doc_create("doc.builder.control.host-a", json!({"state":"draining"}))
+        .await
+        .unwrap();
+    drop(permit);
+    assert!(claim.as_mut().now_or_never().is_none());
+    assert_eq!(
+        get(h.as_ref(), FIRST).await.unwrap().value["status"],
+        "queued"
+    );
+    worker.quiesce();
+    assert!(claim.await.unwrap().is_none());
+    assert_eq!(
+        get(h.as_ref(), FIRST).await.unwrap().value["status"],
+        "queued"
+    );
+}
