@@ -81,10 +81,6 @@ async fn service() {
         &[root],
         Path::new("unit.toml"),
         |p| {
-            // The seat reads envelopes from its own two inbox subjects.
-            // reads_of only derives note filters from note body contracts.
-            p.hub
-                .reads("bridge", &["note.desk".into(), "note.control.desk".into()]);
             p.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", rules(json!([])));
         },
         |hub| async move {
@@ -94,7 +90,16 @@ async fn service() {
         },
     )
     .await;
-    report.assert_clean();
+    // #2540: kit only sees static Service::consume filters. Exercise the
+    // dynamic seat consumers below with the same manifest read limits.
+    let expected: Vec<_> = unit()
+        .consumes
+        .into_iter()
+        .filter(|id| id.starts_with("note."))
+        .map(|id| format!("bridge consumes {id} but reads no subject of it"))
+        .collect();
+    assert_eq!(report.findings, expected);
+    assert!(report.played.iter().any(|f| f.ends_with("end-wait.json")));
 }
 
 struct H {
@@ -116,6 +121,7 @@ impl H {
     async fn new(holds: Value) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut p = Player::new(&[contracts()]).unwrap();
+        p.limit_reads(&unit());
         p.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", rules(holds));
         let findings = p.supply_docs(&unit()).await;
         assert!(findings.is_empty(), "{findings:?}");
@@ -943,5 +949,202 @@ async fn a_lost_seat_lease_stops_the_seat() {
     assert_eq!(h.record().await["serving"], "other");
     assert!(h.roles.runs().is_empty());
     running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retired_seat_recovers_admission_and_unpublished_ends_without_new_work() {
+    for decided in [false, true] {
+        let mut h = H::new(json!([])).await;
+        let running = h.start().await;
+        h.state("idle", None).await;
+        h.p.connect(&h.p.identity("bridge"))
+            .doc_create(
+                "doc.bridge.note.cut",
+                json!({"note":"cut","seat":{"kind":"control","name":"desk"}}),
+            )
+            .await
+            .unwrap();
+        let admitted = h.p.hub.gate("wrote:doc.bridge.note.cut");
+        h.send("cut").await;
+        admitted.reached().await;
+        let turn = h.record().await["turn"].clone();
+        if decided {
+            let gate = h.p.hub.gate(&format!("wrote:{SEAT}"));
+            admitted.open();
+            gate.reached().await;
+        }
+        running.stop().await.unwrap();
+        h.change(json!({})).await;
+        let extra = h.send("extra").await;
+        let mut running = h.start().await;
+        h.check_loop(&mut running).await;
+        let events = h.events("evt.bridge.turn");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].env.id, turn["end_id"]);
+        if decided {
+            assert_eq!(events[1].body["outcome"], "clean");
+        } else {
+            assert_eq!(events[1].body["ending"]["kind"], "restart");
+        }
+        let record = h.record().await;
+        assert!(record.get("serving").is_none());
+        assert_eq!(record["turns"][0]["published"], true);
+        assert_eq!(h.roles.runs().len(), usize::from(decided));
+        assert!(h.p.hub.events(&extra).is_empty());
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clear_after_the_first_held_beat_still_gets_one_answer() {
+    let mut h = H::new(json!([])).await;
+    let key = format!("doc.bridge.drains.{PLAYED_HOST}");
+    h.p.connect(&h.p.identity("bridge"))
+        .doc_create(&key, json!({}))
+        .await
+        .unwrap();
+    let running = h.start().await;
+    h.state("idle", None).await;
+    let first = h.p.hub.gate(&format!("wrote:{key}"));
+    h.change(rules(json!([restart()]))).await;
+    first.reached().await;
+    assert_eq!(
+        h.events("evt.bridge.seat").last().unwrap().body["state"],
+        "idle"
+    );
+    let decision = h.p.hub.gate(&format!("put:{key}"));
+    first.open();
+    decision.reached().await;
+    assert_eq!(
+        h.events("evt.bridge.seat").last().unwrap().body["state"],
+        "held"
+    );
+    running.stop().await.unwrap();
+    h.change(rules(json!([]))).await;
+    let mut running = h.start().await;
+    h.check_loop(&mut running).await;
+    let events = h.events("evt.bridge.drain");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].body["outcome"], "not-stopped");
+    running.stop().await.unwrap();
+    h.check();
+}
+
+fn cancel(ask: &str, seat: &str) -> Value {
+    json!({"wait":{"seat":{"kind":"control","name":seat},"task":{"repo":"demo","issue":12},"ask":ask},
+        "decision":{"action":"end"},"reason":"cancel"})
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_cancellation_replays_its_durable_reply_after_a_cut() {
+    let mut h = H::new(json!([])).await;
+    h.p.connect(&h.p.identity("bridge"))
+        .doc_create(
+            SEAT,
+            json!({"seat":{"kind":"control","name":"desk"},
+        "asks":[{"kind":"build","id":"old","task":{"repo":"demo","issue":12}}]}),
+        )
+        .await
+        .unwrap();
+    let running = h.start().await;
+    h.state("waiting", None).await;
+    let gate = h.p.hub.gate(&format!("wrote:{SEAT}"));
+    let id = h.p.ask("bridge", "run", cancel("old", "desk")).unwrap();
+    gate.reached().await;
+    assert_eq!(h.record().await["asks"], json!([]));
+    assert!(h.p.reply(&id).is_none());
+    assert!(running.stop_unless(std::future::ready(())).await.is_none());
+    let mut running = h.start().await;
+    running.wait(|s| s.answered.contains(&id)).await;
+    let answer = h.p.reply(&id).unwrap();
+    assert_eq!(answer.body["state"], "done");
+    assert_eq!(answer.body["repeated"], true);
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mixed_go_on_and_wait_never_cancels_an_ask() {
+    let mut h = H::new(json!([])).await;
+    h.p.connect(&h.p.identity("bridge"))
+        .doc_create(
+            SEAT,
+            json!({"seat":{"kind":"control","name":"desk"},
+        "asks":[{"kind":"build","id":"old","task":{"repo":"demo","issue":12}}]}),
+        )
+        .await
+        .unwrap();
+    let mut running = h.start().await;
+    h.state("waiting", None).await;
+    let mut mixed = cancel("old", "desk");
+    mixed["turn"] = json!("another");
+    mixed["warning"] = json!("soft-limit-1");
+    mixed["decision"] = json!({"action":"go-on","after_secs":60});
+    assert!(
+        h.p.contracts
+            .check_value("req.bridge.run.v1", &mixed)
+            .is_empty()
+    );
+    let id = h.p.ask("bridge", "run", mixed).unwrap();
+    running.wait(|s| s.answered.contains(&id)).await;
+    assert_eq!(h.p.reply(&id).unwrap().body["state"], "refused");
+    assert_eq!(h.record().await["asks"][0]["id"], "old");
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
+    use futures::StreamExt;
+    let mut h = H::new(json!([])).await;
+    h.roles.answer("assign.json").unwrap();
+    let builder = h.p.connect(&h.p.identity("builder"));
+    let mut builds = builder.requests("builder").await.unwrap();
+    let owner = h.start().await;
+    let place = h.send("asking").await;
+    let d = builds.next().await.unwrap().unwrap();
+    let build = d.message.as_ref().unwrap();
+    let turn = h.record().await["turn"]["id"].clone();
+    // Keep the owner's kit request consumer busy. Its seat loop is free.
+    let gate = h.p.hub.gate("get:doc.bridge.seat.control.missing");
+    h.p.ask("bridge", "run", cancel("other", "missing"))
+        .unwrap();
+    gate.reached().await;
+    let mut opts = h.opts.clone();
+    opts.host = "second".into();
+    let mut second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
+        .await
+        .unwrap();
+    let end =
+        h.p.ask(
+            "bridge",
+            "run",
+            json!({"turn":turn,"decision":{"action":"end"},"reason":"stop"}),
+        )
+        .unwrap();
+    second.wait(|s| s.answered.contains(&end)).await;
+    // The played command has exited, with a result message still in flight.
+    // Only its owner knows that the control channel is closed.
+    assert_eq!(
+        h.p.reply(&end).unwrap().body["reason"],
+        "turn no longer listening"
+    );
+    let wait =
+        h.p.ask("bridge", "run", cancel(&build.env.id, "desk"))
+            .unwrap();
+    second.wait(|s| s.answered.contains(&wait)).await;
+    assert_eq!(h.p.reply(&wait).unwrap().body["state"], "done");
+    assert_eq!(h.record().await["asks"], json!([]));
+    gate.open();
+    builder
+        .answer(build, kit::Reply::refused("no build").body(&build.env.id))
+        .await
+        .unwrap();
+    d.ack().await.unwrap();
+    h.ack(&place).await;
+    second.stop().await.unwrap();
+    owner.stop().await.unwrap();
     h.check();
 }

@@ -29,16 +29,13 @@ impl Unit for Inbox {
     }
 
     async fn request(&self, _: &Ctx, msg: &Message) -> Reply {
-        let allowed = matches!(msg.env.sender.as_str(), "operator" | "coordinator")
-            || (msg.env.sender.starts_with("bridge.")
-                && msg.env.role.as_deref() == Some("controller")
-                && msg.env.seat.is_some());
-        if !allowed
-            || msg.env.kind != "req.bridge.run"
-            || msg.env.v != 1
-            || self.bus.check("req.bridge.run.v1", &msg.body).is_err()
-        {
+        if !routing::valid(&self.bus, msg) {
             return Reply::refused("invalid run request");
+        }
+        match routing::route(&self.bus, msg).await {
+            Ok(Some(reply)) => return reply,
+            Err(_) => return Reply::refused("cannot confirm outcome at serving bridge"),
+            Ok(None) => {}
         }
         let (reply, rx) = oneshot::channel();
         let _ = self
@@ -74,6 +71,7 @@ pub(super) async fn start(
     let drain = Drain::load(&bus, &host).await?;
     let boot_stamp = utc_stamp(boot);
     let state = RunState {
+        retiring_docs: hub.doc_keys(dispatch::CONTROL).await?,
         stopped: drain
             .rows
             .values()
@@ -138,7 +136,7 @@ impl Drain {
 }
 
 impl Bridge {
-    async fn drain(&mut self, current: bool) -> Result<()> {
+    async fn remember_holds(&mut self) -> Result<()> {
         let host = &self.opts.host;
         let mut changed = false;
         for hold in self.state.holds.iter().filter(|h| h.restart_for(host)) {
@@ -148,6 +146,14 @@ impl Bridge {
                     "draining_since":utc_stamp(self.bus.hub.clock().now()),"boot":self.boot}})
             });
         }
+        if changed {
+            self.drain.save(&self.bus).await?;
+        }
+        Ok(())
+    }
+    async fn drain(&mut self, current: bool) -> Result<()> {
+        let host = &self.opts.host;
+        let mut changed = false;
         for (id, row) in &mut self.drain.rows {
             if row["body"].get("outcome").is_none() && !self.state.invalid {
                 if !self
@@ -157,7 +163,11 @@ impl Bridge {
                     .any(|h| h.id == *id && h.restart_for(host))
                 {
                     row["body"]["outcome"] = json!("not-stopped");
-                } else if current && self.turns.is_empty() && self.state.unavailable.is_empty() {
+                } else if current
+                    && self.turns.is_empty()
+                    && self.state.unavailable.is_empty()
+                    && self.state.retiring_docs.is_empty()
+                {
                     row["body"]["boot"] = json!(self.boot);
                     row["body"]["outcome"] = json!("stopped");
                     self.state.stopped = true;
@@ -198,6 +208,7 @@ impl Bridge {
     }
 
     pub(super) async fn reconcile(&mut self) -> Result<()> {
+        self.remember_holds().await?;
         let current =
             !self.state.invalid && dispatch::current(&self.bus, self.state.revision).await?;
         for s in self
@@ -247,6 +258,9 @@ impl Bridge {
                 return Ok(Reply::refused("seat is not served here"));
             };
             let mut doc = seat.doc.lock().await;
+            if let Some(reply) = replay_wait(&doc.value, msg) {
+                return Ok(reply);
+            }
             let mut next = doc.value.clone();
             let Some(asks) = next.get_mut("asks").and_then(Value::as_array_mut) else {
                 return Ok(Reply::refused("seat is not waiting"));
@@ -266,6 +280,13 @@ impl Bridge {
                 }));
             };
             asks.remove(i);
+            let receipts = next
+                .as_object_mut()
+                .unwrap()
+                .entry("wait_ends")
+                .or_insert(json!({}));
+            receipts[&msg.env.id] =
+                json!({"sender":msg.env.sender,"wait":wait,"reply":Reply::done()});
             doc.save(&self.bus, next).await?;
             return Ok(Reply::done());
         }
@@ -278,6 +299,18 @@ impl Bridge {
             return Ok(run.answer(body, &msg.env.sender));
         }
         Ok(Reply::value(json!({"running":false})))
+    }
+}
+
+pub(super) fn replay_wait(value: &Value, msg: &Message) -> Option<Reply> {
+    let saved = value.get("wait_ends")?.get(&msg.env.id)?;
+    if saved["sender"] == msg.env.sender
+        && saved["wait"] == msg.body["wait"]
+        && saved["reply"]["state"] == "done"
+    {
+        Some(Reply::done().repeated())
+    } else {
+        Some(Reply::refused("request ID already used"))
     }
 }
 

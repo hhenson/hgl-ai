@@ -2,6 +2,81 @@
 //! until the result is durable. No inbox release index or host-local cursor.
 use super::*;
 
+pub(super) const CONTROL: &str = "doc.bridge.seat.control.";
+
+impl Bridge {
+    // Only the initial key list is needed. Later removals pass through the
+    // live seat loop. Never open a consumer for these retired seats.
+    pub(super) async fn recover_retired(&mut self) -> Result<()> {
+        for key in std::mem::take(&mut self.state.retiring_docs) {
+            let name = &key[CONTROL.len()..];
+            if self.seats.contains_key(name)
+                || self.state.unavailable.iter().any(|s| s.name == name)
+            {
+                continue;
+            }
+            let Some(old) = self.bus.hub.doc_get(&key).await? else {
+                continue;
+            };
+            if old.value["serving"] != self.opts.host {
+                continue;
+            }
+            ensure!(
+                kit::hub::is_seat(name)
+                    && old.value["seat"] == json!({"kind":"control","name":name}),
+                "wrong retired seat"
+            );
+            let path = self
+                .opts
+                .data_dir
+                .join("seats")
+                .join(format!("{name}.lock"));
+            let Some(_lock) = FileLock::try_exclusive(&path)? else {
+                self.state.retiring_docs.push(key);
+                continue;
+            };
+            let mut doc = Record {
+                name: key.clone(),
+                revision: Some(old.revision),
+                value: Value::Null,
+            };
+            if !doc.claim(&self.bus, old.value).await? {
+                self.state.retiring_docs.push(key);
+                continue;
+            }
+            let mut activity = Activity::load(
+                self.opts
+                    .data_dir
+                    .join("activity")
+                    .join(format!("{name}.json")),
+                self.bus.hub.clock().now(),
+            );
+            completion::recover(&self.bus, &mut doc, None, &mut activity).await?;
+            let mut released = doc.value.clone();
+            released.as_object_mut().unwrap().remove("serving");
+            doc.save(&self.bus, released).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Record {
+    async fn claim(&mut self, bus: &Bus, value: Value) -> Result<bool> {
+        match self.save(bus, value).await {
+            Ok(()) => Ok(true),
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<kit::HubError>(),
+                    Some(kit::HubError::Conflict { .. })
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 pub(super) fn task(msg: &Message) -> Value {
     if let Some(a) = &msg.env.about
         && let (Some(repo), Some(issue)) = (&a.repo, a.issue)
@@ -58,7 +133,9 @@ pub(super) fn waiting(ask: &Value) -> bool {
 }
 
 fn waits(asks: &[Value], msg: &Message) -> bool {
-    !asks.iter().any(|a| answers(a, msg) || closes(a, msg))
+    !asks
+        .iter()
+        .any(|a| waiting(a) && (answers(a, msg) || closes(a, msg)))
         && asks
             .iter()
             .any(|a| waiting(a) && (a["task"].is_null() || a["task"] == task(msg)))
@@ -106,21 +183,16 @@ impl SeatRt {
             revision: old.map(|d| d.revision),
             value: Value::Null,
         };
-        if let Err(error) = record.save(bus, value).await {
-            if matches!(
-                error.downcast_ref::<kit::HubError>(),
-                Some(kit::HubError::Conflict { .. })
-            ) {
-                return Ok(None);
-            }
-            return Err(error);
+        if !record.claim(bus, value).await? {
+            return Ok(None);
         }
-        let activity = Activity::load(
+        let mut activity = Activity::load(
             opts.data_dir
                 .join("activity")
                 .join(format!("{}.json", cfg.name)),
             now,
         );
+        completion::recover(bus, &mut record, Some(&cfg), &mut activity).await?;
         let inbox = bus
             .hub
             .consume(
@@ -131,7 +203,7 @@ impl SeatRt {
                 ],
             )
             .await?;
-        let mut seat = Self {
+        let seat = Self {
             cfg,
             _lock: lock,
             activity,
@@ -141,7 +213,6 @@ impl SeatRt {
             running: None,
             retiring: false,
         };
-        seat.recover(bus).await?;
         Ok(Some(seat))
     }
 
@@ -340,6 +411,30 @@ pub async fn current(bus: &Bus, revision: u64) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answering_a_question_does_not_bypass_a_build() {
+        let task = json!({"repo":"demo","issue":1});
+        let asks = [
+            json!({"id":"question","kind":"question","task":task}),
+            json!({"id":"build","kind":"build","task":task}),
+        ];
+        let (env, body) = Draft::new("note.answer", json!({}))
+            .about(kit::About {
+                ask: Some("question".into()),
+                repo: Some("demo".into()),
+                issue: Some(1),
+                ..Default::default()
+            })
+            .stamp("owner", &kit::ScriptedClock::at_epoch());
+        let msg = Message {
+            env,
+            body,
+            place: kit::Place::new("notes", 1),
+        };
+        assert!(answers(&asks[0], &msg));
+        assert!(waits(&asks, &msg));
+    }
 
     #[test]
     fn only_the_matching_bridge_role_can_answer_a_report_ask() {

@@ -7,6 +7,7 @@ mod dispatch_hold;
 mod lock;
 mod note_send;
 mod role_service;
+mod routing;
 mod service;
 
 use activity::Activity;
@@ -143,6 +144,7 @@ struct RunState {
     holds: Vec<Hold>,
     stopped: bool,
     unavailable: Vec<SeatConfig>,
+    retiring_docs: Vec<String>,
 }
 
 type Turns = tokio::task::JoinSet<(String, Result<TurnOut>)>;
@@ -174,6 +176,11 @@ impl Bridge {
         mut requests: mpsc::Receiver<RunRequest>,
     ) -> Result<()> {
         let clock = self.bus.hub.clock();
+        let mut forwarded = self
+            .bus
+            .hub
+            .doc_watch(&routing::mailbox(&self.opts.host))
+            .await?;
         let mut beat = clock.now() + chrono::Duration::seconds(30);
         loop {
             // A hanging refresh must release the seat before another host
@@ -192,12 +199,17 @@ impl Bridge {
                             let waiting = std::mem::take(&mut self.state.unavailable);
                             self.take_seats(waiting).await?;
                         }
+                        self.recover_retired().await?;
                     }
-                    next = rules.next() => self.reload(next.context("rules watch ended")??).await?,
+                    next = rules.next() => {
+                        self.reload(next.context("rules watch ended")??).await?;
+                        self.recover_retired().await?;
+                    }
                     Some(completed) = self.turns.join_next(), if !self.turns.is_empty() => {
                         let (name, out) = completed?;
                         self.seats.get_mut(&name).unwrap().finish(&self.bus, out).await?;
                     }
+                    next = forwarded.next() => self.forwarded(next.context("mailbox closed")??).await?,
                     r = requests.recv() => {
                         let Some(r) = r else {return Ok(false)};
                         let reply = self.answer_soft_limit(&r.msg).await?;

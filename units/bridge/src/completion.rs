@@ -87,55 +87,60 @@ async fn publish_start(bus: &Bus, turn: &Value) -> Result<()> {
         .await
 }
 
-impl SeatRt {
-    pub async fn recover(&mut self, bus: &Bus) -> Result<()> {
-        let mut doc = self.doc.lock().await;
-        publish_owed(bus, &mut doc).await?;
-        let Some(mut turn) = doc.value.get("turn").cloned() else {
-            return Ok(());
-        };
-        ensure!(
-            turn["notes"].as_array().is_some_and(|a| a.len() == 1) && turn.get("binding").is_none(),
-            "not a control turn"
-        );
-        let id = turn["notes"][0]
-            .as_str()
-            .context("missing note")?
-            .to_owned();
-        let note = bus.hub.doc_get(&dispatch::note_key(&id)).await?;
-        if let Some(n) = &note {
-            bus.check("doc.bridge.note.v1", &n.value)?;
-            ensure!(n.value["note"] == id, "wrong note");
-        }
-        let admitted = note.is_some_and(|n| {
-            n.value["end"]["kind"] == "turn"
-                && n.value["end"]["turn"] == turn["id"]
-                && n.value["seat"] == self.cfg.seat()
-        });
-        if !admitted {
-            // Interrupted between the seat write and the note write.
-            let mut next = doc.value.clone();
-            next.as_object_mut().unwrap().remove("turn");
-            return doc.save(bus, next).await;
-        }
-        let msg = bus.hub.fetch(&id).await?;
-        if turn.get("start").is_none() {
-            turn["start"] = start_event(&self.cfg, &turn, msg.as_ref());
-            if let Some(msg) = &msg {
-                turn["notice"] = notice(&self.cfg, msg);
-            }
-        }
-        publish_start(bus, &turn).await?;
-        let mut next = doc.value.clone();
-        if let Some(msg) = msg {
-            dispatch::clear_answers(&mut next, &msg);
-        }
-        next["turn"] = turn;
-        decide(bus, &mut doc, next, TurnOut::failed("restart")).await?;
-        self.activity.turn_ended(bus.hub.clock().now());
-        Ok(())
+pub(super) async fn recover(
+    bus: &Bus,
+    doc: &mut Record,
+    cfg: Option<&SeatConfig>,
+    activity: &mut Activity,
+) -> Result<()> {
+    publish_owed(bus, doc).await?;
+    let Some(mut turn) = doc.value.get("turn").cloned() else {
+        return Ok(());
+    };
+    ensure!(
+        turn["notes"].as_array().is_some_and(|a| a.len() == 1) && turn.get("binding").is_none(),
+        "not a control turn"
+    );
+    let id = turn["notes"][0]
+        .as_str()
+        .context("missing note")?
+        .to_owned();
+    let note = bus.hub.doc_get(&dispatch::note_key(&id)).await?;
+    if let Some(n) = &note {
+        bus.check("doc.bridge.note.v1", &n.value)?;
+        ensure!(n.value["note"] == id, "wrong note");
     }
+    let admitted = note.is_some_and(|n| {
+        n.value["end"]["kind"] == "turn"
+            && n.value["end"]["turn"] == turn["id"]
+            && n.value["seat"] == doc.value["seat"]
+    });
+    if !admitted {
+        // Interrupted between the seat write and the note write.
+        let mut next = doc.value.clone();
+        next.as_object_mut().unwrap().remove("turn");
+        return doc.save(bus, next).await;
+    }
+    let msg = bus.hub.fetch(&id).await?;
+    if turn.get("start").is_none() {
+        let cfg = cfg.context("retired turn missing saved start")?;
+        turn["start"] = start_event(cfg, &turn, msg.as_ref());
+        if let Some(msg) = &msg {
+            turn["notice"] = notice(cfg, msg);
+        }
+    }
+    publish_start(bus, &turn).await?;
+    let mut next = doc.value.clone();
+    if let Some(msg) = msg {
+        dispatch::clear_answers(&mut next, &msg);
+    }
+    next["turn"] = turn;
+    decide(bus, doc, next, TurnOut::failed("restart")).await?;
+    activity.turn_ended(bus.hub.clock().now());
+    Ok(())
+}
 
+impl SeatRt {
     pub async fn finish(&mut self, bus: &Bus, out: Result<TurnOut>) -> Result<()> {
         let run = self.running.take().context("no running turn")?;
         let mut doc = self.doc.lock().await;

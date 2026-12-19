@@ -9,8 +9,11 @@ provides = [
   "evt.roles.asked.v1", "evt.roles.signoff.v2", "evt.roles.escaped.v1",
   "evt.roles.limit.v2", "evt.roles.run.v2"
 ]
-# Notes travel whole to roles. The bridge reads just the envelope.
+# Roles receives whole notes. These kinds are used by the seat loop to
+# recognize answers and task closures by envelope (kit issue #2540).
 consumes = [
+  "note.build.v1", "note.test.v1", "note.answer.v1", "note.report.v1",
+  "note.closed.v1", "note.landed.v1",
   "envelope.v1", "doc.rules.v2", "cmd.roles.turn.v2",
   "req.builder.run.v1", "req.tester.run.v1", "req.builder.log.v1",
   "req.tester.log.v1", "req.forge.write.v1", "req.rules.set.v1",
