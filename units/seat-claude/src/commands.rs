@@ -458,10 +458,10 @@ mod tests {
 
     fn ctx(args: &[&str], request: Option<Value>) -> Ctx {
         Ctx {
-            host_file: None,
             json: true,
             args: args.iter().map(|s| s.to_string()).collect(),
             request,
+            ..Ctx::default()
         }
     }
 
