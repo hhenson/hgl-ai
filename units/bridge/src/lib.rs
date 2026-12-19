@@ -148,6 +148,7 @@ struct RunState {
     stopped: bool,
     unavailable: Vec<SeatConfig>,
     retiring_docs: Vec<String>,
+    retirements: tokio::task::JoinSet<(String, Result<()>)>,
 }
 
 type Turns = tokio::task::JoinSet<(String, Result<TurnOut>)>;
@@ -219,6 +220,13 @@ impl Bridge {
                     Some(completed) = self.turns.join_next(), if !self.turns.is_empty() => {
                         let (name, out) = completed?;
                         self.seats.get_mut(&name).unwrap().finish(&self.bus, out).await?;
+                    }
+                    Some(retired) = self.state.retirements.join_next() => {
+                        let (key, result) = retired?;
+                        if let Err(error) = result {
+                            tracing::warn!("retirement of {key} still pending: {error}");
+                            self.state.retiring_docs.push(key);
+                        }
                     }
                     next = forwarded.next() => self.forwarded(next.context("mailbox closed")??).await?,
                     r = requests.recv() => {

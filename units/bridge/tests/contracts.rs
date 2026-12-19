@@ -1569,6 +1569,72 @@ async fn role_asks_recover_on_either_side_of_publication() {
     }
 }
 
+async fn retire_with_a_pending_withdrawal(restart: bool) {
+    let mut h = H::new(json!([])).await;
+    let other = json!({"kind":"question","id":"q-fedcba98"});
+    h.p.connect(&h.p.identity("bridge"))
+        .doc_create(
+            SEAT,
+            json!({"seat":{"kind":"control","name":"desk"},
+            "asks":[other,{"kind":"question","id":"q-0123abcd"}]}),
+        )
+        .await
+        .unwrap();
+    event_turn(
+        &mut h,
+        json!({"kind":"evt.roles.question",
+        "about":{"ask":"q-0123abcd"},"body":{"type":"withdraw"}}),
+    );
+    let running = h.start().await;
+    h.state("idle", None).await;
+    let admitted = h.p.hub.gate(&format!("wrote:{SEAT}"));
+    h.send("withdraw").await;
+    admitted.reached().await;
+    let staged = h.p.hub.gate(&format!("wrote:{SEAT}"));
+    admitted.open();
+    staged.reached().await;
+    let record = h.record().await;
+    let id = record["events"][0]["id"].as_str().unwrap();
+    let running = if restart {
+        running.stop().await.unwrap();
+        h.change(json!({})).await;
+        h.start().await
+    } else {
+        h.change(json!({})).await;
+        h.p.hub.cut("evt.roles.question", 0);
+        staged.open();
+        running
+    };
+    h.p.hub
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .rev()
+                .find(|w| w.name == SEAT)
+                .is_some_and(|w| w.value.get("serving").is_none())
+        })
+        .await;
+    let released = h.record().await;
+    assert!(released.get("events").is_none());
+    assert_eq!(released["asks"], json!([other]));
+    let events = h.events("evt.roles.question");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].env.id, id);
+    assert_eq!(events[0].body["type"], "withdraw");
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_recovers_a_retired_seats_withdrawal_before_release() {
+    retire_with_a_pending_withdrawal(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_retirement_recovers_a_withdrawal_before_release() {
+    retire_with_a_pending_withdrawal(false).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_moved_seat_finishes_only_the_intended_withdrawal() {
     for sent in [false, true] {

@@ -53,13 +53,19 @@ The sender replays the saved drafts concurrently under their original
 IDs and identity. Only the current holder updates the seat. An
 uncertain outcome leaves the draft for recovery.
 
-The seat records pending question and debug or tests events in `events`
-alongside the ask. A retry of a pending send reuses its event ID. The
-lease holder checks the retained envelope and body before replay and
-uses the same mailbox for a missing event from another host. Confirmation
-clears the draft. An ask stays until its answer, task closure or confirmed
-withdrawal. Only a definite initial denial with a saved rollback is a
-refusal. An unknown outcome names the event ID.
+The bridge checks encoded size before saving a role event in `events`
+alongside the ask. Identical sends by the same role and sender in one
+turn reuse the event ID while the ask is open, even after confirmation
+clears the draft. An answer, task closure or confirmed withdrawal ends
+the ask. An unknown outcome names the ID. An initial denial becomes a
+refusal once rollback is durable.
+
+The holder checks the retained envelope and body. For a missing event,
+the sender first reads the pending draft, using the replay mailbox after
+a move. Closure can still cancel it. The holder then marks `publishing`
+by revision. The sender checks that mark before publishing and admission
+defers a matching closure until confirmation. Retired seats finish their
+events before release without taking new notes.
 
 The contract tests use the kit command player and memory hub. The
 manifest names six note kinds and two role events read by ID. The kit

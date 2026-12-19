@@ -34,7 +34,7 @@ impl Bridge {
                 .data_dir
                 .join("seats")
                 .join(format!("{name}.lock"));
-            let Some(_lock) = FileLock::try_exclusive(&path)? else {
+            let Some(lock) = FileLock::try_exclusive(&path)? else {
                 self.state.retiring_docs.push(key);
                 continue;
             };
@@ -55,15 +55,54 @@ impl Bridge {
                 self.bus.hub.clock().now(),
             );
             completion::recover(&self.bus, &mut doc, None, &mut activity).await?;
-            let mut released = doc.value.clone();
-            released.as_object_mut().unwrap().remove("serving");
-            doc.save(&self.bus, released).await?;
+            self.retire(Arc::new(tokio::sync::Mutex::new(doc)), lock)
+                .await?;
         }
+        Ok(())
+    }
+
+    // A retired seat has no inbox and may never have another holder.
+    // Keep the lease and lock through replay without making other seats
+    // wait for a remote sender. Failed attempts are reclaimed on a beat.
+    pub(super) async fn retire(&mut self, record: Document, lock: FileLock) -> Result<()> {
+        let mut doc = record.lock().await;
+        let events = events::pending(&doc.value)?;
+        if events.is_empty() {
+            return doc.release(&self.bus).await;
+        }
+        let key = doc.name.clone();
+        let seat = doc.value["seat"]["name"]
+            .as_str()
+            .context("missing seat")?
+            .to_owned();
+        drop(doc);
+        let bus = self.bus.clone();
+        self.state.retirements.spawn(async move {
+            let _lock = lock;
+            let result = async {
+                let attempts = events
+                    .iter()
+                    .map(|event| event.replay(&bus, &record, &seat));
+                for result in futures::future::join_all(attempts).await {
+                    result?;
+                }
+                record.lock().await.release(&bus).await
+            }
+            .await;
+            (key, result)
+        });
         Ok(())
     }
 }
 
 impl Record {
+    async fn release(&mut self, bus: &Bus) -> Result<()> {
+        ensure!(events::pending(&self.value)?.is_empty(), "unsettled events");
+        let mut released = self.value.clone();
+        released.as_object_mut().unwrap().remove("serving");
+        self.save(bus, released).await
+    }
+
     async fn claim(&mut self, bus: &Bus, value: Value) -> Result<bool> {
         match self.save(bus, value).await {
             Ok(()) => Ok(true),

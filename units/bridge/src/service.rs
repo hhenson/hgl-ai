@@ -171,6 +171,7 @@ impl Bridge {
                     && self.turns.is_empty()
                     && self.state.unavailable.is_empty()
                     && self.state.retiring_docs.is_empty()
+                    && self.state.retirements.is_empty()
                 {
                     row["body"]["boot"] = json!(self.boot);
                     row["body"]["outcome"] = json!("stopped");
@@ -215,18 +216,18 @@ impl Bridge {
         self.remember_holds().await?;
         let current =
             !self.state.invalid && dispatch::current(&self.bus, self.state.revision).await?;
-        for s in self
+        let retiring: Vec<_> = self
             .seats
-            .values_mut()
+            .values()
             .filter(|s| s.retiring && s.running.is_none())
-        {
+            .map(|s| s.cfg.name.clone())
+            .collect();
+        for name in retiring {
+            let mut s = self.seats.remove(&name).unwrap();
             s.beat(&self.bus, &self.state).await?;
-            let mut doc = s.doc.lock().await;
-            let mut next = doc.value.clone();
-            next.as_object_mut().unwrap().remove("serving");
-            doc.save(&self.bus, next).await?;
+            s.replays.shutdown().await;
+            self.retire(s.doc, s._lock).await?;
         }
-        self.seats.retain(|_, s| !s.retiring || s.running.is_some());
         // Advertise the held seats before answering stopped.
         if self
             .state
