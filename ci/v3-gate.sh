@@ -158,18 +158,24 @@ if [ -n "$name" ]; then
 else
   # The base is the `structure` step's: the merge base with HGL_AI_STRUCTURE_BASE if
   # set, else with origin/main, else with main. origin/main gives way to main only
-  # when it does not exist; a read that fails stops the run, and is never a fallback
-  # to an older base. A builder job's prepared base reaches a step through
+  # on proof that it does not exist; a read that fails stops the run, and is never a
+  # fallback to an older base. A builder job's prepared base reaches a step through
   # HGL_AI_STRUCTURE_BASE only (hgl-ai#2439): HEAD's commits are the change's own.
   if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
     ref=$HGL_AI_STRUCTURE_BASE
   else
-    git rev-parse --verify -q origin/main >/dev/null
-    case $? in
-      0) ref=origin/main ;;
-      1) ref=main ;;
-      *) die "cannot read origin/main" ;;
-    esac
+    # The proof: git lists no such ref, and warns of no broken one. `rev-parse
+    # --verify` answers 1 for a malformed or unreadable ref as for a missing one.
+    git for-each-ref --format='%(refname)' refs/remotes/origin/main \
+      >"$scratch/origin" 2>"$scratch/origin.err" || die "cannot read origin/main"
+    if [ -s "$scratch/origin.err" ]; then
+      cat "$scratch/origin.err" >&2
+      die "cannot read origin/main"
+    elif [ -s "$scratch/origin" ]; then
+      ref=refs/remotes/origin/main
+    else
+      ref=main
+    fi
   fi
   base=$(git merge-base HEAD "$ref") && [ -n "$base" ] ||
     die "cannot find the merge base of HEAD and $ref; name a target"

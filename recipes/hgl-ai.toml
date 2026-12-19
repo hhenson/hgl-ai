@@ -197,11 +197,14 @@ run = """
 if [ -f ci/v3-gate.sh ]; then
   sh ci/v3-gate.sh
 else
-  # The gate's base: origin/main gives way to main only when it does not exist.
-  ref=${HGL_AI_STRUCTURE_BASE:-origin/main}
-  if [ -z "${HGL_AI_STRUCTURE_BASE:-}" ]; then
-    git rev-parse --verify -q origin/main >/dev/null
-    [ "$?" != 1 ] || ref=main
+  # The gate's base: origin/main gives way to main only on proof that it does not
+  # exist, an empty listing with no warning. Any doubt keeps origin/main, whose
+  # merge base then either holds or fails the step.
+  ref=${HGL_AI_STRUCTURE_BASE:-}
+  if [ -z "$ref" ]; then
+    listed=$(git for-each-ref --format='%(refname)' refs/remotes/origin/main 2>&1) || listed=unread
+    ref=main
+    [ -z "$listed" ] || ref=refs/remotes/origin/main
   fi
   base=$(git merge-base HEAD "$ref" 2>/dev/null) || base=
   named=2
@@ -233,11 +236,14 @@ run = """
 if [ -f ci/v3-gate.sh ]; then
   sh ci/v3-gate.sh --hub
 else
-  # The gate's base: origin/main gives way to main only when it does not exist.
-  ref=${HGL_AI_STRUCTURE_BASE:-origin/main}
-  if [ -z "${HGL_AI_STRUCTURE_BASE:-}" ]; then
-    git rev-parse --verify -q origin/main >/dev/null
-    [ "$?" != 1 ] || ref=main
+  # The gate's base: origin/main gives way to main only on proof that it does not
+  # exist, an empty listing with no warning. Any doubt keeps origin/main, whose
+  # merge base then either holds or fails the step.
+  ref=${HGL_AI_STRUCTURE_BASE:-}
+  if [ -z "$ref" ]; then
+    listed=$(git for-each-ref --format='%(refname)' refs/remotes/origin/main 2>&1) || listed=unread
+    ref=main
+    [ -z "$listed" ] || ref=refs/remotes/origin/main
   fi
   base=$(git merge-base HEAD "$ref" 2>/dev/null) || base=
   named=2

@@ -131,6 +131,13 @@ impl Gate {
             .git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
     }
 
+    /// Overwrites the loose `origin/main` ref, so that git reads it as malformed.
+    fn break_origin_main(&self, text: &str) {
+        let file = self.root.join(".git/refs/remotes/origin/main");
+        assert!(file.is_file(), "origin/main is not a loose ref");
+        fs::write(file, text).unwrap();
+    }
+
     fn rev(&self, rev: &str) -> String {
         let out = Command::new("git")
             .args(["rev-parse", rev])
@@ -640,7 +647,9 @@ fn a_commit_subject_never_names_the_base() {
 }
 
 /// A read of the base that fails stops the run; it never falls back to an older
-/// base, which could grant the bootstrap or the skip (Astra r6, round 2, P2 2).
+/// base, which could grant the bootstrap or the skip. origin/main gives way to main
+/// only on proof that it does not exist: a malformed or unreadable ref is not absent,
+/// though `rev-parse --verify` answers 1 for both (Astra r6, rounds 2 and 3, P2 2).
 #[test]
 fn a_failed_base_read_never_falls_back() {
     // origin/main holds the gate, added ahead of a local main that predates it.
@@ -656,36 +665,56 @@ fn a_failed_base_read_never_falls_back() {
         ("units/cap/src/lib.rs", "// change\n"),
     ];
     assert_output(ahead(&two).run(&[]), 1, &["FAIL refused"]);
-    for (arms, said) in [
+    // Each way that origin/main cannot be read: a failed listing, a failed merge base,
+    // and a ref that holds garbage or the null id.
+    type Spoil = fn(&Gate);
+    let spoils: [(&str, Spoil, &str); 4] = [
         (
-            "'rev-parse --verify -q origin/main') exit 128 ;;",
+            "a failed listing",
+            |gate| gate.wrap("git", "for-each-ref*) exit 128 ;;"),
             "FAIL cannot read origin/main",
         ),
         (
-            "merge-base*) exit 128 ;;",
+            "a failed merge base",
+            |gate| gate.wrap("git", "merge-base*) exit 128 ;;"),
             "FAIL cannot find the merge base",
         ),
-    ] {
+        (
+            "a garbage ref",
+            |gate| gate.break_origin_main("garbage\n"),
+            "FAIL cannot read origin/main",
+        ),
+        (
+            "a null ref",
+            |gate| gate.break_origin_main(&format!("{}\n", "0".repeat(40))),
+            "FAIL cannot read origin/main",
+        ),
+    ];
+    for (what, spoil, said) in spoils {
         let gate = ahead(&two);
-        gate.wrap("git", arms);
+        spoil(&gate);
         let (stdout, _) = assert_output(gate.run(&[]), 1, &[said]);
-        assert!(!stdout.contains("adds the gate script"), "{stdout}");
-        assert_eq!(gate.log(), "");
+        assert!(!stdout.contains("adds the gate script"), "{what}: {stdout}");
+        assert_eq!(gate.log(), "", "{what}");
     }
-    // The change deletes the gate and its steps: the base read fails, and the step
-    // fails rather than skip against the older main.
+    // The change deletes the gate and its steps: the base cannot be read, and the
+    // step fails rather than skip against the older main.
     for step in ["v3", "v3-hub"] {
-        for arms in [
-            "'rev-parse --verify -q origin/main') exit 128 ;;",
-            "merge-base*) exit 128 ;;",
-        ] {
+        for (what, spoil, _) in spoils {
             let gate = ahead(&[("recipes/hgl-ai.toml", "[[step]]\nname = \"structure\"\n")]);
             gate.repo.git(&["rm", "-q", "ci/v3-gate.sh"]);
             gate.repo.commit();
-            gate.wrap("git", arms);
+            spoil(&gate);
             let (stdout, _) = assert_output(gate.run_step(step), 1, &["v3: FAIL"]);
-            assert!(!stdout.contains(SKIPPED), "{step} {arms}: {stdout}");
+            assert!(!stdout.contains(SKIPPED), "{step}, {what}: {stdout}");
         }
+    }
+    // With origin/main truly absent, main is the base, and a tree older than the
+    // gate everywhere is still skipped.
+    let gate = Gate::with_base(false);
+    gate.change(&[("recipes/hgl-ai.toml", "[[step]]\nname = \"structure\"\n")]);
+    for step in ["v3", "v3-hub"] {
+        assert_output(gate.run_step(step), 0, &[SKIPPED]);
     }
 }
 
