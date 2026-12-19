@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "cmd.checks.units: `hgl-ai checks units`: each `unit.toml` names contracts that exist and has its directory's name; a version that is consumed and that no unit provides is reported; a lock file takes its third-party packages only at versions that the root `Cargo.lock` names; third-party versions that lag are reported; each unit has a `recipe.toml` and a `tests.toml` of the right form. Rules: `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`, `lock-lag`. From v2: `Recipe::validate` (crates/build-client/src/recipe.rs) and the head of `cargo_gaps` (crates/seatbelt/src/deps.rs). The platform and release list checks of page 5 come with the release unit. An example is one run, as the kit plays it (kit/src/testing/contract.rs `command`): an `ok` one is run and what it printed is checked against this schema, a fixture that passes with exit 0 and one that a rule refuses with exit 3 and its findings; a `bad` one is a malformed invocation, which fails with its exit (1 where it names none). A finding names the rule and the file.",
+  "description": "cmd.checks.units: `hgl-ai checks units`: each `unit.toml` names contracts that exist and has its directory's name; a version that is consumed and that no unit provides is reported; a lock file takes its third-party packages only at versions that the root `Cargo.lock` names; third-party versions that lag are reported; each unit has a `recipe.toml` and a `tests.toml` of the right form. Rules: `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`, `lock-lag`. `unprovided` and `lock-lag` are advisory: units land one at a time, a provider after its consumer or a lock level after the others, so they are reported and do not fail the run. From v2: `Recipe::validate` (crates/build-client/src/recipe.rs) and the head of `cargo_gaps` (crates/seatbelt/src/deps.rs). The platform and release list checks of page 5 come with the release unit. An example is one run, as the kit plays it (kit/src/testing/contract.rs `command`): an `ok` one is run and what it printed is checked against this schema, a fixture that passes with exit 0 and one that a rule refuses with exit 3 and its findings; a `bad` one is a malformed invocation, which fails with its exit (1 where it names none). A finding names the rule and the file.",
   "type": "object",
   "required": [
     "args",
@@ -12,7 +12,8 @@
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^-{0,2}[A-Za-z0-9_][A-Za-z0-9_./~^@:{}=-]{0,199}$"
+        "minLength": 1,
+        "maxLength": 4096
       }
     },
     "request": {
@@ -67,6 +68,10 @@
               "message": {
                 "type": "string",
                 "minLength": 1
+              },
+              "advisory": {
+                "description": "The rule reports it and it does not fail the run: a run with only advisory findings exits 0.",
+                "type": "boolean"
               }
             }
           }
@@ -92,7 +97,7 @@
       }
     },
     "exit": {
-      "description": "0 passed, 1 it could not judge (an unreadable tree, a bad request or option), 3 a gate is not met (a finding), 10 is the kit's and is never this command's.",
+      "description": "0 passed (with no finding, or only advisory ones), 1 it could not judge (an unreadable tree, a bad request or option), 3 a gate is not met (a finding that is not advisory), 10 is the kit's and is never this command's.",
       "type": "integer",
       "enum": [
         0,

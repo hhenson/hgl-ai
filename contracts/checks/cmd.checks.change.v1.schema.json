@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "cmd.checks.change: `hgl-ai checks change`: the change touches one unit, or the kit, or the contracts, or none of the three. Rules: `one-area` (a change that touches more than one area; the change that adds `units/checks`, and a change to the kit's dependencies with the units' lock files, are the stated exceptions) and `unit-name` (a directory under `units/` that is not a unit name). From v2's `structure` step: `merge_base`, `renames`, `Diff`, and from `select`: `changed_from`, `owner`. v2's rule was a package's own; here the owners are a unit, the kit, the contracts and the rest. `--base REV` names the base (the merge base with REV is read); without it, `origin/main`, then `main`, as v2. An example is one run, as the kit plays it (kit/src/testing/contract.rs `command`): an `ok` one is run and what it printed is checked against this schema, a fixture that passes with exit 0 and one that a rule refuses with exit 3 and its findings; a `bad` one is a malformed invocation, which fails with its exit (1 where it names none). A finding names the rule and the file.",
+  "description": "cmd.checks.change: `hgl-ai checks change`: the change touches one unit, or the kit, or the contracts, or none of the three. Rules: `one-area` (a change that touches more than one area; a change to the kit's dependencies with the units' lock files is the stated exception) and `unit-name` (a directory under `units/` that is not a unit name). From v2's `structure` step: `merge_base`, `renames`, `Diff`, and from `select`: `changed_from`, `owner`. v2's rule was a package's own; here the owners are a unit, the kit, the contracts and the rest. `--base REV` names the base (the merge base with REV is read); without it, `origin/main`, then `main`, as v2. An example is one run, as the kit plays it (kit/src/testing/contract.rs `command`): an `ok` one is run and what it printed is checked against this schema, a fixture that passes with exit 0 and one that a rule refuses with exit 3 and its findings; a `bad` one is a malformed invocation, which fails with its exit (1 where it names none). A finding names the rule and the file.",
   "type": "object",
   "required": [
     "args",
@@ -12,7 +12,8 @@
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^-{0,2}[A-Za-z0-9_][A-Za-z0-9_./~^@:{}=-]{0,199}$"
+        "minLength": 1,
+        "maxLength": 4096
       }
     },
     "request": {
@@ -67,6 +68,10 @@
               "message": {
                 "type": "string",
                 "minLength": 1
+              },
+              "advisory": {
+                "description": "The rule reports it and it does not fail the run: a run with only advisory findings exits 0.",
+                "type": "boolean"
               }
             }
           }
@@ -99,7 +104,7 @@
       }
     },
     "exit": {
-      "description": "0 passed, 1 it could not judge (an unreadable tree, a bad request or option), 3 a gate is not met (a finding), 10 is the kit's and is never this command's.",
+      "description": "0 passed (with no finding, or only advisory ones), 1 it could not judge (an unreadable tree, a bad request or option), 3 a gate is not met (a finding that is not advisory), 10 is the kit's and is never this command's.",
       "type": "integer",
       "enum": [
         0,

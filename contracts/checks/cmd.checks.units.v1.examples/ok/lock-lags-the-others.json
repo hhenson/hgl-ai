@@ -19,7 +19,7 @@
       "units/cap/Cargo.lock": "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https:\u002f\u002fgithub\u002ecom\u002frust-lang\u002fcrates\u002eio-index\"\n"
     }
   },
-  "exit": 3,
+  "exit": 0,
   "result": {
     "rules": [
       "lock-lag"

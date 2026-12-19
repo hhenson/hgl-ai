@@ -12,7 +12,8 @@
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^-{0,2}[A-Za-z0-9_][A-Za-z0-9_./~^@:{}=-]{0,199}$"
+        "minLength": 1,
+        "maxLength": 4096
       }
     },
     "request": {
@@ -67,6 +68,10 @@
               "message": {
                 "type": "string",
                 "minLength": 1
+              },
+              "advisory": {
+                "description": "The rule reports it and it does not fail the run: a run with only advisory findings exits 0.",
+                "type": "boolean"
               }
             }
           }
@@ -97,7 +102,7 @@
       }
     },
     "exit": {
-      "description": "0 passed, 1 it could not judge (an unreadable tree, a bad request or option), 3 a gate is not met (a finding), 10 is the kit's and is never this command's.",
+      "description": "0 passed (with no finding, or only advisory ones), 1 it could not judge (an unreadable tree, a bad request or option), 3 a gate is not met (a finding that is not advisory), 10 is the kit's and is never this command's.",
       "type": "integer",
       "enum": [
         0,
