@@ -1,0 +1,7 @@
+{
+  "repo": "hgl-ai",
+  "step": [{"name": "fmt", "run": "x"}],
+  "left_out": [
+    {"what": "platform", "platform": "linux", "arch": "aarch64", "by": "owner", "on": "2026-12-18"}
+  ]
+}

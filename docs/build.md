@@ -387,6 +387,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     to the ignored checkout target. Both layouts run every `build_cli` case.
   - Only the musl step writes the release directory. No other step consumes it.
     All steps retain their individual names for `--steps`.
+  - `v3` and `v3-hub` gate v3 (`contracts/`, `kit/`, `units/`), for pull requests
+    only, by `ci/v3-gate.sh` in each package's own directory; no other step names
+    those paths (hgl-ai#2382, `units/README.md`).
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the
   `.xml` ones (else the log). `lines` takes `patterns = { error = [...], warning = [...] }`
   with named groups `file`, `line`, `col`, `code`, `message`.

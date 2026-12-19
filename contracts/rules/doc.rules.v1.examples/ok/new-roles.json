@@ -1,0 +1,75 @@
+{
+  "caps": {
+    "dbg-1.debugger": {
+      "v": 1,
+      "seat": "dbg-1",
+      "role": "debugger"
+    },
+    "tw-1.test-writer": {
+      "v": 1,
+      "seat": "tw-1",
+      "role": "test-writer"
+    },
+    "pin-1.pin-updater": {
+      "v": 1,
+      "seat": "pin-1",
+      "role": "pin-updater"
+    },
+    "scr-1.screen": {
+      "v": 1,
+      "seat": "scr-1",
+      "role": "screen"
+    }
+  },
+  "seat": [
+    {
+      "name": "dbg-1",
+      "role": "debugger",
+      "runtime": "claude",
+      "tier": "frontier"
+    },
+    {
+      "name": "tw-1",
+      "role": "test-writer",
+      "runtime": "codex",
+      "model": "model-c",
+      "fallback": [
+        {
+          "runtime": "claude",
+          "tier": "balanced"
+        }
+      ]
+    },
+    {
+      "name": "pin-1",
+      "role": "pin-updater"
+    },
+    {
+      "name": "scr-1",
+      "role": "screen",
+      "runtime": "claude",
+      "tier": "fast"
+    }
+  ],
+  "screen_rules": {
+    "r8": {
+      "id": "r8",
+      "kinds": [
+        "note",
+        "done"
+      ],
+      "roles": [
+        "debugger",
+        "test-writer",
+        "pin-updater"
+      ],
+      "when": "A progress note or a done note that asks for nothing.",
+      "checks": "The note names no failure and asks for nothing.",
+      "action": "close",
+      "does": "Closes it.",
+      "escalate": "The note names a failure, or asks for anything.",
+      "cites": "hgl-ai#1751",
+      "expires": "20270630T000000Z"
+    }
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "health.v1: a unit's health. It is the `value` of the reply to `req.<unit>.health`, and the JSON result of a command unit's `<command> health`. The kit serves it. Each check is v2's doctor `Check` and `Level` (crates/install/src/doctor.rs); `version` and `unit` are added.",
+  "type": "object",
+  "required": [
+    "version",
+    "checks"
+  ],
+  "properties": {
+    "unit": {
+      "description": "The unit that answers.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "version": {
+      "description": "The unit's version.",
+      "type": "string",
+      "minLength": 1
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "level"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "level": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "warn",
+              "fail"
+            ]
+          },
+          "detail": {
+            "description": "For a person: what the check found.",
+            "type": "string"
+          },
+          "fix": {
+            "description": "For a person: the step that mends it.",
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

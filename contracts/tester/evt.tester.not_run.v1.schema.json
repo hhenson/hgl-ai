@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.tester.not_run: a run that could not run, or that `end` or a restart ended (tester card). No verdict and no note. The body is v2's `Summary` (`summary.v1`) as the `not-run` event carries it (`NotRunCause`), filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`.",
+  "$ref": "../builder/summary.v1.schema.json",
+  "type": "object",
+  "properties": {
+    "build": {
+      "description": "v2 `VerdictValue.id`, renamed because `id` names the run: the build whose artifacts were tested.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "builder": {
+      "description": "v2 `VerdictValue.builder`: the builder host that made that build.",
+      "type": "string",
+      "pattern": "^[a-z0-9_-]{1,24}$"
+    },
+    "full": {
+      "description": "v2 `VerdictValue.full`: the build tested ran every step, none left out by path.",
+      "type": "boolean"
+    },
+    "kind": {
+      "description": "Added (card): `release`, a unit's `tests.toml` whole (for `purpose` `nightly`, its night-only lines); `rehearsal`, deploy's recipe on a release set; `custom`, a role's run (no verdict).",
+      "enum": ["release", "rehearsal", "custom"]
+    },
+    "purpose": {
+      "description": "Added: the run's purpose. The purpose of the build tested, or `nightly` for the night's run of the night-only lines of `tests.toml` (`on = [\"nightly\"]`) on the scheduler's tick (#2405). Ready, a gate and a roll read only a release verdict: never a `nightly` one, which leaves the build's own verdict as it was.",
+      "enum": ["iterate", "ready", "gate", "custom", "release", "artifact", "nightly"]
+    },
+    "unit": {
+      "description": "Added (card): the unit.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "set": {
+      "description": "Added; no v2 source (v2 tests one repository's build): a release set, each unit at its version by the builds of its artifacts, one per platform.",
+      "type": "object",
+      "properties": {
+        "units": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+              "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+              "builds": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "platform": {"enum": ["linux", "macos", "windows"]},
+                    "arch": {"enum": ["x86_64", "aarch64"]},
+                    "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+                  },
+                  "required": ["platform", "arch", "build"]
+                }
+              }
+            },
+            "required": ["unit", "version", "builds"]
+          }
+        },
+        "deploy": {
+          "description": "The build of deploy whose artifact carries the rehearsal's recipe.",
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+        }
+      },
+      "required": ["units", "deploy"]
+    },
+    "notify": {
+      "description": "v2 `BuildJob.notify`, carried on (added): the seat that gets the `build` or `test` note.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "replaces": {
+      "description": "Added (card, `fresh`): the run whose work this replaces.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "times": {
+      "description": "Added (card): how many times each test was run.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    },
+    "status": {
+      "description": "v2 `BuildStatus`, narrowed: `not-run`, or `stopped`.",
+      "enum": ["not-run", "stopped"]
+    },
+    "reason": {"description": "v2 `reason`.", "type": "string", "minLength": 1}
+  },
+  "required": ["reason", "kind"],
+  "oneOf": [
+    {
+      "description": "No tester of the platform asked has what the test recipe needs: `platform` and `arch` are the platform asked, not a host's. A tester never states `no-builder`: that is the builder's finding.",
+      "properties": {"not_run_cause": {"const": "no-tester"}},
+      "required": ["not_run_cause", "arch"]
+    },
+    {"properties": {"not_run_cause": {"enum": ["invalid-request", "ended", null]}}}
+  ]
+}

@@ -1,0 +1,208 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.state.unit.<unit>: a unit's overrides and what it has set aside. No v2 source (new by the ruling of 2026-12-18). An override's item, way, by and reason are override-record.v1's, and an aside's message and place are aside.v1's.",
+  "properties": {
+    "unit": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "description": "A unit's name."
+    },
+    "overrides": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "request": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The override's request id."
+          },
+          "way": {
+            "description": "One of the ways that the unit's card lists, such as `skip`, `unskip` or `merge`.",
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]*$"
+          },
+          "item": {
+            "description": "The one item, as override-record.v1 has it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "An item named by its id or its key: a task, a build, a run, a message, a tree, a thread, an account.",
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "repo": {
+                "description": "A way that acts on a change: the repository.",
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+              },
+              "pr": {
+                "description": "A way that acts on a change: the pull request.",
+                "type": "integer",
+                "minimum": 1
+              },
+              "head": {
+                "description": "A way that acts on a change: the head that the operator read.",
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$"
+              },
+              "at": {
+                "description": "A record that can change under its name: its revision as the operator read it (`--at REVISION`), or `none` where it has no record yet.",
+                "oneOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  {
+                    "const": "none"
+                  }
+                ]
+              }
+            }
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "done",
+              "refused"
+            ]
+          },
+          "by": {
+            "description": "Who asked: the request's sender.",
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+          },
+          "reason": {
+            "description": "The operator's reason.",
+            "type": "string",
+            "minLength": 1
+          },
+          "place": {
+            "description": "Where the hub kept the override's record, evt.<unit>.override: its stream and its number there (aside.v1's place).",
+            "type": "object",
+            "required": [
+              "stream",
+              "seq"
+            ],
+            "properties": {
+              "stream": {
+                "type": "string",
+                "minLength": 1
+              },
+              "seq": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          },
+          "time": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+          }
+        },
+        "required": [
+          "request",
+          "way",
+          "outcome",
+          "place"
+        ]
+      },
+      "description": "The unit's overrides, oldest first."
+    },
+    "aside": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "description": "The message as the hub held it, as aside.v1 has it; doc.<unit>.aside.<id> keeps it too.",
+            "type": "object",
+            "required": [
+              "env",
+              "body"
+            ],
+            "properties": {
+              "env": {
+                "$ref": "../common/envelope.v1.schema.json"
+              }
+            }
+          },
+          "place": {
+            "description": "Where the hub kept the message: its stream and its number there (aside.v1's place).",
+            "type": "object",
+            "required": [
+              "stream",
+              "seq"
+            ],
+            "properties": {
+              "stream": {
+                "type": "string",
+                "minLength": 1
+              },
+              "seq": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          },
+          "since": {
+            "description": "Where the hub kept the record of its skip: its stream and its number there.",
+            "type": "object",
+            "required": [
+              "stream",
+              "seq"
+            ],
+            "properties": {
+              "stream": {
+                "type": "string",
+                "minLength": 1
+              },
+              "seq": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          },
+          "skip": {
+            "description": "The id of the `skip` request that set it aside.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$"
+          }
+        },
+        "required": [
+          "message",
+          "place",
+          "since"
+        ]
+      },
+      "description": "What the unit has set aside, from its skip until an unskip that was done."
+    },
+    "folded": {
+      "type": "object",
+      "description": "The last event folded into this document: its place and its id.",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A place in the hub's stream: a number that only rises."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        }
+      },
+      "required": [
+        "place",
+        "id"
+      ]
+    }
+  },
+  "required": [
+    "unit",
+    "folded"
+  ]
+}

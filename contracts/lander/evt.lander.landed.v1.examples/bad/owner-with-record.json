@@ -1,0 +1,49 @@
+{
+  "env": {
+    "id": "merged-41fdf0408b02ab4ff0be2c90",
+    "kind": "evt.lander.landed",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "lander",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2411,
+      "head": "2e1f00112233445566778899aabbccddeeff0011"
+    }
+  },
+  "body": {
+    "merge": {
+      "merge_commit": "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f",
+      "resulting_main": "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f",
+      "previous_main": "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d"
+    },
+    "units": [
+      {
+        "unit": "rules",
+        "platforms": [
+          "linux-x86_64"
+        ]
+      },
+      {
+        "unit": "state",
+        "platforms": [
+          "linux-x86_64"
+        ]
+      }
+    ],
+    "mark": "owner",
+    "override": {
+      "request": "ov-20261218-040",
+      "by": "operator",
+      "reason": "a defect in the one-unit check",
+      "unmet": [
+        {
+          "item": 5,
+          "name": "gate",
+          "status": "fails",
+          "record": "one change, one unit: touches units/rules and units/state"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,895 @@
+//! The hub: one trait and its types (design/v3/3-contracts.md, kit).
+//!
+//! v2's seam (`crates/bridge/src/bus.rs`: `InboxBus`, `EventBus`, `StateRead`,
+//! `InboxApi`, `DeliveryApi`) renamed to the one `Hub` trait and put behind its
+//! contract: a call takes an envelope and a JSON body in place of `Note`, `Event` and
+//! `HostRecord`. The error, the once-for-an-id receipt, the revision and the key check
+//! are `crates/bus/src/lib.rs`'s; the document calls are `crates/bus/src/state.rs`'s.
+//!
+//! Names are the contracts' own: an event is published on `evt.<unit>.<name>`, a note
+//! goes to `note.<seat>` with the kind `note.<kind>`, a request is `req.<unit>.<name>`
+//! and its reply is of kind `reply.<unit>.<name>`, a document is `doc.<unit>.<key>`.
+//! The kit stamps the envelope; the hub checks the sender. Every message comes at least
+//! once, with its place, and the reader acknowledges it after it has published its
+//! result.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::stream::BoxStream;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::clock::{Clock, Time, compact};
+
+pub mod cred;
+pub mod memory;
+pub mod nats;
+
+/// The streams of `contracts/common/hub.toml`.
+pub const EVENTS: &str = "EVT";
+pub const NOTES: &str = "NOTE";
+
+/// An optional field of a type: absent is `None`; `null` is not of the type, and is refused.
+pub(crate) fn some<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+/// What every message carries (`contracts/common/envelope.v1`). A reader ignores
+/// what it does not know; `extra` keeps it, so a message set aside is kept whole.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Envelope {
+    pub id: String,
+    /// `evt.builder.built`, `req.rules.set`, `reply.rules.set`, `note.assign`.
+    pub kind: String,
+    /// The major version of the body's contract.
+    pub v: u32,
+    /// The sender's clock, `YYYYMMDDTHHMMSSZ`, for a person to read. It orders nothing.
+    #[serde(with = "compact")]
+    pub time: Time,
+    /// The hub identity that published; the hub checks it.
+    pub sender: String,
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub about: Option<About>,
+    /// A note's seat.
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub to: Option<String>,
+    /// Stamped by the bridge on a role's message.
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub seat: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub role: Option<String>,
+    /// A request: the time until which its sender waits. One received later is refused.
+    #[serde(
+        default,
+        with = "compact::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub until: Option<Time>,
+    /// A request: the subject that its reply returns on.
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reply: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// What a message is about: a repository, an issue or pull request, a head; for a
+/// `moved` note, the note that it names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct About {
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub repo: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub issue: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pr: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub head: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub note: Option<String>,
+    /// A note: the id of the ask that it answers.
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ask: Option<String>,
+    /// A note: the id of the coordinator's decision that it carries out.
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub step: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Envelope {
+    /// All that its sender fixed: not its clock, its wait or its inbox. A request asked
+    /// again under its id is the same request only where this is the same.
+    pub fn fixed(&self) -> Value {
+        let mut env = serde_json::to_value(self).unwrap_or_default();
+        if let Some(e) = env.as_object_mut() {
+            for field in ["time", "until", "reply"] {
+                e.remove(field);
+            }
+        }
+        env
+    }
+
+    /// `envelope.v1`'s rules, which serde's types do not hold: each pattern and minimum.
+    pub fn check(&self) -> Result<(), String> {
+        let bad = |field: &str, value: &dyn fmt::Debug| Err(format!("env.{field} {value:?}"));
+        if !is_id(&self.id) {
+            return bad("id", &self.id);
+        }
+        if !is_kind(&self.kind) {
+            return bad("kind", &self.kind);
+        }
+        if self.v < 1 {
+            return bad("v", &self.v);
+        }
+        if !is_sender(&self.sender) {
+            return bad("sender", &self.sender);
+        }
+        for (field, value) in [("to", &self.to), ("seat", &self.seat)] {
+            if let Some(v) = value
+                && !is_seat(v)
+            {
+                return bad(field, v);
+            }
+        }
+        if let Some(role) = &self.role
+            && !(token(role, 32, |c, first| {
+                c.is_ascii_lowercase() || (!first && c == '-')
+            }))
+        {
+            return bad("role", role);
+        }
+        if let Some(reply) = &self.reply
+            && !(1..=256).contains(&reply.chars().count())
+        {
+            return bad("reply", reply);
+        }
+        if let Some(about) = &self.about {
+            about.check()?;
+        }
+        Ok(())
+    }
+}
+
+impl About {
+    /// `envelope.v1`'s rules for `about`.
+    pub fn check(&self) -> Result<(), String> {
+        let bad = |field: &str, value: &dyn fmt::Debug| Err(format!("env.about.{field} {value:?}"));
+        if let Some(repo) = &self.repo
+            && !is_repo(repo)
+        {
+            return bad("repo", repo);
+        }
+        for (field, n) in [("issue", self.issue), ("pr", self.pr)] {
+            if n == Some(0) {
+                return bad(field, &0);
+            }
+        }
+        if let Some(head) = &self.head
+            && !is_head(head)
+        {
+            return bad("head", head);
+        }
+        for (field, id) in [
+            ("note", &self.note),
+            ("ask", &self.ask),
+            ("step", &self.step),
+        ] {
+            if let Some(id) = id
+                && !is_id(id)
+            {
+                return bad(field, id);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `s` is 1 to `max` characters, each of which `ok(c, first)` accepts.
+fn token(s: &str, max: usize, ok: impl Fn(char, bool) -> bool) -> bool {
+    !s.is_empty() && s.len() <= max && s.chars().enumerate().all(|(i, c)| ok(c, i == 0))
+}
+
+/// A message id: `^[A-Za-z0-9_-]{1,160}$`.
+pub fn is_id(s: &str) -> bool {
+    token(s, 160, |c, _| {
+        c.is_ascii_alphanumeric() || c == '_' || c == '-'
+    })
+}
+
+/// A hub identity: `^[a-z0-9][a-z0-9._-]{0,62}$`.
+pub fn is_sender(s: &str) -> bool {
+    token(s, 63, |c, first| {
+        c.is_ascii_lowercase() || c.is_ascii_digit() || (!first && "._-".contains(c))
+    })
+}
+
+/// A seat: `^[a-z0-9][a-z0-9_-]{0,31}$`.
+pub fn is_seat(s: &str) -> bool {
+    token(s, 32, |c, first| {
+        c.is_ascii_lowercase() || c.is_ascii_digit() || (!first && "_-".contains(c))
+    })
+}
+
+/// A repository: `^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$`.
+pub fn is_repo(s: &str) -> bool {
+    token(s, 100, |c, first| {
+        c.is_ascii_alphanumeric() || "_-".contains(c) || (!first && c == '.')
+    })
+}
+
+/// A head: 40 lower-case hex digits.
+pub fn is_head(s: &str) -> bool {
+    s.len() == 40
+        && s.chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+/// One token of a kind: `[a-z][a-z0-9_-]*`.
+fn is_word(s: &str) -> bool {
+    token(s, usize::MAX, |c, first| {
+        c.is_ascii_lowercase() || (!first && (c.is_ascii_digit() || "_-".contains(c)))
+    })
+}
+
+/// A kind: `evt|req|reply` and two words or more, or `note` and one.
+pub fn is_kind(s: &str) -> bool {
+    let mut parts = s.split('.');
+    let first = parts.next().unwrap_or_default();
+    let rest: Vec<&str> = parts.collect();
+    let words = rest.iter().all(|w| is_word(w));
+    match first {
+        "evt" | "req" | "reply" => rest.len() >= 2 && words,
+        "note" => rest.len() == 1 && words,
+        _ => false,
+    }
+}
+
+/// A message's place: its stream and a number there that only rises and that no two
+/// messages of the stream share. Two places of one stream are in the hub's order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Place {
+    pub stream: String,
+    pub seq: u64,
+}
+
+impl Place {
+    pub fn new(stream: &str, seq: u64) -> Self {
+        Self {
+            stream: stream.to_owned(),
+            seq,
+        }
+    }
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.stream, self.seq)
+    }
+}
+
+/// A document's revision, the bucket's. It only rises; 0 is none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Revision(pub u64);
+
+impl fmt::Display for Revision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A message as a reader gets it: `{"env": ..., "body": ...}` and the place the hub gave.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Message {
+    pub env: Envelope,
+    pub body: Value,
+    pub place: Place,
+}
+
+/// The form on the hub: the place is the hub's and is not in the bytes. A message is
+/// exactly `env` and `body` (`contracts/README.md`).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wire {
+    env: Envelope,
+    body: Value,
+}
+
+impl Message {
+    /// Decode the bytes of one message at its place. An envelope that `envelope.v1`
+    /// refuses is not read.
+    pub fn decode(bytes: &[u8], place: Place) -> Result<Self, String> {
+        // An object: `Wire` takes both keys, no other, and each once.
+        if bytes.trim_ascii_start().first() != Some(&b'{') {
+            return Err("a message is an object of `env` and `body`".into());
+        }
+        let Wire { env, body } = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        env.check()?;
+        Ok(Self { env, body, place })
+    }
+
+    /// `{"env": ..., "body": ...}`.
+    pub fn to_json(&self) -> Value {
+        serde_json::to_value(Wire {
+            env: self.env.clone(),
+            body: self.body.clone(),
+        })
+        .expect("a message is JSON")
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(&self.to_json()).expect("a message is JSON")
+    }
+}
+
+/// What a sender gives; the kit stamps the rest of the envelope.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Draft {
+    pub kind: String,
+    pub v: u32,
+    /// `None`: a new id. The same id publishes once, and asks a request again.
+    pub id: Option<String>,
+    pub about: Option<About>,
+    pub seat: Option<String>,
+    pub role: Option<String>,
+    pub body: Value,
+}
+
+impl Draft {
+    pub fn new(kind: impl Into<String>, body: Value) -> Self {
+        Self {
+            kind: kind.into(),
+            v: 1,
+            id: None,
+            about: None,
+            seat: None,
+            role: None,
+            body,
+        }
+    }
+
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    pub fn v(mut self, v: u32) -> Self {
+        self.v = v;
+        self
+    }
+
+    pub fn about(mut self, about: About) -> Self {
+        self.about = Some(about);
+        self
+    }
+
+    /// The seat and role of a role's message, which the bridge stamps.
+    pub fn from_seat(mut self, seat: impl Into<String>, role: impl Into<String>) -> Self {
+        self.seat = Some(seat.into());
+        self.role = Some(role.into());
+        self
+    }
+
+    /// Stamp the envelope: the id, the time from `clock` and the sender.
+    pub fn stamp(self, sender: &str, clock: &dyn Clock) -> (Envelope, Value) {
+        let env = Envelope {
+            id: self.id.unwrap_or_else(new_id),
+            kind: self.kind,
+            v: self.v,
+            time: clock.now(),
+            sender: sender.to_owned(),
+            about: self.about,
+            to: None,
+            seat: self.seat,
+            role: self.role,
+            until: None,
+            reply: None,
+            extra: Map::new(),
+        };
+        (env, self.body)
+    }
+}
+
+/// A fresh message id. An id never names a second message.
+pub fn new_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// The kind of a request's reply: the request's with `reply.` for `req.`.
+pub fn reply_kind(request: &str) -> String {
+    match request.strip_prefix("req.") {
+        Some(rest) => format!("reply.{rest}"),
+        None => format!("reply.{request}"),
+    }
+}
+
+/// What a publish did (`SendReceipt` in v2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendReceipt {
+    pub id: String,
+    pub place: Place,
+    /// The id was published before: nothing new was stored, and `place` is the first's.
+    pub duplicate: bool,
+}
+
+/// The outcome of a request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answer {
+    /// The reply: `body` is `contracts/common/reply.v1`.
+    Reply(Box<Message>),
+    /// No reply came by `until`. The outcome is not known; ask again under `id`.
+    NoAnswer { id: String },
+}
+
+/// A document's value at its revision (`StateEntry` in v2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Doc {
+    /// `doc.<unit>.<key>`.
+    pub name: String,
+    pub value: Value,
+    pub revision: Revision,
+    /// When it was written, by the hub's clock.
+    pub created: Time,
+}
+
+/// A message that came with an envelope the kit cannot read. It is acknowledged or set
+/// aside like any other, so it never stops a reader.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Malformed {
+    pub subject: String,
+    pub place: Place,
+    pub bytes: Vec<u8>,
+    pub reason: String,
+}
+
+/// One message given to a reader (`DeliveryApi` in v2). Acknowledge it after the result
+/// is published; one that is refused (`nak`) or dropped comes again; `term` stops it
+/// coming again without an acknowledgement.
+pub struct Delivery {
+    pub subject: String,
+    pub message: Result<Message, Malformed>,
+    /// How many times it has been given, this time included.
+    pub delivered: u64,
+    acker: Box<dyn Acker>,
+}
+
+impl fmt::Debug for Delivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Delivery")
+            .field("subject", &self.subject)
+            .field("message", &self.message)
+            .field("delivered", &self.delivered)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Delivery {
+    pub fn new(
+        subject: String,
+        message: Result<Message, Malformed>,
+        delivered: u64,
+        acker: Box<dyn Acker>,
+    ) -> Self {
+        Self {
+            subject,
+            message,
+            delivered,
+            acker,
+        }
+    }
+
+    /// A delivery that no hub holds: every acknowledgement is a no-op. What a message
+    /// given again from `doc.<unit>.aside.<id>` is.
+    pub fn detached(message: Message) -> Self {
+        let subject = message.env.kind.clone();
+        Self::new(subject, Ok(message), 1, Box::new(Inert))
+    }
+
+    pub fn place(&self) -> &Place {
+        match &self.message {
+            Ok(m) => &m.place,
+            Err(m) => &m.place,
+        }
+    }
+
+    /// Done with: it is not given again.
+    pub async fn ack(&self) -> Result<()> {
+        self.acker.ack().await
+    }
+
+    /// Not done: it comes again after `delay`, on the hub's clock.
+    pub async fn nak(&self, delay: Duration) -> Result<()> {
+        self.acker.nak(delay).await
+    }
+
+    /// Never to be done: it is not given again, and it is not acknowledged.
+    pub async fn term(&self) -> Result<()> {
+        self.acker.term().await
+    }
+
+    /// Still at work on it: the hub waits longer before it gives it again.
+    pub async fn in_progress(&self) -> Result<()> {
+        self.acker.in_progress().await
+    }
+}
+
+/// How one implementation settles one delivery.
+#[async_trait]
+pub trait Acker: Send + Sync {
+    async fn ack(&self) -> Result<()>;
+    async fn nak(&self, delay: Duration) -> Result<()>;
+    async fn term(&self) -> Result<()>;
+    async fn in_progress(&self) -> Result<()>;
+}
+
+struct Inert;
+
+#[async_trait]
+impl Acker for Inert {
+    async fn ack(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn nak(&self, _: Duration) -> Result<()> {
+        Ok(())
+    }
+    async fn term(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn in_progress(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The messages of a consumer, in the order of their places, at least once each.
+pub type Deliveries = BoxStream<'static, Result<Delivery>>;
+
+/// The revisions of one document as they are written, the current one first.
+pub type Revisions = BoxStream<'static, Result<Doc>>;
+
+/// `BusError` of v2, without what stays with the units that use it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HubError {
+    /// Exit code 10.
+    #[error("hub unreachable at {url}: {reason}")]
+    Unreachable { url: String, reason: String },
+    /// The hub refused what this identity may not publish, write or send.
+    #[error("the hub refused {subject}: this hub user ({who}) may not publish there")]
+    Denied { subject: String, who: String },
+    /// A compare-and-set lost: the key is not at the expected revision
+    /// (`expected == 0`: the key already exists).
+    #[error("{}", conflict_text(key, *expected))]
+    Conflict { key: String, expected: u64 },
+    #[error("no responder for {0}")]
+    NoRoute(String),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+fn conflict_text(key: &str, expected: u64) -> String {
+    if expected == 0 {
+        format!("state {key} already exists")
+    } else {
+        format!("state {key} is no longer at revision {expected}")
+    }
+}
+
+pub type Result<T, E = HubError> = std::result::Result<T, E>;
+
+/// The hub, as one identity has connected to it. Each implementation is one of these:
+/// [`memory::MemoryHub`] for the unit tier and the hub on NATS for the rest.
+#[async_trait]
+pub trait Hub: Send + Sync {
+    /// The identity this connection publishes as: the envelope's sender.
+    fn identity(&self) -> &str;
+
+    /// The clock that stamps the envelope and that a request's `until` is read against.
+    fn clock(&self) -> Arc<dyn Clock>;
+
+    /// Publish an event, `evt.<unit>.<name>`, once for its id.
+    async fn publish(&self, event: Draft) -> Result<SendReceipt>;
+
+    /// Send a note, of kind `note.<kind>`, to `note.<seat>`, once for its id.
+    async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt>;
+
+    /// Send a request, `req.<unit>.<name>`, and wait for its reply until `until`. The hub
+    /// keeps it until its unit takes it. A draft with the id of an earlier request asks
+    /// again: the unit answers what it did.
+    async fn request(&self, request: Draft, until: Time) -> Result<Answer>;
+
+    /// Take the requests to `unit`, `req.<unit>.>`. Each is given to one taker.
+    async fn requests(&self, unit: &str) -> Result<Deliveries>;
+
+    /// Answer a request on its envelope's `reply`, with the kind [`reply_kind`]; `body`
+    /// is `contracts/common/reply.v1`.
+    async fn answer(&self, request: &Message, body: Value) -> Result<()>;
+
+    /// Consume the events and notes that match `filters` (`evt.builder.>`, `note.w1`),
+    /// from the start of their streams, under the durable name `durable`: what was
+    /// acknowledged is not given again to that name.
+    async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries>;
+
+    /// The event or note with the id `id`.
+    async fn fetch(&self, id: &str) -> Result<Option<Message>>;
+
+    /// The delivery of the message at `place` to `identity`'s durable name `durable`
+    /// is settled: acknowledged or terminated, so it is not given again. It confirms a
+    /// settlement whose settler stopped before it could write it down. On JetStream: the
+    /// message is not pending for that consumer.
+    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool>;
+
+    /// `doc.<unit>.<key>` as it is now (`state_get`).
+    async fn doc_get(&self, name: &str) -> Result<Option<Doc>>;
+
+    /// The document as it was at `revision`, where that revision is one of its own.
+    async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>>;
+
+    /// Write the document only if it does not exist (`state_create`); else
+    /// [`HubError::Conflict`] with `expected` 0.
+    async fn doc_create(&self, name: &str, value: Value) -> Result<Revision>;
+
+    /// Write the document only if it is still at `revision` (`state_update`); else
+    /// [`HubError::Conflict`].
+    async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision>;
+
+    /// The document's current revision, if any, and then each one that is written
+    /// (`state_watch`).
+    async fn doc_watch(&self, name: &str) -> Result<Revisions>;
+
+    /// The names of the documents under `prefix` (`doc.bridge.note.`), in order
+    /// (`state_keys`).
+    async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>>;
+}
+
+/// The unit a name belongs to: `evt.<unit>.x`, `req.<unit>.x`, `doc.<unit>.x`.
+pub fn unit_of(name: &str) -> Option<&str> {
+    let mut parts = name.splitn(3, '.');
+    let (_kind, unit, rest) = (parts.next()?, parts.next()?, parts.next()?);
+    (!unit.is_empty() && !rest.is_empty()).then_some(unit)
+}
+
+/// Check a name: `<kind>.<unit>.<rest>`, with tokens of letters, digits, `-` and `_`.
+pub fn check_name(kind: &str, name: &str) -> Result<()> {
+    let invalid = || HubError::Invalid(format!("{name:?} is not a {kind}.<unit>.<name>"));
+    let rest = name
+        .strip_prefix(kind)
+        .and_then(|r| r.strip_prefix('.'))
+        .ok_or_else(invalid)?;
+    let tokens: Vec<&str> = rest.split('.').collect();
+    let good = |t: &&str| {
+        !t.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    if tokens.len() < 2 || !tokens.iter().all(good) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// NATS KV key rules: `[-/_=.a-zA-Z0-9]`, no empty dot-separated token.
+pub fn check_kv_key(key: &str) -> Result<()> {
+    let chars_ok = key
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-/_=.".contains(c));
+    if chars_ok && !key.is_empty() && key.split('.').all(|t| !t.is_empty()) {
+        Ok(())
+    } else {
+        Err(HubError::Invalid(format!("invalid bucket key {key:?}")))
+    }
+}
+
+/// Whether `subject` matches a NATS-style filter: `*` one token, `>` the rest.
+pub fn matches(filter: &str, subject: &str) -> bool {
+    let mut f = filter.split('.');
+    let mut s = subject.split('.');
+    loop {
+        match (f.next(), s.next()) {
+            (Some(">"), Some(_)) => return true,
+            (Some("*"), Some(_)) => {}
+            (Some(a), Some(b)) if a == b => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert_eq!(unit_of("evt.builder.built"), Some("builder"));
+        assert_eq!(unit_of("doc.bridge.note.n1"), Some("bridge"));
+        assert_eq!(unit_of("evt.builder"), None);
+        assert!(check_name("evt", "evt.builder.built").is_ok());
+        assert!(check_name("doc", "doc.bridge.note.n-1").is_ok());
+        assert!(check_name("evt", "evt.builder").is_err());
+        assert!(check_name("evt", "req.builder.run").is_err());
+        assert!(check_name("evt", "evt.builder.>").is_err());
+        assert!(check_name("evt", "evt..x").is_err());
+        assert_eq!(reply_kind("req.rules.set"), "reply.rules.set");
+    }
+
+    #[test]
+    fn filters() {
+        assert!(matches("evt.>", "evt.builder.built"));
+        assert!(matches("evt.*.up", "evt.builder.up"));
+        assert!(!matches("evt.*.up", "evt.builder.built"));
+        assert!(matches("note.w1", "note.w1"));
+        assert!(!matches("note.w1", "note.w12"));
+        assert!(!matches("evt.>", "evt"));
+    }
+
+    #[test]
+    fn a_message_keeps_what_it_does_not_know() {
+        let text = r#"{"env":{"id":"a","kind":"evt.x.y","v":1,"time":"20261218T000000Z",
+            "sender":"x","about":{"repo":"r","later":1},"later":true},"body":{"n":1}}"#;
+        let m = Message::decode(text.as_bytes(), Place::new(EVENTS, 4)).unwrap();
+        assert_eq!(m.env.extra["later"], Value::Bool(true));
+        assert_eq!(m.env.about.as_ref().unwrap().extra["later"], 1);
+        let again = Message::decode(&m.encode(), Place::new(EVENTS, 4)).unwrap();
+        assert_eq!(again, m);
+        assert!(m.to_json()["env"]["time"] == "20261218T000000Z");
+        assert!(Message::decode(b"{\"env\":{}}", Place::new(EVENTS, 1)).is_err());
+        let mut three = m.to_json();
+        three["also"] = Value::Null;
+        let three = serde_json::to_vec(&three).unwrap();
+        assert!(Message::decode(&three, Place::new(EVENTS, 4)).is_err());
+    }
+
+    /// `envelope.v1`'s examples: each `ok` one is read, and no `bad` one.
+    #[test]
+    fn an_envelope_that_envelope_v1_refuses_is_not_read() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/contracts/common/envelope.v1.examples"
+        );
+        let mut seen = 0;
+        for (kind, good) in [("ok", true), ("bad", false)] {
+            for entry in std::fs::read_dir(format!("{dir}/{kind}")).unwrap() {
+                let path = entry.unwrap().path();
+                let env: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                let bytes = serde_json::to_vec(&serde_json::json!({ "env": env, "body": {} }));
+                let read = Message::decode(&bytes.unwrap(), Place::new(EVENTS, 1));
+                assert_eq!(read.is_ok(), good, "{}: {read:?}", path.display());
+                seen += 1;
+            }
+        }
+        assert!(seen >= 2);
+        // Not an object of two keys, or a typed field's null: not read.
+        let good = serde_json::json!({ "id": "a", "kind": "evt.feed.say", "v": 1,
+            "time": "20261218T000000Z", "sender": "feed" });
+        let seq = serde_json::to_vec(&serde_json::json!([good, {}])).unwrap();
+        assert!(Message::decode(&seq, Place::new(EVENTS, 1)).is_err());
+        let env = good.to_string();
+        let twice = [
+            format!(r#"{{"env":{env},"env":{env},"body":{{}}}}"#),
+            format!(r#"{{"env":{env},"body":{{}},"body":1}}"#),
+            format!(
+                r#"{{"env":{},"body":{{}}}}"#,
+                env.replacen('{', r#"{"v":2,"#, 1)
+            ),
+        ];
+        for bytes in twice {
+            let read = Message::decode(bytes.as_bytes(), Place::new(EVENTS, 1));
+            assert!(read.is_err(), "{bytes}: {read:?}");
+        }
+        for field in ["reply", "about", "until", "to"] {
+            let mut env = good.clone();
+            env[field] = Value::Null;
+            let bytes = serde_json::to_vec(&serde_json::json!({ "env": env, "body": {} }));
+            let read = Message::decode(&bytes.unwrap(), Place::new(EVENTS, 1));
+            assert!(read.is_err(), "{field}: {read:?}");
+        }
+        let ok = |kind: &str| is_kind(kind);
+        assert!(ok("evt.builder.not_run") && ok("note.assign") && ok("reply.rules.set"));
+        assert!(!ok("evt.built") && !ok("note.a.b") && !ok("evt.Builder.x") && !ok("x.y.z"));
+    }
+
+    // From `crates/bus/src/lib.rs`.
+    #[test]
+    fn conflict_messages() {
+        let e = HubError::Conflict {
+            key: "prs".into(),
+            expected: 0,
+        };
+        assert_eq!(e.to_string(), "state prs already exists");
+        let e = HubError::Conflict {
+            key: "prs".into(),
+            expected: 7,
+        };
+        assert_eq!(e.to_string(), "state prs is no longer at revision 7");
+    }
+
+    // From `crates/bus/src/lib.rs`; its `check_state_key` half is v2's §8 and stays.
+    #[test]
+    fn kv_keys() {
+        for ok in [
+            "build-1",
+            "build-1.w1.hgl-compiler-992",
+            "landed.log",
+            "a/b=c",
+            "x_y",
+        ] {
+            assert!(check_kv_key(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", ".a", "a.", "a..b", "a b", "a*", "a>"] {
+            assert!(check_kv_key(bad).is_err(), "{bad}");
+        }
+    }
+
+    // From `crates/bus/src/lib.rs`.
+    #[tokio::test]
+    async fn detached_delivery_is_inert() {
+        let env = Draft::new("evt.x.y", Value::Null)
+            .stamp("x", &crate::ScriptedClock::at_epoch())
+            .0;
+        let m = Message {
+            env,
+            body: Value::Null,
+            place: Place::new(EVENTS, 3),
+        };
+        let d = Delivery::detached(m);
+        d.ack().await.unwrap();
+        d.nak(Duration::from_secs(15)).await.unwrap();
+        d.in_progress().await.unwrap();
+        d.term().await.unwrap();
+        assert_eq!((d.place().seq, d.delivered), (3, 1));
+    }
+}

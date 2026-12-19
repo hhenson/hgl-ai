@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "pull-request-4e5f60718293a4b5c6d7e8f2",
+    "kind": "evt.forge.pr",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "forge",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2410,
+      "head": "2e1f00112233445566778899aabbccddeeff0011"
+    }
+  },
+  "body": {
+    "kind": "pull-request-synchronized",
+    "push": 77,
+    "files": [
+      "contracts/forge/evt.forge.pr.v1.schema.json"
+    ],
+    "whole": false,
+    "mergeable": true
+  }
+}

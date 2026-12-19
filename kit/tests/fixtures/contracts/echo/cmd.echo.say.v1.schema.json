@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "echo say: says the request back.",
+  "type": "object",
+  "required": [
+    "args",
+    "exit"
+  ],
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "request": {
+      "type": "object",
+      "required": [
+        "text"
+      ],
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "result": {
+      "type": "object",
+      "required": [
+        "said"
+      ],
+      "properties": {
+        "said": {
+          "type": "string"
+        }
+      }
+    },
+    "exit": {
+      "enum": [
+        0,
+        1
+      ]
+    }
+  }
+}

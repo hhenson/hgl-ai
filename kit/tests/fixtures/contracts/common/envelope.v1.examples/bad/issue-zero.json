@@ -1,0 +1,12 @@
+{
+  "id": "01JFKC00000000000000000011",
+  "kind": "note.assign",
+  "v": 1,
+  "time": "20261218T163356Z",
+  "sender": "coordinator",
+  "to": "w1",
+  "about": {
+    "repo": "demo",
+    "issue": 0
+  }
+}

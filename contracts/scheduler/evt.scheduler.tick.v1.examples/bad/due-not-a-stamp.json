@@ -1,0 +1,15 @@
+{
+  "env": {
+    "id": "tick-watch-1796115600123456789-g1-3516",
+    "kind": "evt.scheduler.tick",
+    "v": 1,
+    "time": "20261218T170001Z",
+    "sender": "scheduler"
+  },
+  "body": {
+    "schedule": "watch",
+    "seq": 3516,
+    "due": "not-a-stamp",
+    "not_after": "20261218T170501Z"
+  }
+}

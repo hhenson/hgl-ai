@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.keeper.shelf.v1: the value of `doc.keeper.shelf.<id>`, a record that another unit reads. A kit fixture.",
+  "type": "object",
+  "required": [
+    "of"
+  ],
+  "properties": {
+    "of": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

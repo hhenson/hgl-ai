@@ -1,0 +1,208 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.forge.write: one write that records no event. v2's ForgeWrite methods (crates/forge/src/forge/write.rs) create_issue (NewIssue), post_comment_unless_declined, add_label, remove_label and rename_label, named by `op`. `key` is v2's NewIssue key, added to the other four (the card: each with a key). The reply carries v2's result: CreatedIssue {number, created} for create_issue, CommentOutcome (posted, with created_at, or declined) for a comment. A label that lowers a change's risk tier is written only at the owner's word.",
+  "oneOf": [
+    {
+      "type": "object",
+      "description": "v2's NewIssue.",
+      "properties": {
+        "op": {
+          "const": "create_issue"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker, crates/forge/src/forge/github/write.rs:74)."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "title": {
+          "type": "string",
+          "description": "The title. Unchecked in v2."
+        },
+        "body": {
+          "type": "string",
+          "description": "Markdown. Unchecked in v2."
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "A label's name. Unchecked in v2's create_issue."
+          }
+        },
+        "first_attempt": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "v2's NewIssue.first_attempt, a DateTime<Utc>: a time at or before the first attempt, so that a retry finds what an attempt made (crates/forge/src/forge/forgejo/write.rs, create_issue). RFC 3339 in UTC with Z, as the forge's times."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "repo",
+        "title",
+        "body",
+        "first_attempt"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's post_comment_unless_declined.",
+      "properties": {
+        "op": {
+          "const": "post_comment"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker, crates/forge/src/forge/github/write.rs:74)."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The issue or pull request number."
+        },
+        "body": {
+          "type": "string",
+          "description": "Markdown. Unchecked in v2."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "repo",
+        "number",
+        "body"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's add_label.",
+      "properties": {
+        "op": {
+          "const": "add_label"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker, crates/forge/src/forge/github/write.rs:74)."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The issue or pull request number."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A label's name. Not empty: v2's label_segment (crates/forge/src/forge/github/write.rs:38), with no length bound (Forgejo's label_name allows 255)."
+        },
+        "thread": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The thread of the owner's direction for a label that lowers the risk tier, as common's override.v1 has a thread."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "repo",
+        "number",
+        "label"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's remove_label.",
+      "properties": {
+        "op": {
+          "const": "remove_label"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker, crates/forge/src/forge/github/write.rs:74)."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The issue or pull request number."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A label's name. Not empty: v2's label_segment (crates/forge/src/forge/github/write.rs:38), with no length bound (Forgejo's label_name allows 255)."
+        },
+        "thread": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The thread of the owner's direction for a label that lowers the risk tier, as common's override.v1 has a thread."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "repo",
+        "number",
+        "label"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's rename_label (crates/forge/src/forge/write.rs:316): renames the label object in the repository, keeping what carries it (the label migration, crates/gh/src/labels.rs:51; #2392).",
+      "properties": {
+        "op": {
+          "const": "rename_label"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker, crates/forge/src/forge/github/write.rs:74)."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "from": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The label's name now. Not empty: v2's label_segment (crates/forge/src/forge/github/write.rs:38), with no length bound (Forgejo's label_name allows 255)."
+        },
+        "to": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Its new name. Not empty: v2's label_name (crates/forge/src/forge/forgejo/write.rs:35), with no length bound (it allows 255)."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "repo",
+        "from",
+        "to"
+      ]
+    }
+  ]
+}

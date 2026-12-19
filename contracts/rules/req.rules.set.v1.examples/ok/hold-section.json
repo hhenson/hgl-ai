@@ -1,0 +1,32 @@
+{
+  "env": {
+    "id": "rs-20261218-007",
+    "kind": "req.rules.set",
+    "v": 1,
+    "time": "20261218T183000Z",
+    "sender": "console",
+    "until": "20261218T183500Z",
+    "reply": "_INBOX.console.rs-20261218-007"
+  },
+  "body": {
+    "key": "dispatch_hold",
+    "value": {
+      "next": 6,
+      "holds": [
+        {
+          "id": 5,
+          "host": "build-1",
+          "seats": [
+            "impl-2"
+          ],
+          "reason": "disk check",
+          "by": "owner",
+          "at": "20261218T120000Z"
+        }
+      ]
+    },
+    "if_revision": 45,
+    "reason": "put the disk hold back as it was",
+    "by": "owner"
+  }
+}

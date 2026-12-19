@@ -185,3 +185,30 @@ fn production_scripts_and_retired_audit_literals_are_still_selected() {
         ],
     );
 }
+
+/// hgl-ai#2382: v3's `checks` holds the rule for `contracts/`, `kit/` and `units/`, so
+/// code copied there from `crates/` keeps no baseline row by path.
+#[test]
+fn leaves_the_v3_directories_to_their_own_check() {
+    let repo = Fixture::new();
+    repo.init();
+    let source = "const HUB: &str = \"nats://runtime.corp.net\";\n";
+    for path in [
+        "units/demo/src/main.rs",
+        "kit/src/lib.rs",
+        "contracts/demo/README.md",
+        "crates/demo/src/lib.rs",
+        "unitsx/src/lib.rs",
+    ] {
+        repo.write(path, source);
+    }
+    repo.stage();
+    let (_, stderr) = assert_output(
+        repo.check(COMMAND, &[]),
+        1,
+        &["crates/demo/src/lib.rs:1: new", "unitsx/src/lib.rs:1: new"],
+    );
+    for v3 in ["units/", "kit/", "contracts/"] {
+        assert!(!stderr.contains(v3), "{stderr}");
+    }
+}

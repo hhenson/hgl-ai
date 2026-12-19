@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.builder.log: a byte range of a build's log. An artifact is `req.builder.artifact`. From v2's log `Request` (crates/build/src/log.rs: `request`, `serve`, `read`, `parse_response`). Left out: `reply` (the envelope's). The reply is `done` with v2's `Response` as its value, `{\"data\": \"<base64>\"}`, at most 64 KiB decoded, or `refused` with v2's `error` text as the reason.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "description": "The build.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "step": {
+      "description": "v2: one step's log, `STEP@first` for the first attempt of a retried step. Where null or absent, as v2's `read_in`: the first step that neither passed nor was skipped, else the last step.",
+      "type": ["string", "null"]
+    },
+    "bytes": {
+      "description": "v2 `byte_range`: `START-END`, half-open (byte END is not included), cut to the log's length and to 64 KiB; the last 64 KiB where null or absent.",
+      "oneOf": [{"type": "string", "pattern": "^\\+?[0-9]+-\\+?[0-9]+$"}, {"type": "null"}]
+    }
+  },
+  "required": ["id"]
+}

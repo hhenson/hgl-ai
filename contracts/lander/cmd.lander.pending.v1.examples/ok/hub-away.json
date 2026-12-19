@@ -1,0 +1,11 @@
+{
+  "args": [
+    "pending",
+    "--host-file",
+    "hub-away.toml"
+  ],
+  "result": {
+    "error": "hub unreachable at nats://hub:4222: connection refused"
+  },
+  "exit": 10
+}

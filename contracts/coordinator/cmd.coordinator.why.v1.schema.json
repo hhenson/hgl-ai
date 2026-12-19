@@ -1,0 +1,463 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "cmd.coordinator.why: `hgl-ai coordinator why TASK`, read by the operator before an override. v2 has two commands: `route list` and `sequence status`; neither gives a revision. An example is one run, as the kit plays it (#2418 kit/src/testing/contract.rs command, command_player.rs): an ok one is run and what it printed is checked against this schema, so a malformed result is found there; a bad one is a malformed invocation, which must fail with its exit (1 where it names none). The player answers a run with the first ok example, by file name, whose args are the run's; an outcome that the arguments do not select, such as hub-away, is chosen by name (CommandPlayer::answer).",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^(why|--host-file|[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}\\.toml|[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}#[1-9][0-9]{0,18})$"
+      },
+      "description": "After `hgl-ai coordinator`, as the kit runs a unit's command (health is [\"health\"]): why TASK, TASK is REPO#N. The kit adds --json and takes it and --host-file FILE out before it matches a run to an example (kit command::parse), so an example names no --json. --host-file names the host file whose hub the command reads: hub-away names one whose hub is not there."
+    },
+    "result": {
+      "description": "The JSON result where exit is 0; where exit is not 0 the kit prints {error}, whose text is the command's (kit command::run under --json). An example may give it, and the player prints it (CommandPlayer); with exit 10 it is required, as the kit prints it for every unreachable hub (exit_code_for: HubError::Unreachable, \\\"hub unreachable at URL: REASON\\\"), so hub-away gives a representative one and a caller that forces it exercises its JSON error handling. The branches below bind them."
+    },
+    "exit": {
+      "enum": [
+        0,
+        1,
+        10
+      ],
+      "description": "0 done, 1 failed (no such task, or a malformed invocation), 10 the hub cannot be reached."
+    },
+    "request": {
+      "enum": [],
+      "description": "It takes no request file."
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "oneOf": [
+    {
+      "description": "Done: exit 0, with the result.",
+      "properties": {
+        "exit": {
+          "const": 0
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "task": {
+              "type": "object",
+              "description": "A task: its repository and issue.",
+              "properties": {
+                "repo": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+                  "description": "A repository name: v2's check_repo."
+                },
+                "issue": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "An issue or pull request number."
+                }
+              },
+              "required": [
+                "repo",
+                "issue"
+              ]
+            },
+            "decisions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "description": "evt.coordinator.decision: v2's RoutingEvent (crates/proto/src/routing.rs), which v2 publishes on its routing stream with a decision-routing sidecar. Nothing is taken from decision-controller and decision-owner: no code publishes them.",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                    "description": "v2's id: route- and a SHA-256; the envelope's id."
+                  },
+                  "at": {
+                    "type": "string",
+                    "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                    "description": "v2's at; the envelope's time."
+                  },
+                  "task": {
+                    "type": "object",
+                    "description": "A task: its repository and issue.",
+                    "properties": {
+                      "repo": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+                        "description": "A repository name: v2's check_repo."
+                      },
+                      "issue": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "An issue or pull request number."
+                      }
+                    },
+                    "required": [
+                      "repo",
+                      "issue"
+                    ]
+                  },
+                  "trigger": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "v2's trigger: the place of the message the decision answers, or 0."
+                  },
+                  "rule": {
+                    "type": "string",
+                    "description": "v2's rule: its name in the coordinator's rules, such as ready-review; `override` for a step. v2 does not check it (a literal in its code): no pattern."
+                  },
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "review",
+                      "escalate",
+                      "forward",
+                      "sendback",
+                      "rejected_receipt",
+                      "candidate",
+                      "superseded",
+                      "carried",
+                      "park",
+                      "alert",
+                      "assign",
+                      "signoff",
+                      "land",
+                      "landed",
+                      "closed",
+                      "pin",
+                      "debug",
+                      "write-tests",
+                      "again",
+                      "release",
+                      "block",
+                      "unblock"
+                    ],
+                    "description": "The card's step. v2's RoutingEvent actions (review to alert) and, added for the card's notes and asks, assign to unblock. escalate is the card's pass to the controller seat."
+                  },
+                  "to": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                    "description": "v2's to: the seat the step goes to, or null."
+                  },
+                  "reason": {
+                    "type": "string",
+                    "description": "v2's reason. v2 does not check it: no bound."
+                  },
+                  "candidates": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                      "description": "A seat name: v2's seat rule."
+                    },
+                    "description": "v2's candidates."
+                  },
+                  "state": {
+                    "type": "string",
+                    "enum": [
+                      "applied",
+                      "not-acted"
+                    ],
+                    "description": "v2's state, applied. not-acted is added (the card): a new rule that runs without acting; its decision is not acted on."
+                  },
+                  "by": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                    "description": "v2's by: the coordinator; the envelope's sender."
+                  },
+                  "supersedes": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                    "description": "v2's supersedes: the decision this one replaces, which is in force no longer."
+                  },
+                  "head": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$",
+                    "description": "Added (the card: one decision for each task, head and step)."
+                  },
+                  "override": {
+                    "type": "object",
+                    "description": "Added (the card): the step is an override's, by its request.",
+                    "properties": {
+                      "request": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                        "description": "A message id: v2's event id rule."
+                      },
+                      "over": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                        "description": "--over SEAT."
+                      }
+                    },
+                    "required": [
+                      "request"
+                    ]
+                  }
+                },
+                "required": [
+                  "id",
+                  "at",
+                  "task",
+                  "trigger",
+                  "rule",
+                  "action",
+                  "to",
+                  "reason",
+                  "candidates",
+                  "state",
+                  "by"
+                ]
+              },
+              "description": "v2's `route list --json` for the task: its RoutingEvents, oldest first."
+            },
+            "blocked": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "task": {
+                      "type": "object",
+                      "description": "Added: the task (the document's key).",
+                      "properties": {
+                        "repo": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+                          "description": "A repository name: v2's check_repo."
+                        },
+                        "issue": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "An issue or pull request number."
+                        }
+                      },
+                      "required": [
+                        "repo",
+                        "issue"
+                      ]
+                    },
+                    "item": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64,
+                      "description": "v2's item: the sequence item, or the task. 1 to 64: v2's valid_id (crates/gh/src/sequence.rs:80)."
+                    },
+                    "host": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "v2's host: the serving host, or null. Unchecked in v2."
+                    },
+                    "assignment": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "description": "v2's Assignment.",
+                          "properties": {
+                            "seat": {
+                              "type": "string",
+                              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                              "description": "A seat name: v2's seat rule."
+                            },
+                            "tree_host": {
+                              "type": "string",
+                              "description": "v2's tree_host (TreeRecord.host). Unchecked in v2."
+                            },
+                            "handoff_seq": {
+                              "type": [
+                                "integer",
+                                "null"
+                              ],
+                              "minimum": 0
+                            },
+                            "created_at": {
+                              "type": "string",
+                              "description": "v2's created_at (TreeRecord.created_at). Unchecked in v2."
+                            }
+                          },
+                          "required": [
+                            "seat",
+                            "tree_host",
+                            "handoff_seq",
+                            "created_at"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "waiver": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "v2's waiver: a reference to the owner's waiver, or null. Unchecked in v2."
+                    },
+                    "start": {
+                      "type": "null",
+                      "description": "v2's start: null while blocked."
+                    },
+                    "state": {
+                      "const": "blocked",
+                      "description": "v2's Verdict, flattened: only blocked is kept as a document."
+                    },
+                    "reasons": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "description": "v2's Block (crates/gh/src/sequence/dispatch.rs).",
+                        "properties": {
+                          "code": {
+                            "type": "string",
+                            "description": "v2's Block code: record_unavailable, drain, dispatch_hold, seat_unavailable, host_asleep, bridge_draining, active_turn, assignment_missing, reassigned, owner_question_label, predecessor_cleanup, assignment_ended, assignment_changed, owner_question, usage_* and fallback_reserved; and, added for the card, waits_on_change (reference: REPO#PR). v2 does not check it (a literal in its code): no pattern."
+                          },
+                          "reference": {
+                            "type": "string",
+                            "description": "v2's reference: the record the block reads. Unchecked in v2."
+                          },
+                          "since": {
+                            "type": "string",
+                            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                            "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+                          },
+                          "detail": {
+                            "type": "string",
+                            "description": "v2's detail. Unchecked in v2."
+                          },
+                          "clears": {
+                            "type": "string",
+                            "description": "v2's clears: what ends the block. Unchecked in v2."
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "reference",
+                          "since",
+                          "detail",
+                          "clears"
+                        ]
+                      },
+                      "description": "What the task waits on."
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "Added: the revision that `unblock --at` names."
+                    }
+                  },
+                  "required": [
+                    "item",
+                    "state",
+                    "reasons",
+                    "revision"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "v2's `sequence status` dispatch where it is blocked, with the document's revision; null where the task is not blocked."
+            },
+            "taken": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "description": "A release in force: the bridge's task document of the task at that seat (#2416 doc.bridge.task.<seat>.<repo>.<n> taken).",
+                "properties": {
+                  "seat": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                    "description": "The seat the bridge took the task from. No note of another writer starts a turn of the task there until a decision gives it a step again."
+                  },
+                  "step": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                    "description": "The step that the release names (taken.step): the id of the coordinator's decision for that step."
+                  },
+                  "release": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                    "description": "The req.bridge.release that wrote it (taken.request)."
+                  },
+                  "at": {
+                    "type": "string",
+                    "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                    "description": "taken.at."
+                  },
+                  "published": {
+                    "type": "boolean",
+                    "description": "A decision with the step's id is on record (decisions lists it). false: the coordinator refused the step after the bridge took the task, or has not published it yet. The coordinator then passes the task to the controller seat (an escalate decision, in decisions), and the next `step` takes the task on, to another seat or back to this one."
+                  }
+                },
+                "required": [
+                  "seat",
+                  "step",
+                  "release",
+                  "published"
+                ]
+              },
+              "description": "Added (the card, way out: a release written for a step that was refused does no harm, and `why` shows it): every seat the task is taken from, [] where none, with or without a block."
+            }
+          },
+          "required": [
+            "task",
+            "decisions",
+            "taken",
+            "blocked"
+          ]
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "description": "Not done: exit 1 (no such task, or a malformed invocation), with the error where the example gives it, as contracts/README.md has a command's exit code.",
+      "properties": {
+        "exit": {
+          "const": 1
+        },
+        "result": {
+          "type": "object",
+          "description": "The result where the exit code is not 0.",
+          "properties": {
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "error"
+          ]
+        }
+      }
+    },
+    {
+      "description": "The hub cannot be reached: exit 10, with the error (kit HubError::Unreachable).",
+      "properties": {
+        "exit": {
+          "const": 10
+        },
+        "result": {
+          "type": "object",
+          "description": "The result where the exit code is not 0.",
+          "properties": {
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "error"
+          ]
+        }
+      },
+      "required": [
+        "result"
+      ]
+    }
+  ]
+}

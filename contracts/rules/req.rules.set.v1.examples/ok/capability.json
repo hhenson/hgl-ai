@@ -1,0 +1,26 @@
+{
+  "env": {
+    "id": "rs-20261218-002",
+    "kind": "req.rules.set",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "bridge.hub-1",
+    "seat": "seat-ctl",
+    "role": "controller",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.bridge.hub-1.rs-20261218-002"
+  },
+  "body": {
+    "key": "caps.impl-1.implementor",
+    "value": {
+      "v": 1,
+      "seat": "impl-1",
+      "role": "implementor",
+      "complexity": "complex",
+      "risk": "any"
+    },
+    "if_revision": 41,
+    "reason": "impl-1 takes complex work",
+    "by": "seat-ctl"
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.scheduler.heartbeat: v2's Hb (crates/proto/src/timer/wire.rs), at HGL_TIMERS/hb there. The scheduler writes it every HB_EVERY (30 s) while it holds the generator lease; the watcher reads its age for the scheduler_stale stall (HB_STALE, 120 s in v2; doc.rules stall_limits scheduler_stale). Added (#2399: the stale-scheduler check moves from doctor to the watcher). Left out: created (the KV stream's creation time, v2's check that the heartbeat belongs to the current bucket; the hub keeps one document per key). No expiry: the hub keeps the document until it is written again (no maximum age), so a stopped scheduler leaves its last heartbeat and nothing marks it stale; how the watcher notices is open in #2399 (evt.watcher.stall scheduler_stale).",
+  "properties": {
+    "instance": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "v2's Hb.instance: the scheduler's instance, <host>:<pid>, cut at 128 as the console shows it (crates/console/src/schedules.rs)."
+    },
+    "lease": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "v2's Hb.lease: the token (generation) of the generator lease it holds."
+    },
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "v2's Hb.at (Unix seconds there), as a stamp: when this heartbeat was written."
+    },
+    "schedules": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "v2's Hb.schedules: the schedules registered."
+    },
+    "armed": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "v2's Hb.armed: the schedules whose next firing is in the future."
+    },
+    "overdue": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "v2's Hb.overdue: the schedules whose next firing is at or before `at`."
+    }
+  },
+  "required": [
+    "instance",
+    "lease",
+    "at",
+    "schedules",
+    "armed",
+    "overdue"
+  ]
+}

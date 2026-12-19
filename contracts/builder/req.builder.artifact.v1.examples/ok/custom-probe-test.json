@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000187",
+    "kind": "req.builder.artifact",
+    "v": 1,
+    "time": "20261218T181130Z",
+    "sender": "tester",
+    "until": "20261218T181630Z",
+    "reply": "_INBOX.tester.187"
+  },
+  "body": {
+    "id": "20261218-181000-77ab10",
+    "step": "artifacts/pack/tests/probe-recipe",
+    "bytes": "0-65536"
+  }
+}

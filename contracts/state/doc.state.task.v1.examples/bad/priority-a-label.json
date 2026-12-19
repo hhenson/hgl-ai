@@ -1,0 +1,68 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2402,
+  "priority": "priority",
+  "last": {
+    "seq": 89650,
+    "kind": "said",
+    "sender": "owner",
+    "recipient": "impl-3",
+    "at": "20261218T173000Z"
+  },
+  "seats": {
+    "coordinator": {
+      "seq": 89500,
+      "kind": "sendback",
+      "sender": "coordinator",
+      "recipient": "impl-3",
+      "at": "20261218T163000Z"
+    },
+    "impl-3": {
+      "seq": 89650,
+      "kind": "said",
+      "sender": "owner",
+      "recipient": "impl-3",
+      "at": "20261218T173000Z"
+    },
+    "builder-b2": {
+      "seq": 89400,
+      "kind": "build",
+      "sender": "builder-b2",
+      "recipient": "impl-3",
+      "at": "20261218T160000Z"
+    },
+    "owner": {
+      "seq": 89650,
+      "kind": "said",
+      "sender": "owner",
+      "recipient": "impl-3",
+      "at": "20261218T173000Z"
+    }
+  },
+  "trees": [
+    {
+      "host": "build-2",
+      "seat": "impl-3",
+      "review": false,
+      "created_at": "20261218T150130Z",
+      "last": {
+        "seq": 89650,
+        "kind": "said",
+        "sender": "owner",
+        "recipient": "impl-3",
+        "at": "20261218T173000Z"
+      },
+      "handoff": {
+        "seq": 89500,
+        "at": "20261218T163000Z"
+      }
+    }
+  ],
+  "slot": {
+    "seq": 89120
+  },
+  "folded": {
+    "place": 116180,
+    "id": "evt-20261218T173004Z-turn-impl-3"
+  }
+}

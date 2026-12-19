@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.usage.seat.<seat>: a seat's record. v2 has only the inputs (TurnRecord); nothing sums by seat.",
+  "properties": {
+    "seat": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "A seat name: v2's seat rule."
+    },
+    "turns": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Turns counted."
+    },
+    "outcomes": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "description": "Turns by v2's TurnRecord outcome."
+    },
+    "input_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "output_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "last": {
+      "type": "object",
+      "description": "The seat's last turn.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+          "description": "v2's TurnRecord id."
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "A seat name: v2's seat rule."
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "controller",
+            "architect",
+            "triage",
+            "implementor",
+            "reviewer",
+            "debugger",
+            "test-writer",
+            "pin-updater",
+            "screen"
+          ],
+          "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408)."
+        },
+        "runtime": {
+          "type": "string",
+          "enum": [
+            "claude",
+            "codex",
+            "agy",
+            "kimi"
+          ],
+          "description": "v2's Runtime."
+        },
+        "family": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,22}$",
+          "description": "A model family: v2's family rule."
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "v2's TurnRecord::validate: at most 128 (crates/proto/src/turns.rs)."
+        },
+        "account": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{12}$",
+          "description": "v2's 12-hex fingerprint of the runtime's account id."
+        },
+        "provider": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,22}$",
+          "description": "A model family: v2's family rule."
+        },
+        "started_at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        },
+        "ended_at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "outcome": {
+          "type": "string",
+          "description": "v2's TurnRecord outcome: running, clean, quota, failed, stopped, shutdown, blocked, busy, prep-failed, cannot-start; v2 checks no form.",
+          "minLength": 1
+        },
+        "input_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id",
+        "seat",
+        "outcome"
+      ]
+    },
+    "folded": {
+      "type": "object",
+      "description": "The last event folded into this document: its place and its id.",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A place in the hub's stream: a number that only rises."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        }
+      },
+      "required": [
+        "place",
+        "id"
+      ]
+    }
+  },
+  "required": [
+    "seat",
+    "folded"
+  ]
+}

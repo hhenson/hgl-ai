@@ -1,0 +1,11 @@
+# The scheduler's rights on the hub (contracts/README.md, "Rights follow the names"),
+# read as file.hub.v1. It publishes evt.scheduler.> and writes doc.scheduler.>.
+# contracts/common/hub.toml names the senders of req.scheduler.health and .override.
+unit = "scheduler"
+identity = "scheduler"
+
+# v2's writers of schedule.trigger.<name> (hgl-ai#2385, the architect's answer).
+[[request]]
+name = "req.scheduler.trigger"
+senders = ["console", "operator", "bridge"]
+roles = ["controller"]
