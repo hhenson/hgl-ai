@@ -54,7 +54,7 @@ pub fn sign_in(quoted_dir: &str) -> (String, String) {
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     /// Where the logins are: account `A`'s directory is `<logins>/A`. `~/` is the home
-    /// directory. Default `~/.config/hgl-ai/seat-claude/logins`.
+    /// directory. Default `$HOME`'s `.config/hgl-ai/seat-claude/logins`.
     pub logins: Option<String>,
     /// The CLI; default `claude` on `PATH`.
     pub program: Option<String>,
@@ -82,7 +82,7 @@ impl Config {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let logins = match &s.logins {
             Some(p) => expand(p)?,
-            None => expand("~/.config/hgl-ai/seat-claude/logins")?,
+            None => expand("~")?.join(".config/hgl-ai/seat-claude/logins"),
         };
         let usage_timeout = match &s.usage_timeout {
             Some(t) => hgl_ai_kit::settings::parse_duration(t)

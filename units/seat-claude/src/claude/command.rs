@@ -79,7 +79,7 @@ fn cargo_path(
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            // v2's `AccountPaths::cargo_home`: `~/.cargo`.
+            // v2's `AccountPaths::cargo_home`: `$HOME`'s `.cargo`.
             home.filter(|p| !p.is_empty())
                 .map(|p| Path::new(&p).join(".cargo"))
         })?;

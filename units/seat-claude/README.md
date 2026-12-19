@@ -21,7 +21,7 @@ Copied from v2 at `4426287d6c542f155ff9cfbe9fc00d68f0416b1c`.
 
 | Key | Default | |
 | --- | --- | --- |
-| `logins` | `~/.config/hgl-ai/seat-claude/logins` | account `A`'s login is `<logins>/A` |
+| `logins` | `.config/hgl-ai/seat-claude/logins` in `$HOME` | account `A`'s login is `<logins>/A` |
 | `program` | `claude` on `PATH` | |
 | `host` | the host name | a usage record's `host` |
 | `max_line` | 16 MiB | the longest line of the CLI's output kept |

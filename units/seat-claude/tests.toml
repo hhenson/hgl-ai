@@ -1,14 +1,21 @@
-# The release tests of seat-claude, which the tester runs (design/v3/5-build-and-change.md).
-# Its format is not settled; until v3's tester reads it, `sh ci/v3-gate.sh seat-claude`
-# runs these tiers.
+# The release tests of seat-claude (file.tester.tests.v1, design/v3/5-build-and-change.md),
+# run whole on a build's artifacts. Until v3's tester reads it, `sh ci/v3-gate.sh
+# seat-claude` runs these tiers.
+repo = "hgl-ai"
+unit = "seat-claude"
 
-[[tier]]
-name = "unit"
-run  = "cargo test --locked"
 # No real time, no process, no hub.
+[[step]]
+name = "unit"
+run = "tests/unit --format=json"
+parser = "cargo"
+time = "10m"
 
-[[tier]]
-name = "integration"
-run  = "cargo test --locked --features integration"
 # The built program with the stand-in for the `claude` CLI (tests/stand-in/claude), and
 # the process start's real-process tests. No real CLI, sign-in or login of the fleet.
+[[step]]
+name = "integration"
+run = "tests/integration --format=json"
+parser = "cargo"
+needs = ["step:unit"]
+time = "20m"

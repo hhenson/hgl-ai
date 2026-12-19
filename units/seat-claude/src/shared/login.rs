@@ -66,7 +66,7 @@ fn private_directory(meta: &std::fs::Metadata, uid: u32) -> bool {
 #[derive(Debug, Clone)]
 pub struct Logins {
     pub root: PathBuf,
-    /// The CLI's own directory when no variable points it elsewhere (`~/.claude`): no
+    /// The CLI's own directory when no variable points it elsewhere (`$HOME`'s `.claude`): no
     /// login's directory may be in it or hold it.
     pub native: Option<PathBuf>,
 }
