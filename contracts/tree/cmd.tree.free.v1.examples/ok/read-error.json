@@ -1,0 +1,18 @@
+{
+  "args": [
+    "--request",
+    "free.json",
+    "--json"
+  ],
+  "exit": 1,
+  "request": {
+    "key": "host-b=demo",
+    "user": {
+      "kind": "build",
+      "build": "20261219-091500-cd34ef"
+    }
+  },
+  "result": {
+    "error": "Could not read the tree's current user"
+  }
+}
