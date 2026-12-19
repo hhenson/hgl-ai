@@ -34,20 +34,25 @@
         "delivery": 2,
         "note": {
           "env": {
-            "id": "note-1601-7c1e",
-            "kind": "note.assign",
+            "id": "note-1602-7c1e",
+            "kind": "note.report",
             "v": 1,
             "time": "20261219T115900Z",
-            "sender": "coordinator",
+            "sender": "bridge.host-b",
             "to": "seat-a",
             "about": {
               "repo": "demo",
-              "issue": 16
-            }
+              "issue": 16,
+              "ask": "evt-1601-7c1e"
+            },
+            "seat": "seat-d",
+            "role": "debugger"
           },
           "body": {
-            "text": "Read the issue body in full.\n",
-            "class": "complex"
+            "of": "debug",
+            "ask": "evt-1601-7c1e",
+            "run": "20261219-110000-5d6e7f",
+            "text": "Cause: the push is refused before the handoff record.\n"
           }
         }
       }
@@ -74,7 +79,7 @@
           "kind": "worker",
           "role": "debug",
           "repo": "demo",
-          "issue": 12
+          "issue": 16
         }
       }
     },

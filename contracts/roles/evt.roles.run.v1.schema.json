@@ -101,12 +101,18 @@
       "properties": {
         "seat": {
           "type": "string"
+        },
+        "task": {
+          "type": "null"
+        },
+        "binding": {
+          "maximum": 0
         }
       },
       "required": [
         "seat"
       ],
-      "description": "v2: ProviderTurnUsage.seat, a written name. Legacy only; it names no task and no binding."
+      "description": "v2: ProviderTurnUsage.seat, a written name. Legacy only; it names no task and no binding, and carries neither."
     },
     {
       "properties": {
@@ -141,12 +147,15 @@
         },
         "binding": {
           "maximum": 0
+        },
+        "task": {
+          "type": "null"
         }
       },
       "required": [
         "seat"
       ],
-      "description": "v3, a control seat with no topic: its name alone. It has no binding (bindings are a worker's and a topic's)."
+      "description": "v3, a control seat with no topic: its name alone. It has no task and no binding (bindings are a worker's and a topic's)."
     }
   ]
 }

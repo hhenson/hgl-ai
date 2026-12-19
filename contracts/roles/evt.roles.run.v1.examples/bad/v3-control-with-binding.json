@@ -9,7 +9,7 @@
       "repo": "demo",
       "issue": 12
     },
-    "role": "implementor"
+    "role": "controller"
   },
   "body": {
     "kind": "provider_turn",

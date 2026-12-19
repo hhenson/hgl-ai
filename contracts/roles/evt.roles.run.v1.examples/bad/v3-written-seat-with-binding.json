@@ -16,7 +16,7 @@
     "runtime": "claude",
     "account": "5e1f0c2a9b77",
     "host": "host-a",
-    "seat": "impl-demo#12",
+    "seat": "seat-a",
     "provider": "claude",
     "family": "claude",
     "model": "claude-opus-5-5",
