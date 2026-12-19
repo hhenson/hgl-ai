@@ -1930,6 +1930,27 @@ including parser sources, and on all other triggers. Check a runtime change,
 a gate list edit and a parser-only change against the PR base when verifying
 rollout.
 
+A pull request whose landing tree changes a path under the recipe's `[release]` `paths`
+(the release note's directory) is a release cut (hgl-ai#2441). The delta is the merge of
+the head onto the base against that base, as the builder compares it, and a same-head
+rerun counts. The builder plans the gate build as the nightly: `test-full`, `sdk-full`
+and `sdk-sanitize-full` (the `macos-` steps on macOS) replace `test` and the plain SDK
+sample. Placement keeps as hard only the SDKs both plans need. A recipe with steps
+for a platform and no `[release]` step there, on any trigger, is refused. When every `[release]` `steps`
+of its platform passed, the builder writes `scope=release` in its verdict (after
+`scope=full`); that protected value, never the run record, is the evidence. A recipe it
+cannot read stops the write. The merge gate, the land check and the final review dispatch
+take a `pass` of a release cut only with it; a reduced pass is `not-run`, and a reused
+pass of the same tree must carry it too. A change that cannot be classified (no Git read,
+a conflict) accepts no `pass`. A release cut is gated whatever `verdicts_skip_paths` says,
+at dispatch as at the gate. Other pull requests keep the reduced gate. A recipe with
+`[release]` needs builders of recipe schema 7: activation refuses it while an older
+reader is live. A recipe declares `[release]` only after a builder that reads it is
+deployed (a follow-up for the compiler). The merge gate, `build gate`, the ahead and
+Ready schedulers, the land check and the Land citations all classify the cut, and a cut
+precedes a `verdicts_skip_paths` exemption in each. Only a caller that gives the verdict
+read no landing trees (`InspectAhead`) does not.
+
 ### Earlier builder timer proposal (hgl-ai#766, superseded)
 
 Status: proposed, not implemented. Rules BUILD-21 to BUILD-25. A builder timer has two
