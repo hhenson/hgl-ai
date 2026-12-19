@@ -1,0 +1,197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.builder.run: build one unit (builder card). From v2's `BuildJob` (the body of a `build` note to a builder inbox). Left out: `v` (the envelope's), `reply_to` (the envelope's `reply`), `train_base` (a projected base; the card's gate is a head merged onto `main`), `verdict` and `at_ready` (`purpose` stands in for them) and the snapshot and its source path (`worktree` and `source`). Added: `tree`, `purpose`, `unit`, `platform`, `arch`, `host`, `for`, `test`. The reply is `accepted` with `{\"id\"}`, or `refused` with the reason. The builder also refuses, as v2's `BuildJob::check` checks a job against its note, what the schema cannot say. The envelope's `about` binds the body by purpose: a gate's `about` names `repo`, `pr` and `head`, and its `repo`, `issue` and `head` equal them; a role's `iterate`, `ready` or `custom` build names the task (`about.repo` and `about.issue`), its `repo` and `issue` equal them, and where `about.head` is present its `head` equals it, but for a probe: a custom build's `head` may be a commit on top of `about.head`, pushed to the forge on the reviewer's probe branch, which the builder fetches as any head and refuses unless `about.head` is its ancestor; a release or an artifact build needs no `about` (it comes from `release`, the operator's command line or `evt.lander.landed`), and where one is present its `repo` and `head` equal the body's. It also refuses a purpose that the sender may not ask (page 3: a gate only from the lander; a release only from release; `iterate`, `ready` and `custom` only from a bridge, for one of its seats, since their tests and notes go to a seat; an `artifact` from the operator's command line, as `evt.lander.landed` starts one; the operator asks no other purpose); a role's request without the bridge's `seat` and `role` and the task's `about.issue` in the envelope, from which it takes the asker and the task's tree; and a gate, Ready, release or artifact build runs the recipe that the builder holds for the unit from current `main` (the `recipe` way).",
+  "type": "object",
+  "properties": {
+    "measurement": {
+      "description": "v2: keep this build when its pull request moves to another head. v2 measures only an ordinary pushed build: here an `iterate` build of a pushed `head`.",
+      "type": "boolean"
+    },
+    "id": {
+      "description": "The build's id, chosen by the asker as in v2. The reply is `accepted` with the value `{\"id\": \"<id>\"}`.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"},
+    "head": {
+      "description": "The pushed commit. For a role this is the head at which its tree stands after the role's round end.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "base": {
+      "description": "v2: merge `head` onto this branch or commit first. A gate's is the commit of `main`; Ready, a release, an artifact and a build of the role's tree name none. The pattern is v2's `check_base`: no option, space or path escape (no leading `-`, `/` or `.`, no `..`, no `//`).",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_-]*(?:(?:\\.(?:/\\.)*/?|/(?:\\./)*\\.?)[A-Za-z0-9_-]+)*(?:\\.(?:/\\.)*/?|/(?:\\./)*\\.?)?$",
+      "maxLength": 200
+    },
+    "issue": {
+      "description": "v2: the pull request number; 0 for none. A gate's is its pull request (`about.pr`). A role's build names the task's issue (`about.issue`), as v2's note `issue` carried it. A release or an artifact build names none.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "steps": {
+      "description": "v2: only these steps; every step of the platform where absent. A `manual` build needs them, and the builder refuses an absent or empty list for it, as v2's `BuildJob::check` (the vocabulary has no `minItems`).",
+      "type": "array",
+      "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
+    },
+    "recipe_rev": {"type": "integer", "minimum": 0},
+    "keep_going": {"type": "boolean"},
+    "cold": {
+      "description": "v2: build from scratch, leaving the warm checkout untouched.",
+      "type": "boolean"
+    },
+    "tree": {
+      "description": "Only on a role's `iterate` or `custom` build. The key of the role's own copy from `cmd.tree.copy`, `<host>=<repo>=<issue>=<suffix>`, with suffix `test` or `debug`. Where absent, the builder uses the task's tree. It refuses a key whose host differs from its own or whose repository or issue differs from the envelope's task. The builder takes the tree as the build's user and records nothing of it. It builds only where the tree stands clean at `head`. Otherwise the build ends as `evt.builder.not_run` with the reason.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test|debug)$"
+    },
+    "worktree_trigger": {
+      "description": "v2 `Trigger`, under its wire name `worktree_trigger`. Only a role's `iterate` or `custom` build may select a trigger. `manual` needs at least one named step and bypasses both `on` and path filters, so exactly the named `steps` run. Other explicit triggers take no `base`. An explicit `pull_request` has no base and `full` false. Without one the builder selects as v2's `job_trigger`: a gate, Ready and any build naming an `issue` as `pull_request`, with `full` the request's, or true where a build that gives no verdict names `steps`. `full` bypasses only the path filters, never the `on` match: a named step whose `on` lacks `pull-request` (`test-schedule`, `on = [\"nightly\", \"release\"]`) is skipped (its row's `trigger_skip`), and only `manual` runs it. The request cannot see a step's `on`, which is the recipe's; the result's rows show the selection. With `full` true no step is left out by path, so every step with `on = [\"pull-request\"]`, #2419's v3 checks among them, runs in each gate and Ready build; a release as `release_tag`; an artifact, a commit of `main` with no issue, as `full` (v2's push to `main`).",
+      "oneOf": [
+        {"enum": ["full", "release_tag", "workflow_dispatch", "nightly", "manual"]},
+        {
+          "type": "object",
+          "properties": {
+            "pull_request": {
+              "type": "object",
+              "properties": {"base": {"type": "null"}, "full": {"const": false}},
+              "required": ["full"]
+            }
+          },
+          "required": ["pull_request"]
+        }
+      ]
+    },
+    "full": {
+      "description": "v2: every step, none left out by its path filter. Only a gate or Ready (v2: only a verdict build).",
+      "type": "boolean"
+    },
+    "notify": {
+      "description": "v2: a seat that also gets the result. For a role's build the bridge sets the asking seat.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "requester": {"type": "string"},
+    "purpose": {
+      "description": "Added (card): what the build is for. It stands in for v2's job flags `verdict` and `at_ready`; `worktree_trigger` still selects the steps.",
+      "enum": ["iterate", "ready", "gate", "custom", "release", "artifact"]
+    },
+    "unit": {
+      "description": "Added (card): the unit.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "platform": {
+      "description": "Added (card): the platform to build on, where the asker wants one (v2 `Platform`).",
+      "enum": ["linux", "macos", "windows"]
+    },
+    "arch": {
+      "description": "Added (card): with `platform`, the processor, as `summary.v1`'s `arch`.",
+      "enum": ["x86_64", "aarch64"]
+    },
+    "host": {
+      "description": "Added (card): the builder's host, where the asker wants one (v2 sends to `builder_inbox(label)`).",
+      "type": "string",
+      "pattern": "^[a-z0-9_-]{1,24}$"
+    },
+    "for": {
+      "description": "Added (card): a custom build, the build whose artifacts the tests are compiled against. It goes to the builder that made that build.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "test": {
+      "description": "Added (card): the tests to run once it has built. A role's `iterate` or `custom` build names them by `steps` (at least one; the builder refuses an empty list), each run `times`; a custom build always does. A gate, Ready, release or artifact build always hands on the unit's `tests.toml` whole, once, by its purpose (`evt.builder.built` `test.release`): its request leaves `test` out or says so, `{\"release\": true}` alone, as #2416's Ready relay sends it. Absent on an `iterate` build: no tests follow.",
+      "type": "object",
+      "properties": {
+        "release": {"description": "The unit's `tests.toml`, whole: only a gate, Ready, release or artifact build, which hands it on with or without it.", "const": true},
+        "steps": {
+          "description": "Named steps of `tests.toml`, or the role's own tests that a custom build packed.",
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
+        },
+        "times": {
+          "description": "How many times each is run; 1 where absent.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
+      }
+    }
+  },
+  "required": ["id", "repo", "head", "purpose", "unit"],
+  "oneOf": [
+    {
+      "description": "A gate, Ready, a release or an artifact runs the current recipe with every step it selects. Where named, `test` asks for the release tests alone.",
+      "properties": {
+        "tree": {"type": "null"},
+        "steps": {"type": "null"},
+        "recipe_rev": {"type": "null"},
+        "worktree_trigger": {"type": "null"},
+        "measurement": {"const": false},
+        "test": {"properties": {"release": {"const": true}, "steps": {"type": "null"}, "times": {"type": "null"}}, "required": ["release"]}
+      },
+      "oneOf": [
+        {
+          "description": "A gate, as v2's verdict job (`BuildJob::check`), merges a pushed head onto a commit of `main` for its pull request on one platform.",
+          "properties": {
+            "purpose": {"const": "gate"},
+            "base": {"pattern": "^[0-9a-f]{40}$"},
+            "issue": {"minimum": 1}
+          },
+          "required": ["base", "issue", "platform", "arch"]
+        },
+        {
+          "description": "Ready builds the task's pushed head as it stands, as v2's `at_ready` gate job without the merge.",
+          "properties": {
+            "purpose": {"const": "ready"},
+            "base": {"type": "null"},
+            "issue": {"minimum": 1}
+          },
+          "required": ["issue"]
+        },
+        {
+          "description": "A release or an artifact builds a commit of `main` as it stands, on one platform. A step is left out only by `without`, the override.",
+          "properties": {
+            "purpose": {"enum": ["release", "artifact"]},
+            "base": {"type": "null"},
+            "issue": {"maximum": 0},
+            "full": {"const": false}
+          },
+          "required": ["platform", "arch"]
+        }
+      ]
+    },
+    {
+      "description": "A role's `iterate` build of its pushed head for the task. It may name tests.",
+      "properties": {"purpose": {"const": "iterate"}, "full": {"const": false}, "test": {"properties": {"release": {"type": "null"}}, "required": ["steps"]}},
+      "required": ["issue"],
+      "oneOf": [
+        {"properties": {"worktree_trigger": {"type": "null"}}},
+        {"properties": {"worktree_trigger": {"const": "manual"}}, "required": ["worktree_trigger", "steps"]},
+        {
+          "properties": {
+            "base": {"type": "null"},
+            "worktree_trigger": {"oneOf": [{"enum": ["full", "release_tag", "workflow_dispatch", "nightly"]}, {"type": "object"}]}
+          },
+          "required": ["worktree_trigger"]
+        }
+      ]
+    },
+    {
+      "description": "A role's `custom` build compiles and packs the named tests at its pushed head against the artifacts of `for`.",
+      "properties": {"purpose": {"const": "custom"}, "full": {"const": false}, "measurement": {"const": false}, "test": {"properties": {"release": {"type": "null"}}, "required": ["steps"]}},
+      "required": ["issue", "for", "test"],
+      "oneOf": [
+        {"properties": {"worktree_trigger": {"type": "null"}}},
+        {"properties": {"worktree_trigger": {"const": "manual"}}, "required": ["worktree_trigger", "steps"]},
+        {
+          "properties": {
+            "base": {"type": "null"},
+            "worktree_trigger": {"oneOf": [{"enum": ["full", "release_tag", "workflow_dispatch", "nightly"]}, {"type": "object"}]}
+          },
+          "required": ["worktree_trigger"]
+        }
+      ]
+    }
+  ]
+}
