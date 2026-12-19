@@ -33,7 +33,7 @@ enum Cmd {
     /// Check builds against the live landing tree before a hand landing. With no build IDs
     /// and no `--tree`, find the gate's passes itself: refuse unless every required verdict
     /// has a confirmed pass of the head merged onto live main, naming that tree and the
-    /// head's builds (hgl-ai#2553).
+    /// head's builds (hgl-ai#2553). `--tree` also runs that gate check on the same tree.
     VerifyBuilds {
         #[arg(value_parser = crate::cmd::repo_arg)]
         repo: String,
@@ -204,6 +204,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 builds.into_iter().collect()
             };
             let report = verify(&cfg, &bus, &repo, pr, &head, &ids).await?;
+            let mut gate = None;
             if let Some(tree) = tree {
                 hgl_ai_proto::check_head(&tree)
                     .map_err(|_| anyhow::anyhow!("expected a full tree ID"))?;
@@ -212,11 +213,24 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     "refused: main moved (validated {tree}, live {})",
                     report.tree
                 );
+                // The validated tree must also be the one every required gate passed.
+                let checked = verify_landing(&cfg, &bus, &repo, pr, &head).await?;
+                anyhow::ensure!(
+                    checked.tree == tree && checked.main == report.main,
+                    "refused: main moved (validated {tree} on {}, gate read {} on {})",
+                    report.main,
+                    checked.tree,
+                    checked.main
+                );
+                gate = Some(checked);
             }
             if ctx.json {
                 println!("{}", serde_json::to_string(&report)?);
             } else {
                 println!("{}", report.text());
+                if let Some(gate) = gate {
+                    println!("gate:\n{}", gate.text());
+                }
             }
             Ok(EXIT_OK)
         }
