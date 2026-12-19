@@ -16,6 +16,7 @@
     "platforms": [
       {
         "work": "test",
+        "build": "20261127-083000-3fa9c1",
         "platform": "linux-x86_64",
         "id": "20261218-172240-4b5c6d",
         "reason": "no tester on linux x86_64 has nats-server",

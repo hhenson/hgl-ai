@@ -3,31 +3,31 @@
   "issue": 2385,
   "last": {
     "seq": 116068,
-    "kind": "note",
-    "sender": "impl-1",
-    "recipient": "seat-ctl",
+    "kind": "said",
+    "sender": "owner",
+    "recipient": "impl-1",
     "at": "20261218T171000Z"
   },
   "seats": {
     "impl-1": {
       "seq": 116068,
-      "kind": "note",
-      "sender": "impl-1",
-      "recipient": "seat-ctl",
+      "kind": "said",
+      "sender": "owner",
+      "recipient": "impl-1",
       "at": "20261218T171000Z"
     },
     "builder-b1": {
       "seq": 116052,
-      "kind": "receipt",
+      "kind": "build",
       "sender": "builder-b1",
       "recipient": "impl-1",
       "at": "20261218T165624Z"
     },
-    "seat-ctl": {
+    "owner": {
       "seq": 116068,
-      "kind": "note",
-      "sender": "impl-1",
-      "recipient": "seat-ctl",
+      "kind": "said",
+      "sender": "owner",
+      "recipient": "impl-1",
       "at": "20261218T171000Z"
     }
   },
@@ -38,9 +38,9 @@
       "created_at": "20261218T163400Z",
       "last": {
         "seq": 116068,
-        "kind": "note",
-        "sender": "impl-1",
-        "recipient": "seat-ctl",
+        "kind": "said",
+        "sender": "owner",
+        "recipient": "impl-1",
         "at": "20261218T171000Z"
       },
       "handoff": {
@@ -59,6 +59,6 @@
   },
   "folded": {
     "place": 116074,
-    "id": "evt-20261218T171004Z-turn-seat-ctl"
+    "id": "evt-20261218T171004Z-turn-impl-1"
   }
 }

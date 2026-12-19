@@ -377,12 +377,54 @@
       "type": "array",
       "items": {
         "type": "object",
-        "description": "One tree, by v2 TreeRecord's names (crates/proto/src/records.rs), as evt.bridge.host has it (#2386); its `path` is left out: it is for that host's use only.",
         "properties": {
+          "key": {
+            "type": "string",
+            "description": "As cmd.tree.list's row: the tree's key, absent only from v2's row of a task's tree. Reader check: the key names the row (cmd.tree.list).",
+            "oneOf": [
+              {
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(review|debug|test|gate)-[1-9][0-9]{0,5})?)?$",
+                "description": "v3's key."
+              },
+              {
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                "description": "v2's tree_key, of a tree v2 made (also v2's review tree): a task row only."
+              }
+            ]
+          },
+          "kind": {
+            "enum": [
+              "task",
+              "copy",
+              "main"
+            ],
+            "description": "Added (card): the task's tree (absent: task), a copy of it, or a repository's tree for builds of main, which has no seat and no task. v2 tells only `review` apart."
+          },
+          "purpose": {
+            "enum": [
+              "review",
+              "debug",
+              "test",
+              "gate"
+            ],
+            "description": "Added (card): a copy's purpose."
+          },
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+            "description": "Added (card): a main tree's repository (v2 check_repo, as envelope.v1 about.repo)."
+          },
+          "user": {
+            "enum": [
+              "seat",
+              "builder"
+            ],
+            "description": "Added (card): who has the tree now: `seat`, the seat named in `seat`, or `builder`, the builder, on a host where no seat has the task. Absent: none has it, or v2's row. One name and one value type in every tree contract (cmd.tree.make, cmd.tree.copy, cmd.tree.list, evt.bridge.host)."
+          },
           "seat": {
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-            "description": "A seat name: v2's seat rule."
+            "description": "A seat name: v2's seat rule; v2 TreeRecord.seat, the seat the tree is for, as evt.bridge.host has it: the seat that has it where `user` is `seat`, absent from a row the builder has where no seat has the task."
           },
           "task": {
             "type": "object",
@@ -408,6 +450,10 @@
             "type": "boolean",
             "description": "v2's review: true for a reviewer's detached tree."
           },
+          "path": {
+            "enum": [],
+            "description": "Absent: left out, the host's own (no value passes an empty enum)."
+          },
           "size_bytes": {
             "type": "integer",
             "minimum": 0,
@@ -423,14 +469,135 @@
           }
         },
         "required": [
-          "seat",
-          "task",
-          "review",
           "size_bytes",
           "build_bytes"
+        ],
+        "description": "One tree, as the last evt.bridge.host folded has its row (#2416): v2 TreeRecord's names (crates/proto/src/records.rs) with cmd.tree.list's `key`, `kind`, `purpose`, `repo` and `user`, one row per tree, so two copies of one task are two rows and a main tree is a row. Each row is folded whole but for `path`, required by kind as the event requires them: `seat` and `task` for a seat's tree or copy, `repo` for a main tree.",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "task"
+              },
+              "key": {
+                "type": "string",
+                "oneOf": [
+                  {
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}$",
+                    "description": "v3's task tree."
+                  },
+                  {
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                    "description": "v2's tree_key, of a tree v2 made: also v2's review tree."
+                  }
+                ],
+                "description": "A task's tree's key, where the row has one: v3's or v2's form, naming this row (reader check above)."
+              }
+            },
+            "required": [
+              "task",
+              "review"
+            ],
+            "description": "A task's tree, and v2's review tree: v2 TreeRecord whole.",
+            "oneOf": [
+              {
+                "properties": {
+                  "user": {
+                    "const": "seat"
+                  }
+                },
+                "required": [
+                  "seat"
+                ],
+                "description": "A seat has the task's tree, or none does (`user` absent): it names its seat, as v2's row does."
+              },
+              {
+                "properties": {
+                  "user": {
+                    "const": "builder"
+                  },
+                  "key": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}$",
+                    "description": "v3's task-tree key, required: a builder's row names no seat, so only its key identifies it; v2's keyless row is a seat's."
+                  }
+                },
+                "required": [
+                  "user",
+                  "key"
+                ],
+                "description": "The builder has the task's tree: `seat` is not required, and the row is v3's, so `key` is required in v3's form."
+              }
+            ]
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "copy"
+              },
+              "key": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
+                "description": "A copy's key; reader check: its host, repo and issue are the row's, and its purpose is the row's `purpose`."
+              }
+            },
+            "required": [
+              "kind",
+              "key",
+              "task",
+              "purpose"
+            ],
+            "description": "A copy, by its own key.",
+            "oneOf": [
+              {
+                "properties": {
+                  "user": {
+                    "const": "seat"
+                  }
+                },
+                "required": [
+                  "seat"
+                ],
+                "description": "A seat has the copy, or none does (`user` absent): it names its seat, as v2's row does."
+              },
+              {
+                "properties": {
+                  "user": {
+                    "const": "builder"
+                  }
+                },
+                "required": [
+                  "user"
+                ],
+                "description": "The builder has the copy: `seat` is not required."
+              }
+            ]
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "main"
+              },
+              "key": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                "description": "A main tree's key."
+              },
+              "user": {
+                "const": "builder",
+                "description": "Only the builder has a main tree."
+              }
+            },
+            "required": [
+              "kind",
+              "key",
+              "repo"
+            ],
+            "description": "A repository's main tree on a build host: no seat, no task."
+          }
         ]
       },
-      "description": "Added (#2391: state folds the tree sizes of evt.bridge.host into this document; #2399 reads them for the largest trees and the budget): the trees of the last evt.bridge.host folded, with their sizes: the whole tree's and its build directory's."
+      "description": "Added (#2391: state folds the tree sizes of evt.bridge.host into this document; #2399 reads them for the largest trees and the budget): the trees of the last evt.bridge.host folded, every row of it, task trees, copies and main trees, with their sizes: the whole tree's and its build directory's."
     },
     "updated_at": {
       "type": "string",

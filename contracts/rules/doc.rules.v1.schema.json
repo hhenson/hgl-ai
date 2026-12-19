@@ -292,6 +292,16 @@
                     "window"
                   ]
                 },
+                "oneOf": [
+                  {
+                    "const": [],
+                    "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf. v2 refuses a guard with no limit (Policy::validate, crates/proto/src/usage_dispatch.rs: guard.limits.is_empty())."
+                  },
+                  {
+                    "type": "array",
+                    "description": "A list with at least one item."
+                  }
+                ],
                 "description": "At least one."
               },
               "waivers": {
@@ -1236,7 +1246,8 @@
         "properties": {
           "version": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "Added (card): the unit's version pinned, the commit of `main` that last changed the unit (5-build-and-change.md: a unit's version is a commit of main), as #2428's evt.builder.built version names it."
           },
           "build": {
             "type": "string",
@@ -1445,6 +1456,16 @@
           "kinds": {
             "type": "array",
             "description": "The note kinds the rule reads (v2's Kind), each once, at least one.",
+            "oneOf": [
+              {
+                "const": [],
+                "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf. v2 refuses a rule with no kind (ScreenRule::validate, crates/proto/src/screen.rs: unique_nonempty kinds)."
+              },
+              {
+                "type": "array",
+                "description": "A list with at least one item."
+              }
+            ],
             "items": {
               "type": "string",
               "enum": [
@@ -1470,6 +1491,16 @@
           "roles": {
             "type": "array",
             "description": "The roles whose notes it reads (v2's Role, with #2416's added roles), each once, at least one.",
+            "oneOf": [
+              {
+                "const": [],
+                "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf. v2 refuses a rule with no role (ScreenRule::validate, crates/proto/src/screen.rs: unique_nonempty roles)."
+              },
+              {
+                "type": "array",
+                "description": "A list with at least one item."
+              }
+            ],
             "items": {
               "type": "string",
               "enum": [

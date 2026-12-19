@@ -138,7 +138,7 @@
         },
         "result": {
           "const": "not-run",
-          "description": "Added (#2399, not_run_wait): evt.builder.not_run or evt.tester.not_run (#2428) of purpose gate, whose env.about names this repository, pull request and the row's head, said a platform of the gate was not run (summary.v1 status not-run or stopped). Each such fact is kept, whichever main it names, until the lander settles which main is active, so no evidence of an attempt the lander has not named yet is lost; but only the active attempt's facts are in the wait. A fact of main m goes into `waits.platforms` when the gate wait stands on m, or opens the wait on m (`since` its env.time) when there is no gate wait and `gate_main` is absent or m; otherwise it goes into `gate_held`, inert. So the wait holds only the active main's items, and `gate_held` never holds one of `waits.main`. When an evt.lander.status or evt.lander.refused for the head names a main M (`gate_main` moves to M), the items of every other main, in the wait and in `gate_held`, are dropped, and M's held items move into the wait in their order, `since` their main's `since`: a gate not-run on B held before the lander's not_ready status naming B survives that status and becomes the wait, and one on A folded after the lander named B stays held, never a wait, until the next lander fact drops it. Each item is settled only by a result of the same kind of work, head, main and platform: evt.builder.built of purpose gate (by base_sha, platform and arch) settles a `build` item, evt.tester.verdict of purpose gate a `test` item; a result of the other kind, another platform or another main leaves it. The wait ends when its last item settles, and is then gone, never left with no item (an empty `platforms` is refused, so no gate stall names no platform); then, while `gate_main` is absent, the main of the first held item is promoted the same way, and when `gate_main` is set, held items stay inert and open no wait. The gate ends, wait and `gate_held` both, with the lander's outcome for the head and main (evt.lander.status with outcome ready or fails; evt.lander.refused with a failure other than build_not_run, which restates the wait on its main), evt.lander.landed for the pull request, or a new head of the row."
+          "description": "Added (#2399, not_run_wait): evt.builder.not_run, or evt.tester.not_run of kind release (#2428), of purpose gate, whose env.about names this repository, pull request and the row's head, said a platform of the gate was not run (summary.v1 status not-run or stopped). A custom run (evt.tester.not_run of kind custom, a role's ask) is never a gate fact, though a custom test on a gate build carries purpose gate: it is the asking seat's wait only (doc.state.seat, by notify and env.about.ask), and a new landing does not run it. Each such fact is kept, whichever main it names, until the lander settles which main is active, so no evidence of an attempt the lander has not named yet is lost; but only the active attempt's facts are in the wait. A fact of main m goes into `waits.platforms` when the gate wait stands on m, or opens the wait on m (`since` its env.time) when there is no gate wait and `gate_main` is absent or m; otherwise it goes into `gate_held`, inert. So the wait holds only the active main's items, and `gate_held` never holds one of `waits.main`. When an evt.lander.status or evt.lander.refused for the head names a main M (`gate_main` moves to M), the items of every other main, in the wait and in `gate_held`, are dropped, and M's held items move into the wait in their order, `since` their main's `since`: a gate not-run on B held before the lander's not_ready status naming B survives that status and becomes the wait, and one on A folded after the lander named B stays held, never a wait, until the next lander fact drops it. Each item is settled only by a result of the same kind of work, head, main and platform: evt.builder.built of purpose gate (by base_sha, platform and arch) settles a `build` item, evt.tester.verdict of purpose gate and kind release, of the item's `build`, a `test` item; a result of the other kind, another platform, another main or another build leaves it. Replaced work counts for nothing, whenever it arrives (page 3, lander): a fact whose work is in `gate_replaced` (a build fact by its id, a test fact by its id or its `build`) opens, joins and settles nothing, and folding a replacement drops the items it names, in the wait and in `gate_held`, by `id` or `build`, as a settlement does. The wait ends when its last item settles, and is then gone, never left with no item (an empty `platforms` is refused, so no gate stall names no platform); then, while `gate_main` is absent, the main of the first held item is promoted the same way, and when `gate_main` is set, held items stay inert and open no wait. The gate ends, wait and `gate_held` both, with the lander's outcome for the head and main (evt.lander.status with outcome ready or fails; evt.lander.refused with a failure other than build_not_run, which restates the wait on its main), evt.lander.landed for the pull request, or a new head of the row."
         },
         "main": {
           "type": "string",
@@ -190,7 +190,12 @@
                   "build",
                   "test"
                 ],
-                "description": "The kind of work not run: build from evt.builder.not_run, test from evt.tester.not_run. Only a result of the same kind settles the item: evt.builder.built a build, evt.tester.verdict a test, so a build that succeeds does not settle a test not run on that platform."
+                "description": "The kind of work not run: build from evt.builder.not_run, test from evt.tester.not_run of kind release. Only a result of the same kind settles the item: evt.builder.built a build, evt.tester.verdict of the item's `build` a test, so a build that succeeds does not settle a test not run on that platform."
+              },
+              "build": {
+                "type": "string",
+                "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+                "description": "A `test` item: the build its tests were of, the not-run event's summary.v1 `build` (evt.tester.not_run). Only a verdict of this build settles the item (page 3: a verdict counts only with the build that it tested). A `build` item has none: its `id` is the build."
               },
               "main": {
                 "enum": [],
@@ -202,6 +207,31 @@
               "id",
               "reason",
               "work"
+            ],
+            "oneOf": [
+              {
+                "description": "Work build: the item's `id` is the build.",
+                "properties": {
+                  "work": {
+                    "const": "build"
+                  },
+                  "build": {
+                    "enum": [],
+                    "description": "Absent (no value passes an empty enum)."
+                  }
+                }
+              },
+              {
+                "description": "Work test: the item names the build tested.",
+                "properties": {
+                  "work": {
+                    "const": "test"
+                  }
+                },
+                "required": [
+                  "build"
+                ]
+              }
             ]
           }
         }
@@ -303,7 +333,12 @@
               "build",
               "test"
             ],
-            "description": "The kind of work not run: build from evt.builder.not_run, test from evt.tester.not_run. Only a result of the same kind settles the item: evt.builder.built a build, evt.tester.verdict a test, so a build that succeeds does not settle a test not run on that platform."
+            "description": "The kind of work not run: build from evt.builder.not_run, test from evt.tester.not_run of kind release. Only a result of the same kind settles the item: evt.builder.built a build, evt.tester.verdict of the item's `build` a test, so a build that succeeds does not settle a test not run on that platform."
+          },
+          "build": {
+            "type": "string",
+            "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+            "description": "A `test` item: the build its tests were of, the not-run event's summary.v1 `build` (evt.tester.not_run). Only a verdict of this build settles the item (page 3: a verdict counts only with the build that it tested). A `build` item has none: its `id` is the build."
           },
           "main": {
             "type": "string",
@@ -323,7 +358,41 @@
           "work",
           "main",
           "since"
+        ],
+        "oneOf": [
+          {
+            "description": "Work build: the item's `id` is the build.",
+            "properties": {
+              "work": {
+                "const": "build"
+              },
+              "build": {
+                "enum": [],
+                "description": "Absent (no value passes an empty enum)."
+              }
+            }
+          },
+          {
+            "description": "Work test: the item names the build tested.",
+            "properties": {
+              "work": {
+                "const": "test"
+              }
+            },
+            "required": [
+              "build"
+            ]
+          }
         ]
+      }
+    },
+    "gate_replaced": {
+      "type": "array",
+      "description": "Added (page 3, lander: a result or a verdict whose work a fresh attempt replaced counts for nothing, whenever it arrives): the builds and test runs of the row's head that a fresh attempt replaced, each the `replaces` of an evt.builder.built, evt.builder.not_run, evt.tester.verdict or evt.tester.not_run whose summary.v1 head is the row's head, whatever its asker or purpose (a fresh attempt replaces work whichever asker it is stated for), in the order folded. Kept so a late fact of replaced work stays inert (`waits.result`); the gate's end leaves it, a new head clears it. Absent or empty: none replaced.",
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+        "description": "A build or test run id: v2's check_build_id (crates/proto/src/build.rs)."
       }
     }
   },

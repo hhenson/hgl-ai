@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "evt.scheduler.tick: v2's TickEvent (crates/proto/src/events.rs), unchanged. The scheduler does none of the work.",
+  "description": "evt.scheduler.tick: v2's TickEvent (crates/proto/src/events.rs), unchanged. The scheduler does none of the work. As v2's PendingTick::to_event (crates/proto/src/timer/engine.rs): env.id is tick_event_id (crates/proto/src/timer/wire.rs), tick-<schedule>-<created>-g<generation>-<seq> (a schedule holding = or _ escaped), created the HGL_TIMERS stream's creation in Unix nanoseconds and seq this seq; env.time is the instant it fired.",
   "properties": {
     "schedule": {
       "type": "string",
@@ -11,17 +11,17 @@
     "seq": {
       "type": "integer",
       "minimum": 1,
-      "description": "Per schedule, from 1, only rising."
+      "description": "Per schedule, from 1, only rising (allocate_tick); the last part of env.id."
     },
     "due": {
       "type": "string",
       "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-      "description": "The slot, or for a manual tick the trigger's instant."
+      "description": "The slot, at most the schedule's grace before env.time (step_due); for a manual tick the instant it fired, env.time, at or after the trigger's env.time (step_manual_trigger, allocate_tick)."
     },
     "not_after": {
       "type": "string",
       "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-      "description": "A reader may drop the tick after this; never before due."
+      "description": "env.time plus the schedule's not_after (allocate_tick: fired_at + not_after), so never before due. A reader may drop the tick after this."
     },
     "manual": {
       "type": "boolean",

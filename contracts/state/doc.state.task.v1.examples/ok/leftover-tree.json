@@ -3,7 +3,7 @@
   "issue": 2385,
   "last": {
     "seq": 117010,
-    "kind": "closed",
+    "kind": "landed",
     "sender": "coordinator",
     "recipient": "impl-1",
     "at": "20261219T120000Z"
@@ -11,28 +11,28 @@
   "seats": {
     "impl-1": {
       "seq": 117010,
-      "kind": "closed",
+      "kind": "landed",
       "sender": "coordinator",
       "recipient": "impl-1",
       "at": "20261219T120000Z"
     },
     "builder-b1": {
       "seq": 116052,
-      "kind": "receipt",
+      "kind": "build",
       "sender": "builder-b1",
       "recipient": "impl-1",
       "at": "20261218T165624Z"
     },
-    "seat-ctl": {
+    "owner": {
       "seq": 116068,
-      "kind": "note",
-      "sender": "impl-1",
-      "recipient": "seat-ctl",
+      "kind": "said",
+      "sender": "owner",
+      "recipient": "impl-1",
       "at": "20261218T171000Z"
     },
     "coordinator": {
       "seq": 117010,
-      "kind": "closed",
+      "kind": "landed",
       "sender": "coordinator",
       "recipient": "impl-1",
       "at": "20261219T120000Z"
@@ -44,12 +44,12 @@
       "recipient": "arch-1",
       "at": "20261218T180000Z"
     },
-    "lander": {
-      "seq": 116900,
-      "kind": "approved",
+    "rev-1": {
+      "seq": 116430,
+      "kind": "review",
       "sender": "coordinator",
-      "recipient": "lander",
-      "at": "20261219T090000Z"
+      "recipient": "rev-1",
+      "at": "20261218T190200Z"
     }
   },
   "trees": [
@@ -60,7 +60,7 @@
       "created_at": "20261218T163400Z",
       "last": {
         "seq": 117010,
-        "kind": "closed",
+        "kind": "landed",
         "sender": "coordinator",
         "recipient": "impl-1",
         "at": "20261219T120000Z"

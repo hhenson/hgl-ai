@@ -209,7 +209,7 @@
   },
   "pins": {
     "bridge": {
-      "version": "2026.12.11",
+      "version": "4d7e2a90c1b3f5e6d8a7c9b0e1f2a3b4c5d6e7f8",
       "build": "20261211-142210-8a0f32",
       "reason": "rolled back: health failed",
       "by": "deploy",

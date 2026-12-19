@@ -26,7 +26,7 @@
     },
     "builder-b2": {
       "seq": 89400,
-      "kind": "receipt",
+      "kind": "build",
       "sender": "builder-b2",
       "recipient": "impl-3",
       "at": "20261218T160000Z"

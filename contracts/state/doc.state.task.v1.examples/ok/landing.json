@@ -2,40 +2,40 @@
   "repo": "hgl-ai",
   "issue": 2385,
   "last": {
-    "seq": 116900,
-    "kind": "approved",
+    "seq": 116430,
+    "kind": "review",
     "sender": "coordinator",
-    "recipient": "lander",
-    "at": "20261219T090000Z"
+    "recipient": "rev-1",
+    "at": "20261218T190200Z"
   },
   "seats": {
     "impl-1": {
-      "seq": 116420,
-      "kind": "ready",
-      "sender": "impl-1",
-      "recipient": "coordinator",
-      "at": "20261218T190000Z"
+      "seq": 116068,
+      "kind": "said",
+      "sender": "owner",
+      "recipient": "impl-1",
+      "at": "20261218T171000Z"
     },
     "builder-b1": {
       "seq": 116052,
-      "kind": "receipt",
+      "kind": "build",
       "sender": "builder-b1",
       "recipient": "impl-1",
       "at": "20261218T165624Z"
     },
-    "seat-ctl": {
+    "owner": {
       "seq": 116068,
-      "kind": "note",
-      "sender": "impl-1",
-      "recipient": "seat-ctl",
+      "kind": "said",
+      "sender": "owner",
+      "recipient": "impl-1",
       "at": "20261218T171000Z"
     },
     "coordinator": {
-      "seq": 116900,
-      "kind": "approved",
+      "seq": 116430,
+      "kind": "review",
       "sender": "coordinator",
-      "recipient": "lander",
-      "at": "20261219T090000Z"
+      "recipient": "rev-1",
+      "at": "20261218T190200Z"
     },
     "arch-1": {
       "seq": 116300,
@@ -44,12 +44,12 @@
       "recipient": "arch-1",
       "at": "20261218T180000Z"
     },
-    "lander": {
-      "seq": 116900,
-      "kind": "approved",
+    "rev-1": {
+      "seq": 116430,
+      "kind": "review",
       "sender": "coordinator",
-      "recipient": "lander",
-      "at": "20261219T090000Z"
+      "recipient": "rev-1",
+      "at": "20261218T190200Z"
     }
   },
   "trees": [
@@ -59,11 +59,11 @@
       "review": false,
       "created_at": "20261218T163400Z",
       "last": {
-        "seq": 116420,
-        "kind": "ready",
-        "sender": "impl-1",
-        "recipient": "coordinator",
-        "at": "20261218T190000Z"
+        "seq": 116068,
+        "kind": "said",
+        "sender": "owner",
+        "recipient": "impl-1",
+        "at": "20261218T171000Z"
       },
       "handoff": {
         "seq": 115922,

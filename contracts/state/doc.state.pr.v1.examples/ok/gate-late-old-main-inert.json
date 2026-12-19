@@ -16,6 +16,7 @@
     "platforms": [
       {
         "work": "test",
+        "build": "20261218-180410-2c3d4e",
         "platform": "macos-arm64",
         "id": "20261218-181502-7a8b9c",
         "reason": "no tester on macos arm64 has nats-server",

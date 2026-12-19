@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.watcher.stall: one thing past its limit. v2 has no such message (kind stall has no publisher); each watcher reports by note. The kinds are v2's fleet-health Finding (crates/build-client/src/fleet_health.rs, tag kind, snake_case; an absent Option is null), the disk watcher's level (crates/watchers/src/host_disk.rs), the Ready watchdog (crates/gh/src/routing/watchdog.rs), and the card's cases that v2 lacks, marked added. `limit` is added to each, and `since` to each but stuck_bridge and dispatch_idle, whose `since` is v2's. Timed kinds, each a wait past a limit, require `since` and `limit`: nightly, stale_bridge, stuck_bridge, queued_build, idle_priority_seat, priority_activity_unknown, dispatch_idle, ready_stalled, unread_inbox, schedule_missed, scheduler_stale, restart_hold, reboot_pending, not_run_wait, forge_aside; overdue_build requires `since`, its limit being the recipe's run time-out in timeout_secs. Kinds with no time keep both optional: missing_bridge, unreachable_builder, non_active_builder, builder_restarts, shutdown_requeues (a count in REQUEUE_WINDOW), priority_evidence_unavailable, disk (a level under min_free_gb). not_run_wait names the work to try again by `target` (added): a build (build_id), a test run (run_id) or a gate (repo, pr and head, with the attempt's main and platforms), and carries no other target's fields; a build's or run's source is the seat's not-run wait in doc.state.seat, a gate's the pull request's in doc.state.pr.",
+  "description": "evt.watcher.stall: one thing past its limit. v2 has no such message (kind stall has no publisher); each watcher reports by note. The kinds are v2's fleet-health Finding (crates/build-client/src/fleet_health.rs, tag kind, snake_case; an absent Option is null), the disk watcher's level (crates/watchers/src/host_disk.rs), the Ready watchdog (crates/gh/src/routing/watchdog.rs), and the card's cases that v2 lacks, marked added. `limit` is added to each, and `since` to each but stuck_bridge and dispatch_idle, whose `since` is v2's. Timed kinds, each a wait past a limit, require `since` and `limit`: nightly, stale_bridge, stuck_bridge, queued_build, idle_priority_seat, priority_activity_unknown, dispatch_idle, ready_stalled, unread_inbox, schedule_missed, scheduler_stale, restart_hold, reboot_pending, not_run_wait, forge_aside; overdue_build requires `since`, its limit being the recipe's run time-out in timeout_secs. Kinds with no time keep both optional: missing_bridge, unreachable_builder, non_active_builder, builder_restarts, shutdown_requeues (a count in REQUEUE_WINDOW), priority_evidence_unavailable, disk (a level under min_free_gb). not_run_wait names the work to try again by `target` (added): a build (build_id), a test run (run_id) or a gate (repo, pr and head, with the attempt's main, platforms and the ids of the work not run), and carries no other target's fields; a build's or run's source is the seat's not-run wait in doc.state.seat, a gate's the pull request's in doc.state.pr.",
   "oneOf": [
     {
       "type": "object",
@@ -1299,7 +1299,7 @@
     },
     {
       "type": "object",
-      "description": "Added (the card): a seat that waits on a role's build that was not run. Source: doc.state.seat waits with on build and result not-run; build_id is its build_id, since its since, task the seat's task. The coordinator asks it again with req.builder.again (coordinator card). The other targets' fields are absent.",
+      "description": "Added (the card): a seat that waits on a role's build that was not run. Source: doc.state.seat waits with on build and result not-run; build_id is its build_id, since its since, task the seat's task. The coordinator asks it again with req.builder.again (coordinator card). The key is seat, build_id and since: a not-run again of the same build after req.builder.again has a new since (doc.state.seat: the event's env.time), so it is reported again. The other targets' fields are absent.",
       "properties": {
         "kind": {
           "const": "not_run_wait"
@@ -1339,9 +1339,8 @@
           "description": "Added (the card: which limit).",
           "properties": {
             "name": {
-              "type": "string",
-              "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+              "const": "not_run_wait",
+              "description": "The limit's row: doc.rules stall_limits not_run_wait, the one row of this kind."
             },
             "seconds": {
               "type": "integer",
@@ -1380,6 +1379,10 @@
         "platforms": {
           "enum": [],
           "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "ids": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
         }
       },
       "required": [
@@ -1393,7 +1396,7 @@
     },
     {
       "type": "object",
-      "description": "Added (the card): a seat that waits on a role's test run that was not run. Source: doc.state.seat waits with on test and result not-run; run_id is its run_id, since its since. The coordinator asks it again with req.tester.again (coordinator card). The other targets' fields are absent.",
+      "description": "Added (the card): a seat that waits on a role's test run that was not run. Source: doc.state.seat waits with on test and result not-run; run_id is its run_id, since its since. The coordinator asks it again with req.tester.again (coordinator card). The key is seat, run_id and since: a not-run again of the same run after req.tester.again has a new since (doc.state.seat: the event's env.time), so it is reported again. The other targets' fields are absent.",
       "properties": {
         "kind": {
           "const": "not_run_wait"
@@ -1433,9 +1436,8 @@
           "description": "Added (the card: which limit).",
           "properties": {
             "name": {
-              "type": "string",
-              "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+              "const": "not_run_wait",
+              "description": "The limit's row: doc.rules stall_limits not_run_wait, the one row of this kind."
             },
             "seconds": {
               "type": "integer",
@@ -1474,6 +1476,10 @@
         "platforms": {
           "enum": [],
           "description": "Absent: another target's field (no value passes an empty enum)."
+        },
+        "ids": {
+          "enum": [],
+          "description": "Absent: another target's field (no value passes an empty enum)."
         }
       },
       "required": [
@@ -1487,7 +1493,7 @@
     },
     {
       "type": "object",
-      "description": "Added (the card): a gate whose build or tests were not run, which the lander waits on. Source: doc.state.pr waits with on gate and result not-run (a pull request's, not a seat's: the gate is asked by repository, pull request and head); repo and pr are the row's repo and number, head its head, main the wait's main, platforms the wait's platforms by name, since the wait's since, task the row's task where it has one. One stall for each attempt (head and main). The coordinator asks it again with a new req.lander.land, whose about is repo, pr and head and nothing else (coordinator card); the lander gates it on the main it reads then, so main and platforms say which attempt was not run and are not part of the ask. It names no seat, build or run: seat, build_id and run_id are absent.",
+      "description": "Added (the card): a gate whose build or tests were not run, which the lander waits on. Source: doc.state.pr waits with on gate and result not-run (a pull request's, not a seat's: the gate is asked by repository, pull request and head); repo and pr are the row's repo and number, head its head, main the wait's main, platforms the wait's platforms by name, since the wait's since, task the row's task where it has one. One stall for each attempt and each new work not run. As v2's ledger (crates/gh/src/coord/fleet_health.rs round), a stall is recorded under its key with its env.id before it is published, so a crash resends that id, and a key is dropped when a tick does not find it. The key is repo, pr, head and main, recorded with the ids its stalls named: a tick that finds the wait holding an id not yet named (new work not run, such as the test of the build that a new land ask built) reports again, past the limit, though no tick saw the wait end, so workflow 4 retries it; one that finds only named ids (an item settled, or a replay: doc.state.pr folded again, the watcher restarted) does not. The coordinator asks it again with a new req.lander.land, whose about is repo, pr and head and nothing else (coordinator card); the lander gates it on the main it reads then, so main and platforms say which attempt was not run and are not part of the ask. It names no seat, build or run: seat, build_id and run_id are absent.",
       "properties": {
         "kind": {
           "const": "not_run_wait"
@@ -1531,9 +1537,8 @@
           "description": "Added (the card: which limit).",
           "properties": {
             "name": {
-              "type": "string",
-              "pattern": "^[a-z][a-z0-9_]{0,31}$",
-              "description": "The limit's row: its name in doc.rules stall_limits, or in doc.rules fleet for the two idle limits (idle_intake_minutes, priority_idle_minutes)."
+              "const": "not_run_wait",
+              "description": "The limit's row: doc.rules stall_limits not_run_wait, the one row of this kind."
             },
             "seconds": {
               "type": "integer",
@@ -1589,6 +1594,25 @@
             "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
             "description": "A platform as file.unit.v1 names it."
           }
+        },
+        "ids": {
+          "type": "array",
+          "description": "Added (#2399: distinct work reopens reporting): the work not run, doc.state.pr waits platforms' id, a build's or a test run's, one for each item in its order. A tick reports again when it finds one its key's stalls have not named. Never empty (oneOf).",
+          "oneOf": [
+            {
+              "const": [],
+              "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf."
+            },
+            {
+              "type": "array",
+              "description": "A list with at least one item."
+            }
+          ],
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+            "description": "A build or test run id: v2's check_build_id (crates/proto/src/build.rs)."
+          }
         }
       },
       "required": [
@@ -1598,6 +1622,7 @@
         "head",
         "main",
         "platforms",
+        "ids",
         "since",
         "limit",
         "target"

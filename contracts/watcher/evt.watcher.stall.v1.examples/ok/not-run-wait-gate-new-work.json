@@ -1,0 +1,32 @@
+{
+  "env": {
+    "id": "stall-not-run-gate-2420-dd89230b-3b4c5d",
+    "kind": "evt.watcher.stall",
+    "v": 1,
+    "time": "20261218T181000Z",
+    "sender": "watcher",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2420,
+      "head": "081758b904176822cd468d609fe391b124fd07d3"
+    }
+  },
+  "body": {
+    "kind": "not_run_wait",
+    "repo": "hgl-ai",
+    "pr": 2420,
+    "head": "081758b904176822cd468d609fe391b124fd07d3",
+    "main": "dd89230b3cad6c215c3fa63ace259db25906413a",
+    "platforms": [
+      "linux-arm64"
+    ],
+    "ids": [
+      "20261218-175530-3b4c5d"
+    ],
+    "since": "20261218T175530Z",
+    "limit": {
+      "name": "not_run_wait"
+    },
+    "target": "gate"
+  }
+}
