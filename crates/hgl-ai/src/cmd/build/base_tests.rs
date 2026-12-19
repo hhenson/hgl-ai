@@ -115,7 +115,7 @@ fn the_default_branch_itself_with_no_pull_request_stays_a_full_build() {
 
 #[test]
 fn origin_names_the_repository_whatever_its_case() {
-    assert!(same_repo("HGL-AI", "hgl-ai"));
-    assert!(same_repo("hgl_Core", "hgl_core"));
-    assert!(!same_repo("hgl-ai", "hgl-compiler"));
+    assert!(same_repo("Demo-Repo", "demo-repo"));
+    assert!(same_repo("demo_Lib", "DEMO_lib"));
+    assert!(!same_repo("demo-repo", "demo-lib"));
 }
