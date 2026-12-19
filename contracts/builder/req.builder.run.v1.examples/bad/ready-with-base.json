@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "01JFH000000000000000000185",
+    "id": "req-0104-7c1e",
     "kind": "req.builder.run",
     "v": 1,
     "time": "20261218T163455Z",
@@ -13,7 +13,7 @@
       "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
     },
     "until": "20261218T163955Z",
-    "reply": "_INBOX.bridge.host-a.185"
+    "reply": "_INBOX.bridge.host-a.104"
   },
   "body": {
     "id": "20261218-163500-4c2a19",
@@ -23,6 +23,9 @@
     "issue": 12,
     "notify": "seat-a",
     "purpose": "ready",
-    "unit": "demo"
+    "unit": "demo",
+    "test": {
+      "release": true
+    }
   }
 }

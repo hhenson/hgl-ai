@@ -119,10 +119,10 @@
       ]
     },
     {
-      "description": "A release: the commit on `base_sha`, the version, and each unit's artifact it packs by its build, which the release unit reads for a replacement. Built, it hands on the unit's `tests.toml` whole.",
+      "description": "A release of a unit (the release card builds every unit): the commit on `base_sha` and the version. The release unit's also names each unit's artifact it packs by its build (`packed`, by `packing.v1`), which it reads for a replacement. Built, it hands on the unit's `tests.toml` whole.",
       "$ref": "packing.v1.schema.json",
       "properties": {"purpose": {"const": "release"}, "worktree": {"const": false}, "steps": {"items": {"properties": {"changed_paths": {"type": "null"}}}}, "without": {"type": "null"}},
-      "required": ["base_sha", "version", "packed"],
+      "required": ["base_sha", "version"],
       "oneOf": [
         {"properties": {"status": {"const": "fail"}}},
         {

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.tester.run.<id>: the record of one run, written only by the tester. From v2's `RunRecord`: `Summary` (`summary.v1`) flattened, filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`, with `completion`. Added beside it: `replaced`, `kept`, and the tester's fields of `evt.tester.verdict`. `kind` follows `asked` (a rehearsal and a custom request run as asked, release tests and a custom build's tests follow their event), and a rehearsal states no other run's work (no `reused`): redelivery of its request returns its own run. Its reader also checks what the schema cannot, so a restart replays what was asked: where `asked` is a request, the record's `build`, `steps`, `times` (1 where absent) and `set` equal its body's; where an event, the record's `build`, `purpose`, `unit`, `steps` and `times` equal the frozen plan's; and a `set`: no unit named twice (one version per unit, page 3: one commit per unit); every unit with one build for each platform that any unit of the set has, the same platforms for all, and no platform twice; each build one of that unit, at that version, on that platform and processor, by its record (`doc.builder.build`: `unit`, `version`, `platform`, `arch`); and `deploy` one of the builds of the unit `deploy` in `units`. A custom run's `pass` or `fail` is a summary, not a verdict.",
+  "description": "doc.tester.run.<id>: the record of one run, written only by the tester. From v2's `RunRecord`: `Summary` (`summary.v1`) flattened, filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`, with `completion`. Added beside it: `replaced`, `kept`, and the tester's fields of `evt.tester.verdict`. `kind` follows `asked` (a rehearsal and a custom request run as asked, release tests and a custom build's tests follow their event), and a rehearsal states no other run's work (no `reused`): redelivery of its request returns its own run. A restart replays from `asked` alone, never from the record's rows: the selectors are the request body's (`build`, `steps`, `times`, 1 where absent, `purpose`, `worktree_trigger`, `set`) or the frozen plan's (`build`, `for`, `purpose`, `unit`, `worktree_trigger`, `steps`, `times`). The record restates the scope, and its reader checks what the schema cannot: its `build`, `purpose` (the request's, or where absent the build's), `unit`, `worktree_trigger` (`full` where absent), `times` (1 where absent) and `set` equal those of `asked`. Its `steps` and `tests` are results, not selectors: `steps` has a row for each test step that ran or was skipped, and none while queued. For named selectors there is a row named after each named step, run `times` (the runs are counted in `tests`). For release tests, the rows are the lines of `tests.toml` that the scope selects (the night-only lines for `nightly`); for a rehearsal, the steps of deploy's recipe. A `set` is also checked: no unit named twice (one version per unit, page 3: one commit per unit); every unit with one build for each platform that any unit of the set has, the same platforms for all, and no platform twice; each build one of that unit, at that version, on that platform and processor, by its record (`doc.builder.build`: `unit`, `version`, `platform`, `arch`); and `deploy` one of the builds of the unit `deploy` in `units`. A custom run's `pass` or `fail` is a summary, not a verdict.",
   "$ref": "../builder/summary.v1.schema.json",
   "type": "object",
   "properties": {
@@ -139,6 +139,10 @@
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]{0,31}$"
     },
+    "worktree_trigger": {
+      "description": "Added: the run's scope, as `evt.tester.verdict`'s. `nightly`: the night-only lines, and only with `purpose` `nightly`; `full` or absent: `tests.toml` whole.",
+      "enum": ["full", "nightly"]
+    },
     "set": {
       "description": "Added; no v2 source (v2 tests one repository's build): a release set, each unit at its version by the builds of its artifacts, one per platform.",
       "type": "object",
@@ -224,6 +228,8 @@
       "description": "A rehearsal is always asked (\"each request for one is run\"): its `asked` is a rehearsal's request, and it runs for that request alone (no `reused`).",
       "properties": {
         "kind": {"const": "rehearsal"},
+        "purpose": {"type": "null"},
+        "worktree_trigger": {"enum": ["full", null]},
         "reused": {"type": "null"},
         "asked": {"properties": {"request": {"properties": {"body": {"properties": {"kind": {"const": "rehearsal"}}}}}}, "required": ["request"]}
       },
@@ -244,18 +250,34 @@
       }
     },
     {
-      "description": "The night's run asked again by request.",
+      "description": "The night's run asked again by request (`req.tester.run` asks `release` only so): the record's scope is the night's.",
       "properties": {
         "kind": {"const": "release"},
+        "purpose": {"const": "nightly"},
+        "worktree_trigger": {"const": "nightly"},
         "asked": {"properties": {"request": {"properties": {"body": {"properties": {"kind": {"const": "release"}}}}}}, "required": ["request"]}
-      }
+      },
+      "required": ["purpose", "worktree_trigger"]
     },
     {
-      "description": "Release tests that a gate, Ready, release or artifact build handed on, or the night's run on the tick.",
+      "description": "The night's run on the scheduler's tick: the night's scope.",
       "properties": {
         "kind": {"const": "release"},
-        "asked": {"properties": {"event": {"properties": {"purpose": {"enum": ["ready", "gate", "release", "artifact", "nightly"]}}}}, "required": ["event"]}
-      }
+        "purpose": {"const": "nightly"},
+        "worktree_trigger": {"const": "nightly"},
+        "asked": {"properties": {"event": {"properties": {"purpose": {"const": "nightly"}}}}, "required": ["event"]}
+      },
+      "required": ["purpose", "worktree_trigger"]
+    },
+    {
+      "description": "Release tests that a gate, Ready, release or artifact build handed on: `tests.toml` whole, for the build's purpose.",
+      "properties": {
+        "kind": {"const": "release"},
+        "purpose": {"enum": ["ready", "gate", "release", "artifact"]},
+        "worktree_trigger": {"enum": ["full", null]},
+        "asked": {"properties": {"event": {"properties": {"purpose": {"enum": ["ready", "gate", "release", "artifact"]}}}}, "required": ["event"]}
+      },
+      "required": ["purpose"]
     }
   ]
 }

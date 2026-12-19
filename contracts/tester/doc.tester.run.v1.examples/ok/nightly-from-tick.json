@@ -10,8 +10,8 @@
   "arch": "x86_64",
   "executor": "local",
   "recipe_rev": 7,
-  "started_at": "20261218T172233Z",
-  "ended_at": "20261218T172419Z",
+  "started_at": "20261219T020000Z",
+  "ended_at": "20261219T020146Z",
   "wall_ms": 106000,
   "log_dir": "",
   "steps": [
@@ -47,6 +47,7 @@
   "kind": "release",
   "purpose": "nightly",
   "unit": "builder",
+  "worktree_trigger": "nightly",
   "completion": {
     "delivery": 90011,
     "completion_rev": 77,

@@ -81,11 +81,6 @@
     },
     "requester": "lander",
     "version": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
-    "reused": {
-      "from": "20261127-083000-3fa9c1",
-      "host": "lab1",
-      "how": "pass"
-    },
     "replaces": "20261218-170511-b07e42",
     "a_later_field": {
       "readers": "ignore it"

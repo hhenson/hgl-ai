@@ -26,7 +26,7 @@
       "minimum": 0
     },
     "steps": {
-      "description": "v2: only these steps; every step of the platform where absent.",
+      "description": "v2: only these steps; every step of the platform where absent. A `manual` build needs them, and the builder refuses an absent or empty list for it, as v2's `BuildJob::check` (the vocabulary has no `minItems`).",
       "type": "array",
       "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
     },
@@ -100,10 +100,10 @@
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     },
     "test": {
-      "description": "Added (card): the tests to run once it has built. Only a role's `iterate` or `custom` build names them, by `steps` (at least one; the builder refuses an empty list), each run `times`; a custom build always does. A gate, Ready, release or artifact build names none: built, it hands on the unit's `tests.toml` whole, once, by its purpose (`evt.builder.built` `test.release`). Absent on an `iterate` build: no tests follow.",
+      "description": "Added (card): the tests to run once it has built. A role's `iterate` or `custom` build names them by `steps` (at least one; the builder refuses an empty list), each run `times`; a custom build always does. A gate, Ready, release or artifact build always hands on the unit's `tests.toml` whole, once, by its purpose (`evt.builder.built` `test.release`): its request leaves `test` out or says so, `{\"release\": true}` alone, as #2416's Ready relay sends it. Absent on an `iterate` build: no tests follow.",
       "type": "object",
       "properties": {
-        "release": {"description": "Never asked: the event's, by purpose.", "type": "null"},
+        "release": {"description": "The unit's `tests.toml`, whole: only a gate, Ready, release or artifact build, which hands it on with or without it.", "const": true},
         "steps": {
           "description": "Named steps of `tests.toml`, or the role's own tests that a custom build packed.",
           "type": "array",
@@ -115,14 +115,13 @@
           "minimum": 1,
           "maximum": 1000
         }
-      },
-      "required": ["steps"]
+      }
     }
   },
   "required": ["id", "repo", "purpose", "unit"],
   "oneOf": [
     {
-      "description": "A gate, as v2's verdict job (`BuildJob::check`): a pushed head merged onto a commit of `main`, for its pull request, on one platform, with every step that the recipe selects (no `worktree`, `steps`, `recipe_rev`, `worktree_trigger`, `measurement` or `test`).",
+      "description": "A gate, as v2's verdict job (`BuildJob::check`): a pushed head merged onto a commit of `main`, for its pull request, on one platform, with every step that the recipe selects (no `worktree`, `steps`, `recipe_rev`, `worktree_trigger` or `measurement`; `test`, where named, the release tests alone).",
       "properties": {
         "purpose": {"const": "gate"},
         "base": {"pattern": "^[0-9a-f]{40}$"},
@@ -133,7 +132,7 @@
         "recipe_rev": {"type": "null"},
         "worktree_trigger": {"type": "null"},
         "measurement": {"const": false},
-        "test": {"type": "null"}
+        "test": {"properties": {"release": {"const": true}, "steps": {"type": "null"}, "times": {"type": "null"}}, "required": ["release"]}
       },
       "required": ["head", "base", "issue", "platform", "arch"]
     },
@@ -149,7 +148,7 @@
         "recipe_rev": {"type": "null"},
         "worktree_trigger": {"type": "null"},
         "measurement": {"const": false},
-        "test": {"type": "null"}
+        "test": {"properties": {"release": {"const": true}, "steps": {"type": "null"}, "times": {"type": "null"}}, "required": ["release"]}
       },
       "required": ["head", "issue"]
     },
@@ -166,13 +165,13 @@
         "worktree_trigger": {"type": "null"},
         "full": {"const": false},
         "measurement": {"const": false},
-        "test": {"type": "null"}
+        "test": {"properties": {"release": {"const": true}, "steps": {"type": "null"}, "times": {"type": "null"}}, "required": ["release"]}
       },
       "required": ["head", "platform", "arch"]
     },
     {
       "description": "A role's `iterate` build, for the task: of a pushed `head` (v2's ordinary build, the one a `measurement` may be), or of the role's tree (`worktree`, see `worktree_trigger`).",
-      "properties": {"purpose": {"const": "iterate"}, "full": {"const": false}},
+      "properties": {"purpose": {"const": "iterate"}, "full": {"const": false}, "test": {"properties": {"release": {"type": "null"}}, "required": ["steps"]}},
       "required": ["issue"],
       "oneOf": [
         {
@@ -204,7 +203,7 @@
     },
     {
       "description": "A role's `custom` build, for the task: the role's tests, compiled against the artifacts of `for` and packed, of a pushed `head` (a probe) or of the role's tree. It always names its tests.",
-      "properties": {"purpose": {"const": "custom"}, "full": {"const": false}, "measurement": {"const": false}},
+      "properties": {"purpose": {"const": "custom"}, "full": {"const": false}, "measurement": {"const": false}, "test": {"properties": {"release": {"type": "null"}}, "required": ["steps"]}},
       "required": ["issue", "for", "test"],
       "oneOf": [
         {
