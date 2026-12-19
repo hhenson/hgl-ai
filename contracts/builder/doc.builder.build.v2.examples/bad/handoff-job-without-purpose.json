@@ -1,0 +1,68 @@
+{
+  "v": 1,
+  "id": "20261218-170511-b832fa",
+  "repo": "hgl-ai",
+  "head": "081758b904176822cd468d609fe391b124fd07d3",
+  "host": "lab2",
+  "platform": "macos",
+  "arch": "aarch64",
+  "executor": "ssh",
+  "proxy": "lab1",
+  "status": "running",
+  "started_at": "20261218T170511Z",
+  "log_dir": "",
+  "steps": [
+    {
+      "name": "fmt",
+      "status": "running"
+    }
+  ],
+  "purpose": "gate",
+  "unit": "builder",
+  "handoff": {
+    "through": 88230,
+    "job": {
+      "id": "20261218-170511-b832fa",
+      "repo": "hgl-ai",
+      "head": "081758b904176822cd468d609fe391b124fd07d3",
+      "base": "dd89230b3cad6c215c3fa63ace259db25906413a",
+      "issue": 2420,
+      "requester": "lander",
+      "unit": "builder",
+      "platform": "macos",
+      "arch": "aarch64"
+    },
+    "to": "lab2",
+    "from": "lab1"
+  },
+  "asked": {
+    "request": {
+      "env": {
+        "id": "01JFH000000000000000000191",
+        "kind": "req.builder.run",
+        "v": 2,
+        "time": "20261218T164107Z",
+        "sender": "lander",
+        "about": {
+          "repo": "hgl-ai",
+          "pr": 2420,
+          "head": "081758b904176822cd468d609fe391b124fd07d3"
+        },
+        "until": "20261218T164607Z",
+        "reply": "_INBOX.lander.191"
+      },
+      "body": {
+        "id": "20261218-170511-b832fa",
+        "repo": "hgl-ai",
+        "head": "081758b904176822cd468d609fe391b124fd07d3",
+        "base": "dd89230b3cad6c215c3fa63ace259db25906413a",
+        "issue": 2420,
+        "requester": "lander",
+        "purpose": "gate",
+        "unit": "builder",
+        "platform": "macos",
+        "arch": "aarch64"
+      }
+    }
+  }
+}
