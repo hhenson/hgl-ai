@@ -1,0 +1,40 @@
+# What a protocol needs: the literals that the `literals` rule does not report
+# (hgl-ai#2389). One row each, a literal and its reason with a tab between them; the
+# literal is matched whatever its case, in any file the rule reads. The rows are the
+# disposition `protocol` of v2's ci/deployment-literals.tsv, one for each literal, and the
+# audited values that are another tool's own files. A name that stands for a deployment
+# (a host, a user, a seat, a model) never belongs here.
+localhost	The IPv4 loopback name: a local endpoint, not a deployment host
+127.0.0.1	The loopback address of a local listener or a test hub, not a deployment host
+127.0.0.0	An address-class validation constant, not a listener default
+0.0.0.0	An address-class validation constant, not a listener default
+localhost:22	Loopback and SSH restrictions of a sandbox profile are fixed policy
+22	A transport port that a sandbox profile allows or denies; an endpoint change must not widen the policy
+443	A transport port that a sandbox profile allows or denies; an endpoint change must not widen the policy
+1024	The privileged-port boundary of an alert policy, not a configured endpoint
+win32	The Rust target operating system identifier of a toolchain choice, not a host
+token.actions.githubusercontent.com	The issuer that a release's signing certificate carries; a verifier checks it exactly
+@codex review	A provider's advisory bot command, kept as a constant; no review is requested with it
+hgl-compiler	The one repository that may supply the pinned SDK installer and its helpers
+r0	A GraphQL alias of the provider's batched read, not a seat
+r1	A GraphQL alias of the provider's batched read, not a seat
+controller	A role label of the protocol; only routing identities are deployment settings
+architect	A role label of the protocol; only routing identities are deployment settings
+triage	A role label of the protocol; only routing identities are deployment settings
+coord	A role label of the protocol; only routing identities are deployment settings
+.claude/skills	Where the Claude CLI reads its skills: its own layout
+.codex/skills	Where the Codex CLI reads its skills: its own layout
+.gemini/config/skills	Where the Gemini CLI reads its skills: its own layout
+.kimi-code/skills	Where the Kimi CLI reads its skills: its own layout
+.claude	The Claude CLI's own directory
+.codex	The Codex CLI's own directory
+.gemini	The Gemini CLI's own directory
+.kimi-code	The Kimi CLI's own directory
+.gitconfig	Git's own file in a home directory
+.config/gh	The forge client's own directory
+.config/hgl-ai	The product's own configuration directory
+.local/share/hgl-ai	The product's own data directory
+.cache/hgl-ai	The product's own cache directory
+json-schema.org	The dialect identifier that every schema's `$schema` names (JSON Schema 2020-12)
+draft	The path of that identifier, read as an owner of its URL
+hgl-ai	The repository's own name, which `repo` of every recipe.toml and tests.toml states (file.builder.recipe.v1)

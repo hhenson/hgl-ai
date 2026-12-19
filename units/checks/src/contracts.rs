@@ -1,0 +1,530 @@
+//! The `contracts` command (cmd.checks.contracts.v1): against the base, nothing of a
+//! contract is removed or made stricter inside a major version; an example is never
+//! changed; an addition has an example; a major version's files go only when no
+//! `unit.toml` names it. Without a base only the files are judged: every JSON file under
+//! `contracts/` parses, and each schema has an `ok` and a `bad` example.
+//!
+//! Moved from v2 (crates/ci): `ci v3-contracts` (`v3.rs`, `contract_errors`: the files),
+//! the lost/new/kept comparison of `compare_tests::compare` (here over the files of the
+//! contracts and over their properties), the comparison of a list with its copy at the
+//! base of `test_sleeps::against_merge_base` (here: no base, no comparison; where the
+//! base lacks a contract, only the files are judged) and `structure::tier3_errors` (a
+//! new entry needs an origin: here, a new property needs an `ok` example that carries it).
+//! Comparing two schemas has no v2 source (`schema.rs`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::Result;
+use hgl_ai_kit::command::{Ctx, Done};
+use serde_json::{Value, json};
+
+use crate::{
+    finding::{Finding, Report},
+    options::Options,
+    schema,
+    source::{Input, Source},
+};
+
+const DIR: &str = "contracts/";
+const SCHEMA: &str = ".schema.json";
+
+pub fn run(ctx: &Ctx) -> Result<Done> {
+    let options = Options::parse(ctx, true)?;
+    check(&Input::read(ctx, &options, false)?)?.finish()
+}
+
+/// The contract's id and the kind of file, from a path under `contracts/`:
+/// `(<dir>/<id>, "schema" | "ok" | "bad")`.
+fn classify(path: &str) -> Option<(String, &'static str)> {
+    if let Some(id) = path.strip_suffix(SCHEMA) {
+        return Some((id.to_owned(), "schema"));
+    }
+    let (id, rest) = path.split_once(".examples/")?;
+    let (kind, file) = rest.split_once('/')?;
+    // An example is a `.json` file directly in the directory.
+    if file.contains('/') || !file.ends_with(".json") {
+        return None;
+    }
+    match kind {
+        "ok" => Some((id.to_owned(), "ok")),
+        "bad" => Some((id.to_owned(), "bad")),
+        _ => None,
+    }
+}
+
+fn contract_paths(tree: &dyn Source) -> Result<Vec<String>> {
+    Ok(tree
+        .paths()?
+        .into_iter()
+        .filter(|p| p.starts_with(DIR))
+        .collect())
+}
+
+/// What is in the first list and not in the second, what is in the second and not in the
+/// first, and what both have: `compare_tests::compare`, for any names (a name twice is
+/// kept as often as both have it).
+pub fn lost_new_kept<'a>(
+    before: impl IntoIterator<Item = &'a str>,
+    after: impl IntoIterator<Item = &'a str>,
+) -> [Vec<&'a str>; 3] {
+    fn count<'a>(names: impl IntoIterator<Item = &'a str>) -> BTreeMap<&'a str, usize> {
+        let mut counts = BTreeMap::new();
+        for name in names {
+            *counts.entry(name).or_default() += 1;
+        }
+        counts
+    }
+    let (before, after) = (count(before), count(after));
+    let mut groups = [vec![], vec![], vec![]];
+    let names: BTreeSet<&str> = before.keys().chain(after.keys()).copied().collect();
+    for name in names {
+        let old = before.get(name).copied().unwrap_or(0);
+        let new = after.get(name).copied().unwrap_or(0);
+        let kept = old.min(new);
+        for (group, n) in groups.iter_mut().zip([old - kept, new - kept, kept]) {
+            group.extend(std::iter::repeat_n(name, n));
+        }
+    }
+    groups
+}
+
+/// The ids that the `unit.toml` files of the head name, in `provides` or `consumes`.
+fn named_ids(head: &dyn Source) -> Result<BTreeSet<String>> {
+    let mut ids = BTreeSet::new();
+    for path in head.paths()? {
+        let is_unit = path
+            .strip_prefix("units/")
+            .and_then(|p| p.strip_suffix("/unit.toml"))
+            .is_some_and(|name| !name.contains('/'));
+        if !is_unit {
+            continue;
+        }
+        let Some(text) = head.read(&path)? else {
+            continue;
+        };
+        // A unit.toml that does not parse is the units rules' to report.
+        let Ok(doc) = text.parse::<toml::Table>() else {
+            continue;
+        };
+        for key in ["provides", "consumes"] {
+            if let Some(list) = doc.get(key).and_then(toml::Value::as_array) {
+                ids.extend(list.iter().filter_map(|v| v.as_str().map(str::to_owned)));
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// The file checks of `ci v3-contracts`, and with a base the comparison.
+pub fn check(input: &Input) -> Result<Report> {
+    let mut report = Report::new("contracts");
+    let head = input.head.as_ref();
+    let head_paths = contract_paths(head)?;
+    let present: BTreeSet<&str> = head_paths.iter().map(String::as_str).collect();
+    for path in &head_paths {
+        if !path.ends_with(".json") {
+            continue;
+        }
+        let text = head.read(path)?.unwrap_or_default();
+        if let Err(error) = serde_json::from_str::<Value>(&text) {
+            report.push(Finding::new(
+                "not-json",
+                path,
+                format!("does not parse as JSON: {error}"),
+            ));
+        }
+    }
+    let ids: Vec<&str> = head_paths
+        .iter()
+        .filter_map(|p| p.strip_suffix(SCHEMA))
+        .collect();
+    for id in &ids {
+        for kind in ["ok", "bad"] {
+            let found = head_paths
+                .iter()
+                .any(|p| classify(p).is_some_and(|(i, k)| i == *id && k == kind));
+            if !found {
+                report.push(Finding::new(
+                    "no-example",
+                    format!("{id}{SCHEMA}"),
+                    format!("no {kind} example in {id}.examples/{kind}/"),
+                ));
+            }
+        }
+    }
+    let Some(base) = &input.base else {
+        report.set("compared", json!(false));
+        return Ok(report);
+    };
+    report.set("compared", json!(true));
+    let base_paths = contract_paths(base.as_ref())?;
+    let [lost, added, _kept] = lost_new_kept(
+        base_paths.iter().map(String::as_str),
+        head_paths.iter().map(String::as_str),
+    );
+    let diff = input.diff()?;
+    let named = named_ids(head)?;
+    // Files that are gone: an example of a contract that stays is a changed example; a
+    // contract that is gone, with its files, is a major version that went.
+    for path in &lost {
+        let Some((id, kind)) = classify(path) else {
+            continue;
+        };
+        let schema_stays = present.contains(format!("{id}{SCHEMA}").as_str());
+        if kind == "schema" {
+            let bare = id.rsplit('/').next().unwrap_or(&id);
+            if named.contains(bare) {
+                report.push(Finding::new(
+                    "version-in-use",
+                    *path,
+                    format!("{bare} goes, and a unit.toml names it"),
+                ));
+            }
+        } else if schema_stays {
+            report.push(Finding::new(
+                "example-changed",
+                *path,
+                "an example is never removed inside a major version",
+            ));
+        }
+    }
+    // The examples that this change adds, whole: a new property needs one that carries it.
+    let mut new_examples: Vec<(String, Value)> = Vec::new();
+    for path in &added {
+        if !classify(path).is_some_and(|(_, kind)| kind == "ok") {
+            continue;
+        }
+        let text = head.read(path)?;
+        if let Some(value) = text.and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+            new_examples.push(((*path).to_owned(), value));
+        }
+    }
+    let was: BTreeSet<&str> = base_paths.iter().map(String::as_str).collect();
+    for path in diff.touched() {
+        if !present.contains(path) || !was.contains(path) {
+            continue;
+        }
+        let Some((id, kind)) = classify(path) else {
+            continue;
+        };
+        if diff.modified.contains(path) {
+            if kind == "schema" {
+                changed_schema(&mut report, input, path, &id, &new_examples)?;
+            } else {
+                report.push(Finding::new(
+                    "example-changed",
+                    path,
+                    "an example is never changed inside a major version",
+                ));
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// A schema that is in both trees and differs.
+fn changed_schema(
+    report: &mut Report,
+    input: &Input,
+    path: &str,
+    id: &str,
+    new_examples: &[(String, Value)],
+) -> Result<()> {
+    let Some(base) = &input.base else {
+        return Ok(());
+    };
+    let parse = |text: Option<String>| text.and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let (Some(old), Some(new)) = (parse(base.read(path)?), parse(input.head.read(path)?)) else {
+        // A head that does not parse is already a `not-json`; a base that did not is no base.
+        return Ok(());
+    };
+    let found = schema::compare(&old, &new);
+    for change in found.refused {
+        report.push(Finding::new(
+            change.kind.rule(),
+            path,
+            format!("{}: {}", change.at, change.message),
+        ));
+    }
+    let ok_dir = format!("{id}.examples/ok/");
+    for property in found.added {
+        let name = property.rsplit('.').next().unwrap_or(&property);
+        let has_origin = new_examples
+            .iter()
+            .any(|(p, v)| p.starts_with(&ok_dir) && schema::carries(v, name));
+        if !has_origin {
+            report.push(Finding::new(
+                "no-example",
+                path,
+                format!("{property} is new and no new ok example carries {name}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::Mem;
+
+    const ID: &str = "contracts/demo/evt.demo.done.v1";
+
+    fn schema(extra: &str) -> String {
+        format!(
+            r#"{{"type":"object","required":["id"],"properties":{{"id":{{"type":"string"}},"n":{{"type":"integer","minimum":0}}{extra}}}}}"#
+        )
+    }
+
+    fn contract(sch: &str) -> Vec<(String, String)> {
+        vec![
+            (format!("{ID}.schema.json"), sch.to_owned()),
+            (format!("{ID}.examples/ok/one.json"), r#"{"id":"a"}"#.into()),
+            (format!("{ID}.examples/bad/one.json"), r#"{"n":1}"#.into()),
+        ]
+    }
+
+    fn input(head: Vec<(String, String)>, base: Option<Vec<(String, String)>>) -> Input {
+        Input {
+            head: Box::new(Mem::new(head)),
+            base: base.map(|b| Box::new(Mem::new(b)) as Box<dyn Source>),
+            git: None,
+        }
+    }
+
+    fn found(
+        head: Vec<(String, String)>,
+        base: Option<Vec<(String, String)>>,
+    ) -> Vec<(String, String)> {
+        let report = check(&input(head, base)).unwrap();
+        report
+            .findings()
+            .iter()
+            .map(|f| (f.rule.to_owned(), f.file.clone()))
+            .collect()
+    }
+
+    fn rules(head: Vec<(String, String)>, base: Option<Vec<(String, String)>>) -> Vec<String> {
+        let mut r: Vec<String> = found(head, base)
+            .into_iter()
+            .map(|(rule, _)| rule)
+            .collect();
+        r.sort();
+        r
+    }
+
+    fn with(mut files: Vec<(String, String)>, path: &str, text: &str) -> Vec<(String, String)> {
+        files.retain(|(p, _)| p != path);
+        files.push((path.to_owned(), text.to_owned()));
+        files
+    }
+
+    fn without(mut files: Vec<(String, String)>, path: &str) -> Vec<(String, String)> {
+        files.retain(|(p, _)| p != path);
+        files
+    }
+
+    #[test]
+    fn each_contract_parses_and_has_an_ok_and_a_bad_example() {
+        let complete = contract(&schema(""));
+        assert!(rules(complete.clone(), None).is_empty());
+        let empty = input(vec![], None);
+        assert!(check(&empty).unwrap().findings().is_empty());
+        let lacking = without(complete.clone(), &format!("{ID}.examples/bad/one.json"));
+        assert_eq!(
+            found(lacking, None),
+            [("no-example".into(), format!("{ID}.schema.json"))]
+        );
+        let broken = with(
+            complete.clone(),
+            &format!("{ID}.examples/bad/one.json"),
+            "{",
+        );
+        assert_eq!(
+            found(broken, None),
+            [("not-json".into(), format!("{ID}.examples/bad/one.json"))]
+        );
+        // An example only in a nested directory is not one of the contract's examples.
+        let nested = with(
+            without(complete, &format!("{ID}.examples/ok/one.json")),
+            &format!("{ID}.examples/ok/more/one.json"),
+            "{}",
+        );
+        assert_eq!(rules(nested, None), ["no-example"]);
+    }
+
+    #[test]
+    fn without_a_base_nothing_is_compared() {
+        let report = check(&input(contract(&schema("")), None)).unwrap();
+        assert!(report.findings().is_empty());
+    }
+
+    #[test]
+    fn a_change_that_only_grows_passes() {
+        let base = contract(&schema(""));
+        let grown = with(
+            with(
+                base.clone(),
+                &format!("{ID}.schema.json"),
+                &schema(r#","note":{"type":"string"}"#),
+            ),
+            &format!("{ID}.examples/ok/two.json"),
+            r#"{"id":"a","note":"x"}"#,
+        );
+        assert!(rules(grown, Some(base.clone())).is_empty());
+        assert!(rules(base.clone(), Some(base)).is_empty());
+    }
+
+    #[test]
+    fn an_addition_has_an_example_that_carries_it() {
+        let base = contract(&schema(""));
+        let bare = with(
+            base.clone(),
+            &format!("{ID}.schema.json"),
+            &schema(r#","note":{"type":"string"}"#),
+        );
+        assert_eq!(rules(bare.clone(), Some(base.clone())), ["no-example"]);
+        // An example that does not carry it is no origin; an old one is no origin either.
+        let other = with(
+            bare.clone(),
+            &format!("{ID}.examples/ok/two.json"),
+            r#"{"id":"b"}"#,
+        );
+        assert_eq!(rules(other, Some(base.clone())), ["no-example"]);
+        let old = with(
+            bare,
+            &format!("{ID}.examples/ok/one.json"),
+            r#"{"id":"a","note":"x"}"#,
+        );
+        let mut with_old = rules(old, Some(base));
+        with_old.sort();
+        assert_eq!(with_old, ["example-changed", "no-example"]);
+    }
+
+    #[test]
+    fn a_new_contract_needs_both_kinds_of_example() {
+        let base = contract(&schema(""));
+        let other = "contracts/demo/evt.demo.other.v1";
+        let mut head = base.clone();
+        head.push((format!("{other}.schema.json"), schema("")));
+        head.push((
+            format!("{other}.examples/ok/one.json"),
+            r#"{"id":"a"}"#.into(),
+        ));
+        assert_eq!(
+            found(head.clone(), Some(base.clone())),
+            [("no-example".into(), format!("{other}.schema.json"))]
+        );
+        head.push((format!("{other}.examples/bad/one.json"), "{}".into()));
+        assert!(rules(head, Some(base)).is_empty());
+    }
+
+    #[test]
+    fn a_schema_that_loses_or_tightens_something_is_refused() {
+        let base = contract(&schema(""));
+        let at = |sch: &str| with(base.clone(), &format!("{ID}.schema.json"), sch);
+        let tests: [(&str, &str); 4] = [
+            (
+                r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}"#,
+                "field-removed",
+            ),
+            (
+                r#"{"type":"object","required":["id","n"],"properties":{"id":{"type":"string"},"n":{"type":"integer","minimum":0}}}"#,
+                "required-added",
+            ),
+            (
+                r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"n":{"type":"integer","minimum":1}}}"#,
+                "stricter",
+            ),
+            (
+                r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string","pattern":"^a"},"n":{"type":"integer","minimum":0}}}"#,
+                "stricter",
+            ),
+        ];
+        for (sch, rule) in tests {
+            assert_eq!(
+                found(at(sch), Some(base.clone())),
+                [(rule.to_owned(), format!("{ID}.schema.json"))],
+                "{sch}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_example_is_never_changed_or_removed() {
+        let base = contract(&schema(""));
+        let ok = format!("{ID}.examples/ok/one.json");
+        let changed = with(base.clone(), &ok, r#"{"id":"b"}"#);
+        assert_eq!(
+            found(changed, Some(base.clone())),
+            [("example-changed".into(), ok.clone())]
+        );
+        let removed = without(base.clone(), &ok);
+        let mut got = found(removed, Some(base.clone()));
+        got.sort();
+        // The file checks also see that the contract now has no ok example.
+        assert_eq!(
+            got,
+            [
+                ("example-changed".into(), ok),
+                ("no-example".into(), format!("{ID}.schema.json")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_major_version_goes_only_when_no_unit_names_it() {
+        let unit = |ids: &str| {
+            (
+                "units/tree/unit.toml".to_owned(),
+                format!("name = \"tree\"\njob = \"x\"\nplatforms = []\nconsumes = {ids}\n"),
+            )
+        };
+        let mut base = contract(&schema(""));
+        base.push(unit(r#"["evt.demo.done.v1"]"#));
+        let mut gone = vec![unit(r#"["evt.demo.done.v1"]"#)];
+        assert_eq!(
+            found(gone.clone(), Some(base.clone())),
+            [("version-in-use".into(), format!("{ID}.schema.json"))]
+        );
+        gone = vec![unit("[]")];
+        assert!(rules(gone, Some(base)).is_empty());
+        // A new major version beside the old one is no change to it.
+        let v1 = contract(&schema(""));
+        let mut both = v1.clone();
+        both.extend(
+            contract(&schema(""))
+                .into_iter()
+                .map(|(p, t)| (p.replace(".v1", ".v2"), t)),
+        );
+        assert!(rules(both, Some(v1)).is_empty());
+    }
+
+    #[test]
+    fn lost_new_and_kept_count_each_name_as_often_as_it_is_there() {
+        let [lost, new, kept] = lost_new_kept(["a", "b", "b"], ["b", "c", "a"]);
+        assert_eq!((lost, new, kept), (vec!["b"], vec!["c"], vec!["a", "b"]));
+        let [lost, new, kept] = lost_new_kept([], ["a"]);
+        assert_eq!((lost.len(), new, kept.len()), (0, vec!["a"], 0));
+    }
+
+    #[test]
+    fn a_new_entry_has_an_origin_and_a_gone_entry_is_a_removal() {
+        // v2's tier3: a new entry needs an origin (here: an example that carries it), and
+        // an entry left for a path that this change removed is refused (here: the removed
+        // example of a contract that stays).
+        let base = contract(&schema(""));
+        let added = with(
+            with(
+                base.clone(),
+                &format!("{ID}.schema.json"),
+                &schema(r#","note":{"type":"string"}"#),
+            ),
+            &format!("{ID}.examples/ok/two.json"),
+            r#"{"note":"x"}"#,
+        );
+        assert!(rules(added.clone(), Some(base.clone())).is_empty());
+        let gone = without(added, &format!("{ID}.examples/ok/one.json"));
+        assert_eq!(rules(gone, Some(base)), ["example-changed"]);
+    }
+}

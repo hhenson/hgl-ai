@@ -1,0 +1,89 @@
+//! Fixture repositories for the integration tier: a real git repository in a directory of
+//! its own, and the unit's program run in it. v2's `crates/ci/tests/support`, moved.
+
+#![allow(dead_code)] // Each test target uses some of it.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+pub struct Fixture(tempfile::TempDir);
+
+impl Fixture {
+    pub fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    pub fn root(&self) -> &Path {
+        self.0.path()
+    }
+
+    pub fn write(&self, path: &str, text: &str) -> PathBuf {
+        let file = self.root().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, text).unwrap();
+        file
+    }
+
+    /// The unit's program, run in the fixture.
+    pub fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai-checks"));
+        cmd.current_dir(self.root());
+        cmd
+    }
+
+    /// `hgl-ai-checks SUBCOMMAND --root ROOT ARGS...`.
+    pub fn check(&self, subcommand: &str, args: &[&str]) -> Output {
+        self.command()
+            .args([subcommand, "--root"])
+            .arg(self.root())
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    pub fn git(&self, args: &[&str]) {
+        assert_output(
+            Command::new("git")
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(self.root())
+                .env("GIT_AUTHOR_NAME", "fixture")
+                .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+                .env("GIT_COMMITTER_NAME", "fixture")
+                .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+                .output()
+                .unwrap(),
+            0,
+            &[],
+        );
+    }
+
+    pub fn init(&self) {
+        self.git(&["init", "-q", "-b", "main"]);
+    }
+
+    pub fn stage(&self) {
+        self.git(&["add", "-A"]);
+    }
+
+    pub fn commit(&self) {
+        self.stage();
+        self.git(&["commit", "-qm", "fixture", "--allow-empty"]);
+    }
+}
+
+pub fn assert_output(output: Output, code: i32, fragments: &[&str]) -> (String, String) {
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(code), "{stdout}\n{stderr}");
+    for fragment in fragments {
+        assert!(
+            stdout.contains(fragment) || stderr.contains(fragment),
+            "{fragment:?} missing:\n{stdout}\n{stderr}"
+        );
+    }
+    (stdout, stderr)
+}

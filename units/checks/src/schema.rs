@@ -1,0 +1,330 @@
+//! Comparing two versions of a schema: inside a major version nothing is removed or made
+//! stricter, and what is added has an example (design/v3/3-contracts.md, contracts,
+//! "Guarantees"). v2 has no code that reads a schema, so this is new and small. It
+//! compares in the words that `contracts/README.md` allows, and nothing else.
+
+use serde_json::Value;
+
+/// What a rule refuses in a change of one schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    /// A property is gone.
+    FieldRemoved,
+    /// A name joined `required`.
+    RequiredAdded,
+    /// A word that makes the schema accept less.
+    Stricter,
+}
+
+impl Kind {
+    pub fn rule(self) -> &'static str {
+        match self {
+            Self::FieldRemoved => "field-removed",
+            Self::RequiredAdded => "required-added",
+            Self::Stricter => "stricter",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Change {
+    pub kind: Kind,
+    /// Where in the schema, such as `properties.n.minimum`.
+    pub at: String,
+    pub message: String,
+}
+
+/// What the new schema keeps, loses and gains against the old one.
+#[derive(Debug, Default, PartialEq)]
+pub struct Comparison {
+    pub refused: Vec<Change>,
+    /// The properties that the new schema has and the old one did not, by their path.
+    pub added: Vec<String>,
+}
+
+pub fn compare(old: &Value, new: &Value) -> Comparison {
+    let mut out = Comparison::default();
+    node(old, new, "", &mut out);
+    out.refused.sort();
+    out
+}
+
+fn join(at: &str, part: &str) -> String {
+    if at.is_empty() {
+        part.to_owned()
+    } else {
+        format!("{at}.{part}")
+    }
+}
+
+fn stricter(out: &mut Comparison, at: &str, word: &str, message: String) {
+    out.refused.push(Change {
+        kind: Kind::Stricter,
+        at: join(at, word),
+        message,
+    });
+}
+
+fn number(v: &Value) -> Option<f64> {
+    v.as_f64()
+}
+
+fn node(old: &Value, new: &Value, at: &str, out: &mut Comparison) {
+    let (Some(old), Some(new)) = (old.as_object(), new.as_object()) else {
+        // A boolean schema or a value that is no schema: only a change is told.
+        if old != new {
+            stricter(out, at, "schema", "the schema changed its form".into());
+        }
+        return;
+    };
+    for word in ["type", "const", "pattern", "$ref"] {
+        match (old.get(word), new.get(word)) {
+            (o, Some(n)) if o != Some(n) => stricter(
+                out,
+                at,
+                word,
+                match o {
+                    Some(o) => format!("{word} changed from {o} to {n}"),
+                    None => format!("{word} {n} is new"),
+                },
+            ),
+            _ => {}
+        }
+    }
+    if let Some(new_enum) = new.get("enum").and_then(Value::as_array) {
+        match old.get("enum").and_then(Value::as_array) {
+            None => stricter(out, at, "enum", "enum is new".into()),
+            Some(old_enum) => {
+                for value in old_enum.iter().filter(|v| !new_enum.contains(v)) {
+                    stricter(out, at, "enum", format!("enum no longer has {value}"));
+                }
+            }
+        }
+    }
+    for (word, raised) in [
+        ("minimum", true),
+        ("minLength", true),
+        ("maximum", false),
+        ("maxLength", false),
+    ] {
+        let Some(n) = new.get(word).and_then(number) else {
+            continue;
+        };
+        match old.get(word).and_then(number) {
+            None => stricter(out, at, word, format!("{word} {n} is new")),
+            Some(o) if (raised && n > o) || (!raised && n < o) => {
+                let way = if raised { "raised" } else { "lowered" };
+                stricter(out, at, word, format!("{word} {way} from {o} to {n}"));
+            }
+            _ => {}
+        }
+    }
+    let names = |v: Option<&Value>| -> Vec<String> {
+        v.and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let was = names(old.get("required"));
+    for name in names(new.get("required")) {
+        if !was.contains(&name) {
+            out.refused.push(Change {
+                kind: Kind::RequiredAdded,
+                at: join(at, "required"),
+                message: format!("{name} is now required"),
+            });
+        }
+    }
+    let empty = serde_json::Map::new();
+    let old_props = old
+        .get("properties")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let new_props = new
+        .get("properties")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    for (name, was) in old_props {
+        let here = join(&join(at, "properties"), name);
+        match new_props.get(name) {
+            None => out.refused.push(Change {
+                kind: Kind::FieldRemoved,
+                at: here.clone(),
+                message: format!("property {name} is gone"),
+            }),
+            Some(now) => node(was, now, &here, out),
+        }
+    }
+    for name in new_props.keys().filter(|n| !old_props.contains_key(*n)) {
+        out.added.push(join(&join(at, "properties"), name));
+    }
+    match (old.get("items"), new.get("items")) {
+        (Some(o), Some(n)) => node(o, n, &join(at, "items"), out),
+        (None, Some(_)) => stricter(out, at, "items", "items is new".into()),
+        _ => {}
+    }
+    match (
+        old.get("additionalProperties"),
+        new.get("additionalProperties"),
+    ) {
+        (Some(o), Some(n)) => node(o, n, &join(at, "additionalProperties"), out),
+        (None, Some(_)) => stricter(
+            out,
+            at,
+            "additionalProperties",
+            "additionalProperties is new".into(),
+        ),
+        _ => {}
+    }
+    match (
+        old.get("oneOf").and_then(Value::as_array),
+        new.get("oneOf").and_then(Value::as_array),
+    ) {
+        (Some(o), Some(n)) => {
+            if n.len() < o.len() {
+                stricter(
+                    out,
+                    at,
+                    "oneOf",
+                    format!("oneOf has {} branches, it had {}", n.len(), o.len()),
+                );
+            }
+            for (i, (o, n)) in o.iter().zip(n).enumerate() {
+                node(o, n, &join(at, &format!("oneOf[{i}]")), out);
+            }
+        }
+        (None, Some(_)) => stricter(out, at, "oneOf", "oneOf is new".into()),
+        _ => {}
+    }
+}
+
+/// Whether `value` holds `key` as a property name, at any depth.
+pub fn carries(value: &Value, key: &str) -> bool {
+    match value {
+        Value::Object(map) => map.contains_key(key) || map.values().any(|v| carries(v, key)),
+        Value::Array(items) => items.iter().any(|v| carries(v, key)),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn kinds(old: Value, new: Value) -> Vec<(Kind, String)> {
+        compare(&old, &new)
+            .refused
+            .into_iter()
+            .map(|c| (c.kind, c.at))
+            .collect()
+    }
+
+    fn props(p: Value) -> Value {
+        json!({"type": "object", "properties": p})
+    }
+
+    #[test]
+    fn a_property_that_is_gone_is_found_where_it_was() {
+        let old = props(json!({"a": {"type": "string"}, "b": props(json!({"c": {}}))}));
+        let new = props(json!({"a": {"type": "string"}, "b": props(json!({}))}));
+        assert_eq!(
+            kinds(old, new),
+            [(Kind::FieldRemoved, "properties.b.properties.c".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_name_that_joins_required_is_found() {
+        let old = json!({"required": ["a"]});
+        assert_eq!(
+            kinds(old.clone(), json!({"required": ["a", "b"]})),
+            [(Kind::RequiredAdded, "required".to_owned())]
+        );
+        // A name that leaves `required` loosens the schema.
+        assert!(kinds(old, json!({})).is_empty());
+    }
+
+    #[test]
+    fn each_word_that_makes_a_schema_accept_less_is_stricter() {
+        let table = [
+            (json!({"type": "integer"}), json!({"type": "string"}), true),
+            (json!({}), json!({"type": "string"}), true),
+            (json!({"type": "string"}), json!({}), false),
+            (json!({"enum": ["a", "b"]}), json!({"enum": ["a"]}), true),
+            (json!({"enum": ["a"]}), json!({"enum": ["a", "b"]}), false),
+            (json!({}), json!({"enum": ["a"]}), true),
+            (json!({"enum": ["a"]}), json!({}), false),
+            (json!({"const": 1}), json!({"const": 2}), true),
+            (json!({}), json!({"const": 2}), true),
+            (json!({"const": 2}), json!({}), false),
+            (json!({"pattern": "^a"}), json!({"pattern": "^b"}), true),
+            (json!({}), json!({"pattern": "^b"}), true),
+            (json!({"pattern": "^a"}), json!({}), false),
+            (json!({"minimum": 0}), json!({"minimum": 1}), true),
+            (json!({"minimum": 1}), json!({"minimum": 0}), false),
+            (json!({}), json!({"minimum": 0}), true),
+            (json!({"minLength": 1}), json!({"minLength": 2}), true),
+            (json!({"minLength": 2}), json!({"minLength": 1}), false),
+            (json!({"maximum": 5}), json!({"maximum": 4}), true),
+            (json!({"maximum": 4}), json!({"maximum": 5}), false),
+            (json!({}), json!({"maxLength": 5}), true),
+            (json!({"maxLength": 5}), json!({"maxLength": 4}), true),
+            (json!({"maxLength": 5}), json!({"maxLength": 6}), false),
+            (json!({"$ref": "a.json"}), json!({"$ref": "b.json"}), true),
+            (json!({}), json!({"items": {}}), true),
+            (json!({"items": {}}), json!({}), false),
+            (
+                json!({"items": {"minimum": 0}}),
+                json!({"items": {"minimum": 1}}),
+                true,
+            ),
+            (json!({}), json!({"additionalProperties": {}}), true),
+            (
+                json!({"additionalProperties": {"type": "string"}}),
+                json!({"additionalProperties": {"type": "integer"}}),
+                true,
+            ),
+            (json!({"additionalProperties": {}}), json!({}), false),
+            (json!({"oneOf": [{}, {}]}), json!({"oneOf": [{}]}), true),
+            (json!({"oneOf": [{}]}), json!({"oneOf": [{}, {}]}), false),
+            (
+                json!({"oneOf": [{"minimum": 0}]}),
+                json!({"oneOf": [{"minimum": 3}]}),
+                true,
+            ),
+            (
+                json!({"description": "a"}),
+                json!({"description": "b"}),
+                false,
+            ),
+        ];
+        for (old, new, refused) in table {
+            let found = kinds(old.clone(), new.clone());
+            assert_eq!(
+                found.iter().any(|(k, _)| *k == Kind::Stricter),
+                refused,
+                "{old} -> {new}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_added_is_listed_by_its_path() {
+        let old = props(json!({"a": {"type": "object"}}));
+        let new = props(json!({"a": props(json!({"x": {}})), "b": {}}));
+        let found = compare(&old, &new);
+        assert!(found.refused.is_empty(), "{found:?}");
+        assert_eq!(found.added, ["properties.a.properties.x", "properties.b"]);
+    }
+
+    #[test]
+    fn an_example_carries_a_key_at_any_depth() {
+        let v = json!({"a": [{"b": {"note": 1}}]});
+        assert!(carries(&v, "note"));
+        assert!(!carries(&v, "other"));
+    }
+}
