@@ -102,23 +102,27 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     git(&src, &["init", "-b", "main"]);
     git(&src, &["add", "."]);
     git(&src, &["commit", "-m", "demo"]);
+    git(&src, &["remote", "add", "origin", "."]);
     git(&src, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     let head = git(&src, &["rev-parse", "HEAD"]);
     let support = Path::new("tests/support").canonicalize().unwrap();
     let tree = root.join("tree");
     std::os::unix::fs::symlink(support.join("tree"), &tree).unwrap();
     let checks = support.join("checks");
-    fs::write(
-        root.join("response.json"),
-        json!({"key":"host-a=hgl-ai=12","dir":root}).to_string(),
-    )
-    .unwrap();
-    fs::write(
-        root.join("free.json"),
-        json!({"key":"host-a=hgl-ai=12","freed":true}).to_string(),
-    )
-    .unwrap();
-    fs::write(root.join("list.json"), "[]").unwrap();
+    let play_tree = |key: &str| {
+        fs::write(
+            root.join("response.json"),
+            json!({"key":key,"dir":root}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("free.json"),
+            json!({"key":key,"freed":true}).to_string(),
+        )
+        .unwrap();
+    };
+    play_tree("host-a=hgl-ai=12");
+    fs::write(root.join("list.json"),json!([{"key":"host-a=hgl-ai=12","host":"host-a","kind":"task","task":{"repo":"hgl-ai","issue":12}}]).to_string()).unwrap();
     let examples = examples::Examples::new();
     let roots = examples.roots();
     assert!(examples.manifest().is_file());
@@ -268,6 +272,59 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         [&id, &doc.value["id"], new, &third]
             .map(|id| json!({"key":"host-a=hgl-ai=12","user":{"kind":"build","build":id}}))
     );
+    // The gate and main build state the same work under their own
+    // commits. Neither may point to the intermediate statement.
+    let examples = p.contracts.examples("req.builder.run.v1").unwrap().0;
+    for (purpose, key) in [
+        ("gate", "host-a=hgl-ai=12=gate"),
+        ("artifact", "host-a=hgl-ai"),
+    ] {
+        play_tree(key);
+        let mut next = examples
+            .iter()
+            .find(|e| e.value["body"]["purpose"] == purpose)
+            .unwrap()
+            .value
+            .clone();
+        next["body"]["unit"] = "demo".into();
+        next["body"]["head"] = head.clone().into();
+        next["body"]["platform"] = std::env::consts::OS.into();
+        next["body"]["arch"] = std::env::consts::ARCH.into();
+        if purpose == "gate" {
+            next["env"]["about"]["head"] = head.clone().into();
+            next["env"]["about"]["pr"] = 12.into();
+            next["body"]["issue"] = 12.into();
+            next["body"]["base"] = head.clone().into();
+        } else {
+            next["body"]["cold"] = false.into();
+        }
+        let asked = ask(&mut p, &next).await["id"].clone();
+        wait_result(&p, &asked).await;
+        worker.drained().await;
+        let d = hub
+            .doc_get(&format!("doc.builder.build.{}", asked.as_str().unwrap()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.value["status"], "pass", "{}", d.value);
+        assert_eq!(d.value["base_sha"], head);
+        assert_eq!(d.value["head"], head);
+        assert_eq!(d.value["purpose"], purpose);
+        assert_eq!(&d.value["reused"]["from"], new);
+        if purpose == "gate" {
+            let copy: Value =
+                serde_json::from_slice(&fs::read(root.join("copy.json")).unwrap()).unwrap();
+            assert_eq!(copy["purpose"], "gate");
+            assert_eq!(copy["merge"], json!({"head":head,"base":head}));
+        } else {
+            assert_eq!(d.value["version"], head);
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("build/checked")).unwrap(),
+        "change\ncontracts\nunits\nliterals\n"
+    );
+    play_tree("host-a=hgl-ai=12");
     // No change to the unit or to its directly named contract. A
     // transitive input did change, so it must do new work.
     fs::write(imported, r#"{"title":"other"}"#).unwrap();
