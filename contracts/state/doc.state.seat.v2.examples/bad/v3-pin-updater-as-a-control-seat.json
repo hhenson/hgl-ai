@@ -1,0 +1,13 @@
+{
+  "parts": {
+    "kind": "control",
+    "name": "pin-1"
+  },
+  "role": "pin-updater",
+  "host": "host-a",
+  "state": "bound",
+  "folded": {
+    "place": 120801,
+    "id": "bridge-seat-impl-hgl-ai-2448-2"
+  }
+}

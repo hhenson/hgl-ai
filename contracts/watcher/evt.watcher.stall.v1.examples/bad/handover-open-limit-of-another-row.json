@@ -1,0 +1,30 @@
+{
+  "env": {
+    "id": "watch-13",
+    "kind": "evt.watcher.stall",
+    "v": 1,
+    "time": "20261219T150000Z",
+    "sender": "watcher",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    }
+  },
+  "body": {
+    "kind": "handover_open",
+    "worker": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "hgl-ai",
+      "issue": 2448
+    },
+    "from": 1,
+    "to": 2,
+    "host": "host-a",
+    "since": "20261219T150000Z",
+    "limit": {
+      "name": "queued_build",
+      "seconds": 900
+    }
+  }
+}

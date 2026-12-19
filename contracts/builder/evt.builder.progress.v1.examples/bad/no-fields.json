@@ -1,0 +1,25 @@
+{
+  "env": {
+    "id": "build-20261219-151200-a1b2c3-p2",
+    "kind": "evt.builder.progress",
+    "v": 1,
+    "time": "20261219T150000Z",
+    "sender": "builder",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2448,
+      "head": "478ce0807bfbc374b9cf8c0e2bf44376be449701"
+    }
+  },
+  "body": {
+    "work": {
+      "kind": "build",
+      "id": "20261219-151200-a1b2c3"
+    },
+    "task": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    },
+    "platform": "linux-x86_64"
+  }
+}

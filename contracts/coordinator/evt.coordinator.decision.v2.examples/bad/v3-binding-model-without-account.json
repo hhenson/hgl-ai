@@ -1,0 +1,33 @@
+{
+  "env": {
+    "id": "coord-bind-impl-hgl-ai-2448-1",
+    "kind": "evt.coordinator.decision",
+    "v": 2,
+    "time": "20261218T172001Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    }
+  },
+  "body": {
+    "trigger": 87990,
+    "candidates": [],
+    "state": "applied",
+    "to": null,
+    "rule": "queue-assign",
+    "action": "assign",
+    "reason": "first in the queue; N has room; claude-a has room for claude-opus-5-5",
+    "binding": {
+      "worker": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "hgl-ai",
+        "issue": 2448
+      },
+      "number": 1,
+      "host": "host-a",
+      "model": "claude-opus-5-5"
+    }
+  }
+}

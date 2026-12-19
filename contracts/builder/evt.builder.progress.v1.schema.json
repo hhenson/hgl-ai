@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.builder.progress: a build that runs (builder card; page 3, point 7; page 2, the fleet seen by task, 4). Its body is progress.v1, with the work a build (`work.kind` build, `work.id` the build's id, summary.v1's), and `platform`. Stated when the build starts and when a step starts or ends, and not more often. Its fields: `steps`, the steps done with the recipe's total; `step`, the step that runs; `elapsed_s`, the time so far; `usual_s`, the usual time of that recipe on that platform, from the builder's own records. Its end is evt.builder.built or evt.builder.not_run, for a custom build as for any other. No result: nothing acts on it. v2 has no such event (v2's build status is read by polling). Level: the task's, where it names a task.",
+  "$ref": "../common/progress.v1.schema.json",
+  "type": "object",
+  "properties": {
+    "work": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "build"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "The build: v2's check_build_id."
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ]
+    },
+    "platform": {
+      "type": "string",
+      "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
+      "description": "The platform the build runs on: an operating system and a processor, as file.unit.v1 and evt.lander.status name it, so two builds of one OS on two processors are told apart."
+    }
+  },
+  "required": [
+    "platform"
+  ]
+}

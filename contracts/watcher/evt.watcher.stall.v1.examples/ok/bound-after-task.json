@@ -1,0 +1,34 @@
+{
+  "env": {
+    "id": "watch-1",
+    "kind": "evt.watcher.stall",
+    "v": 1,
+    "time": "20261219T150000Z",
+    "sender": "watcher",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    }
+  },
+  "body": {
+    "kind": "bound_after_task",
+    "worker": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "hgl-ai",
+      "issue": 2448
+    },
+    "done_at": "20261220T101500Z",
+    "pending": [
+      {
+        "number": 1,
+        "host": "host-b"
+      }
+    ],
+    "since": "20261220T101500Z",
+    "limit": {
+      "name": "bound_after_task",
+      "seconds": 3600
+    }
+  }
+}
