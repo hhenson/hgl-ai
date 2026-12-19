@@ -31,6 +31,36 @@ fn compiler_jobs_leave_room_under_the_kill_limit() {
     }
 }
 
+/// hgl-ai#2514. A lone macOS build can use 24 jobs with a quarter of the
+/// cap left for linkers and tests. Linux and Windows keep their Cargo limits.
+#[test]
+fn compiler_job_budgets_follow_the_platform() {
+    use hgl_ai_proto::build::Platform;
+    let r = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+    for s in r.plan(Platform::Macos, None).unwrap() {
+        if s.name == "fmt" || s.parser == hgl_ai_build::recipe::ParserKind::Ctest {
+            continue;
+        }
+        let budget = s.job_budget_mib.unwrap();
+        assert_eq!(budget, 24 * s.memory_per_job_mib.unwrap(), "{}", s.name);
+        assert_eq!(
+            u64::from(budget) << 20,
+            s.memcap_bytes() * 3 / 4,
+            "{}",
+            s.name
+        );
+    }
+    for platform in [Platform::Linux, Platform::Windows] {
+        let plan = r.plan(platform, None).unwrap();
+        for name in ["clippy", "test", "test-full"] {
+            let s = plan.iter().find(|s| s.name == name).unwrap();
+            assert_eq!(s.memory_per_job_mib, Some(512), "{name}");
+            assert_eq!(s.job_budget_mib, Some(6144), "{name}");
+            assert_eq!(s.memcap_gb, Some(8), "{name}");
+        }
+    }
+}
+
 fn hgraph() -> Recipe {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgraph.toml");
     Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap()
@@ -493,9 +523,9 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         mac.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
         [
             "fmt",
-            "clippy",
-            "test",
-            "test-full",
+            "macos-clippy",
+            "macos-test",
+            "macos-test-full",
             "macos-runtime-plain",
             "macos-runtime-plain-test",
             "macos-runtime-sanitize",
@@ -510,7 +540,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
     );
 
     // cpp-macos runs the workspace tests with dependencies at opt-level=3.
-    let test = mac.iter().find(|s| s.name == "test").unwrap();
+    let test = mac.iter().find(|s| s.name == "macos-test").unwrap();
     let run = test.run_for(Platform::Macos).unwrap();
     assert!(
         run.contains(r#"--config "profile.dev.package.'*'.opt-level=3""#),
@@ -653,7 +683,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
             run.contains("jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}"),
             "{run}"
         );
-        assert!(run.contains("cases=$((jobs < 8 ? jobs : 8))"), "{run}");
+        assert!(run.contains("cases=$jobs"), "{run}");
         if s.name != sdk_san.name {
             assert!(run.contains("scripts/check-hgraph-sdk.sh"), "{run}");
             assert!(run.contains(r#""$script" "$jobs" "$cases""#), "{run}");
@@ -2771,6 +2801,9 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         ("build-tool-test", Some("core")),
         ("core-cases", Some("core")),
         ("core-doc-examples", Some("core-docs")),
+        ("macos-clippy", Some("lint")),
+        ("macos-test", None),
+        ("macos-test-full", None),
         ("macos-runtime-plain", Some("cpp-plain")),
         ("macos-runtime-plain-test", Some("cpp-plain")),
         ("macos-runtime-sanitize", Some("cpp-sanitize")),
@@ -2911,7 +2944,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         }
     }
     let caches = [
-        "test",
+        "macos-test",
         "macos-sdk-plain",
         "macos-sdk-sanitize",
         "macos-core-cases",

@@ -71,6 +71,7 @@ patterns = { error = ['^Diff in (?P<file>.+?):(?P<line>\d+):'] }
 
 [[step]]
 name = "clippy"
+platforms = ["linux", "windows"]
 run = "cargo clippy --workspace --all-targets --all-features --locked --message-format=json -- -D warnings"
 cargo_group = "lint"
 parallel_safe = true
@@ -80,18 +81,13 @@ memcap_gb = 8
 time = "40m"
 parser = "cargo"
 
-# --- test (ci.yml `test`, all three platforms) ---
-# On macOS the release's cpp-macos runs the workspace tests with the
-# dependencies at opt-level=3 (the --config flag); the other platforms keep
-# ci.yml's command. cpp-macos also sets the SDK environment for this step,
-# which these tests do not need (ci.yml's macOS test job runs them without
-# it): that stays a difference, recorded here.
+# --- test (ci.yml `test`, Linux and Windows) ---
 
 [[step]]
 name = "test"
+platforms = ["linux", "windows"]
 on = ["main", "pull-request", "workflow-dispatch"]
-run.default = "cargo test --workspace --locked --message-format=json"
-run.macos = "cargo test --workspace --locked --config \"profile.dev.package.'*'.opt-level=3\" --message-format=json"
+run = "cargo test --workspace --locked --message-format=json"
 parallel_safe = true
 memory_per_job_mib = 512
 job_budget_mib = 6144
@@ -103,6 +99,7 @@ parser = "cargo"
 # The gate list arrived with the nightly feature and --full.
 [[step]]
 name = "test-full"
+platforms = ["linux", "windows"]
 on = ["nightly", "release"]
 run.windows = "cargo test --workspace --all-features --locked --message-format=json"
 run.default = '''
@@ -110,12 +107,6 @@ set -e
 set --
 if [ -f crates/hgl_cli/tests/hgraph/gate.txt ]; then set -- --features nightly; fi
 cargo test --workspace --locked "$@" --message-format=json
-'''
-run.macos = '''
-set -e
-set --
-if [ -f crates/hgl_cli/tests/hgraph/gate.txt ]; then set -- --features nightly; fi
-cargo test --workspace --locked "$@" --config "profile.dev.package.'*'.opt-level=3" --message-format=json
 '''
 parallel_safe = true
 memory_per_job_mib = 512
@@ -428,7 +419,7 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 # Apple clang and deployment target 26.0. Its steps have recipe steps here,
 # split as the Linux `cpp` section above is, so that each keeps one parser
 # (a build step and its ctest, the SDK's cargo tests and core's cases):
-#   Run the Rust workspace tests                    -> test (its macos run)
+#   Run the Rust workspace tests                    -> macos-test
 #   Run the C++ runtime tests                       -> macos-runtime-plain, macos-runtime-plain-test
 #   Run the C++ runtime tests with sanitizers       -> macos-runtime-sanitize, macos-runtime-sanitize-test
 #   Run the SDK and pinned core checks              -> macos-sdk-plain, macos-core-cases
@@ -449,6 +440,52 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 #   scripts read; the steps leave it out.
 # The sanitized steps set address_limit = false (ASan under `hgl-ai cap`).
 
+# The macOS build steps allow 24 jobs with a quarter of the memory cap
+# left for linkers and tests. Admission shares idle cores across steps.
+# Separate Cargo steps keep Linux and Windows on their existing budgets.
+[[step]]
+name = "macos-clippy"
+platforms = ["macos"]
+run = "cargo clippy --workspace --all-targets --all-features --locked --message-format=json -- -D warnings"
+cargo_group = "lint"
+parallel_safe = true
+memory_per_job_mib = 512
+job_budget_mib = 12288
+memcap_gb = 16
+time = "40m"
+parser = "cargo"
+
+[[step]]
+# Match cpp-macos's dependency optimization. As in ci.yml, workspace tests
+# run without the SDK environment.
+name = "macos-test"
+platforms = ["macos"]
+on = ["main", "pull-request", "workflow-dispatch"]
+run = "cargo test --workspace --locked --config \"profile.dev.package.'*'.opt-level=3\" --message-format=json"
+parallel_safe = true
+memory_per_job_mib = 512
+job_budget_mib = 12288
+memcap_gb = 16
+time = "60m"
+parser = "cargo"
+
+[[step]]
+name = "macos-test-full"
+platforms = ["macos"]
+on = ["nightly", "release"]
+run = '''
+set -e
+set --
+if [ -f crates/hgl_cli/tests/hgraph/gate.txt ]; then set -- --features nightly; fi
+cargo test --workspace --locked "$@" --config "profile.dev.package.'*'.opt-level=3" --message-format=json
+'''
+parallel_safe = true
+memory_per_job_mib = 512
+job_budget_mib = 12288
+memcap_gb = 16
+time = "60m"
+parser = "cargo"
+
 [[step]]
 name = "macos-runtime-plain"
 cxx_cache = { source = "ccache-macos", mode = "plain" }
@@ -466,8 +503,8 @@ env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HG
 cargo_group = "cpp-plain"
 parallel_safe = true
 memory_per_job_mib = 768
-job_budget_mib = 6144
-memcap_gb = 8
+job_budget_mib = 18432
+memcap_gb = 24
 time = "30m"
 parser = "clang"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "source:doctest"]
@@ -511,8 +548,8 @@ env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HG
 cargo_group = "cpp-sanitize"
 parallel_safe = true
 memory_per_job_mib = 1280
-job_budget_mib = 9216
-memcap_gb = 12
+job_budget_mib = 30720
+memcap_gb = 40
 time = "30m"
 parser = "clang"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "source:doctest"]
@@ -539,8 +576,7 @@ time = "20m"
 parser = "ctest"
 needs = ["step:macos-runtime-sanitize"]
 
-# SDK cases run in parallel. Split the step budget across them so each
-# nested native build cannot use the whole budget.
+# Give each SDK case one native build job, up to the admitted job count.
 [[step]]
 name = "macos-sdk-plain"
 cxx_cache = { source = "ccache-macos", mode = "plain", direct = true }
@@ -550,7 +586,7 @@ set -e
 export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
 export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}
-cases=$((jobs < 8 ? jobs : 8))
+cases=$jobs
 script=scripts/check-hgraph-sdk.sh
 [ -x "$script" ] || script=scripts/check-cpp-sdk.sh
 "$script" "$jobs" "$cases" --config "profile.dev.package.'*'.opt-level=3" --message-format=json
@@ -560,8 +596,8 @@ env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HG
 cargo_group = "sdk"
 parallel_safe = true
 memory_per_job_mib = 1280
-job_budget_mib = 9216
-memcap_gb = 12
+job_budget_mib = 30720
+memcap_gb = 40
 time = "90m"
 parser = "cargo"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
@@ -574,7 +610,7 @@ set -e
 export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
 export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}
-cases=$((jobs < 8 ? jobs : 8))
+cases=$jobs
 script=scripts/check-hgraph-sdk.sh
 [ -x "$script" ] || script=scripts/check-cpp-sdk.sh
 set --
@@ -586,8 +622,8 @@ env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HG
 cargo_group = "sdk"
 parallel_safe = true
 memory_per_job_mib = 1280
-job_budget_mib = 9216
-memcap_gb = 12
+job_budget_mib = 30720
+memcap_gb = 40
 time = "90m"
 parser = "cargo"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
@@ -607,8 +643,8 @@ env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HG
 cargo_group = "core"
 parallel_safe = true
 memory_per_job_mib = 1024
-job_budget_mib = 6144
-memcap_gb = 8
+job_budget_mib = 24576
+memcap_gb = 32
 time = "60m"
 parser = "lines"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
@@ -630,7 +666,7 @@ set -e
 export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
 export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}
-cases=$((jobs < 8 ? jobs : 8))
+cases=$jobs
 export CMAKE_BUILD_PARALLEL_LEVEL=$((jobs / cases))
 target=hgraph
 [ -f crates/hgl_cli/tests/$target.rs ] || target=cpp
@@ -668,8 +704,8 @@ env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HG
 cargo_group = "sdk-sanitize"
 parallel_safe = true
 memory_per_job_mib = 2816
-job_budget_mib = 21504
-memcap_gb = 28
+job_budget_mib = 67584
+memcap_gb = 88
 time = "120m"
 parser = "cargo"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
@@ -683,7 +719,7 @@ set -e
 export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
 export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}
-cases=$((jobs < 8 ? jobs : 8))
+cases=$jobs
 script=scripts/check-hgraph-sdk.sh
 [ -x "$script" ] || script=scripts/check-cpp-sdk.sh
 set --
@@ -695,8 +731,8 @@ env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HG
 cargo_group = "sdk-sanitize"
 parallel_safe = true
 memory_per_job_mib = 2816
-job_budget_mib = 21504
-memcap_gb = 28
+job_budget_mib = 67584
+memcap_gb = 88
 time = "120m"
 parser = "cargo"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
@@ -733,8 +769,8 @@ env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HG
 cargo_group = "core-sanitize"
 parallel_safe = true
 memory_per_job_mib = 2816
-job_budget_mib = 18432
-memcap_gb = 24
+job_budget_mib = 67584
+memcap_gb = 88
 time = "90m"
 parser = "lines"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
