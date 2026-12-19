@@ -724,6 +724,14 @@ impl MemoryClient {
         msg: &mut Message,
     ) -> Result<SendReceipt> {
         let id = msg.env.id.clone();
+        // What it stores is what a reader reads: an envelope that `envelope.v1` refuses is
+        // not sent, nor counted as sent, also under an id already stored. The inbox that a
+        // request is given below is the hub's bounded token.
+        if let Err(why) = Message::decode(&msg.encode(), Place::new(stream, 0)) {
+            return Err(HubError::Invalid(format!(
+                "{id} to {subject} cannot be read: {why}"
+            )));
+        }
         let receipt = {
             let mut state = self.hub.lock();
             state.sent_calls.push((subject.to_owned(), id.clone()));
@@ -764,15 +772,7 @@ impl MemoryClient {
                     duplicate: true,
                 },
                 None => {
-                    // What it stores is what a reader reads: an envelope that
-                    // `envelope.v1` refuses is not sent.
-                    let bytes = msg.encode();
-                    if let Err(why) = Message::decode(&bytes, Place::new(stream, 0)) {
-                        return Err(HubError::Invalid(format!(
-                            "{id} to {subject} cannot be read: {why}"
-                        )));
-                    }
-                    let stored = state.store(subject, bytes, stream, Some(&self.identity));
+                    let stored = state.store(subject, msg.encode(), stream, Some(&self.identity));
                     state.ids.insert(key, (stored.place.clone(), stored.order));
                     SendReceipt {
                         id,
@@ -1556,6 +1556,24 @@ mod tests {
         assert!(ask("ops").await.is_ok());
         assert!(denied(&ask("operator").await));
         assert_eq!(hub.identity_of("operator", "h"), "ops");
+    }
+
+    /// A draft that no reader can read is not a send: it is not counted in what was sent,
+    /// also under an id already stored.
+    #[tokio::test]
+    async fn an_unreadable_draft_is_not_counted_as_sent() {
+        let (hub, _clock) = MemoryHub::scripted();
+        let u = hub.connect("u");
+        u.publish(Draft::new("evt.u.x", json!(1)).id("e1"))
+            .await
+            .unwrap();
+        for draft in [
+            Draft::new("evt.u.x", json!(1)).id("e1").v(0),
+            Draft::new("evt.u.x", json!(1)).id("e2").v(0),
+        ] {
+            assert!(matches!(u.publish(draft).await, Err(HubError::Invalid(_))));
+        }
+        assert_eq!(hub.sent_calls(), [("evt.u.x".to_owned(), "e1".to_owned())]);
     }
 
     /// Where the units that answer are named, a request to another fails as it is sent,

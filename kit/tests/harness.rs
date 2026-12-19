@@ -157,11 +157,20 @@ async fn a_unit_that_reads_none_of_what_it_consumes_is_found() {
 }
 
 /// A unit with a way of its own, which names the request in what it changed.
-struct Marker;
+/// Marks an `x` item, as `override.marker.v1` says, and refuses another; as `lax`, marks
+/// any.
+#[derive(Default)]
+struct Marker {
+    lax: bool,
+}
 
 #[async_trait]
 impl Unit for Marker {
     async fn way(&self, _: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
+        let item = ov.item.id.as_deref().unwrap_or_default();
+        if !self.lax && !item.starts_with('x') {
+            return WayOutcome::Refused(format!("{item} is not an x item"));
+        }
         let mark = format!("{} from {} for {}", req.env.id, req.env.sender, ov.reason);
         WayOutcome::Done(Changed {
             set_aside: vec![mark],
@@ -177,7 +186,7 @@ async fn a_way_of_the_unit_is_given_the_request() {
         .boot(chrono::DateTime::UNIX_EPOCH, None)
         .started(chrono::DateTime::UNIX_EPOCH)
         .ways(&["mark"])
-        .start(Marker)
+        .start(Marker::default())
         .await
         .unwrap();
     let body = json!({ "way": "mark", "item": { "id": "x" }, "reason": "why" });
@@ -217,16 +226,16 @@ const MARKER: &str = "name = \"marker\"\nprovides = [\"override.marker.v1\"]\n";
 #[tokio::test]
 async fn the_examples_of_a_units_ways_out_are_asked() {
     let toml = unit_toml(MARKER);
-    let start = |ways: &'static [&'static str]| {
+    let start = |ways: &'static [&'static str], lax: bool| {
         move |hub| {
             Service::new("marker", "v1", hub)
                 .boot(chrono::DateTime::UNIX_EPOCH, None)
                 .started(chrono::DateTime::UNIX_EPOCH)
                 .ways(ways)
-                .start(Marker)
+                .start(Marker { lax })
         }
     };
-    let report = contract::service(&contracts(), &toml, start(&["mark"])).await;
+    let report = contract::service(&contracts(), &toml, start(&["mark"], false)).await;
     report.assert_clean();
     for played in ["ok/mark.json", "ok/skip.json", "bad/unknown-way.json"] {
         assert!(
@@ -236,11 +245,19 @@ async fn the_examples_of_a_units_ways_out_are_asked() {
         );
     }
     // One that runs none of its declared ways refuses each.
-    let report = contract::service(&contracts(), &toml, start(&[])).await;
+    let report = contract::service(&contracts(), &toml, start(&[], false)).await;
     let all = report.findings.join("\n");
     assert!(all.contains("ok/mark.json: Reply"), "{all}");
     assert!(all.contains("mark is not a way of marker"), "{all}");
     assert_eq!(report.findings.len(), 1, "{all}");
+    // One that marks what its contract refuses is found on each bad example, also on two
+    // that share an id: each is a request of its own, which the unit's way is given.
+    let report = contract::service(&contracts(), &toml, start(&["mark"], true)).await;
+    let all = report.findings.join("\n");
+    for bad in ["bad/mark-item-y.json: Reply", "bad/mark-item-z.json: Reply"] {
+        assert!(all.contains(bad), "{bad}: {all}");
+    }
+    assert_eq!(report.findings.len(), 2, "{all}");
 }
 
 /// A service that refuses every valid example of its ways out is found.

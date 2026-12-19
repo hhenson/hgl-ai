@@ -372,6 +372,12 @@ pub async fn refuses_what_no_reader_reads(f: &dyn Fixture) {
     let unreadable = |r: Result<SendReceipt, HubError>| matches!(r, Err(HubError::Invalid(_)));
     let hub = f.connect("unread").await;
     assert!(unreadable(hub.publish(event("evt.unread.x", 1).v(0)).await));
+    // Also under an id that the hub has stored: refused, not a duplicate.
+    hub.publish(event("evt.unread.x", 1).id("u1"))
+        .await
+        .unwrap();
+    let again = hub.publish(event("evt.unread.x", 1).id("u1").v(0)).await;
+    assert!(unreadable(again));
     assert!(unreadable(hub.publish(event("evt.unread.X", 1)).await));
     let noter = f.connect("noter").await;
     let note = Draft::new("note.assign", json!({})).v(0);
@@ -382,7 +388,13 @@ pub async fn refuses_what_no_reader_reads(f: &dyn Fixture) {
     assert!(matches!(asked, Err(HubError::Invalid(_))), "{asked:?}");
     let mut d = hub.consume("c", &["evt.unread.>".into()]).await.unwrap();
     let readable = hub.publish(event("evt.unread.x", 2)).await.unwrap();
-    assert_eq!(next(&mut d).await.place(), &readable.place);
+    // What is stored is the readable ones only, in order.
+    let first = next(&mut d).await;
+    assert_eq!(first.message.as_ref().unwrap().env.id, "u1");
+    first.ack().await.unwrap();
+    let second = next(&mut d).await;
+    assert_eq!(second.place(), &readable.place);
+    second.ack().await.unwrap();
 }
 
 /// A request's deadline is the whole second that its envelope carries, at or after the
@@ -399,8 +411,11 @@ pub async fn keeps_a_deadline_in_whole_seconds(f: &dyn Fixture) {
     let mut taken = unit.requests("due").await.unwrap();
     let ask = asker.request(Draft::new("req.due.x", json!({})).id("due-ask"), due);
     tokio::pin!(ask);
-    assert!(futures::poll!(&mut ask).is_pending());
-    let got = next(&mut taken).await;
+    // The ask goes on as the unit takes it: a hub may send it only once polled again.
+    let got = tokio::select! {
+        r = &mut ask => panic!("the ask ended before it was taken: {r:?}"),
+        got = next(&mut taken) => got,
+    };
     let until = got.message.as_ref().unwrap().env.until.unwrap();
     let second = whole + chrono::Duration::seconds(1);
     assert_eq!(until, second);

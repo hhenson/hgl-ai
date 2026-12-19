@@ -617,7 +617,8 @@ impl Player {
     /// and a reply to the player; a note, the seat; and the envelope gains a field that
     /// the reader does not know, as does the body where its schema allows it. A `bad`
     /// one keeps all it has, so the field under test stays as it is: it gains only a
-    /// reply where it has none, and with no envelope it goes as its bytes.
+    /// reply where it has none, and, a request, a fresh id and an `until` ahead of the
+    /// clock where they are not what it breaks; with no envelope it goes as its bytes.
     pub fn give_example(&mut self, id: &str, example: &Value, good: bool) -> Result<Given, String> {
         let subject = self.subject_of(id)?;
         self.given += 1;
@@ -648,13 +649,23 @@ impl Player {
         if request && (good || !env.contains_key("reply")) {
             env.insert("reply".into(), format!("_INBOX.{OPERATOR}.{fresh}").into());
         }
+        // A bad request's id, where it is not what the example breaks, is fresh: examples
+        // that share an id are each their own request, not one the kit has claimed.
+        if !good && request {
+            let mut renamed = v.clone();
+            renamed["env"]["id"] = fresh.clone().into();
+            if !self.contracts.check(id, &renamed).is_empty() {
+                v = renamed;
+            }
+        }
         // A bad request's `until`, where it is not what the example breaks, is ahead of
-        // the clock, so that the unit reads what it breaks and does not refuse it as late.
-        let stamp = env
+        // the clock, so that the unit reads what it breaks and does not refuse it as late:
+        // the kit reads one at or past its `until` as late.
+        let stamp = v["env"]
             .get("until")
             .and_then(Value::as_str)
             .and_then(parse_stamp);
-        if !good && request && stamp.is_some_and(|t| t < self.clock.now()) {
+        if !good && request && stamp.is_some_and(|t| t <= self.clock.now()) {
             let mut ahead = v.clone();
             ahead["env"]["until"] = utc_stamp(self.until()).into();
             if !self.contracts.check(id, &ahead).is_empty() {
@@ -1125,6 +1136,49 @@ mod tests {
         let stored = player.hub.stored();
         assert_eq!(stored[0].place, given.unwrap().place);
         assert_eq!(stored[0].subject, "req.marker.override");
+    }
+
+    /// A bad request is given under a fresh id, and an `until` ahead of the clock where
+    /// its own is at the clock, as neither is what it breaks: two that share an id are
+    /// two requests, and neither is late.
+    #[test]
+    fn a_bad_request_is_given_fresh_where_its_id_and_until_are_not_what_it_breaks() {
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
+        let roots = [crate::testing::contract::common(), PathBuf::from(fixtures)];
+        let mut player = Player::new(&roots).unwrap();
+        let (_, bad) = player.contracts.examples("override.marker.v1").unwrap();
+        let shared: Vec<&Example> = bad
+            .iter()
+            .filter(|e| e.value["env"]["id"] == "m5")
+            .collect();
+        assert_eq!(shared.len(), 2);
+        let now = player.clock.now();
+        let mut ids = Vec::new();
+        for ex in shared {
+            let mut at_clock = ex.value.clone();
+            at_clock["env"]["until"] = utc_stamp(now).into();
+            let given = player.give_example("override.marker.v1", &at_clock, false);
+            let given = given.unwrap();
+            let stored = player
+                .hub
+                .stored()
+                .into_iter()
+                .find(|s| s.place == given.place);
+            let m = stored.unwrap().decode().unwrap();
+            assert!(m.env.until.is_some_and(|t| t > now), "{:?}", m.env.until);
+            assert_eq!(given.id.as_deref(), Some(m.env.id.as_str()));
+            ids.push(m.env.id);
+        }
+        assert!(
+            ids[0] != ids[1] && ids.iter().all(|id| id != "m5"),
+            "{ids:?}"
+        );
+        // One whose id is what it breaks keeps it.
+        let (ok, _) = player.contracts.examples("override.marker.v1").unwrap();
+        let mut bad_id = ok[0].value.clone();
+        bad_id["env"]["id"] = json!("not an id");
+        let given = player.give_example("override.marker.v1", &bad_id, false);
+        assert_eq!(given.unwrap().id.as_deref(), Some("not an id"));
     }
 
     /// What a `unit.toml` consumes is what its unit may read: events by subject, documents
