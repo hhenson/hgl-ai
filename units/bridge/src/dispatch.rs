@@ -1,0 +1,308 @@
+//! The v2 seat loop. A delivery stays in pending or in the running turn
+//! until the result is durable. No inbox release index or host-local cursor.
+use super::*;
+
+pub(super) fn task(msg: &Message) -> Value {
+    if let Some(a) = &msg.env.about
+        && let (Some(repo), Some(issue)) = (&a.repo, a.issue)
+        && issue > 0
+    {
+        return json!({"repo":repo,"issue":issue});
+    }
+    Value::Null
+}
+
+pub(super) fn note_key(id: &str) -> String {
+    format!("doc.bridge.note.{id}")
+}
+
+pub(super) fn answers(ask: &Value, msg: &Message) -> bool {
+    let Some(id) = msg.env.about.as_ref().and_then(|a| a.ask.as_deref()) else {
+        return false;
+    };
+    if ask["id"] != id || (ask["task"].is_object() && ask["task"] != task(msg)) {
+        return false;
+    }
+    matches!(
+        (
+            ask["kind"].as_str(),
+            msg.env.kind.as_str(),
+            msg.env.sender.as_str()
+        ),
+        (Some("build"), "note.build", "builder")
+            | (Some("build" | "test"), "note.test", "tester")
+            | (Some("question"), "note.answer", "owner")
+            | (Some("debug" | "tests"), "note.report", _)
+    )
+}
+
+fn closes(ask: &Value, msg: &Message) -> bool {
+    matches!(msg.env.kind.as_str(), "note.landed" | "note.closed")
+        && msg.env.sender == "coordinator"
+        && ask["task"].is_object()
+        && ask["task"] == task(msg)
+}
+
+fn waiting(ask: &Value) -> bool {
+    matches!(ask["kind"].as_str(), Some("build" | "test"))
+}
+
+fn waits(asks: &[Value], msg: &Message) -> bool {
+    !asks.iter().any(|a| answers(a, msg) || closes(a, msg))
+        && asks
+            .iter()
+            .any(|a| waiting(a) && (a["task"].is_null() || a["task"] == task(msg)))
+}
+
+pub(super) fn clear_answers(value: &mut Value, msg: &Message) {
+    if let Some(asks) = value.get_mut("asks").and_then(Value::as_array_mut) {
+        asks.retain(|a| !answers(a, msg) && !closes(a, msg));
+    }
+}
+
+impl SeatRt {
+    pub async fn take_seat(opts: &Options, bus: &Bus, cfg: SeatConfig) -> Result<Option<Self>> {
+        let path = opts
+            .data_dir
+            .join("seats")
+            .join(format!("{}.lock", cfg.name));
+        let Some(lock) = FileLock::try_exclusive(&path)? else {
+            return Ok(None);
+        };
+        let now = bus.hub.clock().now();
+        let name = format!("doc.bridge.seat.control.{}", cfg.name);
+        let old = bus.hub.doc_get(&name).await?;
+        let mut value = old
+            .as_ref()
+            .map(|d| d.value.clone())
+            .unwrap_or_else(|| json!({"seat":cfg.seat(),"asks":[],"topics":[],"turns":[]}));
+        bus.check("doc.bridge.seat.v2", &value)?;
+        ensure!(
+            value["seat"]["kind"] == "control" && value["seat"]["name"] == cfg.name,
+            "wrong seat"
+        );
+        // Local exclusion allows immediate same-host crash takeover. A new
+        // host waits for release or expiry and fences on the exact revision.
+        if let Some(d) = &old
+            && value.get("serving").is_some()
+            && value["serving"] != opts.host
+            && now - d.created < activity::GAP
+        {
+            return Ok(None);
+        }
+        value["serving"] = json!(opts.host);
+        let mut record = Record {
+            name,
+            revision: old.map(|d| d.revision),
+            value: Value::Null,
+        };
+        record.save(bus, value).await?;
+        let activity = Activity::load(
+            opts.data_dir
+                .join("activity")
+                .join(format!("{}.json", cfg.name)),
+            now,
+        );
+        let inbox = bus
+            .hub
+            .consume(
+                &format!("control-{}", cfg.name),
+                &[
+                    format!("note.{}", cfg.name),
+                    format!("note.control.{}", cfg.name),
+                ],
+            )
+            .await?;
+        let mut seat = Self {
+            cfg,
+            _lock: lock,
+            activity,
+            doc: Arc::new(tokio::sync::Mutex::new(record)),
+            inbox,
+            pending: VecDeque::new(),
+            running: None,
+            retiring: false,
+        };
+        seat.recover(bus).await?;
+        Ok(Some(seat))
+    }
+
+    pub async fn refresh(&mut self, bus: &Bus) -> Result<()> {
+        let mut doc = self.doc.lock().await;
+        let next = doc.value.clone();
+        doc.save(bus, next).await?;
+        for d in &self.pending {
+            d.in_progress().await?;
+        }
+        if let Some(run) = &self.running {
+            run.delivery.in_progress().await?;
+        }
+        Ok(())
+    }
+
+    pub async fn on_delivery(&mut self, bus: &Bus, d: Delivery) -> Result<()> {
+        let Ok(msg) = &d.message else {
+            return Ok(d.term().await?);
+        };
+        if msg.env.to.as_ref() != Some(&self.cfg.name) || !msg.env.kind.starts_with("note.") {
+            return Ok(d.term().await?);
+        }
+        // Redelivery replaces the handle, even while the command is out.
+        if let Some(run) = &mut self.running
+            && run.delivery.place() == d.place()
+        {
+            run.delivery = d;
+        } else if let Some(p) = self.pending.iter_mut().find(|p| p.place() == d.place()) {
+            *p = d;
+        } else {
+            if let Some(existing) = bus.hub.doc_get(&note_key(&msg.env.id)).await? {
+                bus.check("doc.bridge.note.v1", &existing.value)?;
+                ensure!(existing.value["note"] == msg.env.id, "wrong note");
+                if existing.value.get("end").is_some() {
+                    return Ok(d.ack().await?);
+                }
+            }
+            self.pending.push_back(d);
+        }
+        Ok(())
+    }
+
+    pub async fn beat(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
+        let record = self.doc.lock().await;
+        let mut body = json!({"seat":self.cfg.seat(),"host":self.cfg.binding["host"],"role":self.cfg.role,
+            "activity":self.activity.advertise()});
+        let task = self
+            .pending
+            .front()
+            .and_then(|d| d.message.as_ref().ok())
+            .map(task)
+            .unwrap_or_default();
+        let status = if self.running.is_some() {
+            body["turn"] = record.value["turn"].clone();
+            "busy"
+        } else if self.retiring {
+            "off"
+        } else if state.stopped {
+            "stopped"
+        } else if state.invalid {
+            body["held"] =
+                json!({"reason":"the rules could not be read","queued":self.pending.len()});
+            "held"
+        } else if let Some(h) = state.holding(&self.cfg, &task) {
+            body["held"] = json!({"id":h.id,"rules":state.revision,"reason":h.reason,"queued":self.pending.len()});
+            "held"
+        } else if record.value["asks"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(waiting))
+        {
+            "waiting"
+        } else {
+            "idle"
+        };
+        body["state"] = json!(status);
+        drop(record);
+        bus.hub.publish(Draft::new("evt.bridge.seat", body)).await?;
+        Ok(())
+    }
+
+    pub async fn start_next(
+        &mut self,
+        bus: &Bus,
+        state: &RunState,
+        opts: &Options,
+        turns: &mut Turns,
+    ) -> Result<()> {
+        if self.retiring || self.running.is_some() || self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut doc = self.doc.lock().await;
+        let asks = doc.value["asks"].as_array().map_or(&[][..], Vec::as_slice);
+        let Some(i) = self.pending.iter().position(|d| {
+            let msg = d.message.as_ref().unwrap();
+            state.holding(&self.cfg, &task(msg)).is_none() && !waits(asks, msg)
+        }) else {
+            return Ok(());
+        };
+        let d = self.pending.remove(i).unwrap();
+        let msg = d.message.as_ref().unwrap();
+        let key = note_key(&msg.env.id);
+        let old = bus.hub.doc_get(&key).await?;
+        let mut note = json!({"seat":self.cfg.seat(),"note":msg.env.id,"seq":msg.place.seq});
+        if let Some(old) = &old {
+            bus.check("doc.bridge.note.v1", &old.value)?;
+            ensure!(old.value["note"] == msg.env.id, "wrong note");
+            if old.value.get("end").is_some() {
+                return Ok(d.ack().await?);
+            }
+            if old.value["seat"] != self.cfg.seat() {
+                self.pending.push_back(d);
+                return Ok(());
+            }
+            note = old.value.clone();
+        }
+        let job = Job::new(
+            &self.cfg,
+            state.revision,
+            msg,
+            d.delivered,
+            bus.hub.clock().now(),
+        );
+        let before = doc.value.clone();
+        let mut next = before.clone();
+        next["turn"] = job.turn.clone();
+        doc.save(bus, next.clone()).await?;
+        note["end"] = json!({"kind":"turn","turn":job.id,"at":job.turn["started_at"]});
+        // A rule changed during admission. Process it in watch order.
+        if !current(bus, state.revision).await? {
+            doc.save(bus, before).await?;
+            self.pending.insert(i, d);
+            return Ok(());
+        }
+        match bus.put(&key, note, old.map(|d| d.revision)).await {
+            Err(kit::HubError::Conflict { .. }) => {
+                doc.save(bus, before).await?;
+                drop(doc);
+                return self.on_delivery(bus, d).await;
+            }
+            // An unknown outcome must be resolved by recovery, never by
+            // guessing that the note write failed.
+            other => {
+                other?;
+            }
+        }
+        clear_answers(&mut next, msg);
+        if doc.value != next {
+            doc.save(bus, next).await?;
+        }
+        drop(doc);
+        job.publish(bus).await?;
+        let (decision, rx) = mpsc::channel(4);
+        let warning = Arc::new(Mutex::new(None));
+        let relay = crate::note_send::Handler::new(
+            bus.clone(),
+            self.cfg.clone(),
+            self.doc.clone(),
+            job.id.clone(),
+            warning.clone(),
+        );
+        self.running = Some(RunningTurn {
+            id: job.id.clone(),
+            delivery: d,
+            decision,
+            warning,
+            ending: false,
+        });
+        let name = self.cfg.name.clone();
+        let program = opts.roles.clone();
+        turns.spawn(async move { (name, role_service::turn(program, job, relay, rx).await) });
+        Ok(())
+    }
+}
+
+pub async fn current(bus: &Bus, revision: u64) -> Result<bool> {
+    Ok(bus
+        .hub
+        .doc_get(RULES)
+        .await?
+        .is_some_and(|d| d.revision.0 == revision))
+}

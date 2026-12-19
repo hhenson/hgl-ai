@@ -1,0 +1,30 @@
+[package]
+name = "hgl-ai-bridge"
+description = "The v3 control-seat bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[features]
+integration = []
+
+[dependencies]
+hgl-ai-kit = { path = "../../kit" }
+anyhow = "1"
+async-trait = "0.1"
+chrono = "0.4"
+futures = "0.3"
+hex = "0.4"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["sync", "macros", "rt", "process", "net", "io-util"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
