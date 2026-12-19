@@ -1,7 +1,7 @@
 # 7. v3 against `design/`
 
 Status: agreed by the owner, 2026-12-18. The owner's decision of 2026-12-19 on workers
-(hgl-ai#2445) is written in: one more matter, and six more features drawn again in part.
+(hgl-ai#2445) is written in: one more matter, and seven more features drawn again in part.
 
 The owner, 2026-12-18: "the existing design is a good starting point, though we still have
 not converged on that". So v3 starts from `design/`, not from the code. This page reads
@@ -18,8 +18,8 @@ feature is cited as its page and number, such as "bridge 5".
 - **Kept as `design/` writes them:** the mission, all 8 objectives, all 7 lines (the
   third with the tester named, the fourth with the operator's override and the sixth with
   one gap, all stated), all 13 boxes of the system diagram (ten with their job as
-  written), and 106 of the 133 numbered features and requirements.
-- **Drawn again:** 27 features, which are nine matters. They are listed
+  written), and 105 of the 133 numbered features and requirements.
+- **Drawn again:** 28 features, which are nine matters. They are listed
   [below](#the-features-v3-draws-again), each with its reason and what it gives up.
 - **Added by the owner on 2026-12-18** (hgl-ai#2362): the operator's override, a builder
   that only builds, the tester, a task's tree that is also its build tree, debugging and
@@ -142,7 +142,7 @@ silent change.
 | --- | ---: | ---: | --- | --- |
 | Hub | 8 | 8 | | The hub, **contracts**, **kit**, **state** |
 | Bridge | 6 | 6 | | **bridge**, **deploy** (4) |
-| Roles | 12 | 9 | 5, 7 and 9, in part | **roles**, **tree**, rows of **rules** |
+| Roles | 12 | 8 | 3, 5, 7 and 9, in part | **roles**, **tree**, rows of **rules** |
 | Seats | 8 | 6 | 1 and 2, in part | **seat adaptors**, **cap**, **bridge**, **coordinator**, **usage**, rows of **rules** |
 | Coordinator | 15 | 12 | 1, 11 and 15, in part | **coordinator**, **watcher** (15), rows of **rules** |
 | Scheduler | 3 | 3 | | **scheduler** |
@@ -154,7 +154,7 @@ silent change.
 | Usage | 4 | 3 | 4, in part | **usage**, **bridge** |
 | Install | 9 | 8 | 1 | **install**, **deploy**, **cli**, **rules** |
 | Requirements | 7 | 6 | 3 | Every unit's two recipes |
-| Total | 133 | 106 | 27 | |
+| Total | 133 | 105 | 28 | |
 
 A kept feature that lies inside one unit, such as a warm copy for a custom test (builder
 13) or a continued session (roles 7), is stated in a few words on that unit's card on
@@ -204,7 +204,7 @@ author. A test run that was not run goes the same road.
 
 ## The features v3 draws again
 
-Twenty-seven features, in nine matters.
+Twenty-eight features, in nine matters.
 
 **One program (install 1).** `design/`: "One `hgl-ai` binary is the services, the bridge
 with its roles and seats, the builder, the console and the command agents use."
@@ -274,8 +274,8 @@ Given up: one unit that says pass or fail for a commit. A gate's pass is two sta
 And a disk that is clean after every build: build output stays for the life of a task,
 and the watcher reports a disk that fills.
 Widened: a probe is a custom test, for an implementor as well as a reviewer, with scripts
-as well as code. The debugger (builder 11, kept) works in a copy of the tree that the
-failed build ran in, where it may change and compile code. It still commits nothing to
+as well as code. The debugger (builder 11, kept) works in the task's debug tree, at the
+commit of the failed build, where it may change and compile code. It still commits nothing to
 the branch. A test writer is a role beside it, which the owner put as "probably".
 
 **The operator's work (owner channel 11; 12 in part).** `design/`: the operator "lands
@@ -320,24 +320,32 @@ command, and everything that the operator changes names it.
 **A spent allowance (usage 4, in part).** `design/`: "the controller moves that seat's
 work to a fallback".
 v3: the coordinator binds the task's worker again on another account, by the mix and the
-account order in the rules document. The session is lost, and what was pushed is kept
-(the owner, 2026-12-19, hgl-ai#2445).
+account order in the rules document, and the bridges hand its state over. What was
+pushed is kept. The session is carried where the model stays the same and the runtime
+can carry it (the owner, 2026-12-19, hgl-ai#2445).
 Why: it is a rule, so it needs no model turn. The owner approved cutting hgl-ai#1028,
 which built the controller's turn, on 2026-12-18. The rest of usage 4 holds: the owner
 sets the order, and no move breaks a review's independence.
 
-**Seats that stand (seats 1 and 2; roles 7; coordinator 1, 11 and 15; each in part).**
+**Seats that stand (seats 1 and 2; roles 3 and 7; coordinator 1, 11 and 15; each in part).**
 `design/`: "A seat is family, model and thinking level, set by configuration", and it
 carries its own record (seats 1 and 2). Ready work "goes to a free seat with the
 capability it needs", and a reviewer is "a seat with the reviewer capability", with "the
 lightest load" (coordinator 1 and 11). The watcher reports "an idle seat beside ready
-work" (coordinator 15). "A review always starts fresh" (roles 7).
+work" (coordinator 15). "A review always starts fresh" (roles 7), and a reviewer "gets a
+fresh worktree at the exact commit to review" (roles 3).
 v3, by the owner's decision of 2026-12-19 (hgl-ai#2445): a worker is bound to one task
 and cleared with it. The coordinator chooses its account and its model for that task,
 from the mix in the rules document and from what each account has left, inside one count
 of workers for the fleet and a limit for each account. One reviewer worker takes every
 round of a pull request and keeps its context, and a final round is a worker of its own.
-The control seats still stand, under their names.
+The control seats still stand, under their names. A task has one tree on a host, which
+its workers take in turn: the role commits and pushes at the end of every turn (roles 4,
+kept), so a reviewer reads that tree clean at the exact commit and has no worktree of
+its own. A debug and a test that changes code have a tree apart. A task's state is of
+two levels, the task's and the model's. When a worker is bound again, the task's moves
+whole, and the session is carried wherever the model stays the same and the runtime can
+carry it. What a seat knows before its task is text in layers: core, project and role.
 Why, as the decision is recorded: workers are no longer named, standing seats "tied to
 an account 'just in case'".
 What holds in each: changing the model for a kind of work is still one line, and nothing
@@ -347,9 +355,13 @@ is room, and the scarce models are kept for what only they can do (coordinator 1
 1). A reviewer is still chosen by rule, of another family, and is the same one as last
 time (coordinator 11). The watcher still reports ready work that nothing takes up
 (coordinator 15). A reviewer still has nothing of the author's session (review 6), and a
-first review is still full and a later one a delta (coordinator 12).
-Given up: a seat that is watched under one name from task to task, and a fresh reader
-for each round of a review. The first round is fresh, and so is a final round.
+first review is still full and a later one a delta (coordinator 12). A reviewer still
+reads the exact commit, and its challenge code is still on a probe branch (roles 3).
+Later notes on a task still continue the same session (roles 7), now across accounts
+too. A seat can still be moved and lose nothing (bridge 4): the handover is how.
+Given up: a seat that is watched under one name from task to task, a fresh reader for
+each round of a review, and a reviewer's own worktree. The first round is fresh, and so
+is a final round.
 
 **When a rule takes effect (owner channel 6, in part).** `design/`: "Until it is recorded
 it is not a rule."
@@ -436,7 +448,7 @@ v3 keeps the words of `design/README.md`. These change or are new.
 | Probe | A role's own test code on top of a commit, run by a builder. | A custom test: the builder compiles it and the tester runs it. The probe branch keeps its name. |
 | Override | Under Never, in the normal flow. | A way out: the operator's typed step for one named item, on the record. The landing override is the first. |
 | Responder | A part that does one job when an event arrives. | Any unit that reads an event. |
-| Contract, document, kit, face, rehearsal, release set, task's tree, copy, test writer, way out, binding, a task's place | Not used. | [Page 3](3-contracts.md) and [page 5](5-build-and-change.md). |
+| Contract, document, kit, face, rehearsal, release set, task's tree, test writer, way out, binding, a task's place, round end, level of state, handover, handoff record, context layer, topic | Not used. | [Page 3](3-contracts.md) and [page 5](5-build-and-change.md). |
 
 ## Method and limits
 
@@ -454,8 +466,9 @@ v3 keeps the words of `design/README.md`. These change or are new.
   feature: owner channel 11 and 12 were already drawn again, and what a way out sets aside
   for one item is counted as kept.
 - The owner's decision of 2026-12-19 on workers (hgl-ai#2445) was written in after that.
-  It moved six features from kept to drawn again in part: seats 1 and 2, roles 7, and
-  coordinator 1, 11 and 15. A feature that only names a seat, such as bridge 1 to 4 or
+  It moved seven features from kept to drawn again in part: seats 1 and 2, roles 3 and 7,
+  and coordinator 1, 11 and 15. The handover and the context layers are added and move
+  no feature: `design/` has neither. A feature that only names a seat, such as bridge 1 to 4 or
   review 9, is counted as kept: a worker is a seat.
 - The code column rests on page 1 and on the review of 2026-12-18 (hgl-ai#2356). I checked
   again that the adaptor has no service, that the projector's name is reserved with nothing

@@ -1,8 +1,9 @@
 # 2. The target architecture
 
 Status: agreed by the owner, 2026-12-18. Workers that are bound to a task, in place of
-standing seats: decided by the owner, 2026-12-19 (hgl-ai#2445), and drawn
-[below](#seats-and-workers). What that decision left open is read on the
+standing seats: decided by the owner, 2026-12-19 (hgl-ai#2445, decisions 1 to 14), and
+drawn [below](#seats-and-workers), with the two levels of a task's state, the handover
+and the layers of context. What the decisions left open is read on the
 [README](README.md#workers-in-place-of-standing-seats).
 
 v3 starts from [`design/`](../README.md). The picture below is the system diagram of
@@ -108,7 +109,7 @@ flowchart TB
     Bridge -- "runs, and sends on its checked messages" --> Roles
     Roles -- "runs" --> Seats
     Seats -- "runs" --> CLIs
-    Bridge -- "runs, for a login's usage and to forget a session" --> Seats
+    Bridge -- "runs, for a login's usage and for a handover" --> Seats
     Roles -- "runs" --> Tree
     Bridge -- "runs, for an override" --> Tree
     Roles -- "runs" --> Cap
@@ -155,7 +156,7 @@ That is the whole build-time graph. Its depth is two, for every unit.
 | --- | --- | --- | --- |
 | **contracts** | States every boundary as a schema with examples. | The contracts. | Nowhere: data. |
 | **kit** | Connects a unit to the hub, its settings and its health check. | Nothing. | Inside each unit. |
-| **checks** | Checks the repository's own rules: one change, one unit; a contract only grows. | Nothing. | The builder. |
+| **checks** | Checks the repository's own rules: one change, one unit; a contract only grows; a context layer keeps to its cap. | Nothing. | The builder. |
 | **rules** | Holds what the owner adjusts, and changes it in one step. | The rules document. | Hub host. |
 | **state** | Builds the shared picture from events. | The picture: tasks, pull requests, seats, hosts. | Hub host. |
 | **coordinator** | Decides the next step of each task, by rule, with no model. | Assignments, review requests, send-backs, land requests. Which account and model works each task. | Hub host. |
@@ -168,10 +169,10 @@ That is the whole build-time graph. Its depth is two, for every unit.
 | **notifier** | Tells the owner what happened: what is urgent at once, the rest in a digest and a report. | What was sent, and whether it arrived. | Hub host. |
 | **console** | Shows the fleet to the owner and takes the owner's input, on the web. | Nothing: it reads documents and sends requests. | Hub host. |
 | **slack** | The same, in Slack. | Nothing. | Hub host. |
-| **bridge** | Delivers each note to its seat by starting a turn. Sets up a worker when it is bound and clears it with its task. Starts, stops and hands over seats. | A host's seat states. What each seat has in hand, and a worker's bindings. Turn starts and ends. | Every work host. |
-| **roles** | Runs one turn: prepares the task, runs the seat, checks and files the result. | Ready, receipt, blocked, done, question, an ask for a debug or for tests. | Every work host. |
-| **seat adaptors** | Run one vendor's model once, behind one interface. One unit for each vendor. | A run's result and usage. | Every work host. |
-| **tree** | Keeps the one place of each task on a host: its tree, where it is worked and where it is built, and all that the task leaves there. | A host's task places: the trees, with their build output, and what a task's builds, test runs and workers leave. | Every work, build and test host. |
+| **bridge** | Delivers each note to its seat by starting a turn. Sets up a worker when it is bound, hands its state over when it is bound again, and clears it with its task. Starts, stops and hands over seats. | A host's seat states. What each seat has in hand, a worker's bindings and its handoff record. A handover's bundle. Turn starts and ends. | Every work host. |
+| **roles** | Runs one turn: prepares the task and its context, runs the seat, checks and files the result, and ends the round: it commits and pushes. | Ready, receipt, blocked, done, question, an ask for a debug or for tests. | Every work host. |
+| **seat adaptors** | Run one vendor's model once, behind one interface, and carry a session from one binding to the next. One unit for each vendor. | A run's result and usage. | Every work host. |
+| **tree** | Keeps the one place of each task on a host: its one tree, where it is worked, reviewed and built, the trees for what must not disturb that one, and all that the task leaves there. | A host's task places: the trees, with their build output, and what a task's builds, test runs and workers leave. | Every work, build and test host. |
 | **cap** | Runs a command under memory and time limits and a sandbox. | Nothing. | Every work, build and test host. |
 | **builder** | Builds one tree and says whether it built. | Build results, build records, logs, artifacts. | Every work host and every build host. |
 | **tester** | Tests what was built, on its artifacts, and states the result. | Verdicts, test records, logs. | Every host that tests: a work host, a build host, or one kept for tests. |
@@ -203,16 +204,17 @@ two kinds of seat.
 | It is there | Always. | From the step that first needs it until its task is over. |
 | Its name | Its own, which it keeps: the controller, triage, the architect, the designer. | Its role and its task: `impl-hgl-ai#2734`, `review-hgl-ai#2734`, `review-final-hgl-ai#2734`. |
 | Its account, model and host | A row of the rules document. | Chosen by the coordinator for that task, from the rules and from what each account has left. |
-| Its session and its tree | Its own. | The task's. They stay in place while the task is open, and they are cleared with it. |
+| Its state | A session for each topic that it works on, and for a topic that changes files that task's tree ([below](#context-in-layers)). | Of two levels: the task's, which the tree is, and the model's, which the session is ([below](#the-two-levels-of-state)). Both stay in place while the task is open, and both are cleared with it. |
 
 The designer is a second seat of the architect's role. The operator keeps its name as
 well. It is not a seat: it is the owner's local session, which types `hgl-ai` and is
 served by no bridge.
 
 1. **A worker is named by its task.** `impl-`, `review-` and `review-final-` are the
-   owner's names. A debugger is `debug-<repo>#N` and a test writer `tests-<repo>#N`. A
-   task has one worker of a name at a time. So a note for a task's implementor is
-   addressed to `impl-<repo>#N` by a writer that knows neither the account nor the host.
+   owner's names, and so are `debug-<repo>#N` for a debugger and `test-<repo>#N` for a
+   test writer. A task has one worker of a name at a time. So a note for a task's
+   implementor is addressed to `impl-<repo>#N` by a writer that knows neither the account
+   nor the host.
 2. **The fleet has a count.** The rules document holds one count of workers for the
    fleet, N, and a limit for an account, or for one model on an account: one Claude on
    the Agy account at a time, for example. A worker counts from the step that binds it
@@ -225,29 +227,173 @@ served by no bridge.
    of that account. No account waits for work under a seat of its own.
 4. **A worker is bound.** Its choice is a binding, with a number. Every turn of the
    worker continues the binding's session, in the task's tree. Nothing is set up again
-   from turn to turn.
+   from turn to turn. A debugger and a test writer are bound at the task's first ask for
+   one and stay bound until the task is over, so a second debug of a task has the
+   context of the first.
 5. **One reviewer for a pull request.** `review-<repo>#N` is bound at the first review of
    a change and takes every later round, so it keeps its context from round to round. A
    final round, where the rules ask for one, is a worker of its own,
    `review-final-<repo>#N`, with none of that context.
 6. **An account that runs out is no stop.** The coordinator binds the worker again: the
-   same name, another account, the next number. The session is lost. What was committed
-   and pushed is not: the new binding starts from the pushed branch and the task's notes
-   ([workflow 12](4-workflows.md#12-a-worker-is-bound-again)).
+   same name, another account, the next number. The bridge hands the worker's state over
+   ([below](#the-handover), [workflow 12](4-workflows.md#12-a-worker-is-bound-again)).
+   What is the task's moves whole: nothing that was committed and pushed is lost. The
+   session goes with the model. To another account of the same model it is carried,
+   where the runtime is proven to carry it. Where the model changes, or the runtime
+   cannot, the new binding starts from the task's state.
 7. **Everything of a task on a host is the task's.** Its tree, its build output, the
    output and logs of its builds and test runs, and what its workers leave are in one
    place, named by the task (`hgl-ai#2734`). The task's implementor, its reviewers and
    its gate's builds share it. It is cleared when the task is, and nothing of the task
-   stays on a host under another name. A worker's session is the vendor's, under the
-   login of its account, and is forgotten when the worker is cleared.
-8. **The picture names them.** `hgl-ai status` shows which account and model works
-   which task.
+   stays on a host under another name.
+8. **One tree, taken in turn.** A task has one tree on a host, and no worker has a
+   checkout of its own. The implementor and the reviewer take turns in it. What makes
+   that safe is a step and not a habit: every turn ends with the role's round end, which
+   commits what the turn left and pushes it. The model does not choose that step and
+   cannot leave it out. So between turns the tree is clean at a pushed head, and a
+   review starts only from the head that its note names. A reviewer's run may write
+   nothing in the tree.
+9. **What would disturb the tree has a tree of its own.** Testing that changes code and
+   debugging never run in the task's tree. Each has a tree with its own build output,
+   named by the task with a suffix: `hgl-ai#2734-test` and `hgl-ai#2734-debug`. They are
+   the task's and are cleared with it. A test writer and a debugger work there.
+10. **The picture names them.** `hgl-ai status` shows which account and model works
+    which task.
 
-A reviewer reviews the exact pushed head, never the implementor's edits that are not
-committed. It reads a copy at that head, made in the task's place from the same git
-objects, so it holds the implementor back in nothing. Where the two workers are on
-different hosts, each host holds a place of the task under the same name
+Where a task's workers are on different hosts, each host holds a place of the task under
+the same name. That is the rule of one tree for a task on a host, which stands
 ([tree](3-contracts.md#tree)).
+
+### The two levels of state
+
+Everything that a task has is of one of two levels (the owner, decision 10). The level
+says what happens to it when a worker is bound again and when the task is over.
+
+| | The task's | The model's |
+| --- | --- | --- |
+| What it is | What any model can go on from. | What only one model can use. |
+| Bound to | The task. It moves with the task to every binding. | The worker and its model. It moves to another account of that model, and it is not kept when the model changes. |
+| Named | By the task, `hgl-ai#2734`. A part that is one worker's is named by the worker, `impl-hgl-ai#2734`. | By the model and the worker, `<model>-[impl-hgl-ai#2734]`. No account is in the name. |
+| On a host | The task's place: its trees, their build output, the test output, the logs. | The vendor's session or thread, with its context and what the vendor's CLI caches for it, under the login of the binding's account. |
+| On the forge | The issue, the branch, the pull request, the reviews and their findings. | Nothing. |
+| On the hub | The task's notes, events and records. Each worker's document and its handoff record. | Nothing but a session in a handover's bundle, until the handover is over. |
+| It ends | With the task: the place is removed and the handoff record with it. The record on the forge and on the hub stays. | When the model changes, and with the task. |
+
+Every contract that holds state of a task or of a worker says in its schema which level
+it is of, and **checks** refuses one that does not. So a new binding and the clearing at
+a task's end each go down a list. Nothing is carried or removed by judgement.
+
+The provider's prompt cache is of neither level. It is the provider's, and it is lost at
+every change of account. The cost is one first turn at the full price.
+
+A worker's **handoff record** is the task's. It is a short text in a fixed shape: what is
+done, what is next, what is open and what was found. The role keeps it current at every
+round end, and does not write it when a worker is bound again: an account can run out
+before its agent can write anything. The model gives the text with the turn's result. The
+role adds what a tool can state: the head, the commits of the turn and what the turn asked
+for. A turn that failed gives no text. The role then adds its own part, and the record
+says in which turn the model last wrote.
+
+### The handover
+
+When a worker is bound again, its state moves by one protocol (the owner, decision 11).
+The bridge drives it and the seat adaptors carry it. A worker never moves its own state.
+
+| Step | Whose | What it does |
+| --- | --- | --- |
+| `quiesce` | The bridge of the binding that ends. | Only at a round end: no turn of the worker runs, and its trees are committed and pushed. From this step on the bridge starts no turn under that binding. |
+| `export` | That bridge, which runs its seat adaptor. | Writes the handover's bundle. It holds the task's state by reference: the task, the worker, the pushed head, the revision of the handoff record and the versions of the context layers. And it holds the session, in the vendor's own form, tagged with the runtime, the runtime's version, the model and the account. The bridge puts the bundle on the hub, so it reaches another host. |
+| `accepts` | The seat adaptor of the new binding. | Says what of the bundle it can take: `full`, `replay` or `task-only`. |
+| `import` | The same. | Builds the new binding's session at that level. |
+| `verify` | The role, in a probe turn that the bridge of the new binding starts. | Asks the new session for the note of the worker's last turn, which only the session knows, and checks the answer against the worker's document. Where it fails, the level drops by one, and `import` and `verify` run again. |
+| `release` | The bridge of the binding that ended. | Only after `verify` has passed: the model's state of that binding is deleted, and the bundle with it. |
+
+| Level | When | What the new binding starts from |
+| --- | --- | --- |
+| `full` | The same runtime and model, another account. | The session as it is. Its files are copied under the new login and continued there. |
+| `replay` | The same runtime, another model. | A new session of the new model, with the history sent again as text. What only the first model can read, such as signed reasoning, is left out. |
+| `task-only` | Another runtime. Also where the bundle has no session, because the first host does not answer or its export failed. | A new session from the task's state alone: the context layers, the issue, the pushed branch, the handoff record and the notes of the worker's turns. |
+
+A runtime is a vendor's CLI, and so one seat adaptor. An adaptor accepts `full` or
+`replay` only for a pair that its own tests prove, by a probe of that runtime. Until then
+it answers `task-only`. Not proven on 2026-12-19: signed or encrypted reasoning items that
+are replayed under another account, and whether Agy can continue a session under another
+login at all.
+
+`task-only` needs nothing of the binding that ended. All that it reads is on the forge
+and on the hub, and the handoff record is current from the last round end. So an account
+that is spent and a host that is away hold no handover back. There is no session to
+prove at that level, and the new binding's first turn is the proof.
+
+Each binding's record says at which level its session was carried, or that it was not
+kept, and why. A control seat whose account or model is changed in the rules document is
+handed over by the same steps, one topic at a time.
+
+### Context in layers
+
+What a seat knows before it reads its task is text in layers (the owner, decisions 12 to
+14). The three widest are the base. They serve every role, a worker's as well, so a new
+task has less to find out again.
+
+| Layer | Holds | Bound to | Lives |
+| --- | --- | --- | --- |
+| **Core** | What holds for all work: the owner's preferences, the working rules, the principles of the foundation. | The fleet. | The wrapper repository. Its working rules and its foundation page are the start. |
+| **Project** | One project's conventions, architecture, rulings and pitfalls. | A repository. | That repository, so that a member project can be used alone. Its `AGENTS.md` and its docs are the start. |
+| **Role** | A role's standing knowledge: rulings, the owner's preferences for it, past decisions with their reasons. | The role. | One file for each role, in the place that a row of the rules document names. |
+| **Topic** | One issue: its thread, the handoff record, the findings. | The issue and the seat: `designer-hgl-ai#2445`, `impl-hgl-ai#2734`. | The forge and the hub. It is of the task's level, and it ends when the issue closes. |
+| **Session** | The live session for that topic. | The model: `<model>-[designer-hgl-ai#2445]`. | With the vendor's CLI, under a login. It is of the model's level. |
+
+1. **Loaded in order.** A session starts with the core, then the project, then the role,
+   then its topic. **roles** loads the three base layers whole, each at a named version
+   and with the same bytes in every session, before anything of the topic. So the
+   provider's prompt cache serves them again in every session. A layer changes only by a
+   new version.
+2. **A narrower layer adds to a wider one and may not contradict it.** A conflict is not
+   settled in silence. The role that meets one opens an issue against the narrower layer,
+   and until it is mended the record decides.
+3. **A topic has its own context.** A new topic starts from the base. A return to a
+   topic continues that topic's session. So topics that are worked side by side neither
+   mix nor lose state. For a worker the topic is its task. A control seat is given the
+   list of its open topics after the base, from its own document. The list is not
+   written in a layer, so a layer changes only by a reviewed change.
+4. **The base grows only by distillation.** When a topic closes, its seat proposes a
+   short change to its role's layer, or none. The change is reviewed as any change is:
+   the architect signs off the designer's, and the operator checks the architect's.
+   Nothing is appended by a tool
+   ([workflow 13](4-workflows.md#13-a-topic-closes-and-a-layer-grows)).
+5. **A layer is a memory aid, not the record.** Decisions stay in issues and rulings.
+   Where a layer and the record disagree, or two topics do, the record decides.
+6. **A layer stays small by its form** (decision 14). It is an index: one line for each
+   topic, with a pointer, and the full text is read only when a task needs it, as a skill
+   is. The house style is terse: one fact on a line, tables and `key: value` before
+   prose, rule ids such as LIB-16 and FND-12, and a glossary that defines each term once.
+   There is no special token format: a hosted model reads text only, invented shorthand
+   takes more tokens and is understood worse, and a lossy compressor drops the exact
+   wording that a rule needs.
+7. **A layer is measured.** Each has its own cap in tokens and its own owner, stated at
+   the head of its file: about 20,000 to 30,000 tokens for a role's layer. **checks**
+   refuses a change that takes a layer past its cap. A shorter version of a layer is
+   adopted only after a back-test, `hgl-ai backtest`, has replayed recorded questions
+   against the short and the full text.
+8. **A layer is kept fresh.** A line names the record that it rests on, by rule id or by
+   issue. A ruling that changes is followed by a change to the lines that name it. A
+   session that started under an older version is given the change with its next turn.
+
+**In the pool.** A base layer is bound to no task, no worker, no account and no model.
+It needs no place on a host and counts against nothing: the role reads it from its
+repository, at the version that `main` has. A control seat's work on one issue is a
+topic, and a topic has the shape of a worker: a name of the role and the issue, state of
+the two levels, and a handover when its account or its model changes. It differs in two
+things. The seat keeps its own name, which its notes are addressed to. And a topic counts
+against no count.
+
+**In a handover.** The base and the topic are text, so they are the same for every
+account, model and runtime. The bundle names them and never copies them: the base by the
+version of each layer, the topic by the task, the pushed head and the revision of the
+handoff record. So every level keeps them, `task-only` as well, and only the session is
+carried as content. A new session, at `replay` or at `task-only`, starts with the layers
+in their order. A runtime that can fork a session which already holds the base may do so
+for each topic. That saves tokens and changes nothing else.
 
 This is v3 only. v2 keeps its seats until the switch
 ([page 8](8-rehearsal-and-switch.md)).
@@ -255,8 +401,8 @@ This is v3 only. v2 keeps its seats until the switch
 Building, testing and debugging are skills as well: text that **roles** gives a seat, so
 that its model knows how to ask for a build, how to write and run a custom test, and how
 to debug. No role compiles or tests in its own turn. A build goes through the **builder**
-and a test through the **tester**. A debugger and a test writer are workers over a copy
-of a built tree. v3 only names the three skills, which the owner accepted on
+and a test through the **tester**. A debugger and a test writer are workers in the
+task's debug tree and its test tree. v3 only names the three skills, which the owner accepted on
 2026-12-18: their text is written as part of the implementation design.
 
 A way out is a contract, not a unit. Every unit that can hold work back offers the same
@@ -284,6 +430,7 @@ the shapes that the way out has for every unit.
 | lander needs the builder's result, the tester's verdict and, where the risk tier asks for one, a reviewer's receipt. | `main` moves only on proof, or on the operator's override, which is the lander's way out. |
 | tester needs the builder's artifacts. | A test runs what was built. It does not need the source. |
 | bridge runs roles, roles runs a seat adaptor, the adaptor runs a vendor CLI. | A turn is three jobs: deliver, do the role's work, run the model. Each is a command contract, so each can change alone. The account and the model come with each run, so an adaptor keeps nothing of a seat. |
+| roles reads the context layers from git: the wrapper, the task's repository and the place of the role's layer. | A session starts from text that is the same for every account, model and runtime. |
 | deploy needs the builder's artifact and the tester's verdicts on it and on the rehearsal. | Only a version that built, passed its release tests and was rehearsed is installed. Deploy's way out is the stated exception. |
 
 A unit that is down holds back only what reads its contracts. The hub keeps its messages
@@ -298,7 +445,7 @@ until it is back.
   stated on page 7. Among them: an agent holds no forge credential, only a builder states
   a build result and only the tester a test result, `main` moves only through the lander
   or by the owner's own hand, and nothing that decides a matter lives only on the hub.
-- 106 of the 133 numbered features and requirements of `design/`. The twenty-seven that
+- 105 of the 133 numbered features and requirements of `design/`. The twenty-eight that
   v3 draws again are listed, each with its reason, on [page 7](7-from-design.md).
 - The established tools: NATS JetStream, Forgejo, git, systemd and launchd, the vendors'
   agent CLIs.
@@ -323,7 +470,9 @@ This table is against the code, not against `design/`. The code has not converge
 | An agent may compile and test in its own turn, under a cap (`skill/SKILL.md`). The builder builds and tests in one job. | No agent compiles or tests. **builder** builds, in the task's own tree. **tester** tests what was built, with its own resources. |
 | A feature is one change across 3.1 crates on average. | A feature is one change for each unit, in order. |
 | Named seats stand on a host, each tied to one account and model, whether there is work or not. A reviewer starts fresh each round. | Control seats stand. A worker is bound to its task, on the account and model that the rules choose for it, and is cleared with the task. One reviewer keeps its context for a pull request. |
-| A task's tree, its build directories and its logs are named by the seat or the builder that made them. | Everything of a task on a host is in one place, named by the task and cleared with it. |
+| A task's tree, its build directories and its logs are named by the seat or the builder that made them. A reviewer has a checkout of its own. | Everything of a task on a host is in one place, named by the task and cleared with it. One tree, which the task's workers take in turn, and a tree apart for a debug and for tests that change code. |
+| A task's session is kept for each login. A move to another login starts without it, from what the agent left in the tree. | State is of two levels, the task's and the model's. A handover carries the task's whole, and the session wherever the model stays the same and the runtime can carry it. |
+| What a seat knows from task to task is what its vendor's CLI keeps under one login. | Context in layers of text: core, project, role and topic. They are versioned, capped and the same for every account, model and runtime. |
 | Every change is gated on Linux and macOS. | A unit is gated on the platforms it runs on, where the owner has set that. |
 
 Where today's code falls, for orientation only. Migration is planned apart from these

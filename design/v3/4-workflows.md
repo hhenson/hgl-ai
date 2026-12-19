@@ -1,8 +1,8 @@
 # 4. The key workflows
 
 Status: agreed by the owner, 2026-12-18. Workers that are bound to a task, in place of
-standing seats: decided by the owner, 2026-12-19 (hgl-ai#2445). Workflows 1, 2, 3, 5, 9,
-10 and 11 are changed to it, and workflow 12 is new.
+standing seats: decided by the owner, 2026-12-19 (hgl-ai#2445, decisions 1 to 14).
+Workflows 1, 2, 3, 4, 5, 9, 10 and 11 are changed to it, and workflows 12 and 13 are new.
 
 Each workflow shows the units it crosses and the contract at each crossing. Names are those
 of [the contracts](3-contracts.md): `evt.` is an event, `req.` a request, `note.` a note to
@@ -84,10 +84,10 @@ sequenceDiagram
     Ro->>T: runs tree make (the task's tree, kept from the turn before)
     Ro->>Se: runs the seat adaptor (run request, under cap)
     Se-->>Ro: started, usage, result
-    Ro->>F: git push
-    Ro-->>B: turn result (the pushed head, a build to ask for and its purpose)
+    Ro->>F: the round end: commits what the turn left, git push
+    Ro-->>B: turn result (the pushed head, the handoff record, a build to ask for and its purpose)
     B->>Bu: req.builder.run (ready, the task's tree at the pushed head)
-    B->>B: publishes evt.bridge.turn (ended), the seat waits
+    B->>B: writes the handoff record, publishes evt.bridge.turn (ended), the seat waits
     Bu->>T: runs tree make (the same tree), and builds in it
     Bu->>Te: evt.builder.built (ready, head, built, the artifacts, the release tests to follow)
     Te->>Te: runs the unit's release tests on the artifacts
@@ -128,9 +128,8 @@ sequenceDiagram
   done. On a pass of its release tests the role publishes Ready with no model run. On a
   failure the model gets the summary, the builder's or the tester's.
 - An agent that wants a build before it is done types `hgl-ai build run` and ends its turn
-  the same way. That build is `iterate`, of the tree as it stands. The builder has the
-  tree recorded as a commit first, under the build's id, so a debug or a test can later
-  be given exactly what was built. `hgl-ai test run` asks
+  the same way. That build is `iterate`, of the head that the round end pushed, so a
+  debug or a test can later be given exactly what was built. `hgl-ai test run` asks
   for tests: named tests of the unit's recipe, or tests of its own (workflow 9). The
   summary goes to the model, to that seat only, and a pass never publishes Ready. Neither
   counts for the change.
@@ -143,12 +142,21 @@ sequenceDiagram
   which can ask the same.
 - The model sets nothing a tool can set. The role sets the task and the head, and the
   bridge stamps the seat and the role.
+- **Every turn ends with the round end** (the owner, 2026-12-19). The role commits what
+  the turn left and pushes it, and forms the worker's handoff record, which the bridge
+  writes. Neither is the model's choice, and a turn that failed ends so too, one that a
+  spent allowance ended among them. So between turns the tree is clean at a pushed head,
+  and the handoff record is current before anything can go wrong. `design/` has the
+  commit and the push at the end of every turn (roles 4). v3 makes it a step that no
+  turn can leave out, since a tree that is shared rests on it.
 - A worker's turn continues its session, in the task's tree. The turn request carries the
-  binding: the account, the model and the session. The first turn of a binding starts a
-  new session.
+  binding: the account, the model and the session. A new session starts with the context
+  layers in their order: the core, the project's, the role's, and then the task
+  ([page 2](2-architecture.md#context-in-layers)).
 - A spent allowance is a result of the seat adaptor, not a crash. The bridge marks the seat
   limited and publishes `evt.bridge.turn` (failed, allowance). The coordinator binds the
-  worker again on another account, by rule (workflow 12).
+  worker again on another account, by rule, and the bridges hand its state over
+  (workflow 12).
 
 ## 3. Review
 
@@ -168,7 +176,7 @@ sequenceDiagram
         C->>B: req.bridge.bind (review-TASK, an account and a model of another family)
     end
     C->>B: note.review-TASK review (pull request, head, full or delta)
-    B->>Rv: runs roles turn (the reviewer's session, a copy of the task's tree at that head)
+    B->>Rv: runs roles turn (the reviewer's session, the task's tree, clean at that head)
     Rv->>C: evt.roles.receipt (head, clean or findings)
     Rv->>A: evt.roles.receipt
     A->>A: posts the review at that head
@@ -200,15 +208,18 @@ sequenceDiagram
   none of the reviewer's context. Which changes get a final round, and which model takes
   it, are rows of the rules document: today that is the Astra final. The lander is asked
   when the last stage is clean.
-- A reviewer reads a copy of the task's tree at the exact pushed head, in the task's
-  place on its host. It never reads the implementor's tree, so it sees no edit that is
-  not committed and holds the implementor back in nothing.
+- A reviewer takes its turn in the task's one tree and has no checkout of its own (the
+  owner, 2026-12-19). The implementor's round end left the tree clean at the pushed
+  head, and a review starts only from the head that its note names. So the reviewer
+  sees no edit that is not committed. Its run writes nothing in the tree. While its turn
+  runs, the bridge starts no turn of the implementor there. On a host where the task is
+  not worked, **tree** puts the task's tree at that head.
 - The mechanical pre-check has already run when the reviewer is asked. It is the first
   steps of the build recipe, so its findings came back to the author with the build's
   summary, at no reviewer cost. A finding that recurs is added there.
 - A reviewer does not build or test. Code that it writes to challenge the change is a
   custom test (workflow 9), on a probe branch of its own, as review 5 and builder 12 have
-  it.
+  it. It writes that code in the task's test tree, never in the task's tree.
 - Where a row of the rules document asks for it, a light check comes first, against a
   short list. That is one more review note, to a worker of its own on a cheaper model,
   `review-light-<repo>#N`.
@@ -265,9 +276,8 @@ sequenceDiagram
 - A gate's build makes no checkout where it can avoid one. On a host where the task is
   not worked, the builder builds in the task's tree there and keeps it from gate to gate.
   On the author's host the work of the `ready` build answers the gate where the merge
-  changed nothing that the unit's build reads. Only where it did does the builder take a
-  copy of the tree for the task's gates, and the copy starts from the tree's build
-  output.
+  changed nothing that the unit's build reads. Only where it did does the builder build
+  in the task's gate tree, `<repo>#N-gate`, which starts from the tree's build output.
 - The platforms of a gate come from the root-owned landing settings and from the release
   list, not from the change. A platform is left out only where the settings leave it out
   and the unit's recipe records that, with who decided, when and why (requirement 7). The
@@ -368,8 +378,9 @@ sequenceDiagram
 - When a change lands, the coordinator clears `blocked` on the changes that waited on it.
   That is how a feature moves down its dependency order with nobody watching.
 - A landing clears the task's workers. Each gets its `landed` note, and the turn that the
-  note starts runs no model: the task's place on that host is removed, the session is
-  forgotten and the worker is gone. On a host that has no worker of the task, the
+  note starts runs no model: what the worker's handoff record holds for a context layer
+  is sent on (workflow 13), the task's place on that host is removed, the session is
+  forgotten, the handoff record goes and the worker is gone. On a host that has no worker of the task, the
   builder or the tester has the place removed. From the landing on the task's workers
   count no more against the fleet's count. A task that closes is cleared the same way.
 
@@ -596,12 +607,17 @@ sequenceDiagram
 - A custom build that cannot be compiled ends in the builder's `build` note, as any
   failed build does.
 - **Tests by another seat.** A role can also ask for tests to be written and run:
-  `evt.roles.asked` (tests, the build, what to test, how many). The coordinator binds a
-  worker for it, `tests-<repo>#N`, with a model that the mix gives for that work, and
-  sends it a `write-tests` note. That test writer works
-  as a debugger does (workflow 10): in a copy of the built tree, where it may change and
-  compile code. It reports its tests and what they showed to the seat that asked. The
-  owner put this as "probably", so it is drawn as the debug is and no further.
+  `evt.roles.asked` (tests, the build, what to test, how many). At the task's first such
+  ask the coordinator binds a worker for it, `test-<repo>#N`, with a model that the mix
+  gives for that work, and sends it a `write-tests` note. That test writer works as a
+  debugger does (workflow 10), in the task's test tree, `<repo>#N-test`, where it may
+  change and compile code. It reports its tests and what they showed to the seat that
+  asked. It stays bound until the task is over, so a later ask for tests has the context
+  of the first. On 2026-12-18 the owner put this role as "probably". Decision 9 of
+  2026-12-19 names its worker and its tree.
+- **Testing that changes code never runs in the task's tree** (the owner, 2026-12-19).
+  The test tree has build output of its own, is the task's and is cleared with it. A
+  reviewer's own test code is written there too.
 
 ## 10. A debug
 
@@ -615,19 +631,20 @@ sequenceDiagram
     participant Bu as builder (that host)
     participant Te as tester
     Ro->>C: evt.roles.asked (debug, the failed build or test run)
-    C->>B: req.bridge.bind (debug-TASK, on the host of the failed build)
+    opt the task's first debug
+        C->>B: req.bridge.bind (debug-TASK, on the host of the failed build)
+    end
     C->>B: note.debug-TASK debug (the build or the test run, its summary, who asked)
     B->>D: runs roles turn
-    D->>T: runs tree copy (a debug tree at the commit that the failed build names, from the task's tree and its build output)
+    D->>T: runs tree copy (the task's debug tree, at the commit that the failed build names, from the task's tree and its build output)
     D->>D: runs the seat with the debugging skill, the full log of that build or run and the platform's debugger
     loop while the cause is not found
-        D->>Bu: req.builder.run (iterate, the debug tree as it stands, the tests to follow)
+        D->>Bu: req.builder.run (iterate, the debug tree at the head that its round end pushed, the tests to follow)
         Bu->>Te: evt.builder.built (built, the artifacts)
         Te->>B: note.SEAT test (the summary), which starts the debugger's next turn
     end
     D->>Ro: note.ASKER report (the cause, the change it proposes)
     D->>C: evt.roles.done
-    D->>T: runs tree remove (the debug tree)
 ```
 
 - Crosses: roles, coordinator, bridge, tree, builder, tester, cap.
@@ -636,16 +653,20 @@ sequenceDiagram
   that the implementor cannot reach can still be debugged (builder 11). A build host
   that is to be debugged on has a login of an account that the mix gives for debugging,
   and so a bridge. Where it has none, the ask goes to the controller seat.
-- The debug tree is a copy of the tree that the failed build ran in, put at the commit
-  that the build names, with that tree's build output. For a build of a role's tree that
-  is the commit recorded of the tree as it stood. So an edit that was not committed is in
-  the copy, and it does not matter that a later turn has changed the tree. A debug of a
+- The worker is bound at the task's first debug and stays bound until the task is over,
+  with its session and its tree (the owner, 2026-12-19, decision 9). So a second debug
+  of a task has the context of the first. Between asks it counts against no count.
+- Debugging never runs in the task's tree (decision 8). The debug tree is the task's
+  own, `<repo>#N-debug`, with build output of its own. It is put at the commit that the
+  failed build names and starts from the build output of the task's tree. Every build
+  is of a pushed commit, so the debugger has exactly what was built, and it does not
+  matter that a later turn has moved the task's tree on. A debug of a
   failed test run works over the tree of the build that was tested. The ask, the note and
   the debugger's turn name that run, so where two runs on one build failed, the debugger
   has the tests and the log of the one that was meant. The debugger may change code
   there and compile it. It compiles through that host's builder and tests through the
-  tester, as every role does, and a build of the copy compiles only what the debugger
-  changed.
+  tester, as every role does, and a build of the debug tree compiles only what the
+  debugger changed. Its round end pushes to a probe branch of the task.
 - Only a debugger runs a built program in its turn: under the platform's debugger and
   **cap**.
 - Nothing it does reaches the task's tree or its branch. Its report names the cause and
@@ -653,8 +674,7 @@ sequenceDiagram
   has it.
 - A debug spends tokens only when it is asked for. The long log is read once, by the role
   that needs it.
-- The debugger's role has the copy removed when the report is sent, and the worker is
-  cleared then. A copy that a dead turn left behind goes with the task's place.
+- The debug tree and the worker stay when the report is sent. Both go with the task.
 
 ## 11. A way out
 
@@ -759,15 +779,16 @@ leaves the rule as it is and gives the step.
 
 ```mermaid
 sequenceDiagram
-    participant Se as seat adaptor
+    participant S1 as seat adaptor (the first)
     participant B1 as bridge (the first host)
     participant C as coordinator
     participant R as rules
     participant U as usage
     participant B2 as bridge (the new host)
+    participant S2 as seat adaptor (the new)
     participant Ro as roles
-    participant T as tree
-    Se-->>B1: the result of a run, the account's allowance is spent
+    S1-->>B1: the result of a run, the account's allowance is spent
+    B1->>B1: the role's round end: the tree is committed and pushed, the handoff record is written
     B1->>C: evt.bridge.turn (failed, allowance), evt.bridge.seat (limited)
     R-->>C: doc.rules (the model mix, the limits, the account order)
     U-->>C: doc.usage.account (what each account has left)
@@ -775,29 +796,60 @@ sequenceDiagram
     B2->>B2: writes the binding in doc.bridge.seat, only while no turn of the worker runs
     B2-->>C: done
     C->>B2: note.impl-TASK, the step again (evt.coordinator.decision names the new binding)
-    B1->>Se: runs forget (the session of the first binding)
-    B2->>Ro: runs roles turn (a binding's first turn, with no session and the notes of the turns before)
-    Ro->>T: runs tree make (the task's tree as it stands, or at the pushed head on a new host)
-    Ro->>Se: runs the seat adaptor (a new session, from the issue, the pushed branch and the notes)
+    B1->>S1: runs export (the session, tagged with the runtime, its version, the model, the account)
+    B1->>B2: doc.bridge.bundle (the session, and the task's state by reference)
+    B2->>S2: runs accepts (the bundle's tags), then import at the level that it names
+    S2-->>B2: full, replay or task-only, and the session to continue
+    B2->>Ro: runs roles turn (the probe, with no note)
+    Ro-->>B2: the session is proven, or the level drops by one and import runs again
+    B2->>B2: writes the level in the binding, publishes evt.bridge.seat (bound, the level, the reason)
+    B1->>S1: runs forget (the session under the first login), and removes the bundle
+    B2->>Ro: runs roles turn (the note, in the session that was carried, or in a new one from the task's state)
 ```
 
-- Crosses: seat adaptor, bridge, coordinator, roles, tree. Reads: rules, usage.
+- Crosses: seat adaptors, bridge, coordinator, roles, tree. Reads: rules, usage.
 - An account that runs out in the middle of a task is no stop (the owner, 2026-12-19). The
   coordinator binds the task's worker again: the same name, another account, the next
-  number. The two bridges of the picture are one where the new account's login is on the
-  same host.
-- The session is lost. What was committed and pushed is not. The new binding starts from
-  the issue, the pushed branch and the notes of the worker's earlier turns, which its
-  first turn request carries.
-- The task's place is the task's, so it stays where it is. A new binding on the same host
-  works in the tree as the turn before left it, and its first turn is told what there is
-  not pushed. On another host the tree is made at the pushed head, and what was not
-  pushed is not promised.
+  number. The two bridges of the picture are one where both logins are on one host.
+- The worker's state moves by the handover
+  ([page 2](2-architecture.md#the-handover)): `quiesce`, `export`, `accepts`, `import`,
+  `verify`, `release`. The bridges drive it and the seat adaptors carry it. A worker
+  never moves its own state (decision 11).
+- **The handover starts from a round end.** The turn that the spent allowance ended has
+  ended as every turn does: the role committed and pushed what it left, and the handoff
+  record is current. The role needs no allowance for that. So nothing of the worker is
+  only in a session or only on a host.
+- **What is the task's moves whole** (decision 10). The task's place stays where it is.
+  A new binding on the same host works in the tree as the round end left it, clean at
+  the pushed head. On another host the tree is made at that head.
+- **The session goes with the model, not with the account.** To another account of the
+  same model on the same runtime it is carried as it is (`full`): its files are copied
+  under the new login and continued there, and only the provider's prompt cache is
+  lost. To another model of the same runtime the history is sent again as text
+  (`replay`). To another runtime nothing of the session goes (`task-only`), and the new
+  binding starts from the context layers, the issue, the pushed branch, the handoff
+  record and the notes of the worker's earlier turns. So the coordinator takes first an
+  account that offers the same model on the same runtime.
+- **An adaptor carries only what is proven.** It accepts `full` or `replay` only where
+  its own tests prove that its runtime carries a session so. Until then it answers
+  `task-only`, which is decision 4 as it was first worded: the session is not kept, and
+  what was committed and pushed is.
+- **A probe turn proves the new session** before any work is given to it. Where it
+  fails, the level drops by one: `full`, then `replay`, then `task-only`.
+- **Nothing is deleted before that.** The first bridge has its adaptor forget the session
+  under the first login only when the new binding is written with its level. A handover
+  that was cut short is done again from `export`: every step before `release` can run
+  twice.
+- `task-only` needs nothing of the first binding. So a first host that does not answer
+  holds no handover back. Its bridge forgets the session when it is back.
+- The binding's record says at which level the session was carried, or that it was not
+  kept, and why. `hgl-ai status` shows it.
 - No note is moved. A note is for the worker's name, so one that waits, and the answer to
   a build or a test run that the binding before asked for, starts its turn under the new
   binding.
 - The same step binds a worker again in two more cases: its task moved up a class
-  (coordinator 14), and the operator's `step` names a binding (workflow 11).
+  (coordinator 14), where the model changes and the level is `replay` at most, and the
+  operator's `step` names a binding (workflow 11).
 - A review stays independent. An implementor is bound again only to a family that no
   reviewer of the task has, and a reviewer only to a family that no binding of the
   implementor has had. A Ready names the family of each binding, and the lander checks a
@@ -806,6 +858,60 @@ sequenceDiagram
   for the allowance to come back. The coordinator passes it to the controller seat once.
 - The bridge writes a binding only while no turn of the worker runs. A turn on a host
   whose bridge does not answer is the operator's to write over (`step`, `--over`).
+- A control seat whose account or model is changed in the rules document is handed over
+  by the same steps, one topic at a time.
+
+## 13. A topic closes and a layer grows
+
+```mermaid
+sequenceDiagram
+    participant C as coordinator
+    participant B as bridge
+    participant Ro as roles (the seat of the topic)
+    participant F as Forge
+    participant Bu as builder and checks
+    participant Rv as the layer's reviewer
+    participant L as lander
+    C->>B: note.SEAT landed or closed (the task of the topic)
+    B->>Ro: runs roles turn (the topic's session)
+    Ro->>Ro: the model proposes a short change to its role's layer, or says that it has none
+    Ro->>F: git push (a branch of the repository that holds the layer)
+    B->>B: clears the topic: the session is forgotten, the handoff record goes
+    Note over Ro,L: the change is built, reviewed and landed as any change (workflows 2 to 5)
+    Bu->>Bu: checks layers: the layer is under its cap, each line names its record
+    Rv->>L: the sign-off or the check that this layer needs
+    L->>F: git merge to main, which is the layer's new version
+```
+
+- Crosses: coordinator, bridge, roles, builder, checks, lander.
+- The layers are on [page 2](2-architecture.md#context-in-layers): core, project and
+  role are the base, and a topic and its session lie over them.
+- **The base grows only by distillation** (the owner, 2026-12-19, decision 12). When a
+  topic closes, its seat's last turn on it proposes a short change to its role's layer,
+  or none. Nothing is appended by a tool.
+- **The change is a change like any other.** It has a task of its own, which the role
+  opens (`req.forge.write`). It is made in the repository that holds the layer, and is
+  built, reviewed and landed there. The architect signs off a change to
+  the designer's layer, and the operator checks a change to the architect's. What the
+  lander needs for it is a landing setting, as for every change.
+- **A worker distils through the architect.** A worker's handoff record has a part for
+  what it would add to a layer: a pitfall, a convention that it had to find out. When
+  the worker is cleared, its role sends those lines to the architect seat as a `distil`
+  note, with no model run. The architect proposes a change to the project's layer or to
+  that role's, or none.
+- **A layer has a cap and an owner,** stated at the head of its file. `checks layers`
+  refuses a change that takes it past the cap, or that adds a line which names no
+  record. A version that shortens a layer is adopted only after a back-test,
+  `hgl-ai backtest`, has replayed recorded questions against the short and the full
+  text.
+- **A new version is read by the next session that starts.** A session that is live is
+  given the change with its next turn. The base comes first in every session and
+  changes only by version, so the provider's prompt cache serves it again.
+- **A layer is no record.** The decision stays in its issue or its ruling, and the line
+  names it. Where a layer and the record disagree, the record decides, and the role
+  that meets the conflict opens an issue against the layer.
+- A ruling that changes is followed by a change to the lines that name it, by the same
+  road.
 
 ## What a feature looks like across these workflows
 

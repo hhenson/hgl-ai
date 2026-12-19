@@ -23,9 +23,12 @@ still speaks of v3's implementor and reviewer seats. Until its text is changed
   account, a role, a task or one control seat.
 - `req.bridge.release` is `req.bridge.bind`, and `doc.bridge.task.<seat>.<repo>.<n>` is
   `doc.bridge.seat.<seat>`.
+- A seat adaptor has three commands more, `export`, `accepts` and `import`, for the
+  handover of a worker's session, with `forget`. The fake seat offers them as every
+  adaptor does, so the rehearsal can bind a worker again.
 
 What this page says of v2's seats, of the control seats, of the fake seat and of a seat
-adaptor stands as written.
+adaptor stands as written, with that addition.
 
 The pages before this one leave three things open: how the rehearsal works and what its
 fake seats are, where v3's hub runs while v2 serves the fleet, and how the fleet moves from
