@@ -1016,6 +1016,50 @@ run = "true"
         }
     }
 
+    /// hgl-ai#2497: a base-less pull-request request is admitted with the default branch's
+    /// head as its base, and its steps are then selected by path, never `unavailable`.
+    #[test]
+    fn a_base_less_pull_request_is_admitted_onto_the_default_head_and_selected() {
+        let main = "1".repeat(40);
+        let mut job = super::build_fixture::job("20261219-140000-abcdef", "demo", "w29", None);
+        (job.base, job.issue) = (None, 2497);
+        // As sent before: nothing to compare, every step unavailable.
+        let before = planned(NAMED, &["src/a.rs"], &job_trigger(&job, job.base.clone()));
+        assert_eq!(
+            picks(&before),
+            [Some(Selection::Unavailable), Some(Selection::Unavailable)]
+        );
+        let default = crate::request::DefaultBase {
+            branch: "main".into(),
+            sha: main.clone(),
+        };
+        let chosen = crate::request::admit_base(&mut job, false, Some(default.clone()));
+        assert_eq!(chosen, Ok(Some(default)));
+        assert_eq!(job.base.as_deref(), Some(main.as_str()));
+        let trigger = job_trigger(&job, job.base.clone());
+        assert_eq!(
+            trigger,
+            Trigger::PullRequest {
+                base: Some(main),
+                full: false,
+            }
+        );
+        for (changed, want) in [
+            (
+                &["src/a.rs"][..],
+                [Some(Selection::Matched), Some(Selection::Unrelated)],
+            ),
+            (
+                &["docs/a.md"],
+                [Some(Selection::Unrelated), Some(Selection::Matched)],
+            ),
+        ] {
+            let p = planned(NAMED, changed, &trigger);
+            assert_eq!(picks(&p), want, "{changed:?}");
+            assert!(p.iter().any(|p| p.is_skipped()), "{changed:?}");
+        }
+    }
+
     #[test]
     fn a_failed_comparison_runs_every_step() {
         let recipe = Recipe::parse(NAMED).unwrap();
@@ -1042,3 +1086,8 @@ run = "true"
 #[cfg(test)]
 #[path = "../tests/support/pathspec.rs"]
 mod pathspec;
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../proto/tests/support/build.rs"]
+mod build_fixture;

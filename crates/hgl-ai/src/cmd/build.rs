@@ -210,8 +210,10 @@ struct RunArgs {
     /// With --platform: the commit to build (default: HEAD of the checkout).
     #[arg(long, value_name = "SHA")]
     head: Option<String>,
-    /// With --platform: merge the head onto this branch or commit first.
-    #[arg(long, value_name = "REF", requires = "platform")]
+    /// With --platform: merge the head onto this branch or commit first. A pull request or a
+    /// branch other than the default takes the default branch's head when none is given
+    /// (printed as `base: main <sha> (defaulted)`); `none` builds with no base, every step.
+    #[arg(long, value_name = "REF|none", requires = "platform")]
     base: Option<String>,
     /// For a local pull request merge checkout: the exact base commit to compare.
     #[arg(long, value_name = "SHA", conflicts_with = "platform")]
@@ -1656,6 +1658,17 @@ fn pushed_task_head(a: &RunArgs) -> Option<String> {
     (!refs.is_empty()).then_some(head)
 }
 
+/// The default branch of `repo` and its head on the checkout's `origin`, read when the
+/// request is admitted (hgl-ai#2497). None when `origin` is another repository or the
+/// remote cannot be read.
+fn default_head(src: &Path, repo: &str) -> Option<request::DefaultBase> {
+    let origin = git_out(src, &["remote", "get-url", "origin"])?;
+    if driver::repo_from_url(&origin)? != repo {
+        return None;
+    }
+    request::parse_default_head(&git_out(src, &["ls-remote", "--symref", "origin", "HEAD"])?)
+}
+
 // Apply before explicit selection and the SDK fallback too. Older builders
 // terminate an unknown envelope without recording a run or sending a receipt.
 fn require_measurement_support(
@@ -1741,7 +1754,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         id: id.clone(),
         repo: repo.clone(),
         head: head.clone(),
-        base: a.base.clone(),
+        base: a.base.clone().filter(|b| b != request::NO_BASE),
         issue,
         steps,
         recipe_rev: Some(stored.revision),
@@ -1759,6 +1772,19 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         },
         requester: requester(Some(&cfg)),
     };
+    // With no base nothing is compared and every step runs (hgl-ai#2497): a pull request,
+    // or a branch other than the default, merges onto the default branch's head.
+    if a.base.as_deref() != Some(request::NO_BASE) && request::wants_base(&job, true) {
+        let default = default_head(&src, &repo);
+        let branch = git_out(&src, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+        let off = match (&branch, &default) {
+            (Some(b), Some(d)) => *b != d.branch,
+            _ => true,
+        };
+        if let Some(d) = request::admit_base(&mut job, off, default).map_err(NotReady)? {
+            eprintln!("hgl-ai: {}", d.line());
+        }
+    }
     // An ordinary request carries no caller-supplied train parts. The builder
     // recovers them from the gate completion and verifies the projected SHA.
     let mut projected = HashSet::new();

@@ -548,6 +548,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 - **BUILD-6 — Elsewhere.** `--platform macos` (or `windows`) sends the build to a host of
   that platform through the bus (a `build` job); the builder service there runs it and
   returns the summary as a `receipt`. The agent's own host need not have that platform.
+  - Base at admission (hgl-ai#2497). A pushed request with no `--base` that names a
+    pull request or is built off the default branch merges onto the default branch's
+    head, read from `origin` when the request is admitted; it prints `base: main <sha>
+    (defaulted)` and the job carries that commit, so any builder selects its steps by
+    path. Gate, named-step, full, measurement and worktree jobs keep theirs.
+    `--base none` builds with no base on purpose (every step runs). A pull-request
+    request whose default head cannot be read is refused instead of running unselected.
   - `--platform auto` selects across platforms for iteration and pre-Ready checks
     (hgl-ai#1657). The plan must include a runnable step, support all requested
     names and have no known missing tool or required SDK. Ready builders
