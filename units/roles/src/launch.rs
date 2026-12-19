@@ -475,10 +475,10 @@ pub async fn launch(
         run.ending = Some(json!({"kind":"controller-ended","reason":reason}));
         bail!("controller ended: {reason}");
     }
-    // A hard kill can leave both adaptor pipes truncated. Cap's own
-    // ending takes priority over all secondary stream errors.
-    let code = run.complete_cap(status?.code(), cap_result, diagnostic)?;
+    // Only a valid cap stream can establish that the writer never started.
     cap?;
+    // A hard limit can truncate the adaptor stream.
+    let code = run.complete_cap(status?.code(), cap_result, diagnostic)?;
     seat?;
     run.validate_adaptor(code)?;
     // A validated failure can arrive before the adaptor reads the prompt.

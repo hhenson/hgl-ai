@@ -99,6 +99,10 @@ cap)
         echo "cap supervisor failed" >&2
         exit 1
     fi
+    if [ -f conflicting-results ]; then
+        # Report a non-start before the normal result for the same exit.
+        sed -n 's/"status":0/"status":1/;s/"command_status":0/"command_status":1/;s/"started":true/"started":false/p' cap-record >&2
+    fi
     # A normal cap exit reports the wrapped command's actual status.
     if [ -f mismatch ]; then cat cap-record >&2
     else sed "s/\"status\":0/\"status\":$code/;s/\"command_status\":0/\"command_status\":$code/" cap-record >&2
@@ -1060,16 +1064,25 @@ fn a_crash_before_any_valid_line_keeps_the_writer_without_usage_or_proof() {
 
 #[test]
 fn a_cap_supervisor_error_after_edits_keeps_the_writer() {
+    assert_cap_crash_keeps_writer("supervisor-error", "cap supervisor failed");
+}
+
+#[test]
+fn conflicting_cap_results_cannot_exclude_the_writer() {
+    assert_cap_crash_keeps_writer("conflicting-results", "duplicate cap result");
+}
+
+fn assert_cap_crash_keeps_writer(marker: &str, why: &str) {
     let f = Fixture::new();
     let start = f.head();
     f.adaptor("exit 1");
-    fs::write(f.root.join("supervisor-error"), "").unwrap();
+    fs::write(f.root.join(marker), "").unwrap();
     let j = assign();
     let r = f.turn(&j);
     f.pushed(&r);
     assert_ne!(f.head(), start);
     assert_eq!(r["failure"]["ending"]["kind"], "crashed");
-    assert_eq!(r["failure"]["why"], "cap supervisor failed");
+    assert_eq!(r["failure"]["why"], why);
     assert_eq!(r["record"]["can_write"], true);
     assert_eq!(r["record"]["family"], j["binding"]["family"]);
     assert_eq!(r["record"]["start_head"], start);
