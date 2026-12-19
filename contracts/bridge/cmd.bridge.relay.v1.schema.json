@@ -14,9 +14,8 @@
           "type": "object",
           "properties": {
             "to": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-              "description": "A seat."
+              "$ref": "./seat-ref.v1.schema.json",
+              "description": "v2 Draft.to: the seat the note is for (seat-ref.v1). A bare string is v2's written name, legacy only: `send` names its seat by parts."
             },
             "over_cap": {
               "type": "string",
@@ -70,9 +69,8 @@
               "description": "A full commit."
             },
             "from": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-              "description": "A seat."
+              "$ref": "./seat-ref.v1.schema.json",
+              "description": "v2 Draft.from: the sender (seat-ref.v1). A bare string is v2's written name, legacy only."
             },
             "review": {
               "type": "object",
@@ -295,7 +293,7 @@
     "request",
     "reply"
   ],
-  "description": "cmd.bridge.relay: how a command that an agent types reaches the hub through its role and its bridge, one shape for every unit. From v2's per-turn note endpoint (crates/bridge/src/note_send.rs): loopback TCP at HGL_AI_NOTE_ENDPOINT, one JSON request line and one reply line. v2's four commands stay; `send` and `read` are added. The bridge checks that the seat's role may send the kind, and stamps the envelope. Each command's `ok` is its own (the branches); `error` is the bridge's refusal, as v2's `refusal` line. A request's refusal by its unit is a reply.v1 `refused` in `ok`.",
+  "description": "cmd.bridge.relay: how a command that an agent types reaches the hub through its role and its bridge, one shape for every unit. From v2's per-turn note endpoint (crates/bridge/src/note_send.rs): loopback TCP at HGL_AI_NOTE_ENDPOINT, one JSON request line and one reply line. v2's four commands stay; `send` and `read` are added. The bridge checks that the seat's role may send the kind, and stamps the envelope. Each command's `ok` is its own (the branches); `error` is the bridge's refusal, as v2's `refusal` line. A request's refusal by its unit is a reply.v1 `refused` in `ok`. Seat references: `draft` is v2's and its `to` and `from` are seat-ref.v1 (a bare string is legacy only); `send` names its seat by parts; the envelope's `to` and `seat` in a reply are envelope.v1's written names, legacy only (hgl-ai#2465).",
   "oneOf": [
     {
       "properties": {
@@ -390,12 +388,12 @@
                           }
                         },
                         "to": {
-                          "description": "A note: the seat it is for.",
+                          "description": "A note: the seat it is for. envelope.v1's written name, legacy only; a reader takes no parts from it (hgl-ai#2465). The worker's parts are the request's `send.to`.",
                           "type": "string",
                           "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
                         },
                         "seat": {
-                          "description": "A role's message: the seat it is from. The bridge stamps it.",
+                          "description": "A role's message: the seat it is from. The bridge stamps it. envelope.v1's written name, legacy only (hgl-ai#2465); the worker's parts are in the turn's `seat` (evt.bridge.turn).",
                           "type": "string",
                           "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
                         },

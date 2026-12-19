@@ -1,0 +1,99 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261219T120000Z-host-a-impl-demo-16-1-1",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 16
+    },
+    "role": "implementor",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 16
+    },
+    "notes": [
+      {
+        "seq": 115923,
+        "delivery": 2,
+        "note": {
+          "env": {
+            "id": "note-1601-7c1e",
+            "kind": "note.assign",
+            "v": 1,
+            "time": "20261219T115900Z",
+            "sender": "coordinator",
+            "to": "seat-a",
+            "about": {
+              "repo": "demo",
+              "issue": 16
+            }
+          },
+          "body": {
+            "text": "Read the issue body in full.\n",
+            "class": "complex"
+          }
+        }
+      }
+    ]
+  },
+  "result": {
+    "outcome": "failed",
+    "messages": [],
+    "failure": {
+      "why": "runtime exited 1",
+      "ending": {
+        "kind": "crashed",
+        "exit": 1
+      },
+      "turn_id": "20261219T120000Z-host-a-impl-demo-16-1-1",
+      "task": {
+        "repo": "demo",
+        "issue": 16
+      },
+      "note": {
+        "seq": 115923,
+        "kind": "report",
+        "from": "debug-demo#12"
+      }
+    },
+    "round_end": {
+      "head": "c0ea2788a5dae72f06120952a7891a478fe0bcc5",
+      "branch": "task",
+      "pushed": true,
+      "commits": [
+        "c0ea2788a5dae72f06120952a7891a478fe0bcc5"
+      ]
+    },
+    "handoff": {
+      "role": {
+        "turn": "20261219T120000Z-host-a-impl-demo-16-1-1",
+        "head": "c0ea2788a5dae72f06120952a7891a478fe0bcc5",
+        "commits": [
+          "c0ea2788a5dae72f06120952a7891a478fe0bcc5"
+        ],
+        "asked": []
+      }
+    },
+    "run": {
+      "session": "claude-opus-5-5-[impl-demo#16]",
+      "result_ok": false
+    }
+  }
+}

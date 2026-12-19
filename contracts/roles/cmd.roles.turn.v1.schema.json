@@ -872,7 +872,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.roles.turn: `roles turn --request FILE --json`: one turn. The turn request in (`request`, the file's contents); soft-limit warnings out and the controller's answers in while it runs (`control`); the checked messages and the turn result out last. Exit 0 where the turn ran, whatever its outcome; exit 1 where the request is missing or bad, with no turn. From v2 RoleService::turn (crates/bridge/src/role_service.rs), an in-process call today. A turn's end has one order, which the bridge keeps (doc.bridge.seat): the outcome is decided there first, then published (evt.bridge.turn), then marked published; it is published once. Every turn ends with the round end, so between turns every tree of a task is clean at a pushed head; the chain of turns that wrote a change, linked by their heads, is what the lander reads.",
+  "description": "cmd.roles.turn: `roles turn --request FILE --json`: one turn. The turn request in (`request`, the file's contents); soft-limit warnings out and the controller's answers in while it runs (`control`); the checked messages and the turn result out last. Exit 0 where the turn ran, whatever its outcome; exit 1 where the request is missing or bad, with no turn. From v2 RoleService::turn (crates/bridge/src/role_service.rs), an in-process call today. A turn's end has one order, which the bridge keeps (doc.bridge.seat): the outcome is decided there first, then published (evt.bridge.turn), then marked published; it is published once. Every turn ends with the round end, so between turns every tree of a task is clean at a pushed head; the chain of turns that wrote a change, linked by their heads, is what the lander reads. The failure's note `from` is seat-ref.v1: a seat's parts, or v2's written name, which is legacy only (hgl-ai#2465).",
   "oneOf": [
     {
       "properties": {
@@ -932,9 +932,8 @@
                       "minLength": 1
                     },
                     "from": {
-                      "type": "string",
-                      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-                      "description": "A seat."
+                      "$ref": "../bridge/seat-ref.v1.schema.json",
+                      "description": "v2 EventNoteRef.from: the note's sender. v3 writes a seat by its parts (seat-ref.v1); a bare string is v2's written name, legacy only."
                     }
                   },
                   "required": [

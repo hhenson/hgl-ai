@@ -6,10 +6,42 @@
       "type": "string",
       "minLength": 1,
       "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+    },
+    "for": {
+      "enum": [
+        "debug",
+        "tests"
+      ],
+      "description": "Added (workflows 9 and 10): what was asked, as evt.roles.asked's `ask`: a debugger's or a test writer's completion."
+    },
+    "ask": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "Added (workflows 9 and 10): the id of the evt.roles.asked that this completes, equal to env.about.ask. An ask is open until the done that names it, and a done closes that ask alone: a late completion of an earlier ask leaves the task's current ask open and counted."
     }
   },
   "required": [
     "text"
   ],
-  "description": "evt.roles.done: a role finished its part of a task with no Ready. From v2's `done` note (body)."
+  "description": "evt.roles.done: a role finished its part of a task with no Ready. From v2's `done` note (body). Added (hgl-ai#2466): `for` and `ask`, the ask that a debugger's (`debug`) or a test writer's (`tests`) completion ends; env.about.ask carries the same id, as a note's does (envelope.v1). The coordinator counts an ask open until the done that names it, so a done for an earlier ask, arriving late, closes that ask and no other. A done with no `for` is v2's and ends no ask.",
+  "oneOf": [
+    {
+      "properties": {
+        "for": {
+          "maxLength": 0
+        },
+        "ask": {
+          "maxLength": 0
+        }
+      },
+      "description": "v2's done, or a role's that answers no ask: it closes none."
+    },
+    {
+      "required": [
+        "for",
+        "ask"
+      ],
+      "description": "A debugger's or a test writer's completion names its ask."
+    }
+  ]
 }

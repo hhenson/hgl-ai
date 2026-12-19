@@ -33,9 +33,8 @@
       "description": "A stack delta: the exact predecessor it left out."
     },
     "reviewer": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-      "description": "A seat."
+      "$ref": "../bridge/seat-ref.v1.schema.json",
+      "description": "The reviewer, a seat (seat-ref.v1): a v3 receipt names the worker by its parts, so a review of `final-x` and a final review of `x` stay two reviewers. A bare string is v2's written name, legacy only: nothing reads a role or a task out of it."
     },
     "family": {
       "type": "string",
@@ -168,7 +167,7 @@
       "description": "v2 ReviewCheckout: the checkout the review ran in."
     }
   },
-  "description": "evt.roles.receipt: a reviewer's receipt (PROTO-19), one head, or a batch. From v2 ReviewReceipt or BatchReviewReceipt (crates/proto/src/records.rs) with the note's receipt_identity, receipt_effort and receipt_checkout. Left out: none of ReviewReceipt. The receipt of docs/protocol.md is the `protocol-md` example. `approved`: v2's note of that kind is the controller's verdict; here the verdict `clean` of a receipt is a reviewer's, as its sender (env.seat, env.role) says, and the architect's is evt.roles.signoff. Roles keeps v2's receipt parser (a `receipt` note's ReviewReceipt) and routes by its kind: a parsed receipt of kind `signoff`, the architect's (v2 fn signoff, crates/gh/src/verdict.rs), goes out as evt.roles.signoff, never as this event, so the lander reads the two as different evidence.",
+  "description": "evt.roles.receipt: a reviewer's receipt (PROTO-19), one head, or a batch. From v2 ReviewReceipt or BatchReviewReceipt (crates/proto/src/records.rs) with the note's receipt_identity, receipt_effort and receipt_checkout. Left out: none of ReviewReceipt. The receipt of docs/protocol.md is the `protocol-md` example. `approved`: v2's note of that kind is the controller's verdict; here the verdict `clean` of a receipt is a reviewer's, as its sender (env.seat, env.role) says, and the architect's is evt.roles.signoff. Roles keeps v2's receipt parser (a `receipt` note's ReviewReceipt) and routes by its kind: a parsed receipt of kind `signoff`, the architect's (v2 fn signoff, crates/gh/src/verdict.rs), goes out as evt.roles.signoff, never as this event, so the lander reads the two as different evidence. `reviewer` is seat-ref.v1 (hgl-ai#2465).",
   "oneOf": [
     {
       "required": [

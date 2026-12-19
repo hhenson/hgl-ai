@@ -30,9 +30,8 @@
       "description": "A stack delta: the exact predecessor it left out."
     },
     "reviewer": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-      "description": "A seat."
+      "$ref": "../bridge/seat-ref.v1.schema.json",
+      "description": "The architect, a seat (seat-ref.v1): a v3 sign-off names its seat by its parts (`control`, the architect's name). A bare string is v2's written name, legacy only."
     },
     "family": {
       "type": "string",
@@ -89,5 +88,5 @@
     "verdict",
     "evidence"
   ],
-  "description": "evt.roles.signoff: the architect's sign-off at one head. From v2 fn signoff (crates/gh/src/verdict.rs): a ReviewReceipt of kind `signoff`, verdict clean, which v2 sends as a receipt note and posts on the pull request. `approved`: the sign-off is the architect's, by its sender (env.role architect); a reviewer's clean verdict is evt.roles.receipt."
+  "description": "evt.roles.signoff: the architect's sign-off at one head. From v2 fn signoff (crates/gh/src/verdict.rs): a ReviewReceipt of kind `signoff`, verdict clean, which v2 sends as a receipt note and posts on the pull request. `approved`: the sign-off is the architect's, by its sender (env.role architect); a reviewer's clean verdict is evt.roles.receipt. `reviewer` is seat-ref.v1 (hgl-ai#2465)."
 }

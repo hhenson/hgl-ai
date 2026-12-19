@@ -20,9 +20,8 @@
           "minLength": 1
         },
         "from": {
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-          "description": "A seat."
+          "$ref": "../bridge/seat-ref.v1.schema.json",
+          "description": "v2 EventNoteRef.from: the note's sender (seat-ref.v1); a bare string is v2's written name, legacy only."
         }
       },
       "required": [
@@ -40,5 +39,5 @@
   "required": [
     "turn"
   ],
-  "description": "evt.roles.limit: a run passed its soft limit and goes on. From v2 Event kind `soft-limit` (for_soft_limit_warning, crates/proto/src/events.rs): the turn, the note, the progress. The envelope id carries the warning's sequence, as v2's does."
+  "description": "evt.roles.limit: a run passed its soft limit and goes on. From v2 Event kind `soft-limit` (for_soft_limit_warning, crates/proto/src/events.rs): the turn, the note, the progress. The envelope id carries the warning's sequence, as v2's does. `note.from` is seat-ref.v1 (hgl-ai#2465)."
 }

@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "evt-3020-7c1e",
+    "kind": "evt.roles.limit",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "implementor"
+  },
+  "body": {
+    "turn": "20261218T163300Z-t42",
+    "note": {
+      "seq": 115924,
+      "kind": "report",
+      "from": {
+        "kind": "worker",
+        "role": "debug",
+        "repo": "demo",
+        "issue": 12
+      }
+    },
+    "progress": "tests written, build asked"
+  }
+}

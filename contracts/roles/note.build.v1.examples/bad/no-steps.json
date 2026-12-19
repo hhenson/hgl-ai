@@ -4,7 +4,7 @@
     "kind": "note.build",
     "v": 1,
     "time": "20261218T163400Z",
-    "sender": "builder.host-a",
+    "sender": "builder",
     "about": {
       "repo": "demo",
       "issue": 40,

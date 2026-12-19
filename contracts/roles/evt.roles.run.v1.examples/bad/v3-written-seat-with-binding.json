@@ -1,0 +1,32 @@
+{
+  "env": {
+    "id": "evt-2809-7c1e",
+    "kind": "evt.roles.run",
+    "v": 1,
+    "time": "20261219T130500Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "implementor"
+  },
+  "body": {
+    "kind": "provider_turn",
+    "runtime": "claude",
+    "account": "5e1f0c2a9b77",
+    "host": "host-a",
+    "seat": "impl-demo#12",
+    "provider": "claude",
+    "family": "claude",
+    "model": "claude-opus-5-5",
+    "at": "20261219T130500Z",
+    "input_tokens": 120000,
+    "output_tokens": 6400,
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "binding": 1
+  }
+}

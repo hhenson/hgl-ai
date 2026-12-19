@@ -36,9 +36,8 @@
     "seats": {
       "type": "array",
       "items": {
-        "type": "string",
-        "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-        "description": "A seat."
+        "$ref": "./seat-ref.v1.schema.json",
+        "description": "A seat (seat-ref.v1): its parts, or v2's written name, which is legacy only. A host's workers are its tasks' (hgl-ai#2465)."
       },
       "description": "The host's seats."
     }
@@ -49,5 +48,5 @@
     "boot",
     "outcome"
   ],
-  "description": "evt.bridge.drain: one answer to one restart hold. v2 has no such answer; from BridgeInstance.draining_since (crates/proto/src/records.rs)."
+  "description": "evt.bridge.drain: one answer to one restart hold. v2 has no such answer; from BridgeInstance.draining_since (crates/proto/src/records.rs). `seats` are seat-ref.v1 (hgl-ai#2465)."
 }

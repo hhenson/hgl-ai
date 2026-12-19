@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "evt-2703-7c1e",
+    "kind": "evt.roles.done",
+    "v": 1,
+    "time": "20261219T150000Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "ask": "evt-0034-7c1e"
+    },
+    "role": "debugger"
+  },
+  "body": {
+    "text": "[claude] Done: debug of run 20261218-170500-9c2e41, the first ask; the second ask (evt-0040-7c1e) is still open.\n",
+    "for": "debug",
+    "ask": "evt-0034-7c1e"
+  }
+}

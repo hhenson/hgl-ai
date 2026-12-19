@@ -10,7 +10,7 @@
         "note": "note-0014-7c1e",
         "seq": 115950,
         "kind": "build",
-        "sender": "builder.host-a",
+        "sender": "builder",
         "seat": {
           "kind": "worker",
           "role": "impl",

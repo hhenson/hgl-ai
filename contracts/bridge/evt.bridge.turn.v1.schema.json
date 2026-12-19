@@ -161,14 +161,12 @@
             "description": "v2 Kind of a note."
           },
           "from": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-            "description": "A seat."
+            "$ref": "./seat-ref.v1.schema.json",
+            "description": "v2 TurnTrigger.from: the note's sender, a seat (seat-ref.v1); a bare string is v2's written name, legacy only."
           },
           "to": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-            "description": "A seat."
+            "$ref": "./seat-ref.v1.schema.json",
+            "description": "v2 TurnTrigger.to: the seat the note was for (seat-ref.v1); a bare string is v2's written name, legacy only. A v3 turn's own seat is `seat`."
           },
           "repo": {
             "type": "string",
@@ -226,9 +224,8 @@
             "description": "v2 Kind of a note."
           },
           "to": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-            "description": "A seat."
+            "$ref": "./seat-ref.v1.schema.json",
+            "description": "v2 TurnAction.to: the seat a note went to (seat-ref.v1); a bare string is v2's written name, legacy only."
           },
           "repo": {
             "type": "string",
@@ -341,9 +338,8 @@
           "description": "v2 Kind of a note."
         },
         "from": {
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-          "description": "A seat."
+          "$ref": "./seat-ref.v1.schema.json",
+          "description": "v2 EventNoteRef.from: the note's sender. v3 writes a seat by its parts (seat-ref.v1); a bare string is v2's written name, legacy only."
         }
       },
       "required": [
@@ -373,9 +369,8 @@
             "description": "v2 Kind of a note."
           },
           "from": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-            "description": "A seat."
+            "$ref": "./seat-ref.v1.schema.json",
+            "description": "v2 EventNoteRef.from: the note's sender. v3 writes a seat by its parts (seat-ref.v1); a bare string is v2's written name, legacy only."
           }
         },
         "required": [
@@ -581,7 +576,7 @@
     "host",
     "seat"
   ],
-  "description": "evt.bridge.turn: a turn started, ended or failed, with its note and its ending, and that an owed round end was done. From v2 TurnRecord (crates/proto/src/turns.rs) and the `failed` Event: ending, note, progress, retry (crates/proto/src/events.rs). Left out of TurnRecord: v (the envelope's). Added: phase, notes and override (card); ending, note, progress and retry (v2 Event); for workers bound to a task (#2445): task, binding, account, can_write, start_head, end_head, forge_has, owed_host, from_turn, and `seat` as its parts (seat-parts.v1). An end has one order: it is decided in doc.bridge.seat.<seat>, then published here under the id that the turn's start named, then marked published there; it is published once and never changed, and two bridges that publish it publish one id and one content. A turn whose push the forge refused ends with `forge_has` false and its round end owed; that it is done later is `round-end-done`, under an id of its own, so a recovery never takes an earlier writer's work into its own span. The lander reads the chain of turns that wrote a change from these ends (`can_write`, `start_head`, `end_head`, `family`), and `hgl-ai bridge override turns TASK` publishes them again under their first ids.",
+  "description": "evt.bridge.turn: a turn started, ended or failed, with its note and its ending, and that an owed round end was done. From v2 TurnRecord (crates/proto/src/turns.rs) and the `failed` Event: ending, note, progress, retry (crates/proto/src/events.rs). Left out of TurnRecord: v (the envelope's). Added: phase, notes and override (card); ending, note, progress and retry (v2 Event); for workers bound to a task (#2445): task, binding, account, can_write, start_head, end_head, forge_has, owed_host, from_turn, and `seat` as its parts (seat-parts.v1). An end has one order: it is decided in doc.bridge.seat.<seat>, then published here under the id that the turn's start named, then marked published there; it is published once and never changed, and two bridges that publish it publish one id and one content. A turn whose push the forge refused ends with `forge_has` false and its round end owed; that it is done later is `round-end-done`, under an id of its own, so a recovery never takes an earlier writer's work into its own span. The lander reads the chain of turns that wrote a change from these ends (`can_write`, `start_head`, `end_head`, `family`), and `hgl-ai bridge override turns TASK` publishes them again under their first ids. Seat references of the v2 records (trigger from and to, actions to, note and notes from) are seat-ref.v1: a seat's parts, or v2's written name, which is legacy only (hgl-ai#2465).",
   "oneOf": [
     {
       "properties": {
