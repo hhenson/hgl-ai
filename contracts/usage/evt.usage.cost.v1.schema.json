@@ -66,6 +66,54 @@
           "worker",
           "cost",
           "bindings"
+        ],
+        "oneOf": [
+          {
+            "description": "The pin updater's worker: each binding is of the host alone.",
+            "properties": {
+              "worker": {
+                "properties": {
+                  "role": {
+                    "const": "pin"
+                  }
+                }
+              },
+              "bindings": {
+                "items": {
+                  "properties": {
+                    "account": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    },
+                    "model": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "description": "A worker whose role runs a model: each binding has its account and its model.",
+            "properties": {
+              "worker": {
+                "properties": {
+                  "role": {
+                    "pattern": "^(impl|review|debug|test|review-[a-z][a-z0-9-]{0,30})$"
+                  }
+                }
+              },
+              "bindings": {
+                "items": {
+                  "required": [
+                    "account",
+                    "model"
+                  ]
+                }
+              }
+            }
+          }
         ]
       },
       "description": "Each worker of the task."

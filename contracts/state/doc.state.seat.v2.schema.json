@@ -583,11 +583,27 @@
             "parts": {
               "enum": [],
               "description": "Absent: no value passes an empty enum."
+            },
+            "task": {
+              "enum": [],
+              "description": "Absent: a v2 seat has none of v3's parts."
+            },
+            "binding": {
+              "enum": [],
+              "description": "Absent: a v2 seat has none of v3's parts."
+            },
+            "pending": {
+              "enum": [],
+              "description": "Absent: a v2 seat has none of v3's parts."
+            },
+            "topics": {
+              "enum": [],
+              "description": "Absent: a v2 seat has none of v3's parts."
             }
           }
         },
         {
-          "description": "A worker (#2445): its task and its binding.",
+          "description": "A worker (#2445): its task and its binding. The seat's role and its parts' role are one role: implementor `impl`, reviewer `review` or `review-<stage>`, debugger `debug`, test-writer `test`.",
           "required": [
             "parts",
             "task",
@@ -598,6 +614,10 @@
               "properties": {
                 "kind": {
                   "const": "worker"
+                },
+                "role": {
+                  "pattern": "^(impl|review|debug|test|review-[a-z][a-z0-9-]{0,30})$",
+                  "description": "A model worker's role: not `pin`, whose worker runs no model."
                 }
               }
             },
@@ -611,8 +631,74 @@
                 "model"
               ],
               "description": "A model role's worker: its account and its model."
+            },
+            "seat": {
+              "enum": [],
+              "description": "Absent: a v3 seat is named by `parts`, never by `seat` too."
             }
-          }
+          },
+          "oneOf": [
+            {
+              "properties": {
+                "role": {
+                  "const": "implementor"
+                },
+                "parts": {
+                  "properties": {
+                    "role": {
+                      "const": "impl"
+                    }
+                  }
+                }
+              },
+              "description": "An implementor is the worker `impl`."
+            },
+            {
+              "properties": {
+                "role": {
+                  "const": "reviewer"
+                },
+                "parts": {
+                  "properties": {
+                    "role": {
+                      "pattern": "^review(-[a-z][a-z0-9-]{0,30})?$"
+                    }
+                  }
+                }
+              },
+              "description": "A reviewer is the worker `review` or `review-<stage>`."
+            },
+            {
+              "properties": {
+                "role": {
+                  "const": "debugger"
+                },
+                "parts": {
+                  "properties": {
+                    "role": {
+                      "const": "debug"
+                    }
+                  }
+                }
+              },
+              "description": "A debugger is the worker `debug`."
+            },
+            {
+              "properties": {
+                "role": {
+                  "const": "test-writer"
+                },
+                "parts": {
+                  "properties": {
+                    "role": {
+                      "const": "test"
+                    }
+                  }
+                }
+              },
+              "description": "A test-writer is the worker `test`."
+            }
+          ]
         },
         {
           "description": "A control seat: its topics, and no task or binding of its own.",
@@ -638,6 +724,20 @@
             "pending": {
               "enum": [],
               "description": "Absent: no value passes an empty enum."
+            },
+            "seat": {
+              "enum": [],
+              "description": "Absent: a v3 seat is named by `parts`, never by `seat` too."
+            },
+            "role": {
+              "enum": [
+                "controller",
+                "architect",
+                "triage",
+                "screen",
+                "designer"
+              ],
+              "description": "A control role: a control seat and its topics are the control roles'."
             }
           }
         },
@@ -658,6 +758,20 @@
             "topics": {
               "enum": [],
               "description": "Absent: no value passes an empty enum."
+            },
+            "seat": {
+              "enum": [],
+              "description": "Absent: a v3 seat is named by `parts`, never by `seat` too."
+            },
+            "role": {
+              "enum": [
+                "controller",
+                "architect",
+                "triage",
+                "screen",
+                "designer"
+              ],
+              "description": "A control role: a control seat and its topics are the control roles'."
             }
           }
         }
@@ -700,6 +814,22 @@
             "parts": {
               "enum": [],
               "description": "Absent: no value passes an empty enum."
+            },
+            "task": {
+              "enum": [],
+              "description": "Absent: a v2 seat has none of v3's parts."
+            },
+            "binding": {
+              "enum": [],
+              "description": "Absent: a v2 seat has none of v3's parts."
+            },
+            "pending": {
+              "enum": [],
+              "description": "Absent: a v2 seat has none of v3's parts."
+            },
+            "topics": {
+              "enum": [],
+              "description": "Absent: a v2 seat has none of v3's parts."
             }
           }
         },
@@ -737,6 +867,10 @@
                 }
               },
               "description": "The pin updater's worker: the host alone."
+            },
+            "seat": {
+              "enum": [],
+              "description": "Absent: a v3 seat is named by `parts`, never by `seat` too."
             }
           }
         }

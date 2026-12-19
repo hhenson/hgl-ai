@@ -1252,6 +1252,10 @@
               "tier": {
                 "enum": [],
                 "description": "Absent: no value passes an empty enum."
+              },
+              "account": {
+                "enum": [],
+                "description": "Added (#2445): absent: only a v3 control seat (the last arm) names an account."
               }
             },
             "required": [
@@ -1278,6 +1282,10 @@
               "model": {
                 "enum": [],
                 "description": "Absent: no value passes an empty enum."
+              },
+              "account": {
+                "enum": [],
+                "description": "Added (#2445): absent: only a v3 control seat (the last arm) names an account."
               }
             },
             "required": [
@@ -1318,6 +1326,10 @@
               "fallback": {
                 "enum": [],
                 "description": "Absent: no value passes an empty enum."
+              },
+              "account": {
+                "enum": [],
+                "description": "Added (#2445): absent: only a v3 control seat (the last arm) names an account."
               }
             }
           },
@@ -1329,13 +1341,10 @@
                   "controller",
                   "architect",
                   "triage",
-                  "implementor",
-                  "reviewer",
-                  "debugger",
-                  "test-writer",
                   "screen",
                   "designer"
-                ]
+                ],
+                "description": "Added (#2445): a control role. A worker (implementor, reviewer, debugger, test-writer) has no row here: it is bound per task (`mix`)."
               },
               "runtime": {
                 "enum": [],

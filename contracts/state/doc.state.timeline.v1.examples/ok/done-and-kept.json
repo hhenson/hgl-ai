@@ -4,12 +4,25 @@
   "parts": 1,
   "rows": [
     {
+      "place": 120752,
+      "id": "bridge-seat-2448-bound-1",
+      "kind": "evt.bridge.seat",
+      "at": "20261219T132814Z",
+      "sender": "bridge.host-a",
+      "change": {
+        "from": "QUEUED",
+        "to": "WAITING"
+      },
+      "state": "WAITING",
+      "summary": "impl-hgl-ai#2448 bound: binding 1, claude-opus-5-5@claude-a on host-a"
+    },
+    {
       "place": 120753,
       "id": "coord-assign-2448",
       "kind": "evt.coordinator.decision",
       "at": "20261219T132815Z",
       "sender": "coordinator",
-      "state": "QUEUED",
+      "state": "WAITING",
       "summary": "bind impl-hgl-ai#2448: claude-opus-5-5@claude-a on host-a, binding 1"
     },
     {
@@ -18,7 +31,7 @@
       "kind": "evt.bridge.note",
       "at": "20261219T132816Z",
       "sender": "bridge.host-a",
-      "state": "QUEUED",
+      "state": "WAITING",
       "note": {
         "id": "note-assign-2448",
         "kind": "note.assign",
@@ -39,15 +52,91 @@
       "at": "20261219T132820Z",
       "sender": "bridge.host-a",
       "change": {
-        "from": "QUEUED",
+        "from": "WAITING",
         "to": "CODING"
       },
       "state": "CODING"
+    },
+    {
+      "place": 120790,
+      "id": "bridge-turn-2448-1-ended",
+      "kind": "evt.bridge.turn",
+      "at": "20261219T150000Z",
+      "sender": "bridge.host-a",
+      "change": {
+        "from": "CODING",
+        "to": "WAITING",
+        "for": "review"
+      },
+      "state": "WAITING",
+      "summary": "impl-hgl-ai#2448: turn ended, Ready"
+    },
+    {
+      "place": 120791,
+      "id": "bridge-seat-2448-review-bound-1",
+      "kind": "evt.bridge.seat",
+      "at": "20261219T155950Z",
+      "sender": "bridge.host-b",
+      "state": "WAITING",
+      "summary": "review-final-hgl-ai#2448 bound: binding 1, gpt-6.2-sol@codex-b on host-b"
+    },
+    {
+      "place": 120793,
+      "id": "bridge-turn-2448-review-1",
+      "kind": "evt.bridge.turn",
+      "at": "20261219T160000Z",
+      "sender": "bridge.host-b",
+      "change": {
+        "from": "WAITING",
+        "to": "REVIEWING"
+      },
+      "state": "REVIEWING",
+      "summary": "review-final-hgl-ai#2448: turn started"
+    },
+    {
+      "place": 120794,
+      "id": "bridge-turn-2448-review-1-ended",
+      "kind": "evt.bridge.turn",
+      "at": "20261219T163000Z",
+      "sender": "bridge.host-b",
+      "change": {
+        "from": "REVIEWING",
+        "to": "WAITING",
+        "for": "queue"
+      },
+      "state": "WAITING",
+      "summary": "review-final-hgl-ai#2448: approved"
+    },
+    {
+      "place": 120795,
+      "id": "lander-status-2448-1",
+      "kind": "evt.lander.status",
+      "at": "20261220T101000Z",
+      "sender": "lander",
+      "change": {
+        "from": "WAITING",
+        "to": "LANDING"
+      },
+      "state": "LANDING",
+      "summary": "merge under way"
+    },
+    {
+      "place": 120796,
+      "id": "lander-status-2448-2",
+      "kind": "evt.lander.status",
+      "at": "20261220T101500Z",
+      "sender": "lander",
+      "change": {
+        "from": "LANDING",
+        "to": "DONE"
+      },
+      "state": "DONE",
+      "summary": "landed"
     }
   ],
   "folded": {
-    "place": 120761,
-    "id": "bridge-turn-2448-1"
+    "place": 120796,
+    "id": "lander-status-2448-2"
   },
   "done_at": "20261220T101500Z"
 }
