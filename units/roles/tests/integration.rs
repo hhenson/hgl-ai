@@ -87,6 +87,10 @@ cap)
         if [ -f truncated ]; then printf '{"line":'; fi
         exit "$code"
     }
+    if [ -f not-started ]; then
+        sed 's/"status":0/"status":1/;s/"command_status":0/"command_status":1/;s/"started":true/"started":false/' cap-record >&2
+        exit 1
+    fi
     while [ "$1" != -- ]; do shift; done
     shift
     code=0
@@ -1070,6 +1074,18 @@ fn a_cap_supervisor_error_after_edits_keeps_the_writer() {
     assert_eq!(r["record"]["start_head"], start);
     assert!(find(&r, "evt.roles.run").is_none());
     assert!(r.get("run").is_none());
+}
+
+#[test]
+fn cap_confirming_no_start_excludes_the_writer() {
+    let f = Fixture::new();
+    fs::write(f.root.join("not-started"), "").unwrap();
+    let r = f.turn(&assign());
+    assert_eq!(r["failure"]["ending"]["kind"], "start-failed");
+    assert_no_provider(&r);
+    assert!(r["record"].get("start_head").is_none());
+    assert!(f.run.runs().is_empty());
+    f.pushed(&r);
 }
 
 #[test]

@@ -264,9 +264,12 @@ impl Run {
                     .unwrap_or("cap failed without a result")
             );
         }
-        if cap.is_null() && matches!(code, 2 | 126 | 127) {
+        if (cap.is_null() && matches!(code, 2 | 126 | 127))
+            || (cap["status"] == code && cap["started"] == false)
+        {
             self.launched = false;
-            let why = diagnostic.unwrap_or_else(|| format!("cap failed to start (exit {code})"));
+            let why = diagnostic
+                .unwrap_or_else(|| format!("cap did not start the command (exit {code})"));
             self.ending = Some(json!({"kind":"start-failed","why":why}));
             bail!("{why}");
         }
