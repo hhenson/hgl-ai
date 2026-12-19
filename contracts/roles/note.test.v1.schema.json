@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "note.test: the tester's: the summary of a test run the seat asked for, or that followed a build it asked for. The body is v2's `Summary` (`summary.v1`, #2387) whole, by `$ref`, filled by the tester as #2387's evt.tester.verdict and evt.tester.not_run fill it: `id` is the run, `host` the tester's, the rows of test steps, `tests`, and `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`). One definition: this pull request lands after #2387's. v2 has no kind `test`. Left out: none of Summary. A run that did not run says why in `reason`, which v2 reads by `Summary::not_run_reason` (`reason`, else the first not-run step's), so the seat reads it the same way. Added beside it: `build`, `kind`, `purpose`, as #2387's evt.tester.verdict has them; `tests` is required. env.about.ask is the ask it answers: the envelope id of the seat's request (doc.bridge.task asks[].id), never the build or run id. For release tests that follow a build, that is the seat's req.builder.run: the builder carries it in evt.builder.built env.about.ask and the tester copies it here; for a test run the seat asked, its req.tester.run. Roles publishes Ready only on a note whose `kind` is release, `purpose` ready and `status` pass, with `head` the tree's pushed head (a reader check); any other summary goes to the model and publishes nothing (workflows 2 and 9).",
+  "description": "note.test: the tester's: the summary of a test run the seat asked for, or that followed a build it asked for. The body is v2's `Summary` (`summary.v1`, #2387) whole, by `$ref`, filled by the tester as #2387's evt.tester.verdict and evt.tester.not_run fill it: `id` is the run, `host` the tester's, the rows of test steps, `tests`, and `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`). One definition: this pull request lands after #2387's. v2 has no kind `test`. Left out: none of Summary. Published only for a run that ended, after the event that ends it (evt.tester.verdict): `status` is `pass` or `fail`, which the schema narrows here while `summary.v1` stays broad. A not-run event (evt.tester.not_run) gives no note: the ask stays waiting, and the retry is the event's alone (builder and tester cards), so no turn starts before it. Added beside it: `build`, `kind`, `purpose`, as #2387's evt.tester.verdict has them; `tests` is required. env.about.ask is the ask it answers: the envelope id of the seat's request (doc.bridge.task asks[].id), never the build or run id. For release tests that follow a build, that is the seat's req.builder.run: the builder carries it in evt.builder.built env.about.ask and the tester copies it here; for a test run the seat asked, its req.tester.run. Roles publishes Ready only on a note whose `kind` is release, `purpose` ready and `status` pass, with `head` the tree's pushed head (a reader check); any other summary goes to the model and publishes nothing (workflows 2 and 9).",
   "$ref": "../builder/summary.v1.schema.json",
   "type": "object",
   "properties": {
@@ -49,14 +49,7 @@
     {
       "properties": {
         "status": {
-          "enum": [
-            "queued",
-            "paused",
-            "running",
-            "fail",
-            "not-run",
-            "stopped"
-          ]
+          "const": "fail"
         }
       }
     }

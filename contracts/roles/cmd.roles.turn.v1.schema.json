@@ -183,7 +183,7 @@
                 "stream_created",
                 "seq"
               ],
-              "description": "Added: v2's DeliveryStamp (crates/bus/src/lib.rs), which v2 carries beside the Create (Job.create, each set_trees entry, crates/bridge/src/turn.rs): the delivery of the note that selected this tree. A new tree writes it to task.json (Trees::create_for_checked, crates/tree/src/lib.rs) as `seq`, `notes_stream` (stream_created) and `created_stream` (the same), which `unfinished_assign` and `effective_seq` read; a kept tree keeps its own. Absent or null `stream_created` in task.json is a legacy tree's."
+              "description": "Added: v2's DeliveryStamp (crates/bus/src/lib.rs), which v2 carries beside the Create (Job.create, each set_trees entry, crates/bridge/src/turn.rs): the delivery of the note that selected this tree. A new tree writes it to task.json (Trees::create_for_checked, crates/tree/src/lib.rs) as `seq`, `notes_stream` (stream_created) and `created_stream` (the same), which `unfinished_assign` and `effective_seq` read; a kept tree keeps its own. In task.json a legacy tree is one with no `notes_stream` (and so no `created_stream`), which `unfinished_assign` and `effective_seq` treat apart (crates/proto/src/task_tree.rs); a tree made from this stamp always writes both, so it is never taken for a legacy one."
             }
           },
           "required": [
@@ -343,7 +343,7 @@
                       "stream_created",
                       "seq"
                     ],
-                    "description": "Added: v2's DeliveryStamp (crates/bus/src/lib.rs), which v2 carries beside the Create (Job.create, each set_trees entry, crates/bridge/src/turn.rs): the delivery of the note that selected this tree. A new tree writes it to task.json (Trees::create_for_checked, crates/tree/src/lib.rs) as `seq`, `notes_stream` (stream_created) and `created_stream` (the same), which `unfinished_assign` and `effective_seq` read; a kept tree keeps its own. Absent or null `stream_created` in task.json is a legacy tree's."
+                    "description": "Added: v2's DeliveryStamp (crates/bus/src/lib.rs), which v2 carries beside the Create (Job.create, each set_trees entry, crates/bridge/src/turn.rs): the delivery of the note that selected this tree. A new tree writes it to task.json (Trees::create_for_checked, crates/tree/src/lib.rs) as `seq`, `notes_stream` (stream_created) and `created_stream` (the same), which `unfinished_assign` and `effective_seq` read; a kept tree keeps its own. In task.json a legacy tree is one with no `notes_stream` (and so no `created_stream`), which `unfinished_assign` and `effective_seq` treat apart (crates/proto/src/task_tree.rs); a tree made from this stamp always writes both, so it is never taken for a legacy one."
                   }
                 },
                 "required": [

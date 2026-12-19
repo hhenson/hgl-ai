@@ -1,6 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "note.build: the builder's: the summary of a build the seat asked for. The body is v2's `Summary` (`summary.v1`, #2387) whole, by `$ref`, as receipt_body writes it (crates/build-client/src/store.rs): in v2 the summary comes back as a `receipt` note from `builder-<label>`. One definition: this pull request lands after #2387's. The request is req.builder.run (#2387); env.about.ask is its envelope id (doc.bridge.task asks[].id), which the builder carries from the request to evt.builder.built and this note, and `id` stays the build's. Left out: none of Summary. Added: none.",
+  "description": "note.build: the builder's: the summary of a build the seat asked for. The body is v2's `Summary` (`summary.v1`, #2387) whole, by `$ref`, as receipt_body writes it (crates/build-client/src/store.rs): in v2 the summary comes back as a `receipt` note from `builder-<label>`. One definition: this pull request lands after #2387's. The request is req.builder.run (#2387); env.about.ask is its envelope id (doc.bridge.task asks[].id), which the builder carries from the request to evt.builder.built and this note, and `id` stays the build's. Left out: none of Summary. Added: none. Published only for a run that ended, after the event that ends it (evt.builder.built): `status` is `pass` or `fail`, which the schema narrows here while `summary.v1` stays broad. A not-run event (evt.builder.not_run) gives no note: the ask stays waiting, and the retry is the event's alone (builder and tester cards), so no turn starts before it.",
   "$ref": "../builder/summary.v1.schema.json",
-  "type": "object"
+  "type": "object",
+  "properties": {
+    "status": {
+      "enum": [
+        "pass",
+        "fail"
+      ],
+      "description": "Narrowed: a build that ended, as evt.builder.built has it."
+    }
+  }
 }

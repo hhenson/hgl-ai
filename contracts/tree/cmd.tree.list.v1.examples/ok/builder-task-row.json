@@ -1,0 +1,26 @@
+{
+  "args": [
+    "--stale",
+    "--local",
+    "--json"
+  ],
+  "exit": 0,
+  "result": [
+    {
+      "host": "host-a",
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "review": false,
+      "path": "work/demo-12",
+      "branch": "q12-fix",
+      "created_at": "20261218T163300Z",
+      "size_bytes": 912000000,
+      "age_secs": 3600,
+      "kind": "task",
+      "user": "builder",
+      "key": "host-a=demo=12"
+    }
+  ]
+}

@@ -239,12 +239,18 @@
                 "properties": {
                   "user": {
                     "const": "builder"
+                  },
+                  "key": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}$",
+                    "description": "v3's task-tree key, required: a builder's row names no seat, so only its key identifies it; v2's keyless row is a seat's."
                   }
                 },
                 "required": [
-                  "user"
+                  "user",
+                  "key"
                 ],
-                "description": "The builder has the task's tree: `seat` is not required."
+                "description": "The builder has the task's tree: `seat` is not required, and the row is v3's, so `key` is required in v3's form."
               }
             ]
           },

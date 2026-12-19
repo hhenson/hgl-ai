@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "note-0032-7c1e",
+    "id": "note-0033-7c1e",
     "kind": "note.build",
     "v": 1,
     "time": "20261218T163400Z",
@@ -18,14 +18,17 @@
     "id": "20261218-163600-8b1d20",
     "repo": "demo",
     "host": "lab1",
-    "platform": "macos",
-    "arch": "aarch64",
+    "platform": "linux",
+    "arch": "x86_64",
     "executor": "container",
     "status": "not-run",
-    "reason": "no builder of macos aarch64 is up",
-    "not_run_cause": "no-builder",
     "started_at": "20261218T163600Z",
     "log_dir": "",
-    "steps": []
+    "steps": [],
+    "total_steps": 1,
+    "errors_total": 0,
+    "warnings_total": 0,
+    "reason": "no builder of linux x86_64 is up",
+    "not_run_cause": "no-builder"
   }
 }
