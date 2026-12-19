@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "cmd.lander.pending: `hgl-ai land pending`, read by the operator before drop and by the controller role. An example is one run, as the kit plays it (#2418 kit/src/testing/contract.rs command, command_player.rs): an ok one is run and what it printed is checked against this schema, so a malformed result is found there; a bad one is a malformed invocation, which must fail with its exit (1 where it names none). The player answers a run with the first ok example, by file name, whose args are the run's: [\"pending\"] is two-asks; an outcome that the arguments do not select, such as hub-away, is chosen by name (CommandPlayer::answer).",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^(--host-file|[A-Za-z0-9_][A-Za-z0-9_.-]{0,99})$"
+      },
+      "description": "After `hgl-ai land`, as the kit runs a unit's command (health is [\"health\"]): pending [REPO]. REPO is v2's check_repo with no leading - (crates/hgl-ai/src/cmd/gh/crossing.rs check_repo), so an option is never a repository. The kit adds --json and takes it and --host-file FILE out before it matches a run to an example (kit command::parse), so an example names no --json. --host-file names the host file whose hub the command reads: hub-away names one whose hub is not there."
+    },
+    "result": {
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "v2's PendingLandAsk, with the entry's revision.",
+            "properties": {
+              "repo": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+                "description": "A repository name: v2's check_repo."
+              },
+              "pr": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "An issue or pull request number."
+              },
+              "head": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$",
+                "description": "A full 40-character commit."
+              },
+              "asked_at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Added (the card: drop names the revision of its entry): rises at each change of the entry. It counts within the entry only, as doc.lander.queue has it: drop names request too."
+              },
+              "request": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                "description": "Added: the req.lander.land or override that made the ask (v2 names it by notes stream and seq); doc.lander.queue's request, which drop names."
+              },
+              "under_way": {
+                "type": "boolean",
+                "description": "Added (the card): the landing is under way."
+              },
+              "age_seconds": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "overdue": {
+                "type": "boolean",
+                "description": "v2: age_seconds over 1800."
+              }
+            },
+            "required": [
+              "repo",
+              "pr",
+              "head",
+              "asked_at",
+              "age_seconds",
+              "overdue",
+              "revision",
+              "request"
+            ]
+          },
+          "description": "v2's `land pending --json`: an array, [] when there are none."
+        },
+        {
+          "type": "object",
+          "description": "The result where the exit code is not 0.",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "error"
+          ]
+        }
+      ],
+      "description": "The JSON result, or the error: where exit is not 0 the kit prints {error}, whose text is the command's (kit command::run under --json). An example may give it, and the player prints it (CommandPlayer); with exit 10 it is required, as the kit prints it for every unreachable hub (exit_code_for: HubError::Unreachable, \\\"hub unreachable at URL: REASON\\\"), so hub-away gives a representative one and a caller that forces it exercises its JSON error handling."
+    },
+    "exit": {
+      "enum": [
+        0,
+        1,
+        10
+      ],
+      "description": "0 done, 1 failed (or a malformed invocation), 10 the hub cannot be reached. oneOf binds each to its result: 0 with the list, 1 with the error where the example gives it, 10 with the error."
+    },
+    "request": {
+      "enum": [],
+      "description": "It takes no request file."
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "oneOf": [
+    {
+      "description": "Done: the list.",
+      "properties": {
+        "result": {
+          "type": "array"
+        },
+        "exit": {
+          "const": 0
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "description": "Failed: the error, where the example gives it.",
+      "properties": {
+        "result": {
+          "type": "object"
+        },
+        "exit": {
+          "const": 1
+        }
+      }
+    },
+    {
+      "description": "The hub cannot be reached: the error (kit HubError::Unreachable).",
+      "properties": {
+        "result": {
+          "type": "object"
+        },
+        "exit": {
+          "const": 10
+        }
+      },
+      "required": [
+        "result"
+      ]
+    }
+  ]
+}

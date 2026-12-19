@@ -1,0 +1,205 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "evt.lander.landed: v2's merged event, EventMerge with MergeFact (crates/proto/src/events.rs). v2's Event repo, pr, commit (the head that landed) and task are the envelope's about. The id is v2's: merged- and SHA-256 of repo, pr and merge commit. Added: merge.previous_main, units, mark and override; one branch of oneOf for each mark. The merged head is the envelope's about.head. v2's check_merge_sha (crates/proto/src/events.rs:246) refuses 40 zeros there as for the merge commits, and a reader of this fact refuses such a message the same way: envelope.v1 checks only the 40 hex, and a body schema cannot constrain the envelope, so the check is the reader's and no example can show it.",
+  "properties": {
+    "merge": {
+      "type": "object",
+      "description": "v2's EventMerge, with previous_main added. Required: v2's Option is for events stored before the field existed, and v3's hub holds none.",
+      "properties": {
+        "merge_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+          "minLength": 40,
+          "maxLength": 40,
+          "description": "A full 40-character commit, not all zeros (v2's check_merge_sha, crates/proto/src/events.rs:246)."
+        },
+        "resulting_main": {
+          "type": "string",
+          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+          "minLength": 40,
+          "maxLength": 40,
+          "description": "A full 40-character commit, not all zeros (v2's check_merge_sha, crates/proto/src/events.rs:246)."
+        },
+        "previous_main": {
+          "type": "string",
+          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+          "minLength": 40,
+          "maxLength": 40,
+          "description": "Added (workflow 5: the landed fact names main before and after; v2 has no field): the main that the head was merged onto, which the gate proved. Required for a landing by the rules or an override; for the owner's hand where the lander knows it, since evt.forge.pr names no previous main. A full 40-character commit, not all zeros, as check_merge_sha has the other two."
+        }
+      },
+      "required": [
+        "merge_commit",
+        "resulting_main"
+      ]
+    },
+    "units": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "unit": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "description": "A unit's name."
+          },
+          "platforms": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
+              "description": "A platform: an operating system and a processor, as file.unit.v1 names it (5-build-and-change.md: x86_64 Linux and arm64 Linux are two platforms). v2 names an OS only (crates/proto/src/build.rs Platform, verdict_platform); file.lander.landing's verdicts maps those names."
+            },
+            "description": "The platforms of its gate."
+          }
+        },
+        "required": [
+          "unit",
+          "platforms"
+        ]
+      },
+      "description": "Added (the card): each unit the change touches, with its gate's platforms."
+    },
+    "mark": {
+      "type": "string",
+      "enum": [
+        "rules",
+        "override",
+        "owner"
+      ],
+      "description": "Added (the card): by the landing rules; by req.lander.override merge; or a merge by the owner's own hand, which the lander records from evt.forge.pr. Absent is rules."
+    },
+    "override": {
+      "type": "object",
+      "description": "Added (the card): for mark override, and required with it.",
+      "properties": {
+        "request": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        },
+        "by": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+          "description": "Who asked: the override request's sender, as override-record.v1's by (v2's check_publisher)."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A reason: one line."
+        },
+        "unmet": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "v2's Line (crates/gh/src/land/check.rs).",
+            "properties": {
+              "item": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9
+              },
+              "name": {
+                "type": "string",
+                "enum": [
+                  "pull request",
+                  "receipt",
+                  "sign-off",
+                  "findings",
+                  "gate",
+                  "merges",
+                  "holds",
+                  "land ask",
+                  "batch"
+                ],
+                "description": "v2's NAMES, items 1 to 9."
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "missing",
+                  "fails"
+                ],
+                "description": "v2's Status, less holds: a line that held is not unmet."
+              },
+              "record": {
+                "type": "string",
+                "pattern": "^[ -~]{0,512}$",
+                "description": "v2's status_line: printable ASCII, at most 512."
+              }
+            },
+            "required": [
+              "item",
+              "name",
+              "status",
+              "record"
+            ]
+          },
+          "description": "Each prerequisite that did not hold."
+        }
+      },
+      "required": [
+        "request",
+        "by",
+        "reason",
+        "unmet"
+      ]
+    }
+  },
+  "required": [
+    "merge",
+    "units"
+  ],
+  "oneOf": [
+    {
+      "description": "By the landing rules: mark rules or absent, and no override record.",
+      "properties": {
+        "mark": {
+          "const": "rules"
+        },
+        "merge": {
+          "required": [
+            "previous_main"
+          ]
+        },
+        "override": {
+          "enum": [],
+          "description": "Absent: the record is an override's alone."
+        }
+      }
+    },
+    {
+      "description": "By an override: the record of who asked, why and what did not hold.",
+      "properties": {
+        "mark": {
+          "const": "override"
+        },
+        "merge": {
+          "required": [
+            "previous_main"
+          ]
+        }
+      },
+      "required": [
+        "mark",
+        "override"
+      ]
+    },
+    {
+      "description": "By the owner's own hand, and no override record.",
+      "properties": {
+        "mark": {
+          "const": "owner"
+        },
+        "override": {
+          "enum": [],
+          "description": "Absent: the record is an override's alone."
+        }
+      },
+      "required": [
+        "mark"
+      ]
+    }
+  ]
+}

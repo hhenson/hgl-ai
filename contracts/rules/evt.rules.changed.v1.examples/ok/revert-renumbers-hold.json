@@ -1,0 +1,27 @@
+{
+  "env": {
+    "id": "rules-rev-46",
+    "kind": "evt.rules.changed",
+    "v": 1,
+    "time": "20261218T184000Z",
+    "sender": "rules"
+  },
+  "body": {
+    "revision": 46,
+    "keys": [
+      "dispatch_hold"
+    ],
+    "stamp": "20261218T184000Z",
+    "reason": "undo the hold changes",
+    "line": "20261218T184000Z rules revert dispatch_hold (revision 46): undo the hold changes",
+    "request": "rs-20261218-008",
+    "by": "owner",
+    "reverted_to": 40,
+    "renumbered": [
+      {
+        "was": 5,
+        "id": 9
+      }
+    ]
+  }
+}

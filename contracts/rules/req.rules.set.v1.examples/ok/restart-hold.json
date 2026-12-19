@@ -1,0 +1,25 @@
+{
+  "env": {
+    "id": "rs-20261218-003",
+    "kind": "req.rules.set",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "deploy",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.deploy.rs-20261218-003"
+  },
+  "body": {
+    "key": "dispatch_hold.8",
+    "value": {
+      "id": 8,
+      "host": "build-1",
+      "reason": "kernel update",
+      "by": "deploy",
+      "at": "20261218T163000Z",
+      "restart": true
+    },
+    "if_revision": 42,
+    "reason": "restart hold for build-1",
+    "by": "deploy"
+  }
+}

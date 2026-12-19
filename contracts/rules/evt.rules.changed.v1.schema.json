@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "evt.rules.changed: a new revision of doc.rules. v2 has no message: a change is a new revision of its key and a line appended to the decisions log (decision_append, CapsDecision and decision_line). The document at that revision is read by revision.",
+  "properties": {
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "A document revision: the bucket's."
+    },
+    "keys": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z_]{0,31}(\\.[a-z][a-z_]{0,31})?(\\.[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99})?$",
+        "description": "A key of doc.rules: a section (`fleet`); for a map section, a section and one key of it (`caps.impl-1.implementor`); for a map field of a section that is not a map, the section, the field and one key of it (`fleet.open_prs.hgl-ai`, one repository's cap; `fleet.open_prs` alone is not a key), added for workflow 8, which sets one cap and keeps the other rules; or `dispatch_hold.<id>` for one hold. The map key's part is v2's check_repo (crates/proto/src/build.rs), with `=` for a schedule's name (v2's timer names)."
+      },
+      "description": "Added: the keys that changed."
+    },
+    "stamp": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "v2's CapsDecision stamp."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "v2's CapsDecision reason, check_reason's CAP_REASON_MAX 200: the asker's text, or for a hold that ended, its end."
+    },
+    "line": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 16384,
+      "description": "v2's decisions.log line, at most DECISION_LINE_MAX (16 << 10) bytes, from the message alone: `<stamp> rules <set|unset|revert|ended> <key> (revision N): <reason>`, as decision_line writes `capability`."
+    },
+    "request": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "Added: the req.rules.set, where one asked."
+    },
+    "by": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Added: who asked; v2's hold --by, MAX_BY 64."
+    },
+    "thread": {
+      "type": "string",
+      "description": "Added: the owner's ruling it rests on. 1 to 128, as common's override.v1 has a thread.",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "reverted_to": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Added: for a revert, the revision taken again."
+    },
+    "renumbered": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "One hold brought back.",
+        "properties": {
+          "was": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Its id in the document taken."
+          },
+          "id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The fresh id rules gave it, from dispatch_hold.next."
+          }
+        },
+        "required": [
+          "was",
+          "id"
+        ]
+      },
+      "description": "Added (req.rules.set: dispatch_hold.next is a high-water mark): for a revert or a write of the whole dispatch_hold section, each hold brought back that was not in force, with its fresh id. Absent: none."
+    }
+  },
+  "required": [
+    "revision",
+    "keys",
+    "stamp",
+    "reason"
+  ]
+}

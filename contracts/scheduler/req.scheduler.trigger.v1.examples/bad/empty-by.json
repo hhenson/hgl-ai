@@ -1,0 +1,15 @@
+{
+  "env": {
+    "id": "trig-20261218T170000Z-4242-000000017",
+    "kind": "req.scheduler.trigger",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "operator",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.operator.trig-20261218T170000Z-4242-000000017"
+  },
+  "body": {
+    "schedule": "precheck-harvest",
+    "by": ""
+  }
+}

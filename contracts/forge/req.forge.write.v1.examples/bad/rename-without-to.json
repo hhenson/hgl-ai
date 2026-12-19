@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "fw-20261218-004",
+    "kind": "req.forge.write",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "bridge.build-1",
+    "seat": "ctl-1",
+    "role": "controller",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.bridge.build-1.fw-20261218-004"
+  },
+  "body": {
+    "op": "rename_label",
+    "key": "ctl-1:hgl-ai:label-ready",
+    "repo": "hgl-ai",
+    "from": "ready"
+  }
+}

@@ -1,0 +1,1202 @@
+//! The hub in memory: the same trait with no process and no real time, for the unit tier.
+//!
+//! v2's `FakeBus` (`crates/roles/src/fake.rs`) with its interface written anew to the
+//! trait: its queues, its redelivery after `nak` (on the hub's clock in place of paused
+//! Tokio time), its record of every ack, nak, term and in-progress, the ids it has sent
+//! (`sent_ids`, `sent_id_calls`) and the revisions it keeps for each key
+//! (`build_entries`). Its fault switches for release notices, trees and builds stay with
+//! the bridge.
+//!
+//! One [`MemoryHub`] is the server; [`MemoryHub::connect`] gives a [`Hub`] for one
+//! identity. Rights follow the names, as on the hub on NATS (`contracts/README.md`):
+//! an identity's unit is its first token, so `bridge.host-a` is of `bridge`; it
+//! publishes `evt.<unit>.>`, writes `doc.<unit>.>`, takes and answers `req.<unit>.>`,
+//! and nothing else but what [`MemoryHub::grant`] adds, such as `note.>` for a unit that
+//! writes a note. A request is sent only by those that a [`MemoryHub::only`] row names
+//! for it; [`MemoryHub::rights`] reads both from a `hub.toml`. Reading is open: a unit's
+//! `unit.toml` says what it reads, and the player does not hold it to that.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use serde_json::Value;
+use tokio::sync::watch;
+
+use crate::clock::{Clock, ScriptedClock, Time};
+use crate::hub::{
+    Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, Hub, HubError, Malformed, Message,
+    NOTES, Place, Result, Revision, Revisions, SendReceipt, check_kv_key, check_name, is_seat,
+    matches, reply_kind, unit_of,
+};
+
+/// The stream that keeps requests until their unit takes them.
+pub const REQUESTS: &str = "REQ";
+
+fn stream_of(subject: &str) -> Option<&'static str> {
+    match subject.split('.').next()? {
+        "evt" => Some(EVENTS),
+        "note" => Some(NOTES),
+        "req" => Some(REQUESTS),
+        _ => None,
+    }
+}
+
+/// What a reader did with one delivery: v2's `Ev`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ev {
+    Ack,
+    Nak(Duration),
+    Term,
+    Progress,
+}
+
+/// One message as the hub stored it.
+#[derive(Debug, Clone)]
+pub struct Stored {
+    pub subject: String,
+    pub place: Place,
+    pub bytes: Vec<u8>,
+    /// The identity that published it; `None`, given by [`MemoryHub::inject`].
+    pub by: Option<String>,
+    /// Arrival across the streams, for a consumer of more than one.
+    order: u64,
+}
+
+impl Stored {
+    pub fn decode(&self) -> std::result::Result<Message, Malformed> {
+        Message::decode(&self.bytes, self.place.clone()).map_err(|reason| Malformed {
+            subject: self.subject.clone(),
+            place: self.place.clone(),
+            bytes: self.bytes.clone(),
+            reason,
+        })
+    }
+}
+
+/// One write of a document, as the hub keeps it: each key's revisions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Write {
+    pub name: String,
+    pub value: Value,
+    pub revision: Revision,
+    pub created: Time,
+    pub writer: String,
+}
+
+#[derive(Default)]
+struct Consumer {
+    acked: HashSet<u64>,
+    taken: HashSet<u64>,
+    delivered: HashMap<u64, u64>,
+}
+
+#[derive(Default)]
+struct State {
+    order: u64,
+    places: HashMap<&'static str, u64>,
+    messages: Vec<Stored>,
+    /// (stream, id) → (place, order): once for an id.
+    ids: HashMap<(&'static str, String), (Place, u64)>,
+    /// Every publish, note and request attempt (subject, id), in call order.
+    sent_calls: Vec<(String, String)>,
+    consumers: HashMap<String, Consumer>,
+    events: Vec<(Place, Ev)>,
+    replies: HashMap<String, Message>,
+    /// Every reply sent, with its subject, taken or not.
+    answered: Vec<(String, Message)>,
+    reply_seq: u64,
+    /// Bucket (unit) → its last revision.
+    buckets: HashMap<String, u64>,
+    docs: BTreeMap<String, (Value, Revision, Time)>,
+    writes: Vec<Write>,
+    grants: Vec<(String, String)>,
+    /// A request's filter, its senders, and the roles that may ask where it names them.
+    only: Vec<(String, Vec<String>, Option<Vec<String>>)>,
+    /// Each unit that a `hub.toml` declares: its identity, and whether it is per host.
+    units: Vec<(String, String, bool)>,
+    /// The names whose write fails, after how many more of them: as where a reader stops.
+    cuts: Vec<(String, usize)>,
+    gates: Vec<(String, Gate)>,
+}
+
+/// A point where the hub holds one call until a test opens it: `get:<doc>`, after the
+/// read and before it returns; `put:<doc>`, an update before it is written, and
+/// `wrote:<doc>`, after it is written and before it returns;
+/// `term:<stream>/<seq>`, before the delivery is settled.
+#[derive(Clone, Default)]
+pub struct Gate(Arc<(watch::Sender<bool>, tokio::sync::Notify)>);
+
+impl Gate {
+    /// Once a call is held at it.
+    pub async fn reached(&self) {
+        let mut rx = self.0.0.subscribe();
+        drop(rx.wait_for(|held| *held).await);
+    }
+
+    /// Let the call that it holds go on.
+    pub fn open(&self) {
+        self.0.1.notify_one();
+    }
+}
+
+impl State {
+    fn store(
+        &mut self,
+        subject: &str,
+        bytes: Vec<u8>,
+        stream: &'static str,
+        by: Option<&str>,
+    ) -> Stored {
+        self.order += 1;
+        let seq = self.places.entry(stream).or_default();
+        *seq += 1;
+        let stored = Stored {
+            subject: subject.to_owned(),
+            place: Place::new(stream, *seq),
+            bytes,
+            by: by.map(str::to_owned),
+            order: self.order,
+        };
+        self.messages.push(stored.clone());
+        stored
+    }
+
+    /// The unit of an identity: as a `hub.toml` declares it, `<identity>`, and per host
+    /// `<identity>.<host>`. Undeclared, an identity of one token that names no declared
+    /// unit is its own unit.
+    fn unit(&self, identity: &str) -> Option<String> {
+        let of = |id: &str, per_host: bool| {
+            identity == id
+                || (per_host
+                    && identity
+                        .strip_prefix(id)
+                        .and_then(|h| h.strip_prefix('.'))
+                        .is_some_and(|h| !h.is_empty() && !h.contains('.')))
+        };
+        match self
+            .units
+            .iter()
+            .find(|(_, id, per_host)| of(id, *per_host))
+        {
+            Some((unit, ..)) => Some(unit.clone()),
+            None => (!identity.contains('.') && !self.units.iter().any(|(u, ..)| u == identity))
+                .then(|| identity.to_owned()),
+        }
+    }
+
+    /// `who` in a grant or a row names `identity`: itself, or its unit.
+    fn names(&self, who: &str, identity: &str) -> bool {
+        who == identity || self.unit(identity).as_deref() == Some(who)
+    }
+
+    fn may_write(&self, identity: &str, subject: &str) -> bool {
+        (unit_of(subject).is_some() && unit_of(subject) == self.unit(identity).as_deref())
+            || self
+                .grants
+                .iter()
+                .any(|(who, filter)| self.names(who, identity) && matches(filter, subject))
+    }
+
+    /// A request: only from the senders that a row for it names, and of a role that it
+    /// names; no row is no one.
+    fn may_ask(&self, identity: &str, subject: &str, role: Option<&str>) -> bool {
+        let mut rows = self
+            .only
+            .iter()
+            .filter(|(filter, ..)| matches(filter, subject))
+            .peekable();
+        rows.peek().is_some()
+            && rows.all(|(_, senders, roles)| {
+                senders.iter().any(|s| self.names(s, identity))
+                    && roles
+                        .as_ref()
+                        .is_none_or(|r| role.is_some_and(|role| r.iter().any(|x| x == role)))
+            })
+    }
+
+    fn denied(identity: &str, subject: &str) -> HubError {
+        HubError::Denied {
+            subject: subject.to_owned(),
+            who: identity.to_owned(),
+        }
+    }
+}
+
+/// The hub in memory.
+#[derive(Clone)]
+pub struct MemoryHub {
+    state: Arc<Mutex<State>>,
+    changed: Arc<watch::Sender<u64>>,
+    clock: Arc<dyn Clock>,
+}
+
+impl MemoryHub {
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            state: Arc::default(),
+            changed: Arc::new(watch::Sender::new(0)),
+            clock,
+        }
+    }
+
+    /// A hub on a [`ScriptedClock`] at its epoch, and the clock.
+    pub fn scripted() -> (Self, ScriptedClock) {
+        let clock = ScriptedClock::at_epoch();
+        (Self::new(Arc::new(clock.clone())), clock)
+    }
+
+    /// Connect as `identity`.
+    pub fn connect(&self, identity: &str) -> MemoryClient {
+        MemoryClient {
+            hub: self.clone(),
+            identity: identity.to_owned(),
+        }
+    }
+
+    /// Let `identity` publish or write what `filter` matches, beyond its own names: the
+    /// bridges and `evt.roles.>`, a unit that writes a note.
+    pub fn grant(&self, identity: &str, filter: &str) {
+        self.lock()
+            .grants
+            .push((identity.to_owned(), filter.to_owned()));
+    }
+
+    /// Accept a request that `filter` matches only from `senders`, identities or units.
+    /// A request that no row matches is sent by no one.
+    pub fn only(&self, filter: &str, senders: &[&str]) {
+        let senders = senders.iter().map(|s| (*s).to_owned()).collect();
+        self.lock().only.push((filter.to_owned(), senders, None));
+    }
+
+    /// Declare `unit`'s hub identity, one for each host where `per_host`.
+    pub fn unit(&self, unit: &str, identity: &str, per_host: bool) {
+        let row = (unit.to_owned(), identity.to_owned(), per_host);
+        self.lock().units.push(row);
+    }
+
+    /// The write of the document, subject or reply kind `name` after `after` more of them
+    /// fails, as
+    /// the hub's going away would: where a test stops a unit between two of its writes.
+    pub fn cut(&self, name: &str, after: usize) {
+        self.lock().cuts.push((name.to_owned(), after));
+    }
+
+    /// Hold the next call at `point` (see [`Gate`]) until the gate is opened.
+    pub fn gate(&self, point: &str) -> Gate {
+        let gate = Gate::default();
+        self.lock().gates.push((point.to_owned(), gate.clone()));
+        gate
+    }
+
+    async fn pass(&self, point: &str) {
+        let gate = {
+            let mut state = self.lock();
+            let at = state.gates.iter().position(|(p, _)| p == point);
+            at.map(|i| state.gates.remove(i).1)
+        };
+        if let Some(gate) = gate {
+            gate.0.0.send_replace(true);
+            gate.0.1.notified().await;
+        }
+    }
+
+    fn take_cut(&self, name: &str) -> Result<()> {
+        let mut state = self.lock();
+        let Some(i) = state.cuts.iter().position(|(c, _)| c == name) else {
+            return Ok(());
+        };
+        if state.cuts[i].1 > 0 {
+            state.cuts[i].1 -= 1;
+            return Ok(());
+        }
+        state.cuts.remove(i);
+        Err(HubError::Unreachable {
+            url: "memory".into(),
+            reason: format!("cut at {name}"),
+        })
+    }
+
+    /// The identity that `unit` connects as: as declared, and on `host` where it runs on
+    /// each host; undeclared, its name.
+    pub fn identity_of(&self, unit: &str, host: &str) -> String {
+        match self.lock().units.iter().find(|(u, ..)| u == unit) {
+            Some((_, id, true)) => format!("{id}.{host}"),
+            Some((_, id, false)) => id.clone(),
+            None => unit.to_owned(),
+        }
+    }
+
+    /// The unit of `identity`, as the declared units name it.
+    pub fn unit_of(&self, identity: &str) -> Option<String> {
+        self.lock().unit(identity)
+    }
+
+    /// The rights of one `hub.toml` read as JSON (`file.hub.v1`): its unit's identity,
+    /// each `request` row, and each `access` row that writes a subject.
+    pub fn rights(&self, hub_toml: &Value) {
+        let who = hub_toml["unit"].as_str();
+        if let (Some(unit), Some(identity)) = (who, hub_toml["identity"].as_str()) {
+            self.unit(unit, identity, hub_toml["per_host"] == true);
+        }
+        let strings = |v: &Value| -> Option<Vec<String>> {
+            let v = v.as_array()?.iter().filter_map(Value::as_str);
+            Some(v.map(str::to_owned).collect())
+        };
+        for row in hub_toml["request"].as_array().into_iter().flatten() {
+            if let Some(name) = row["name"].as_str() {
+                let senders = strings(&row["senders"]).unwrap_or_default();
+                let row = (name.to_owned(), senders, strings(&row["roles"]));
+                self.lock().only.push(row);
+            }
+        }
+        for row in hub_toml["access"].as_array().into_iter().flatten() {
+            let writes = row["access"].as_str().is_some_and(|a| a.contains('w'));
+            if let (Some(who), Some(subject), true) =
+                (who, row["target"]["subject"].as_str(), writes)
+            {
+                self.grant(who, subject);
+            }
+        }
+    }
+
+    /// Store raw bytes on `subject` as if a sender had published them, checking nothing:
+    /// how the player gives a unit an example, `bad` ones included.
+    pub fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place {
+        let stream = stream_of(subject).expect("evt., note. or req.");
+        let place = self.lock().store(subject, bytes, stream, None).place;
+        self.bump();
+        place
+    }
+
+    /// Observe the state and each later change until `ready` holds (`FakeBus::until`).
+    pub async fn until(&self, ready: impl Fn(&MemoryHub) -> bool) {
+        let mut rx = self.changed.subscribe();
+        loop {
+            rx.borrow_and_update();
+            if ready(self) {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Every event, note and request stored, in the order it arrived.
+    pub fn stored(&self) -> Vec<Stored> {
+        self.lock().messages.clone()
+    }
+
+    /// Every publish, note and request attempt (subject, id), retries and duplicates too.
+    pub fn sent_calls(&self) -> Vec<(String, String)> {
+        self.lock().sent_calls.clone()
+    }
+
+    /// What readers did with the message at `place`, in order; in-progress left out.
+    pub fn events(&self, place: &Place) -> Vec<Ev> {
+        self.lock()
+            .events
+            .iter()
+            .filter(|(p, e)| p == place && *e != Ev::Progress)
+            .map(|(_, e)| e.clone())
+            .collect()
+    }
+
+    pub fn progress_count(&self, place: &Place) -> usize {
+        let state = self.lock();
+        let progress = |(p, e): &&(Place, Ev)| p == place && *e == Ev::Progress;
+        state.events.iter().filter(progress).count()
+    }
+
+    /// Every reply sent, with its subject, in order, taken by its asker or not.
+    pub fn replies(&self) -> Vec<(String, Message)> {
+        self.lock().answered.clone()
+    }
+
+    /// Every write of a document, in order.
+    pub fn writes(&self) -> Vec<Write> {
+        self.lock().writes.clone()
+    }
+
+    /// The reply on `subject`, taken: what an asker that went away would have had.
+    pub fn take_reply(&self, subject: &str) -> Option<Message> {
+        self.lock().replies.remove(subject)
+    }
+
+    /// The reply on `subject`, left for other askers.
+    fn reply_on(&self, subject: &str) -> Option<Message> {
+        self.lock().replies.get(subject).cloned()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn bump(&self) {
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// The deliveries of `consumer` for the messages of `streams` that match `filters`.
+    fn deliveries(
+        &self,
+        consumer: String,
+        streams: Vec<&'static str>,
+        filters: Vec<String>,
+    ) -> Deliveries {
+        let rx = self.changed.subscribe();
+        futures::stream::unfold((self.clone(), rx), move |(hub, mut rx)| {
+            let (consumer, streams, filters) = (consumer.clone(), streams.clone(), filters.clone());
+            async move {
+                loop {
+                    rx.borrow_and_update();
+                    let next = {
+                        let mut state = hub.lock();
+                        let state = &mut *state;
+                        let c = state.consumers.entry(consumer.clone()).or_default();
+                        let found = state
+                            .messages
+                            .iter()
+                            .filter(|m| streams.contains(&m.place.stream.as_str()))
+                            .filter(|m| filters.iter().any(|f| matches(f, &m.subject)))
+                            .find(|m| !c.acked.contains(&m.order) && !c.taken.contains(&m.order))
+                            .cloned();
+                        found.map(|m| {
+                            c.taken.insert(m.order);
+                            let n = c.delivered.entry(m.order).or_default();
+                            *n += 1;
+                            (m, *n)
+                        })
+                    };
+                    if let Some((stored, delivered)) = next {
+                        let acker = MemoryAck {
+                            hub: hub.clone(),
+                            consumer: consumer.clone(),
+                            order: stored.order,
+                            place: stored.place.clone(),
+                            settled: AtomicBool::new(false),
+                        };
+                        let d = Delivery::new(
+                            stored.subject.clone(),
+                            stored.decode(),
+                            delivered,
+                            Box::new(acker),
+                        );
+                        return Some((Ok(d), (hub, rx)));
+                    }
+                    if rx.changed().await.is_err() {
+                        return None;
+                    }
+                }
+            }
+        })
+        .boxed()
+    }
+
+    /// Settle one delivery of `consumer`: `done`, it is not given again; else it is.
+    fn settle(&self, consumer: &str, order: u64, done: bool) {
+        {
+            let mut state = self.lock();
+            let c = state.consumers.entry(consumer.to_owned()).or_default();
+            c.taken.remove(&order);
+            if done {
+                c.acked.insert(order);
+            }
+        }
+        self.bump();
+    }
+
+    fn record(&self, place: &Place, e: Ev) {
+        self.lock().events.push((place.clone(), e));
+        self.bump();
+    }
+}
+
+struct MemoryAck {
+    hub: MemoryHub,
+    consumer: String,
+    order: u64,
+    place: Place,
+    settled: AtomicBool,
+}
+
+impl MemoryAck {
+    fn first(&self) -> bool {
+        !self.settled.swap(true, Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Acker for MemoryAck {
+    async fn ack(&self) -> Result<()> {
+        self.hub.record(&self.place, Ev::Ack);
+        if self.first() {
+            self.hub.settle(&self.consumer, self.order, true);
+        }
+        Ok(())
+    }
+
+    async fn nak(&self, delay: Duration) -> Result<()> {
+        self.hub.record(&self.place, Ev::Nak(delay));
+        if !self.first() {
+            return Ok(());
+        }
+        if delay.is_zero() {
+            self.hub.settle(&self.consumer, self.order, false);
+            return Ok(());
+        }
+        // A NAK outlives the reader: the hub gives it again at its time.
+        let (hub, consumer, order) = (self.hub.clone(), self.consumer.clone(), self.order);
+        let delay = chrono::Duration::from_std(delay).unwrap_or(chrono::TimeDelta::MAX);
+        let at = hub.clock.now() + delay;
+        tokio::spawn(async move {
+            hub.clock.until(at).await;
+            hub.settle(&consumer, order, false);
+        });
+        Ok(())
+    }
+
+    async fn term(&self) -> Result<()> {
+        let point = format!("term:{}/{}", self.place.stream, self.place.seq);
+        self.hub.pass(&point).await;
+        self.hub.record(&self.place, Ev::Term);
+        if self.first() {
+            self.hub.settle(&self.consumer, self.order, true);
+        }
+        Ok(())
+    }
+
+    async fn in_progress(&self) -> Result<()> {
+        self.hub.record(&self.place, Ev::Progress);
+        Ok(())
+    }
+}
+
+impl Drop for MemoryAck {
+    /// A delivery dropped unsettled, as by a reader that stopped, comes again.
+    fn drop(&mut self) {
+        if self.first() {
+            self.hub.settle(&self.consumer, self.order, false);
+        }
+    }
+}
+
+/// The hub in memory as one identity has connected to it.
+#[derive(Clone)]
+pub struct MemoryClient {
+    hub: MemoryHub,
+    identity: String,
+}
+
+impl MemoryClient {
+    pub fn hub(&self) -> &MemoryHub {
+        &self.hub
+    }
+
+    /// Store a stamped message once for its id in its stream; a request once for its
+    /// id at its subject while it waits, asked again only as it was first asked, and
+    /// given the inbox of the request stored: a bounded token of this identity's.
+    fn put_once(
+        &self,
+        subject: &str,
+        stream: &'static str,
+        msg: &mut Message,
+    ) -> Result<SendReceipt> {
+        let id = msg.env.id.clone();
+        let receipt = {
+            let mut state = self.hub.lock();
+            state.sent_calls.push((subject.to_owned(), id.clone()));
+            let key = match stream {
+                REQUESTS => (stream, format!("{subject}\0{id}")),
+                _ => (stream, id.clone()),
+            };
+            let live = state.ids.get(&key).cloned().filter(|(_, order)| {
+                // A request is once for its id only while it waits to be taken.
+                stream != REQUESTS
+                    || !state
+                        .consumers
+                        .get(&request_consumer(subject))
+                        .is_some_and(|c| c.acked.contains(order))
+            });
+            if stream == REQUESTS {
+                // The id is bound to what its sender first fixed, also once it is taken.
+                let first = state.ids.get(&key).and_then(|(_, order)| {
+                    let first = state.messages.iter().find(|m| m.order == *order)?;
+                    first.decode().ok()
+                });
+                if let Some(first) = &first
+                    && (first.env.fixed() != msg.env.fixed() || first.body != msg.body)
+                {
+                    return Err(HubError::Invalid(format!(
+                        "{id} names another request to {subject}"
+                    )));
+                }
+                msg.env.reply = match (&live, first) {
+                    (Some(_), Some(first)) => first.env.reply,
+                    _ => Some(format!("_INBOX.{}.{}", self.identity, state.order + 1)),
+                };
+            }
+            match live {
+                Some((place, _)) => SendReceipt {
+                    id,
+                    place,
+                    duplicate: true,
+                },
+                None => {
+                    let stored = state.store(subject, msg.encode(), stream, Some(&self.identity));
+                    state.ids.insert(key, (stored.place.clone(), stored.order));
+                    SendReceipt {
+                        id,
+                        place: stored.place,
+                        duplicate: false,
+                    }
+                }
+            }
+        };
+        self.hub.bump();
+        Ok(receipt)
+    }
+
+    fn message(&self, draft: Draft) -> Message {
+        let (env, body) = draft.stamp(&self.identity, self.hub.clock.as_ref());
+        Message {
+            env,
+            body,
+            place: Place::new("", 0),
+        }
+    }
+
+    fn write(&self, name: &str, value: Value, expected: Option<Revision>) -> Result<Revision> {
+        let unit = check_doc(name)?.to_owned();
+        self.hub.take_cut(name)?;
+        let revision = {
+            let mut state = self.hub.lock();
+            if !state.may_write(&self.identity, name) {
+                return Err(State::denied(&self.identity, name));
+            }
+            let current = state.docs.get(name).map(|(_, r, _)| *r);
+            if current != expected {
+                return Err(HubError::Conflict {
+                    key: name.to_owned(),
+                    expected: expected.map_or(0, |r| r.0),
+                });
+            }
+            let last = state.buckets.entry(unit).or_default();
+            *last += 1;
+            let revision = Revision(*last);
+            let created = self.hub.clock.now();
+            state
+                .docs
+                .insert(name.to_owned(), (value.clone(), revision, created));
+            state.writes.push(Write {
+                name: name.to_owned(),
+                value,
+                revision,
+                created,
+                writer: self.identity.clone(),
+            });
+            revision
+        };
+        self.hub.bump();
+        Ok(revision)
+    }
+}
+
+/// The one consumer of a unit's requests, whoever takes them.
+fn request_consumer(subject: &str) -> String {
+    format!("\0req.{}", unit_of(subject).unwrap_or_default())
+}
+
+/// `doc.<unit>.<key>`: the unit a token, and the key a bucket key, `a/b=c` too.
+fn check_doc(name: &str) -> Result<&str> {
+    let invalid = || HubError::Invalid(format!("{name:?} is not a doc.<unit>.<key>"));
+    let rest = name.strip_prefix("doc.").ok_or_else(invalid)?;
+    let (unit, key) = rest.split_once('.').ok_or_else(invalid)?;
+    let token = |t: &str| {
+        !t.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    if !token(unit) {
+        return Err(invalid());
+    }
+    check_kv_key(key)?;
+    Ok(unit)
+}
+
+/// A subscription filter: tokens of letters, digits, `-` and `_`, or `*`, and `>` last.
+fn is_filter(f: &str) -> bool {
+    let tokens: Vec<&str> = f.split('.').collect();
+    let last = tokens.len() - 1;
+    tokens.iter().enumerate().all(|(i, t)| {
+        (*t == ">" && i == last)
+            || *t == "*"
+            || (!t.is_empty()
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    })
+}
+
+fn doc_of(w: &Write) -> Doc {
+    Doc {
+        name: w.name.clone(),
+        value: w.value.clone(),
+        revision: w.revision,
+        created: w.created,
+    }
+}
+
+#[async_trait]
+impl Hub for MemoryClient {
+    fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    fn clock(&self) -> Arc<dyn Clock> {
+        self.hub.clock.clone()
+    }
+
+    async fn publish(&self, event: Draft) -> Result<SendReceipt> {
+        check_name("evt", &event.kind)?;
+        let subject = event.kind.clone();
+        if !self.hub.lock().may_write(&self.identity, &subject) {
+            return Err(State::denied(&self.identity, &subject));
+        }
+        self.hub.take_cut(&subject)?;
+        let mut msg = self.message(event);
+        self.put_once(&subject, EVENTS, &mut msg)
+    }
+
+    async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
+        let subject = format!("note.{seat}");
+        // `envelope.v1`: a kind `note.<word>`, to a seat.
+        if !crate::hub::is_kind(&note.kind) || !note.kind.starts_with("note.") || !is_seat(seat) {
+            return Err(HubError::Invalid(format!(
+                "a note of kind {:?} to seat {seat:?}",
+                note.kind
+            )));
+        }
+        // A unit that writes a note says so: a grant of `note.>` or of the seat.
+        if !self.hub.lock().may_write(&self.identity, &subject) {
+            return Err(State::denied(&self.identity, &subject));
+        }
+        let mut msg = self.message(note);
+        msg.env.to = Some(seat.to_owned());
+        self.put_once(&subject, NOTES, &mut msg)
+    }
+
+    async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
+        check_name("req", &request.kind)?;
+        let subject = request.kind.clone();
+        let mut msg = self.message(request);
+        if !self
+            .hub
+            .lock()
+            .may_ask(&self.identity, &subject, msg.env.role.as_deref())
+        {
+            return Err(State::denied(&self.identity, &subject));
+        }
+        msg.env.until = Some(until);
+        let id = msg.env.id.clone();
+        // Subscribed before it asks: a reply already sent to the request that it joins
+        // is seen, as is one sent later. Each asker leaves the reply for the others.
+        let mut rx = self.hub.changed.subscribe();
+        self.put_once(&subject, REQUESTS, &mut msg)?;
+        let reply = msg.env.reply.clone().unwrap_or_default();
+        let late = self.hub.clock.until(until);
+        tokio::pin!(late);
+        loop {
+            rx.borrow_and_update();
+            if let Some(reply) = self.hub.reply_on(&reply) {
+                return Ok(Answer::Reply(Box::new(reply)));
+            }
+            tokio::select! {
+                changed = rx.changed() => if changed.is_err() {
+                    return Ok(Answer::NoAnswer { id });
+                },
+                () = &mut late => return Ok(Answer::NoAnswer { id }),
+            }
+        }
+    }
+
+    async fn requests(&self, unit: &str) -> Result<Deliveries> {
+        let filter = format!("req.{unit}.>");
+        // One unit: a single token, as `request_consumer` reads it.
+        if unit.contains('.') {
+            return Err(HubError::Invalid(format!("{unit:?} is not a unit")));
+        }
+        check_name("req", &format!("req.{unit}.x"))?;
+        if self.hub.unit_of(&self.identity).as_deref() != Some(unit) {
+            return Err(State::denied(&self.identity, &filter));
+        }
+        let consumer = request_consumer(&filter);
+        Ok(self.hub.deliveries(consumer, vec![REQUESTS], vec![filter]))
+    }
+
+    async fn answer(&self, request: &Message, body: Value) -> Result<()> {
+        let subject =
+            request.env.reply.clone().ok_or_else(|| {
+                HubError::NoRoute(format!("request {} has no reply", request.env.id))
+            })?;
+        // `reply.v1`: it names the request it answers.
+        if body.get("id").and_then(Value::as_str) != Some(request.env.id.as_str()) {
+            return Err(HubError::Invalid(format!(
+                "a reply to {} names another request",
+                request.env.id
+            )));
+        }
+        // To a request that the hub holds at its place, by the unit of its subject there.
+        let routed = self.hub.lock().messages.iter().find_map(|m| {
+            let same = m.place == request.place
+                && m.decode()
+                    .is_ok_and(|r| r.env == request.env && r.body == request.body);
+            same.then(|| m.subject.clone())
+        });
+        let Some(routed) = routed else {
+            return Err(HubError::Invalid(format!(
+                "{} is not a request that the hub holds",
+                request.env.id
+            )));
+        };
+        if unit_of(&routed) != self.hub.unit_of(&self.identity).as_deref() {
+            return Err(State::denied(&self.identity, &subject));
+        }
+        let kind = reply_kind(&routed);
+        self.hub.take_cut(&kind)?;
+        let mut draft = Draft::new(kind, body);
+        draft.about = request.env.about.clone();
+        let mut reply = self.message(draft);
+        {
+            let mut state = self.hub.lock();
+            state.reply_seq += 1;
+            reply.place = Place::new("REPLY", state.reply_seq);
+            state.answered.push((subject.clone(), reply.clone()));
+            state.replies.insert(subject, reply);
+        }
+        self.hub.bump();
+        Ok(())
+    }
+
+    async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        for f in filters {
+            if !matches!(stream_of(f), Some(EVENTS | NOTES)) || !is_filter(f) {
+                return Err(HubError::Invalid(format!(
+                    "{f:?} is not a filter of evt. or note."
+                )));
+            }
+        }
+        Ok(self.hub.deliveries(
+            format!("{}\0{durable}", self.identity),
+            vec![EVENTS, NOTES],
+            filters.to_vec(),
+        ))
+    }
+
+    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
+        let state = self.hub.lock();
+        let consumer = state.consumers.get(&format!("{identity}\0{durable}"));
+        let order = state
+            .messages
+            .iter()
+            .find(|m| m.place == *place)
+            .map(|m| m.order);
+        Ok(order.is_some_and(|o| consumer.is_some_and(|c| c.acked.contains(&o))))
+    }
+
+    async fn fetch(&self, id: &str) -> Result<Option<Message>> {
+        let state = self.hub.lock();
+        let found = [EVENTS, NOTES]
+            .into_iter()
+            .find_map(|s| state.ids.get(&(s, id.to_owned())))
+            .and_then(|(_, order)| state.messages.iter().find(|m| m.order == *order));
+        Ok(found.and_then(|m| m.decode().ok()))
+    }
+
+    async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        check_doc(name)?;
+        let doc = self
+            .hub
+            .lock()
+            .docs
+            .get(name)
+            .map(|(value, revision, created)| Doc {
+                name: name.to_owned(),
+                value: value.clone(),
+                revision: *revision,
+                created: *created,
+            });
+        self.hub.pass(&format!("get:{name}")).await;
+        Ok(doc)
+    }
+
+    async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+        check_doc(name)?;
+        let state = self.hub.lock();
+        let at = |w: &&Write| w.name == name && w.revision == revision;
+        Ok(state.writes.iter().find(at).map(doc_of))
+    }
+
+    async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+        self.write(name, value, None)
+    }
+
+    async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
+        self.hub.pass(&format!("put:{name}")).await;
+        let written = self.write(name, value, Some(revision));
+        self.hub.pass(&format!("wrote:{name}")).await;
+        written
+    }
+
+    async fn doc_watch(&self, name: &str) -> Result<Revisions> {
+        check_doc(name)?;
+        let rx = self.hub.changed.subscribe();
+        let name = name.to_owned();
+        // The current value first, then each write after it: a position in the writes.
+        let (current, from) = {
+            let state = self.hub.lock();
+            let current = state.docs.get(&name).map(|(value, revision, created)| Doc {
+                name: name.clone(),
+                value: value.clone(),
+                revision: *revision,
+                created: *created,
+            });
+            (current, state.writes.len())
+        };
+        let hub = self.hub.clone();
+        let later = futures::stream::unfold((hub, rx, from), move |(hub, mut rx, from)| {
+            let name = name.clone();
+            async move {
+                loop {
+                    rx.borrow_and_update();
+                    let next = {
+                        let state = hub.lock();
+                        let found = state.writes[from..].iter().position(|w| w.name == name);
+                        found.map(|i| (from + i, doc_of(&state.writes[from + i])))
+                    };
+                    if let Some((at, doc)) = next {
+                        return Some((Ok(doc), (hub, rx, at + 1)));
+                    }
+                    if rx.changed().await.is_err() {
+                        return None;
+                    }
+                }
+            }
+        });
+        Ok(futures::stream::iter(current.map(Ok)).chain(later).boxed())
+    }
+
+    async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        let state = self.hub.lock();
+        Ok(state
+            .docs
+            .range(prefix.to_owned()..)
+            .map(|(k, _)| k)
+            .take_while(|k| k.starts_with(prefix))
+            .cloned()
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::hub_suite;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn the_hub_suite() {
+        hub_suite::run(&hub_suite::Memory::default()).await;
+    }
+
+    #[tokio::test]
+    async fn a_dropped_delivery_comes_again() {
+        let (hub, _clock) = MemoryHub::scripted();
+        let c = hub.connect("u");
+        let p = c.publish(Draft::new("evt.u.x", json!(1))).await.unwrap();
+        let mut d = c.consume("c", &["evt.u.>".into()]).await.unwrap();
+        drop(d.next().await.unwrap().unwrap());
+        let again = d.next().await.unwrap().unwrap();
+        assert_eq!((again.place(), again.delivered), (&p.place, 2));
+    }
+
+    #[tokio::test]
+    async fn a_nak_comes_again_after_its_delay_and_a_term_never() {
+        let (hub, clock) = MemoryHub::scripted();
+        let c = hub.connect("u");
+        let first = c.publish(Draft::new("evt.u.x", json!(1))).await.unwrap();
+        let mut d = c.consume("c", &["evt.u.>".into()]).await.unwrap();
+        let got = d.next().await.unwrap().unwrap();
+        got.in_progress().await.unwrap();
+        got.nak(Duration::from_secs(15)).await.unwrap();
+        // Not before its time: the next one given is the one published after it.
+        let second = c.publish(Draft::new("evt.u.x", json!(2))).await.unwrap();
+        let next = d.next().await.unwrap().unwrap();
+        assert_eq!(next.place(), &second.place);
+        next.term().await.unwrap();
+        clock.advance(chrono::Duration::seconds(15));
+        let again = d.next().await.unwrap().unwrap();
+        assert_eq!((again.place(), again.delivered), (&first.place, 2));
+        again.ack().await.unwrap();
+        let nak = Ev::Nak(Duration::from_secs(15));
+        assert_eq!(hub.events(&first.place), [nak, Ev::Ack]);
+        assert_eq!(hub.progress_count(&first.place), 1);
+        assert_eq!(hub.events(&second.place), [Ev::Term]);
+        assert_eq!(hub.sent_calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rights_are_granted_and_limited() {
+        let (hub, _clock) = MemoryHub::scripted();
+        hub.grant("bridge-1", "evt.roles.>");
+        hub.only("req.*.override", &["operator"]);
+        let bridge = hub.connect("bridge-1");
+        bridge
+            .publish(Draft::new("evt.roles.ready", json!({})))
+            .await
+            .unwrap();
+        let until = hub.clock.now();
+        let ask = Draft::new("req.lander.override", json!({}));
+        assert!(matches!(
+            bridge.request(ask.clone(), until).await,
+            Err(HubError::Denied { .. })
+        ));
+        let op = hub.connect("operator");
+        let answer = op.request(ask, until).await.unwrap();
+        assert!(matches!(answer, Answer::NoAnswer { .. }));
+    }
+
+    /// A request id is bound to its subject, its sender and its body while it waits,
+    /// and each asker that waits on it has the reply.
+    #[tokio::test]
+    async fn a_request_id_is_bound_and_every_asker_has_the_reply() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.only("req.a.x", &["op", "op2"]);
+        hub.only("req.b.x", &["op"]);
+        let op = hub.connect("op");
+        let until = clock.now() + chrono::Duration::seconds(30);
+        let ask = |kind: &str, n: u64| Draft::new(kind, json!({ "n": n })).id("r1");
+        // The same id to another unit is another request.
+        let mut a = hub.connect("a").requests("a").await.unwrap();
+        let mut b = hub.connect("b").requests("b").await.unwrap();
+        let first = op.request(ask("req.a.x", 1), until);
+        let second = op.request(ask("req.a.x", 1), until);
+        let other = op.request(ask("req.b.x", 1), until);
+        let differs = async {
+            let changed = op.request(ask("req.a.x", 2), until).await;
+            assert!(matches!(changed, Err(HubError::Invalid(_))), "{changed:?}");
+            let stranger = hub.connect("op2").request(ask("req.a.x", 1), until).await;
+            assert!(
+                matches!(stranger, Err(HubError::Invalid(_))),
+                "{stranger:?}"
+            );
+        };
+        let serve = async {
+            for (taken, unit) in [(&mut a, "a"), (&mut b, "b")] {
+                let got = taken.next().await.unwrap().unwrap();
+                let m = got.message.as_ref().unwrap().clone();
+                let answerer = hub.connect(unit);
+                let body = json!({ "id": m.env.id, "state": "done", "value": unit });
+                answerer.answer(&m, body).await.unwrap();
+                got.ack().await.unwrap();
+            }
+        };
+        let (first, second, other, (), ()) = tokio::join!(first, second, other, differs, serve);
+        for (answer, unit) in [(first, "a"), (second, "a"), (other, "b")] {
+            let Answer::Reply(r) = answer.unwrap() else {
+                panic!("no reply")
+            };
+            assert_eq!(r.body["value"], unit);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_that_joins_an_answered_request_has_its_reply() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.only("req.a.x", &["op"]);
+        let op = hub.connect("op");
+        let until = clock.now() + chrono::Duration::seconds(30);
+        let long = "x".repeat(160);
+        let ask = || Draft::new("req.a.x", json!({})).id(&long);
+        let mut a = hub.connect("a").requests("a").await.unwrap();
+        let serve = async {
+            let got = a.next().await.unwrap().unwrap();
+            let m = got.message.as_ref().unwrap().clone();
+            // The inbox is the hub's token, not the id: bounded.
+            assert!(!m.env.reply.as_ref().unwrap().contains(&long));
+            let (answerer, body) = (hub.connect("a"), json!({ "id": long, "state": "done" }));
+            let mut elsewhere = m.clone();
+            elsewhere.env.reply = Some("_INBOX.op.elsewhere".into());
+            let mut moved = m.clone();
+            moved.place = Place::new(REQUESTS, 99);
+            for other in [elsewhere, moved] {
+                let refused = answerer.answer(&other, body.clone()).await;
+                assert!(matches!(refused, Err(HubError::Invalid(_))));
+            }
+            answerer.answer(&m, body).await.unwrap();
+            got
+        };
+        let (first, _unacked) = tokio::join!(op.request(ask(), until), serve);
+        assert!(matches!(first, Ok(Answer::Reply(_))));
+        // Answered, not yet acknowledged: a retry joins it and has its reply.
+        assert!(matches!(
+            op.request(ask(), until).await,
+            Ok(Answer::Reply(_))
+        ));
+        // Another major version is another request.
+        let v2 = op.request(ask().v(2), until).await;
+        assert!(matches!(v2, Err(HubError::Invalid(_))));
+    }
+
+    #[tokio::test]
+    async fn the_rights_of_a_hub_toml() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.rights(&json!({
+            "unit": "bridge", "identity": "bridge", "per_host": true,
+            "access": [{ "target": { "kind": "subjects", "subject": "note.>" }, "access": "w" }],
+            "request": [{ "name": "req.bridge.run", "senders": ["coordinator"] }]
+        }));
+        let bridge = hub.connect("bridge.host-a");
+        bridge
+            .send_note("w1", Draft::new("note.moved", json!({})))
+            .await
+            .unwrap();
+        let until = clock.now();
+        let run = Draft::new("req.bridge.run", json!({}));
+        assert!(matches!(
+            hub.connect("operator").request(run.clone(), until).await,
+            Err(HubError::Denied { .. })
+        ));
+        let answer = hub.connect("coordinator").request(run, until).await;
+        assert!(matches!(answer, Ok(Answer::NoAnswer { .. })));
+        hub.rights(&json!({
+            "unit": "keeper", "identity": "keeper-svc",
+            "request": [{ "name": "req.keeper.x", "senders": ["bridge"], "roles": ["reviewer"] }]
+        }));
+        // The declared identity has the unit's rights; its name, or a host's, has not.
+        let write = async |who: &str| hub.connect(who).doc_create("doc.keeper.k", json!(1)).await;
+        for other in ["keeper", "keeper-svc.host-a"] {
+            assert!(matches!(write(other).await, Err(HubError::Denied { .. })));
+        }
+        assert!(write("keeper-svc").await.is_ok());
+        // A row that names roles: a bridge asks it only for one of them.
+        let mut x = Draft::new("req.keeper.x", json!({}));
+        let denied = bridge.request(x.clone(), until).await;
+        assert!(matches!(denied, Err(HubError::Denied { .. })));
+        x.role = Some("reviewer".into());
+        let asked = bridge.request(x, until).await;
+        assert!(matches!(asked, Ok(Answer::NoAnswer { .. })));
+    }
+
+    #[tokio::test]
+    async fn an_injected_message_that_is_malformed_still_comes() {
+        let (hub, _clock) = MemoryHub::scripted();
+        let place = hub.inject("evt.u.x", b"not json".to_vec());
+        let c = hub.connect("r");
+        let mut d = c.consume("c", &["evt.>".into()]).await.unwrap();
+        let got = d.next().await.unwrap().unwrap();
+        assert!(matches!(&got.message, Err(m) if m.place == place));
+    }
+}

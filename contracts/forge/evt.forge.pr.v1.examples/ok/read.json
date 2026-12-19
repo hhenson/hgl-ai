@@ -1,0 +1,25 @@
+{
+  "env": {
+    "id": "pull-request-718293a4b5c6d7e8f90a1b2c",
+    "kind": "evt.forge.pr",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "forge",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2410,
+      "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
+    }
+  },
+  "body": {
+    "kind": "pull-request-read",
+    "draft": false,
+    "bot": "clean",
+    "unresolved": 1,
+    "checks": "pass",
+    "counts": {
+      "passed": 12,
+      "total": 12
+    }
+  }
+}

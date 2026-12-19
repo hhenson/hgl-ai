@@ -1,0 +1,25 @@
+{
+  "env": {
+    "id": "coord-ready-stalled-5d1c0a9e",
+    "kind": "evt.watcher.stall",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "watcher",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2410,
+      "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
+    }
+  },
+  "body": {
+    "kind": "ready_stalled",
+    "repo": "hgl-ai",
+    "pr": 2410,
+    "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+    "since": "20261218T200000Z",
+    "limit": {
+      "name": "ready_stalled",
+      "seconds": 900
+    }
+  }
+}

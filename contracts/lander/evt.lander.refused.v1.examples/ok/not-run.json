@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "lander-refused-2410-2",
+    "kind": "evt.lander.refused",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "lander",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2410,
+      "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
+    }
+  },
+  "body": {
+    "failure": "build_not_run",
+    "kind": "BLOCKED",
+    "line": "hgl-ai#2410: local build not run: macos-arm64: no builder of the platform is up BLOCKED",
+    "retry": false,
+    "main": "2e1f00112233445566778899aabbccddeeff0011",
+    "request": "land-2410-2"
+  }
+}

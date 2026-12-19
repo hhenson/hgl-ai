@@ -1,0 +1,86 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000002",
+    "kind": "evt.builder.built",
+    "v": 1,
+    "time": "20261218T164107Z",
+    "sender": "builder",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2420,
+      "head": "081758b904176822cd468d609fe391b124fd07d3"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261127-083000-3fa9c1",
+    "repo": "hgl-ai",
+    "head": "081758b904176822cd468d609fe391b124fd07d3",
+    "host": "lab1",
+    "platform": "linux",
+    "executor": "local",
+    "status": "pass",
+    "steps": [
+      {
+        "name": "fmt",
+        "status": "pass",
+        "wall_ms": 900,
+        "changed_paths": 1
+      },
+      {
+        "name": "clippy",
+        "status": "pass",
+        "wall_ms": 61000
+      },
+      {
+        "name": "compile",
+        "status": "pass",
+        "wall_ms": 142000,
+        "time_limit_secs": 3600,
+        "log": "compile.log",
+        "log_bytes": 81920,
+        "errors": 0,
+        "warnings": 0,
+        "flaky": false,
+        "first_attempt": {
+          "exit": null,
+          "reason": "host out of memory",
+          "wall_ms": 50400,
+          "log_bytes": 40960,
+          "errors": 0,
+          "warnings": 0,
+          "artifacts": []
+        }
+      },
+      {
+        "name": "pack",
+        "status": "pass",
+        "wall_ms": 4000,
+        "artifacts": [
+          "artifacts/pack/bin/hgl-ai-builder",
+          "artifacts/pack/tests/contract"
+        ]
+      }
+    ],
+    "errors": [],
+    "errors_total": 0,
+    "warnings_total": 0,
+    "warnings": {},
+    "log_dir": "",
+    "started_at": "20261218T163737Z",
+    "arch": "x86_64",
+    "base": "main",
+    "base_sha": "dd89230b3cad6c215c3fa63ace259db25906413a",
+    "purpose": "gate",
+    "unit": "builder",
+    "builder_job": true,
+    "slot": "warm",
+    "recipe_rev": 41,
+    "ended_at": "20261218T164107Z",
+    "wall_ms": 210000,
+    "test": {
+      "release": true
+    },
+    "requester": "lander"
+  }
+}

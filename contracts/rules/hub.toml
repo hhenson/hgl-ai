@@ -1,0 +1,12 @@
+# The rules unit's rights on the hub (contracts/README.md, "Rights follow the names"),
+# read as file.hub.v1. It publishes evt.rules.> and writes doc.rules.>.
+# contracts/common/hub.toml names the senders of req.rules.health and .override.
+unit = "rules"
+identity = "rules"
+
+# Page 3, "Who may ask what".
+[[request]]
+name = "req.rules.set"
+senders = ["console", "slack", "operator", "bridge", "deploy"]
+roles = ["controller"]
+note = "deploy for its own restart hold and its roll-back pin only, which rules checks by the key"

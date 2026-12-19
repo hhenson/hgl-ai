@@ -1,0 +1,32 @@
+{
+  "env": {
+    "id": "merged-5bd2d98148f97c5a4ad2db72",
+    "kind": "evt.lander.landed",
+    "v": 1,
+    "time": "20261205T041100Z",
+    "sender": "lander",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 1007,
+      "pr": 365,
+      "head": "f53393f1a64070639cdb34a8ad9ef0a752ce3101"
+    }
+  },
+  "body": {
+    "merge": {
+      "merge_commit": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+      "resulting_main": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+      "previous_main": "9b8a7c6d5e4f30211203f4e5d6c7b8a9f0e1d2c3"
+    },
+    "units": [
+      {
+        "unit": "contracts",
+        "platforms": [
+          "linux-x86_64",
+          "macos-arm64"
+        ]
+      }
+    ],
+    "mark": "rules"
+  }
+}

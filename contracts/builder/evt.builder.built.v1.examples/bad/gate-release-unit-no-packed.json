@@ -1,0 +1,88 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000113",
+    "kind": "evt.builder.built",
+    "v": 1,
+    "time": "20261218T185331Z",
+    "sender": "builder",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2421,
+      "head": "9b3e0c1d2a4f5e6b7c8d9e0f1a2b3c4d5e6f7a8b"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261218-185000-5e6f70",
+    "repo": "hgl-ai",
+    "head": "9b3e0c1d2a4f5e6b7c8d9e0f1a2b3c4d5e6f7a8b",
+    "host": "lab1",
+    "platform": "linux",
+    "executor": "local",
+    "status": "pass",
+    "steps": [
+      {
+        "name": "fmt",
+        "status": "pass",
+        "wall_ms": 900
+      },
+      {
+        "name": "clippy",
+        "status": "pass",
+        "wall_ms": 61000
+      },
+      {
+        "name": "compile",
+        "status": "pass",
+        "wall_ms": 142000,
+        "time_limit_secs": 3600,
+        "log": "compile.log",
+        "log_bytes": 81920,
+        "errors": 0,
+        "warnings": 0,
+        "flaky": false,
+        "first_attempt": {
+          "exit": null,
+          "reason": "host out of memory",
+          "wall_ms": 50400,
+          "log_bytes": 40960,
+          "errors": 0,
+          "warnings": 0,
+          "artifacts": []
+        }
+      },
+      {
+        "name": "pack",
+        "status": "pass",
+        "wall_ms": 4000,
+        "artifacts": [
+          "artifacts/pack/bin/hgl-ai-builder",
+          "artifacts/pack/tests/contract"
+        ]
+      }
+    ],
+    "errors": [],
+    "errors_total": 0,
+    "warnings_total": 0,
+    "warnings": {},
+    "log_dir": "",
+    "started_at": "20261218T185000Z",
+    "arch": "x86_64",
+    "base": "main",
+    "base_sha": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+    "purpose": "gate",
+    "unit": "release",
+    "builder_job": true,
+    "slot": "warm",
+    "recipe_rev": 41,
+    "ended_at": "20261218T185330Z",
+    "wall_ms": 210000,
+    "test": {
+      "release": true
+    },
+    "requester": "lander",
+    "a_later_field": {
+      "readers": "ignore it"
+    }
+  }
+}

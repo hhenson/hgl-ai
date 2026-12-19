@@ -1,0 +1,6 @@
+name      = "sample"
+job       = "Says each thing it is told, with its greeting: the kit's sample service."
+platforms = ["linux-x86_64", "macos-arm64"]
+provides  = []
+consumes  = ["evt.feed.say.v1"]
+commands  = []

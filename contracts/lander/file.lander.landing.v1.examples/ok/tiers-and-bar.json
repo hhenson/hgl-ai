@@ -1,0 +1,64 @@
+{
+  "github": {
+    "gate": {
+      "hgl-ai": {
+        "review_receipt": true,
+        "tiers": {
+          "1": {
+            "review_receipt": false
+          },
+          "2": {
+            "review_receipt": true
+          },
+          "3": {
+            "review_receipt": true
+          }
+        },
+        "checks": [
+          "lint",
+          "test (ubuntu-latest)",
+          "web"
+        ],
+        "hosted": "advisory",
+        "verdicts": [
+          "macos-arm64",
+          "linux-x86_64"
+        ],
+        "verdicts_skip_paths": [],
+        "train": false,
+        "coordinator_lands": false,
+        "units": {
+          "contracts": {
+            "verdicts": [
+              "linux-x86_64",
+              "macos-arm64"
+            ]
+          },
+          "lander": {
+            "verdicts": [
+              "linux-x86_64",
+              "macos-arm64"
+            ],
+            "left_out": [
+              "macos-arm64"
+            ]
+          }
+        }
+      },
+      "hgl_core": {
+        "owner_bar": true,
+        "bar": "owner",
+        "signoff_paths": [
+          "spec/",
+          "hgl/"
+        ],
+        "review_receipt": true
+      }
+    }
+  },
+  "landing": {
+    "overriders": [
+      "operator"
+    ]
+  }
+}

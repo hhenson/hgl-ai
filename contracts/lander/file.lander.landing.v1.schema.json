@@ -1,0 +1,259 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "file.lander.landing: the root-owned landing settings (v2's /etc/hgl-ai/landing.toml), read as JSON. The lander and the coordinator read it; only the owner writes it.",
+  "properties": {
+    "github": {
+      "type": "object",
+      "properties": {
+        "gate": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "description": "v2's RepoGate ([github.gate.<repo>], crates/config/src/github.rs). Every key is optional with v2's default.",
+            "properties": {
+              "review_receipt": {
+                "type": "boolean",
+                "description": "v2's review_receipt (crates/config/src/github.rs:192): require the review receipt. Default true. A tier in tiers overrides it for that tier."
+              },
+              "tiers": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "properties": {
+                    "review_receipt": {
+                      "type": "boolean",
+                      "description": "Whether a landing at this tier needs a clean receipt at this head, as v2's review_receipt."
+                    }
+                  }
+                },
+                "description": "Added (the card, lander Reads and Guarantees: what each risk tier needs; v2 has one review_receipt per repository and exempts only a recorded release bump, needs_receipt in crates/gh/src/gate/policy.rs:515): by risk tier, 1 to 3 as v2's tier labels name them, the review that tier needs. A tier not listed takes review_receipt."
+              },
+              "reviewer_keys": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string",
+                  "pattern": "^U[A-Z2-7]{55}$"
+                },
+                "description": "By seat: a public user NKey, distinct per seat (v2's validate_gates)."
+              },
+              "gpt_review_waiver": {
+                "type": "boolean",
+                "enum": [
+                  false
+                ],
+                "description": "v2's validate_gates refuses true (crates/config/src/github.rs:688: no batch review support), so only false is allowed."
+              },
+              "carry_same_patch": {
+                "type": "boolean"
+              },
+              "batch_landing": {
+                "type": "boolean"
+              },
+              "owner_bar": {
+                "type": "boolean",
+                "description": "v2's owner_bar (crates/config/src/github.rs:207): require the architect's sign-off (under signoff_paths) and no open owner question. Default false. Which of the card's two bars it asks is bar."
+              },
+              "bar": {
+                "type": "string",
+                "enum": [
+                  "architect",
+                  "owner"
+                ],
+                "description": "Added (the card, lander Guarantees: the owner's bar is one of two): with owner_bar, architect is v2's bar, a sign-off at this head for a seat whose role is architect and a clean receipt at this head; owner is the owner's own approval at this head. Absent is architect, v2's meaning."
+              },
+              "signoff_paths": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "description": "v2's validate_gates: no prefix is empty."
+              },
+              "owner_question_labels": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "global_paths": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "tier3_paths": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "tier3_new_exceptions": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "verdicts_skip_paths": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "verdicts": {
+                "type": "array",
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "enum": [
+                        "linux",
+                        "mac",
+                        "macos",
+                        "windows"
+                      ],
+                      "description": "v2's name, an OS only (crates/proto/src/build.rs verdict_platform: mac is macOS). It names one platform: linux is linux-x86_64, mac and macos are macos-arm64 (5-build-and-change.md: Linux and macOS for short are x86_64 Linux and arm64 macOS, the two with builders), windows is windows-x86_64 (the one Windows platform that page names)."
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
+                      "description": "A platform: an operating system and a processor, as file.unit.v1 names it (5-build-and-change.md: x86_64 Linux and arm64 Linux are two platforms). v2 names an OS only (crates/proto/src/build.rs Platform, verdict_platform); file.lander.landing's verdicts maps those names."
+                    }
+                  ]
+                },
+                "description": "The gate's platforms: v2's OS-only names, each mapped to one platform, or platforms by name."
+              },
+              "at_ready": {
+                "type": "boolean"
+              },
+              "ahead": {
+                "type": "boolean"
+              },
+              "hosted": {
+                "type": "string",
+                "enum": [
+                  "required",
+                  "advisory"
+                ],
+                "description": "v2's HostedChecks."
+              },
+              "checks": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "relax_paths": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "relax_required": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "relax_optional": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "coordinator_lands": {
+                "type": "boolean"
+              },
+              "lander_serves": {
+                "type": "boolean"
+              },
+              "auto_land_block_labels": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "train": {
+                "type": "boolean"
+              },
+              "train_wait_minutes": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "small_lines": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "units": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "properties": {
+                    "verdicts": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
+                        "description": "A platform: an operating system and a processor, as file.unit.v1 names it (5-build-and-change.md: x86_64 Linux and arm64 Linux are two platforms). v2 names an OS only (crates/proto/src/build.rs Platform, verdict_platform); file.lander.landing's verdicts maps those names."
+                      },
+                      "description": "The platforms of its gate."
+                    },
+                    "left_out": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
+                        "description": "A platform: an operating system and a processor, as file.unit.v1 names it (5-build-and-change.md: x86_64 Linux and arm64 Linux are two platforms). v2 names an OS only (crates/proto/src/build.rs Platform, verdict_platform); file.lander.landing's verdicts maps those names."
+                      },
+                      "description": "The platforms of its gate that the settings leave out (the row of 5-build-and-change.md)."
+                    }
+                  },
+                  "required": [
+                    "verdicts"
+                  ]
+                },
+                "description": "Added (the card): by unit, the platforms of its gate and those the settings leave out."
+              }
+            }
+          },
+          "description": "By repository."
+        }
+      },
+      "required": [
+        "gate"
+      ]
+    },
+    "landing": {
+      "type": "object",
+      "description": "Added (the card).",
+      "properties": {
+        "overriders": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+            "description": "A hub identity, as v2's check_publisher (crates/proto/src/events.rs) has it."
+          },
+          "description": "Who may override: the hub identities the lander obeys req.lander.override from."
+        }
+      },
+      "required": [
+        "overriders"
+      ]
+    }
+  },
+  "required": [
+    "github",
+    "landing"
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "unit": "builder",
+  "request": [
+    {
+      "name": "req.*.*",
+      "senders": [
+        "operator"
+      ]
+    }
+  ]
+}

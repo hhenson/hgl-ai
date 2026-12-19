@@ -1,0 +1,7 @@
+{
+  "name": "tree",
+  "job": "Keeps trees.",
+  "platforms": [
+    "linux"
+  ]
+}

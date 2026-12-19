@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "ov-20261218-060",
+    "kind": "req.usage.override",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "operator",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.operator.ov-20261218-060"
+  },
+  "body": {
+    "way": "rewrite",
+    "item": {
+      "runtime": "codex",
+      "id": "0a1b2c3d4e5f"
+    },
+    "value": {
+      "buckets": [
+        {
+          "scope": "all",
+          "window": "5h",
+          "used_pct": 0
+        }
+      ]
+    },
+    "reason": "the probe read a stale page"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "env": {
+    "id": "trig-20261218T170000Z-console-000000042",
+    "kind": "req.scheduler.trigger",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "console",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.console.trig-20261218T170000Z-console-000000042"
+  },
+  "body": {
+    "schedule": "watch",
+    "by": "owner-login"
+  }
+}

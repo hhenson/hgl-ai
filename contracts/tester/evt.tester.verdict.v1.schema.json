@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.tester.verdict: release tests of one build, or the rehearsal of one release set, passed or failed (tester card). The body is v2's `Summary` (`summary.v1`), filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`; beside it the verdict, from v2's `VerdictValue` and `VerdictWord` (the verdict line at `verdict_key`). Left out of `VerdictValue`: `main` (`base_sha`), `recipe` (the build's), `delivery` and `until` (a stored verdict's; the record has `completion`). A verdict counts only with the build it tested, and while neither record says `replaced`. A verdict judges every test that its scope selects: no step chose its tests by changed path (`changed_paths`, v2's narrowed run, which `VerdictValue::of` refuses as a verdict). A rehearsal runs for its own request and states no other run's work (no `reused`): redelivery of one request returns its own run. A rehearsal's `set` is also checked by its reader (deploy, before it rolls), as no schema word can: at least one unit; no unit named twice (one version per unit, page 3: one commit per unit); every unit with one build for each platform that any unit of the set has, the same platforms for all, and no platform twice; each build one of that unit, at that version, on that platform and processor, by its record (`doc.builder.build`: `unit`, `version`, `platform`, `arch`); and `deploy` one of the builds of the unit `deploy` in `units`.",
+  "$ref": "../builder/summary.v1.schema.json",
+  "type": "object",
+  "properties": {
+    "build": {
+      "description": "v2 `VerdictValue.id`, renamed because `id` names the run: the build whose artifacts were tested.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "builder": {
+      "description": "v2 `VerdictValue.builder`: the builder host that made that build.",
+      "type": "string",
+      "pattern": "^[a-z0-9_-]{1,24}$"
+    },
+    "full": {
+      "description": "v2 `VerdictValue.full`: the build tested ran every step, none left out by path.",
+      "type": "boolean"
+    },
+    "kind": {
+      "description": "Added (card): `release`, a unit's `tests.toml` whole (for `purpose` `nightly`, its night-only lines); `rehearsal`, deploy's recipe on a release set; `custom`, a role's run (no verdict).",
+      "enum": ["release", "rehearsal"]
+    },
+    "purpose": {
+      "description": "Added: the run's purpose. The purpose of the build tested, or `nightly` for the night's run of the night-only lines of `tests.toml` (`on = [\"nightly\"]`) on the scheduler's tick (#2405). Ready, a gate and a roll read only a release verdict: never a `nightly` one, which leaves the build's own verdict as it was.",
+      "enum": ["iterate", "ready", "gate", "custom", "release", "artifact", "nightly"]
+    },
+    "unit": {
+      "description": "Added (card): the unit.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "set": {
+      "description": "Added; no v2 source (v2 tests one repository's build): a release set, each unit at its version by the builds of its artifacts, one per platform.",
+      "type": "object",
+      "properties": {
+        "units": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+              "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+              "builds": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "platform": {"enum": ["linux", "macos", "windows"]},
+                    "arch": {"enum": ["x86_64", "aarch64"]},
+                    "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+                  },
+                  "required": ["platform", "arch", "build"]
+                }
+              }
+            },
+            "required": ["unit", "version", "builds"]
+          }
+        },
+        "deploy": {
+          "description": "The build of deploy whose artifact carries the rehearsal's recipe.",
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+        }
+      },
+      "required": ["units", "deploy"]
+    },
+    "notify": {
+      "description": "v2 `BuildJob.notify`, carried on (added): the seat that gets the `build` or `test` note.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "replaces": {
+      "description": "Added (card, `fresh`): the run whose work this replaces.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "worktree_trigger": {
+      "description": "Added: the run's scope, v2 `Trigger` as `req.tester.run` names it. `nightly`: the night-only lines, and only with `purpose` `nightly`; `full` or absent: `tests.toml` whole.",
+      "enum": ["full", "nightly"]
+    },
+    "status": {
+      "description": "v2 `BuildStatus`, narrowed to `pass` or `fail`.",
+      "enum": ["pass", "fail"]
+    },
+    "steps": {
+      "items": {"properties": {"changed_paths": {"type": "null"}}}
+    },
+    "word": {
+      "description": "v2 `VerdictWord` (`VerdictWord::of` the status), so it equals `status`: `pass` or `fail`. `not-run` is `evt.tester.not_run`; `running` is no event.",
+      "enum": ["pass", "fail"]
+    }
+  },
+  "required": ["word", "kind", "recipe_rev", "arch"],
+  "oneOf": [
+    {
+      "description": "Release tests of a gate, a release or an artifact build: `tests.toml` whole, on the build's head merged onto `base_sha`.",
+      "properties": {
+        "kind": {"const": "release"},
+        "purpose": {"enum": ["gate", "release", "artifact"]},
+        "worktree_trigger": {"enum": ["full", null]}
+      },
+      "required": ["build", "purpose", "unit", "base_sha"],
+      "oneOf": [
+        {"properties": {"status": {"const": "pass"}, "word": {"const": "pass"}}},
+        {"properties": {"status": {"const": "fail"}, "word": {"const": "fail"}}}
+      ]
+    },
+    {
+      "description": "Release tests of a Ready build: `tests.toml` whole, on the pushed head, with no merge (no `base_sha`).",
+      "properties": {
+        "kind": {"const": "release"},
+        "purpose": {"const": "ready"},
+        "worktree_trigger": {"enum": ["full", null]},
+        "base_sha": {"type": "null"}
+      },
+      "required": ["build", "purpose", "unit"],
+      "oneOf": [
+        {"properties": {"status": {"const": "pass"}, "word": {"const": "pass"}}},
+        {"properties": {"status": {"const": "fail"}, "word": {"const": "fail"}}}
+      ]
+    },
+    {
+      "description": "The night's run: the night-only lines of `tests.toml` on the build. It is no release verdict of the build.",
+      "properties": {
+        "kind": {"const": "release"},
+        "purpose": {"const": "nightly"},
+        "worktree_trigger": {"const": "nightly"}
+      },
+      "required": ["build", "purpose", "unit", "worktree_trigger"],
+      "oneOf": [
+        {"properties": {"status": {"const": "pass"}, "word": {"const": "pass"}}},
+        {"properties": {"status": {"const": "fail"}, "word": {"const": "fail"}}}
+      ]
+    },
+    {
+      "description": "A rehearsal of `set`: deploy's recipe, whole. No night-only selector and no build purpose.",
+      "properties": {
+        "kind": {"const": "rehearsal"},
+        "worktree_trigger": {"enum": ["full", null]},
+        "purpose": {"type": "null"},
+        "reused": {"type": "null"}
+      },
+      "required": ["set"],
+      "oneOf": [
+        {"properties": {"status": {"const": "pass"}, "word": {"const": "pass"}}},
+        {"properties": {"status": {"const": "fail"}, "word": {"const": "fail"}}}
+      ]
+    }
+  ]
+}

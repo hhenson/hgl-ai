@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000067",
+    "kind": "req.tester.again",
+    "v": 1,
+    "time": "20261218T164107Z",
+    "sender": "coordinator",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.coordinator.67"
+  },
+  "body": {"id": "20261218-172240-4b5c6d"}
+}
