@@ -66,11 +66,13 @@ pub fn wants_base(job: &BuildJob, off_default_branch: bool) -> bool {
 /// was chosen. A head that is the default branch's own head, with no pull request, is a
 /// build of that branch and keeps none; a pull request at that head takes it (nothing
 /// changed, so path-filtered steps are unrelated). Err: a pull-request build that still
-/// has no base, which is refused rather than run in full.
+/// has no base, which is refused rather than run in full. `seat`: a seat is refused a
+/// base-less pull-request build anyway (hgl-ai#2471), so it is not offered `--base none`.
 pub fn admit_base(
     job: &mut BuildJob,
     off_default_branch: bool,
     default: Option<DefaultBase>,
+    seat: bool,
 ) -> Result<Option<DefaultBase>, String> {
     if !wants_base(job, off_default_branch) {
         return Ok(None);
@@ -84,8 +86,14 @@ pub fn admit_base(
         None if job.issue > 0 => Err(format!(
             "refused: a build of {} #{} with no base would run every step unselected, and its \
              default branch's head could not be read; give `--base main` (or the base it \
-             merges onto), or `--base {NO_BASE}` to run every step on purpose",
-            job.repo, job.issue
+             merges onto), or {}",
+            job.repo,
+            job.issue,
+            if seat {
+                "name the steps with `--steps`".to_owned()
+            } else {
+                format!("`--base {NO_BASE}` to run every step on purpose")
+            }
         )),
         None => Ok(None),
     }
@@ -120,7 +128,7 @@ mod tests {
             at_ready: false,
             reply_to: hgl_ai_proto::build::reply_seat("20261219-140000-abcdef").unwrap(),
             notify: None,
-            requester: "w29@linux192".into(),
+            requester: "seat@host".into(),
         }
     }
 
@@ -152,12 +160,18 @@ mod tests {
     #[test]
     fn a_base_less_pull_request_build_takes_the_default_head() {
         let mut j = job();
-        assert_eq!(admit_base(&mut j, false, Some(main())), Ok(Some(main())));
+        assert_eq!(
+            admit_base(&mut j, false, Some(main()), false),
+            Ok(Some(main()))
+        );
         assert_eq!(j.base.as_deref(), Some(MAIN));
         // Off the default branch with no pull request too.
         let mut j = job();
         j.issue = 0;
-        assert_eq!(admit_base(&mut j, true, Some(main())), Ok(Some(main())));
+        assert_eq!(
+            admit_base(&mut j, true, Some(main()), false),
+            Ok(Some(main()))
+        );
         assert_eq!(j.base.as_deref(), Some(MAIN));
     }
 
@@ -178,19 +192,23 @@ mod tests {
             let mut j = job();
             set(&mut j);
             let before = j.clone();
-            assert_eq!(admit_base(&mut j, true, Some(main())), Ok(None), "case {i}");
+            assert_eq!(
+                admit_base(&mut j, true, Some(main()), false),
+                Ok(None),
+                "case {i}"
+            );
             assert_eq!(j, before, "case {i}");
         }
         // The default branch itself, with no pull request, is a full build as before.
         let mut j = job();
         j.issue = 0;
-        assert_eq!(admit_base(&mut j, false, Some(main())), Ok(None));
-        assert_eq!(admit_base(&mut j, false, None), Ok(None));
+        assert_eq!(admit_base(&mut j, false, Some(main()), false), Ok(None));
+        assert_eq!(admit_base(&mut j, false, None, false), Ok(None));
         assert_eq!(j.base, None);
         // The default branch's own head, with no pull request, is a build of that branch.
         let mut j = job();
         (j.head, j.issue) = (MAIN.into(), 0);
-        assert_eq!(admit_base(&mut j, true, Some(main())), Ok(None));
+        assert_eq!(admit_base(&mut j, true, Some(main()), false), Ok(None));
         assert_eq!(j.base, None);
     }
 
@@ -200,7 +218,10 @@ mod tests {
         for off in [false, true] {
             let mut j = job();
             j.head = MAIN.into();
-            assert_eq!(admit_base(&mut j, off, Some(main())), Ok(Some(main())));
+            assert_eq!(
+                admit_base(&mut j, off, Some(main()), false),
+                Ok(Some(main()))
+            );
             assert_eq!(j.base.as_deref(), Some(MAIN));
         }
     }
@@ -208,7 +229,7 @@ mod tests {
     #[test]
     fn a_pull_request_build_with_no_readable_default_is_refused() {
         let mut j = job();
-        let why = admit_base(&mut j, true, None).unwrap_err();
+        let why = admit_base(&mut j, true, None, false).unwrap_err();
         assert!(
             why.starts_with("refused: a build of hgl-ai #2497 with no base"),
             "{why}"
@@ -218,8 +239,15 @@ mod tests {
             "{why}"
         );
         assert_eq!(j.base, None);
+        // A seat, refused `--base none` anyway (hgl-ai#2471), is offered the steps instead.
+        let why = admit_base(&mut j, true, None, true).unwrap_err();
+        assert!(
+            why.contains("`--base main`") && why.contains("`--steps`"),
+            "{why}"
+        );
+        assert!(!why.contains("--base none"), "{why}");
         // Off the default branch with no pull request it runs as before.
         j.issue = 0;
-        assert_eq!(admit_base(&mut j, true, None), Ok(None));
+        assert_eq!(admit_base(&mut j, true, None, false), Ok(None));
     }
 }

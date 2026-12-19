@@ -16,7 +16,7 @@ fn job() -> BuildJob {
         "recipe_rev": 3,
         "keep_going": false,
         "reply_to": hgl_ai_proto::build::reply_seat(id).unwrap(),
-        "requester": "w29@linux192",
+        "requester": "seat@host",
     }))
     .unwrap()
 }
@@ -40,6 +40,7 @@ fn admit(
         job,
         base,
         recipe_rev,
+        None,
         || branch.map(str::to_owned),
         || default,
     )
@@ -60,6 +61,7 @@ fn base_none_a_revision_run_and_excluded_kinds_read_nothing_and_keep_no_base() {
             j,
             base,
             rev,
+            None,
             || panic!("branch read"),
             || panic!("default read"),
         )
@@ -118,4 +120,40 @@ fn origin_names_the_repository_whatever_its_case() {
     assert!(same_repo("Demo-Repo", "demo-repo"));
     assert!(same_repo("demo_Lib", "DEMO_lib"));
     assert!(!same_repo("demo-repo", "demo-lib"));
+}
+
+/// r26 round 2: a seat's request is refused (hgl-ai#2471) only when it is still a bare
+/// pull request; the admission and the refusal share one classification.
+#[test]
+fn a_seat_is_refused_only_a_pull_request_build_left_with_no_base() {
+    let seat = Seat::new("seat").unwrap();
+    let as_seat = |j: &mut BuildJob, base: Option<&str>, rev: Option<u64>| {
+        admit_request_base(
+            j,
+            base,
+            rev,
+            Some(&seat),
+            || Some("task".into()),
+            || Some(main()),
+        )
+    };
+    // Its ordinary PR build is based, so not refused.
+    let mut j = job();
+    assert_eq!(as_seat(&mut j, None, None).unwrap(), Some(main()));
+    assert_eq!(j.base.as_deref(), Some(MAIN));
+    // A `--recipe-rev` run with no `--steps` keeps no base and is not refused either: the
+    // builder sees every step of the revision named.
+    let mut j = job();
+    assert_eq!(as_seat(&mut j, None, Some(7)).unwrap(), None);
+    assert_eq!(j.base, None);
+    // `--base none` from a seat is the bare build the builder refuses.
+    let mut j = job();
+    let e = as_seat(&mut j, Some(request::NO_BASE), None).unwrap_err();
+    assert_eq!(crate::cmd::exit_code_for(&e), 3, "{e:#}");
+    assert!(format!("{e:#}").contains("build gate"), "{e:#}");
+    // With no readable default the seat is offered `--steps`, not `--base none`.
+    let mut j = job();
+    let e = admit_request_base(&mut j, None, None, Some(&seat), || None, || None).unwrap_err();
+    assert_eq!(crate::cmd::exit_code_for(&e), 3, "{e:#}");
+    assert!(!format!("{e:#}").contains("--base none"), "{e:#}");
 }

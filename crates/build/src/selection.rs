@@ -1033,7 +1033,7 @@ run = "true"
             branch: "main".into(),
             sha: main.clone(),
         };
-        let chosen = crate::request::admit_base(&mut job, false, Some(default.clone()));
+        let chosen = crate::request::admit_base(&mut job, false, Some(default.clone()), true);
         assert_eq!(chosen, Ok(Some(default)));
         assert_eq!(job.base.as_deref(), Some(main.as_str()));
         let trigger = job_trigger(&job, job.base.clone());
