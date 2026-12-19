@@ -6,7 +6,8 @@
 //! and `Recipe::validate`, with the same checks. Changed: `Platform`, `check_repo`,
 //! `check_head` and `parse_duration` are copied here (this unit links no crate of v2);
 //! the fields that `contracts/builder/file.builder.recipe.v1` and `step.v1` add are
-//! `unit`, `left_out`, and a step's `arch`, `target` and `package`; `tests.toml` is read
+//! `unit`, `left_out`, and a step's `arch`, `target` and `package`; `release` (hgl-ai#2441)
+//! is v2's, with its checks; `tests.toml` is read
 //! as `file.tester.tests.v1`: the same, with `unit` and none of `inert`, `source`, `git`,
 //! `generated` and `left_out`. Not carried: what plans or runs a build (`plan`,
 //! `applies`, `run_for`, `time_limit`, `budget`, `memcap_bytes`, `job_bytes`,
@@ -130,10 +131,25 @@ pub struct Recipe {
     /// Files the repository generates, each set with the step that checks them.
     #[serde(default, rename = "generated", skip_serializing_if = "Vec::is_empty")]
     pub generated: Vec<Generated>,
+    /// What v2 added for hgl-ai#2441: a change to one of its paths is a release cut, gated
+    /// on the nightly's steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
     /// Added (`file.builder.recipe.v1`): each platform, release target or package left
     /// out, with who decided, when and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<LeftOut>,
+}
+
+/// v2's `Release` (hgl-ai#2441): what makes a pull request a release cut, and the steps
+/// its passing builds must hold. Only the form is checked here; the builder plans it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Release {
+    /// Repository-relative files or directories, no patterns.
+    pub paths: Vec<String>,
+    /// Steps that must have passed, each for the platforms it applies to.
+    pub steps: Vec<String>,
 }
 
 /// One entry of `left_out` (`file.builder.recipe.v1`).
@@ -549,6 +565,20 @@ fn generated_path_ok(path: &str) -> bool {
 }
 
 impl Step {
+    /// Runs on `p`: listed (or no list) and a command for it (v2's `applies`).
+    fn applies(&self, p: Platform) -> bool {
+        let name = match p {
+            Platform::Linux => "linux",
+            Platform::Macos => "macos",
+            Platform::Windows => "windows",
+        };
+        self.platforms.as_ref().is_none_or(|ps| ps.contains(&p))
+            && match &self.run {
+                Run::One(_) => true,
+                Run::PerPlatform(m) => m.contains_key(name) || m.contains_key("default"),
+            }
+    }
+
     pub fn needs(&self) -> Vec<Need> {
         self.needs
             .iter()
@@ -573,6 +603,7 @@ impl Recipe {
             ("source", !r.sources.is_empty()),
             ("git", !r.git_dependencies.is_empty()),
             ("generated", !r.generated.is_empty()),
+            ("release", r.release.is_some()),
             ("left_out", !r.left_out.is_empty()),
         ];
         if let Some((field, _)) = refused.iter().find(|(_, set)| *set) {
@@ -587,6 +618,46 @@ impl Recipe {
         let r: Recipe = toml::from_str(text).map_err(|e| RecipeError::Parse(e.to_string()))?;
         r.validate()?;
         Ok(r)
+    }
+
+    /// v2's checks of `[release]`: plain paths, nightly steps of the recipe, and a release
+    /// step on every platform the recipe has steps for.
+    fn validate_release(&self, release: &Release) -> Result<(), RecipeError> {
+        let at = |m: &str| RecipeError::Invalid(format!("release: {m}"));
+        if release.paths.is_empty() || !release.paths.iter().all(|p| generated_path_ok(p)) {
+            return Err(at("paths must be repository-relative files or directories"));
+        }
+        if release.steps.is_empty() {
+            return Err(at("steps must be nonempty"));
+        }
+        for n in &release.steps {
+            let Some(step) = self.steps.iter().find(|s| s.name == *n) else {
+                return Err(at(&format!("step {n:?} is not in the recipe")));
+            };
+            if step
+                .on
+                .as_deref()
+                .is_some_and(|on| !on.contains(&StepTrigger::Nightly))
+            {
+                return Err(at(&format!("step {n:?} does not run in the nightly")));
+            }
+        }
+        for (p, name) in [
+            (Platform::Linux, "linux"),
+            (Platform::Macos, "macos"),
+            (Platform::Windows, "windows"),
+        ] {
+            let held = release
+                .steps
+                .iter()
+                .any(|n| self.steps.iter().any(|s| s.name == *n && s.applies(p)));
+            if self.steps.iter().any(|s| s.applies(p)) && !held {
+                return Err(at(&format!(
+                    "no release step runs on {name}, where the recipe has steps"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), RecipeError> {
@@ -648,6 +719,9 @@ impl Recipe {
             && !inert.iter().all(|p| path_pattern_ok(p))
         {
             return bad("inert must be repository-relative globs".into());
+        }
+        if let Some(release) = &self.release {
+            self.validate_release(release)?;
         }
         let mut seen = BTreeSet::new();
         let mut declared = BTreeSet::new();
@@ -846,6 +920,49 @@ time = "40m"
             ]
         );
         assert_eq!(parse_duration("40m"), Some(2400));
+    }
+
+    /// hgl-ai#2441: `[release]` reads as v2 reads it, its mistakes are refused, and any
+    /// other unknown table still is.
+    #[test]
+    fn a_release_declaration_is_read_and_checked_as_v2_does() {
+        let base = "repo = \"x\"\n[release]\npaths = [\"docs/releases\"]\nsteps = [\"full\"]\n\
+                    [[step]]\nname = \"quick\"\nrun = \"x\"\non = [\"pull-request\"]\n\
+                    [[step]]\nname = \"full\"\nrun = \"x\"\non = [\"nightly\", \"release\"]\n";
+        let r = Recipe::parse(base).unwrap();
+        assert_eq!(r.release.as_ref().unwrap().paths, ["docs/releases"]);
+        let text = toml::to_string(&r).unwrap();
+        assert_eq!(Recipe::parse(&text).unwrap(), r);
+        // Where `full` runs on linux alone, a macOS step has no release step beside it.
+        let mac = format!(
+            "{}platforms = [\"linux\"]\n[[step]]\nname = \"mac\"\nrun = \"x\"\nplatforms = [\"macos\"]\n",
+            base
+        );
+        let bad = [
+            (base.replace("docs/releases", "docs/*"), "paths"),
+            (base.replace("steps = [\"full\"]", "steps = []"), "nonempty"),
+            (
+                base.replace("steps = [\"full\"]", "steps = [\"gone\"]"),
+                "not in the recipe",
+            ),
+            (
+                base.replace("steps = [\"full\"]", "steps = [\"quick\"]"),
+                "nightly",
+            ),
+            (mac, "no release step runs on macos"),
+            (base.replace("[release]", "[nonsense]"), "unknown field"),
+        ];
+        for (text, why) in bad {
+            let msg = match Recipe::parse(&text) {
+                Err(e) => e.to_string(),
+                Ok(r) => r
+                    .validate()
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default(),
+            };
+            assert!(msg.contains(why), "{why}: {msg}");
+        }
     }
 
     #[test]
