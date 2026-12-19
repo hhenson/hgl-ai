@@ -225,18 +225,19 @@ the owner any that should be the owner's.
    tasks in hand for the fleet. A task takes one place of N from the decision that starts
    it until it lands or closes, and its implementor, its reviewers, its debugger and its
    test writer take no further place. N = 10 is ten tasks in flight, and a task in review
-   holds one place. That is the work slot of the owner's rule of 2026-12-15
-   (hgl-ai#2268). The rest is read from that answer, by the architect (hgl-ai#2452,
-   comment 86988). A limit of an account, which can be set for one model on an account,
-   counts the workers that are bound to it, each from its binding until its task is over:
-   "one Claude on the Agy account at a time" is one task on that account until it lands.
-   The limits carry what the owner expects of the workers, so no second count, of workers
-   for the fleet, is added. Should one be wanted, it is one more row of the rules. A
-   control seat counts against the limit of its account and not against N. The cap of
-   open pull requests for a repository (coordinator 5) stands beside N, as a row of its
-   own: N is for the fleet, and counts a task from its start. A pin update takes no place
-   of N. That is the designer's: it follows a landing, runs no model, and its worker has
-   no account.
+   holds one place. That is the work slot of the owner's rule of 2026-12-15 (hgl-ai#2268).
+   The rest is read from that answer, by the architect (hgl-ai#2452, comment 86988). A
+   limit of an account, which can be set for one model on an account, counts the workers
+   that are bound to it, each from its binding until its task is over: "one Claude on the
+   Agy account at a time" is one task on that account until it lands. The limits carry
+   what the owner expects of the workers, so no second count, of workers for the fleet, is
+   added. Should one be wanted, it is one more row of the rules. A control seat counts
+   against the limit of its account and not against N. The cap of open pull requests for a
+   repository (coordinator 5) stands beside N, as a row of its own: N is for the fleet,
+   and counts a task from its start. A pin update takes no place of N. That is the
+   designer's: it follows a landing, runs no model, and its worker has no account. One
+   whose gate or review fails is made a task with an implementor, and takes a place from
+   that decision, made only while N has room (the architect, hgl-ai#2447, comment 87071).
 2. **Reviews are not starved.** A review takes no place of N, so it never waits for N. It
    needs an account, and there room goes first to the work nearest a landing: a final
    review, a review, an ask of a debugger or a test writer, and then a new task. That
@@ -249,10 +250,11 @@ the owner any that should be the owner's.
    that has not yet written only where a family is still left to review.
 3. **More names by the same rule.** A stage of review beyond the owner's two is
    `review-<stage>-<repo>#N`: the light check of review 2 is `review-light-`. A task has
-   one worker of a name at a time. The owner's "tester role" is the role that v3 calls
-   the test writer, since the **tester** is a unit, which runs tests and has no model.
-   Its worker is `test-<repo>#N`. The pin updater's is `pin-<repo>#N`: it runs no model,
-   has no account, and is a writer of no family.
+   one worker of a name at a time. The owner's "tester role" is the role that v3 calls the
+   test writer, since the **tester** is a unit, which runs tests and has no model. Its
+   worker is `test-<repo>#N`. The pin updater's is `pin-<repo>#N`: it runs no model, has
+   no account, and is a writer of no family. Its binding names a host alone, and its turns
+   run under the bridge's own user.
 4. **A worker keeps its name when it is bound again,** and the binding has a number.
    Four things bind a worker again: its account ran out (decision 4), its task moved up
    a class (coordinator 14), a later ask of a debugger or a test writer names a build
@@ -397,13 +399,17 @@ the owner any that should be the owner's.
     the task's one tree. `hgl-ai install login`, with the runtime and the user, sets a
     login up, the bridge reports it, and the rules document checks the account's row
     against that. A control seat is placed by its account and its row names no host.
-31. **A round end that is owed does not stop a bind on the same host.** The handover
-    names the last pushed head and that a round end is owed, the new binding's first
-    turn pushes it, and the old session is kept until then. The owed work is recorded
-    under the turn that left it. The coordinator takes only accounts on that host.
+31. **A round end that is owed does not stop a bind on the same host.** The handover names
+    the last pushed head and that a round end is owed, the new binding's first turn pushes
+    it, and the old session is kept until then. The owed work is recorded under the turn
+    that left it: that turn's end stands as it was published, and the bridge states apart
+    that its round end is done, with the head. The coordinator takes only accounts on that
+    host.
 32. **A turn's end is decided before it is published.** The bridge writes the outcome in
-    the worker's document, guarded by the binding, and publishes what the document has.
-    So a turn that was written over has one end on the hub, and it says displaced.
+    the worker's document, guarded by the binding, publishes what the document has, and
+    then marks it published: one order. A bind that writes over a turn decides that turn's
+    end, displaced, and its bridge publishes it. So a turn that was written over has one
+    end on the hub, and the next turn waits for no host that is away.
 
 ## The fleet seen by task
 

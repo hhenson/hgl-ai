@@ -174,12 +174,13 @@ sequenceDiagram
   bridge runs the round end again, alone, with no note and no model: at once, and when it
   starts. Where the forge still refuses, the worker's next turn there is given the
   refusal, and its round end pushes what is owed. Work that a turn left is that turn's,
-  whoever commits or pushes it: the owed round end is done and published under the turn
-  that owes it, with its binding and its family, and the next turn starts at the head that
-  it left. Until the forge has the push, no other worker takes a turn in that tree, and
-  the worker is bound again only on its own host. The watcher reports one that stays owed.
-  Where the host is gone, the operator's `step` with `--over` binds the worker over it,
-  and the record says that work was left on that host.
+  whoever commits or pushes it. The turn's end stays as it was published, once. That its
+  round end was done is a statement of its own, which names the turn that owed, its
+  binding, its family and the head committed for it. The next turn starts at that head.
+  Until the forge has the push, no other worker takes a turn in that tree, and the worker
+  is bound again only on its own host. The watcher reports one that stays owed. Where the
+  host is gone, the operator's `step` with `--over` binds the worker over it, and the
+  record says that work was left on that host.
 - A worker's turn continues its session, in the task's tree. The turn request carries the
   binding: the account, the model and the session. A new session starts with the context
   layers in their order: the core, the project's, the role's, and then the task
@@ -214,7 +215,7 @@ sequenceDiagram
     Rv->>A: evt.roles.receipt
     A->>A: posts the review at that head
     alt findings
-        C->>B: note.impl-TASK sendback (findings, head)
+        C->>B: sendback note to the seat that wrote, impl-TASK or a control seat (findings, head)
     else clean
         C->>L: req.lander.land (pull request, head)
     end
@@ -243,21 +244,24 @@ sequenceDiagram
   its bindings, and a control seat's on a task that it works itself. The coordinator
   chooses the reviewer against them and the lander checks the receipt against them.
 - **A part of that history is not enough.** Each such turn's end names the head at which
-  it started and the head that it pushed. The lander counts a review only where the
-  turns that it holds make an unbroken chain from `main` to the reviewed head. A turn
-  whose event was lost or set aside, and a push by another hand, break the chain. Then
-  who wrote the change is not known, the review is missing, and the status names the
-  head at which the chain breaks. The bridge can give the missing turns again from the
-  workers' documents (`hgl-ai bridge override turns TASK`), which keep each turn's end
-  as it was published.
-- **A link is the turn that wrote, not the turn that pushed.** A turn's end names the
-  head that its round end left, pushed or not. Where a first account could not push
-  and a second pushes its commit with a fix, the first turn's link ends at that commit
-  and the second starts there. With the first turn's end missing the chain breaks, so
-  the first family never reviews its own work.
+  it started and the head that its round end left. The lander counts a review only where
+  the turns that it holds make an unbroken chain from `main` to the reviewed head. A turn
+  whose event was lost or set aside, and a push by another hand, break the chain. Then who
+  wrote the change is not known, the review is missing, and the status names the head at
+  which the chain breaks. The bridge can give the missing turns again from the workers'
+  documents (`hgl-ai bridge override turns TASK`), which keep each turn's end as it was
+  published.
+- **A link is the turn that wrote, not the turn that pushed.** A turn's end names the head
+  that its round end left, pushed or not. Where a first account could not push and a
+  second pushes its commit with a fix, the first turn's link ends at that commit and the
+  second starts there. The first turn's end is never published again: where it left its
+  work uncommitted, the head of its link is in the bridge's statement that its round end
+  was done, which the chain then needs too. With the first turn's end missing the chain
+  breaks, so the first family never reviews its own work.
 - A send-back goes to the seat that wrote: `impl-<repo>#N`, or for a task that a control
   seat works itself, a design or a change to a layer, that seat. Such a task has no
-  implementor, and none is bound for it.
+  implementor, and none is bound for it. A pin update's worker answers nothing: what fails
+  on its change goes to an implementor that the coordinator binds for it (workflow 5).
 - A final round, where the rules ask for one, is a worker of its own,
   `review-final-<repo>#N`. It is bound when the reviewer's receipt is clean, and it has
   none of the reviewer's context. Which changes get a final round, and which model takes
@@ -429,8 +433,17 @@ sequenceDiagram
   that takes a `pin` note runs no model, and its change goes through the gate like any
   other. Its worker is `pin-<repo>#N`, bound to a host and to no account. Its turns are
   stamped as any worker's, with no family. So its push is a link of the lander's chain
-  that adds no writer, and where no family wrote a change, a receipt of any family
-  counts.
+  that adds no writer, and where no family wrote a change, a receipt of any family counts.
+  The pin worker has no account and no model: its bind names a host alone, and its turns
+  run under the bridge's own user.
+- **A pin update that fails becomes a task.** The pin worker answers no finding. Where the
+  gate fails on a pin update, or a review of it has findings, the coordinator sends it
+  nothing and binds an implementor for the change, `impl-<repo>#N`. That is the start of a
+  task: it is made only while N has room and the reviews can still be bound, and the task
+  holds a place of N from that decision (the architect, hgl-ai#2447, comment 87071). Until
+  then the pin update waits for room in the count, and the picture says so. The
+  implementor's first note is the send-back, and it works on from the head that the pin
+  worker pushed.
 - A merge by the owner's own hand goes round the lander, by the owner's right on the
   forge. The lander records it as `evt.lander.landed`, marked as the owner's, so what
   follows a landing follows it too.
@@ -947,10 +960,12 @@ sequenceDiagram
   by its revision, in the same guarded write that ends a turn, and a reader takes no
   other. So a turn that `--over` wrote over has no handoff record named and no round end
   written when it ends, whenever its writes arrive. A turn's end is decided in the
-  worker's document before it is published, so the hub has one end for such a turn, and
-  it says displaced. A copy of a session under a login is one binding's. So a release
-  that comes late removes its own copy and no other, also where the worker has gone
-  from a first account to a second and back.
+  worker's document before it is published. The bind that writes over a turn decides that
+  turn's end, displaced, and the bridge that took the bind publishes it. So the hub has
+  one end for such a turn, and the worker's next turn waits for no host that is away. A
+  copy of a session under a login is one binding's. So a release that comes late removes
+  its own copy and no other, also where the worker has gone from a first account to a
+  second and back.
 - `task-only` needs nothing of the first binding. So a first host that does not answer
   holds no handover back. Its bridge forgets its copy of the session when it is back and
   the new binding is proven.
@@ -984,8 +999,10 @@ sequenceDiagram
   wait for the push: the bundle names the last head that the forge has and says that a
   round end is owed. The new binding's first turn is given the refusal. It first does the
   owed round end, which is recorded as the work of the turn that left it, under the first
-  account's family. Its own work starts at that head, and its round end pushes both. The
-  old session is released only when the new binding is proven and that push is done.
+  account's family: that turn's end stays as it was published, and the bridge states apart
+  that its round end is done, with the head. Its own work starts at that head, and its
+  round end pushes both. The old session is released only when the new binding is proven
+  and that push is done.
 - **The task's end releases what is left.** A binding at `task-only` that no turn with a
   model follows is never proven: the pass of a `ready` build and the `landed` note run
   none. So the clearing of the worker ends every binding, and each bridge has the
