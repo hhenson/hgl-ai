@@ -36,7 +36,10 @@
         "name": "pack",
         "status": "pass",
         "exit": 0,
-        "wall_ms": 8000
+        "wall_ms": 8000,
+        "artifacts": [
+          "artifacts/pack/tests/probe-recipe"
+        ]
       }
     ],
     "errors_total": 0,

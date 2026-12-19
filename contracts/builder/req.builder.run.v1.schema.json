@@ -46,7 +46,7 @@
       "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$"
     },
     "worktree_trigger": {
-      "description": "v2 `Trigger`, under v2's wire name `worktree_trigger` (a name from before v2's version 5, when only a worktree build named one): which steps run by their `on`. As v2's `BuildJob::check`, only a build of the role's tree (`worktree: true`, no `base`) names one: a `pull_request` trigger with no `base` and `full` false, and `manual` only with named `steps`. Without one the builder selects as v2's `job_trigger`: a gate, Ready and any build naming an `issue` as `pull_request`, with `full` the request's (true: none left out by path), so every step with `on = [\"pull-request\"]`, #2419's v3 checks among them, runs in each gate and Ready build; a release as `release_tag`; an artifact, a commit of `main` with no issue, as `full` (v2's push to `main`).",
+      "description": "v2 `Trigger`, under v2's wire name `worktree_trigger` (a name from before v2's version 5, when only a worktree build named one): which steps run by their `on`. As v2's `BuildJob::check`, only a role's build names one. `manual` needs named `steps` (at least one) and gives no verdict, on an `iterate` build of a pushed `head` (v2's remote `--steps` run) or of the role's tree; it bypasses both the `on` and the path filters (v2's `plan_by`), so exactly the named steps run. Any other trigger only on the role's tree (`worktree: true`, no `base`): a `pull_request` trigger with no `base` and `full` false. Without one the builder selects as v2's `job_trigger`: a gate, Ready and any build naming an `issue` as `pull_request`, with `full` the request's, or true where a build that gives no verdict names `steps` (its named steps all run; true: none left out by path), so every step with `on = [\"pull-request\"]`, #2419's v3 checks among them, runs in each gate and Ready build; a release as `release_tag`; an artifact, a commit of `main` with no issue, as `full` (v2's push to `main`).",
       "oneOf": [
         {"enum": ["full", "release_tag", "workflow_dispatch", "nightly", "manual"]},
         {
@@ -170,13 +170,18 @@
       "required": ["head", "platform", "arch"]
     },
     {
-      "description": "A role's `iterate` build, for the task: of a pushed `head` (v2's ordinary build, the one a `measurement` may be), or of the role's tree (`worktree`, see `worktree_trigger`).",
+      "description": "A role's `iterate` build, for the task: of a pushed `head` (v2's ordinary build, the one a `measurement` may be; or `manual` with named steps), or of the role's tree (`worktree`, see `worktree_trigger`).",
       "properties": {"purpose": {"const": "iterate"}, "full": {"const": false}, "test": {"properties": {"release": {"type": "null"}}, "required": ["steps"]}},
       "required": ["issue"],
       "oneOf": [
         {
-          "properties": {"tree": {"type": "null"}, "worktree": {"const": false}, "worktree_trigger": {"type": "null"}},
-          "required": ["head"]
+          "description": "A pushed `head`: no trigger, or `manual` with named `steps` (v2's remote `--steps` run, `run_remote`).",
+          "properties": {"tree": {"type": "null"}, "worktree": {"const": false}},
+          "required": ["head"],
+          "oneOf": [
+            {"properties": {"worktree_trigger": {"type": "null"}}},
+            {"properties": {"worktree_trigger": {"const": "manual"}}, "required": ["worktree_trigger", "steps"]}
+          ]
         },
         {
           "properties": {"worktree": {"const": true}, "head": {"type": "null"}, "base": {"type": "null"}, "measurement": {"const": false}},

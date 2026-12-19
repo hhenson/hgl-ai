@@ -160,7 +160,7 @@
       ]
     },
     {
-      "description": "A role's `custom` build: the role's tests compiled against the artifacts of `for`. Built, it hands on the named tests for the seat in `notify`.",
+      "description": "A role's `custom` build: the role's tests compiled against the artifacts of `for`. Built, it hands on the named tests for the seat in `notify`, and its steps' `artifacts` list every file that running them needs (the packed tests, by `artifacts/<step>/<path>`), since the tester fetches them by `req.builder.artifact`, which serves only a listed path; the tester refuses a handoff whose named tests it cannot fetch.",
       "$ref": "packing.v1.schema.json",
       "properties": {"purpose": {"const": "custom"}, "without": {"type": "null"}},
       "required": ["for"],
