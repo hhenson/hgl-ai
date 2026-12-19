@@ -455,15 +455,16 @@
             "allowance",
             "family",
             "push",
-            "change"
+            "change",
+            "turn"
           ],
-          "description": "WAITING only: what it waits for: a review, a sign-off, a build or a test run that was not run, its turn in the lander's queue, the owner, a hold, room in the count or in a limit, an allowance, a family that can review, the push of an owed round end, or another change."
+          "description": "WAITING only, while nothing runs for the task. It waits for a review, a sign-off, a build or a test run that was not run, its turn in the lander's queue, the owner, a hold, room in the count or in a limit, an allowance, a family that can review, the push of an owed round end, another change, or the start of a turn. Use `turn` only when no more specific reason applies. In particular, `hold`, `allowance` and `push` take precedence, and a pending review or sign-off keeps `review` or `signoff`."
         },
         "detail": {
           "type": "string",
           "minLength": 1,
           "maxLength": 200,
-          "description": "For a person: what exactly, such as the change it waits on."
+          "description": "For `turn`, the note kind without the `note.` prefix, such as `assign`, `sendback` or `test`. Otherwise, a detail for a person, such as the change it waits on."
         }
       },
       "required": [
@@ -473,10 +474,26 @@
       ],
       "oneOf": [
         {
-          "description": "WAITING: it says for what.",
+          "description": "WAITING for a specific reason.",
           "properties": {
             "name": {
               "const": "WAITING"
+            },
+            "for": {
+              "enum": [
+                "review",
+                "signoff",
+                "build",
+                "test",
+                "queue",
+                "owner",
+                "hold",
+                "room",
+                "allowance",
+                "family",
+                "push",
+                "change"
+              ]
             }
           },
           "required": [
@@ -484,7 +501,7 @@
           ]
         },
         {
-          "description": "Any other state: nothing to wait for.",
+          "description": "Outside WAITING there is nothing to wait for.",
           "properties": {
             "name": {
               "enum": [
@@ -504,6 +521,24 @@
               "description": "Absent: no value passes an empty enum."
             }
           }
+        },
+        {
+          "description": "WAITING for a turn (#2509). The first binding (evt.bridge.seat bound) ends QUEUED and starts the wait at that event's place, even before the assign decision. For later turns the wait starts when a note for one of the task's seats is decided (evt.coordinator.decision) or taken (evt.bridge.note taken), whichever comes first. It ends when that turn starts (evt.bridge.turn started). A late decision cannot restart the wait.",
+          "properties": {
+            "name": {
+              "const": "WAITING"
+            },
+            "for": {
+              "const": "turn"
+            },
+            "detail": {
+              "pattern": "^[a-z][a-z0-9_-]*$"
+            }
+          },
+          "required": [
+            "for",
+            "detail"
+          ]
         }
       ]
     },
