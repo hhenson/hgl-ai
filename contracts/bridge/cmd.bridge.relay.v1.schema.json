@@ -687,7 +687,39 @@
                 "kind": {
                   "const": "req.builder.run"
                 }
-              }
+              },
+              "oneOf": [
+                {
+                  "required": [
+                    "tree"
+                  ],
+                  "properties": {
+                    "body": {
+                      "required": [
+                        "tree"
+                      ]
+                    }
+                  },
+                  "description": "A build of a copy: `send.tree` and the body's `tree` both, and the same (reader check)."
+                },
+                {
+                  "properties": {
+                    "tree": {
+                      "maxLength": 0,
+                      "description": "Absent."
+                    },
+                    "body": {
+                      "properties": {
+                        "tree": {
+                          "maxLength": 0,
+                          "description": "Absent."
+                        }
+                      }
+                    }
+                  },
+                  "description": "A build of the task's tree: neither names a copy."
+                }
+              ]
             }
           }
         },
@@ -859,7 +891,28 @@
                 "kind": {
                   "pattern": "^(evt|note)\\."
                 }
-              }
+              },
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "note.report"
+                    }
+                  },
+                  "required": [
+                    "tree"
+                  ],
+                  "description": "A report is always a copy's: `send.tree` names it."
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "pattern": "^(evt\\.[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+|note\\.(r|re|rep|repo|repor|[a-qs-z][a-z0-9_-]*|r[a-df-z0-9_-][a-z0-9_-]*|re[a-oq-z0-9_-][a-z0-9_-]*|rep[a-np-z0-9_-][a-z0-9_-]*|repo[a-qs-z0-9_-][a-z0-9_-]*|repor[a-su-z0-9_-][a-z0-9_-]*|report[a-z0-9_-]+))$"
+                    }
+                  },
+                  "description": "Any other event or note."
+                }
+              ]
             }
           }
         },
