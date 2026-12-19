@@ -70,9 +70,17 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
             .await?
             .context("unknown build")?;
         ensure!(d.value["host"] == cfg.host, "run shell on the build host");
-        let lane = Lane::new(cfg)?;
-        let ws = lane.take(&d.value)?;
-        let status = lane.exec.shell(&ws, &crate::driver::build_env(id, &ws))?;
+        let lane = Lane::new(cfg).await?;
+        ensure!(
+            !matches!(d.value["status"].as_str(), Some("running" | "queued")),
+            "build in progress"
+        );
+        let result = (|| -> Result<_> {
+            let (ws, _) = lane.take(&d.value)?;
+            Ok(lane.exec.shell(&ws, &crate::driver::build_env(id, &ws))?)
+        })();
+        lane.free_owned(id)?;
+        let status = result?;
         ensure!(status == 0, "shell exited {status}");
         return display(Value::Null);
     }
@@ -81,7 +89,7 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
             args.len() == 2 && args[0] == "activate",
             "recipe activate UNIT"
         );
-        Lane::new(cfg)?.refresh_recipe(&args[1])?;
+        Lane::new(cfg).await?.refresh_recipe(&args[1])?;
         return display(json!({"unit":args[1]}));
     }
     ensure!(args.is_empty(), "unexpected arguments");
@@ -103,11 +111,11 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     }
     let contracts =
         Contracts::open(std::slice::from_ref(&cfg.contracts)).map_err(anyhow::Error::msg)?;
-    let lane = Lane::new(cfg)?;
+    let lane = Lane::new(cfg).await?;
     let _lock = crate::lock::FileLock::try_lock(&lane.cfg.root.join("builder.lock"))?
         .context("already serving")?;
     let worker = Worker::new(lane);
-    let mut routing = worker.start(h.clone()).await?;
+    let mut ownership = worker.start(h.clone()).await?;
     let running = Builder::<Worker>::service(h.clone())
         .start(Builder::new(contracts, worker.clone()))
         .await?;
@@ -115,7 +123,7 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     use futures::StreamExt;
     loop {
         tokio::select! {
-            result=&mut routing=>{result??;break}
+            result=&mut ownership=>{result??;break}
             signal=tokio::signal::ctrl_c()=>{signal?;break}
             update=control.next()=>{
                 let d=update.context("control stream ended")??;
@@ -124,9 +132,8 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         }
     }
     running.stop().await?;
-    worker.withdraw(h.as_ref()).await?;
     worker.drained().await;
-    routing.abort();
+    ownership.abort();
     display(json!({"stopped":true}))
 }
 async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>) -> Result<Done> {

@@ -8,11 +8,7 @@ use hgl_ai_kit::{
     testing::player::{Contracts, Player},
 };
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
-fn script(file: &Path, run: &str) {
-    fs::write(file, format!("#!/bin/sh\nset -eu\n{run}\n")).unwrap();
-    fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
-}
+use std::{fs, path::Path, process::Command};
 fn git(src: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args([
@@ -48,7 +44,21 @@ async fn builds_packs_and_hands_off_without_testing() {
     let src = root.join("src");
     let unit = src.join("units/demo");
     fs::create_dir_all(&unit).unwrap();
-    fs::write(unit.join("unit.toml"), "name='demo'\n").unwrap();
+    fs::write(
+        unit.join("unit.toml"),
+        "name='demo'\nconsumes=['note.build.v1']\n",
+    )
+    .unwrap();
+    for owner in ["roles", "bridge"] {
+        fs::create_dir_all(src.join("contracts").join(owner)).unwrap();
+    }
+    fs::write(
+        src.join("contracts/roles/note.build.v1.schema.json"),
+        r#"{"$ref":"../bridge/shared.v1.schema.json#/properties"}"#,
+    )
+    .unwrap();
+    let imported = src.join("contracts/bridge/shared.v1.schema.json");
+    fs::write(&imported, "{}").unwrap();
     fs::write(
         unit.join("recipe.toml"),
         r#"
@@ -71,33 +81,34 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     git(&src, &["commit", "-m", "demo"]);
     git(&src, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     let head = git(&src, &["rev-parse", "HEAD"]);
+    let support = Path::new("tests/support").canonicalize().unwrap();
     let tree = root.join("tree");
-    let checks = root.join("checks");
-    script(
-        &tree,
-        &format!(
-            "test \"$1\" = make\necho '{}'",
-            json!({"key":"host-a=hgl-ai=12","dir":root})
-        ),
-    );
-    script(&checks, "echo \"$1\" >> \"$HGL_AI_BUILD_DIR/checked\"");
+    std::os::unix::fs::symlink(support.join("tree"), &tree).unwrap();
+    let checks = support.join("checks");
+    fs::write(
+        root.join("response.json"),
+        json!({"key":"host-a=hgl-ai=12","dir":root}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("free.json"),
+        json!({"key":"host-a=hgl-ai=12","freed":true}).to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("list.json"), "[]").unwrap();
     let examples = examples::Examples::new();
     let roots = examples.roots();
     assert!(examples.manifest().is_file());
     let mut p = Player::new(&roots).unwrap();
     let hub = p.connect("builder");
     let cfg:crate::lane::Settings=serde_json::from_value(json!({"host":"host-a","root":root.join("service"),"contracts":roots[0],"tree":tree,"checks":checks,"toolchain":"example"})).unwrap();
-    let mut peer_cfg = cfg.clone();
-    peer_cfg.host = "host-b".into();
-    peer_cfg.root = root.join("peer");
-    let peer = Worker::new(Lane::new(peer_cfg).unwrap());
-    let worker = Worker::new(Lane::new(cfg).unwrap());
-    let routing = worker.start(hub.clone()).await.unwrap();
-    let peer_routing = peer.start(hub.clone()).await.unwrap();
-    // The kit gave this ask to host-b. Only the role's host-a has
-    // the task tree and may run it. Fetch through host-b too.
+    let worker = Worker::new(Lane::new(cfg).await.unwrap());
+    let ownership = worker.start(hub.clone()).await.unwrap();
     let service = Builder::<Worker>::service(hub.clone())
-        .start(Builder::new(Contracts::open(&roots).unwrap(), peer.clone()))
+        .start(Builder::new(
+            Contracts::open(&roots).unwrap(),
+            worker.clone(),
+        ))
         .await
         .unwrap();
     let mut req: Value = serde_json::from_str(include_str!(
@@ -217,9 +228,36 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         .unwrap();
     assert_eq!(&answer.value["reused"]["from"], new);
     worker.drained().await;
+    let released: Vec<Value> = fs::read_to_string(root.join("freed"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        released,
+        [&id, &doc.value["id"], new, &third]
+            .map(|id| json!({"key":"host-a=hgl-ai=12","user":{"kind":"build","build":id}}))
+    );
+    // No change to the unit or to its directly named contract. A
+    // transitive input did change, so it must do new work.
+    fs::write(imported, r#"{"title":"other"}"#).unwrap();
+    git(&src, &["commit", "-am", "new contract"]);
+    let changed = git(&src, &["rev-parse", "HEAD"]);
+    req["body"]["head"] = changed.clone().into();
+    req["env"]["about"]["head"] = changed.into();
+    req["body"]["id"] = "20261218-163500-4c2a22".into();
+    let fourth = ask(&mut p, &req).await["id"].clone();
+    wait_result(&p, &fourth).await;
+    worker.drained().await;
+    let different = hub
+        .doc_get(&format!("doc.builder.build.{}", fourth.as_str().unwrap()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(different.value["status"], "pass", "{}", different.value);
+    assert!(different.value["reused"].is_null());
     service.stop().await.unwrap();
-    peer_routing.abort();
-    routing.abort();
+    ownership.abort();
 }
 
 async fn wait_result(p: &Player, id: &Value) {
@@ -236,3 +274,58 @@ async fn wait_result(p: &Player, id: &Value) {
 }
 #[path = "../../tests/support/examples.rs"]
 mod examples;
+
+#[tokio::test]
+async fn restart_releases_only_the_tree_owned_by_the_interrupted_build() {
+    let place = tempfile::tempdir().unwrap();
+    let root = place.path().canonicalize().unwrap();
+    let tree = root.join("tree");
+    std::os::unix::fs::symlink(
+        Path::new("tests/support/tree").canonicalize().unwrap(),
+        &tree,
+    )
+    .unwrap();
+    let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused","tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
+    let lane = Lane::new(cfg).await.unwrap();
+    let id = "20261218-163500-4c2a19";
+    let user = json!({"kind":"build","build":id});
+    let key = "host-a=demo=12=debug";
+    fs::write(
+        root.join("response.json"),
+        json!({"key":key,"dir":root}).to_string(),
+    )
+    .unwrap();
+    let head = "1".repeat(40);
+    let mut record = json!({"id":id,"host":"host-a","repo":"demo","issue":12,"head":head,"purpose":"iterate","asked":{"request":{"body":{"tree":key}}},"status":"running","taking_tree":true,"unit":"demo","platform":"linux","arch":"x86_64","executor":"local","started_at":"20261218T163500Z","steps":[],"log_dir":"","v":1});
+    lane.take(&record).unwrap();
+    let copy: Value = serde_json::from_slice(&fs::read(root.join("copy.json")).unwrap()).unwrap();
+    assert_eq!(
+        copy,
+        json!({"task":{"repo":"demo","issue":12},"purpose":"debug","user":user,"at":head})
+    );
+    fs::write(
+        root.join("free.json"),
+        json!({"key":key,"freed":true}).to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("list.json"),json!([
+        {"key":"host-a=demo=12","host":"host-a","user":{"kind":"build","build":"20261218-163500-4c2a20"}},
+        {"key":"host-b=demo=12=debug","host":"host-b","user":user},
+        {"key":key,"host":"host-a","user":user}
+    ]).to_string()).unwrap();
+    let fixtures = examples::Examples::new();
+    let p = Player::new(&fixtures.roots()).unwrap();
+    let h = p.connect("builder");
+    let name = format!("doc.builder.build.{id}");
+    record["asked"]["request"]["body"]["head"] = head.into();
+    h.doc_create(&name, record).await.unwrap();
+    let worker = Worker::new(lane);
+    worker.reconcile_runs(h.clone()).await.unwrap();
+    worker.reconcile_runs(h.clone()).await.unwrap();
+    assert_eq!(
+        h.doc_get(&name).await.unwrap().unwrap().value["status"],
+        "not-run"
+    );
+    let free: Value = serde_json::from_slice(&fs::read(root.join("freed")).unwrap()).unwrap();
+    assert_eq!(free, json!({"key":key,"user":user}));
+}

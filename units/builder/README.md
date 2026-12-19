@@ -9,9 +9,9 @@ and launch boundaries are on #2406.
 
 | v2 source | Builder |
 | --- | --- |
-| build service, publication, admit and jobs | service, service/fleet, lane, admit and the two-worker integration proof |
+| build service, publication, admit and jobs | service, service/owner, lane, admit and the integration proof |
 | build driver, selection, exec, parse, summary, log, store, live and lock | same modules, including the scripted driver, executor and parser tests |
-| build-client recipe, request, summary and selection | recipe, request, client and service/fleet |
+| build-client recipe, request, summary and selection | recipe, request, client and placement |
 | cap remote helper, LAN resolver and process records | cap, lan, procs and exec |
 | build and builder commands, build speed | cli |
 
@@ -40,7 +40,7 @@ A run returns the build id. There is no foreground build or wait command.
 ## Proof
 
 Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
-and child programs, two workers and the kit's hub in memory. The cap,
+and child programs, one worker and the kit's hub in memory. The cap,
 checks and tree programs are fixtures. No live JetStream is needed.
 The player exercises contract acceptance separately because unrelated
 examples use the same build ids. The executable tests cover the durable

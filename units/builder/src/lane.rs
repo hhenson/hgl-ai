@@ -54,6 +54,8 @@ pub struct Remote {
     pub arch: String,
     pub dialect: String,
     pub ssh: PathBuf,
+    #[serde(default)]
+    pub lan: crate::config::lan::Lan,
 }
 pub struct Lane {
     pub cfg: Settings,
@@ -85,13 +87,14 @@ pub struct Prepared {
     pub opts: Options,
     pub checkout: String,
     pub tree: String,
+    pub tree_key: String,
     pub identity: Identity,
     pub version: String,
     pub packed: Value,
 }
 
 impl Lane {
-    pub fn new(cfg: Settings) -> Result<Self> {
+    pub async fn new(cfg: Settings) -> Result<Self> {
         ensure!(
             cfg.root.is_absolute() && !cfg.toolchain.is_empty(),
             "builder needs an absolute root and a toolchain fingerprint"
@@ -116,7 +119,13 @@ impl Lane {
                 &cfg.root,
                 dialect,
             )?;
-            conn.connect().map_err(anyhow::Error::msg)?;
+            remote.lan.validate().map_err(anyhow::Error::msg)?;
+            let router = Arc::new(crate::exec::route::Router::new(
+                remote.lan.clone(),
+                remote.ssh.clone(),
+            ));
+            conn.route_via(router.clone());
+            router.connect(&conn).await.map_err(anyhow::Error::msg)?;
             arch = remote.arch.clone();
             Arc::new(
                 Ssh::new(
@@ -193,7 +202,35 @@ impl Lane {
         ensure!(out.ok, "cannot verify checkout ({})", args[0]);
         Ok(out.stdout.trim_end().into())
     }
-    pub fn take(&self, record: &Value) -> Result<Workspace> {
+    pub fn free(&self, key: &str, id: &str) -> Result<()> {
+        let result = self.tree(
+            "free",
+            &[],
+            Some(json!({"key":key,"user":{"kind":"build","build":id}})),
+        )?;
+        ensure!(
+            result["key"] == key && result["freed"].is_boolean(),
+            "invalid tree free result"
+        );
+        Ok(())
+    }
+
+    // Recovery also covers a lost make/copy reply. Never give back a
+    // different user's tree (including a later user of this same key).
+    pub fn free_owned(&self, id: &str) -> Result<()> {
+        let rows = self.tree("list", &[], None)?;
+        for row in rows.as_array().context("invalid tree list")? {
+            if row["host"] == self.cfg.host
+                && row["user"]["kind"] == "build"
+                && row["user"]["build"] == id
+            {
+                self.free(field(row, "key")?, id)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn take(&self, record: &Value) -> Result<(Workspace, String)> {
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
         let head = field(record, "head").context("a pushed head is required")?;
@@ -211,7 +248,18 @@ impl Lane {
             let issue = record["issue"].as_u64().context("no task")?;
             expected.push_str(&format!("={issue}"));
             let task = json!({"repo":repo,"issue":issue});
-            if let Some(base) = record["base"].as_str() {
+            if let Some(key) = request::asked_body(&record["asked"])["tree"].as_str() {
+                let purpose = key
+                    .strip_prefix(&format!("{expected}="))
+                    .context("wrong task tree")?;
+                ensure!(matches!(purpose, "test" | "debug"), "invalid role tree");
+                expected = key.to_owned();
+                self.tree(
+                    "copy",
+                    &[],
+                    Some(json!({"task":task,"user":user,"purpose":purpose,"at":head})),
+                )?
+            } else if let Some(base) = record["base"].as_str() {
                 crate::check_head(base)?;
                 base_sha = Some(base.to_owned());
                 let merge = json!({"head":head,"base":base});
@@ -275,15 +323,72 @@ impl Lane {
             fs::create_dir_all(&tmp)?;
             fs::create_dir_all(&build)?;
         }
-        Ok(Workspace {
+        Ok((
+            Workspace {
+                src,
+                build,
+                tmp,
+                job: Some(dir.to_owned()),
+                clone: None,
+                slot: true,
+                base_sha,
+            },
+            expected,
+        ))
+    }
+
+    // Contract names need not contain their directory (note.build and
+    // build-log are examples). Resolve names and transitive schema imports
+    // in this checkout, including each owner's examples and hub grants.
+    fn contract_inputs(
+        &self,
+        src: &str,
+        manifest: &toml::Value,
+        inputs: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        let files = self.git(
             src,
-            build,
-            tmp,
-            job: Some(dir.to_owned()),
-            clone: None,
-            slot: true,
-            base_sha,
-        })
+            &["ls-tree", "-r", "--name-only", "HEAD", "--", "contracts"],
+        )?;
+        let mut schemas = BTreeMap::new();
+        for path in files.lines().filter(|s| s.ends_with(".schema.json")) {
+            let Some((dir, file)) = path.rsplit_once('/') else {
+                continue;
+            };
+            ensure!(
+                schemas.insert(file, dir).is_none(),
+                "ambiguous schema {file}"
+            );
+        }
+        let mut pending: Vec<_> = ["provides", "consumes"]
+            .iter()
+            .filter_map(|k| manifest.get(*k)?.as_array())
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .map(|name| format!("{name}.schema.json"))
+            .collect();
+        let mut paths = std::collections::BTreeSet::from(["contracts/common".to_owned()]);
+        let mut visited = std::collections::BTreeSet::new();
+        let reference =
+            regex::Regex::new(r##""\$ref"\s*:\s*"(?:[^"#]*/)?([^"/#]+\.schema\.json)"##)?;
+        while let Some(file) = pending.pop() {
+            if !visited.insert(file.clone()) {
+                continue;
+            }
+            let dir = schemas
+                .get(file.as_str())
+                .with_context(|| format!("unknown contract {file}"))?;
+            paths.insert(dir.to_string());
+            let schema = self.git(src, &["show", &format!("HEAD:{dir}/{file}")])?;
+            pending.extend(reference.captures_iter(&schema).map(|c| c[1].to_owned()));
+        }
+        for path in paths {
+            inputs.insert(
+                path.clone(),
+                self.git(src, &["ls-tree", "HEAD", "--", &path])?,
+            );
+        }
+        Ok(())
     }
 
     fn read_recipe(&self, ws: &Workspace, unit: &str, rev: &str) -> Result<Recipe> {
@@ -305,7 +410,7 @@ impl Lane {
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
         let purpose = field(record, "purpose")?;
-        let ws = self.take(record)?;
+        let (ws, tree_key) = self.take(record)?;
         let work = PathBuf::from(&ws.src);
         let dir = format!("units/{unit}");
         let cold = record["cold"] == true || b["cold"] == true || record["replaces"].is_string();
@@ -426,27 +531,10 @@ impl Lane {
         );
         let manifest = self.git(&ws.src, &["show", &format!("HEAD:{dir}/unit.toml")])?;
         let manifest: toml::Value = toml::from_str(&manifest)?;
-        let contracts = manifest
-            .get("provides")
-            .into_iter()
-            .chain(manifest.get("consumes"))
-            .filter_map(toml::Value::as_array)
-            .flatten();
-        for name in contracts
-            .filter_map(toml::Value::as_str)
-            .chain(["file.common"])
-        {
-            let owner = name.split('.').nth(1).context("invalid contract name")?;
-            ensure!(crate::recipe::name_ok(owner), "bad contract owner");
-            let path = format!("contracts/{owner}");
-            if !inputs.contains_key(&path) {
-                inputs.insert(
-                    path.clone(),
-                    self.git(&ws.src, &["ls-tree", "HEAD", "--", &path])?,
-                );
-            }
-        }
+        inputs.insert("recipe".into(), recipe_rev.to_string());
+        self.contract_inputs(&ws.src, &manifest, &mut inputs)?;
         let lane = LaneFacts {
+            label: self.cfg.host.clone(),
             platform: platform.to_string(),
             arch: self.arch.clone(),
             sdks: self.cfg.sdk.clone(),
@@ -531,6 +619,7 @@ impl Lane {
         Ok(Prepared {
             checkout: sha,
             tree,
+            tree_key,
             ws,
             meta,
             recipe,
@@ -614,16 +703,21 @@ impl Lane {
     }
     pub fn refresh_recipe(&self, unit: &str) -> Result<()> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
-        let user = json!({"kind":"build","build":crate::build::new_build_id()});
-        let result = self.tree(
-            "make",
-            &[],
-            Some(json!({"user":user,"kind":"main","repo":"hgl-ai"})),
-        )?;
-        let src = format!("{}/src", field(&result, "dir")?);
-        self.git(&src, &["fetch", "origin", "main"])?;
-        self.landed_recipe(&src, unit, "origin/main", true)?;
-        Ok(())
+        let id = crate::build::new_build_id();
+        let build = (|| -> Result<()> {
+            let result = self.tree(
+                "make",
+                &[],
+                Some(json!({"user":{"kind":"build","build":id},"kind":"main","repo":"hgl-ai"})),
+            )?;
+            let dir = self.cfg.root.join(field(&result, "dir")?).join("src");
+            let src = dir.to_str().context("invalid tree path")?;
+            self.git(src, &["fetch", "origin", "main"])?;
+            self.landed_recipe(src, unit, "origin/main", true)?;
+            Ok(())
+        })();
+        self.free_owned(&id)?;
+        build
     }
     fn landed_recipe(&self, src: &str, unit: &str, rev: &str, refresh: bool) -> Result<Recipe> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");

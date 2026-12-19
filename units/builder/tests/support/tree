@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+root=${0%/*}
+case "$1" in
+  make|copy)
+    cp "$4" "$root/$1.json"
+    cat "$root/response.json" ;;
+  free)
+    cat "$4" >> "$root/freed"
+    printf '\n' >> "$root/freed"
+    cat "$root/free.json" ;;
+  list)
+    cat "$root/list.json" ;;
+  *) exit 2 ;;
+esac

@@ -1,0 +1,57 @@
+//! Fence the v2 remote owner before reclaiming interrupted work.
+use super::*;
+
+async fn replace(h: &dyn Hub, name: &str, v: Value) -> Result<u64> {
+    loop {
+        let wrote = match h.doc_get(name).await? {
+            Some(d) => h.doc_update(name, v.clone(), d.revision).await,
+            None => h.doc_create(name, v.clone()).await,
+        };
+        match wrote {
+            Ok(rev) => return Ok(rev.0),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+impl Worker {
+    pub async fn start(&self, h: Bus) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        let host = &self.lane.cfg.host;
+        let owner = format!("doc.builder.owner.{host}");
+        let generation = replace(
+            h.as_ref(),
+            &owner,
+            json!({"started":utc_stamp(h.clock().now())}),
+        )
+        .await?;
+        let lane = self.lane.clone();
+        tokio::task::spawn_blocking(move || {
+            lane.exec
+                .set_owner(1, generation)
+                .and_then(|()| lane.exec.take_over(&Cancel::default()))
+                .map_err(|e| anyhow::anyhow!("cannot take over: {e:?}"))
+        })
+        .await??;
+        let mut ownership = h.doc_watch(&owner).await?;
+        ensure!(
+            h.doc_get(&owner)
+                .await?
+                .is_some_and(|d| d.revision.0 == generation),
+            "successor took over"
+        );
+        self.reconcile_runs(h.clone()).await?;
+        let worker = self.clone();
+        Ok(tokio::spawn(async move {
+            while let Some(changed) = ownership.next().await {
+                if changed?.revision.0 != generation {
+                    for c in worker.active.lock().unwrap().values() {
+                        c.cancel();
+                    }
+                    bail!("successor took over")
+                }
+            }
+            bail!("lost ownership")
+        }))
+    }
+}

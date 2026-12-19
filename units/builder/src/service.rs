@@ -21,7 +21,9 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
-mod fleet;
+mod owner;
+#[cfg(test)]
+mod tests;
 type Bus = Arc<dyn Hub>;
 const PREFIX: &str = "doc.builder.build.";
 fn key(id: &str) -> String {
@@ -153,10 +155,7 @@ impl Worker {
         r["asked"] = asked;
         r
     }
-    async fn submit(&self, h: Bus, mut r: Value) -> Result<Reply> {
-        if !self.choose_serving(h.as_ref(), &mut r).await? {
-            r["unavailable"] = true.into();
-        }
+    async fn submit(&self, h: Bus, r: Value) -> Result<Reply> {
         let id = field(&r, "id")?;
         crate::build::check_build_id(id)?;
         let mut reply = Reply {
@@ -164,7 +163,7 @@ impl Worker {
             ..Reply::accepted()
         };
         match h.doc_create(&key(id), r.clone()).await {
-            Ok(_) => self.wake(h, &r).await?,
+            Ok(_) => self.dispatch(h, id.into()),
             Err(HubError::Conflict { .. }) => {
                 let old = get(h.as_ref(), id).await?;
                 ensure!(
@@ -174,7 +173,7 @@ impl Worker {
                     "build id is already taken"
                 );
                 if old.value["status"] == "queued" {
-                    self.wake(h, &old.value).await?;
+                    self.dispatch(h, id.into());
                 }
                 reply.repeated = true;
             }
@@ -191,7 +190,6 @@ impl Worker {
         active.insert(id.clone(), cancel.clone());
         let worker = self.clone();
         tokio::spawn(async move {
-            let _permit = worker.slots.acquire().await.unwrap();
             if let Err(error) = worker.run_job(h.clone(), &id, &cancel).await {
                 tracing::warn!(%id,%error,"builder could not finish");
                 if let Err(e) = worker.recover(h.as_ref(), &id, &error.to_string()).await {
@@ -205,7 +203,17 @@ impl Worker {
     }
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel) -> Result<()> {
         let mut d = get(h.as_ref(), id).await?;
+        if d.value["status"] != "queued" {
+            return Ok(());
+        }
         let r = &mut d.value;
+        if !r["head"].is_string() {
+            r["not_run_cause"] = "invalid-request".into();
+            return finish(h.as_ref(), d, Some("a pushed head is required")).await;
+        }
+        // An end request must be able to stop a queued build even when
+        // every execution slot is occupied.
+        let permit = acquire(&self.slots, cancel).await?;
         ensure!(
             r["status"] == "queued" && r["host"] == self.lane.cfg.host,
             "not this lane's queued work"
@@ -213,7 +221,9 @@ impl Worker {
         r["status"] = "running".into();
         d.revision = h.doc_update(&d.name, r.clone(), d.revision).await?;
         let b = asked_body(&r["asked"]);
-        if r["unavailable"] == true
+        if h.doc_get(&format!("doc.builder.control.{}", self.lane.cfg.host))
+            .await?
+            .is_some_and(|d| d.value["state"] != "active")
             || b["platform"]
                 .as_str()
                 .is_some_and(|p| p != self.lane.exec.platform().as_str())
@@ -232,15 +242,28 @@ impl Worker {
         }
         ensure!(!cancel.is_cancelled(), "ended");
         let lane = self.lane.clone();
-        if let Some(id) = r["artifact_source"].as_str()
-            && self.materialize(h.as_ref(), id).await?
-        {
-            r["cold"] = true.into();
+        if let Some(id) = r["for"].as_str() {
+            let named = get(h.as_ref(), id).await?;
+            let source = get(h.as_ref(), work(&named.value)).await?;
+            ensure!(
+                named.value["unit"] == r["unit"]
+                    && named.value["repo"] == r["repo"]
+                    && named.value["status"] == "pass"
+                    && source.value["removed"] != true
+                    && source.value["host"] == self.lane.cfg.host,
+                "no matching artifact"
+            );
+            r["artifact_source"] = source.value["id"].clone();
         }
+        // Persist intent before tree make. If its reply or the process is
+        // lost, recovery looks up this build's user with tree list.
+        r["taking_tree"] = true.into();
+        d.revision = h.doc_update(&d.name, r.clone(), d.revision).await?;
         let input = r.clone();
         let prepared =
             tokio::task::spawn_blocking(move || lane.prepare(&input, Value::Null)).await??;
         let mut job = prepared;
+        let tree_key = job.tree_key.clone();
         if r["unit"] == "release" {
             self.resolve_packages(h.as_ref(), &mut job, r).await?;
             r["packed"] = job.packed.clone();
@@ -252,22 +275,32 @@ impl Worker {
         if let Some(base) = &job.meta.base_sha {
             r["base_sha"] = base.clone().into();
         }
+        let name = job.identity.key();
+        r["fingerprint"] = name.clone().into();
         d.revision = h.doc_update(&d.name, r.clone(), d.revision).await?;
-        let summary = if let Some(leader) = admit_work(h.as_ref(), r, &job, cancel).await? {
+        // A follower holds no execution permit. In particular, it can
+        // wait for a fresh build queued behind it on a single-slot lane.
+        drop(permit);
+        let summary = if let Some((leader, how)) = admit_work(h.as_ref(), r, &name, cancel).await? {
             let own = crate::driver::start(
                 &job.meta,
                 self.lane.exec.as_ref(),
                 &job.opts.log_dir,
                 BuildStatus::Running,
             );
-            let mut answer = admit::answer(own, &leader, ReuseKind::Pass, h.clock().now());
+            let mut answer = admit::answer(own, &leader, how, h.clock().now());
             answer.base_sha = job.meta.base_sha.clone();
             answer.checkout_sha = Some(job.checkout.clone());
             answer.tree = Some(job.tree.clone());
             answer
         } else {
+            let _permit = acquire(&self.slots, cancel).await?;
             self.execute(h.clone(), r, job, cancel.clone()).await?
         };
+        let lane = self.lane.clone();
+        let user = id.to_owned();
+        tokio::task::spawn_blocking(move || lane.free(&tree_key, &user)).await??;
+        r.as_object_mut().unwrap().remove("taking_tree");
         let mut portable = crate::summary::bounded(&summary);
         portable.tests = Default::default();
         let portable = serde_json::to_value(portable)?;
@@ -347,8 +380,18 @@ impl Worker {
         Ok(())
     }
     async fn recover(&self, h: &dyn Hub, id: &str, why: &str) -> Result<()> {
-        let d = get(h, id).await?;
+        let mut d = get(h, id).await?;
         if pending(&d.value) {
+            if d.value
+                .as_object_mut()
+                .unwrap()
+                .remove("taking_tree")
+                .is_some()
+            {
+                let lane = self.lane.clone();
+                let user = id.to_owned();
+                tokio::task::spawn_blocking(move || lane.free_owned(&user)).await??;
+            }
             finish(h, d, Some(why)).await
         } else {
             publish(h, &d.value).await
@@ -381,42 +424,62 @@ impl Worker {
     }
 }
 
+async fn acquire<'a>(
+    slots: &'a tokio::sync::Semaphore,
+    cancel: &Cancel,
+) -> Result<tokio::sync::SemaphorePermit<'a>> {
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let wake = stop.clone();
+    let _hook = cancel.hook(move || wake.notify_one());
+    tokio::select! {
+        biased;
+        _=stop.notified()=>bail!("ended"),
+        permit=slots.acquire()=>Ok(permit?)
+    }
+}
+
 /// One revision arbitrates the decision for a fingerprint. Follow only
-/// the work  record, even when the statement that led here was reused.
+/// the work record, even when the statement that led here was reused.
 async fn admit_work(
     h: &dyn Hub,
     r: &Value,
-    job: &Prepared,
+    name: &str,
     cancel: &Cancel,
-) -> Result<Option<Summary>> {
+) -> Result<Option<(Summary, ReuseKind)>> {
     let b = asked_body(&r["asked"]);
-    if b["measurement"] == true || b["cold"] == true && r["replaces"].is_null() {
+    if (b["measurement"] == true || b["cold"] == true) && r["replaces"].is_null() {
         return Ok(None);
     }
     let id = field(r, "id")?;
-    let name = job.identity.key();
+    let mut attached = None;
     let stopped = Arc::new(tokio::sync::Notify::new());
     let wake = stopped.clone();
     let _hook = cancel.hook(move || wake.notify_one());
     loop {
         ensure!(!cancel.is_cancelled(), "ended");
         let claim = json!({"id":id});
-        let write = if let Some(current) = h.doc_get(&name).await? {
+        let write = if let Some(current) = h.doc_get(name).await? {
             let leader = field(&current.value, "id")?;
             if leader == id {
                 return Ok(None);
             }
             let mut d = get(h, leader).await?;
+            let mut seen = std::collections::BTreeSet::new();
             while let Some(next) = d.value["replaced"]["by"].as_str()
                 && next != id
             {
+                crate::build::check_build_id(next)?;
+                ensure!(seen.insert(next.to_owned()), "invalid replacement chain");
                 let mut watch = h.doc_watch(&key(next)).await?;
                 tokio::select! {
                     v=watch.next()=>d=v.context("replacement disappeared")??,
                     _=stopped.notified()=>bail!("ended")
                 }
             }
-            if pending(&d.value) {
+            if pending(&d.value)
+                && (d.value["fingerprint"].is_null() || d.value["fingerprint"] == name)
+            {
+                attached = Some(d.name.clone());
                 let mut watch = h.doc_watch(&d.name).await?;
                 while pending(&d.value) {
                     tokio::select! {
@@ -427,15 +490,21 @@ async fn admit_work(
                 continue;
             }
             if judged(&d.value)
+                && d.value["fingerprint"] == name
                 && d.value["replaced"].is_null()
                 && r["replaces"].is_null()
                 && d.value["removed"] != true
             {
-                return Ok(Some(serde_json::from_value(d.value)?));
+                let how = if attached.as_ref() == Some(&d.name) {
+                    ReuseKind::Attached
+                } else {
+                    ReuseKind::Pass
+                };
+                return Ok(Some((serde_json::from_value(d.value)?, how)));
             }
-            h.doc_update(&name, claim, current.revision).await
+            h.doc_update(name, claim, current.revision).await
         } else {
-            h.doc_create(&name, claim).await
+            h.doc_create(name, claim).await
         };
         match write {
             Ok(_) => return Ok(None),
@@ -475,8 +544,8 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
     for k in [
         "asked",
         "published",
-        "unavailable",
         "artifact_source",
+        "fingerprint",
         "replaced",
         "replacement",
         "removed",
@@ -506,11 +575,21 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         )
         .await?;
     }
-    let mut latest = get(h, id).await?;
-    latest.value["published"] = true.into();
-    h.doc_update(&latest.name, latest.value, latest.revision)
-        .await?;
-    Ok(())
+    loop {
+        let mut latest = get(h, id).await?;
+        if latest.value["published"] == true {
+            return Ok(());
+        }
+        latest.value["published"] = true.into();
+        match h
+            .doc_update(&latest.name, latest.value, latest.revision)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
@@ -534,6 +613,8 @@ async fn usual_ms(h: &dyn Hub, r: &Value) -> Result<Option<u64>> {
                 && v["recipe_rev"] == r["recipe_rev"]
                 && v["status"] == "pass"
                 && v["reused"].is_null()
+                && v["replaced"].is_null()
+                && v["without"].is_null()
         })
         .filter_map(|v| v["wall_ms"].as_u64())
         .collect();
@@ -595,7 +676,15 @@ impl Worker {
                                 })
                         })
                         .context("release input unavailable")?;
-                    self.materialize(h, work(found)).await?;
+                    ensure!(
+                        self.lane
+                            .cfg
+                            .root
+                            .join("artifacts")
+                            .join(work(found))
+                            .is_dir(),
+                        "artifact missing"
+                    );
                     packed.push(json!({"unit":unit,"version":version,"platform":os,"arch":arch,"build":work(found)}));
                 }
             }
@@ -614,15 +703,10 @@ impl Worker {
     async fn read(&self, h: &dyn Hub, m: &Message) -> Result<Reply> {
         let d = get(h, field(&m.body, "id")?).await?;
         let owner = get(h, work(&d.value)).await?;
-        let host = field(&owner.value, "host")?;
-        if host != self.lane.cfg.host
-            && (m.env.kind == "req.builder.artifact" || owner.value["gone"] != true)
-        {
-            return Ok(Reply::value(
-                self.call(h, host, json!({"kind":m.env.kind,"body":m.body}))
-                    .await?,
-            ));
-        }
+        ensure!(
+            owner.value["host"] == self.lane.cfg.host,
+            "different builder"
+        );
         self.local_read(h, &m.env.kind, &m.body).await
     }
     async fn local_read(&self, h: &dyn Hub, kind: &str, b: &Value) -> Result<Reply> {
@@ -686,7 +770,14 @@ impl Worker {
                     old["purpose"] == "artifact" && old["without"].is_null(),
                     "requires a complete artifact build"
                 );
-                r["without"] = m.body["value"].clone();
+                let step = field(&m.body, "value")?;
+                ensure!(
+                    old["steps"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|s| s["name"] == step)),
+                    "unknown step"
+                );
+                r["without"] = step.into();
             }
             _ => ensure!(
                 !pending(old) && (!judged(old) || leader.value["replaced"].is_object()),
@@ -733,6 +824,12 @@ impl Jobs for Worker {
             "req.builder.run" => {
                 let id = field(&m.body, "id")?;
                 let r = self.initial(h.as_ref(), id, json!({"request":m.to_json()}));
+                if let Some(tree) = m.body["tree"].as_str() {
+                    ensure!(
+                        tree.split('=').next() == Some(&self.lane.cfg.host),
+                        "foreign builder tree"
+                    );
+                }
                 self.submit(h, r).await
             }
             "req.builder.again" => {
@@ -776,7 +873,7 @@ impl Jobs for Worker {
             && matches!(b["action"].as_str(), Some("landed" | "closed"))
         {
             let task = m.env.about.as_ref().context("no task")?;
-            self.remove_everywhere(
+            self.remove(
                 h.as_ref(),
                 task.repo.as_deref().context("missing repo")?,
                 task.issue.context("no issue")?,
@@ -813,14 +910,7 @@ impl Jobs for Worker {
                 let d = get(h.as_ref(), id).await?;
                 change.before = Some(d.value.clone());
                 if way == "end" {
-                    let host = field(&d.value, "host")?;
-                    let ended = if host == self.lane.cfg.host {
-                        self.end(h.as_ref(), id).await?
-                    } else {
-                        self.call(h.as_ref(), host, json!({"kind":"end","id":id}))
-                            .await?;
-                        get(h.as_ref(), id).await?
-                    };
+                    let ended = self.end(h.as_ref(), id).await?;
                     change.revision = Some(ended.revision.0);
                     change.after = Some(ended.value);
                 } else {

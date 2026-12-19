@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+echo "$1" >> "$HGL_AI_BUILD_DIR/checked"

@@ -52,7 +52,7 @@ impl Identity {
             "v":3,"repo":body["repo"],"unit":body["unit"],"inputs":inputs,
             "recipe":recipe,"steps":body["steps"],"without":without,"packed":packed,
             "keep_going":body["keep_going"].as_bool().unwrap_or(false),
-            "for":body["for"],"platform":lane.platform,"arch":lane.arch,
+            "for":body["for"],"host":lane.label,"platform":lane.platform,"arch":lane.arch,
             "sdks":lane.sdks,"sdk_commits":lane.sdk_commits,
             "executor":lane.executor,"image":lane.image_digest,"tools":tools(lane)
         });
@@ -100,3 +100,6 @@ impl Identity {
         self.0 = hex::encode(Sha256::digest(format!("{}:{packed}", self.0)));
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -16,6 +16,7 @@ pub mod live;
 pub mod lock;
 pub mod log;
 pub mod parse;
+pub mod placement;
 pub mod procs;
 pub mod recipe;
 pub mod redact;

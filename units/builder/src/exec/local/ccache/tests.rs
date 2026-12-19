@@ -8,56 +8,15 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let launcher = publish(&root).unwrap();
-    let tool = |name: &str, script: &str| {
-        let path = root.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        path
-    };
-    let compiler = tool(
-        "g++-15",
-        r#"
-        case "$1" in
-            -print-prog-name=*) echo "$PWD/${1#*=}"; exit 0 ;;
-        esac
-        case " $* " in
-            *" -E "*)
-                [ -z "${DEPENDENCIES_OUTPUT+x}${SUNPRO_DEPENDENCIES+x}" ] || : > leaked-env
-                [ "$PROBE" != structured ] || : > unexpected-probe
-                [ "$*" = 'module.cpp -E -fpch-preprocess' ] || exit 1
-                case "$PROBE" in
-                    pch) echo '#pragma GCC pch_preprocess "header.h.gch"' ;;
-                    quoted) echo '#pragma GCC pch_preprocess "our"header.h.gch"' ;;
-                    raw)
-                        echo 'auto s = R"('
-                        echo '#pragma GCC pch_preprocess "raw.gch"'
-                        echo ')";' ;;
-                    prefix) echo '#pragma GCC pch_preprocess_extra "ordinary"' ;;
-                    prefix_then_pch)
-                        echo '#pragma GCC pch_preprocess_extra "ordinary"'
-                        echo '#pragma GCC pch_preprocess "force.h.gch"' ;;
-                    unquoted) echo '#pragma GCC pch_preprocess ordinary' ;;
-                    failed) exit 1 ;;
-                esac
-                exit 0 ;;
-        esac
-        [ "$DEPENDENCIES_OUTPUT" = env.d ] && [ "$SUNPRO_DEPENDENCIES" = sun.d ] || exit 1
-        if [ "$PROBE" = structured ]; then
-            [ "$1" = "-fdeps-file=structured.json" ] || exit 1
-        fi
-        echo compile >> calls
-        [ "$(wc -l < calls)" -gt 1 ] || exit 42
-    "#,
-    );
-    tool("cc1plus", "exit 0");
-    tool("as", "exit 0");
-    let ccache = tool(
-        "cache",
-        r#"
-        printf '%s' "$CCACHE_EXTRAFILES" > key
-        exec "$@"
-    "#,
-    );
+    // The kernel can refuse to execute a just-written file while
+    // another test's child still holds its inherited writer (ETXTBSY).
+    // Read the launcher as input and execute only installed fixtures.
+    let fixtures = Path::new("tests/support").canonicalize().unwrap();
+    let compiler = fixtures.join("g++-15");
+    let ccache = fixtures.join("cache");
+    for subprogram in ["cc1plus", "as"] {
+        std::os::unix::fs::symlink("/bin/sh", root.join(subprogram)).unwrap();
+    }
     for (host, key, value) in [
         ("linux", "PROBE", "ordinary"),
         ("linux", "PROBE", "pch"),
@@ -73,7 +32,8 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
         ("macos", "PROBE", "ordinary"),
         ("macos", "GCC_EXEC_PREFIX", "other"),
     ] {
-        let mut run = Command::new(&launcher);
+        let mut run = Command::new("/bin/bash");
+        run.arg(&launcher);
         run.current_dir(&root)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
@@ -210,7 +170,8 @@ fn explicit_pch_requests_are_distinct_from_other_flag_bypasses() {
             (&["-include", "private.h", "-Winvalid-pch"], "exp"),
         ] {
             // echo proves the compiler receives its original argument list.
-            let out = Command::new(&launcher)
+            let out = Command::new("/bin/bash")
+                .arg(&launcher)
                 .env_clear()
                 .env("TMPDIR", &root)
                 .env("HGL_AI_CXX_HOST", host)
@@ -682,7 +643,8 @@ fn stats_logs_share_the_cutoff_and_reject_links() {
     {
         // The cache stand-in writes nothing. Only the launcher sees this
         // ambiguous output name, with both logs already at the shared cap.
-        let status = Command::new(publish(&root).unwrap())
+        let status = Command::new("/bin/bash")
+            .arg(publish(&root).unwrap())
             .current_dir(&root)
             .env_clear()
             .env("HGL_AI_CXX_HOST", "macos")
