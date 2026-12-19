@@ -65,6 +65,8 @@ impl Gate {
         }
         repo.write("units/README.md", "units\n");
         repo.commit();
+        // The fixture's main is also its origin/main, as in a builder's clone.
+        repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
         repo.git(&["checkout", "-q", "-b", "change"]);
         let bin = tempfile::tempdir().unwrap();
         let gate = Self { repo, root, bin };
@@ -131,6 +133,20 @@ impl Gate {
             .git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
     }
 
+    /// Sets the mode of the directory that holds the loose `origin/main` ref.
+    fn origin_mode(&self, mode: u32) {
+        let dir = self.root.join(".git/refs/remotes/origin");
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Makes the directory of `origin/main` readable again, where it still exists.
+    fn heal(&self) {
+        let dir = self.root.join(".git/refs/remotes/origin");
+        if dir.exists() {
+            self.origin_mode(0o755);
+        }
+    }
+
     /// Overwrites the loose `origin/main` ref, so that git reads it as malformed.
     fn break_origin_main(&self, text: &str) {
         let file = self.root.join(".git/refs/remotes/origin/main");
@@ -182,6 +198,10 @@ impl Gate {
 
     /// The `run` text of a step of this repository's recipe, in the fixture.
     fn run_step(&self, name: &str) -> Output {
+        self.run_step_env(name, &[])
+    }
+
+    fn run_step_env(&self, name: &str, env: &[(&str, &str)]) -> Output {
         let recipe: toml::Table = toml::from_str(&repo_file("recipes/hgl-ai.toml")).unwrap();
         let step = recipe["step"]
             .as_array()
@@ -189,7 +209,7 @@ impl Gate {
             .iter()
             .find(|step| step["name"].as_str() == Some(name))
             .unwrap_or_else(|| panic!("no {name} step"));
-        self.sh(&["-c", step["run"].as_str().unwrap()], &[])
+        self.sh(&["-c", step["run"].as_str().unwrap()], env)
     }
 
     fn sh(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
@@ -583,9 +603,11 @@ fn the_gate_takes_its_base_as_the_structure_step_does() {
         1,
         &["FAIL refused", "units/cap units/tree"],
     );
+    // Without origin/main the run stops: it never falls back to main.
     gate.repo
         .git(&["update-ref", "-d", "refs/remotes/origin/main"]);
-    assert_output(gate.run(&[]), 1, &["FAIL refused", "units/cap units/tree"]);
+    assert_output(gate.run(&[]), 1, &["FAIL cannot read origin/main"]);
+    assert_eq!(gate.log(), "");
     assert_output(
         gate.run_env(&[], &[("HGL_AI_STRUCTURE_BASE", &landed)]),
         0,
@@ -668,11 +690,47 @@ fn a_failed_base_read_never_falls_back() {
     // Each way that origin/main cannot be read: a failed listing, a failed merge base,
     // and a ref that holds garbage or the null id.
     type Spoil = fn(&Gate);
-    let spoils: [(&str, Spoil, &str); 4] = [
+    let spoils: [(&str, Spoil, &str); 8] = [
         (
-            "a failed listing",
-            |gate| gate.wrap("git", "for-each-ref*) exit 128 ;;"),
+            "a failed read",
+            |gate| {
+                gate.wrap(
+                    "git",
+                    "'rev-parse --verify -q refs/remotes/origin/main^{commit}') exit 128 ;;",
+                )
+            },
             "FAIL cannot read origin/main",
+        ),
+        (
+            "a dangling symref",
+            |gate| {
+                gate.repo.git(&[
+                    "symbolic-ref",
+                    "refs/remotes/origin/main",
+                    "refs/remotes/origin/gone",
+                ])
+            },
+            "FAIL cannot read origin/main",
+        ),
+        (
+            "an absent ref",
+            |gate| {
+                gate.repo
+                    .git(&["update-ref", "-d", "refs/remotes/origin/main"])
+            },
+            "FAIL cannot read origin/main",
+        ),
+        // A directory git can enter but not list: the ref is read, and it holds.
+        (
+            "a directory of mode 111",
+            |gate| gate.origin_mode(0o111),
+            "FAIL refused",
+        ),
+        // Unreadable, unless the tests run with the rights to read it anyway.
+        (
+            "a directory of mode 000",
+            |gate| gate.origin_mode(0o000),
+            "FAIL",
         ),
         (
             "a failed merge base",
@@ -693,7 +751,9 @@ fn a_failed_base_read_never_falls_back() {
     for (what, spoil, said) in spoils {
         let gate = ahead(&two);
         spoil(&gate);
-        let (stdout, _) = assert_output(gate.run(&[]), 1, &[said]);
+        let output = gate.run(&[]);
+        gate.heal();
+        let (stdout, _) = assert_output(output, 1, &[said]);
         assert!(!stdout.contains("adds the gate script"), "{what}: {stdout}");
         assert_eq!(gate.log(), "", "{what}");
     }
@@ -705,16 +765,22 @@ fn a_failed_base_read_never_falls_back() {
             gate.repo.git(&["rm", "-q", "ci/v3-gate.sh"]);
             gate.repo.commit();
             spoil(&gate);
-            let (stdout, _) = assert_output(gate.run_step(step), 1, &["v3: FAIL"]);
+            let output = gate.run_step(step);
+            gate.heal();
+            let (stdout, _) = assert_output(output, 1, &["v3: FAIL"]);
             assert!(!stdout.contains(SKIPPED), "{step}, {what}: {stdout}");
         }
     }
-    // With origin/main truly absent, main is the base, and a tree older than the
-    // gate everywhere is still skipped.
+    // Without origin/main, a tree older than the gate everywhere is skipped only
+    // against a base that is named.
     let gate = Gate::with_base(false);
     gate.change(&[("recipes/hgl-ai.toml", "[[step]]\nname = \"structure\"\n")]);
+    gate.repo
+        .git(&["update-ref", "-d", "refs/remotes/origin/main"]);
     for step in ["v3", "v3-hub"] {
-        assert_output(gate.run_step(step), 0, &[SKIPPED]);
+        assert_output(gate.run_step(step), 1, &["v3: FAIL"]);
+        let named = [("HGL_AI_STRUCTURE_BASE", "main")];
+        assert_output(gate.run_step_env(step, &named), 0, &[SKIPPED]);
     }
 }
 

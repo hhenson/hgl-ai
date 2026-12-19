@@ -7,8 +7,9 @@
 #   sh ci/v3-gate.sh [--hub] NAME    one target: `contracts`, `kit` or a unit
 #
 # --hub keeps to the units of ci/v3-hub-units.txt; without it they are left out.
-# The base is the merge base with HGL_AI_STRUCTURE_BASE if set, else origin/main,
-# then main, as for the `structure` step: a gate build gives a step no changed paths.
+# The base is the merge base with HGL_AI_STRUCTURE_BASE if set, else with origin/main;
+# a gate build gives a step no changed paths. Without a readable origin/main the run
+# stops: a checkout with no remote sets HGL_AI_STRUCTURE_BASE=main.
 # Its two file checks, the lock rule and the contracts' files, are `hgl-ai-ci
 # v3-locks` and `v3-contracts` (crates/ci/src/v3.rs), until hgl-ai#2389 moves them
 # into units/checks. HGL_AI_CI names a built hgl-ai-ci to run in place of
@@ -156,26 +157,17 @@ if [ -n "$name" ]; then
   esac
   say "target $name; the change rule is not judged for a named target"
 else
-  # The base is the `structure` step's: the merge base with HGL_AI_STRUCTURE_BASE if
-  # set, else with origin/main, else with main. origin/main gives way to main only
-  # on proof that it does not exist; a read that fails stops the run, and is never a
-  # fallback to an older base. A builder job's prepared base reaches a step through
-  # HGL_AI_STRUCTURE_BASE only (hgl-ai#2439): HEAD's commits are the change's own.
+  # The base is the merge base with HGL_AI_STRUCTURE_BASE if set, else with origin/main,
+  # read as a commit. Unlike the `structure` step, it never falls back to main: an
+  # older main could grant the bootstrap or a skip, and git gives no proof that a ref
+  # is absent rather than unreadable (a dangling symref, a directory it cannot list).
+  # A builder job's prepared base reaches a step through HGL_AI_STRUCTURE_BASE only
+  # (hgl-ai#2439): HEAD's commits are the change's own.
   if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
     ref=$HGL_AI_STRUCTURE_BASE
   else
-    # The proof: git lists no such ref, and warns of no broken one. `rev-parse
-    # --verify` answers 1 for a malformed or unreadable ref as for a missing one.
-    git for-each-ref --format='%(refname)' refs/remotes/origin/main \
-      >"$scratch/origin" 2>"$scratch/origin.err" || die "cannot read origin/main"
-    if [ -s "$scratch/origin.err" ]; then
-      cat "$scratch/origin.err" >&2
-      die "cannot read origin/main"
-    elif [ -s "$scratch/origin" ]; then
-      ref=refs/remotes/origin/main
-    else
-      ref=main
-    fi
+    ref=$(git rev-parse --verify -q 'refs/remotes/origin/main^{commit}') ||
+      die "cannot read origin/main; set HGL_AI_STRUCTURE_BASE (main, for a checkout without a remote) or name a target"
   fi
   base=$(git merge-base HEAD "$ref") && [ -n "$base" ] ||
     die "cannot find the merge base of HEAD and $ref; name a target"
