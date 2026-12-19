@@ -479,6 +479,9 @@ v3 keeps the words of `design/README.md`. These change or are new.
   review of that change: the mix takes the place of a seat's capability, and a probe
   turn starts with no note. The handover and the context layers are added and move
   no feature: `design/` has neither.
+- The owner's decision 15 of the same day, several accounts of a runtime under one user
+  of a host, moved no feature. Usage 1 already has a row "for each login", and seats 1
+  is drawn again above.
 - The owner's ask of 2026-12-19 for the fleet seen by task (hgl-ai#2449) moved no feature.
   Usage 3 holds, with the account and the model in place of the seat as above, and so do
   owner channel 5 and hub 3 and 5. The row and the timeline are added. A feature that only

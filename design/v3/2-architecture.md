@@ -1,7 +1,7 @@
 # 2. The target architecture
 
 Status: agreed by the owner, 2026-12-18. Workers that are bound to a task, in place of
-standing seats: decided by the owner, 2026-12-19 (hgl-ai#2445, decisions 1 to 14), and
+standing seats: decided by the owner, 2026-12-19 (hgl-ai#2445, decisions 1 to 15), and
 drawn [below](#seats-and-workers), with the two levels of a task's state, the handover
 and the layers of context. The fleet seen by task: asked by the owner, 2026-12-19
 (hgl-ai#2449), and drawn [there](#the-fleet-seen-by-task) too. What the decisions left open is read on the
@@ -230,9 +230,12 @@ owner's local session, which types `hgl-ai` and is served by no bridge.
 3. **The coordinator chooses for each task.** The model comes from the rules: the mix of
    models for the role and the task's class, the family that may review a change, and
    the model of a final review. The account is one that offers that model, by the
-   account order and by what each account has left. The host is one that holds a login
-   of that account: the one that holds the task's place, or else the one with the fewest
-   workers bound. No account waits for work under a seat of its own. A task is
+   account order and by what each account has left. An account is one login on one host
+   ([below](#an-account-is-a-login)), so the account gives the host. Where that leaves
+   more than one, the coordinator takes first a host that holds the task's place, and
+   then, among those with the place and among those without alike: the host of the
+   worker's last binding, the fewest workers bound, the first by name. No account waits
+   for work under a seat of its own. A task is
    started only while its reviews can still be bound: for each stage that the rules ask
    of it, a place in the count and an account of a family that wrote none of it, with
    room in its limit.
@@ -280,6 +283,30 @@ Where a task's workers are on different hosts, each host holds a place of the ta
 the same name. That is the rule of one tree for a task on a host, which stands
 ([tree](3-contracts.md#tree)).
 
+### An account is a login
+
+Several accounts of one runtime under one user of a host are a standard feature, for
+every runtime and not for one as an exception (the owner, 2026-12-19, decision 15).
+
+1. **An account is one login.** It has a directory of its own on a host, under one user
+   of that host. It is signed in from afar, by a device code or a pasted code. The rules
+   document has a row for it: its host and the user there, its runtime, its plan and its
+   limits.
+2. **Every seat adaptor says how it points its CLI at a login's directory,** by a
+   variable of the environment or a flag of that CLI. The adaptor's contract asks for
+   it. It is a capability that the adaptor declares, as it declares its others:
+   available or not available.
+3. **Not available is no fault.** Where a runtime's CLI cannot keep a login outside its
+   default place, the adaptor says so. The rules document then refuses a second account
+   of that runtime under one user of a host, and a further account of it goes under
+   another user of a host.
+4. **A login that is missing or not signed in is refused when its row is written**
+   (hgl-ai#2433). It is never found by a turn that fails.
+5. **Every login is an account of its own to usage,** with its own figures. So the
+   coordinator chooses among accounts, and not only among models.
+6. **A user of a host that holds logins has a bridge of its own.** Where a host has more
+   than one, the host of a binding, of a place and of a hold is the host and the user.
+
 ### The two levels of state
 
 Everything that a task has is of one of two levels (the owner, decision 10). The level
@@ -319,8 +346,8 @@ The bridge drives it and the seat adaptors carry it. A worker never moves its ow
 
 | Step | Whose | What it does |
 | --- | --- | --- |
-| `quiesce` | The bridge of the binding that ends. | Only at a round end: no turn of the worker runs, its trees are committed, and the forge has the push. A worker whose round end is owed, because its push was refused, is bound again only on its own host, where the tree holds the work. From this step on the bridge starts no turn under that binding. |
-| `export` | That bridge, which runs its seat adaptor. | Writes the handover's bundle. It holds the task's state by reference: the task, the worker, the pushed head, the revision of the handoff record and the versions of the context layers. And it holds the session, in the vendor's own form, tagged with the runtime, the runtime's version, the model and the account. The bridge puts the bundle on the hub, so it reaches another host. |
+| `quiesce` | The bridge of the binding that ends. | Only at a round end: no turn of the worker runs, its trees are committed, and the forge has the push. A worker whose round end is owed, because its push was refused, is bound again only on its own host, where the tree holds the work. That handover does not wait for the push: the bundle names the last head that the forge has and says that a round end is owed. The new binding's first turn pushes it, and the old session is released only after that. From this step on the bridge starts no turn under that binding. |
+| `export` | That bridge, which runs its seat adaptor. | Writes the handover's bundle. It holds the task's state by reference: the task, the worker, the pushed head, the revision of the handoff record that the worker's document names as in force, and the versions of the context layers. And it holds the session, in the vendor's own form, tagged with the runtime, the runtime's version, the model and the account. The bridge puts the bundle on the hub, so it reaches another host. |
 | `accepts` | The seat adaptor of the new binding. | Names the levels at which it can take the bundle, best first: `task-only` always, and `full` or `replay` where it has proven them for that pair. |
 | `import` | The same. | Builds the new binding's session at the first of those levels. |
 | `verify` | The role, in a probe turn that the bridge of the new binding starts. | Asks the new session which note started the last turn in which its model ran, which only the session knows. The bridge gives the answer to expect with the turn request, from the worker's document, and the role keeps it out of the prompt. Where it fails, `import` and `verify` run again at the next level that the adaptor named. A probe turn has no round end and writes nothing of the task. |
@@ -350,9 +377,17 @@ carries the session.
 Every step is guarded by the binding's number. A binding that is not yet proven may be
 replaced by a new bind. It is then void, what it imported is forgotten, and the new
 handover starts from the last binding that was proven. A turn that was written over
-writes no handoff record when it ends. A copy of a session under a login is one
-binding's, so a release that comes late deletes its own binding's copy and no other,
-also where the worker has since come back to that login.
+has no handoff record in force when it ends: the worker's document names the record in
+force, by its revision, in the same guarded write that ends a turn, and a reader takes
+no other. A copy of a session under a login is one binding's, so a release that comes
+late deletes its own binding's copy and no other, also where the worker has since come
+back to that login.
+
+A task's end releases what is left. Clearing a worker ends every binding of it, proven
+or not: each bridge whose host a binding names has that binding's copy of the session
+forgotten and its bundle removed, with no probe and no model turn, at once or when it is
+back. So a session that was kept because the binding after it was never proven does not
+outlive its task.
 
 Each binding's record says at which level its session was carried, or that it was not
 kept, and why. A control seat whose account or model is changed in the rules document is
@@ -442,19 +477,19 @@ With every worker bound to a task, the fleet is read from the task's side (the o
 | What it is | The current state: one row for each task. | The history: one row for each event that bears on the task, in the hub's order. |
 | Its source | It is derived from the events of the timeline. | The events themselves. Each is stated by the unit where it happened, is appended and is never changed. |
 | Its writer | **state**, and no other: `doc.state.task.<repo>.<n>`. | Each event has its one writer. **state** keeps the pivot of them by task: `doc.state.timeline.<repo>.<n>`. |
-| It shows | The task, its one state and since when, the pull request and its head, the round of review, each worker as `model@account` with its host, its binding and what it has cost so far, and the progress of what runs. | The time, each change of state, each binding and each handover, the progress of each build, test run, review and landing, and the notes and the findings. |
+| It shows | The task, its one state and since when, the pull request and its head, the round of review, each worker as `model@account` with its host, its binding and what it has cost so far, and the progress of what runs. | The time, each change of state, each binding and each handover, the progress of each build, test run, review and landing, the findings, and each note as the bridge took it: its kind, its sender, its seat and how it ended. A note's text is not kept there. |
 
 A task is in one state at a time.
 
 | State | The task is in it while |
 | --- | --- |
 | `QUEUED` | It is ready and no worker is bound for it yet. |
-| `CODING` | A turn of its implementor runs, on its assignment. |
-| `FIXING` | A turn of its implementor runs, on a send-back. |
+| `CODING` | A turn of its implementor runs, and the task has had no send-back since its last Ready. So does a control seat's turn on a task that it works itself. |
+| `FIXING` | A turn of its implementor runs, or such a turn of a control seat, and the task has had a send-back since its last Ready. |
 | `REVIEWING` | A turn of one of its reviewers runs. |
 | `DEBUGGING` | A turn of its debugger runs. |
 | `BUILDING` | A build of it runs, and no turn. |
-| `TESTING` | A test run of it runs, or a turn of its test writer, and no build. |
+| `TESTING` | A turn of its test writer runs. Or a test run of it runs, and no turn and no build. |
 | `LANDING` | The lander has its merge under way. |
 | `WAITING` | Nothing of it runs. The row says for what: a review, a sign-off, a build or a test run that was not run, its turn in the lander's queue, the owner, a hold, room in the count or in a limit, an allowance, or another change. |
 | `DONE` | It landed or closed. |
@@ -462,8 +497,12 @@ A task is in one state at a time.
 1. **No role writes the row** (V2). **state** derives it from events, as it derives the
    whole picture. Deleted and folded again, it comes out the same.
 2. **One state, by a fixed order.** Where more than one thing of a task runs, the row
-   shows the first of these: a landing, a turn (an implementor's, then a reviewer's, then
-   a debugger's), a build, a test run. The progress still shows each thing that runs.
+   shows the first of these: a landing, a turn (an implementor's or a control seat's
+   own work, then a reviewer's, then a debugger's, then a test writer's), a build, a
+   test run. So a test writer's turn beside a build shows as `TESTING`. An implementor's
+   turn is `CODING` or `FIXING` by what came last for the task, a Ready or a send-back,
+   and not by the note that started it: a turn on the note of a failed build or test run
+   is the one or the other so. The progress still shows each thing that runs.
 3. **A change of state is a reading, not a new fact.** It is read from the event that
    caused it: a turn that started, a build that ended, a receipt. The timeline's row of
    that event names the change. So **state** publishes no event of its own for it, and
@@ -471,7 +510,9 @@ A task is in one state at a time.
 4. **Progress is stated by the unit that does the work.** The builder states a build's:
    for each platform the steps done of the total, the step that runs, and the time so far
    against the usual time of that recipe. The tester states a run's: the tests passed,
-   failed and left, and the suite that runs. The lander states an ask's place in its
+   failed and left, and the suite that runs. Each states the start of its work and its
+   end as well, a custom run too, so the row shows a run of one suite while it runs and
+   drops it when it ends. The lander states an ask's place in its
    queue. A review's is its round, its time and its tokens so far, from the events that
    are there already.
 5. **The set of progress fields is open.** A progress event has one shape for every

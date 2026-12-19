@@ -212,6 +212,7 @@ stands for work "just in case". The record is hgl-ai#2445. It changes v3 only.
 | 12 | The long-lived roles, first the architect and the designer, keep their context in three layers: a base, bound to the role, capped and versioned; a topic, bound to one issue; a session, bound to the model. A new topic starts from the base. The base grows only by reviewed distillation. It is a memory aid and not the record. | [Page 2](2-architecture.md#context-in-layers). [Workflow 13](4-workflows.md#13-a-topic-closes-and-a-layer-grows). |
 | 13 | The base is itself layered and serves every role, workers too: core, in the wrapper; project, in the project's own repository; role, with the role. A binding loads them in that order, then its topic. A narrower layer may not contradict a wider one. Each has its cap and its owner. | The same. |
 | 14 | The layers stay small: an index with detail on demand, a terse house style with rule ids and a glossary, an order that the provider's cache can serve, a check of each cap and a back-test before a shorter version is adopted. No special token format. | The same. The [checks](3-contracts.md#checks) card. |
+| 15 | Several accounts of one runtime under one user of a host are a standard feature, for every runtime. Each account is a login with its own directory, signed in from afar and named in the rules with its host, runtime, plan and limits. Every seat adaptor states how it points its CLI at a login's directory. Where a CLI cannot, the adaptor declares that not available, a second login of that runtime on that user is refused, and a further account goes on another user. Usage reads every login as an account, and the coordinator chooses among accounts. A login that is missing or not signed in is refused when configured. | [Page 2](2-architecture.md#an-account-is-a-login). The [rules](3-contracts.md#rules), [seat adaptors](3-contracts.md#seat-adaptors), [bridge](3-contracts.md#bridge), [usage](3-contracts.md#usage), [coordinator](3-contracts.md#coordinator) and [install](3-contracts.md#install) cards. |
 
 Where the decisions left room, v3 reads them as follows. These readings are the designer's.
 The owner has not been asked them. The architect signs them off with this change, and
@@ -251,7 +252,10 @@ puts to the owner any that should be the owner's.
    implementor's under each binding and a control seat's on a task that it works itself
    (the architect, hgl-ai#2420, comment 85606). A reviewer is of none of them, and an
    implementor is never bound again to a reviewer's family. The lander reads those
-   turns and not a Ready, and counts a review as missing where it holds none.
+   turns and not a Ready. A part of them is not enough: each turn names the head at
+   which it started and the head that it pushed, and a review counts only where the
+   turns make an unbroken chain from `main` to the reviewed head. A lost event, one set
+   aside, or a push by another hand breaks it, and the review is then missing.
 7. **A note is for a name.** So when a worker is bound again no note is moved and none
    is barred. `req.bridge.bind` takes the place of `req.bridge.release`, and one document
    for each seat, `doc.bridge.seat.<seat>`, the place of
@@ -272,7 +276,10 @@ puts to the owner any that should be the owner's.
     artifact of a landed unit, which deploy may still install.
 11. **No limit for a host is added.** N and the limits of the accounts bound the load,
     and every run is under **cap**. A limit for a host would be one more row of the same
-    kind.
+    kind. An account is one login on one host (decision 15), so the account gives the
+    host. Among accounts that the order leaves level, a host with the task's place comes
+    first, then the host of the worker's last binding, the fewest workers bound, the
+    name.
 12. **The designer is a control role of its own,** with its own seat and its own layer
     (decisions 5 and 12). It states no sign-off, which is the architect's. **The
     operator is not a seat:** it is the owner's local session, as page 2 has had it.
@@ -290,7 +297,8 @@ puts to the owner any that should be the owner's.
     bound, with its session and its tree, until the task is over (decision 9). An idle
     one holds no place of N. Otherwise one debug would cost a place until the landing.
     A later ask binds nothing, so it takes its room as a bind does, and waits where
-    there is none.
+    there is none. An ask is open until the worker's `evt.roles.done` for it, and not
+    until its report is delivered.
 17. **`replay` sits with decision 10.** Decision 10 throws the model's state away when
     the model changes. Decision 11 offers `replay` to another model of the same runtime.
     v3 reads them together: the session of the first model is deleted at `release` in
@@ -308,7 +316,9 @@ puts to the owner any that should be the owner's.
 19. **The handoff record has two writers of its text and one of the document.** The
     model gives its part with the turn's result, the role adds what a tool can state,
     and the bridge writes `doc.bridge.handoff.<seat>`. The model's part names its turn
-    and stays through a failed turn and a turn with no model.
+    and stays through a failed turn and a turn with no model. The worker's document
+    names the record in force, by its revision, in the write that ends a turn, so a
+    record that a displaced turn wrote is never read.
 20. **A control seat's topic has the shape of a worker:** a name of the seat and the
     issue, a document, bindings, a session and a bundle of its own, state of the two
     levels, and a handover. It counts against no count. It is handed over when its next
@@ -327,7 +337,9 @@ puts to the owner any that should be the owner's.
     run, and the architect proposes the change or not. No note is sent where the worker
     had no line. The note names the layer and no task, so it opens no topic: its turn
     has a session of its own, which is forgotten at its end. How the notes are gathered
-    is open (hgl-ai#2451, question 8).
+    is open (hgl-ai#2451, question 8). A proposal, the architect's here or a seat's at
+    a topic's close, pushes nothing: it opens a task for the change, and the turn that
+    writes the change is a turn of that task, so its writer is on record.
 24. **A layer's cap and owner are stated at the head of its file.** So `checks layers`
     needs the file only, and raising a cap is a reviewed change. It counts tokens in one
     stated way, which is no vendor's. The first caps are the owner's to set.
@@ -343,11 +355,21 @@ puts to the owner any that should be the owner's.
     one directory, and **cap** opens it and no other session to the run.
 28. **A task's place goes whole.** It is removed only when no turn, build or test run
     has a tree of it, and a mark keeps late work from making it again. A worker that
-    was cleared is not bound again.
+    was cleared is not bound again. A gate's merge holds no place back, since it can be
+    made again. Clearing ends every binding: a session that was kept for a binding
+    never proven is forgotten then, with no model turn.
 29. **A step that arrives late is not refused on a guess.** The coordinator first has
     the bridge make that binding's number void. It refuses on the answer void, finishes
     on the answer bound, and until an answer the outcome is not known. A hold does not
     stand against a `step`: its note waits at the bridge (comment 85606).
+30. **A user of a host that holds logins has a bridge of its own.** Decision 15 places a
+    further account "on another host user". v3 reads a second such user as a second
+    work host: its own bridge, its own logins, its own places. `hgl-ai install login`
+    signs a login in, and the rules document checks an account's row against what the
+    bridge of that host reports.
+31. **A round end that is owed does not stop a bind on the same host.** The handover
+    names the last pushed head and that a round end is owed, the new binding's first
+    turn pushes it, and the old session is kept until then.
 
 ## The fleet seen by task
 
@@ -373,14 +395,19 @@ The operator put five proposals for the designer to settle. They are settled so:
 The readings are the designer's. The architect signs them off, and the questions that
 are the owner's are put on hgl-ai#2449.
 
-1. **A test writer's turn shows as `TESTING`,** and a control seat's turn on a task that
-   it works itself, such as a design, as `CODING`. No state is added to the ten.
+1. **A test writer's turn shows as `TESTING`,** beside a build too, and a control seat's
+   turn on a task that it works itself, such as a design, as `CODING`. An implementor's
+   turn, or such a turn of a control seat, is `FIXING` where the task has had a
+   send-back since its last Ready, whatever note started it. No state is added to the
+   ten.
 2. **A change of state is no event of its own.** A state is a reading of other units'
    events. Published as an event it would be the same fact in a second form, with a
    second writer, and the two could differ after a picture is built again. Nothing acts
    on a state: the coordinator decides from the events and the picture.
 3. **The history table is the hub's events.** **state** keeps the pivot by task, and
-   **usage** the counts by model, account and host. No third store is added.
+   **usage** the counts by model, account and host. No third store is added. A note is
+   in it by the bridge's event of it, `evt.bridge.note`, and not as a note. Every run
+   has a start and an end as events, a custom test run too (`evt.tester.run`).
 4. **A cost is counted in one place.** `design/` has it so: no count is kept anywhere
    but in the usage service. So **usage** states a task's cost as an event, and the row
    shows it.

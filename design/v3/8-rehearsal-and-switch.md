@@ -31,6 +31,10 @@ still speaks of v3's implementor and reviewer seats. Until its text is changed
   account, a role, a task or one control seat.
 - `req.bridge.release` is `req.bridge.bind`, and `doc.bridge.task.<seat>.<repo>.<n>` is
   `doc.bridge.seat.<seat>`.
+- An account of v3 is one login, with a row of its own in the rules document: its host
+  and the user there, its runtime, its plan and its limits (the owner, 2026-12-19,
+  decision 15). A seat adaptor declares what it can do (`describe`) and signs a login in
+  (`login`), and the fake seat does both as every adaptor does.
 - A seat adaptor has four commands more, `export`, `accepts`, `import` and `where`, for
   the handover of a worker's session, with `forget`. The fake seat offers them as every
   adaptor does, so the rehearsal can bind a worker again.

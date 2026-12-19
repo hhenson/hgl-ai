@@ -25,8 +25,8 @@ name      = "bridge"
 job       = "Delivers each note to its seat by starting a turn."
 platforms = ["linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64"]
 provides  = ["bridge.seat.v1", "bridge.turn.v1", "bridge.account.v1", "bridge.drain.v1",
-             "bridge.run.v1", "bridge.bind.v1", "bridge.handoff.v1", "bridge.bundle.v1",
-             "bridge.override.v1"]
+             "bridge.note.v1", "bridge.run.v1", "bridge.bind.v1", "bridge.handoff.v1",
+             "bridge.bundle.v1", "bridge.override.v1"]
 consumes  = ["roles.turn-request.v1", "roles.turn-result.v1", "seat.usage.v1",
              "seat.handover.v1", "tree.command.v1", "rules.document.v1",
              "usage.account.v1", "state.thread.v1", "scheduler.tick.v1"]
