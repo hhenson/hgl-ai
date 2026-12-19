@@ -308,6 +308,85 @@ fn the_command_tests() {
     assert_eq!(report.played.len(), 6);
 }
 
+#[test]
+fn process_parsing_supplies_the_environment_and_keeps_command_input_separate() {
+    use std::io::Read as _;
+
+    struct Ask;
+    impl Command for Ask {
+        fn unit(&self) -> &str {
+            "ask"
+        }
+        fn version(&self) -> &str {
+            "v1"
+        }
+        fn run(&self, _: &command::Ctx) -> anyhow::Result<Done> {
+            unreachable!()
+        }
+        fn run_with_io(
+            &self,
+            ctx: &command::Ctx,
+            stdin: &mut dyn std::io::BufRead,
+            out: &mut dyn std::io::Write,
+        ) -> anyhow::Result<Done> {
+            assert_eq!(ctx.args, ["ask"]);
+            // Do not print the environment on failure.
+            assert!(ctx.env == std::env::vars_os().collect());
+            command::write_line(out, ctx.request.as_ref().unwrap())?;
+            let mut answer = String::new();
+            stdin.read_line(&mut answer)?;
+            Ok(Done::new(json!({"answer":answer}), ""))
+        }
+    }
+
+    let args = ["ask", "--request", "-", "--json"].map(String::from);
+    let request = br#"{"question":"ready?"}"#;
+    assert!(
+        command::parse(&args, &mut &request[..])
+            .unwrap()
+            .env
+            .is_empty()
+    );
+    let parsed = command::parse_process(&args, &mut &request[..]);
+    let mut input = b"yes more".as_slice().take(3);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = command::run_parsed(&Ask, &args, parsed, &mut input, &mut out, &mut err);
+    assert_eq!(code, command::EXIT_OK);
+    assert!(err.is_empty());
+    assert_eq!(out, b"{\"question\":\"ready?\"}\n{\"answer\":\"yes\"}\n");
+}
+
+#[test]
+fn a_unit_can_map_parse_errors_by_verb_before_dispatch() {
+    for verb in ["where", "run", "usage"] {
+        let (flag, reason) = if verb == "where" {
+            ("--request=-", "reading JSON from -")
+        } else {
+            ("--host-file", "--host-file needs a file")
+        };
+        let args = [verb, "--json", flag].map(String::from);
+        let mut input = std::io::empty();
+        let parsed = command::parse_process(&args, &mut input).map_err(|e| match verb {
+            "where" => command::Usage(format!("{e}\nusage: where")).into(),
+            _ => command::WithValue::new(anyhow::anyhow!("{e}"), json!({"verb":verb})).into(),
+        });
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = command::run_parsed(&Echo, &args, parsed, &mut input, &mut out, &mut err);
+        assert!(err.starts_with(format!("echo: {reason}").as_bytes()));
+        if verb == "where" {
+            assert_eq!(code, command::EXIT_USAGE);
+            assert!(err.ends_with(b"usage: where\n"));
+            assert!(out.is_empty());
+        } else {
+            assert_eq!(code, command::EXIT_FAIL);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+                json!({"verb":verb, "error":reason})
+            );
+        }
+    }
+}
+
 /// Accepts all that it is given.
 struct Lax;
 

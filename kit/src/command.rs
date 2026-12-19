@@ -221,7 +221,7 @@ pub(crate) fn read_json(file: &str, stdin: &mut dyn Read) -> anyhow::Result<Valu
 }
 
 /// Parse the arguments after the program's name: `--json`, `--host-file FILE` and
-/// `--request FILE` taken out, the rest in order.
+/// `--request FILE` taken out, the rest in order. Leaves [Ctx::env] empty.
 pub fn parse(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
     let mut ctx = Ctx::default();
     for arg in arguments(args, false) {
@@ -239,6 +239,13 @@ pub fn parse(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
     Ok(ctx)
 }
 
+/// Like [parse], with the process environment that [main] gives the command.
+pub fn parse_process(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
+    let mut ctx = parse(args, stdin)?;
+    ctx.env = std::env::vars_os().collect();
+    Ok(ctx)
+}
+
 /// Run one command and print its result; returns the exit code.
 pub fn run(
     cmd: &dyn Command,
@@ -251,7 +258,11 @@ pub fn run(
     run_parsed(cmd, args, parsed, stdin, out, err)
 }
 
-pub(crate) fn run_parsed(
+/// Run the result of [parse] or [parse_process] with the caller's streams.
+/// The caller can map a parse error to [Usage] or [WithValue] before dispatch.
+/// Only `--json` is read from `args`, even on a parse error. The command gets
+/// `stdin` as supplied here, without reading the request again.
+pub fn run_parsed(
     cmd: &dyn Command,
     args: &[String],
     parsed: anyhow::Result<Ctx>,
@@ -317,10 +328,7 @@ pub fn main(cmd: &dyn Command) -> std::process::ExitCode {
     crate::log::init("warn");
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut stdin = io::stdin().lock();
-    let parsed = parse(&args, &mut stdin).map(|mut ctx| {
-        ctx.env = std::env::vars_os().collect();
-        ctx
-    });
+    let parsed = parse_process(&args, &mut stdin);
     let code = run_parsed(
         cmd,
         &args,

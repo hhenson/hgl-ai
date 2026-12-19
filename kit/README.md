@@ -75,6 +75,12 @@ any `request`, `binding`, `env` and `input`. Its output is `lines` before the
 `result`, and `exit`. A usage error (`command::Usage`) exits 2 with usage on
 standard error and nothing on standard output, even with `--json`.
 
+For a command that supplies its own streams or maps parse errors by verb, call
+`command::parse_process(args, stdin)`, map the result and pass it along with
+the arguments and streams to `command::run_parsed`. This reads the request once
+and fills `ctx.env` as `command::main` does. For tests, `command::parse` leaves
+`ctx.env` empty. Use `command::raw_stdout()` when cleanup must survive a closed pipe.
+
 `testing::contract::command` runs each example's input and checks the record
 against the schema, except when a `bad` example exits nonzero. The record pairs
 the original input with the actual output and exit. Providers and states differ,
