@@ -590,7 +590,8 @@ impl Summary {
                 if st.trigger_skip.is_some() {
                     st.status == StepStatus::Skipped && st.selection.is_none()
                 } else {
-                    st.selection.is_none_or(|x| x == StepSelection::Full)
+                    st.selection
+                        .is_none_or(|x| matches!(x, StepSelection::Full | StepSelection::Nightly))
                         && st.status != StepStatus::Skipped
                 }
             })
@@ -1921,6 +1922,9 @@ pub struct VerdictValue {
     /// `scope=full` on a judged verdict: every step of the recipe ran, none left out by
     /// path (hgl-ai#1073).
     pub full: bool,
+    /// `scope=release` on a judged verdict: the builder ran the recipe's `[release]` steps
+    /// for this platform and every one passed (hgl-ai#2441). Only the builder writes it.
+    pub release: bool,
     pub reason: Option<String>,
 }
 
@@ -1999,6 +2003,7 @@ impl VerdictValue {
                 _ => None,
             },
             full: false,
+            release: false,
             reason,
         })
     }
@@ -2025,6 +2030,9 @@ impl VerdictValue {
             }
             if self.judged() && self.full {
                 v.push_str(" scope=full");
+            }
+            if self.judged() && self.release {
+                v.push_str(" scope=release");
             }
             if let Some(r) = self.reason.as_deref().and_then(bounded_verdict_reason) {
                 v.push_str(&format!(" {r}"));
@@ -2079,6 +2087,14 @@ impl VerdictValue {
             full = true;
             rest = more;
         }
+        let mut release = false;
+        if matches!(word, VerdictWord::Pass | VerdictWord::Fail)
+            && let Some((tok, more)) = split_word(rest)
+            && tok == "scope=release"
+        {
+            release = true;
+            rest = more;
+        }
         let reason = Some(rest.trim().to_string()).filter(|r| !r.is_empty());
         Some(VerdictValue {
             head,
@@ -2091,6 +2107,7 @@ impl VerdictValue {
             until,
             tree,
             full,
+            release,
             reason,
         })
     }
@@ -2103,6 +2120,7 @@ impl VerdictValue {
         self.delivery = None;
         self.tree = None;
         self.full = false;
+        self.release = false;
         self.until = None;
         self.reason = None;
     }
@@ -2634,6 +2652,7 @@ mod tests {
             until: None,
             tree: None,
             full: false,
+            release: false,
             reason: Some("head does not\nmerge onto main".into()),
         };
         let text = v.render();
@@ -2797,6 +2816,9 @@ mod tests {
         let mut it = StepSummary::new("it", StepStatus::Pass);
         it.selection = Some(StepSelection::Full);
         s.steps.push(it);
+        assert!(s.ran_full());
+        // The nightly's plan of a release cut (hgl-ai#2441) runs every step it names.
+        s.steps[1].selection = Some(StepSelection::Nightly);
         assert!(s.ran_full());
         for chosen in [
             StepSelection::Unrelated,

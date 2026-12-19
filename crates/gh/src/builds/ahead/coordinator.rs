@@ -443,7 +443,16 @@ impl Replacement<'_> {
                     ..Report::default()
                 }
             } else {
-                project(forge, round.s, repo, &next.main, &next.targets).await?
+                project(
+                    forge,
+                    self.bus,
+                    round.s,
+                    repo,
+                    &next.main,
+                    &next.targets,
+                    self.recipe,
+                )
+                .await?
             };
             if report.pin_changed {
                 return Err(Error::Locked(report.stopped.unwrap_or_default()));
@@ -715,11 +724,14 @@ impl Replacement<'_> {
         for name in &self.names {
             let want = pos.want(self.repo, name, self.recipe);
             let mut found = tree_verdicts(self.bus, &want, true).await?;
+            // A reduced pass of a release cut is no pass of it (hgl-ai#2441).
+            pos.passes_held(&mut found);
             let mut missing = true;
             for base in std::iter::once(want.main).chain(live_base.filter(|b| *b != want.main)) {
                 let pair = Want { main: base, ..want };
-                let exact =
-                    Box::pin(verdict_for(self.bus, Requests::InspectAhead, None, &pair)).await?;
+                let exact = pos.judge(
+                    Box::pin(verdict_for(self.bus, Requests::InspectAhead, None, &pair)).await?,
+                );
                 missing &= matches!(exact, VerdictState::Missing(_));
                 if let VerdictState::Fail(raw) = exact
                     && let Some(v) = VerdictValue::parse(&raw)
@@ -781,7 +793,7 @@ async fn only_landing(
     let Some((first, rest)) = old.targets.split_first() else {
         return Ok(false);
     };
-    let identity = |p: &Position| (p.pr, p.tree.clone(), p.skip);
+    let identity = |p: &Position| (p.pr, p.tree.clone(), p.skip, p.release.clone());
     if old.main == next.main
         || rest != next.targets
         || !old
