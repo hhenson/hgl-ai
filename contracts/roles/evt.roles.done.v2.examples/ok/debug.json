@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "evt-2701-7c1e",
+    "kind": "evt.roles.done",
+    "v": 2,
+    "time": "20261219T150000Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "ask": "evt-0034-7c1e"
+    },
+    "role": "debugger"
+  },
+  "body": {
+    "text": "[claude] Done: debug of run 20261218-170500-9c2e41; the report is sent.\n",
+    "for": "debug",
+    "ask": "evt-0034-7c1e"
+  }
+}

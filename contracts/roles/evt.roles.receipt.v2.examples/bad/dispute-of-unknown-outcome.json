@@ -1,0 +1,31 @@
+{
+  "env": {
+    "id": "evt-0011-7c1e",
+    "kind": "evt.roles.receipt",
+    "v": 2,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "alpha",
+      "pr": 7,
+      "head": "1f461fa77bba922fe81383df4c475feb58b7c233"
+    },
+    "seat": "seat-r",
+    "role": "reviewer"
+  },
+  "body": {
+    "repo": "alpha",
+    "pr": 7,
+    "head": "1f461fa77bba922fe81383df4c475feb58b7c233",
+    "main": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    "reviewer": "seat-r",
+    "family": "claude",
+    "model": "test-model",
+    "verdict": "clean",
+    "evidence": "Merged onto main. 12 programs: 8 accept, 4 reject; all as the rules say.",
+    "limitations": "Linux only.",
+    "disputes": {
+      "PC-10": "maybe"
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "evt-2704-7c1e",
+    "kind": "evt.roles.done",
+    "v": 2,
+    "time": "20261219T150000Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "ask": "evt-0035-7c1e"
+    },
+    "role": "test-writer"
+  },
+  "body": {
+    "text": "[codex] Done: tests of the first ask; the second ask (evt-0041-7c1e) is still open.\n",
+    "for": "tests",
+    "ask": "evt-0035-7c1e"
+  }
+}

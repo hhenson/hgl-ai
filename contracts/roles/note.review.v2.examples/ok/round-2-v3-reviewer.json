@@ -1,0 +1,35 @@
+{
+  "env": {
+    "id": "note-0105-7c1e",
+    "kind": "note.review",
+    "v": 2,
+    "time": "20261218T163400Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "final-x",
+      "issue": 7,
+      "pr": 40,
+      "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
+    }
+  },
+  "body": {
+    "text": "[coord] Review final-x#40 again.\n",
+    "review": {
+      "round": 2,
+      "earlier": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+      "findings": [
+        {
+          "seq": 116020,
+          "reviewer": {
+            "kind": "worker",
+            "role": "review",
+            "repo": "final-x",
+            "issue": 7
+          },
+          "link": "pulls/40#review-9",
+          "text": "drain answers early"
+        }
+      ]
+    }
+  }
+}
