@@ -101,8 +101,10 @@
                   "allowance",
                   "family",
                   "push",
-                  "change"
-                ]
+                  "change",
+                  "turn"
+                ],
+                "description": "The reason for WAITING, as in doc.state.task state.for. Use `turn` only when no more specific reason such as `hold`, `allowance` or `push` applies. The first binding (evt.bridge.seat bound) ends QUEUED even before the assign decision. Later a decision to send a note or the bridge taking it can start the wait. The requested turn starts at evt.bridge.turn started."
               }
             },
             "required": [
