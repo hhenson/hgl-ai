@@ -11,7 +11,7 @@
   "body": {
     "way": "without",
     "item": {
-      "id": "20261218-161000-2b3c4d"
+      "id": "20261218-160000-7a6b5c"
     },
     "reason": "the clippy step is at fault; the artifact is needed to roll a fix",
     "value": "clippy"
