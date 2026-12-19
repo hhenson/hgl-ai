@@ -164,8 +164,8 @@ struct Candidate {
     host_rank: (bool, bool, usize),
 }
 
-// A review failover must preserve a landing order for all tasks whenever
-// possible, then favor runnable finals and whole tasks over partial reviews.
+// First reviews must preserve an existing landing order. Failovers favor
+// plans that let all tasks land, then runnable finals and whole tasks.
 #[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
 struct ReviewCapacity {
     all_can_land: bool,
@@ -184,7 +184,7 @@ struct ReviewPlan {
 
 impl ReviewPlan {
     fn check_progress(&self, before: &Self, task: &Task, failover: bool) -> Result<(), String> {
-        if self.capacity.all_can_land {
+        if failover && self.capacity.all_can_land {
             return Ok(());
         }
         if self.capacity.protected_finals < before.capacity.protected_finals {
@@ -203,6 +203,9 @@ impl ReviewPlan {
                 "would block reviews for {}#{}",
                 lost.repo, lost.issue
             ));
+        }
+        if before.capacity.all_can_land && !self.capacity.all_can_land {
+            return Err("would leave no order in which all tasks can land".into());
         }
         Ok(())
     }
@@ -455,7 +458,14 @@ impl Pool<'_> {
             for current in s.bindings(w) {
                 occupied.bind(current);
             }
-            Some(self.review_room(&active, w, class, &writers, &occupied)?)
+            let first_bind = request == Request::Bind && s.bindings(w).next().is_none();
+            let mut prior =
+                self.review_room(&active, w, class, &writers, &occupied, !first_bind)?;
+            if first_bind {
+                prior.capacity.all_can_land =
+                    self.can_land_all(&active, w, class, &writers, None, &prior.blocked)?;
+            }
+            Some(prior)
         } else {
             None
         };
@@ -474,16 +484,18 @@ impl Pool<'_> {
                     );
                 }
                 let capacity = self
-                    .review_room(&active, w, class, &authors, &after)
+                    .review_room(&active, w, class, &authors, &after, true)
                     .and_then(|mut plan| {
                         if failover {
                             plan.capacity.ready_tasks = active.len() - plan.blocked.len();
+                        }
+                        if failover || before.as_ref().is_some_and(|p| p.capacity.all_can_land) {
                             plan.capacity.all_can_land = self.can_land_all(
                                 &active,
                                 w,
                                 class,
                                 &authors,
-                                &binding,
+                                Some(&binding),
                                 &plan.blocked,
                             )?;
                         }
@@ -529,7 +541,7 @@ impl Pool<'_> {
         worker: &Worker,
         class: Complexity,
         authors: &BTreeSet<String>,
-        binding: &Binding,
+        binding: Option<&Binding>,
         blocked: &BTreeSet<Task>,
     ) -> Result<bool, String> {
         let mut remaining = active.len();
@@ -538,11 +550,13 @@ impl Pool<'_> {
             remaining = waiting.len();
             let landed = active.difference(&waiting).cloned().collect();
             let mut counts = self.counts(worker, &landed);
-            if waiting.contains(&worker.task) {
+            if let Some(binding) = binding
+                && waiting.contains(&worker.task)
+            {
                 counts.bind(binding);
             }
             waiting = self
-                .review_room(&waiting, worker, class, authors, &counts)?
+                .review_room(&waiting, worker, class, authors, &counts, binding.is_some())?
                 .blocked;
         }
         Ok(waiting.is_empty())
@@ -555,6 +569,7 @@ impl Pool<'_> {
         class: Complexity,
         authors: &BTreeSet<String>,
         counts: &Counts,
+        candidate_charged: bool,
     ) -> Result<ReviewPlan, String> {
         let s = self.snapshot;
         let task = &candidate.task;
@@ -594,9 +609,9 @@ impl Pool<'_> {
             let mut own_room = crate::cap::Room::default();
             for role in roles {
                 let w = t.worker(role);
-                // The proposed reviewer is already charged in counts and
-                // checked for independence in pick.
-                if w == *candidate {
+                // Before a first bind the candidate still needs a slot,
+                // including in later passes after other tasks land.
+                if candidate_charged && w == *candidate {
                     continue;
                 }
                 let mut bound = false;

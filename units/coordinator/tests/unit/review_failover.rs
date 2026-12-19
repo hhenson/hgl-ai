@@ -104,6 +104,64 @@ fn a_complete_review_pair_beats_two_unrelated_stages() {
 }
 
 #[test]
+fn first_bind_preserves_the_landing_order_after_a_handover() {
+    let mut f = fixtures();
+    f.rules.tasks_in_hand = Some(3);
+    for login in ["a", "b", "c"] {
+        f.limit(login, 3);
+    }
+    // A needs b then a, B needs c then b, C needs only b or c.
+    f.rules.mix[1].models = vec![serde_json::from_value(offer("final", &["b"])).unwrap()];
+    f.rules.mix[2].models[0].accounts = vec!["a".into()];
+    f.bound(1, "impl", "a", "balanced");
+    add_reviews(
+        &mut f,
+        2,
+        Complexity::Complex,
+        [("frontier", "c"), ("final", "b")],
+    );
+    f.bound(3, "impl", "c", "balanced");
+    f.snapshot.tasks.get_mut(&task(3)).unwrap().class = Some(Complexity::Simple);
+    f.rules.mix.push(Row {
+        role: "review".into(),
+        class: Complexity::Simple,
+        models: ["b", "c"]
+            .map(|login| serde_json::from_value(offer("frontier", &[login])).unwrap())
+            .into(),
+    });
+    let reviewer = task(3).worker("review");
+    let pick = |f: &Fixture, request| {
+        f.pool()
+            .recommend(&reviewer, Complexity::Simple, request, None)
+            .unwrap()
+            .binding
+    };
+    let first = pick(&f, Request::Bind);
+    assert_eq!(first.host, "b");
+    f.snapshot
+        .seat(json!({"seat":reviewer.parts(),"bindings":[first]}))
+        .unwrap();
+    cut(&mut f, 2);
+    f.limit("c", 2);
+    let next = pick(&f, Request::Failover);
+    assert_eq!(next.host, "c");
+    f.snapshot
+        .seat(json!({"seat":reviewer.parts(),"bindings":[first,next]}))
+        .unwrap();
+
+    // C will release only c. Binding A now would strand B without b.
+    assert_eq!(
+        f.select(1, "review").unwrap_err(),
+        "would leave no order in which all tasks can land"
+    );
+    land(&mut f, 3, &[]);
+    assert!(f.select(1, "review").is_err());
+    land(&mut f, 2, &[("review", "c"), ("review-final", "b")]);
+    land(&mut f, 1, &[("review", "b"), ("review-final", "a")]);
+    assert!(f.snapshot.in_hand().is_empty());
+}
+
+#[test]
 fn a_spent_reviewer_can_trade_its_final_slot_for_another_tasks_final() {
     let mut f = fixtures();
     f.limit("a", 4);
