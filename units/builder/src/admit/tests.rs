@@ -168,3 +168,18 @@ fn every_identity_stays_on_its_lane() {
     assert_ne!(of(&remote("lane-a")), of(&remote("lane-b")));
     assert_eq!(of(&remote("lane-a")), of(&remote("lane-a")));
 }
+
+#[test]
+fn an_author_answered_by_a_gate_keeps_no_base() {
+    let at = DateTime::parse_from_rfc3339("2026-12-18T05:48:10Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut full = summary("g", "host-a", BuildStatus::Pass, at);
+    full.base = Some("main".into());
+    full.base_sha = Some("2".repeat(40));
+    let own = summary("a", "host-a", BuildStatus::Running, at);
+    let s = answer(own, &full, ReuseKind::Pass, at);
+    assert_eq!((s.base.as_deref(), s.base_sha.as_deref()), (None, None));
+    assert_eq!(s.reused.as_ref().unwrap().from, "g");
+    assert_eq!(s.status, BuildStatus::Pass);
+}

@@ -327,3 +327,130 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
         "queued"
     );
 }
+
+// v2 tests/jobs.rs, using the document and request boundary.
+#[tokio::test(start_paused = true)]
+async fn a_malformed_id_is_refused_and_writes_nothing() {
+    let (_, h) = hub();
+    let dir = tempfile::tempdir().unwrap();
+    let worker = worker(&dir.path().join("builder")).await;
+    let bad = record("../escaped", "queued");
+    assert!(worker.submit(h.clone(), bad).await.is_err());
+    assert!(records(h.as_ref()).await.unwrap().is_empty());
+    assert!(!dir.path().join("escaped").exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_id_is_not_replayed_for_another_request() {
+    let (memory, h) = hub();
+    let dir = tempfile::tempdir().unwrap();
+    let worker = worker(dir.path()).await;
+    let mut first = record(FIRST, "pass");
+    first["asked"] = json!({"request":{"env":{"seat":"seat-a"},"body":{"head":"a".repeat(40)}}});
+    let rev = h.doc_create(&key(FIRST), first.clone()).await.unwrap();
+    let mut retry = first.clone();
+    retry["asked"]["request"]["env"]["reply"] = "_INBOX.new".into();
+    assert!(worker.submit(h.clone(), retry).await.unwrap().repeated);
+    for (field, value) in [("head", "b".repeat(40)), ("notify", "seat-b".into())] {
+        let mut other = first.clone();
+        other["asked"]["request"]["body"][field] = value.into();
+        assert!(worker.submit(h.clone(), other).await.is_err());
+    }
+    let kept = get(h.as_ref(), FIRST).await.unwrap();
+    assert_eq!(kept.value, first);
+    assert_eq!(kept.revision, rev);
+    assert!(memory.stored().is_empty());
+}
+
+async fn log_fixture(root: &std::path::Path, h: &dyn Hub, bytes: &[u8]) -> Worker {
+    let worker = worker(root).await;
+    let mut row = record(FIRST, "pass");
+    row["steps"] = json!([{"name":"check","status":"pass","wall_ms":1,"log":"check.log",
+        "artifacts":["artifacts/check/report"]}]);
+    let dir = root.join("logs").join(FIRST);
+    let artifacts = root.join("artifacts").join(FIRST).join("check");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&artifacts).unwrap();
+    std::fs::write(artifacts.join("report"), "report").unwrap();
+    std::fs::write(dir.join("check.log"), bytes).unwrap();
+    worker.lane.remember_log(FIRST, &dir).unwrap();
+    crate::store::write_final(&dir, &serde_json::from_value(row.clone()).unwrap()).unwrap();
+    h.doc_create(&key(FIRST), row).await.unwrap();
+    worker
+}
+
+async fn log_read(
+    worker: &Worker,
+    h: &dyn Hub,
+    step: &str,
+    bytes: Option<&str>,
+) -> Result<Vec<u8>> {
+    let kind = if step.starts_with("artifacts/") {
+        "req.builder.artifact"
+    } else {
+        "req.builder.log"
+    };
+    let reply = worker
+        .local_read(h, kind, &json!({"id":FIRST,"step":step,"bytes":bytes}))
+        .await?;
+    Ok(STANDARD.decode(reply.value.unwrap()["data"].as_str().unwrap())?)
+}
+
+#[tokio::test(start_paused = true)]
+async fn log_ranges_are_bounded() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = log_fixture(root.path(), h.as_ref(), &vec![b'x'; 100_000]).await;
+    for bytes in [Some("0-999999"), None] {
+        assert_eq!(
+            log_read(&worker, h.as_ref(), "check", bytes)
+                .await
+                .unwrap()
+                .len(),
+            64 << 10
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn log_access_is_limited_to_summary_steps_and_artifacts() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = log_fixture(root.path(), h.as_ref(), b"abcdef").await;
+    assert_eq!(
+        log_read(&worker, h.as_ref(), "check", Some("1-4"))
+            .await
+            .unwrap(),
+        b"bcd"
+    );
+    let report = "artifacts/check/report";
+    assert_eq!(
+        log_read(&worker, h.as_ref(), report, None).await.unwrap(),
+        b"report"
+    );
+    for path in ["status.json", "../status.json", "artifacts/check/other"] {
+        assert!(log_read(&worker, h.as_ref(), path, None).await.is_err());
+    }
+    let file = root
+        .path()
+        .join("artifacts")
+        .join(FIRST)
+        .join("check/report");
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(
+        root.path().join("logs").join(FIRST).join("status.json"),
+        file,
+    )
+    .unwrap();
+    assert!(log_read(&worker, h.as_ref(), report, None).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn macos_remote_is_refused_before_connect_or_advertisement() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg=serde_json::from_value(json!({"host":"host-a","root":dir.path(),"contracts":"unused",
+       "tree":"unused","checks":"unused","toolchain":"example",
+       "remote":{"platform":"macos","dialect":"sh","ssh":"unused","arch":"aarch64","alias":"mac","root":"work"}})).unwrap();
+    let err = Lane::new(cfg).await.err().unwrap();
+    assert!(err.to_string().contains("macOS builder must run locally"));
+}

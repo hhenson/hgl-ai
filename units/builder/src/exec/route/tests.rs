@@ -257,3 +257,51 @@ fn ssh_g_output_names_the_target() {
     assert_eq!(target(&format!("hostname {PEER}\n")), None);
     assert_eq!(target(&format!("hostname {PEER}\nport 22\nport x\n")), None);
 }
+
+/// v2 tests/proxy.rs. Dial both paths through the master process.
+#[cfg(feature = "integration")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_master_takes_the_lan_path_and_falls_back_to_tailscale() {
+    use crate::exec::ssh::Conn;
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().canonicalize().unwrap();
+    let program = state.join("ssh");
+    fs::copy("tests/support/master-ssh", &program).unwrap();
+    let conn = Conn::scripted_master(program, &state);
+    let ip = wired();
+    let r = resolver(22, true);
+    let target = peer(22);
+    let dial = |d: Dial| {
+        let c = conn.clone();
+        async move {
+            tokio::task::spawn_blocking(move || c.connect_via(&d))
+                .await
+                .unwrap()
+        }
+    };
+    let dials = || {
+        fs::read_to_string(state.join("dials"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let path = connect(&r, "win1", Some(&target), dial).await.unwrap();
+    assert!(path.contains(&format!(": lan {ip}:22")), "{path}");
+    assert_eq!(dials(), [ip.to_string()]);
+    assert!(conn.answers());
+    let generation = conn.generation();
+    conn.close();
+    fs::write(state.join("lan-down"), "").unwrap();
+    let path = connect(&r, "win1", Some(&target), dial).await.unwrap();
+    assert!(
+        path.ends_with(&format!(": tailscale (lan {ip}:22 failed)")),
+        "{path}"
+    );
+    assert_eq!(dials(), [ip.to_string(), ip.to_string(), "alias".into()]);
+    assert!(conn.is_reachable());
+    assert!(conn.answers());
+    assert!(conn.lost_since(generation));
+    conn.close();
+}
