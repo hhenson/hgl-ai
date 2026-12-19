@@ -71,9 +71,13 @@ async fn require_pushed<F: Future<Output = Result<String, String>> + Send>(
     head: &str,
     git: impl Fn(Vec<String>) -> F,
 ) -> Result<(), String> {
-    let status = git(vec!["status".into(), "--porcelain".into()])
-        .await
-        .map_err(|e| refusal(format!("Ready refused: cannot read the task tree: {e}")))?;
+    let status = git(vec![
+        "status".into(),
+        "--porcelain".into(),
+        "--untracked-files=all".into(),
+    ])
+    .await
+    .map_err(|e| refusal(format!("Ready refused: cannot read the task tree: {e}")))?;
     let changed = status.lines().filter(|line| !line.is_empty()).count();
     if changed > 0 {
         return Err(refusal(format!(
@@ -126,7 +130,7 @@ async fn ready_requires_a_clean_tree_and_its_exact_pushed_branch() {
     ] {
         let remote = &remote;
         let result = require_pushed(Some("topic"), &head, |args| async move {
-            if args == ["status", "--porcelain"] {
+            if args == ["status", "--porcelain", "--untracked-files=all"] {
                 return Ok(if dirty {
                     " M file".into()
                 } else {

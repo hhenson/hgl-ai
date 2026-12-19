@@ -7,7 +7,7 @@ use crate::{
     note_send::{self, TurnHandler},
     prompt, record,
     redact::single_line,
-    work::{self, Rules, Stamp},
+    work::{self, Rules, Stamp, Until},
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -105,27 +105,31 @@ impl Checkout {
                 model: j.binding.model.clone(),
             });
         }
-        rec.active = Some((turn.to_owned(), start.to_owned()));
+        if !recover || rec.active.is_none() {
+            rec.active = Some((turn.to_owned(), start.to_owned()));
+        }
         work::write_work(&self.dir, &rec)?;
         Ok(())
     }
 
-    fn round_end(&self, start: &str) -> Value {
-        let result = self.trees.work_turn_end(&self.dir, &self.file, &self.rules);
-        let (head, mut refusal) = match result {
-            Ok(Ok(done)) => (done.head, None),
-            other => {
-                let why = match other {
-                    Ok(Err(e)) => e.to_string(),
-                    Err(e) => e.to_string(),
-                    _ => unreachable!(),
-                };
-                (
-                    self.trees.head().unwrap_or_else(|_| start.to_owned()),
-                    Some(why),
-                )
-            }
+    fn round_end(&self, start: &str, until: Until) -> (Value, bool) {
+        let mut committed = None;
+        let result = self.trees.tracked_step(
+            &self.dir,
+            &self.file,
+            None,
+            &self.rules,
+            until,
+            &mut committed,
+        );
+        let mut refusal = match result {
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(e) => Some(e.to_string()),
         };
+        // A pre-commit refusal has no end_head. Use the prior link for
+        // the required round_end.head, never an unrelated checkout HEAD.
+        let head = committed.as_deref().unwrap_or(start);
         let range = format!("{start}..{head}");
         let commits = match self.trees.git.run(
             &self.trees.checkout,
@@ -137,17 +141,17 @@ impl Checkout {
                 vec![]
             }
         };
-        if refusal.is_none()
+        if until == Until::Push
+            && refusal.is_none()
             && let Err(e) = self.clear_active()
         {
             refusal = Some(e.to_string());
         }
-        let mut end =
-            json!({"head":head,"commits":commits,"branch":"task","pushed":refusal.is_none()});
+        let mut end = json!({"head":head,"commits":commits,"branch":"task","pushed":until == Until::Push && refusal.is_none()});
         if let Some(why) = refusal {
             end["refusal"] = json!(single_line(&why, 512));
         }
-        end
+        (end, committed.is_some())
     }
     fn clear_active(&self) -> Result<()> {
         let _lock = work::WorkLock::take(&self.dir, work::LOCK_WAIT)?;
@@ -202,15 +206,17 @@ async fn execute(
     replies: crate::soft_limit::Replies,
 ) -> Result<Value> {
     let ck = Checkout::lock_primary(env, j).await?;
-    let draft = record::Draft::new(j);
+    let mut draft = record::Draft::new(j);
     let mut result = json!({"outcome":"clean","messages":[]});
     let prior = work::read_work(&ck.dir)?;
     let mut start = ck.trees.head()?;
-    let owed = j
-        .owed
-        .as_ref()
-        .map(|o| &o.turn)
-        .or_else(|| prior.active.as_ref().map(|a| &a.0));
+    // A local writer id is not its bridge end envelope id. Leave the
+    // durable journal alone until the bridge supplies the latter.
+    ensure!(
+        prior.active.is_none() || j.owed.is_some(),
+        "unfinished writer needs the bridge's owed.turn end id"
+    );
+    let owed = j.owed.as_ref().map(|o| &o.turn);
     // The work step reports a misplaced HEAD as a refusal. Let it do
     // so before deciding whether this turn can repair the earlier work.
     if owed.is_none()
@@ -226,7 +232,6 @@ async fn execute(
         .and_then(|h| h["record"]["role"]["asked"].as_array())
         .cloned()
         .unwrap_or_default();
-    let mut repair = false;
     let mut held = j
         .owed
         .as_ref()
@@ -241,45 +246,38 @@ async fn execute(
             .unwrap_or(&ck.file.start);
         check_head(before)?;
         ck.begin(j, turn, before, true)?;
-        let mut end = ck.round_end(before);
+        let (mut end, committed) = ck.round_end(before, Until::Push);
+        let refusal = end["refusal"].as_str().map(str::to_owned);
+        let alone = j.notes.is_none() || (refusal.is_some() && j.pass().is_some());
+        if !alone && !committed {
+            // Checkpoint the previous writer's admissible work before the
+            // next writer touches it. Leave refused paths for the repair.
+            let (snapshot, saved) = ck.round_end(before, Until::BeforeRepair);
+            if saved {
+                end = snapshot;
+                end["refusal"] = json!(refusal);
+            }
+        }
         end["turn"] = json!(turn);
         start = end["head"].as_str().unwrap().into();
         result["owed_end"] = end.clone();
-        // A committed link can be followed by any writer. Until the
-        // commit succeeds, keep the original stamp and journal and let
-        // the same writer address the refusal (including a detached HEAD).
-        let refused = end["pushed"] != true;
-        if refused {
-            let work = work::read_work(&ck.dir)?;
-            let committed = work.pending.as_deref() == Some(&start)
-                && ck
-                    .trees
-                    .off_branch(&ck.trees.checkout, ck.file.local().unwrap())?
-                    .is_none()
-                && ck
-                    .trees
-                    .git
-                    .run(&ck.trees.checkout, ["status", "--porcelain"])?
-                    .is_empty();
-            repair = !committed;
-        }
-        if j.notes.is_none() || (refused && j.pass().is_some()) {
-            if let Some(reason) = end["refusal"].as_str() {
-                fail(j, &mut result, reason, None);
+        if alone {
+            if let Some(reason) = refusal {
+                fail(j, &mut result, &reason, None);
             }
             result["handoff"] = ck.handoff(j, &end, json!(asked));
+            draft.round_end(&end, committed);
             result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
             return Ok(result);
         }
-        if let Some(reason) = end["refusal"].as_str() {
-            if repair {
-                start = before.to_owned();
-                held = Some(format!(
-                    "{reason}\nRepair the owed round only. Restore the task branch and resolve the refusal. Leave new work for the next turn. The role will commit this repair under the original writer's stamp."
-                ));
+        if let Some(reason) = refusal {
+            held = Some(if committed {
+                reason
             } else {
-                held = Some(reason.to_owned());
-            }
+                format!(
+                    "{reason}\nRestore the task branch and resolve the refusal. Your repair starts at {start} and will be committed under your own stamp."
+                )
+            });
         }
     }
 
@@ -287,13 +285,24 @@ async fn execute(
     // discovered, or push a head to make its own precondition true.
     if let Some(pass) = j.pass() {
         let pushed = ck.trees.check_ready(&ck.file, &start).await;
-        let end = json!({"head":start,"branch":"task","pushed":pushed.is_ok(),"commits":[]});
-        match (pushed, passing_head(j)) {
-            (Err(why), _) => fail(j, &mut result, &why, None),
-            (_, Err(e)) => fail(j, &mut result, &e.to_string(), None),
-            (_, Ok(head)) if head != start => {
-                fail(j, &mut result, "test for a different head", None)
+        if let Err(why) = pushed {
+            fail(j, &mut result, &why, None);
+            // Preserve outstanding asks. Neither the checkout nor its
+            // remote supplied evidence of a new writer or a new debt.
+            if let Some(end) = result.get("owed_end") {
+                draft.round_end(end, true);
+                result["handoff"] = ck.handoff(j, end, json!(asked));
+            } else if let Some(h) = &j.handoff {
+                result["handoff"] = json!({"role":h["record"]["role"]});
             }
+            result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
+            return Ok(result);
+        }
+        let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
+        draft.round_end(&end, true);
+        match passing_head(j) {
+            Err(e) => fail(j, &mut result, &e.to_string(), None),
+            Ok(head) if head != start => fail(j, &mut result, "test for a different head", None),
             _ => {
                 asked.retain(|id| {
                     id != &pass["body"]["build"] && id != &pass["env"]["about"]["ask"]
@@ -306,9 +315,7 @@ async fn execute(
         result["record"] = draft.finish(j, &result, &start, &ck.dir, None);
         return Ok(result);
     }
-    if !repair {
-        ck.begin(j, &j.turn_id, &start, false)?;
-    }
+    ck.begin(j, &j.turn_id, &start, false)?;
     let handler = TurnHandler {
         job: j,
         trees: &ck.trees,
@@ -328,16 +335,8 @@ async fn execute(
         }
     }
     // No early return from launch can bypass the writer's round end.
-    let mut end = ck.round_end(&start);
-    if repair {
-        // The repaired commit closes the original link. The follow-up
-        // starts at that link and must not claim its commits a second time.
-        let turn = result["owed_end"]["turn"].clone();
-        result["owed_end"] = end.clone();
-        result["owed_end"]["turn"] = turn;
-        start = end["head"].as_str().unwrap().into();
-        end["commits"] = json!([]);
-    }
+    let (end, committed) = ck.round_end(&start, Until::Push);
+    draft.round_end(&end, committed);
     let head = end["head"].as_str().unwrap();
     if end["pushed"] == true && result.get("owed_end").is_some() {
         // work_turn_end requires the pushed commit to hold the earlier debt.
@@ -346,20 +345,20 @@ async fn execute(
         previous.remove("refusal");
     }
     let mut events = handler.out.into_inner();
+    if let Some(proof) = run.proof.take() {
+        result["run"] = proof;
+    }
     if run.launched {
-        if let Some(session) = &run.session {
-            result["run"] =
-                json!({"session":session,"result_ok":run.result["result_ok"].as_bool()});
-        }
         events.messages.push(record::usage(j, &run));
     }
-    if let Some(why) = end["refusal"].as_str() {
-        fail(j, &mut result, why, None);
-    } else if let Some(why) = &run.error {
+    let can_write = run.can_write();
+    if let Some(why) = &run.error {
         fail(j, &mut result, why, run.ending.take());
     } else if run.quota {
         result["outcome"] = "quota".into();
         result["why"] = json!("allowance spent");
+    } else if let Some(why) = end["refusal"].as_str() {
+        fail(j, &mut result, why, None);
     } else if let Some(unit) = events.ready_unit {
         match ck.trees.check_ready(&ck.file, head).await {
             Err(why) => fail(j, &mut result, &why, None),
@@ -388,6 +387,6 @@ async fn execute(
     result["round_end"] = end;
     result["handoff"] = handoff;
     result["messages"] = json!(events.messages);
-    result["record"] = draft.finish(j, &result, &start, &ck.dir, run.launched.then_some(&run));
+    result["record"] = draft.finish(j, &result, &start, &ck.dir, can_write.then_some(&run));
     Ok(result)
 }

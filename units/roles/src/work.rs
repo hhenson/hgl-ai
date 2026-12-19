@@ -257,6 +257,9 @@ pub struct Status {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Until {
     Push,
+    /// Preserve the old writer's admissible changes before another writer
+    /// repairs the rest. No push or merge completion.
+    BeforeRepair,
     /// After the commit is the branch head and owed.
     #[cfg(all(test, feature = "integration"))]
     Commit,
@@ -478,9 +481,23 @@ impl Trees {
         rules: &Rules,
         until: Until,
     ) -> Result<std::result::Result<Done, Refused>> {
+        self.tracked_step(dir, file, text, rules, until, &mut None)
+    }
+
+    // Record the exact boundary between selecting a committed head and
+    // attempting remote I/O, including errors looking up the remote.
+    pub(crate) fn tracked_step(
+        &self,
+        dir: &Path,
+        file: &TaskFile,
+        text: Option<&str>,
+        rules: &Rules,
+        until: Until,
+        committed: &mut Option<String>,
+    ) -> Result<std::result::Result<Done, Refused>> {
         let _lock = WorkLock::take(dir, LOCK_WAIT)?;
         let mut rec = read_work(dir)?;
-        let out = self.step_locked(dir, file, text, rules, until, &mut rec);
+        let out = self.step_locked(dir, file, text, rules, until, &mut rec, committed);
         // A test stop is a kill: nothing after it runs.
         #[cfg(test)]
         if matches!(&out, Err(TreeError::Invalid(m)) if m.starts_with("stopped ")) {
@@ -515,6 +532,7 @@ impl Trees {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_locked(
         &self,
         dir: &Path,
@@ -523,6 +541,7 @@ impl Trees {
         rules: &Rules,
         until: Until,
         rec: &mut WorkRecord,
+        committed: &mut Option<String>,
     ) -> Result<std::result::Result<Done, Refused>> {
         let (Some(branch), false) = (file.branch.as_deref(), file.review) else {
             return Err(TreeError::Invalid("not an implementor tree".into()));
@@ -542,6 +561,20 @@ impl Trees {
         clear_private_indexes(&git_dir);
         // A dead step's locks (marked) go first, whatever this step does next.
         reclaim_marked(&git_dir);
+        let repair = until == Until::BeforeRepair;
+        if repair
+            && self.off_branch(&src, local)?.is_some()
+            && (self
+                .git
+                .output(&src, ["symbolic-ref", "--quiet", "HEAD"])?
+                .ok
+                || self.rev(&src, "HEAD")? == self.rev(&src, format!("refs/heads/{local}"))?)
+        {
+            // A named side branch keeps its commits. Leave a divergent
+            // detached commit for manual repair. Never force a checkout.
+            self.git
+                .run(&src, args(&["switch", "--no-guess", "--", local]))?;
+        }
         if let Some(why) = self.off_branch(&src, local)? {
             return Ok(Err(Refused::Blocked(why)));
         }
@@ -586,7 +619,7 @@ impl Trees {
         for p in crate::nul_paths(&out).filter(|p| !p.is_empty()) {
             unmerged.push(&String::from_utf8_lossy(p));
         }
-        if !unmerged.is_empty() {
+        if !unmerged.is_empty() && !repair {
             return Ok(Err(Refused::Conflict(unmerged)));
         }
         // The task branch's own tip, pinned as it is read (one ref update): a rewind and a
@@ -615,7 +648,15 @@ impl Trees {
             Err(r) => return Ok(Err(r)),
         };
         let staged = private_index(&git_dir, "staged");
-        let prepared = self.prepare_commit(&src, &git_dir, &staged, &before, merging, &msg, rules);
+        let excluded = repair.then(|| {
+            crate::nul_paths(&out)
+                .filter(|p| !p.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect()
+        });
+        let prepared = self.prepare_commit(
+            &src, &git_dir, &staged, &before, merging, &msg, rules, excluded,
+        );
         let journal = match prepared {
             Ok(Ok(Some(j))) => Some(j),
             Ok(Ok(None)) => None,
@@ -653,6 +694,19 @@ impl Trees {
                 let _ = std::fs::remove_file(&staged);
                 drop(locks);
                 before
+            }
+            Some(j) if repair && (merging || !unmerged.is_empty()) => {
+                // The only change is this compare-and-set. A restart sees
+                // either the old tip or the snapshot, with the original
+                // index, merge state and work tree intact in both cases.
+                let _ = std::fs::remove_file(&staged);
+                if let Err(why) =
+                    self.move_branch(&src, &git_dir, local, j, &mut locks, false, until)?
+                {
+                    return Ok(Err(Refused::Blocked(why)));
+                }
+                drop(locks);
+                j.commit.clone()
             }
             Some(j) => {
                 if j.merged != merge.clone().unwrap_or_default() {
@@ -704,6 +758,7 @@ impl Trees {
         if let Some(why) = self.lacks_recorded(&src, &head, rec)? {
             return Ok(Err(Refused::Blocked(why)));
         }
+        *committed = Some(head.clone());
         // Pinned, then owed, before any remote I/O (PC-10).
         if rec.pushed.as_deref() != Some(head.as_str()) {
             self.keep(&src, local, Some(&head))?;
@@ -762,12 +817,11 @@ impl Trees {
         replay: bool,
         until: Until,
     ) -> Result<std::result::Result<(), String>> {
-        let _ = until;
-        if self.has_unmerged(src)? {
+        if until != Until::BeforeRepair && self.has_unmerged(src)? {
             return Ok(Err("the index has unmerged entries".into()));
         }
         let expected = (!j.merged.is_empty()).then(|| j.merged.clone());
-        if merge_heads(git_dir)? != expected {
+        if until != Until::BeforeRepair && merge_heads(git_dir)? != expected {
             return Ok(Err("the merge state changed during the step".into()));
         }
         let head = self.rev(src, format!("refs/heads/{local}"))?;
@@ -1009,11 +1063,28 @@ impl Trees {
         merging: bool,
         msg: &str,
         rules: &Rules,
+        excluded: Option<std::collections::BTreeSet<Vec<u8>>>,
     ) -> Result<std::result::Result<Option<Journal>, Refused>> {
         let index_hash = file_hash(&git_dir.join("index"))?;
         staging_copy(git_dir, staged)?;
         let env = [("GIT_INDEX_FILE", staged.as_os_str())];
         self.git.run_env(src, args(&["add", "--all"]), &env)?;
+        let repair = excluded.is_some();
+        if let Some(mut paths) = excluded {
+            // Keep rejected and unresolved paths out of the old snapshot.
+            // Use exact path bytes, never the bounded diagnostic labels.
+            let _ = self.check_staged(src, before, merging, rules, &env, &mut paths)?;
+            let paths: Vec<_> = paths.into_iter().collect();
+            for chunk in paths.chunks(100) {
+                let mut reset: Vec<std::ffi::OsString> =
+                    args(&["--literal-pathspecs", "reset", "-q", before, "--"])
+                        .into_iter()
+                        .map(Into::into)
+                        .collect();
+                reset.extend(chunk.iter().map(|p| os_path(p).into_os_string()));
+                self.git.run_env(src, reset, &env)?;
+            }
+        }
         let changed = !self
             .git
             .output_env(
@@ -1022,15 +1093,17 @@ impl Trees {
                 &env,
             )?
             .ok;
-        if !changed && !merging {
+        if !changed && (!merging || repair) {
             return Ok(Ok(None));
         }
-        if let Err(r) = self.check_staged(src, before, merging, rules, &env)? {
+        if let Err(r) =
+            self.check_staged(src, before, merging, rules, &env, &mut Default::default())?
+        {
             return Ok(Err(r));
         }
         let tree = self.git.run_env(src, args(&["write-tree"]), &env)?;
         let mut a = args(&["commit-tree", tree.trim(), "-p", before]);
-        let merged = if merging {
+        let merged = if merging && !repair {
             merge_heads(git_dir)?.unwrap_or_default()
         } else {
             Vec::new()
@@ -1151,6 +1224,7 @@ impl Trees {
         merging: bool,
         rules: &Rules,
         env: &[(&str, &OsStr)],
+        excluded: &mut std::collections::BTreeSet<Vec<u8>>,
     ) -> Result<std::result::Result<(), Refused>> {
         let listed = |filter: &[&str]| -> Result<Vec<Vec<u8>>> {
             let mut a = args(&["diff", "--cached", "--name-only", "--no-renames", "-z"]);
@@ -1166,6 +1240,7 @@ impl Trees {
         for p in listed(&["--diff-filter=AMT"])? {
             let name = String::from_utf8_lossy(&p);
             if rules.files.iter().any(|r| r.is_match(&name)) {
+                excluded.insert(p.clone());
                 hygiene.push(&name);
             }
             // A file's bytes; a gitlink's directory is no file.
@@ -1173,6 +1248,7 @@ impl Trees {
                 && !m.is_dir()
                 && m.len() > rules.max_file_bytes
             {
+                excluded.insert(p.clone());
                 size.push(&format!("{name} ({} bytes)", m.len()));
             }
         }
@@ -1238,9 +1314,11 @@ impl Trees {
             };
             let label = || format!("{}:{line}", String::from_utf8_lossy(path));
             if rules.lines.iter().any(|r| r.is_match(text)) {
+                excluded.insert(path.clone());
                 hygiene.push(&label());
             }
             if merging && is_marker(text, sizes.get(path).copied().unwrap_or(7)) {
+                excluded.insert(path.clone());
                 markers.push(&label());
             }
         }

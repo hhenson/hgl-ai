@@ -26,6 +26,16 @@ impl Draft {
             "task":j.task(),"target":j.target,"can_write":false,"family":null}),
         }
     }
+    pub fn round_end(&mut self, end: &Value, committed: bool) {
+        let r = &mut self.record;
+        r["forge_has"] = end["pushed"].clone();
+        if committed {
+            r["end_head"] = end["head"].clone();
+        }
+        if end["pushed"] == false {
+            r["owed_host"] = r["host"].clone();
+        }
+    }
     pub fn finish(
         mut self,
         j: &Job,
@@ -69,14 +79,11 @@ impl Draft {
         if let Some(turn) = result["owed_end"].get("turn") {
             r["from_turn"] = turn.clone();
         }
-        if let Some(end) = result.get("round_end").or_else(|| result.get("owed_end")) {
-            r["forge_has"] = end["pushed"].clone();
-            r["end_head"] = end["head"].clone();
-            if end["pushed"] == false {
-                r["owed_host"] = json!(b.host);
-            }
-        }
-        if let Some(f) = result.get("failure") {
+        if result["outcome"] == "quota" {
+            r["phase"] = json!("failed");
+            r["ending"] = json!({"kind":"allowance-spent"});
+            r["error"] = result["why"].clone();
+        } else if let Some(f) = result.get("failure") {
             r["phase"] = json!("failed");
             r["ending"] = f["ending"].clone();
             r["error"] = f["why"].clone();

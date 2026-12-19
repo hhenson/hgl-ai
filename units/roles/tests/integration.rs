@@ -349,11 +349,19 @@ fn a_crash_publishes_one_failed_event_with_its_task_and_no_second_run() {
         "{r}"
     );
     assert_eq!(r["outcome"], "failed", "{r}");
+    assert_no_provider(&r);
     f.pushed(&r);
     assert_eq!(f.run.runs().len(), 1);
     assert!(r["handoff"].get("model").is_none());
     assert!(find(&r, "req.builder.run").is_none());
     assert!(find(&r, "evt.roles.ready").is_none());
+}
+
+fn assert_no_provider(r: &Value) {
+    assert!(find(r, "evt.roles.run").is_none(), "{r}");
+    assert!(r.get("run").is_none());
+    assert_eq!(r["record"]["can_write"], false);
+    assert_eq!(r["record"]["family"], Value::Null);
 }
 
 #[test]
@@ -368,24 +376,26 @@ fn a_restarted_bridge_pushes_the_owed_commit_once() {
     assert_eq!(r["handoff"]["role"]["owed"], true);
     assert!(find(&r, "req.builder.run").is_none());
     let first = f.head();
+    assert_eq!(r["record"]["end_head"], first);
+    assert_eq!(r["run"]["result_ok"], true);
     let mut retry = read(
         roots()[0].join("roles/cmd.roles.turn.v2.examples/ok/round-end-alone.json"),
     )["request"]
         .take();
-    retry["owed"]["turn"] = req["turn_id"].clone();
+    retry["owed"]["turn"] = json!("evt-first");
     let blocked = f.turn(&retry);
-    assert_eq!(blocked["record"]["from_turn"], req["turn_id"]);
+    assert_eq!(blocked["record"]["from_turn"], "evt-first");
     assert_eq!(blocked["record"]["end_head"], first);
     assert_eq!(blocked["record"]["forge_has"], false);
     assert_eq!(blocked["record"]["owed_host"], req["binding"]["host"]);
     fs::remove_file(hook).unwrap();
     let result = f.turn(&retry);
-    assert_eq!(result["record"]["from_turn"], req["turn_id"]);
+    assert_eq!(result["record"]["from_turn"], "evt-first");
     assert_eq!(result["record"]["end_head"], first);
     assert_eq!(result["record"]["forge_has"], true);
     assert!(result["record"].get("owed_host").is_none());
     assert_eq!(result["outcome"], "clean", "{result}");
-    assert_eq!(result["owed_end"]["turn"], req["turn_id"]);
+    assert_eq!(result["owed_end"]["turn"], "evt-first");
     assert_eq!(result["owed_end"]["head"], first);
     assert_eq!(result["owed_end"]["commits"], json!([first]));
     assert_eq!(result["owed_end"]["pushed"], true);
@@ -411,9 +421,16 @@ fn a_dead_turn_keeps_its_link_and_the_followup_resumes() {
     fs::write(f.src.parent().unwrap().join("work.json"), work.to_string()).unwrap();
     fs::write(f.src.join("from-earlier"), "owed").unwrap();
     j["binding"]["session"] = "continued".into();
+    let missing = f.turn(&j);
+    assert_eq!(missing["outcome"], "prep-failed");
+    assert!(missing.get("owed_end").is_none());
+    assert!(f.run.runs().is_empty());
+    assert_eq!(f.head(), initial);
+    j["owed"] = json!({"turn":"evt-earlier-end"});
     let r = f.turn(&j);
     f.pushed(&r);
-    assert_eq!(r["owed_end"]["turn"], "earlier");
+    assert_eq!(r["owed_end"]["turn"], "evt-earlier-end");
+    assert_eq!(r["record"]["from_turn"], "evt-earlier-end");
     let parent = f.git.run(&f.src, ["rev-parse", "HEAD^"]).unwrap();
     assert_eq!(r["record"]["start_head"], parent.trim());
     assert_eq!(r["owed_end"]["head"], parent.trim());
@@ -448,6 +465,14 @@ fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
     j["turn_id"] = "20261219T093000Z-impl-demo-12-2".into();
     j["handoff"] = json!({"revision":1,"record":first["handoff"]});
     j["notes"][0]["note"] = pass;
+    let mut mixed = j.clone();
+    mixed["notes"]
+        .as_array_mut()
+        .unwrap()
+        .push(assign()["notes"][0].clone());
+    let output = f.command(&mixed).output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(f.run.runs().len(), 1);
     let mut wrong = j.clone();
     wrong["notes"][0]["note"]["body"]["build"] = "20261218-170500-9c2e41".into();
     let rejected = f.turn(&wrong);
@@ -472,15 +497,50 @@ fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
     f.git
         .run(&f.forge, ["update-ref", "refs/heads/q12-fix", old.trim()])
         .unwrap();
+    let no_recovery = |r: &Value| {
+        assert!(find(r, "evt.roles.ready").is_none());
+        assert!(r.get("round_end").is_none(), "{r}");
+        assert_ne!(r["handoff"]["role"]["owed"], true);
+        assert!(r["record"].get("owed_host").is_none());
+        assert!(r["record"].get("forge_has").is_none());
+        assert!(
+            read(f.src.parent().unwrap().join("work.json"))
+                .get("active")
+                .is_none()
+        );
+    };
     let stale = f.turn(&j);
+    no_recovery(&stale);
+    j["handoff"]["record"] = stale["handoff"].clone();
+    no_recovery(&f.turn(&j));
+    assert_eq!(
+        f.git
+            .run(&f.forge, ["rev-parse", "q12-fix"])
+            .unwrap()
+            .trim(),
+        old.trim()
+    );
     let why = stale["failure"]["why"].as_str().unwrap();
     assert!(why.contains(&head) && why.contains(old.trim()), "{why}");
     assert!(find(&stale, "evt.roles.ready").is_none());
     f.git
         .run(&f.forge, ["update-ref", "refs/heads/q12-fix", &head])
         .unwrap();
+    f.git
+        .run(&f.src, ["config", "status.showUntrackedFiles", "no"])
+        .unwrap();
     fs::write(f.src.join("dirty"), "uncommitted").unwrap();
-    assert!(find(&f.turn(&j), "evt.roles.ready").is_none());
+    let dirty = f.turn(&j);
+    no_recovery(&dirty);
+    j["handoff"]["record"] = dirty["handoff"].clone();
+    no_recovery(&f.turn(&j));
+    assert_eq!(
+        fs::read_to_string(f.src.join("dirty")).unwrap(),
+        "uncommitted"
+    );
+    fs::remove_file(f.src.join("dirty")).unwrap();
+    f.git.run(&f.src, ["remote", "remove", "origin"]).unwrap();
+    no_recovery(&f.turn(&j));
     assert_eq!(f.head(), head);
     assert_eq!(f.run.runs().len(), 1);
 }
@@ -526,6 +586,7 @@ exec cat wait"#,
     let r = lines.next().unwrap();
     assert!(child.wait().unwrap().success());
     assert_eq!(r["failure"]["ending"]["kind"], "controller-ended", "{r}");
+    assert_eq!(r["record"]["can_write"], true);
     f.pushed(&r);
     let record = json!({"args":["--request","request","--json"],"request":j,"control":{"in":[end],"out":warnings},"result":r,"exit":0});
     let errors = Contracts::open(&roots())
@@ -556,6 +617,8 @@ fn a_spent_allowance_keeps_the_previous_model_text_and_still_pushes() {
     let r = f.turn(&j);
     assert_eq!(r["outcome"], "quota", "{r}");
     assert_eq!(r["run"]["result_ok"], false);
+    assert_eq!(r["record"]["phase"], "failed");
+    assert_eq!(r["record"]["ending"]["kind"], "allowance-spent");
     assert!(r["handoff"].get("model").is_none());
     assert!(
         fs::read_to_string(f.root.join("prompt"))
@@ -563,6 +626,30 @@ fn a_spent_allowance_keeps_the_previous_model_text_and_still_pushes() {
             .contains("Drain answers once")
     );
     f.pushed(&r);
+}
+
+#[test]
+fn a_push_refusal_does_not_replace_the_run_ending() {
+    for (answer, kind, outcome) in [
+        ("claude-quota.json", "allowance-spent", "quota"),
+        ("time.json", "limit", "failed"),
+    ] {
+        let f = Fixture::new();
+        script(&f.forge.join("hooks/pre-receive"), "exit 1");
+        if kind == "limit" {
+            f.cap.answer(answer).unwrap();
+        } else {
+            f.run.answer(answer).unwrap();
+        }
+        let r = f.turn(&assign());
+        assert_eq!(r["outcome"], outcome, "{r}");
+        assert_eq!(r["record"]["phase"], "failed");
+        assert_eq!(r["record"]["ending"]["kind"], kind);
+        assert_eq!(r["record"]["end_head"], f.head());
+        assert_eq!(r["record"]["forge_has"], false);
+        assert_eq!(r["handoff"]["role"]["owed"], true);
+        assert!(r["round_end"]["refusal"].is_string());
+    }
 }
 
 #[test]
@@ -633,7 +720,8 @@ fn a_followup_can_repair_an_uncommitted_round_end() {
             "detached",
         ),
         (
-            "git -C \"$9\" checkout -q -b side",
+            r#"git -C "$9" checkout -q -b side
+git -C "$9" -c user.email=t@example.invalid -c user.name=t commit -q --allow-empty -m unrelated"#,
             "git -C \"$9\" checkout -q q12-fix",
             "branch side",
         ),
@@ -642,9 +730,16 @@ fn a_followup_can_repair_an_uncommitted_round_end() {
         let f = Fixture::new();
         f.adaptor(&format!("{break_it}\nexec run/program \"$@\""));
         let mut j = assign();
+        let base = f.head();
         let first = f.turn(&j);
+        if reason == "branch side" {
+            assert_ne!(f.head(), base);
+            assert_eq!(first["round_end"]["head"], base);
+        }
         assert_eq!(first["round_end"]["pushed"], false, "{first}");
-        let original = j["turn_id"].clone();
+        assert!(first["record"].get("end_head").is_none(), "{first}");
+        assert_eq!(first["record"]["forge_has"], false);
+        let original = json!("evt-original");
         j["owed"] = json!({"turn":original,"refusal":first["round_end"]["refusal"]});
         j["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
         let mut alone = j.clone();
@@ -653,6 +748,7 @@ fn a_followup_can_repair_an_uncommitted_round_end() {
         assert_eq!(held["owed_end"]["turn"], original, "{held}");
         assert_eq!(held["owed_end"]["pushed"], false);
         assert_eq!(held["record"]["from_turn"], original);
+        assert!(held["record"].get("end_head").is_none());
         assert_eq!(f.run.runs().len(), 1);
         // The seat may be rebound on this host before the repair.
         j["binding"]["number"] = json!(2);
@@ -662,10 +758,34 @@ fn a_followup_can_repair_an_uncommitted_round_end() {
         assert_eq!(r["outcome"], "clean", "{r}");
         assert_eq!(r["owed_end"]["turn"], original);
         assert_eq!(r["owed_end"]["pushed"], true);
-        assert_eq!(r["owed_end"]["commits"], json!([f.head()]));
-        assert_eq!(r["round_end"]["commits"], json!([]));
+        let old = f.git.run(&f.src, ["rev-parse", "HEAD^"]).unwrap();
+        assert_eq!(r["owed_end"]["head"], old.trim());
+        assert_eq!(r["owed_end"]["commits"], json!([old.trim()]));
+        assert_eq!(r["round_end"]["commits"], json!([f.head()]));
+        assert_eq!(
+            f.git.run(&f.src, ["show", "HEAD^:file"]).unwrap(),
+            "change\n"
+        );
+        assert_eq!(
+            f.git.run(&f.src, ["show", "HEAD:file"]).unwrap(),
+            "change\nchange\n"
+        );
+        assert!(
+            f.git
+                .run(&f.src, ["ls-tree", "--name-only", "HEAD^", "reject.rej"])
+                .unwrap()
+                .is_empty()
+        );
+        let repair_message = f.git.run(&f.src, ["log", "-1", "--format=%B"]).unwrap();
+        assert!(
+            repair_message.contains("claude/replacement"),
+            "{repair_message}"
+        );
         assert_eq!(r["record"]["start_head"], r["owed_end"]["head"]);
-        let message = f.git.run(&f.src, ["log", "-1", "--format=%B"]).unwrap();
+        let message = f
+            .git
+            .run(&f.src, ["log", "-1", "--format=%B", "HEAD^"])
+            .unwrap();
         assert!(message.contains("claude/claude-opus-5-5"), "{message}");
         assert_eq!(r["record"]["model"], "replacement");
         assert!(
@@ -675,6 +795,44 @@ fn a_followup_can_repair_an_uncommitted_round_end() {
         );
         f.pushed(&r);
     }
+}
+
+#[test]
+fn a_repair_separates_the_old_work_from_the_merge_resolution() {
+    let f = Fixture::new();
+    f.git.run(&f.src, ["checkout", "-q", "-b", "side"]).unwrap();
+    for (branch, content) in [("side", "theirs"), ("q12-fix", "ours")] {
+        f.git.run(&f.src, ["checkout", "-q", branch]).unwrap();
+        fs::write(f.src.join("both"), content).unwrap();
+        f.git.run(&f.src, ["add", "both"]).unwrap();
+        f.git.run(&f.src, ["commit", "-qm", content]).unwrap();
+    }
+    f.adaptor(
+        r#"git -C "$9" -c user.email=t@example.invalid -c user.name=t merge --no-edit side >&2 || :
+exec run/program "$@""#,
+    );
+    let mut j = assign();
+    let first = f.turn(&j);
+    assert_eq!(first["round_end"]["pushed"], false, "{first}");
+    assert!(first["record"].get("end_head").is_none());
+    j["owed"] = json!({"turn":"evt-merge","refusal":first["round_end"]["refusal"]});
+    j["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    j["binding"]["number"] = json!(2);
+    j["binding"]["model"] = json!("replacement");
+    f.adaptor(
+        r#"echo resolved >"$9/both"
+git -C "$9" add both
+exec run/program "$@""#,
+    );
+    let r = f.turn(&j);
+    f.pushed(&r);
+    let git = |args| f.git.run(&f.src, args).unwrap();
+    assert_eq!(r["owed_end"]["head"], git(["rev-parse", "HEAD^"]).trim());
+    assert_eq!(r["record"]["start_head"], r["owed_end"]["head"]);
+    assert_eq!(git(["show", "HEAD^:both"]), "ours");
+    assert_eq!(git(["show", "HEAD^:file"]), "change\n");
+    assert_eq!(git(["show", "HEAD:both"]), "resolved\n");
+    assert_eq!(git(["rev-parse", "HEAD^2"]), git(["rev-parse", "side"]));
 }
 
 #[test]
@@ -724,6 +882,7 @@ fn cap_and_pre_spawn_failures_name_the_start_error() {
         json!({"kind":"start-failed","why":why}),
         "{r}"
     );
+    assert_no_provider(&r);
     f.pushed(&r);
     script(
         &f.root.join("bin/seat-claude"),
@@ -735,6 +894,7 @@ fn cap_and_pre_spawn_failures_name_the_start_error() {
         json!({"kind":"start-failed","why":"where failed"}),
         "{r}"
     );
+    assert_no_provider(&r);
     assert_eq!(r["record"]["forge_has"], true);
     assert_eq!(r["record"]["end_head"], f.head());
     assert!(f.run.runs().is_empty());
@@ -785,6 +945,7 @@ fn quota_cannot_mask_a_status_mismatch_or_bad_stdout() {
     let r = f.turn(&assign());
     assert_eq!(r["outcome"], "failed", "{r}");
     assert!(r["failure"]["why"].as_str().unwrap().contains("cap status"));
+    assert!(r.get("run").is_none());
     fs::remove_file(mismatch).unwrap();
     f.adaptor(
         r#"run/program "$@" || code=$?
@@ -802,6 +963,24 @@ exit "$code""#,
     assert_eq!(r["failure"]["ending"]["kind"], "crashed");
     assert_eq!(r["failure"]["ending"]["exit"], 1);
     f.pushed(&r);
+}
+
+#[test]
+fn invalid_streams_never_prove_a_binding() {
+    for finish in [
+        r#"run/program "$@"; echo bad"#,
+        r#"run/program "$@" >out; cat out; tail -1 out"#,
+        r#"echo '{"line":"started"}'; exec run/program "$@""#,
+        r#"echo '{"line":"result","result_ok":null,"session_id":"s","quota":true,"ended":{"kind":"exited"}}'; exit 1"#,
+    ] {
+        let f = Fixture::new();
+        f.adaptor(finish);
+        let r = f.turn(&assign());
+        assert_eq!(r["outcome"], "failed", "{r}");
+        assert!(r.get("run").is_none(), "{r}");
+        assert!(find(&r, "req.builder.run").is_none());
+        f.pushed(&r);
+    }
 }
 
 #[test]

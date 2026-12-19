@@ -132,19 +132,77 @@ fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result
 
 #[derive(Default)]
 pub struct Run {
+    cap_spawned: bool,
     pub launched: bool,
     pub result: Value,
     pub capture: Option<crate::record::Capture>,
     pub usage: Value,
-    pub session: Option<String>,
+    session: Option<String>,
+    pub proof: Option<Value>,
     pub ending: Option<Value>,
     pub error: Option<String>,
     pub quota: bool,
 }
 
+// cmd.seat.run.v1 permits extra adaptor fields (for example capture).
+// Validate the common fields and the variant before taking any evidence.
+fn check_line(line: &Value) -> Result<()> {
+    for key in ["quota", "rate_limit", "network", "activity", "refused"] {
+        ensure!(
+            line.get(key).is_none_or(Value::is_boolean),
+            "invalid adaptor {key}"
+        );
+    }
+    for key in ["input_tokens", "output_tokens"] {
+        ensure!(
+            line.get(key).is_none_or(Value::is_u64),
+            "invalid adaptor {key}"
+        );
+    }
+    ensure!(
+        line.get("result_ok")
+            .is_none_or(|v| v.is_boolean() || v.is_null())
+            && line
+                .get("session_id")
+                .is_none_or(|v| v.as_str().is_some_and(|id| !id.is_empty()))
+            && line
+                .get("error")
+                .is_none_or(|v| v.as_str().is_some_and(|s| s.chars().count() <= 500))
+            && line.get("resets").is_none_or(|v| v
+                .as_str()
+                .is_some_and(|s| crate::job::matches(s, r"^[0-9]{8}T[0-9]{6}Z$"))),
+        "invalid adaptor fields"
+    );
+    let valid = match line["line"].as_str() {
+        Some("started") => line.get("session_id").is_some(),
+        Some("usage") => true,
+        Some("limit") => line["quota"] == true || line["rate_limit"] == true,
+        Some("result") => {
+            let ended = &line["ended"];
+            let status = ended.get("status").is_some_and(Value::is_i64);
+            let why = ended
+                .get("why")
+                .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+            line.get("result_ok").is_some()
+                && (ended.get("status").is_none() || status)
+                && (ended.get("why").is_none() || why)
+                && match ended["kind"].as_str() {
+                    Some("exited") => status,
+                    Some("cannot-start" | "spawn-failed") => why,
+                    _ => false,
+                }
+        }
+        _ => false,
+    };
+    ensure!(valid, "invalid adaptor line");
+    Ok(())
+}
+
 impl Run {
     fn observe(&mut self, line: Value) -> Result<()> {
         ensure!(self.result.is_null(), "line after adaptor result");
+        check_line(&line)?;
+        self.launched = line["line"] != "result" || line["ended"]["kind"] == "exited";
         if let Some(id) = line["session_id"].as_str().filter(|s| !s.is_empty()) {
             self.session = Some(id.into());
         }
@@ -153,10 +211,8 @@ impl Run {
                 self.usage[key] = json!(n);
             }
         }
-        match line["line"].as_str() {
-            Some("result") => self.result = line,
-            Some("started" | "usage" | "limit") => {}
-            _ => bail!("invalid adaptor line"),
+        if line["line"] == "result" {
+            self.result = line;
         }
         Ok(())
     }
@@ -165,11 +221,21 @@ impl Run {
         self.observe(serde_json::from_slice(bytes).context("invalid adaptor JSON")?)
     }
 
+    // An interrupted adaptor can have written before its first complete
+    // line. Keep its writer link even without evidence for a usage event.
+    pub fn can_write(&self) -> bool {
+        self.launched
+            || matches!(
+                self.ending.as_ref().and_then(|e| e["kind"].as_str()),
+                Some("controller-ended" | "limit")
+            )
+    }
+
     pub fn failed(&mut self, e: anyhow::Error) {
         let why = single_line(&e.to_string(), 512);
         if self.ending.is_none() {
             let mut ending =
-                json!({"kind":if self.launched {"crashed"}else{"start-failed"},"why":why});
+                json!({"kind":if self.cap_spawned {"crashed"}else{"start-failed"},"why":why});
             let ended = &self.result["ended"];
             if ended["kind"] == "exited"
                 && let Some(exit) = ended["status"].as_i64()
@@ -189,6 +255,7 @@ impl Run {
     ) -> Result<i32> {
         let code = status.context("cap killed")?;
         if cap.is_null() && matches!(code, 1 | 2 | 126 | 127) {
+            self.launched = false;
             let why = diagnostic.unwrap_or_else(|| format!("cap failed to start (exit {code})"));
             self.ending = Some(json!({"kind":"start-failed","why":why}));
             bail!("{why}");
@@ -330,7 +397,7 @@ pub async fn launch(
         .stderr(Stdio::piped())
         .process_group(0);
     let mut child = cmd.spawn().context("launching capped adaptor")?;
-    run.launched = true;
+    run.cap_spawned = true;
     let pid = child.id().unwrap() as i32;
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
@@ -380,12 +447,17 @@ pub async fn launch(
     let code = run.complete_cap(status?.code(), cap_result, diagnostic)?;
     cap?;
     seat?;
-    run.capture = crate::record::capture(&session, &run.result);
     run.complete_adaptor(code)?;
     // An adaptor can report a spent allowance before reading the prompt.
     if !run.quota {
         written?;
     }
+    // A session is binding proof only after both streams and exits agree.
+    run.proof = run
+        .session
+        .as_ref()
+        .map(|id| json!({"session":id,"result_ok":run.result["result_ok"]}));
+    run.capture = crate::record::capture(&session, &run.result);
     Ok(())
 }
 
@@ -413,7 +485,9 @@ mod tests {
             "{\"line\":\"result\"}\n",
             &"x".repeat((1 << 20) + 1),
         ] {
-            let data = format!("{{\"line\":\"result\"}}\n{suffix}");
+            let data = format!(
+                "{{\"line\":\"result\",\"result_ok\":true,\"ended\":{{\"kind\":\"exited\",\"status\":0}}}}\n{suffix}"
+            );
             let mut run = Run::default();
             assert!(
                 lines(data.as_bytes(), |line| run.seat_line(line))

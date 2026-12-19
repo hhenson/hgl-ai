@@ -200,6 +200,10 @@ impl Job {
                 }
             }
             ensure!(
+                notes.len() == 1 || j.pass().is_none(),
+                "deliver a Ready test pass separately"
+            );
+            ensure!(
                 j.pass().is_some() || !j.new_session() || j.thread.is_some(),
                 "new session needs the task thread"
             );
@@ -230,14 +234,15 @@ impl Job {
         self.notes.as_deref().unwrap_or_default()
     }
     pub fn pass(&self) -> Option<&Value> {
-        let [item] = self.items() else { return None };
-        let n = &item.note;
-        let b = &n["body"];
-        (n["env"]["kind"] == "note.test"
-            && b["kind"] == "release"
-            && b["purpose"] == "ready"
-            && b["status"] == "pass")
-            .then_some(n)
+        self.items().iter().find_map(|item| {
+            let n = &item.note;
+            let b = &n["body"];
+            (n["env"]["kind"] == "note.test"
+                && b["kind"] == "release"
+                && b["purpose"] == "ready"
+                && b["status"] == "pass")
+                .then_some(n)
+        })
     }
     pub fn make(&self) -> Value {
         // An implementor takes the existing tree, even with an unpaid push. "at"
