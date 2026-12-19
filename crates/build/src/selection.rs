@@ -739,14 +739,9 @@ paths = ["docs/**"]
     #[test]
     fn compiler_prs_lint_all_features_and_windows_runs_them_in_full_suites() {
         let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
-        for (platform, prefix) in [
-            (Platform::Linux, ""),
-            (Platform::Macos, "macos-"),
-            (Platform::Windows, ""),
-        ] {
+        for platform in [Platform::Linux, Platform::Macos, Platform::Windows] {
             let steps = recipe.plan(platform, None).unwrap();
             let command = |name: &str, trigger: &Trigger| {
-                let name = format!("{prefix}{name}");
                 steps
                     .iter()
                     .find(|s| s.name == name && s.trigger_skip(trigger).is_none())
@@ -792,8 +787,6 @@ paths = ["docs/**"]
                 .map(|(s, _)| (s.name.as_str(), s.run_for(platform).unwrap()))
                 .collect::<std::collections::BTreeMap<_, _>>()
             };
-            let test = format!("{prefix}test");
-            let test_full = format!("{prefix}test-full");
             let plain = format!("{prefix}sdk-plain");
             let full = format!("{prefix}sdk-full");
             let sample = format!("{prefix}sdk-sanitize");
@@ -825,11 +818,10 @@ paths = ["docs/**"]
                 ("Cargo.lock", true, true),
             ] {
                 let gate = selected(&pr(), path);
-                assert!(gate[test.as_str()].contains("cargo test --workspace"));
-                assert!(!gate[test.as_str()].contains("--features nightly"));
+                assert!(gate["test"].contains("cargo test --workspace"));
+                assert!(!gate["test"].contains("--features nightly"));
                 assert!(!gate[plain.as_str()].contains("--full"));
-                assert!(!gate.contains_key(test_full.as_str()));
-                assert!(!gate.contains_key(full.as_str()));
+                assert!(!gate.contains_key("test-full") && !gate.contains_key(full.as_str()));
                 assert!(!gate.contains_key(sanitized_full.as_str()));
                 assert_eq!(
                     gate.contains_key(sample.as_str()),
@@ -869,11 +861,11 @@ paths = ["docs/**"]
             }
             for trigger in [Trigger::Nightly, Trigger::ReleaseTag] {
                 let all = selected(&trigger, "README.md");
-                assert!(all[test_full.as_str()].contains("--features nightly"));
+                assert!(all["test-full"].contains("--features nightly"));
                 let sdk = all[full.as_str()];
                 assert!(sdk.contains("set -- --full"));
                 assert!(sdk.contains(r#""$script" "$jobs" "$cases" "$@""#));
-                assert!(!all.contains_key(test.as_str()) && !all.contains_key(plain.as_str()));
+                assert!(!all.contains_key("test") && !all.contains_key(plain.as_str()));
                 assert!(!all.contains_key(sample.as_str()));
                 assert_eq!(all[sanitized_full.as_str()], sdk);
                 assert_eq!(all.contains_key(core), platform == Platform::Macos);

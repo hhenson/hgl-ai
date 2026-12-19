@@ -1918,9 +1918,11 @@ the fix with a targeted run, then confirm the full suite before closing.
 ### Compiler test tiers
 
 Activate the recipe and enable the compiler schedule before landing the
-compiler test split. Verify both platforms dispatch and run `test-full`
-and `sdk-full` (`macos-sdk-full` on macOS). These steps replace `test`
-and the plain SDK sample on nightly and release builds. Older checkouts
+compiler test split. Linux and macOS share `clippy`, `test` and `test-full`.
+On nightly and release builds, verify that `test-full` replaces `test` and
+that `sdk-full` (`macos-sdk-full` on macOS) replaces the plain SDK sample.
+The macOS SDK steps run one case per admitted job, up to 12 plain or 10
+sanitized cases, with one native build job per case. Older checkouts
 already run the full suite without the new flags. On PRs touching native
 inputs, the runtime sanitizer build and ctest run alongside the SDK
 sanitizer sample from `gate.txt`. Nightly and release builds replace that
