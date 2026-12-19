@@ -43,6 +43,8 @@ pub struct Args {
 enum Cmd {
     /// Check bridge coverage, builder health and overdue builds.
     Health,
+    /// List idle implementor seats against free repository slots; changes nothing.
+    Idle,
     /// Capability rows: which seat holds which role.
     Capability {
         #[command(subcommand)]
@@ -270,6 +272,31 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 }
             }
             report_health(&findings, ctx.json, hgl_ai_output::stdout().lock())
+        }
+        Cmd::Idle => {
+            let cfg = ctx.load_config()?;
+            let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
+            ensure!(
+                !settings.open_pr_caps.is_empty(),
+                "fleet idle needs the repositories' caps in [fleet.open_prs]"
+            );
+            let bus = Bus::connect(&cfg).await?;
+            let dispatch =
+                hgl_ai_gh::cap::Dispatch::new(&settings, &bus, hgl_ai_gh::exec::GhLaunch::Operator);
+            let report = hgl_ai_gh::coord::idle_report::read(
+                &dispatch.adapters(),
+                &bus,
+                &settings,
+                chrono::Utc::now(),
+            )
+            .await
+            .map_err(super::gh::lift)?;
+            if ctx.json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                print!("{report}");
+            }
+            Ok(EXIT_OK)
         }
         Cmd::Capability { cmd: CapCmd::List } => {
             let bus = Bus::connect(&ctx.load_config()?).await?;

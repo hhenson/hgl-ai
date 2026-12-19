@@ -1,0 +1,27 @@
+{
+  "args": [
+    "--binding",
+    "b.json",
+    "--request=r.json"
+  ],
+  "request": {
+    "question": "ready?"
+  },
+  "binding": {
+    "number": 2
+  },
+  "env": {
+    "PATH": "tools",
+    "HOME": "user"
+  },
+  "input": "no",
+  "lines": [
+    {
+      "question": "ready?"
+    }
+  ],
+  "result": {
+    "answer": "no"
+  },
+  "exit": 0
+}
