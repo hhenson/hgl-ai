@@ -55,10 +55,10 @@ pilot (hgl-ai#2434, comment 87190), in place of the one of hgl-ai#2413, comment 
 is a Mac that serves v2 as a builder only: v2 has no seat on it. It leaves v2 completely.
 v2's builder there is dropped and the host is set up again for v3 alone, when the pilot is
 ready to install, after the rehearsal, and not before. The host first named stays whole in
-v2 until the switch. "v3 beside v2 on a host", "Step 1: the pilot", the switch's step 7
-and "The way back" are changed to it. One point is left to this page's own change
-(hgl-ai#2446): where the proof of `hgl-ai note wait` is run, which the pilot's step 3 ran
-on a seat of v2 on the host first named.
+v2 until the switch. "v3 beside v2 on a host", "What must be true first", "Step 1: the
+pilot", the switch's step 7 and "The way back" are changed to it. One point is left to
+this page's own change (hgl-ai#2446): where the proof of `hgl-ai note wait` is run, which
+the pilot's step 3 ran on a seat of v2 on the host first named.
 
 The pages before this one leave three things open: how the rehearsal works and what its
 fake seats are, where v3's hub runs while v2 serves the fleet, and how the fleet moves from
@@ -348,9 +348,9 @@ hub host, in the install unit's one reviewed script.
   of a host change stack together. v3's skills are written there when v3's bridge starts
   on the host, and v2's are written back on a return. A v3 service that serves no seat
   writes none: on the hub host in the pilot v2's seats keep v2's skills. The pilot's host
-  is no host of both stacks: it leaves v2 completely before v3 is installed on it (the
-  owner, 2026-12-19, hgl-ai#2434), so no user of it is shared and only v3's skills are
-  written there.
+  is no host of both stacks: it leaves v2 completely before v3 is installed on it, both in
+  the pilot's step 3 (the owner, 2026-12-19, hgl-ai#2434), so no user of it is shared and
+  only v3's skills are written there.
 - **The version of a stopped host.** Deploy rolls only hosts that run. A stopped host is
   brought to a named release set by the install unit.
 
@@ -376,7 +376,9 @@ Three facts shape it.
 
 - Every unit's done test has passed on `main`, and the rehearsal has passed on three nights
   running with every unit real.
-- v3 is installed on every host, stopped, and its hub runs.
+- v3 is installed on every host but the pilot's, stopped, and its hub runs. The pilot's
+  host builds for v2 until the pilot's step 3. It leaves v2 there, v3 is installed on it
+  then, and that step checks that v3 is installed there and stopped.
 - **Every repository that the fleet serves has v3's two recipe files.** v2 keeps one recipe
   for each repository, with build and test steps together. The one in force is the
   revision on v2's hub. `hgl-ai --json build recipe show REPO` gives its number and its
@@ -729,13 +731,14 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
    settings is read from its code and not yet run. This runs it before the plugin moves.
 2. **Two scopes are drained:** the repository's work, on every host, and v2's builds on
    the pilot's host. So from this step v2 assigns no task of the pilot repository, on any
-   host, and gives the pilot's host no build: its builder is taken out of v2's pool. A
-   task of the repository that is in flight lands in v2, or its work is pushed and v3
-   takes it up as an open task, as at the switch. The pilot has one reviewer. So a task
-   whose trees record a turn of that reviewer's family is not taken up: it lands in v2,
-   and this step is not over before it has. v2 has no seat on the pilot's host, so no task
-   of another repository is finished or moved for it. The step is over when six things
-   hold. Each is read whole, and no read changes anything.
+   host, and gives the pilot's host no build: its builder is taken out of v2's pool. The
+   host is still set up for v2, and v3 is not on it before step 3. A task of the
+   repository that is in flight lands in v2, or its work is pushed and v3 takes it up as
+   an open task, as at the switch. The pilot has one reviewer. So a task whose trees
+   record a turn of that reviewer's family is not taken up: it lands in v2, and this step
+   is not over before it has. v2 has no seat on the pilot's host, so no task of another
+   repository is finished or moved for it. The step is over when six things hold. Each is
+   read whole, and no read changes anything.
    - No turn runs on the host, and no turn of a task of the repository runs on any host.
      No build of the two scopes is queued or runs: its end would send one more note.
    - No note of such a task waits at any seat. The read is whole and to a fixed end: for
@@ -775,16 +778,18 @@ In its place v3 serves real work, small (the owner, 2026-12-18):
      questions of its own hub, so one that is open is answered in v2 first.
 3. **The repository and the host leave v2.** The repository leaves v2's list. v2's builder
    on the host is dropped and the host is set up again for v3 alone: nothing of v2 stays
-   on it. v2 has no seat and no bridge there, so there is no hold to set and no bridge to
-   stop. The way back rests on a proof that this step was to run, in its two cases, and
-   the pilot's host has no seat of v2 to run it on. Where it is run is settled with this
-   page's own change (hgl-ai#2446), and it is run before the pilot's first task. It needs
-   seats of v2 whose bridge is stopped. Before the bridge stops, one note is left to wait
-   at a held seat, and the inbox of a second seat is left empty. With the bridge stopped,
-   `hgl-ai note wait` is run at both with a time-out, as [the way back](#the-way-back) has
-   it. At the empty seat it must end at its time-out. At the other it must give the note,
-   also where the stopping bridge gave the note back with a delay, and the read of step 2
-   must then find no note at either.
+   on it. Then v3 is installed there and left stopped. This step checks that, as "What
+   must be true first" has it for every other host, before the routing is checked (step 4)
+   and before v3's bridge starts (step 5). v2 has no seat and no bridge there, so there is
+   no hold to set and no bridge to stop. The way back rests on a proof that this step was
+   to run, in its two cases, and the pilot's host has no seat of v2 to run it on. Where it
+   is run is settled with this page's own change (hgl-ai#2446), and it is run before the
+   pilot's first task. It needs seats of v2 whose bridge is stopped. Before the bridge
+   stops, one note is left to wait at a held seat, and the inbox of a second seat is left
+   empty. With the bridge stopped, `hgl-ai note wait` is run at both with a time-out, as
+   [the way back](#the-way-back) has it. At the empty seat it must end at its time-out. At
+   the other it must give the note, also where the stopping bridge gave the note back with
+   a delay, and the read of step 2 must then find no note at either.
 4. **The routing is checked before v3 starts.** Nothing of v2 still acts for the
    repository: the checks of step 2 are made once more, all but the doctor's, which needs
    the repository on v2's list. A tree of v2's for a task that v3 takes up stays on disk,
