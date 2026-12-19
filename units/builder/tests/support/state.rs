@@ -107,39 +107,22 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
     Worker::new(lane).with_admin(Arc::new(Played::new()))
 }
 
-// Only the neighbouring commands are played. The worker checks the
-// host, task, key, kind, head and user before it requests removal.
-struct Played(Mutex<Vec<Value>>);
+// One idle place. Tree owns the check for a user and the removal.
+struct Played(Mutex<Option<&'static str>>);
 impl Played {
     fn new() -> Self {
-        Self(Mutex::new(vec![
-            json!({"host":"host-a","key":"host-a=hgl-ai=2387","task":{"repo":"hgl-ai","issue":2387},
-                "kind":"task","path":"work/hgl-ai-2387","branch":"q2387","review":false,
-                "created_at":"20261218T163300Z","age_secs":3600}),
-            json!({"host":"host-a","key":"host-a=demo=31=gate","task":{"repo":"demo","issue":31},
-                "kind":"gate","path":"work/demo-31-gate","branch":null,"review":true,
-                "created_at":"20261218T163300Z","age_secs":3600}),
-        ]))
+        Self(Mutex::new(Some("host-a=hgl-ai=2387")))
     }
 }
 impl Admin for Played {
-    fn list(&self) -> Result<Value> {
-        Ok(Value::Array(self.0.lock().unwrap().clone()))
-    }
-    fn head(&self, path: &str) -> Result<String> {
-        Ok(match path {
-            "work/hgl-ai-2387" => "081758b904176822cd468d609fe391b124fd07d3",
-            "work/demo-31-gate" => "5d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e",
-            _ => anyhow::bail!("no checkout"),
-        }
-        .into())
-    }
-    fn remove_place(&self, place: &str) -> Result<()> {
-        let mut trees = self.0.lock().unwrap();
-        let len = trees.len();
-        trees.retain(|row| row["key"] != place && row["key"] != format!("{place}=gate"));
-        ensure!(trees.len() + 1 == len, "unknown place");
-        Ok(())
+    fn remove_place(&self, place: &str) -> Result<Value> {
+        let mut idle = self.0.lock().unwrap();
+        ensure!(*idle == Some(place), "unknown place");
+        *idle = None;
+        Ok(
+            json!({"key":place,"dir":"work/hgl-ai-2387","freed_bytes":4096,
+            "deregistered":true,"trees":[],"marked":true}),
+        )
     }
     fn refresh(&self, unit: &str) -> Result<()> {
         ensure!(unit == "builder", "unknown unit");

@@ -802,13 +802,7 @@ impl Worker {
             self.end(h, field(r, "id")?).await?;
         }
         let place = format!("{}={repo}={issue}", self.lane.cfg.host);
-        self.lane.tree("remove", &[&place], None)?;
-        self.forget(h, repo, issue).await
-    }
-    async fn forget(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<()> {
-        let own = |r: &&Value| {
-            r["repo"] == repo && r["issue"] == issue && r["host"] == self.lane.cfg.host
-        };
+        self.lane.remove_ended_place(&place)?;
         let rows = records(h).await?;
         for r in rows.iter().filter(own) {
             let id = field(r, "id")?;
@@ -916,23 +910,7 @@ impl Worker {
         let item = &m.body["item"];
         let mut change = Changed::default();
         match ov.way.as_str() {
-            "tree-remove" => {
-                let host = self.lane.cfg.host.clone();
-                let admin = self.admin.clone();
-                let target = item.clone();
-                tokio::task::spawn_blocking(move || {
-                    admin::remove_idle(admin.as_ref(), &host, &target)
-                })
-                .await??;
-                self.forget(
-                    h.as_ref(),
-                    field(item, "repo")?,
-                    item["issue"].as_u64().context("no task")?,
-                )
-                .await?;
-                change.before = Some(item.clone());
-                change.after = Some(Value::Null);
-            }
+            "tree-remove" => return self.remove_override(item).await,
             "recipe" => {
                 let unit = field(item, "id")?;
                 let admin = self.admin.clone();

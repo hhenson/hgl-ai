@@ -10,7 +10,12 @@ case "$1" in
     printf '\n' >> "$root/freed"
     cat "$root/free.json" ;;
   remove)
+    [ "$#" = 3 ] && [ "$3" = --json ] || exit 2
     printf '%s\n' "$2" >> "$root/removed"
+    if [ -f "$root/remove.json" ]; then
+      cat "$root/remove.json"
+      exit "$(cat "$root/remove.exit")"
+    fi
     printf '{"key":"%s","marked":true}\n' "$2" ;;
   list)
     cat "$root/list.json" ;;

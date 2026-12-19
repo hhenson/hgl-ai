@@ -1,109 +1,132 @@
-//! Operator actions run against the local tree and Git commands. Play
-//! just this boundary when the kit exercises the service in memory.
+//! Only the neighbouring commands are played when the kit exercises
+//! operator requests against the real worker.
 use super::*;
 
 pub trait Admin: Send + Sync + 'static {
-    fn list(&self) -> Result<Value>;
-    fn head(&self, path: &str) -> Result<String>;
-    fn remove_place(&self, place: &str) -> Result<()>;
+    fn remove_place(&self, key: &str) -> Result<Value>;
     fn refresh(&self, unit: &str) -> Result<()>;
 }
 
 impl Admin for Lane {
-    fn list(&self) -> Result<Value> {
-        self.tree("list", &[], None)
-    }
-    fn head(&self, path: &str) -> Result<String> {
-        let src = self.cfg.root.join(path).join("src");
-        self.git(
-            src.to_str().context("invalid tree path")?,
-            &["rev-parse", "HEAD"],
-        )
-    }
-    fn remove_place(&self, place: &str) -> Result<()> {
-        let result = self.tree("remove", &[place], None)?;
-        ensure!(
-            result["key"] == place && result["marked"] == true,
-            "tree was not removed"
-        );
-        Ok(())
+    fn remove_place(&self, key: &str) -> Result<Value> {
+        self.tree("remove", &[key], None)
     }
     fn refresh(&self, unit: &str) -> Result<()> {
         self.refresh_recipe(unit)
     }
 }
 
-// Unlike cleanup on task end, an override must never end a build to
-// make a tree idle. Tree itself refuses a concurrent acquisition.
-pub(super) fn remove_idle(admin: &dyn Admin, host: &str, item: &Value) -> Result<()> {
-    ensure!(item["host"] == host, "different host");
-    let repo = field(item, "repo")?;
-    let issue = item["issue"].as_u64().context("no task")?;
-    let place = format!("{host}={repo}={issue}");
-    let (key, kind) = match field(item, "kind")? {
-        "task" => (place.clone(), "task"),
-        "copy" if item["purpose"] == "gate" => (format!("{place}=gate"), "gate"),
-        _ => bail!("unknown builder tree"),
-    };
-    let rows = admin.list()?;
-    let mut found = None;
-    for row in rows.as_array().context("invalid tree list")? {
-        if row["host"] != host || row["task"]["repo"] != repo || row["task"]["issue"] != issue {
-            continue;
-        }
-        ensure!(row["user"].is_null(), "tree in use");
-        if row["key"] == key && row["kind"] == kind {
-            found = Some(field(row, "path")?);
-        }
+impl Worker {
+    pub(super) async fn remove_override(&self, item: &Value) -> Result<Changed> {
+        let host = field(item, "host")?;
+        ensure!(host == self.lane.cfg.host, "different host");
+        let key = field(item, "id")?;
+        let (owner, place) = key.split_once('=').context("missing place")?;
+        ensure!(owner == host, "different key host");
+        let (repo, issue) = place
+            .split_once('=')
+            .map_or((place, None), |(r, i)| (r, Some(i)));
+        ensure!(
+            hgl_ai_kit::hub::is_repo(repo)
+                && issue.is_none_or(|s| !s.is_empty()
+                    && s.len() <= 19
+                    && !s.starts_with('0')
+                    && s.bytes().all(|c| c.is_ascii_digit())),
+            "invalid place key"
+        );
+        // Only tree can atomically check for a user and remove a place.
+        // A queued build will find it removed when it tries to take it.
+        let admin = self.admin.clone();
+        let key = key.to_owned();
+        let result = tokio::task::spawn_blocking(move || admin.remove_place(&key)).await??;
+        Ok(Changed {
+            before: Some(item.clone()),
+            after: Some(result),
+            ..Default::default()
+        })
     }
-    let head = admin.head(found.context("no matching tree")?)?;
-    ensure!(item["head"] == head, "tree head changed");
-    // cmd.tree.remove takes the place key even for its gate tree.
-    admin.remove_place(&place)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    struct Listed(Value, Mutex<Vec<String>>);
-    impl Admin for Listed {
-        fn list(&self) -> Result<Value> {
-            Ok(self.0.clone())
-        }
-        fn head(&self, path: &str) -> Result<String> {
-            assert_eq!(path, "work/demo-31-gate");
-            Ok("a".repeat(40))
-        }
-        fn remove_place(&self, place: &str) -> Result<()> {
-            self.1.lock().unwrap().push(place.into());
-            Ok(())
+    struct Played;
+    impl Admin for Played {
+        fn remove_place(&self, key: &str) -> Result<Value> {
+            assert!(matches!(key, "host-a=demo=12" | "host-a=demo"));
+            Ok(json!({"key":key,"marked":true}))
         }
         fn refresh(&self, _: &str) -> Result<()> {
             unreachable!()
         }
     }
+    async fn worker(root: &std::path::Path) -> Worker {
+        let cfg = serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused",
+            "tree":root.join("tree"),"checks":"unused","toolchain":"example"}))
+        .unwrap();
+        Worker::new(Lane::new(cfg).await.unwrap())
+    }
 
-    #[test]
-    fn only_the_named_idle_tree_at_the_observed_head_can_be_removed() {
-        let mut trees = Listed(
-            json!([{"host":"host-a","task":{"repo":"demo","issue":31},
-            "path":"work/demo-31-gate","key":"host-a=demo=31=gate","kind":"gate"}]),
-            Mutex::default(),
-        );
-        let mut item = json!({"host":"host-a","repo":"demo","issue":31,
-            "kind":"copy","purpose":"gate","head":"b".repeat(40)});
-        assert!(remove_idle(&trees, "host-a", &item).is_err());
-        item["head"] = "a".repeat(40).into();
-        assert!(remove_idle(&trees, "host-b", &item).is_err());
-        item["kind"] = "task".into();
-        assert!(remove_idle(&trees, "host-a", &item).is_err());
-        item["kind"] = "copy".into();
-        trees.0[0]["user"] = json!({"kind":"build","build":"20261219-090500-ab12cd"});
-        assert!(remove_idle(&trees, "host-a", &item).is_err());
-        trees.0[0]["user"] = Value::Null;
-        assert!(trees.1.lock().unwrap().is_empty());
-        remove_idle(&trees, "host-a", &item).unwrap();
-        assert_eq!(trees.1.into_inner().unwrap(), ["host-a=demo=31"]);
+    #[tokio::test(start_paused = true)]
+    async fn only_a_whole_place_on_this_host_reaches_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let worker = worker(temp.path()).await.with_admin(Arc::new(Played));
+        for item in [
+            json!({"host":"host-b","id":"host-b=demo=12"}),
+            json!({"host":"host-b","id":"host-a=demo=12"}),
+            json!({"host":"host-a","id":"host-b=demo=12"}),
+            json!({"host":"host-a","id":"host-a=demo=12=gate"}),
+            json!({"host":"host-a","repo":"demo","issue":12,"kind":"task"}),
+            json!({"id":"host-a=demo"}),
+        ] {
+            assert!(worker.remove_override(&item).await.is_err());
+        }
+        for key in ["host-a=demo=12", "host-a=demo"] {
+            let item = json!({"host":"host-a","id":key});
+            let change = worker.remove_override(&item).await.unwrap();
+            assert_eq!(change.before, Some(item));
+            assert_eq!(change.after, Some(json!({"key":key,"marked":true})));
+        }
+    }
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn removal_records_the_whole_tree_result_or_refuses_with_its_error() {
+        use std::{fs, path::Path};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink(
+            Path::new("tests/support/tree").canonicalize().unwrap(),
+            root.join("tree"),
+        )
+        .unwrap();
+        let worker = worker(&root).await;
+        let item = json!({"host":"host-a","id":"host-a=demo=12"});
+        for example in [
+            include_str!("../../../../contracts/tree/cmd.tree.remove.v1.examples/ok/removed.json"),
+            include_str!("../../../../contracts/tree/cmd.tree.remove.v1.examples/ok/in-use.json"),
+            include_str!(
+                "../../../../contracts/tree/cmd.tree.remove.v1.examples/ok/already-gone.json"
+            ),
+        ] {
+            let ex: Value = serde_json::from_str(example).unwrap();
+            fs::write(root.join("remove.json"), ex["result"].to_string()).unwrap();
+            fs::write(root.join("remove.exit"), ex["exit"].to_string()).unwrap();
+            let outcome = worker.remove_override(&item).await;
+            assert_eq!(
+                fs::read_to_string(root.join("removed")).unwrap(),
+                "host-a=demo=12\n"
+            );
+            fs::remove_file(root.join("removed")).unwrap();
+            if ex["exit"] == 0 {
+                assert_eq!(outcome.unwrap().after.as_ref(), Some(&ex["result"]));
+            } else {
+                assert_eq!(outcome.unwrap_err().to_string(), ex["result"]["error"]);
+            }
+        }
+        // The bridge removing first still counts as successful cleanup
+        // when this is the normal end of a task.
+        worker.lane.remove_ended_place("host-a=demo=12").unwrap();
     }
 }
