@@ -465,6 +465,7 @@ impl AgentEnv {
                             | "CLAUDE_CODE_OAUTH_TOKEN"
                             | "CODEX_HOME"
                             | "OPENAI_API_KEY"
+                            | "CODEX_API_KEY"
                     )
             }
             Self::Provider => matches!(key, "GH_TOKEN" | "GITHUB_TOKEN"),
@@ -2119,6 +2120,7 @@ mod tests {
             "ANTHROPIC_API_KEY",
             "CODEX_HOME",
             "OPENAI_API_KEY",
+            "CODEX_API_KEY",
         ] {
             assert!(!AgentEnv::Provider.allows(key.as_ref()), "{key}");
         }
@@ -2144,6 +2146,34 @@ mod tests {
             );
             assert!(!AgentEnv::Screen.allows(key.as_ref()), "{key}");
         }
+    }
+
+    /// A codex login profile turn (hgl-ai#2453): inherited API keys and the native
+    /// `CODEX_HOME` are removed and the profile's directory is set.
+    #[test]
+    fn codex_login_turn_drops_inherited_keys_and_sets_its_home() {
+        let mut spec = sh("", std::path::Path::new("."));
+        spec.env = vec![("CODEX_HOME".into(), "profile/codex-b".into())];
+        let mut cmd = unattended::command(&spec.program).unwrap();
+        cmd.env("OPENAI_API_KEY", "bridge-openai-key")
+            .env("CODEX_API_KEY", "bridge-codex-key")
+            .env("CODEX_HOME", "native/.codex");
+        configure_child_env(
+            &mut cmd,
+            AgentEnv::Provider,
+            &spec,
+            Some(
+                ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME", "PATH"]
+                    .into_iter()
+                    .map(OsString::from),
+            ),
+        );
+        let edits: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        let edit = |key: &str| edits.get(std::ffi::OsStr::new(key)).copied();
+        assert_eq!(edit("OPENAI_API_KEY"), Some(None));
+        assert_eq!(edit("CODEX_API_KEY"), Some(None));
+        assert_eq!(edit("CODEX_HOME"), Some(Some("profile/codex-b".as_ref())));
+        assert_eq!(edit("PATH"), None);
     }
 
     #[test]

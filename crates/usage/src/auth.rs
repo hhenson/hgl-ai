@@ -91,7 +91,7 @@ impl ProbeCredentials {
             claude_env: has("CLAUDE_CODE_OAUTH_TOKEN")
                 || has("ANTHROPIC_API_KEY")
                 || has("ANTHROPIC_AUTH_TOKEN"),
-            codex_env: has("OPENAI_API_KEY"),
+            codex_env: has("OPENAI_API_KEY") || has("CODEX_API_KEY"),
             gemini_env: has("GEMINI_API_KEY"),
             gh_env: has("GH_TOKEN") || has("GITHUB_TOKEN"),
             gh_enterprise_env: has("GH_ENTERPRISE_TOKEN") || has("GITHUB_ENTERPRISE_TOKEN"),
@@ -185,9 +185,10 @@ pub fn login_refusal(cfg: &hgl_ai_config::Config, name: &str) -> Option<String> 
             // Only a directory that does not exist yet takes the create-and-sign-in
             // fix; another refusal (platform, overlap, mode) names its own cause.
             let missing = cfg!(target_os = "linux")
-                && path
-                    .as_deref()
-                    .is_some_and(|p| std::fs::symlink_metadata(p).is_err());
+                && path.as_deref().is_some_and(|p| {
+                    std::fs::symlink_metadata(p)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                });
             let shown = path.as_deref().unwrap_or(Path::new(dir)).display();
             Some(match path.as_deref().filter(|_| missing) {
                 Some(path) => format!(

@@ -283,6 +283,24 @@ pub async fn configure(
         ));
     }
 
+    for (name, file, before) in skill::install_profiles(sys, &cfg)? {
+        let what = match before {
+            None => {
+                sys.say(&format!(
+                    "skill: profile {name} skipped (no login directory yet; sign it in and rerun)"
+                ));
+                continue;
+            }
+            Some(Status::Missing) => "installed",
+            Some(Status::Stale) => "updated",
+            Some(Status::Current) => "current",
+        };
+        sys.say(&format!(
+            "skill: {} ({what}; profile {name})",
+            env.contract(&file)
+        ));
+    }
+
     if daemon.is_some() {
         return Ok(ClientOutcome { hub_error: None });
     }

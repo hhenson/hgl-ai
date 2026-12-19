@@ -279,12 +279,18 @@ async fn codex_login_refusal_and_failover_use_each_account() {
         h.bus.events(a) == [Ev::Ack]
     })
     .await;
-    eventually("codex refusal and its login usage", || {
+    // Both rows come from the turns' collection requests: the periodic collection
+    // (15 minutes) does not run within the test.
+    eventually("codex refusal and both logins' usage", || {
         h.bus.quota_refusals().len() == 1
             && h.bus
                 .usage()
                 .iter()
                 .any(|r| r.profile.as_deref() == Some("first"))
+            && h.bus
+                .usage()
+                .iter()
+                .any(|r| r.profile.as_deref() == Some("second"))
     })
     .await;
     stop(tx, j).await;
@@ -304,6 +310,14 @@ async fn codex_login_refusal_and_failover_use_each_account() {
     assert_eq!(
         first.account,
         hgl_ai_proto::account_fingerprint("acct-first")
+    );
+    let second = records
+        .iter()
+        .find(|r| r.profile.as_deref() == Some("second"))
+        .unwrap();
+    assert_eq!(
+        second.account,
+        hgl_ai_proto::account_fingerprint("acct-second")
     );
     assert!(
         records
@@ -339,6 +353,67 @@ async fn codex_login_failover_skips_same_account() {
             .iter()
             .any(|n| n.body.contains("same or unresolved account"))
     );
+}
+
+/// A cross-runtime fallback to a signed-out codex login is skipped, so failover
+/// reaches the signed-in one (hgl-ai#2453).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_out_login_fallback_is_skipped_across_runtimes() {
+    let mut h = harness();
+    codex_logins(&mut h, [("ready", "acct-ready"), ("gone", "acct-gone")]);
+    std::fs::remove_file(h.root.join("gone/auth.json")).unwrap();
+    let codex = |name: &str| Binding {
+        runtime: Runtime::Codex,
+        profile: Some(name.into()),
+        family: None,
+        model: Some("gpt-test".into()),
+        tier: None,
+        effort: None,
+    };
+    h.cfg.seats[0].binding = Binding {
+        runtime: Runtime::Claude,
+        profile: None,
+        family: None,
+        model: Some("claude-sonnet".into()),
+        tier: None,
+        effort: None,
+    };
+    h.cfg.seats[0].fallback = vec![codex("gone"), codex("ready")];
+    h.script(
+        "codex",
+        &format!(
+            r#"
+case "$CODEX_HOME" in
+  */ready) cat '{}' ;;
+  *) exit 8 ;;
+esac
+"#,
+            fixture("codex-ok.jsonl")
+        ),
+    );
+    h.script(
+        "claude",
+        &format!("cat '{}'; exit 1", fixture("claude-quota.synthetic.jsonl")),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 20, "[claude] Assign: demo#20 Twenty"),
+    );
+    eventually("failover reached the signed-in login", || {
+        h.bus.events(a) == [Ev::Ack]
+    })
+    .await;
+    stop(tx, j).await;
+    assert!(
+        h.bus
+            .sent_containing("codex@gone")
+            .iter()
+            .any(|n| n.body.contains("login not signed in"))
+    );
+    let calls = h.calls("codex");
+    assert_eq!(calls.len(), 1);
 }
 
 #[cfg(target_os = "linux")]

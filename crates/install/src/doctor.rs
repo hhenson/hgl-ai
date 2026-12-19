@@ -883,6 +883,10 @@ async fn run_inner(
         }
     }
     let mut signed_in_codex = None;
+    // The codex binary, signed in natively or not: login profiles probe with it.
+    let mut codex_bin = None;
+    // Signed-in codex login profiles: their own permission and config probes.
+    let mut codex_logins: Vec<(String, std::path::PathBuf)> = Vec::new();
     for rt in Runtime::ALL
         .iter()
         .copied()
@@ -897,6 +901,9 @@ async fn run_inner(
             ));
             continue;
         };
+        if rt == Runtime::Codex {
+            codex_bin = Some(bin.clone());
+        }
         let provider_only = hgl_ai_config::login::supported(rt)
             && cfg.as_ref().is_some_and(|c| {
                 c.seats
@@ -1068,6 +1075,9 @@ async fn run_inner(
                     );
                     Check::fail(&name, "not signed in", fix)
                 } else {
+                    if runtime == Runtime::Codex {
+                        codex_logins.push((profile_name.clone(), path.clone()));
+                    }
                     Check::ok(
                         &name,
                         "private login directory and saved credentials present",
@@ -1077,6 +1087,22 @@ async fn run_inner(
                 Check::fail(&name, "invalid profile", "fix the profile configuration")
             };
             out.push(check);
+        }
+        // A login profile's CLI reads its skills from the profile's directory
+        // (hgl-ai#2453). A warning: a seat still runs, without the fleet skill.
+        for (profile, rt, file, dir) in skill::profile_skill_paths(env, cfg) {
+            if !sys.exists(&dir) {
+                continue;
+            }
+            let name = format!("skill {rt} (profile {profile})");
+            let shown = env.contract(&file);
+            out.push(match skill::status_at(sys, &file) {
+                Status::Current => Check::ok(name, shown),
+                Status::Stale => {
+                    Check::warn(name, format!("{shown} is outdated"), reinstall.clone())
+                }
+                Status::Missing => Check::warn(name, format!("no {shown}"), reinstall.clone()),
+            });
         }
     }
 
@@ -1501,7 +1527,16 @@ async fn run_inner(
             && let Some(bin) = &signed_in_codex
             && sys.env().probe_credentials.present(Runtime::Codex)
         {
-            out.extend(codex_checks(sys, bin, &wr));
+            out.extend(codex_checks(sys, bin, &wr, None));
+        }
+        if sys.env().os != crate::Os::MacOs
+            && sys.exists(&wr)
+            && let Some(bin) = &codex_bin
+        {
+            for (name, dir) in &codex_logins {
+                let login = codex::CodexLogin { name, dir };
+                out.extend(codex_checks(sys, bin, &wr, Some(&login)));
+            }
         }
     }
 
@@ -2920,6 +2955,91 @@ Max locked memory         8388608              8388608              bytes
         let checks = run(&f, &FakeHub::up()).await;
         let c = checks.iter().find(|c| c.name == "profile login").unwrap();
         assert_eq!(c.detail, "login profiles require Linux");
+    }
+
+    /// hgl-ai#2453: with every codex seat on a login profile, the permission and
+    /// strict-config probes run under the profile's `CODEX_HOME` without inherited
+    /// keys, and the skill is checked under the profile's directory.
+    #[tokio::test]
+    async fn codex_login_profile_doctor_probes_and_skill_use_its_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let dir = d.path().join("codex-b");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"tokens":{"refresh_token":"fixture"}}"#,
+        )
+        .unwrap();
+        std::fs::remove_file(f.env.home.join(".codex/auth.json")).unwrap();
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.profile.insert(
+            "codex-b".into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Codex,
+                family: None,
+                env_file: None,
+                config_dir: Some(dir.display().to_string()),
+                oauth_token_file: None,
+                rotation_limit: None,
+            },
+        );
+        cfg.seats[0].binding.profile = Some("codex-b".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        f.on(|c| {
+            let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
+            match (c.program.as_str(), a.as_slice()) {
+                // `/usr/bin/env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX ARGS...`
+                ("/usr/bin/env", _) if a.len() > 5 => codex_ok(&a[5..]),
+                (_, ["auth", "status", "--json"]) => Output::success(r#"{"loggedIn": true}"#),
+                (_, ["sandbox", ..] | ["exec", "resume", ..]) => codex_ok(&a),
+                ("/usr/bin/git", ["--version"]) => Output::success("git version 2.43.0\n"),
+                ("id", _) => Output::success("1000\n"),
+                ("loginctl", _) => Output::success("yes\n"),
+                ("systemctl", [_, "is-active", _]) => Output::success("active\n"),
+                ("df", _) => Output::success(DF),
+                _ => Output::success(""),
+            }
+        });
+        let checks = run(&f, &FakeHub::up()).await;
+        let check = |name: &str| checks.iter().find(|c| c.name == name);
+        for name in [
+            "codex profile (profile codex-b)",
+            "codex config (profile codex-b)",
+        ] {
+            let c = check(name).unwrap_or_else(|| panic!("no {name}: {checks:?}"));
+            assert_eq!(c.level, Level::Ok, "{c:?}");
+        }
+        // No native codex login: its probes do not run.
+        assert!(check("codex profile").is_none());
+        let probes: Vec<_> = f
+            .cmds
+            .borrow()
+            .iter()
+            .filter(|(_, c)| c.program == "/usr/bin/env")
+            .map(|(_, c)| c.clone())
+            .collect();
+        assert_eq!(probes.len(), 2, "{probes:?}");
+        for c in &probes {
+            assert_eq!(c.args[..4], ["-u", "OPENAI_API_KEY", "-u", "CODEX_API_KEY"]);
+            assert!(
+                c.env
+                    .contains(&("CODEX_HOME".into(), dir.display().to_string())),
+                "{c:?}"
+            );
+        }
+        let skill = check("skill codex (profile codex-b)").unwrap();
+        assert_eq!(skill.level, Level::Warn, "{skill:?}");
+        skill::install_profiles(&f, &cfg).unwrap();
+        assert!(dir.join("skills/hgl-ai/SKILL.md").is_file());
+        let checks = run(&f, &FakeHub::up()).await;
+        let skill = checks
+            .iter()
+            .find(|c| c.name == "skill codex (profile codex-b)")
+            .unwrap();
+        assert_eq!(skill.level, Level::Ok, "{skill:?}");
     }
 
     /// codex 0.172.0 for the two probes: `exec resume` with no prompt, and `sandbox`.
@@ -5784,7 +5904,7 @@ base = "https://api.kimi.example.test/coding/v1"
                  field `not_a_field`\n  |\n2 | not_a_field = 1",
             ),
         });
-        let cs = codex_checks(&f, Path::new("/usr/bin/codex"), &work);
+        let cs = codex_checks(&f, Path::new("/usr/bin/codex"), &work, None);
         assert_eq!(
             levels(&cs),
             [

@@ -24,6 +24,20 @@ pub fn variable(runtime: Runtime) -> Option<&'static str> {
         .flatten()
 }
 
+/// Inherited variables that would override a login directory of `runtime`: an
+/// interactive launch unsets them, as the bridge's login turns drop them.
+pub fn overriding_credentials(runtime: Runtime) -> &'static [&'static str] {
+    match runtime {
+        Runtime::Claude => &[
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+        ],
+        Runtime::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+        Runtime::Agy | Runtime::Kimi => &[],
+    }
+}
+
 /// The command that signs the directory in from a remote terminal, and the one that
 /// shows the result; `DIR` is shell-quoted by the caller.
 pub fn sign_in(runtime: Runtime, quoted_dir: &str) -> Option<(String, String)> {
@@ -35,7 +49,9 @@ pub fn sign_in(runtime: Runtime, quoted_dir: &str) -> Option<(String, String)> {
             Some((format!("{prefix} login"), format!("{prefix} status")))
         }
         Runtime::Codex => {
-            let prefix = format!("env -u OPENAI_API_KEY CODEX_HOME={quoted_dir} codex login");
+            let prefix = format!(
+                "env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME={quoted_dir} codex login"
+            );
             Some((
                 format!("{prefix} --device-auth"),
                 format!("{prefix} status"),
@@ -110,13 +126,49 @@ mod tests {
         let (login, status) = sign_in(Runtime::Codex, "'/state/codex-b'").unwrap();
         assert_eq!(
             login,
-            "env -u OPENAI_API_KEY CODEX_HOME='/state/codex-b' codex login --device-auth"
+            "env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME='/state/codex-b' codex login --device-auth"
         );
         assert_eq!(
             status,
-            "env -u OPENAI_API_KEY CODEX_HOME='/state/codex-b' codex login status"
+            "env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME='/state/codex-b' codex login status"
         );
         assert!(sign_in(Runtime::Agy, "'/state'").is_none());
+    }
+
+    /// Two profiles naming one directory, relative or absolute, are both refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn profiles_sharing_a_directory_are_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("codex-b");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = |a: &str, b: &str| -> Config {
+            toml::from_str(&format!(
+                "host = \"test\"\n[profile.a]\nruntime = \"codex\"\nconfig_dir = \"{a}\"\n[profile.b]\nruntime = \"codex\"\nconfig_dir = \"{b}\"\n"
+            ))
+            .unwrap()
+        };
+        let shown = dir.display().to_string();
+        let alone = config(&shown, &d.path().join("other").display().to_string());
+        assert_eq!(checked_dir(&alone, "a"), Ok((Runtime::Codex, dir.clone())));
+        let same = config(&shown, &shown);
+        for name in ["a", "b"] {
+            assert_eq!(
+                checked_dir(&same, name),
+                Err("login directories must be separate")
+            );
+        }
+        let relative = config("logins/codex-b", "logins/codex-b");
+        for name in ["a", "b"] {
+            assert_eq!(
+                checked_dir(&relative, name),
+                Err("login directory must be an absolute path without `..`")
+            );
+        }
+        let dotted = format!("{}/../codex-b", dir.display());
+        assert!(checked_dir(&config(&dotted, &shown), "a").is_err());
     }
 
     #[test]

@@ -53,6 +53,25 @@ pub fn plan(sys: &dyn System, cfg: &Config, seat: &str, cwd: Option<PathBuf>) ->
             r.runtime
         ))
     })?;
+    // A login profile's directory goes to the session (hgl-ai#2453). Endpoint and
+    // token profiles only run in bridge turns: refused rather than run as native.
+    let login = match &r.profile {
+        None => None,
+        Some(name) => {
+            let profile = &cfg.profile[name];
+            match (
+                &profile.config_dir,
+                hgl_ai_config::login::variable(profile.runtime),
+            ) {
+                (Some(dir), Some(var)) => Some((var, env.expand(dir))),
+                _ => {
+                    return Err(other(format!(
+                        "seat {seat}: profile {name} is not a login profile; `agent start` runs native and login-profile seats only"
+                    )));
+                }
+            }
+        }
+    };
     let task_dir = env
         .expand(&cfg.paths.work_root)
         .join(seat)
@@ -79,6 +98,14 @@ pub fn plan(sys: &dyn System, cfg: &Config, seat: &str, cwd: Option<PathBuf>) ->
     }
     if r.runtime == hgl_ai_proto::Runtime::Agy && env.os == crate::Os::MacOs {
         cmd = cmd.arg("-e").arg("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1");
+    }
+    if let Some((var, dir)) = &login {
+        cmd = cmd.arg("-e").arg(format!("{var}={}", dir.display()));
+        // The tmux server's environment can still carry a native credential.
+        cmd = cmd.arg("/usr/bin/env");
+        for key in hgl_ai_config::login::overriding_credentials(r.runtime) {
+            cmd = cmd.arg("-u").arg(*key);
+        }
     }
     let cmd = cmd.arg(bin.display().to_string()).args(runtime_args(&r));
     Ok(Launch {
@@ -270,6 +297,62 @@ effort = "high"
             "{:?}",
             linux_agy.cmd.args
         );
+    }
+
+    /// hgl-ai#2453: an interactive login-profile seat runs with its login directory
+    /// and no inherited credential; an endpoint profile is refused.
+    #[test]
+    fn login_profile_session_uses_its_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::Linux);
+        f.tool("codex");
+        f.tool("tmux");
+        let mut cfg = config();
+        cfg.models.insert(
+            Family::Gpt,
+            hgl_ai_config::TierModels {
+                frontier: "gpt-test-frontier".into(),
+                balanced: "gpt-test-balanced".into(),
+                fast: "gpt-test-fast".into(),
+            },
+        );
+        cfg.profile.insert(
+            "codex-b".into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Codex,
+                family: None,
+                env_file: None,
+                config_dir: Some("~/logins/codex-b".into()),
+                oauth_token_file: None,
+                rotation_limit: None,
+            },
+        );
+        cfg.seats[0].binding.runtime = Runtime::Codex;
+        cfg.seats[0].binding.family = None;
+        cfg.seats[0].binding.profile = Some("codex-b".into());
+        let l = plan(&f, &cfg, "claude", None).unwrap();
+        let h = f.env.home.display().to_string();
+        assert!(
+            l.cmd.line().ends_with(&format!(
+                "-e CODEX_HOME={h}/logins/codex-b /usr/bin/env -u OPENAI_API_KEY -u CODEX_API_KEY /usr/bin/codex -m gpt-test-frontier -c model_reasoning_effort=high"
+            )),
+            "{}",
+            l.cmd.line()
+        );
+        cfg.profile.insert(
+            "vendor".into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Codex,
+                family: None,
+                env_file: Some("/vendor.env".into()),
+                config_dir: None,
+                oauth_token_file: None,
+                rotation_limit: None,
+            },
+        );
+        cfg.seats[0].binding.profile = Some("vendor".into());
+        let e = plan(&f, &cfg, "claude", None).unwrap_err().to_string();
+        assert!(e.contains("not a login profile"), "{e}");
     }
 
     #[test]

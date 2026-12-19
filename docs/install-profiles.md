@@ -2696,11 +2696,18 @@ browser:
 
 ```sh
 dir="<bridge-config-dir>/logins/codex-b"
-mkdir -m 700 "$dir"
-env -u OPENAI_API_KEY CODEX_HOME="$dir" codex login --device-auth
-env -u OPENAI_API_KEY CODEX_HOME="$dir" codex login status
+mkdir -p "${dir%/*}" && mkdir -m 700 "$dir"
+env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME="$dir" codex login --device-auth
+env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME="$dir" codex login status
+hgl-ai bridge handover
 hgl-ai seat add w5 --role implementor --runtime codex --profile codex-b --model MODEL
 ```
+
+A running bridge reloads seat edits only: after adding the `[profile.NAME]`
+table, hand the bridge over so it loads the profile before a seat names it.
+The CLI reads its skills from the profile's directory: once the seat is added,
+rerun `hgl-ai client install` to write the hgl-ai skill there. `doctor` warns
+while it is missing.
 
 For Claude use `CLAUDE_CONFIG_DIR="$dir" claude auth login` with
 `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN`

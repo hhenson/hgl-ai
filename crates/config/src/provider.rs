@@ -44,7 +44,7 @@ pub fn canonical_or_missing(path: &Path) -> Result<PathBuf, &'static str> {
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Err("invalid native Claude directory");
+        return Err("invalid state directory: use an absolute path without `..`");
     }
     let mut parent = path;
     let mut tail = Vec::new();
@@ -52,14 +52,16 @@ pub fn canonical_or_missing(path: &Path) -> Result<PathBuf, &'static str> {
         tail.push(
             parent
                 .file_name()
-                .ok_or("invalid native Claude directory")?
+                .ok_or("invalid state directory: use an absolute path without `..`")?
                 .to_os_string(),
         );
-        parent = parent.parent().ok_or("invalid native Claude directory")?;
+        parent = parent
+            .parent()
+            .ok_or("invalid state directory: use an absolute path without `..`")?;
     }
     let mut result = parent
         .canonicalize()
-        .map_err(|_| "invalid native Claude directory")?;
+        .map_err(|_| "invalid state directory: use an absolute path without `..`")?;
     for part in tail.iter().rev() {
         result.push(part);
     }
@@ -326,6 +328,15 @@ pub fn login_dir(
     path: &Path,
     others: &[PathBuf],
 ) -> Result<PathBuf, &'static str> {
+    // The same path rule as every other profile's directory: a relative path or `..`
+    // would resolve differently for the bridge and for `seat add` (hgl-ai#2453).
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("login directory must be an absolute path without `..`");
+    }
     let meta = std::fs::symlink_metadata(path).map_err(|_| "cannot inspect login directory")?;
     // SAFETY: geteuid has no preconditions.
     if !private_directory(&meta, unsafe { libc::geteuid() }) {

@@ -1952,8 +1952,9 @@ impl Config {
         let requested_family = provider.and_then(|p| p.family).or(b.family);
         let (family, model) = match (&b.model, requested_family, b.tier) {
             (Some(m), f, None) => {
-                // A provider can map a native-looking alias to a different family.
-                let known = if provider.is_some() {
+                // An endpoint provider can map a native-looking alias to a different
+                // family; a login profile runs the native CLI and keeps its pin checks.
+                let known = if provider.is_some_and(|p| p.env_file.is_some()) {
                     None
                 } else if b.runtime == Runtime::Agy {
                     // Resolve the launched slug once. A shared exact match
@@ -2492,6 +2493,25 @@ model = "gpt-test"
         let mut family = binding.clone();
         family.family = Some(Family::Claude);
         assert!(cfg.resolve(&family).is_err());
+        // A login profile keeps the native pin checks: a model known only as Claude
+        // is refused, with or without `family = "gpt"` on the profile.
+        let mut pinned = cfg.clone();
+        pinned.models.insert(
+            Family::Claude,
+            TierModels {
+                frontier: "claude-only-pin".into(),
+                balanced: "claude-only-balanced".into(),
+                fast: "claude-only-fast".into(),
+            },
+        );
+        let mut claude_pin = binding.clone();
+        claude_pin.model = Some("claude-only-pin".into());
+        assert!(pinned.resolve(&claude_pin).is_err());
+        pinned.profile.get_mut("codex-b").unwrap().family = Some(Family::Gpt);
+        assert!(pinned.resolve(&claude_pin).is_err());
+        let mut native = claude_pin.clone();
+        native.profile = None;
+        assert!(pinned.resolve(&native).is_err());
     }
 
     #[test]

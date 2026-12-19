@@ -33,12 +33,7 @@ pub enum Status {
 }
 
 pub fn status(sys: &dyn System, rt: Runtime) -> Status {
-    let p = skill_path(sys.env(), rt);
-    match sys.read(&p) {
-        Ok(b) if b == SKILL.as_bytes() => Status::Current,
-        Ok(_) => Status::Stale,
-        Err(_) => Status::Missing,
-    }
+    status_at(sys, &skill_path(sys.env(), rt))
 }
 
 /// Write the embedded skill for `rt`; returns its status before the write.
@@ -49,6 +44,58 @@ pub fn install(sys: &dyn System, rt: Runtime) -> Result<Status> {
         sys.write(&p, SKILL.as_bytes(), 0o644).map_err(io_at(&p))?;
     }
     Ok(before)
+}
+
+/// The skill under each login profile directory a seat names (hgl-ai#2453): with
+/// `CODEX_HOME` or `CLAUDE_CONFIG_DIR` set to the profile, the CLI reads its skills
+/// there, not from the native directory. `(profile, runtime, skill file, login dir)`.
+pub fn profile_skill_paths(
+    env: &Env,
+    cfg: &hgl_ai_config::Config,
+) -> Vec<(String, Runtime, PathBuf, PathBuf)> {
+    hgl_ai_config::login::used(cfg)
+        .into_iter()
+        .filter_map(|name| {
+            let profile = &cfg.profile[name];
+            let dir = env.expand(profile.config_dir.as_deref()?);
+            let file = dir
+                .join(&hgl_ai_config::account_paths::runtime(profile.runtime).skills)
+                .join("hgl-ai")
+                .join("SKILL.md");
+            Some((name.to_string(), profile.runtime, file, dir))
+        })
+        .collect()
+}
+
+/// The skill file's status at `path`.
+pub fn status_at(sys: &dyn System, path: &std::path::Path) -> Status {
+    match sys.read(path) {
+        Ok(b) if b == SKILL.as_bytes() => Status::Current,
+        Ok(_) => Status::Stale,
+        Err(_) => Status::Missing,
+    }
+}
+
+/// Write the skill into each signed-in login profile directory; a directory not
+/// created yet is skipped (its sign-in comes first). Returns each profile's outcome.
+pub fn install_profiles(
+    sys: &dyn System,
+    cfg: &hgl_ai_config::Config,
+) -> Result<Vec<(String, PathBuf, Option<Status>)>> {
+    let mut out = Vec::new();
+    for (name, _, file, dir) in profile_skill_paths(sys.env(), cfg) {
+        if !sys.exists(&dir) {
+            out.push((name, file, None));
+            continue;
+        }
+        let before = status_at(sys, &file);
+        if before != Status::Current {
+            sys.write(&file, SKILL.as_bytes(), 0o644)
+                .map_err(io_at(&file))?;
+        }
+        out.push((name, file, Some(before)));
+    }
+    Ok(out)
 }
 
 /// Remove the skill's directory for `rt`; returns whether there was one.

@@ -102,7 +102,13 @@ async fn collect(ctx: &Ctx, runtimes: &[Runtime], dry_run: bool) -> anyhow::Resu
                     .seats
                     .iter()
                     .flat_map(|s| std::iter::once(&s.binding).chain(&s.fallback))
-                    .chain(cfg.screen.iter().flat_map(|s| &s.bindings))
+                    // The screen runs only its Claude bindings.
+                    .chain(
+                        cfg.screen
+                            .iter()
+                            .flat_map(|s| &s.bindings)
+                            .filter(|b| b.runtime == Runtime::Claude),
+                    )
                     .any(|b| b.runtime == *rt && b.profile.is_none())
         })
         .collect();
