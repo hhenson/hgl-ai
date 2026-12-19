@@ -168,6 +168,10 @@ impl SeatRt {
 impl TurnOut {
     pub(super) fn end_event(&self, turn: &Value, now: Time) -> Result<Value> {
         let mut event = turn["start"].clone();
+        event
+            .as_object_mut()
+            .context("missing start event")?
+            .extend(self.diagnostics.clone());
         let start = kit::clock::parse_stamp(turn["started_at"].as_str().unwrap())
             .context("invalid start")?;
         event["ended_at"] = json!(utc_stamp(now));

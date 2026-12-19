@@ -18,6 +18,7 @@ pub(super) struct TurnOut {
     pub outcome: String,
     pub ending: Option<Value>,
     pub model_ran: bool,
+    pub diagnostics: serde_json::Map<String, Value>,
 }
 
 impl TurnOut {
@@ -26,6 +27,7 @@ impl TurnOut {
             outcome: "failed".into(),
             ending: Some(json!({"kind":kind})),
             model_ran: false,
+            diagnostics: Default::default(),
         }
     }
 }
@@ -59,7 +61,43 @@ pub(super) async fn turn(
 
 impl Job {
     fn outcome(&self, bus: &Bus, result: &Value) -> Result<TurnOut> {
+        // Only the bridge stamps identity, admission, outcome and timing.
+        let mut diagnostics = serde_json::Map::new();
+        for key in [
+            "trigger",
+            "actions",
+            "summary",
+            "error",
+            "thinking",
+            "files_changed",
+            "runbook",
+        ] {
+            if let Some(value) = result["record"].get(key) {
+                diagnostics.insert(key.into(), value.clone());
+            }
+        }
+        for key in ["progress", "note"] {
+            if let Some(value) = result["failure"].get(key) {
+                diagnostics.insert(key.into(), value.clone());
+            }
+        }
+        // v2 TurnRecord names the outcome's explanation "error".
+        if let Some(why) = result["why"]
+            .as_str()
+            .or_else(|| result["failure"]["why"].as_str())
+        {
+            let error = match diagnostics.get("error").and_then(Value::as_str) {
+                Some(text) if !text.contains(why) => format!("{why}: {text}"),
+                Some(text) => text.to_owned(),
+                None => why.to_owned(),
+            };
+            diagnostics.insert(
+                "error".into(),
+                json!(error.chars().take(512).collect::<String>()),
+            );
+        }
         let out = TurnOut {
+            diagnostics,
             outcome: result["outcome"]
                 .as_str()
                 .context("missing outcome")?
@@ -78,12 +116,11 @@ impl Job {
                 result["failure"]["turn_id"] == self.id,
                 "failure belongs to another turn"
             );
-            bus.check(
-                "evt.bridge.turn.v2",
-                &out.end_event(&self.turn, bus.hub.clock().now())?,
-            )?;
         }
-
+        bus.check(
+            "evt.bridge.turn.v2",
+            &out.end_event(&self.turn, bus.hub.clock().now())?,
+        )?;
         Ok(out)
     }
 }
@@ -186,13 +223,58 @@ mod tests {
         };
         let job = Job::new(&cfg, 1, &msg, 1, clock.now());
         let mut result = json!({"outcome":"failed","failure":{"turn_id":job.id,
-                "ending":{"kind":"crashed","exit":1}}});
-        assert!(job.outcome(&bus, &result).is_ok());
+                "ending":{"kind":"crashed","exit":1},"why":"runtime exited",
+                "progress":"tested","note":{"seq":1,"kind":"assign","from":"controller"}}});
+        let end = job
+            .outcome(&bus, &result)
+            .unwrap()
+            .end_event(&job.turn, clock.now())
+            .unwrap();
+        assert_eq!(end["progress"], "tested");
+        assert_eq!(end["note"], result["failure"]["note"]);
+        assert_eq!(end["error"], "runtime exited");
         result["failure"]["turn_id"] = json!("20261219T120000Z-host-a-desk-1");
         assert!(job.outcome(&bus, &result).is_err());
         result["failure"]["turn_id"] = json!(job.id);
         result["failure"]["ending"] = json!({"kind":"unknown"});
         assert!(job.outcome(&bus, &result).is_err());
+
+        let mut blocked = json!({"outcome":"blocked","why":"no checkout"});
+        let end = job
+            .outcome(&bus, &blocked)
+            .unwrap()
+            .end_event(&job.turn, clock.now())
+            .unwrap();
+        assert_eq!(end["error"], "no checkout");
+        blocked["record"] = json!({
+            "id":"other","seat":{"kind":"control","name":"other"},"outcome":"clean","can_write":true,
+            "trigger":[],"actions":[{"kind":"status","at":"20261219T120000Z"}],
+            "summary":"stopped","error":"no checkout","files_changed":2,
+            "thinking":{"kind":"summary","runtime":"codex","text":"checked"},
+            "runbook":{"key":"controller.runbook","revision":7}
+        });
+        let end = job
+            .outcome(&bus, &blocked)
+            .unwrap()
+            .end_event(&job.turn, clock.now())
+            .unwrap();
+        for key in [
+            "trigger",
+            "actions",
+            "summary",
+            "error",
+            "files_changed",
+            "thinking",
+            "runbook",
+        ] {
+            assert_eq!(end[key], blocked["record"][key], "{key}");
+        }
+        assert_eq!(end["id"], job.id);
+        assert_eq!(end["seat"], cfg.seat());
+        assert_eq!(end["outcome"], "blocked");
+        assert_eq!(end["can_write"], false);
+        blocked["record"]["files_changed"] = json!(-1);
+        assert!(job.outcome(&bus, &blocked).is_err());
     }
 
     #[tokio::test(start_paused = true)]
