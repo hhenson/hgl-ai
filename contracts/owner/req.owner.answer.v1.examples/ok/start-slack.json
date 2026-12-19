@@ -1,0 +1,4 @@
+{
+  "env": { "id": "01JFH49ZZZZZZZZZZZZZZZZZZ3", "kind": "req.owner.answer", "v": 1, "time": "20261127T110000Z", "sender": "slack", "until": "20261127T110200Z" },
+  "body": { "type": "start", "user": "slack:U0123", "title": "The release cadence", "body": "Can we release weekly?" }
+}

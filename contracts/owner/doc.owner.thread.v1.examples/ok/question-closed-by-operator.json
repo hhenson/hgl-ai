@@ -1,0 +1,13 @@
+{
+  "id": "q-feedf00d",
+  "kind": "question",
+  "title": "Asked twice",
+  "priority": "p2",
+  "state": "closed",
+  "seat": "seat-b",
+  "created_at": "20261210T080000Z",
+  "updated_at": "20261211T080000Z",
+  "question": "Which base?",
+  "messages": [ { "sender": "operator", "at": "20261211T080000Z", "body": "closed by the operator: asked again as q-feedf00e" } ],
+  "seq": 12
+}

@@ -1,0 +1,1 @@
+{ "args": ["help", "--json"], "exit": 0, "result": { "groups": [ { "group": "thread" } ] } }

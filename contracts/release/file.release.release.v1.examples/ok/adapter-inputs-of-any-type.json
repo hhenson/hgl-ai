@@ -1,0 +1,31 @@
+{
+  "release": [
+    {
+      "name": "tool",
+      "version": {
+        "source": "script",
+        "scheme": "script",
+        "tag": "tool-{version}",
+        "command": "scripts/version.sh"
+      },
+      "trigger": {
+        "kind": "workflow-dispatch",
+        "workflows": ["Publish"],
+        "timeout": 600
+      },
+      "target": [
+        {
+          "name": "assets",
+          "kind": "github-release",
+          "assets": ["tool-{version}.zip"],
+          "checksums": "sha512"
+        },
+        {
+          "name": "publish",
+          "kind": "script",
+          "command": "scripts/publish.sh"
+        }
+      ]
+    }
+  ]
+}

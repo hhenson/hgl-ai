@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "01JFH3Q8Z5X9K2M4N6P8R0T2X4",
+    "kind": "req.deploy.override",
+    "v": 1,
+    "time": "20261218T031000Z",
+    "sender": "operator",
+    "until": "20261218T031500Z"
+  },
+  "body": {
+    "way": "pin",
+    "item": {
+      "id": "owner@0d1e2f30415263748596a7b8c9d0e1f203142536"
+    },
+    "reason": "a pin is a row of the rules, not a way"
+  }
+}

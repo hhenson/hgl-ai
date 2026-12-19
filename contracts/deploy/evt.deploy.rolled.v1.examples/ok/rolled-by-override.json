@@ -1,0 +1,4 @@
+{
+  "env": { "id": "01JFH7000000000000000000D2", "kind": "evt.deploy.rolled", "v": 1, "time": "20261218T031000Z", "sender": "deploy" },
+  "body": { "host": "host-a", "unit": "builder", "version": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f", "prior": null, "build": "20261218-021505-7f3a05", "without": ["clippy"], "override": "01JFH3Q8Z5X9K2M4N6P8R0T2X1" }
+}

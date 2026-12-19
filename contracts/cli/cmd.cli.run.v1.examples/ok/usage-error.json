@@ -1,0 +1,1 @@
+{ "args": ["thread", "--no-such-flag"], "group": "thread", "unit": "owner", "exit": 2 }
