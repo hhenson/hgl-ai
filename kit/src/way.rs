@@ -192,9 +192,16 @@ pub struct Claim {
     /// The id of `evt.<unit>.override` for this request, fixed here so that it is
     /// published once however often it is published again.
     pub event: String,
-    /// Refused before anything was done, as late or as no override: spent.
+    /// Refused before anything was done: as late or as no override, or on what a run of
+    /// `skip` or `unskip` read of its item. Spent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
+    /// A run of `skip` or `unskip` acts: each first write to its item follows a put of
+    /// this claim at the revision that the run read, as each refusal does, so that one
+    /// run refusing on what it read and another acting never both go through. A later
+    /// refusal is still written, as one whose item moved on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acts: bool,
     /// Its record is published: the outcome is committed, and not published again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub published: bool,

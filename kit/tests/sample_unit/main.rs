@@ -1433,3 +1433,161 @@ async fn work_left_running_by_an_unskip_is_fenced_once_it_ends() {
     let stored = player.hub.stored().into_iter();
     assert!(!stored.into_iter().any(|m| m.subject == "evt.sample.later"));
 }
+
+/// PC-10/PC-22: two runs of one `skip`, one of which read no stuck document, and one
+/// that finds the message stuck. The claim decides between them: where the refusal is
+/// first, nothing is written and both answer it; where the act is first, the held run
+/// answers what the other did.
+#[tokio::test]
+async fn two_runs_of_a_skip_refuse_it_or_act_by_the_claim() {
+    for refusal_first in [true, false] {
+        let mut player = Player::new(&contracts()).unwrap();
+        // The message that the second instance is to be stuck on: the player's first.
+        let jam = "played-1";
+        let name = format!("doc.sample.stuck.{jam}");
+        let (mut first, _host) = started(&player, Sample::default()).await;
+        let empty = player.hub.gate(&format!("get:{name}"));
+        let request = override_request("s4", "20261218T010000Z", skip_of(jam));
+        player.hub.inject("req.sample.override", request.clone());
+        // The first claimed it and read no stuck document.
+        empty.reached().await;
+        let unit = Sample::default();
+        unit.jammed.store(true, Ordering::SeqCst);
+        let (mut second, _host2) = started(&player, unit).await;
+        assert_eq!(say(&mut player, "jam"), jam);
+        second.wait(|s| s.stuck.is_some()).await;
+        let place = place_of(&player, jam);
+        let hub = player.connect("sample");
+        if refusal_first {
+            // The second read the stuck document, and waits before it acts.
+            let read = player.hub.gate(&format!("get:{name}"));
+            player.hub.inject("req.sample.override", request);
+            read.reached().await;
+            empty.open();
+            first.wait(|s| s.answered.iter().any(|a| a == "s4")).await;
+            let reply = reply_of(&player.reply_last("s4").unwrap().body);
+            assert_eq!(reply.state, State::Refused);
+            read.open();
+            second.wait(|s| s.answered.iter().any(|a| a == "s4")).await;
+            assert_eq!(
+                reply_of(&player.reply_last("s4").unwrap().body),
+                reply.repeated()
+            );
+            let held = hub.doc_get(&name).await.unwrap().unwrap();
+            assert_eq!(held.value["hold"], "stuck");
+            assert!(held.value.get("skip").is_none());
+            let aside = hub.doc_get(&format!("doc.sample.aside.{jam}")).await;
+            assert!(aside.unwrap().is_none());
+            assert_eq!(termed(&player, &place), 0);
+            assert!(second.status().stuck.is_some());
+        } else {
+            // The second sets it aside and is held as it terminates it.
+            let term = player
+                .hub
+                .gate(&format!("term:{}/{}", place.stream, place.seq));
+            player.hub.inject("req.sample.override", request);
+            term.reached().await;
+            empty.open();
+            first.wait(|s| s.deferred.iter().any(|d| d == "s4")).await;
+            assert!(player.reply("s4").is_none());
+            term.open();
+            second.wait(|s| s.answered.iter().any(|a| a == "s4")).await;
+            assert_eq!(
+                reply_of(&player.reply_last("s4").unwrap().body),
+                Reply::done()
+            );
+            second.stop().await.unwrap();
+            player.clock.advance(chrono::Duration::seconds(30));
+            first.wait(|s| s.answered.iter().any(|a| a == "s4")).await;
+            assert_eq!(
+                reply_of(&player.reply_last("s4").unwrap().body),
+                Reply::done().repeated()
+            );
+            let held = hub.doc_get(&name).await.unwrap().unwrap();
+            assert_eq!(held.value["hold"], "termed");
+        }
+        let records = records(&player);
+        assert_eq!(records.len(), 1, "{records:?}");
+    }
+}
+
+/// PC-10/PC-11: two runs of one `unskip`, one of which read no aside, sent before its
+/// message was set aside, and one that finds it. The claim decides between them: where
+/// the refusal is first, nothing is written and both answer it, and a fresh `unskip`
+/// gives the message; where the act is first and its instance stops before the unit
+/// has the message, the held run waits, takes the aside over after the lease and gives
+/// it, and a fresh `unskip` is answered.
+#[tokio::test]
+async fn two_runs_of_an_unskip_refuse_it_or_act_by_the_claim() {
+    for refusal_first in [true, false] {
+        let player = Player::new(&contracts()).unwrap();
+        let unit = Sample::default();
+        let said = unit.said.clone();
+        let (mut first, _host) = started(&player, unit).await;
+        let name = "doc.sample.aside.m26";
+        let empty = player.hub.gate(&format!("get:{name}"));
+        let request = override_request("u12", "20261218T010000Z", unskip_of("m26"));
+        player.hub.inject("req.sample.override", request.clone());
+        // The first claimed it and read no aside.
+        empty.reached().await;
+        seed_aside(&player, "m26", &aside_of("m26", "again")).await;
+        let other = Sample {
+            said: said.clone(),
+            ..Sample::default()
+        };
+        let (mut second, _host2) = started(&player, other).await;
+        let hub = player.connect("sample");
+        if refusal_first {
+            // The second read the aside, and waits before it acts.
+            let read = player.hub.gate(&format!("get:{name}"));
+            player.hub.inject("req.sample.override", request);
+            read.reached().await;
+            empty.open();
+            first.wait(|s| s.answered.iter().any(|a| a == "u12")).await;
+            let reply = reply_of(&player.reply_last("u12").unwrap().body);
+            assert_eq!(reply, Reply::refused("m26 is not set aside"));
+            read.open();
+            second.wait(|s| s.deferred.iter().any(|d| d == "u12")).await;
+            let aside = hub.doc_get(name).await.unwrap().unwrap();
+            assert!(aside.value.get("unskip").is_none());
+            second.stop().await.unwrap();
+            player.clock.advance(chrono::Duration::seconds(30));
+            first
+                .wait(|s| s.answered.iter().filter(|a| *a == "u12").count() == 2)
+                .await;
+            assert_eq!(
+                reply_of(&player.reply_last("u12").unwrap().body),
+                reply.repeated()
+            );
+            assert!(said.lock().unwrap().is_empty());
+            let fresh = override_reply(&player, &mut first, "u13", unskip_of("m26")).await;
+            assert_eq!(fresh, Reply::done());
+        } else {
+            // The second takes the aside, and is stopped before the unit has it.
+            let took = player.hub.gate(&format!("wrote:{name}"));
+            player.hub.inject("req.sample.override", request);
+            took.reached().await;
+            empty.open();
+            first.wait(|s| s.deferred.iter().any(|d| d == "u12")).await;
+            assert!(player.reply("u12").is_none());
+            assert!(second.stop_unless(std::future::ready(())).await.is_none());
+            let aside = hub.doc_get(name).await.unwrap().unwrap();
+            assert_eq!(aside.value["unskip"]["request"], "u12");
+            // A retry after its lease, the first takes it over and gives it.
+            player.clock.advance(chrono::Duration::seconds(91));
+            first.wait(|s| s.answered.iter().any(|a| a == "u12")).await;
+            assert_eq!(
+                reply_of(&player.reply_last("u12").unwrap().body).state,
+                State::Done
+            );
+            assert_eq!(*said.lock().unwrap(), ["hello again"]);
+            let fresh = override_reply(&player, &mut first, "u13", unskip_of("m26")).await;
+            assert_eq!(fresh, Reply::refused("m26 is not set aside"));
+        }
+        let records: Vec<_> = records(&player)
+            .into_iter()
+            .filter(|r| r["request"] == "u12")
+            .collect();
+        assert_eq!(records.len(), 1, "{records:?}");
+    }
+}
