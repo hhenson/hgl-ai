@@ -908,6 +908,9 @@ const NOT_TEST_STEPS: &[&str] = &[
     "fmt",
     "role-image-sources",
     "package-x86_64-unknown-linux-musl",
+    // v3's gate runs `ci/v3-gate.sh` in each v3 package's own directory (hgl-ai#2382).
+    "v3",
+    "v3-hub",
 ];
 
 fn audited(recipe: &str, platform: &str) -> Result<Vec<Step>> {

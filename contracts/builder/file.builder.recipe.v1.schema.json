@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "file.builder.recipe.v1: `units/<unit>/recipe.toml`, read as JSON: the unit's build recipe (builder card). v2's `Recipe` (crates/build-client/src/recipe.rs), each step `step.v1`; v2's recipes (`recipes/*.toml`) read as it. Added: `unit`, `left_out`. The build steps of v2's one file per repository come here; its test steps go to `tests.toml`. A reader keeps the rest of v2's `Recipe::validate`, which these words cannot say: at least one step, no step name twice, and each step's own checks (`step.v1`).",
+  "type": "object",
+  "properties": {
+    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"},
+    "unit": {
+      "description": "Added: the unit (its directory names it too).",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "flakes": {
+      "description": "v2 `FlakePolicy`.",
+      "type": "object",
+      "properties": {
+        "percent": {"type": "integer", "minimum": 0, "maximum": 100},
+        "min_runs": {"type": "integer", "minimum": 1}
+      }
+    },
+    "env": {"type": "object", "additionalProperties": {"type": "string"}},
+    "inert": {"type": "array", "items": {"type": "string"}},
+    "step": {"type": "array", "items": {"$ref": "step.v1.schema.json"}},
+    "source": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"},
+          "url": {"type": "string", "pattern": "^https://[!-~]+$", "maxLength": 2048},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        },
+        "required": ["name", "url", "sha256"]
+      }
+    },
+    "git": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"},
+          "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"},
+          "rev": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+          "cargo": {"type": "boolean"}
+        },
+        "required": ["name", "repo", "rev"]
+      }
+    },
+    "generated": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "step": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+          "paths": {"type": "array", "items": {"type": "string", "minLength": 1}}
+        },
+        "required": ["step", "paths"]
+      }
+    },
+    "left_out": {
+      "description": "Added (card; page 5): each platform, release target or package left out, with who decided, when and why. It counts only where the recipe on current `main` has it too.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "what": {"enum": ["platform", "target", "package"]},
+          "platform": {"enum": ["linux", "macos", "windows"]},
+          "arch": {"enum": ["x86_64", "aarch64"]},
+          "target": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,80}$"},
+          "package": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+          "by": {"description": "Who decided.", "type": "string", "minLength": 1, "maxLength": 200},
+          "on": {
+            "description": "When.",
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+          },
+          "why": {"type": "string", "minLength": 1, "maxLength": 2048}
+        },
+        "required": ["what", "by", "on", "why"],
+        "oneOf": [
+          {"properties": {"what": {"const": "platform"}}, "required": ["platform", "arch"]},
+          {"properties": {"what": {"const": "target"}}, "required": ["platform", "arch", "target"]},
+          {"properties": {"what": {"const": "package"}}, "required": ["package"]}
+        ]
+      }
+    }
+  },
+  "required": ["repo", "step"]
+}

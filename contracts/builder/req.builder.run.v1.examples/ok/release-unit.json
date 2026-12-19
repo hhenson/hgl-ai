@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000150",
+    "kind": "req.builder.run",
+    "v": 1,
+    "time": "20261218T164107Z",
+    "sender": "release",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.release.150"
+  },
+  "body": {
+    "id": "20261218-190100-8f9a0b",
+    "repo": "hgl-ai",
+    "head": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+    "measurement": false,
+    "purpose": "release",
+    "unit": "builder",
+    "platform": "linux",
+    "arch": "x86_64"
+  }
+}

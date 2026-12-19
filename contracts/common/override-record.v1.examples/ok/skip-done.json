@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "01JFKC00000000000000000031",
+    "kind": "evt.state.override",
+    "v": 1,
+    "time": "20261218T163356Z",
+    "sender": "state"
+  },
+  "body": {
+    "request": "01JFKA7Q2W8E5R6T9Y0U1I2O3P",
+    "by": "operator",
+    "way": "skip",
+    "item": {
+      "id": "01JFK9ZX4M2N3B5V6C7X8Z9A0S"
+    },
+    "reason": "unknown unit",
+    "outcome": "done",
+    "aside": "01JFK9ZX4M2N3B5V6C7X8Z9A0S"
+  }
+}

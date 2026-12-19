@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "stall-not-run-impl-1-1043",
+    "kind": "evt.watcher.stall",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "not_run_wait",
+    "seat": "impl-1",
+    "task": {
+      "repo": "hgl-ai",
+      "issue": 2385
+    },
+    "since": "20261218T165500Z",
+    "limit": {
+      "name": "not_run_wait"
+    },
+    "run_id": "20261218-165500-3c9e01",
+    "target": "run"
+  }
+}

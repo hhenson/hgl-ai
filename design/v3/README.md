@@ -51,6 +51,9 @@ The owner asked for this on 2026-12-18:
 6. [The implementation language](6-language.md). Rust, decided.
 7. [v3 against `design/`](7-from-design.md). What is kept, what is drawn again, and where
    the code has not converged.
+8. [The rehearsal, v3's hub and the switch](8-rehearsal-and-switch.md). It followed the
+   agreement. The owner decided its four choices on 2026-12-18 (hgl-ai#2413), and the
+   architect read the rest (hgl-ai#2417).
 
 ## Against the owner's standing priorities
 
@@ -182,6 +185,8 @@ It is drawn on the [tree](3-contracts.md#tree) card and on
   saying two things, v3 says which it follows; the pages of `design/` are not edited here.
 - The schemas themselves. The contracts page gives each contract's name, owner and
   guarantees; the fields are written when a unit is cut out.
-- The design of the rehearsal's fake seats.
+- The design of the rehearsal's fake seats. It is on
+  [page 8](8-rehearsal-and-switch.md), which came after the agreement and has its own
+  record.
 - The text of the building, testing and debugging skills. v3 only names them, which the
   owner accepted on 2026-12-18. Their text is written with the implementation design.

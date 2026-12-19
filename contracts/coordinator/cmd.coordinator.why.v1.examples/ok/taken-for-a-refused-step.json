@@ -1,0 +1,60 @@
+{
+  "args": [
+    "why",
+    "hgl-ai#2385"
+  ],
+  "result": {
+    "task": {
+      "repo": "hgl-ai",
+      "issue": 2385
+    },
+    "decisions": [
+      {
+        "id": "route-4b1c0e9f4b1c0e9f4b1c0e9f4b1c0e9f4b1c0e9f4b1c0e9f4b1c0e9f4b1c0e9f",
+        "at": "20261218T160000Z",
+        "task": {
+          "repo": "hgl-ai",
+          "issue": 2385
+        },
+        "trigger": 87950,
+        "candidates": [
+          "impl-1",
+          "impl-2"
+        ],
+        "state": "applied",
+        "by": "coordinator",
+        "to": "impl-1",
+        "rule": "assign",
+        "action": "assign",
+        "reason": "free implementer seat with the capability"
+      },
+      {
+        "id": "route-9c4b2a1d9c4b2a1d9c4b2a1d9c4b2a1d9c4b2a1d9c4b2a1d9c4b2a1d9c4b2a1d",
+        "at": "20261218T171000Z",
+        "task": {
+          "repo": "hgl-ai",
+          "issue": 2385
+        },
+        "trigger": 0,
+        "candidates": [],
+        "state": "applied",
+        "by": "coordinator",
+        "to": null,
+        "rule": "refused-step",
+        "action": "escalate",
+        "reason": "impl-1 was taken for step route-8d5a3b2c8d5a3b2c8d5a3b2c8d5a3b2c8d5a3b2c8d5a3b2c8d5a3b2c8d5a3b2c, which was refused as late"
+      }
+    ],
+    "taken": [
+      {
+        "seat": "impl-1",
+        "step": "route-8d5a3b2c8d5a3b2c8d5a3b2c8d5a3b2c8d5a3b2c8d5a3b2c8d5a3b2c8d5a3b2c",
+        "release": "rel-20261218-030",
+        "at": "20261218T170000Z",
+        "published": false
+      }
+    ],
+    "blocked": null
+  },
+  "exit": 0
+}

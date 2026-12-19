@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.builder.v1: the builder's ways out (card, \"The way out\"), as the body of `req.builder.override`: `override.v1`, with what each way names. The reply and the record are `reply.v1` and `override-record.v1`.",
+  "$ref": "../common/override.v1.schema.json",
+  "type": "object",
+  "properties": {
+    "way": {"enum": ["end", "fresh", "without", "recipe", "tree-remove", "skip", "unskip"]}
+  },
+  "oneOf": [
+    {
+      "description": "`end BUILD` (rewrite a record). v2 `cancel`, `cancel_queued`: the build is ended as not run. `done` where it ended so; `refused` where it ended with a result.",
+      "properties": {
+        "way": {"const": "end"},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}},
+          "required": ["id"]
+        }
+      }
+    },
+    {
+      "description": "`fresh BUILD` (bypass a control). v2 `cold` on a new job; here the record of the earlier work is marked `replaced`. Refused where that work was already replaced.",
+      "properties": {
+        "way": {"const": "fresh"},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}},
+          "required": ["id"]
+        }
+      }
+    },
+    {
+      "description": "`without BUILD STEP` (override a constraint), an artifact build only. v2 selects steps (`StepSelection`, a job's `steps`); here the result is marked and kept apart. `value` is the step.",
+      "properties": {
+        "way": {"const": "without"},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}},
+          "required": ["id"]
+        },
+        "value": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
+      },
+      "required": ["value"]
+    },
+    {
+      "description": "`recipe UNIT` (rewrite a record): take the unit's recipe from current `main` now. v2 `recipe_import` (`ImportedRecipe`). The item's `id` is the unit.",
+      "properties": {
+        "way": {"const": "recipe"},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"}},
+          "required": ["id"]
+        }
+      }
+    },
+    {
+      "description": "`tree remove TREE` (rewrite a record): a tree that the builder made, named as `tree list` shows it (#2386's `cmd.tree.list`): the host, the task, the task's tree or the copy kept for its gates, and the head that the operator read. v2 names a slot by `ChangeSlot` (`repo`, and `change` as `pr/<n>` or `head/<sha>`); a v3 tree belongs to a task, so it is named by the task's `issue`. The builder on `host` removes only the tree that matches, and refuses where none does, where it does not stand at `head`, or where a build has it (**tree** saves work that is not on the forge first).",
+      "properties": {
+        "way": {"const": "tree-remove"},
+        "item": {
+          "type": "object",
+          "properties": {
+            "host": {"type": "string", "pattern": "^[a-z0-9_-]{1,24}$"},
+            "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"},
+            "issue": {"type": "integer", "minimum": 1},
+            "kind": {"enum": ["task", "copy"]},
+            "purpose": {"description": "A copy's purpose: the builder makes only a gate's.", "const": "gate"},
+            "head": {"description": "The commit the tree stands at, as the operator read it.", "type": "string", "pattern": "^[0-9a-f]{40}$"}
+          },
+          "required": ["host", "repo", "issue", "kind", "head"],
+          "oneOf": [
+            {"properties": {"kind": {"const": "task"}, "purpose": {"type": "null"}}},
+            {"properties": {"kind": {"const": "copy"}}, "required": ["purpose"]}
+          ]
+        }
+      },
+      "required": ["item"]
+    },
+    {
+      "description": "`skip MESSAGE`, `unskip MESSAGE`: every service's, which the kit serves. The item is the message's envelope id.",
+      "properties": {
+        "way": {"enum": ["skip", "unskip"]},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"}},
+          "required": ["id"]
+        }
+      }
+    }
+  ]
+}

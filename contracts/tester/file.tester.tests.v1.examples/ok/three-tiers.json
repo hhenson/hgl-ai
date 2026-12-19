@@ -1,0 +1,26 @@
+{
+  "repo": "hgl-ai",
+  "unit": "builder",
+  "flakes": {"percent": 5, "min_runs": 20},
+  "step": [
+    {"name": "unit", "run": "tests/unit --format=json", "parser": "cargo", "time": "10m"},
+    {
+      "name": "contract",
+      "run": "tests/contract --format=json",
+      "parser": "cargo",
+      "needs": ["step:unit"]
+    },
+    {
+      "name": "integration",
+      "run": {
+        "default": "tests/integration --format=json",
+        "windows": "tests/integration.exe --format=json"
+      },
+      "parser": "cargo",
+      "needs": ["tool:nats-server", "tool:git", "step:contract"],
+      "memcap_gb": 8,
+      "time": "20m",
+      "on": ["nightly"]
+    }
+  ]
+}

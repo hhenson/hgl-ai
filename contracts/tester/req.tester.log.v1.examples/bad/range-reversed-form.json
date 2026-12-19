@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000074",
+    "kind": "req.tester.log",
+    "v": 1,
+    "time": "20261218T164107Z",
+    "sender": "operator",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.operator.74"
+  },
+  "body": {"id": "20261218-172233-9c04ee", "bytes": "0:65536"}
+}

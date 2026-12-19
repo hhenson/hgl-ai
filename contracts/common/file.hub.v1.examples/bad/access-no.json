@@ -1,0 +1,12 @@
+{
+  "unit": "bridge",
+  "access": [
+    {
+      "target": {
+        "kind": "subjects",
+        "subject": "note.>"
+      },
+      "access": "no"
+    }
+  ]
+}

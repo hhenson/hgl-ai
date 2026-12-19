@@ -1,0 +1,25 @@
+{
+  "env": {
+    "id": "ov-20261218-032",
+    "kind": "req.coordinator.override",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "operator",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.operator.ov-20261218-032"
+  },
+  "body": {
+    "way": "step",
+    "item": {
+      "repo": "hgl-ai",
+      "issue": 2385,
+      "head": "0123456789abcdef0123456789abcdef01234567"
+    },
+    "value": {
+      "step": "review",
+      "to": "rev-1"
+    },
+    "reason": "rev-2 is away; review at rev-1",
+    "thread": "q-7a1b2c3d"
+  }
+}

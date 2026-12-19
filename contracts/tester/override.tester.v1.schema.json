@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.tester.v1: the tester's ways out (card, \"The way out\"), as the body of `req.tester.override`: `override.v1`, with what each way names. The reply and the record are `reply.v1` and `override-record.v1`.",
+  "$ref": "../common/override.v1.schema.json",
+  "type": "object",
+  "properties": {"way": {"enum": ["end", "fresh", "skip", "unskip"]}},
+  "oneOf": [
+    {
+      "description": "`end RUN` (rewrite a record). v2 `cancel`: the run is ended as not run.",
+      "properties": {
+        "way": {"const": "end"},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}},
+          "required": ["id"]
+        }
+      }
+    },
+    {
+      "description": "`fresh RUN` (bypass a control): run again though a verdict for the same artifacts and recipe is held; the earlier run's record is marked `replaced`. v2 `cold` on a new job.",
+      "properties": {
+        "way": {"const": "fresh"},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}},
+          "required": ["id"]
+        }
+      }
+    },
+    {
+      "description": "`skip MESSAGE`, `unskip MESSAGE`: every service's, which the kit serves. The item is the message's envelope id.",
+      "properties": {
+        "way": {"enum": ["skip", "unskip"]},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"}},
+          "required": ["id"]
+        }
+      }
+    }
+  ]
+}

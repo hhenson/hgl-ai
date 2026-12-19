@@ -1,0 +1,59 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2399,
+  "last": {
+    "seq": 88010,
+    "kind": "assign",
+    "sender": "coordinator",
+    "recipient": "impl-2",
+    "at": "20261218T172000Z"
+  },
+  "seats": {
+    "coordinator": {
+      "seq": 88010,
+      "kind": "assign",
+      "sender": "coordinator",
+      "recipient": "impl-2",
+      "at": "20261218T172000Z"
+    },
+    "impl-2": {
+      "seq": 88010,
+      "kind": "assign",
+      "sender": "coordinator",
+      "recipient": "impl-2",
+      "at": "20261218T172000Z"
+    }
+  },
+  "trees": [
+    {
+      "host": "build-1",
+      "seat": "impl-2",
+      "review": false,
+      "created_at": "20261218T172002Z",
+      "last": {
+        "seq": 88010,
+        "kind": "assign",
+        "sender": "coordinator",
+        "recipient": "impl-2",
+        "at": "20261218T172000Z"
+      },
+      "handoff": {
+        "seq": 88010,
+        "at": "20261218T172000Z"
+      }
+    }
+  ],
+  "pending": [
+    {
+      "seat": "impl-2",
+      "seq": 88010
+    }
+  ],
+  "slot": {
+    "seq": 88010
+  },
+  "folded": {
+    "place": 88011,
+    "id": "evt-20261218T172002Z-turn-impl-2"
+  }
+}

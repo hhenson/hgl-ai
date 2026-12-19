@@ -1,0 +1,57 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2399,
+  "last": {
+    "seq": 88030,
+    "kind": "closed",
+    "sender": "coordinator",
+    "recipient": "impl-2",
+    "at": "20261218T180000Z"
+  },
+  "seats": {
+    "coordinator": {
+      "seq": 88030,
+      "kind": "closed",
+      "sender": "coordinator",
+      "recipient": "impl-2",
+      "at": "20261218T180000Z"
+    },
+    "impl-2": {
+      "seq": 88030,
+      "kind": "closed",
+      "sender": "coordinator",
+      "recipient": "impl-2",
+      "at": "20261218T180000Z"
+    }
+  },
+  "trees": [
+    {
+      "host": "build-1",
+      "seat": "impl-2",
+      "review": false,
+      "created_at": "20261218T172002Z",
+      "last": {
+        "seq": 88030,
+        "kind": "closed",
+        "sender": "coordinator",
+        "recipient": "impl-2",
+        "at": "20261218T180000Z"
+      },
+      "handoff": {
+        "seq": 88010,
+        "at": "20261218T172000Z"
+      }
+    }
+  ],
+  "folded": {
+    "place": 88032,
+    "id": "issue-3b4c5d6e7f8091a2b3c4d5e6"
+  },
+  "ended_early": [
+    88010
+  ],
+  "closed_at": "2026-12-18T18:00:05Z",
+  "slot": {
+    "seq": 88010
+  }
+}

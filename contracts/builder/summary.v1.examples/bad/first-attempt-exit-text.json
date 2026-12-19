@@ -1,0 +1,51 @@
+{
+  "v": 1,
+  "id": "20261127-083000-3fa9c1",
+  "repo": "hgl-compiler",
+  "head": "8a5c58b904176822cd468d609fe391b124fd07d3",
+  "host": "lab1",
+  "platform": "linux",
+  "executor": "local",
+  "status": "fail",
+  "steps": [
+    {
+      "name": "compile",
+      "status": "pass",
+      "wall_ms": 142000,
+      "time_limit_secs": 3600,
+      "log": "compile.log",
+      "log_bytes": 81920,
+      "errors": 0,
+      "warnings": 0,
+      "flaky": false,
+      "first_attempt": {
+        "exit": "oom",
+        "reason": "host out of memory",
+        "wall_ms": 50400,
+        "log_bytes": 40960,
+        "errors": 0,
+        "warnings": 0,
+        "artifacts": []
+      }
+    }
+  ],
+  "errors": [
+    {
+      "step": "test",
+      "file": "src/lib.rs",
+      "line": 10,
+      "col": 5,
+      "code": "E0308",
+      "message": "mismatched types",
+      "count": 1,
+      "start": 1234,
+      "end": 2345
+    }
+  ],
+  "errors_total": 1,
+  "tests": {"passed": 120, "failed": 2, "skipped": 3, "failures": []},
+  "warnings_total": 4,
+  "warnings": {"unused_variables": 3, "dead_code": 1},
+  "log_dir": "",
+  "started_at": "20261127T083000Z"
+}

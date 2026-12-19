@@ -1,0 +1,12 @@
+{
+  "name": "soak",
+  "run": "  \n",
+  "time": "2d",
+  "arch": [
+    "aarch64"
+  ],
+  "needs": [
+    "git:fixtures",
+    "source:date"
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "turns": 212,
+  "outcomes": {
+    "clean": 205,
+    "failed": 3,
+    "quota": 1,
+    "stopped": 3
+  },
+  "input_tokens": 310000000,
+  "output_tokens": 9100000,
+  "last": {
+    "id": "20261218T163400Z-impl-1-115922",
+    "seat": "impl-1",
+    "outcome": "clean"
+  },
+  "folded": {
+    "place": 88003,
+    "id": "bridge-turn-impl-1-115922"
+  }
+}

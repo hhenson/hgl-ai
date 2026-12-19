@@ -1,0 +1,23 @@
+{
+  "seat": "impl-1",
+  "role": "implementor",
+  "runtime": "codex",
+  "family": "gpt",
+  "model": "gpt-6.1-sol",
+  "host": "build-1",
+  "state": "waiting",
+  "activity": {
+    "observed_since": "20261218T100000Z",
+    "last_turn_ended_at": "20261218T164700Z"
+  },
+  "waits": {
+    "on": "build",
+    "result": "running",
+    "ask": "req-build-impl-1-2385-7",
+    "since": "20261218T164700Z"
+  },
+  "folded": {
+    "place": 88101,
+    "id": "bridge-seat-impl-1-31"
+  }
+}

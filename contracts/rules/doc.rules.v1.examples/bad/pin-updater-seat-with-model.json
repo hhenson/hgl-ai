@@ -1,0 +1,9 @@
+{
+  "seat": [
+    {
+      "name": "pin-1",
+      "role": "pin-updater",
+      "model": "model-a"
+    }
+  ]
+}
