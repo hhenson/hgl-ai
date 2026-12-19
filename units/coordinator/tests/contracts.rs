@@ -585,8 +585,79 @@ async fn an_unskipped_label_is_ordered_only_against_labels_for_its_task() {
         .unwrap()
         .unwrap();
     assert_eq!(journal.value["row"]["task"]["issue"], m.body["number"]);
-    assert!(journal.value["row"]["work"]["class"].is_null());
+    assert_eq!(journal.value["row"]["work"]["class"], "complex");
     assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_started_task_keeps_its_class_during_label_edits_without_parking_again() {
+    for visible in [false, true] {
+        let (p, unit, ctx, m) = setup().await;
+        // Room for the control seat and both implementors.
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["accounts"]["claude-a"]["models"]["claude-opus-5-5"]["workers"] = json!(3);
+        })
+        .await;
+        let answering = p.answer_requests(&unit).await;
+        let d = dispatch();
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+        let bind = p.hub.stored()[0].decode().unwrap().body;
+        if visible {
+            p.connect("bridge.host-a")
+                .doc_create(
+                    "doc.bridge.seat.assigned",
+                    json!({
+                        "seat":bind["worker"],"bindings":[bind]
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        let mut edit = m.clone();
+        edit.place.seq = 2;
+        edit.env.id.push('r');
+        fold(&p, &edit).await;
+        assert_eq!(d.handle(&ctx, &edit).await, Handled::Done);
+        assert_eq!(p.hub.stored().len(), 3);
+        edit.place.seq = 3;
+        edit.env.id.push('s');
+        edit.body["names"] = json!(["ready", "complexity:complex"]);
+        fold(&p, &edit).await;
+        assert_eq!(d.handle(&ctx, &edit).await, Handled::Done);
+        let mut second = next_task(&p, &m).await;
+        second.place.seq = 4;
+        fold(&p, &second).await;
+        assert_eq!(d.handle(&ctx, &second).await, Handled::Done);
+        let note = p.hub.stored().pop().unwrap().decode().unwrap();
+        assert_eq!(note.env.kind, "note.assign", "{}", note.body);
+        assert_eq!(
+            note.env.about.unwrap().issue,
+            second.body["number"].as_u64()
+        );
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_unstarted_task_drops_its_incomplete_class() {
+    let (p, _, ctx, mut m) = setup().await;
+    revise(&p, "state", "doc.state.task.ready", |r| {
+        r.as_object_mut().unwrap().remove("queue");
+    })
+    .await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    m.place.seq += 1;
+    m.env.id.push('s');
+    m.body["names"] = json!(["ready"]);
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    let doc = ctx
+        .hub
+        .doc_get("doc.coordinator.pool")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(doc.value["row"]["work"]["class"].is_null());
+    assert!(p.hub.stored().is_empty());
 }
 
 #[tokio::test]

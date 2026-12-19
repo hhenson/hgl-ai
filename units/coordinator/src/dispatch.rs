@@ -321,6 +321,19 @@ impl Dispatch {
         Ok(Handled::Done)
     }
 
+    async fn bindings(hub: &dyn Hub, s: &mut Snapshot) -> Result<()> {
+        for doc in documents(hub, "doc.bridge.seat.").await? {
+            s.seat(doc)?;
+        }
+        // A newer binding replaces our reservation. A re-read cannot count both.
+        s.pending.retain(|w, b| {
+            !s.workers
+                .get(w)
+                .is_some_and(|h| h.cleared || h.last_number >= b.number)
+        });
+        Ok(())
+    }
+
     async fn recommend(
         &self,
         hub: &dyn Hub,
@@ -329,9 +342,6 @@ impl Dispatch {
         s: &mut Snapshot,
     ) -> Result<Result<crate::Recommendation, String>> {
         let rules = rules(hub).await?;
-        for doc in documents(hub, "doc.bridge.seat.").await? {
-            s.seat(doc)?;
-        }
         // A bridge retains its history after landing. Restore the task's
         // end marker and its own writers before counting those bindings.
         let tasks: BTreeSet<_> = s
@@ -350,12 +360,6 @@ impl Dispatch {
                 s.tasks.insert(task.clone(), work);
             }
         }
-        // A newer binding replaces our reservation. A re-read cannot count both.
-        s.pending.retain(|w, b| {
-            !s.workers
-                .get(w)
-                .is_some_and(|h| h.cleared || h.last_number >= b.number)
-        });
         for pr in documents(hub, "doc.state.pr.").await? {
             let repo = pr["repo"].as_str().context("missing repo")?;
             s.pulls
@@ -477,6 +481,7 @@ impl Dispatch {
             pending: journal.reservations.into_iter().collect(),
             ..Snapshot::default()
         };
+        let previous_class = row.work.class;
         let attempt = match fact {
             Fact::Turn(task) => {
                 snapshot.record_turn(&m.body)?;
@@ -513,8 +518,18 @@ impl Dispatch {
             }
             Fact::Other => return Ok(Handled::Done),
         };
-        if attempt && row.pending.is_none() && row.work.class.is_some() {
-            row.pending = self.ready(hub, row, m, &mut snapshot).await?;
+        if attempt {
+            Self::bindings(hub, &mut snapshot).await?;
+            if let Some(history) = snapshot.tasks.remove(&row.task) {
+                row.work.writers.extend(history.writers);
+            }
+            // Label edits can arrive in pieces while the queue still shows
+            // ready. A held task keeps its last complete class and its slot.
+            if row.work.control.is_some() || snapshot.in_hand().contains(&row.task) {
+                row.work.class = row.work.class.or(previous_class);
+            } else if row.pending.is_none() && row.work.class.is_some() {
+                row.pending = self.ready(hub, row, m, &mut snapshot).await?;
+            }
             row.deferred = None;
         }
         journal.reservations = snapshot.pending.into_iter().collect();
