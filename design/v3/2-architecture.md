@@ -201,7 +201,7 @@ two kinds of seat.
 | --- | --- | --- |
 | Its role | Controller, triage or architect. | Implementor, reviewer, debugger or test writer. |
 | It is there | Always. | From the step that first needs it until its task is over. |
-| Its name | Its own, which it keeps: `controller`, `triage`, `architect`, `designer`. | Its role and its task: `impl-hgl-ai#2734`, `review-hgl-ai#2734`, `review-final-hgl-ai#2734`. |
+| Its name | Its own, which it keeps: the controller, triage, the architect, the designer. | Its role and its task: `impl-hgl-ai#2734`, `review-hgl-ai#2734`, `review-final-hgl-ai#2734`. |
 | Its account, model and host | A row of the rules document. | Chosen by the coordinator for that task, from the rules and from what each account has left. |
 | Its session and its tree | Its own. | The task's. They stay in place while the task is open, and they are cleared with it. |
 
