@@ -313,8 +313,11 @@ impl Run {
             self.quota = true;
             return Ok(());
         }
-        if code == 1 && r["result_ok"] != true {
-            // A valid negative result still names a resumable session.
+        if code == 1
+            && (r["result_ok"] != true || r["ended"]["status"].as_i64().is_some_and(|s| s > 0))
+        {
+            // The vendor can give a result and then exit unsuccessfully.
+            // Both kinds of failure can leave a resumable session.
             return Ok(());
         }
         ensure!(
@@ -329,14 +332,14 @@ impl Run {
         Ok(())
     }
 
-    fn model_outcome(&self) -> Result<()> {
+    fn model_outcome(&self, code: i32) -> Result<()> {
         let r = &self.result;
         if self.quota {
             return Ok(());
         }
         ensure!(r["refused"] != true, "model refused the turn");
         ensure!(
-            r["result_ok"] == true,
+            code == 0,
             "{}",
             single_line(
                 r["error"]
@@ -489,7 +492,7 @@ pub async fn launch(
         .session
         .as_ref()
         .map(|id| json!({"session":id,"result_ok":run.result["result_ok"]}));
-    run.model_outcome()?;
+    run.model_outcome(code)?;
     run.capture = crate::record::capture(&session, &run.result);
     Ok(())
 }

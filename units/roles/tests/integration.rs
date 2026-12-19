@@ -1022,6 +1022,7 @@ exit "$code""#,
 fn invalid_streams_never_prove_a_binding() {
     for finish in [
         r#"run/program "$@"; echo bad"#,
+        r#"run/program "$@"; exit 1"#,
         r#"run/program "$@" >out; cat out; tail -1 out"#,
         r#"echo '{"line":"started"}'; exec run/program "$@""#,
         r#"echo '{"line":"result","result_ok":null,"session_id":"s","quota":true,"ended":{"kind":"exited"}}'; exit 1"#,
@@ -1114,6 +1115,27 @@ exit 1"#;
         assert!(find(&r, "req.builder.run").is_none());
         f.pushed(&r);
     }
+}
+
+#[test]
+fn a_valid_model_result_survives_a_nonzero_vendor_exit_without_ready() {
+    let f = Fixture::new();
+    f.adaptor(
+        r#"run/program "$@" >seat-lines
+sed 's/"status":0/"status":42/' seat-lines
+exit 1"#,
+    );
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "failed");
+    assert_eq!(r["failure"]["ending"]["exit"], 42);
+    let played = read(roots()[0].join("seat/cmd.seat.run.v1.examples/ok/codex-ok.json"));
+    assert_eq!(
+        r["run"],
+        json!({"session":played["result"]["session_id"],"result_ok":true})
+    );
+    assert!(find(&r, "req.builder.run").is_none());
+    assert!(find(&r, "evt.roles.ready").is_none());
+    f.pushed(&r);
 }
 
 #[test]
