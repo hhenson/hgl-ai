@@ -1,0 +1,32 @@
+{
+  "args": [
+    "--request",
+    "req.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "account": "kimi-a",
+    "binding": {
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 15
+      },
+      "number": 1
+    },
+    "session": "kimi-code/k3.1-pro-[impl-demo#15]",
+    "out": "bundle.bin"
+  },
+  "result": {
+    "tags": {
+      "runtime": "kimi",
+      "runtime_version": "1.4.0",
+      "model": "kimi-code/k3.1-pro",
+      "account": "kimi-a"
+    },
+    "bytes": 3,
+    "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  }
+}

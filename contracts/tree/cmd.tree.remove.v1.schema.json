@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "description": "cmd.tree.remove: `hgl-ai tree remove PLACE --json`, PLACE a task's tree's key, `<host>=<repo>=<issue>`, or a main tree's, `<host>=<repo>`; or v2's `hgl-ai tree remove SEAT REPO ISSUE [--review] --json` (v2 RemoveArgs), which names v2's tree_key. A task's place is removed whole or not at all: every tree of it at once (the task's tree and its test, debug and gate trees), with their build output and what the task's builds, test runs and workers left there, and only when no tree of it has a user (refused, code `in-use`, naming it). Whoever asks first removes it, at the task's end (the turn that a `landed` or `closed` note starts at a worker there, the builder, the tester, or an override); a later ask finds it gone (`gone`). Work that is not on the forge, a commit or an edit in the task's tree, its test tree or its debug tree, is saved first on the host, outside the place (`salvage`), so none is lost; a gate's merge is no such work. The removal leaves a mark on the host, and make and copy refuse to make a place for that task again (`removed`). A task's place on a host is named by the task (`hgl-ai#2734`) and by nothing else: not by a seat, an account or the builder; the same name on every host that holds one. In it: the task's one tree, `<host>=<repo>=<issue>` (written `hgl-ai#2734`), and at most one of each of three other trees, `<host>=<repo>=<issue>=<suffix>` (written `hgl-ai#2734-test`, `-debug`, `-gate`); a main tree for builds of `main` is `<host>=<repo>`. Keys are `=`-separated (no host, repository or number holds `=`, and no key holds a `#`). v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]` names a tree v2 made. Level: the task's.",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string",
+              "oneOf": [
+                {
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18})?$",
+                  "description": "v3's place or main tree."
+                },
+                {
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                  "description": "v2's tree_key, of a tree v2 made."
+                }
+              ],
+              "description": "The place's key, or v2's tree_key."
+            },
+            "dir": {
+              "type": "string",
+              "minLength": 1
+            },
+            "branch": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "The task's branch on the remote."
+            },
+            "local_branch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "freed_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "salvage": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Where the uncommitted changes and unpushed commits were saved, outside the tree."
+            },
+            "deregistered": {
+              "type": "boolean"
+            },
+            "trees": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test|debug|gate)$"
+              },
+              "description": "Added (card): the task's other trees on this host, removed with the place."
+            },
+            "marked": {
+              "type": "boolean",
+              "description": "Added (card): the mark that the place was removed is on the host."
+            }
+          },
+          "required": [
+            "key",
+            "dir",
+            "freed_bytes",
+            "deregistered"
+          ],
+          "description": "v2 Removed (crates/proto/src/task_tree.rs) as `tree remove` prints it; `trees` (every tree of the place removed) and `marked` are added."
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            2,
+            3,
+            10
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A short stable reason: `in-use` (a turn, a build or a test run has a tree of the place, named in `error`), `gone` (already removed)."
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader."
+        }
+      },
+      "description": "An error. Exit 2 is a usage error (clap, crates/hgl-ai/src/main.rs): usage on stderr and no `result`."
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "args": [
+    "--request",
+    "make.json",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "make.json: missing field `task`",
+    "code": "bad-request"
+  }
+}

@@ -1,0 +1,115 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "hosts": [
+      {
+        "host": "host-a",
+        "updated_at": "20261219T083100Z",
+        "memcap_gb": 32,
+        "work_root_free_gb": 100,
+        "bridge": {
+          "id": "instance",
+          "pid": 1,
+          "upgrading": false
+        },
+        "seats": [
+          {
+            "seat": {
+              "kind": "worker",
+              "role": "impl",
+              "repo": "demo",
+              "issue": 12
+            },
+            "role": "implementor",
+            "runtime": "claude",
+            "family": "claude",
+            "model": "claude-opus-5-5",
+            "turn": {
+              "through": 3,
+              "started_at": "20261219T083000Z"
+            },
+            "state": "busy",
+            "task": {
+              "repo": "demo",
+              "issue": 12
+            },
+            "binding": 1,
+            "account": "claude-a"
+          },
+          {
+            "seat": {
+              "kind": "worker",
+              "role": "review",
+              "repo": "demo",
+              "issue": 12
+            },
+            "role": "reviewer",
+            "runtime": "codex",
+            "family": "gpt",
+            "model": "gpt-5",
+            "state": "stopped",
+            "held": {
+              "id": 4,
+              "reason": "held by the rules: the reviewer's account is paused",
+              "queued": 0,
+              "rules": 81
+            },
+            "task": {
+              "repo": "demo",
+              "issue": 12
+            },
+            "binding": 1,
+            "account": "codex-a"
+          }
+        ]
+      },
+      {
+        "host": "host-b",
+        "down_since": "20261219T082000Z",
+        "updated_at": "20261219T082000Z",
+        "seats": [],
+        "memcap_gb": 0,
+        "work_root_free_gb": 0
+      }
+    ],
+    "notes": [
+      {
+        "note": "note-0011-7c1e",
+        "seq": 115930,
+        "kind": "debug",
+        "sender": "coordinator",
+        "seat": {
+          "kind": "worker",
+          "role": "debug",
+          "repo": "demo",
+          "issue": 12
+        },
+        "revision": null,
+        "waits": "away",
+        "text": "the seat's bridge is away"
+      },
+      {
+        "note": "note-0014-7c1e",
+        "seq": 115950,
+        "kind": "build",
+        "sender": "builder.host-a",
+        "seat": {
+          "kind": "worker",
+          "role": "impl",
+          "repo": "demo",
+          "issue": 25
+        },
+        "revision": null,
+        "waits": "unbound",
+        "text": "the worker has no binding in force yet",
+        "task": {
+          "repo": "demo",
+          "issue": 25
+        }
+      }
+    ]
+  }
+}

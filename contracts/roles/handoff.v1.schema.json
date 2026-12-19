@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "handoff.v1: the shape of a handoff record (roles card; page 2, the two levels of state). A part, not a message: an example is the value. Level: the task's. A short text in a fixed shape, in two parts. `model`: the model's text from a turn's result (done, next, open, found, and what it would add to a context layer); it names the turn that wrote it, and a turn replaces it only where its model gave one, so a failed turn, a turn that ran no model and a round end alone leave it as it was. `role`: what the role itself states at the round end (the head, the commits of the turn, what the turn asked for), replaced at every round end. A probe turn writes none. Every turn request carries the record in force (cmd.roles.turn). v2 has no such record.",
+  "type": "object",
+  "properties": {
+    "model": {
+      "type": "object",
+      "properties": {
+        "turn": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+          "description": "v2 turn id (turns.rs check_id), opaque."
+        },
+        "done": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "What is done."
+        },
+        "next": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "What is next."
+        },
+        "open": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "What is open."
+        },
+        "found": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "What was found."
+        },
+        "layer": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "layer": {
+                "enum": [
+                  "core",
+                  "project",
+                  "role"
+                ],
+                "description": "The context layer the line is for (page 2, context in layers)."
+              },
+              "line": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 400
+              },
+              "rests_on": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The record that the line rests on: a rule id or an issue (`hgl-ai#2445`)."
+              }
+            },
+            "required": [
+              "layer",
+              "line",
+              "rests_on"
+            ]
+          },
+          "description": "What the turn would add to a context layer. At the task's end the role sends these on as a `distil` note to the architect seat; none where there is no line."
+        }
+      },
+      "required": [
+        "turn"
+      ],
+      "description": "The model's part."
+    },
+    "role": {
+      "type": "object",
+      "properties": {
+        "turn": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+          "description": "v2 turn id (turns.rs check_id), opaque."
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "The pushed head that the round end left."
+        },
+        "commits": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "description": "The commits of the turn."
+        },
+        "asked": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$"
+          },
+          "description": "What the turn asked for: the asks' ids (doc.bridge.seat asks)."
+        },
+        "owed": {
+          "type": "boolean",
+          "description": "The round end is owed: `head` is the last that the forge has."
+        }
+      },
+      "required": [
+        "turn",
+        "head"
+      ],
+      "description": "The role's part."
+    }
+  },
+  "required": [
+    "role"
+  ]
+}

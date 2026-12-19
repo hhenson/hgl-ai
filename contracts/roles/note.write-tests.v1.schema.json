@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+    },
+    "build": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+      "description": "A build of the builder (v2 check_build_id)."
+    },
+    "times": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000,
+      "description": "Added (workflow 9): how many times each test is run, as the ask's `times`; 1 where absent."
+    },
+    "asker": {
+      "$ref": "../bridge/seat-parts.v1.schema.json",
+      "description": "The worker that asked, by its parts (rule 8); the report goes to it."
+    },
+    "ask": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The evt.roles.asked it answers."
+    }
+  },
+  "required": [
+    "text",
+    "build",
+    "asker",
+    "ask"
+  ],
+  "description": "note.write-tests: the coordinator's: a role's ask for tests of one build, sent on to a seat that can do it. No v2 source. env.about.ask is the ask, env.about.step the coordinator's decision; the body keeps its own `ask`."
+}

@@ -1,0 +1,106 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261219T120000Z-host-a-impl-demo-22-1-1",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 22
+    },
+    "role": "implementor",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 22
+    },
+    "notes": [
+      {
+        "seq": 115923,
+        "delivery": 2,
+        "note": {
+          "env": {
+            "id": "note-2201-7c1e",
+            "kind": "note.assign",
+            "v": 1,
+            "time": "20261219T115900Z",
+            "sender": "coordinator",
+            "to": "seat-a",
+            "about": {
+              "repo": "demo",
+              "issue": 22
+            }
+          },
+          "body": {
+            "text": "Read the issue body in full.\n",
+            "class": "complex"
+          }
+        }
+      }
+    ]
+  },
+  "control": {
+    "out": [
+      {
+        "warning": {
+          "id": "soft-limit-3b6f0c2d9e8a7f1b4c5d6e7f",
+          "kind": "evt.roles.limit",
+          "body": {
+            "turn": "20261219T120000Z-host-a-impl-demo-22-1-1",
+            "note": {
+              "seq": 115923,
+              "kind": "assign",
+              "from": "coordinator"
+            },
+            "progress": "soft 1800s; tests written, build asked"
+          },
+          "about": {
+            "repo": "demo",
+            "issue": 22
+          }
+        }
+      }
+    ],
+    "in": [
+      {
+        "v": 1,
+        "turn": "20261219T120000Z-host-a-impl-demo-22-1-1",
+        "warning": "soft-limit-3b6f0c2d9e8a7f1b4c5d6e7f",
+        "decision": {
+          "action": "end"
+        },
+        "reason": "the build is stuck; ask again tomorrow"
+      }
+    ]
+  },
+  "result": {
+    "outcome": "failed",
+    "messages": [],
+    "failure": {
+      "why": "controller ended: the build is stuck; ask again tomorrow",
+      "ending": {
+        "kind": "controller-ended",
+        "reason": "the build is stuck; ask again tomorrow"
+      },
+      "turn_id": "20261219T120000Z-host-a-impl-demo-22-1-1",
+      "task": {
+        "repo": "demo",
+        "issue": 22
+      }
+    }
+  }
+}

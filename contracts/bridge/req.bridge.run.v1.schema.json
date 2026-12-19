@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "turn": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "The running turn (v2 SoftLimitAnswer.turn)."
+    },
+    "warning": {
+      "type": "string",
+      "pattern": "^soft-limit-[A-Za-z0-9_-]{1,149}$",
+      "description": "The soft-limit warning answered (its event id)."
+    },
+    "decision": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "enum": [
+            "go-on",
+            "end"
+          ]
+        },
+        "after_secs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "go-on: the next soft deadline, this many seconds after the answer is applied."
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "description": "v2 SoftLimitDecision.",
+      "oneOf": [
+        {
+          "properties": {
+            "action": {
+              "const": "go-on"
+            }
+          },
+          "required": [
+            "after_secs"
+          ]
+        },
+        {
+          "properties": {
+            "action": {
+              "const": "end"
+            }
+          }
+        }
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "wait": {
+      "type": "object",
+      "properties": {
+        "seat": {
+          "$ref": "./seat-parts.v1.schema.json"
+        },
+        "task": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ],
+          "description": "v2 TaskKey."
+        },
+        "ask": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The ask whose wait is ended: its id in doc.bridge.seat.<seat> `asks` (a build or a test run), as the asker read it."
+        }
+      },
+      "required": [
+        "seat",
+        "task",
+        "ask"
+      ],
+      "description": "Added (card): end a seat's wait on one build or test run, named by its ask. The check: in one put-if-revision of doc.bridge.seat.<seat>, the bridge removes the ask only where the document lists that ask id; otherwise it refuses, and the reply names the ask the seat waits on, if any. So a late end for one build never ends a wait on another."
+    }
+  },
+  "required": [
+    "decision",
+    "reason"
+  ],
+  "description": "req.bridge.run: end a run or a wait, or let a run go on to a new soft limit. From v2 SoftLimitAnswer (crates/proto/src/soft_limit.rs), sent today as a control note to the seat; `wait` is added. The reply is reply.v1. An `end` with `turn` and no `warning` ends that turn at once, before its first warning or after any; roles' `control.in` carries it (cmd.roles.turn).",
+  "oneOf": [
+    {
+      "properties": {
+        "decision": {
+          "properties": {
+            "action": {
+              "const": "end"
+            }
+          }
+        }
+      },
+      "required": [
+        "turn"
+      ]
+    },
+    {
+      "properties": {
+        "decision": {
+          "properties": {
+            "action": {
+              "const": "end"
+            }
+          }
+        }
+      },
+      "required": [
+        "wait"
+      ]
+    },
+    {
+      "properties": {
+        "decision": {
+          "properties": {
+            "action": {
+              "const": "go-on"
+            }
+          }
+        }
+      },
+      "required": [
+        "turn",
+        "warning"
+      ]
+    }
+  ]
+}

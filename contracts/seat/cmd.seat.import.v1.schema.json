@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "cmd.seat.import: `<adaptor> import --request FILE --json` (seat adaptors card, #2445). An exported session and a level, under the login of the new account: the result is the session to continue. At `full` the session as it was, under its name, `<model>-[<worker>]`; at `replay` a new session whose history is the text of the first, with nothing that only the first model could read. `task-only` needs no import. It keeps the copy in the binding's own directory (`where`). Exit 0 done, with `result`; 1 failed, with the reason; 2 a usage error (no `result`). v2 has no such command. Level: the model's.",
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "request": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "The account: one login, whose directory the adaptor places by this name; no contract holds a path."
+        },
+        "binding": {
+          "type": "object",
+          "properties": {
+            "seat": {
+              "$ref": "../bridge/seat-parts.v1.schema.json"
+            },
+            "number": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "seat",
+            "number"
+          ],
+          "description": "A binding: the seat it serves (a worker, or a control seat's topic) and its number. Its copy of a session is one binding's."
+        },
+        "level": {
+          "enum": [
+            "full",
+            "replay"
+          ]
+        },
+        "in": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The exported file; for this host's use only."
+        },
+        "tags": {
+          "type": "object",
+          "properties": {
+            "runtime": {
+              "enum": [
+                "claude",
+                "codex",
+                "agy",
+                "kimi"
+              ],
+              "description": "v2 Runtime."
+            },
+            "runtime_version": {
+              "type": "string",
+              "minLength": 1
+            },
+            "model": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:/+-]{1,128}$"
+            },
+            "account": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+            }
+          },
+          "required": [
+            "runtime",
+            "runtime_version",
+            "model",
+            "account"
+          ],
+          "description": "The tags of an exported session."
+        },
+        "model": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+          "description": "Added (#2445): the new binding's model, as `accepts` names it. At `replay` the session is made for this model from the text of the first; at `full` it is the tags' model."
+        }
+      },
+      "required": [
+        "account",
+        "binding",
+        "level",
+        "in",
+        "tags"
+      ],
+      "description": "The request file's contents (`--request FILE`)."
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "const": 0
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "session": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The session to continue."
+            },
+            "level": {
+              "enum": [
+                "full",
+                "replay"
+              ]
+            }
+          },
+          "required": [
+            "session",
+            "level"
+          ]
+        }
+      },
+      "required": [
+        "request",
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "const": 1
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "enum": [
+                "not-accepted",
+                "bad-bundle"
+              ],
+              "description": "A short stable reason."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader."
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "const": 2
+        },
+        "result": {
+          "type": "null"
+        }
+      },
+      "description": "A usage error: usage on stderr."
+    }
+  ]
+}

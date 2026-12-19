@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "runtime": {
+      "enum": [
+        "claude",
+        "codex",
+        "agy",
+        "kimi"
+      ],
+      "description": "v2 Runtime."
+    },
+    "profile": {
+      "type": "string",
+      "minLength": 1
+    },
+    "account": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{12}$",
+      "description": "v2 check_account: the first 12 hex digits of the SHA-256 of the vendor's account id."
+    },
+    "label": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_., -]{0,31}$",
+      "description": "v2 check_label."
+    },
+    "host": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The reporting host's label."
+    },
+    "plan": {
+      "type": "string",
+      "minLength": 1
+    },
+    "observed_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the source's numbers were true."
+    },
+    "collected_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the collector ran."
+    },
+    "source_age_s": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "collected_at - observed_at, seconds."
+    },
+    "buckets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "minLength": 1,
+            "description": "`all`, a model, `gemini`, `claude+gpt`."
+          },
+          "window": {
+            "type": "string",
+            "minLength": 1,
+            "description": "`5h`, `week`, or `<minutes>m`."
+          },
+          "used_pct": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100,
+            "description": "Percent used; remaining is 100 - used."
+          },
+          "resets_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "Absent where the source gives none."
+          }
+        },
+        "required": [
+          "scope",
+          "window",
+          "used_pct"
+        ],
+        "description": "v2 UsageBucket: one limit of a login."
+      }
+    },
+    "exhaustion": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "minLength": 1
+          },
+          "window": {
+            "type": "string",
+            "minLength": 1
+          },
+          "observed_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+          },
+          "resets_at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+          }
+        },
+        "required": [
+          "scope",
+          "window",
+          "observed_at",
+          "resets_at"
+        ]
+      },
+      "description": "v2 UsageExhaustion: reset deadlines that survive a newer observation."
+    },
+    "limit_reached": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The limit the source says was reached."
+    },
+    "unparsed": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 240
+      },
+      "description": "Source lines that did not parse (at most 20)."
+    },
+    "replaced_by": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{12}$",
+      "description": "The account the host reported later as its current login."
+    },
+    "login": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Added (#2445): the account, one login on this host, by its name in the host's set-up (install) and the rules."
+    },
+    "user": {
+      "type": "string",
+      "pattern": "^[a-z_][a-z0-9_-]{0,31}$",
+      "description": "Added (#2445): the user of the host that the login is under; the bridge starts the account's turns under it."
+    },
+    "signed_in": {
+      "type": "boolean",
+      "description": "Added (#2433, #2445): the login is signed in. false: the adaptor's `usage` said `no-login` or `not-signed-in`, and the rules refuse a row that names it."
+    },
+    "adaptor": {
+      "type": "object",
+      "properties": {
+        "runtime": {
+          "enum": [
+            "claude",
+            "codex",
+            "agy",
+            "kimi"
+          ],
+          "description": "v2 Runtime."
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The runtime's version."
+        },
+        "login_dir": {
+          "type": "object",
+          "properties": {
+            "available": {
+              "type": "boolean"
+            },
+            "how": {
+              "enum": [
+                "env",
+                "flag"
+              ],
+              "description": "How the adaptor points its CLI at a login's directory."
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The variable or the flag."
+            }
+          },
+          "required": [
+            "available"
+          ]
+        },
+        "proven": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "level": {
+                "enum": [
+                  "full",
+                  "replay"
+                ]
+              },
+              "from": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._:/+-]{1,128}$"
+              },
+              "to": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._:/+-]{1,128}$"
+              }
+            },
+            "required": [
+              "level"
+            ]
+          },
+          "description": "The levels it has proven, each for a pair of models (`full`: one model). `task-only` is always there and is not listed."
+        },
+        "fork": {
+          "type": "boolean",
+          "description": "Available: it can start a topic from a fork of a session that holds the base layers."
+        }
+      },
+      "required": [
+        "runtime",
+        "login_dir",
+        "proven"
+      ],
+      "description": "Added (#2445): what the seat adaptor of the login's runtime declares that it can do (cmd.seat.describe's result)."
+    }
+  },
+  "required": [
+    "login",
+    "user",
+    "signed_in",
+    "runtime"
+  ],
+  "description": "evt.bridge.account: one login on the host: its runtime, the user that it is under, whether it is signed in and what it has left, and what its seat adaptor declares that it can do (bridge card). The bridge finds the logins in the host's set-up, runs each adaptor's `describe` and, for each login, its `usage`, and publishes this before any row of the rules document names the login. From v2 UsageRecord (crates/proto/src/usage.rs) and Event::for_usage (kind `usage`). Left out of UsageRecord: none. Added: login, user, signed_in, adaptor (#2445); every login is an account of its own to usage.",
+  "oneOf": [
+    {
+      "properties": {
+        "signed_in": {
+          "const": true
+        }
+      },
+      "required": [
+        "account",
+        "buckets",
+        "collected_at",
+        "host",
+        "observed_at",
+        "runtime",
+        "source_age_s"
+      ],
+      "description": "Signed in: what it has left, v2 UsageRecord."
+    },
+    {
+      "properties": {
+        "signed_in": {
+          "const": false
+        }
+      },
+      "description": "Missing or not signed in: no figures."
+    }
+  ]
+}

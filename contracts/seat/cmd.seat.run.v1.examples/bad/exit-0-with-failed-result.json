@@ -1,0 +1,37 @@
+{
+  "args": [
+    "--account",
+    "claude-a",
+    "--serves",
+    "impl-demo#12",
+    "--binding",
+    "binding.json"
+  ],
+  "binding": {
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "number": 1
+  },
+  "env": {
+    "HGL_AI_SEAT": "seat-a",
+    "HGL_AI_ROLE": "implementor",
+    "HGL_AI_TASK_DIR": "work/demo-12",
+    "HGL_AI_NOTE_KIND": "note.assign"
+  },
+  "exit": 0,
+  "lines": [],
+  "result": {
+    "line": "result",
+    "session_id": "s-1",
+    "result_ok": false,
+    "error": "refused",
+    "ended": {
+      "kind": "exited",
+      "status": 0
+    }
+  }
+}

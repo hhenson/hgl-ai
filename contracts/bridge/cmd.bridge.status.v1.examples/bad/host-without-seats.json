@@ -1,0 +1,17 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "hosts": [
+      {
+        "host": "host-a",
+        "updated_at": "20261218T163300Z",
+        "memcap_gb": 1,
+        "work_root_free_gb": 1
+      }
+    ],
+    "notes": []
+  }
+}

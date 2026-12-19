@@ -1,0 +1,66 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "notes_stream": 1734500000000000000,
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "implementor",
+    "binding": {
+      "number": 1,
+      "host": "host-a",
+      "runtime": "claude",
+      "family": "claude",
+      "model": "opus",
+      "account": "claude-a"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12
+    },
+    "owed": {
+      "turn": "evt-0111-7c1e",
+      "refusal": "pre-receive hook declined"
+    },
+    "handoff": {
+      "revision": 4,
+      "record": {
+        "model": {
+          "turn": "20261218T163300Z-host-a-seat-a-4242-7",
+          "done": "Drain answers once.",
+          "next": "Ready build.",
+          "open": "",
+          "found": "",
+          "layer": []
+        },
+        "role": {
+          "turn": "20261218T163300Z-host-a-seat-a-4242-7",
+          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+          "commits": [
+            "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+          ],
+          "asked": [
+            "req-0104-7c1e"
+          ]
+        }
+      }
+    }
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": [],
+    "round_end": {
+      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+    }
+  }
+}

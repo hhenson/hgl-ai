@@ -1,0 +1,36 @@
+{
+  "env": {
+    "id": "evt-0001-7c1e",
+    "kind": "evt.bridge.seat",
+    "v": 1,
+    "time": "20261219T083100Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "host": "host-a",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "implementor",
+    "runtime": "claude",
+    "family": "claude",
+    "model": "claude-opus-5-5",
+    "state": "busy",
+    "turn": {
+      "through": 3,
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "started_at": "20261219T083000Z"
+    },
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "account": "claude-a"
+  }
+}

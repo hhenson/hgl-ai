@@ -1,0 +1,12 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "send": {
+      "kind": "req.rules.set",
+      "body": {}
+    }
+  },
+  "reply": {
+    "error": "an implementor may not send req.rules.set"
+  }
+}
