@@ -193,7 +193,8 @@ Use the JSON body below for `receipt`.
   is not enough. Your turn's prompt says which case holds on your host (hgl-ai#1797).
   A clean, pushed task checkout uses the least-loaded eligible builder by default.
   A pull request or non-default branch with no `--base` merges onto the default
-  branch's head (`base: main <sha> (defaulted)`); `--base none` runs every step.
+  branch's head (`base: main <sha> (defaulted)`); `--base none` runs every step, and
+  a seat's pull-request build with no base is refused.
   Use `--platform auto` for that choice with an explicit head. End the turn when
   the builder returns the ID. Its receipt starts the next turn.
   For local edits with `[builder] worktree = true`, `hgl-ai build run` sends the worktree to the host's
