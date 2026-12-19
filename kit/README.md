@@ -38,6 +38,11 @@ of each document that a unit reads, under their file names, and answers each req
 it sends to another unit `accepted`. `Fixtures` (`testing::player`), set in the `prepare`
 of `service_with`, give the documents under the keys that the unit reads and the replies,
 such as a `done` with its value, that a caller needs; each is checked against its contract.
+An example's file name is a label, not a key: `Fixtures::key` (`""` for a contract that is
+one document under its own name, or a fixed key) and `Fixtures::key_of` (a key that its
+value holds, such as `<repo>.<n>`) give the key of a contract's examples, and a name that
+is not a document's is a finding. A service has one value for each name: a contract's good
+fixtures in place of its examples.
 
 A file that a unit reads is given by its own start, which knows its path and form:
 `contract::files` gives each consumed `file.` example to the unit's reader, as the value
