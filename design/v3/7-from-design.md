@@ -1,6 +1,7 @@
 # 7. v3 against `design/`
 
-Status: agreed by the owner, 2026-12-18.
+Status: agreed by the owner, 2026-12-18. The owner's decision of 2026-12-19 on workers
+(hgl-ai#2445) is written in: one more matter, and nine more features drawn again in part.
 
 The owner, 2026-12-18: "the existing design is a good starting point, though we still have
 not converged on that". So v3 starts from `design/`, not from the code. This page reads
@@ -17,14 +18,17 @@ feature is cited as its page and number, such as "bridge 5".
 - **Kept as `design/` writes them:** the mission, all 8 objectives, all 7 lines (the
   third with the tester named, the fourth with the operator's override and the sixth with
   one gap, all stated), all 13 boxes of the system diagram (ten with their job as
-  written), and 112 of the 133 numbered features and requirements.
-- **Drawn again:** 21 features, which are eight matters. They are listed
+  written), and 103 of the 133 numbered features and requirements.
+- **Drawn again:** 30 features, which are nine matters. They are listed
   [below](#the-features-v3-draws-again), each with its reason and what it gives up.
 - **Added by the owner on 2026-12-18** (hgl-ai#2362): the operator's override, a builder
   that only builds, the tester, a task's tree that is also its build tree, debugging and
   testing as skills and as seats, and a way out of each unit's stalls, which is the
   override made general. Where one of them departs from `design/`, this page
   says so and names the owner.
+- **Changed by the owner on 2026-12-19** (hgl-ai#2445): a worker is bound to its task,
+  and no seat stands for the working roles. It is the ninth matter
+  [below](#the-features-v3-draws-again).
 - **Added:** what `design/` does not have. A unit is also the unit of build, test and
   deploy. A boundary is a schema with examples. One change touches one unit. The whole is
   proven at a rehearsal.
@@ -50,7 +54,7 @@ Every box of ours in `design/3-architecture.md` is a unit of v3. Ten keep the jo
 | Forge adaptor | **forge adaptor** | It is the only holder of a forge API credential. |
 | Bridge | **bridge** | It is the one hub identity for a host's turns. |
 | Roles | **roles** | It is a command: a turn request in, checked messages out. |
-| Seats | **seat adaptors** | One unit for each vendor. Limits go to **cap**, and a seat's definition to **rules**. |
+| Seats | **seat adaptors** | One unit for each vendor. Limits go to **cap**. A control seat's definition goes to **rules**, and a worker's account and model are the **coordinator**'s choice for its task. |
 | Builder | **builder** | It builds and no longer tests: testing is the **tester**'s. It builds in the task's tree. A result also names the tree and the platform. |
 
 Thirteen units are added. Eleven are work that `design/` describes inside a component page.
@@ -137,10 +141,10 @@ silent change.
 | Page of `design/` | Features | Kept as written | Drawn again | Carried in v3 by |
 | --- | ---: | ---: | --- | --- |
 | Hub | 8 | 8 | | The hub, **contracts**, **kit**, **state** |
-| Bridge | 6 | 6 | | **bridge**, **deploy** (4) |
-| Roles | 12 | 10 | 5 and 9, in part | **roles**, **tree**, rows of **rules** |
-| Seats | 8 | 8 | | **seat adaptors**, **cap**, **bridge**, rows of **rules** |
-| Coordinator | 15 | 15 | | **coordinator**, **watcher** (15), rows of **rules** |
+| Bridge | 6 | 5 | 2, in part | **bridge**, **deploy** (4) |
+| Roles | 12 | 7 | 3, 5, 7, 9 and 11, in part | **roles**, **tree**, rows of **rules** |
+| Seats | 8 | 6 | 1 and 2, in part | **seat adaptors**, **cap**, **bridge**, **coordinator**, **usage**, rows of **rules** |
+| Coordinator | 15 | 12 | 1, 11 and 15, in part | **coordinator**, **watcher** (15), rows of **rules** |
 | Scheduler | 3 | 3 | | **scheduler** |
 | Review | 10 | 9 | 5, in part | A workflow: **coordinator**, **roles**, **builder**, **tester**, **usage** |
 | Builder | 13 | 6 | 1, 6, 7, 10 and 12 in part; 2, 9 | **builder**, **tester**, **tree**, **cap**, **checks**, **roles** (11) |
@@ -150,12 +154,11 @@ silent change.
 | Usage | 4 | 3 | 4, in part | **usage**, **bridge** |
 | Install | 9 | 8 | 1 | **install**, **deploy**, **cli**, **rules** |
 | Requirements | 7 | 6 | 3 | Every unit's two recipes |
-| Total | 133 | 112 | 21 | |
+| Total | 133 | 103 | 30 | |
 
 A kept feature that lies inside one unit, such as a warm copy for a custom test (builder
-13) or a continued session (roles 7), is stated in a few words on that unit's card on
-page 3. v3 draws the
-boundaries and not a unit's insides.
+13) or the commit and the push at a turn's end (roles 4), is stated in a few words on
+that unit's card on page 3. v3 draws the boundaries and not a unit's insides.
 
 Three pages change form:
 
@@ -163,9 +166,11 @@ Three pages change form:
   review rules, the reviewer role makes the receipt, the builder runs the pre-check, the
   builder and the tester run a reviewer's custom tests, which `design/` calls probes, and
   usage counts the rounds.
-- **Seats** is one page and four homes. The definition of a seat is a row of the rules
-  document, so changing a model is one command. Running a vendor's model is a seat
-  adaptor. Limits and the sandbox are **cap**. The state of a host's seats is the bridge's.
+- **Seats** is one page and five homes. A control seat's definition is a row of the
+  rules document, and so is the mix of models that work is given to, so changing a model
+  is one command. A worker's account and model are the coordinator's choice for its
+  task. Running a vendor's model is a seat adaptor. Limits and the sandbox are **cap**.
+  The state of a host's seats is the bridge's.
 - **Install** keeps set-up and `doctor`. The upgrade of install 7 is **deploy**, which
   rolls one unit and not one host. Install 1 is drawn again, below.
 
@@ -185,7 +190,8 @@ The events of the hub page keep their meaning under the names of
 | tick | `evt.scheduler.tick` |
 | not run | `evt.builder.not_run`, `evt.tester.not_run` |
 
-The controller's exceptions (roles 11) are kept, by another road. `design/` has the
+The controller's exceptions (roles 11) are kept, by another road. Its first sentence is
+drawn again, under the seats that stand below: no seat has a capability. `design/` has the
 controller subscribe to the `failed`, `soft-limit`, `allowance-spent` and `stall` events.
 In v3 the coordinator reads them and sends on, as a note, each one that no rule settles.
 The controller seat subscribes to nothing, and its bridge needs no right to read those
@@ -198,7 +204,7 @@ author. A test run that was not run goes the same road.
 
 ## The features v3 draws again
 
-Twenty-one features, in eight matters.
+Thirty features, in nine matters.
 
 **One program (install 1).** `design/`: "One `hgl-ai` binary is the services, the bridge
 with its roles and seats, the builder, the console and the command agents use."
@@ -268,8 +274,8 @@ Given up: one unit that says pass or fail for a commit. A gate's pass is two sta
 And a disk that is clean after every build: build output stays for the life of a task,
 and the watcher reports a disk that fills.
 Widened: a probe is a custom test, for an implementor as well as a reviewer, with scripts
-as well as code. The debugger (builder 11, kept) works in a copy of the tree that the
-failed build ran in, where it may change and compile code. It still commits nothing to
+as well as code. The debugger (builder 11, kept) works in the task's debug tree, at the
+commit of the failed build, where it may change and compile code. It still commits nothing to
 the branch. A test writer is a role beside it, which the owner put as "probably".
 
 **The operator's work (owner channel 11; 12 in part).** `design/`: the operator "lands
@@ -313,10 +319,58 @@ command, and everything that the operator changes names it.
 
 **A spent allowance (usage 4, in part).** `design/`: "the controller moves that seat's
 work to a fallback".
-v3: the bridge and the coordinator move it by the account order in the rules document.
+v3: the coordinator binds the task's worker again on another account, by the mix and the
+account order in the rules document, and the bridges hand its state over. What was
+pushed is kept. The session is carried where the model stays the same and the runtime
+can carry it (the owner, 2026-12-19, hgl-ai#2445).
 Why: it is a rule, so it needs no model turn. The owner approved cutting hgl-ai#1028,
 which built the controller's turn, on 2026-12-18. The rest of usage 4 holds: the owner
 sets the order, and no move breaks a review's independence.
+
+**Seats that stand (seats 1 and 2; roles 3, 7 and 11; coordinator 1, 11 and 15; bridge 2; each in part).**
+`design/`: "A seat is family, model and thinking level, set by configuration", and it
+carries its own record (seats 1 and 2). Ready work "goes to a free seat with the
+capability it needs", and a reviewer is "a seat with the reviewer capability", with "the
+lightest load" (coordinator 1 and 11). The watcher reports "an idle seat beside ready
+work" (coordinator 15). "A review always starts fresh" (roles 7), and a reviewer "gets a
+fresh worktree at the exact commit to review" (roles 3). The controller "decides which
+seats have which capability" (roles 11). "A turn starts only when notes arrive" (bridge
+2).
+v3, by the owner's decision of 2026-12-19 (hgl-ai#2445): a worker is bound to one task
+and cleared with it. The coordinator chooses its account and its model for that task,
+from the mix in the rules document and from what each account has left, inside a limit
+for each account. A task is started inside one count of tasks for the fleet, and holds
+its place there until it lands (hgl-ai#2452). One reviewer worker takes every
+round of a pull request and keeps its context, and a final round is a worker of its own.
+The control seats still stand, under their names. A task has one tree on a host, which
+its workers take in turn: the role commits and pushes at the end of every turn (roles 4,
+kept), so a reviewer reads that tree clean at the exact commit and has no worktree of
+its own. A debug and a test that changes code have a tree apart. A task's state is of
+two levels, the task's and the model's. When a worker is bound again, the task's moves
+whole, and the session is carried wherever the model stays the same and the runtime can
+carry it. What a seat knows before its task is text in layers: core, project and role.
+Why, as the decision is recorded: workers are no longer named, standing seats "tied to
+an account 'just in case'".
+What holds in each: changing the model for a kind of work is still one line, and nothing
+else notices (seats 1). What is known of a model's work is still counted from use (seats
+2), for the account and the model that did it. Ready work is still taken up while there
+is room, and the scarce models are kept for what only they can do (coordinator 1, roles
+1). A reviewer is still chosen by rule, of another family, and is the same one as last
+time (coordinator 11). The watcher still reports ready work that nothing takes up
+(coordinator 15). A reviewer still has nothing of the author's session (review 6), and a
+first review is still full and a later one a delta (coordinator 12). A reviewer still
+reads the exact commit, and its challenge code is still on a probe branch (roles 3).
+Later notes on a task still continue the same session (roles 7), now across accounts
+too. Which model does which kind of work is still set in one place, and the controller
+may still set it: it is the mix of the rules document, by role and class, and no
+capability of a seat (roles 11). An idle seat still costs nothing, and a turn that
+runs a model for work still starts only on a note (bridge 2). Two turns start with
+none: the probe of a handover, which is one short question to a session that was
+carried, and a round end that is owed, which runs no model. A seat can still be moved
+and lose nothing (bridge 4): the handover is how.
+Given up: a seat that is watched under one name from task to task, a fresh reader for
+each round of a review, and a reviewer's own worktree. The first round is fresh, and so
+is a final round.
 
 **When a rule takes effect (owner channel 6, in part).** `design/`: "Until it is recorded
 it is not a rule."
@@ -393,6 +447,7 @@ v3 keeps the words of `design/README.md`. These change or are new.
 | --- | --- | --- |
 | Component | A part, described by what it does. | Unit: a part that is also built, tested, versioned and deployed alone. |
 | Note | A typed message to a seat or a service. | A typed message to a seat. To a unit it is a request. |
+| Seat | "A seat is a worker: one configured model", which stands under a name of its own. | Where a role runs its model. A control seat stands. A worker is a seat that is bound to one task, named by it and cleared with it. |
 | Request | "A direct request stays direct." | A named contract that asks one unit for one thing. It gets a reply, and what the unit then did is an event. |
 | Lander | Runs the train and publishes the gate status. The forge merges. | Moves `main`: checks the evidence and merges. |
 | Train | The ordered line of approved changes, each built on those ahead. | Not used. A queue, one landing at a time. |
@@ -402,7 +457,7 @@ v3 keeps the words of `design/README.md`. These change or are new.
 | Probe | A role's own test code on top of a commit, run by a builder. | A custom test: the builder compiles it and the tester runs it. The probe branch keeps its name. |
 | Override | Under Never, in the normal flow. | A way out: the operator's typed step for one named item, on the record. The landing override is the first. |
 | Responder | A part that does one job when an event arrives. | Any unit that reads an event. |
-| Contract, document, kit, face, rehearsal, release set, task's tree, copy, test writer, way out | Not used. | [Page 3](3-contracts.md) and [page 5](5-build-and-change.md). |
+| Contract, document, kit, face, rehearsal, release set, task's tree, test writer, way out, binding, a task's place, round end, level of state, handover, handoff record, context layer, topic | Not used. | [Page 3](3-contracts.md) and [page 5](5-build-and-change.md). |
 
 ## Method and limits
 
@@ -419,6 +474,20 @@ v3 keeps the words of `design/README.md`. These change or are new.
 - The owner's input of the same day on the way out was written in after that. It moved no
   feature: owner channel 11 and 12 were already drawn again, and what a way out sets aside
   for one item is counted as kept.
+- The owner's decision of 2026-12-19 on workers (hgl-ai#2445) was written in after that.
+  It moved nine features from kept to drawn again in part: seats 1 and 2, roles 3, 7
+  and 11, coordinator 1, 11 and 15, and bridge 2. Roles 11 and bridge 2 were marked at
+  the review of that change: the mix takes the place of a seat's capability, and a probe
+  turn starts with no note. The handover and the context layers are added and move
+  no feature: `design/` has neither.
+- The owner's decision 15 of the same day, several accounts of a runtime under one user
+  of a host, moved no feature. Usage 1 already has a row "for each login", and seats 1
+  is drawn again above.
+- The owner's ask of 2026-12-19 for the fleet seen by task (hgl-ai#2449) moved no feature.
+  Usage 3 holds, with the account and the model in place of the seat as above, and so do
+  owner channel 5 and hub 3 and 5. The row and the timeline are added. A feature that only
+  names a seat, such as bridge 1, 3 and 4 or review 9, is counted as kept: a worker is a
+  seat.
 - The code column rests on page 1 and on the review of 2026-12-18 (hgl-ai#2356). I checked
   again that the adaptor has no service, that the projector's name is reserved with nothing
   behind it, and the three landing switches.
