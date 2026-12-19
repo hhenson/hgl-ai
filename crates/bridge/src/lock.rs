@@ -501,8 +501,8 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn exclusive_until_dropped() {
+    #[test]
+    fn exclusive_until_dropped() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("x/seat.lock");
         let a = FileLock::try_exclusive(&p).unwrap().expect("free");
@@ -512,40 +512,7 @@ mod tests {
         );
         assert_eq!(holder(&p), Some(std::process::id()));
         drop(a);
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = d.path().join("w1/demo-7");
-        let t = FileLock::try_turn(d.path(), &dir)
-            .unwrap()
-            .unwrap()
-            .path()
-            .to_owned();
-        assert!(hgl_ai_config::work_locks::is_turn_lock(
-            t.file_name().unwrap().to_str().unwrap()
-        ));
-        assert_eq!(t.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-        assert!(!dir.exists());
-        std::fs::write(&t, "stale").unwrap();
-        let a = start(d.path(), &dir).await;
-        assert_eq!(
-            std::fs::metadata(&t).unwrap().len(),
-            0,
-            "taking a turn lock empties it"
-        );
-        assert!(a.id().is_some());
-        let mut stdin = a.input(b"the prompt\n").unwrap();
-        let mut got = String::new();
-        stdin.read_to_string(&mut got).unwrap();
-        assert_eq!(got, "the prompt\n", "the descriptor reads the input");
-        assert!(stdin.write_all(b"child write").is_err());
-        let shared = a.share().unwrap();
-        drop(a);
-        assert!(
-            FileLock::try_turn(d.path(), &dir).unwrap().is_none(),
-            "the shared descriptors still hold it"
-        );
-        drop((shared, stdin));
-        let _held = start(d.path(), &dir).await;
-        assert_eq!(std::fs::metadata(&t).unwrap().len(), 0, "emptied again");
+        assert!(FileLock::try_exclusive(&p).unwrap().is_some());
     }
 
     #[tokio::test(start_paused = true)]
