@@ -143,6 +143,14 @@ async fn resend(bus: &Bus, reference: &Value, until: Time) -> Result<Value> {
         .as_str()
         .filter(|s| kit::hub::is_seat(s))
         .context("invalid seat")?;
+    if let Some(id) = reference["event"].as_str() {
+        let owner = reference["owner"].as_str().context("missing owner")?;
+        let prepare = reference["prepare"]
+            .as_bool()
+            .context("missing replay phase")?;
+        events::Event::at_sender(bus, seat, owner, id, prepare, Some(until)).await?;
+        return Ok(json!({"event":id}));
+    }
     let key = format!("{}{seat}", dispatch::CONTROL);
     let record = bus.hub.doc_get(&key).await?.context("missing seat")?.value;
     ensure!(
@@ -151,15 +159,6 @@ async fn resend(bus: &Bus, reference: &Value, until: Time) -> Result<Value> {
             && record["seat"] == json!({"kind":"control","name":seat}),
         "seat moved"
     );
-    if let Some(id) = reference["event"].as_str() {
-        let event = events::pending(&record)?
-            .into_iter()
-            .find(|e| e.id == id && e.sender == bus.hub.identity())
-            .context("event no longer pending")?;
-        ensure!(bus.hub.clock().now() < until, "replay expired");
-        event.publish_once(bus, seat).await?;
-        return Ok(json!({"event":id}));
-    }
     let ask = record["asks"]
         .as_array()
         .into_iter()

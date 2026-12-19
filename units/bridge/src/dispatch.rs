@@ -144,6 +144,19 @@ fn waits(asks: &[Value], msg: &Message) -> bool {
             .any(|a| waiting(a) && (a["task"].is_null() || a["task"] == task(msg)))
 }
 
+// Once the sender has permission to publish, defer only the notes that
+// could retire that publication. Replay completion wakes admission.
+fn publishing(value: &Value, msg: &Message) -> bool {
+    value["events"].as_array().into_iter().flatten().any(|e| {
+        e["publishing"] == true
+            && value["asks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|a| a["event_id"] == e["id"] && (answers(a, msg) || closes(a, msg)))
+    })
+}
+
 pub(super) fn clear_answers(value: &mut Value, msg: &Message) {
     // Recovery can repeat admission after this turn has sent its own asks.
     let turn = value["turn"]["id"].clone();
@@ -350,7 +363,10 @@ impl SeatRt {
                 return Ok(());
             };
             let msg = d.message.as_ref().unwrap();
-            if state.holding(&self.cfg, &task(msg)).is_some() || waits(asks, msg) {
+            if state.holding(&self.cfg, &task(msg)).is_some()
+                || waits(asks, msg)
+                || publishing(&doc.value, msg)
+            {
                 i += 1;
                 continue;
             }

@@ -1512,6 +1512,54 @@ async fn a_turn_reports_the_uncertain_event_and_recovers_without_restart() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_authorized_replay_defers_its_closure_but_allows_other_work() {
+    let mut h = H::new(json!([])).await;
+    let sender = h.p.identity("bridge");
+    let id = "pending";
+    let task = json!({"repo":"demo","issue":12});
+    let event = json!({"kind":"evt.roles.asked","v":1,"id":id,"role":"designer","sender":sender,
+        "turn":"20261219T120000Z-host-a-desk-1","about":{"repo":"demo","issue":12,"ask":id},
+        "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"}});
+    h.p.connect(&sender)
+        .doc_create(
+            SEAT,
+            json!({"seat":{"kind":"control","name":"desk"},
+        "asks":[{"kind":"debug","id":id,"task":task,"event_id":id}],"events":[event]}),
+        )
+        .await
+        .unwrap();
+    let claimed = h.p.hub.gate(&format!("wrote:{SEAT}"));
+    let running = h.start().await;
+    claimed.reached().await;
+    let authorized = h.p.hub.gate(&format!("wrote:{SEAT}"));
+    claimed.open();
+    authorized.reached().await;
+    let publish = h.p.hub.gate(&format!("get:{SEAT}"));
+    authorized.open();
+    publish.reached().await;
+    let closed =
+        h.p.contracts
+            .examples("note.closed.v1")
+            .unwrap()
+            .0
+            .remove(0)
+            .value;
+    assert_eq!(closed["env"]["about"], task);
+    h.p.seat = "desk".into();
+    let (_, closure) = h.p.give(&closed, false).unwrap();
+    let another = h.send("unrelated").await;
+    h.ack(&another).await;
+    assert_eq!(h.record().await["events"][0]["publishing"], true);
+    assert!(h.events("evt.roles.asked").is_empty());
+    publish.open();
+    h.ack(&closure).await;
+    assert_eq!(h.events("evt.roles.asked").len(), 1);
+    assert_eq!(h.record().await["asks"], json!([]));
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
 async fn role_asks_recover_on_either_side_of_publication() {
     for kind in ["question", "debug", "tests"] {
         for sent in [false, true] {

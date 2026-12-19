@@ -490,7 +490,7 @@ mod relay_tests {
         let doc = Arc::new(tokio::sync::Mutex::new(Record {
             name: "doc.bridge.seat.control.desk".into(),
             revision: None,
-            value: json!({"seat":cfg.seat(),"turn":{"id":turn,"end_id":"end","notes":["one"],"started_at":"20261219T120000Z"}}),
+            value: json!({"seat":cfg.seat(),"serving":kit::testing::player::PLAYED_HOST,"turn":{"id":turn,"end_id":"end","notes":["one"],"started_at":"20261219T120000Z"}}),
         }));
         let handler = Handler::new(
             bus,
@@ -628,6 +628,7 @@ mod relay_tests {
             let (hub, _) = kit::hub::memory::MemoryHub::scripted();
             hub.unit("bridge", "bridge", true);
             handler.bus.hub = Arc::new(hub.connect("bridge.first"));
+            handler.doc.lock().await.value["serving"] = json!("first");
             let other = json!({"id":"other","kind":"debug"});
             handler.doc.lock().await.value["asks"] = json!([other]);
             if cut {
@@ -654,6 +655,48 @@ mod relay_tests {
             assert_eq!(saved["asks"][0], other);
             assert_eq!(hub.stored().len(), 1);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_cannot_publish_after_a_committed_rollback_loses_its_reply() {
+        let (_, mut handler) = relay("designer");
+        let (hub, _) = kit::hub::memory::MemoryHub::scripted();
+        hub.unit("bridge", "bridge", true);
+        handler.bus.hub = Arc::new(hub.connect("bridge.first"));
+        handler.doc.lock().await.value["serving"] = json!("first");
+        let name = handler.doc.lock().await.name.clone();
+        let message = question();
+        // Staging creates the document. Drop the first update's reply after
+        // the denied send has been rolled back, leaving the cached draft.
+        let rollback = hub.gate(&format!("wrote:{name}"));
+        tokio::select! {
+            result = handler.send(&message) => panic!("rollback did not stop: {result:?}"),
+            () = rollback.reached() => {}
+        }
+        let live = handler.bus.hub.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(live.value["asks"], json!([]));
+        assert!(live.value.get("events").is_none());
+        assert!(handler.doc.lock().await.value["events"][0].is_object());
+        hub.grant("bridge", "evt.roles.>");
+        assert!(handler.send(&message).await.is_err());
+        assert!(hub.sent_calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_cannot_publish_an_event_retired_by_a_new_holder() {
+        let (p, handler) = relay("designer");
+        p.hub.cut("evt.roles.question", 0);
+        assert!(handler.send(&question()).await.is_err());
+        let doc = handler.doc.lock().await;
+        let old = events::pending(&doc.value).unwrap().pop().unwrap();
+        let retired = json!({"seat":handler.cfg.seat(),"serving":"second","asks":[]});
+        p.connect("bridge.second")
+            .doc_update(&doc.name, retired, doc.revision.unwrap())
+            .await
+            .unwrap();
+        drop(doc);
+        let _ = old.replay(&handler.bus, &handler.doc, "desk").await;
+        assert!(p.hub.sent_calls().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -745,6 +788,74 @@ mod relay_tests {
         message["body"]["context"] = json!("a".repeat(room));
         handler.send(&message).await.unwrap();
         assert_eq!(p.hub.stored().len(), 1);
+    }
+
+    async fn closure_during_replay(moved: bool) {
+        let (p, handler) = relay("designer");
+        let mut message = question();
+        message["about"]["repo"] = json!("demo");
+        message["about"]["issue"] = json!(12);
+        p.hub.cut("evt.roles.question", 0);
+        assert!(handler.send(&message).await.is_err());
+        let mut owner = handler.bus.clone();
+        if moved {
+            owner.hub = p.connect("bridge.second");
+        }
+        let mut doc = handler.doc.lock().await;
+        let mut next = doc.value.clone();
+        next.as_object_mut().unwrap().remove("turn");
+        next["serving"] = json!(owner.hub.identity().strip_prefix("bridge.").unwrap());
+        doc.save(&owner, next).await.unwrap();
+        let event = events::pending(&doc.value).unwrap().pop().unwrap();
+        let snapshot = p.hub.gate(&format!("get:{}", doc.name));
+        drop(doc);
+        let close = async {
+            snapshot.reached().await;
+            let (env, body) = Draft::new("note.closed", json!({}))
+                .about(kit::About {
+                    repo: Some("demo".into()),
+                    issue: Some(12),
+                    ..Default::default()
+                })
+                .stamp("coordinator", owner.hub.clock().as_ref());
+            let msg = Message {
+                env,
+                body,
+                place: kit::Place::new("notes", 2),
+            };
+            let mut doc = handler.doc.lock().await;
+            let mut next = doc.value.clone();
+            dispatch::clear_answers(&mut next, &msg);
+            doc.save(&owner, next).await.unwrap();
+            snapshot.open();
+        };
+        let race = async {
+            let replay = event.replay(&owner, &handler.doc, "desk");
+            tokio::pin!(replay);
+            tokio::select! {
+                () = close => {}
+                result = &mut replay => panic!("replay bypassed live seat: {result:?}"),
+            }
+            let _ = replay.await;
+        };
+        tokio::select! {
+            () = race => {}
+            result = requests::serve_replays(handler.bus.clone()) => panic!("sender stopped: {result:?}"),
+        }
+        let doc = handler.doc.lock().await;
+        assert_eq!(doc.value["asks"], json!([]));
+        assert!(doc.value.get("events").is_none());
+        assert!(p.hub.sent_calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closure_can_win_after_the_remote_sender_reads_the_draft() {
+        closure_during_replay(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closure_can_win_after_the_local_sender_reads_the_draft() {
+        closure_during_replay(false).await;
     }
 
     #[tokio::test(start_paused = true)]

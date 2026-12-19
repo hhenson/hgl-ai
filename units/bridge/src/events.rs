@@ -4,7 +4,7 @@ use super::*;
 use requests::Unknown;
 use sha2::{Digest, Sha256};
 
-#[derive(serde::Serialize, Deserialize)]
+#[derive(serde::Serialize, Deserialize, PartialEq)]
 pub(super) struct Event {
     pub id: String,
     pub kind: String,
@@ -182,7 +182,7 @@ impl Event {
         Ok(true)
     }
 
-    pub async fn publish_once(&self, bus: &Bus, seat: &str) -> Result<()> {
+    async fn publish_once(&self, bus: &Bus, seat: &str) -> Result<()> {
         ensure!(
             self.sender == bus.hub.identity()
                 && matches!(self.kind.as_str(), "evt.roles.question" | "evt.roles.asked"),
@@ -198,6 +198,60 @@ impl Event {
         Ok(())
     }
 
+    // A sender can be offline during closure. Its first read only establishes
+    // readiness. The holder must still authorize the send in the seat revision.
+    pub async fn at_sender(
+        bus: &Bus,
+        seat: &str,
+        owner: &str,
+        id: &str,
+        prepare: bool,
+        until: Option<Time>,
+    ) -> Result<()> {
+        let key = format!("{}{seat}", dispatch::CONTROL);
+        let live = bus.hub.doc_get(&key).await?.context("missing seat")?.value;
+        ensure!(
+            live["serving"] == owner && live["seat"] == json!({"kind":"control","name":seat}),
+            "seat moved"
+        );
+        let row = live["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|e| e["id"] == id && e["sender"] == bus.hub.identity())
+            .context("event no longer pending")?;
+        ensure!(
+            until.is_none_or(|t| bus.hub.clock().now() < t),
+            "replay expired"
+        );
+        if !prepare {
+            ensure!(row["publishing"] == true, "event not authorized");
+            let event: Self = serde_json::from_value(row.clone())?;
+            event.publish_once(bus, seat).await?;
+        }
+        Ok(())
+    }
+
+    async fn contact(&self, bus: &Bus, seat: &str, prepare: bool) -> Result<()> {
+        if self.sender == bus.hub.identity() {
+            let owner = self
+                .sender
+                .strip_prefix("bridge.")
+                .context("invalid sender")?;
+            Self::at_sender(bus, seat, owner, &self.id, prepare, None).await
+        } else {
+            let reply = requests::exchange(
+                bus,
+                &self.sender,
+                seat,
+                json!({"event":self.id,"prepare":prepare}),
+            )
+            .await?;
+            ensure!(reply["event"] == self.id, "sender unavailable");
+            Ok(())
+        }
+    }
+
     pub async fn replay(&self, bus: &Bus, record: &Document, seat: &str) -> Result<()> {
         // Admission can resolve the ask before the replay task starts.
         if !record.lock().await.value["events"]
@@ -206,14 +260,31 @@ impl Event {
         {
             return Ok(());
         }
-        if self.sender == bus.hub.identity() {
-            self.publish_once(bus, seat).await?;
-        } else if !self.visible(bus, seat).await? {
-            requests::exchange(bus, &self.sender, seat, json!({"event":self.id})).await?;
-            ensure!(
-                self.visible(bus, seat).await?,
-                "unconfirmed remote publication"
-            );
+        if !self.visible(bus, seat).await? {
+            self.contact(bus, seat, true).await?;
+            {
+                // Closure can win while the sender reads the draft. The CAS
+                // also fences a lost rollback acknowledgement or a lost lease.
+                let mut doc = record.lock().await;
+                let mut next = doc.value.clone();
+                let Some(row) = next
+                    .get_mut("events")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                    .find(|e| e["id"] == self.id)
+                else {
+                    return Ok(());
+                };
+                ensure!(
+                    serde_json::from_value::<Self>(row.clone())? == *self,
+                    "event changed"
+                );
+                row["publishing"] = json!(true);
+                doc.save(bus, next).await?;
+            }
+            self.contact(bus, seat, false).await?;
+            ensure!(self.visible(bus, seat).await?, "unconfirmed publication");
         }
         let mut doc = record.lock().await;
         self.settle(bus, &mut doc, false).await
