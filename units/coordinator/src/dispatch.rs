@@ -179,7 +179,7 @@ async fn reconcile(
     step: &Step,
     binding: &Binding,
     reason: &str,
-    row: &mut Row,
+    deferred: &mut Option<Waiting>,
 ) -> Result<Evidence> {
     let mut running = None;
     for doc in documents(hub, "doc.bridge.seat.").await? {
@@ -208,7 +208,7 @@ async fn reconcile(
     }
     let reason = reason.to_ascii_lowercase();
     if running.is_some() || (reason.contains("turn") && reason.contains("run")) {
-        row.deferred = Some(Waiting {
+        *deferred = Some(Waiting {
             worker: step.worker.clone(),
             turn: running,
             after: step.trigger,
@@ -234,12 +234,12 @@ impl Dispatch {
         &self,
         hub: &dyn Hub,
         journal: &mut Journal,
-        revision: Revision,
+        mut revision: Revision,
         retry: bool,
     ) -> Result<Handled> {
         // Commit the removal only on a definite outcome. A timeout can
         // still mean the bridge wrote the binding.
-        let step = journal.row.pending.take().context("missing step")?;
+        let step = journal.row.pending.as_ref().context("missing step")?;
         let decision = step.decision_event();
         let published = hub.fetch(&step.id()).await?;
         if let Some(m) = &published {
@@ -265,8 +265,14 @@ impl Dispatch {
                 State::Refused => {
                     let reason = reply.reason.unwrap_or_else(|| "bind refused".into());
                     let mut evidence =
-                        reconcile(hub, &step, &pick.binding, &reason, &mut journal.row).await?;
+                        reconcile(hub, step, &pick.binding, &reason, &mut journal.row.deferred)
+                            .await?;
                     if retry && evidence == Evidence::Unknown {
+                        // A void can outlive the running turn. Save its wait
+                        // alongside the pending step before asking the bridge.
+                        if journal.row.deferred.is_some() {
+                            revision = journal.save(hub, Some(revision)).await?;
+                        }
                         // The earlier write can still win the race. Only a
                         // durable void fences its number. A done reply can
                         // also mean the bridge found the original binding.
@@ -274,17 +280,18 @@ impl Dispatch {
                             hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
                         hub.request(step.void(), until).await?;
                         evidence =
-                            reconcile(hub, &step, &pick.binding, &reason, &mut journal.row).await?;
+                            reconcile(hub, step, &pick.binding, &reason, &mut journal.row.deferred)
+                                .await?;
                         ensure!(evidence != Evidence::Unknown, "waiting for binding or void");
                     }
                     if evidence != Evidence::Written {
                         journal
                             .reservations
                             .retain(|(w, b)| w != &step.worker || b != &pick.binding);
+                        journal.row.pending = None;
                         journal.save(hub, Some(revision)).await?;
                         return Ok(Handled::Refused(reason));
                     }
-                    journal.row.deferred = None;
                 }
             }
         }
@@ -308,6 +315,8 @@ impl Dispatch {
                 self.notes.send(hub, &step.worker, note).await?;
             }
         }
+        journal.row.pending = None;
+        journal.row.deferred = None;
         journal.save(hub, Some(revision)).await?;
         Ok(Handled::Done)
     }

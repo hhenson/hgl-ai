@@ -164,6 +164,15 @@ struct Candidate {
     host_rank: (bool, bool, usize),
 }
 
+// Compare allocations in workflow order. A final is protected once its
+// earlier reviews are bound, pending, or covered by the proposed pick.
+#[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
+struct ReviewCapacity {
+    protected_finals: usize,
+    finals: usize,
+    reviews: usize,
+}
+
 impl Pool<'_> {
     fn family(&self, model: &str) -> Result<&str, String> {
         self.families
@@ -400,18 +409,19 @@ impl Pool<'_> {
             _ => self.writers(&w.task)?,
         };
         let eligible = self.pick(w, class, request, &counts, &writers, host)?;
-        // An ordinary review must not take a place from a feasible final.
-        // After a limit shrinks we may no longer fit all remaining stages.
+        // Preserve runnable finals and room to finish this task. Reserving
+        // every future final after a cut can prevent any first review.
         let reviewing = review(&w.role) && active.contains(&w.task);
-        let finals = if reviewing && w.role != "review-final" {
-            self.review_room(&active, w, class, &writers, &counts)?.0
+        let protected = if reviewing && w.role != "review-final" {
+            self.review_room(&active, w, class, &writers, &counts)?
+                .protected_finals
         } else {
             0
         };
         let mut best = None;
         let mut refusal = String::new();
         for binding in eligible {
-            let mut room = (0, 0);
+            let mut room = ReviewCapacity::default();
             if w.role == "impl" || reviewing {
                 let mut after = counts.clone();
                 after.bind(&binding);
@@ -423,7 +433,7 @@ impl Pool<'_> {
                     );
                 }
                 match self.review_room(&active, w, class, &authors, &after) {
-                    Ok(score) if score.0 >= finals => room = score,
+                    Ok(score) if score.protected_finals >= protected => room = score,
                     Ok(_) => {
                         refusal = "reserved for a final review".into();
                         continue;
@@ -462,10 +472,11 @@ impl Pool<'_> {
         class: Complexity,
         authors: &BTreeSet<String>,
         counts: &Counts,
-    ) -> Result<(usize, usize), String> {
+    ) -> Result<ReviewCapacity, String> {
         let s = self.snapshot;
         let task = &candidate.task;
         let mut stages = Vec::new();
+        let mut awaiting_review = BTreeSet::new();
         for t in active {
             let class = if t == task {
                 class
@@ -511,13 +522,16 @@ impl Pool<'_> {
                     }
                 }
                 if !bound {
+                    if role != "review-final" {
+                        awaiting_review.insert(t);
+                    }
                     stages.push((w, class, writers.clone()));
                 }
             }
         }
-        stages.sort_by_key(|(w, ..)| w.priority());
+        stages.sort_by_key(|(w, ..)| (w.priority(), awaiting_review.contains(&w.task)));
         let mut room = crate::cap::Room::default();
-        let mut score = (0, 0);
+        let mut score = ReviewCapacity::default();
         for (w, class, writers) in stages {
             let context = format!(
                 "{}#{} {} needs an independent family outside {:?}",
@@ -533,8 +547,13 @@ impl Pool<'_> {
             match available {
                 Err(why) if candidate.role == "impl" => return Err(format!("{context}: {why}")),
                 Err(_) => continue,
-                Ok(()) if w.role == "review-final" => score.0 += 1,
-                Ok(()) => score.1 += 1,
+                Ok(()) if w.role == "review-final" => {
+                    score.finals += 1;
+                    if !awaiting_review.contains(&w.task) {
+                        score.protected_finals += 1;
+                    }
+                }
+                Ok(()) => score.reviews += 1,
             }
         }
         Ok(score)

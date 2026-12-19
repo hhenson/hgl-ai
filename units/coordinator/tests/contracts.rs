@@ -737,6 +737,68 @@ async fn a_late_retry_refusal_cannot_undo_an_existing_bind() {
 }
 
 #[tokio::test]
+async fn a_cut_after_void_preserves_the_turn_wait_and_retries_once() {
+    let (p, unit, ctx, m) = setup().await;
+    let d = dispatch();
+    let (outcome, request) = tokio::join!(d.handle(&ctx, &m), async {
+        p.hub.until(|h| !h.stored().is_empty()).await;
+        let req = p.hub.stored()[0].decode().unwrap();
+        p.clock.set(req.env.until.unwrap());
+        req
+    });
+    assert!(matches!(outcome, Handled::Stuck(_)));
+
+    let worker = &request.body["worker"];
+    let mut end = example("bridge/evt.bridge.turn.v2.examples/ok/ended.json");
+    end["body"]["seat"] = worker.clone();
+    end["body"]["task"] = json!({"repo":worker["repo"],"issue":worker["issue"]});
+    end["env"]["about"] = end["body"]["task"].clone();
+    let finish = Message::decode(&serde_json::to_vec(&end).unwrap(), Place::new("EVT", 2)).unwrap();
+    let key = "doc.bridge.seat.busy";
+    let mut running =
+        example("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json")["turn"].clone();
+    running["id"] = finish.body["id"].clone();
+    running.as_object_mut().unwrap().remove("binding");
+    p.connect("bridge.host-a").doc_create(key, json!({
+        "seat":worker,"repo":worker["repo"],"issue":worker["issue"],"turn":running,"bindings":[]
+    })).await.unwrap();
+    let (retry, ()) = tokio::join!(d.handle(&ctx, &m), async {
+        answer_bind(&p, 1, Reply::refused("turn running")).await;
+        p.hub.until(|h| h.stored().len() >= 3).await;
+        let fence = p.hub.stored()[2].decode().unwrap();
+        assert_eq!(fence.body["void"], true);
+        revise(&p, "bridge.host-a", key, |doc| {
+            doc.as_object_mut().unwrap().remove("turn");
+            doc["turns"] = json!([{"id":finish.env.id,"body":finish.body}]);
+            doc["voided"] = json!([fence.body["number"]]);
+        })
+        .await;
+        p.hub.cut("doc.coordinator.pool", 0);
+        answer_bind(&p, 2, Reply::done()).await;
+    });
+    assert!(matches!(retry, Handled::Stuck(_)));
+
+    let restarted = dispatch();
+    let (replay, ()) = tokio::join!(
+        restarted.handle(&ctx, &m),
+        answer_bind(&p, 3, Reply::refused("number voided"))
+    );
+    assert!(matches!(replay, Handled::Refused(_)));
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(restarted.handle(&ctx, &finish).await, Handled::Done);
+    assert_eq!(restarted.handle(&ctx, &finish).await, Handled::Done);
+    let log = p.hub.stored();
+    assert_eq!(log.len(), 7);
+    let fresh = log[4].decode().unwrap();
+    assert_eq!(fresh.env.kind, "req.bridge.bind");
+    assert_eq!(fresh.body["number"], 2);
+    assert_ne!(fresh.body["step"], request.body["step"]);
+    assert_eq!(log[5].decode().unwrap().body["trigger"], finish.place.seq);
+    assert_eq!(log[6].decode().unwrap().env.kind, "note.assign");
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
 async fn a_running_turn_defers_admission_until_that_worker_finishes() {
     let (mut p, unit, ctx, m) = setup().await;
     p.fixtures = p

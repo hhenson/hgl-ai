@@ -186,6 +186,35 @@ fn either_final_can_take_the_last_slot_after_a_limit_shrinks() {
 }
 
 #[test]
+fn two_first_reviews_share_a_reduced_pool_one_landing_at_a_time() {
+    let mut f = fixtures();
+    for n in [1, 2] {
+        f.bound(n, "impl", "a", "balanced");
+    }
+    f.limit("c", 0);
+    // Neither task can request its final until its first review runs.
+    // Let the higher-numbered task go first, even if a tie favors task 1.
+    for n in [1, 2] {
+        assert_eq!(f.select(n, "review").unwrap().host, "b");
+    }
+    let first = task(2).worker("review");
+    let binding = f.select(2, "review").unwrap();
+    f.snapshot.pending.insert(first.clone(), binding);
+    assert!(f.select(1, "review").is_err());
+    f.snapshot.pending.remove(&first);
+    f.bound(2, "review", "b", "frontier");
+    assert!(f.select(1, "review").is_err());
+    assert_eq!(f.select(2, "review-final").unwrap().host, "b");
+    f.bound(2, "review-final", "b", "final");
+    assert!(f.select(1, "review").is_err());
+
+    f.snapshot.tasks.get_mut(&task(2)).unwrap().ended = true;
+    assert_eq!(f.select(1, "review").unwrap().host, "b");
+    f.bound(1, "review", "b", "frontier");
+    assert_eq!(f.select(1, "review-final").unwrap().host, "b");
+}
+
+#[test]
 fn an_ordinary_review_cannot_take_the_last_feasible_final_after_a_cut() {
     let mut f = fixtures();
     for n in [1, 2] {
