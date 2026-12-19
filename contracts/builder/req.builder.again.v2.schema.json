@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.builder.again.v2: run again a build that was not run, or one whose work a `fresh` build replaced (builder card). Same commit or tree, purpose and asker: the builder runs again what the record's `asked` holds. v2 has no message: `reroute` (crates/build-client/src/request.rs) retries once on another builder for a missing SDK, and the rerun index (crates/build-client/src/store/rerun.rs) names a failed build by its id. The reply is `accepted` with `{\"id\"}`, the build that now answers, or `refused`.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "description": "The build to run again.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    }
+  },
+  "required": ["id"]
+}

@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000037",
+    "kind": "req.builder.override",
+    "v": 2,
+    "time": "20261218T164107Z",
+    "sender": "operator",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.operator.37"
+  },
+  "body": {"way": "recipe", "item": {"id": "builder"}, "reason": "the landed recipe was not taken"}
+}
