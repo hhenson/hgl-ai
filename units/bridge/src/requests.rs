@@ -85,9 +85,13 @@ pub(super) async fn submitted(
             }
             Ok(m.body)
         }
-        Err(e @ (kit::HubError::NoRoute(_) | kit::HubError::Denied { .. })) if !replay => {
+        // NoRoute on the first send is definitive only once restart can
+        // no longer replay the draft. Denied can come from the reply reader.
+        Err(e @ kit::HubError::NoRoute(_)) if !replay => {
             if journaled {
-                resolve(bus, doc, id, true).await?;
+                resolve(bus, doc, id, true)
+                    .await
+                    .map_err(|_| Unknown(id.into()))?;
             }
             Err(e.into())
         }

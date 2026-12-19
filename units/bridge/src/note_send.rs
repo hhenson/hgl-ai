@@ -563,6 +563,10 @@ mod relay_tests {
                 id: "request-7".into(),
             }),
             Err(kit::HubError::Invalid("bad reply".into())),
+            Err(kit::HubError::Denied {
+                who: handler.bus.hub.identity().into(),
+                subject: "reply.builder.run".into(),
+            }),
         ] {
             let result =
                 requests::submitted(&handler.bus, &handler.doc, &draft, false, answer).await;
@@ -570,6 +574,37 @@ mod relay_tests {
             let error = reply["error"].as_str().unwrap();
             assert!(error.contains("unknown") && error.contains("request-7"));
             assert_eq!(handler.doc.lock().await.value["asks"][0]["id"], "request-7");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_route_is_definitive_only_after_the_draft_is_durably_removed() {
+        for cut in [false, true] {
+            let (p, handler) = relay("designer");
+            let name = handler.doc.lock().await.name.clone();
+            p.hub.answered_by(&[]);
+            if cut {
+                p.hub.cut(&name, 1);
+            }
+            let (examples, _) = p.contracts.examples("cmd.roles.turn.v2").unwrap();
+            let send = &examples
+                .iter()
+                .find(|e| e.file.ends_with("assign.json"))
+                .unwrap()
+                .value["result"]["messages"][0];
+            let reply = relay_reply(handler.send(send).await);
+            assert_eq!(p.hub.unrouted().len(), 1);
+            let saved = handler.bus.hub.doc_get(&name).await.unwrap().unwrap();
+            let asks = saved.value["asks"].as_array().unwrap();
+            if cut {
+                let error = reply["error"].as_str().unwrap();
+                assert!(error.contains("unknown"));
+                assert!(error.contains(asks[0]["id"].as_str().unwrap()));
+                assert_eq!(asks[0]["request"]["body"]["id"], send["body"]["id"]);
+            } else {
+                assert!(asks.is_empty());
+                assert_eq!(reply["error"], "command refused for this turn");
+            }
         }
     }
 
