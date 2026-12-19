@@ -51,66 +51,65 @@
   },
   "result": {
     "outcome": "clean",
-    "messages": [
-      {
-        "kind": "evt.roles.question",
-        "body": {
-          "type": "ask",
-          "title": "Drain wording",
-          "priority": "p2",
-          "issue": "demo#12",
-          "context": "",
-          "question": "Keep the v2 drain wording?",
-          "options": [
-            {
-              "label": "a",
-              "line": "Keep it"
-            },
-            {
-              "label": "b",
-              "line": "Use the card's"
-            }
-          ],
-          "suggested": "b"
-        },
-        "about": {
-          "repo": "demo",
-          "issue": 12,
-          "ask": "q-0042abcd"
-        },
-        "tree": "host-a=demo=12=debug-1"
-      },
-      {
-        "kind": "req.builder.run",
-        "body": {
-          "id": "20261218-170511-b07e42",
-          "repo": "demo",
-          "issue": 12,
-          "worktree": true,
-          "tree": "host-a=demo=12=debug-1",
-          "steps": [
-            "clippy"
-          ],
-          "notify": "seat-d",
-          "purpose": "iterate",
-          "unit": "demo",
-          "test": {
-            "steps": [
-              "unit"
-            ]
-          }
-        },
-        "about": {
-          "repo": "demo",
-          "issue": 12
-        },
-        "tree": "host-a=demo=12=debug-1"
-      }
-    ],
+    "messages": [],
     "copies": [
       {
         "key": "host-a=demo=12=debug-1",
-        "purpose": "debug"
+        "purpose": "debug",
+        "messages": [
+          {
+            "kind": "evt.roles.question",
+            "body": {
+              "type": "ask",
+              "title": "Drain wording",
+              "priority": "p2",
+              "issue": "demo#12",
+              "context": "",
+              "question": "Keep the v2 drain wording?",
+              "options": [
+                {
+                  "label": "a",
+                  "line": "Keep it"
+                },
+                {
+                  "label": "b",
+                  "line": "Use the card's"
+                }
+              ],
+              "suggested": "b"
+            },
+            "about": {
+              "repo": "demo",
+              "issue": 12,
+              "ask": "q-0042abcd"
+            }
+          },
+          {
+            "kind": "req.builder.run",
+            "body": {
+              "id": "20261218-170511-b07e42",
+              "repo": "demo",
+              "issue": 12,
+              "worktree": true,
+              "tree": "host-a=demo=12=debug-1",
+              "steps": [
+                "clippy"
+              ],
+              "notify": "seat-d",
+              "purpose": "iterate",
+              "unit": "demo",
+              "test": {
+                "steps": [
+                  "unit"
+                ]
+              }
+            },
+            "about": {
+              "repo": "demo",
+              "issue": 12
+            }
+          }
+        ]
       }
     ]
   }

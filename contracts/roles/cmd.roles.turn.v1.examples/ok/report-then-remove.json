@@ -93,29 +93,13 @@
   },
   "result": {
     "outcome": "clean",
-    "messages": [
-      {
-        "kind": "note.report",
-        "to": "seat-a",
-        "about": {
-          "repo": "demo",
-          "issue": 12,
-          "ask": "evt-0021-7c1e"
-        },
-        "tree": "host-a=demo=12=debug-1",
-        "body": {
-          "of": "debug",
-          "ask": "evt-0021-7c1e",
-          "run": "20261218-170500-9c2e41",
-          "text": "The clear is read before the drain ends; the change in the copy moves the read after it.\n"
-        }
-      }
-    ],
+    "messages": [],
     "copies": [
       {
         "key": "host-a=demo=12=debug-1",
         "purpose": "debug",
-        "removed": true
+        "removed": true,
+        "messages": []
       }
     ]
   }
