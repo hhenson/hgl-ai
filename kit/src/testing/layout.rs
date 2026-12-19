@@ -35,8 +35,8 @@ use serde::Deserialize;
 use crate::clock::Clock;
 use crate::hub::cred::{Credential, inbox_of};
 use crate::hub::nats::{
-    API_PREFIX, HISTORY, MAX_MESSAGE_BYTES, NatsHub, REPLIES, REPLY_PREFIX, REQUESTS, bucket,
-    request_consumer,
+    API_PREFIX, HISTORY, IDENTITY_MARK, MAX_DOC_BYTES, MAX_MESSAGE_BYTES, NatsHub, REPLIES,
+    REPLY_PREFIX, REQUESTS, USER_INFO, bucket, request_consumer,
 };
 use crate::hub::{HubError, is_sender};
 use crate::testing::hub_process::{HubOptions, OwnedDir, TestHub};
@@ -76,8 +76,9 @@ impl Access {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Target {
-    /// `$JS.API.INFO`: the hub's JetStream use and limits.
-    AccountInfo,
+    /// `$JS.API.INFO`: the hub's JetStream use and limits. A struct of no fields, so a
+    /// key beside `kind` is refused, as for every other target.
+    AccountInfo {},
     /// Stream metadata, without message or consumer access.
     StreamInfo { stream: String },
     /// The keys of `bucket` matching `keys`: get and put; with `>`, by sequence and readers.
@@ -136,6 +137,20 @@ fn consumers(s: &str) -> Vec<Service> {
     ]
 }
 
+/// Whether two identities name a hub identity in common: `(id, per_host)` is `id`, or each
+/// `id.<host>` of one token where it is per host ([`Layout::account_of`]).
+fn overlap(a: (&str, bool), b: (&str, bool)) -> bool {
+    let host_of = |per: &str, id: &str| {
+        id.strip_prefix(per)
+            .and_then(|h| h.strip_prefix('.'))
+            .is_some_and(|h| !h.is_empty() && !h.contains('.'))
+    };
+    match (a, b) {
+        ((a, false), (b, false)) | ((a, true), (b, true)) => a == b,
+        ((per, true), (id, false)) | ((id, false), (per, true)) => host_of(per, id),
+    }
+}
+
 fn feed_pull(stream: &str, consumer: &str) -> [Service; 3] {
     [
         api(&format!("CONSUMER.INFO.{stream}.{consumer}")),
@@ -152,7 +167,7 @@ impl Target {
         let by_seq = |s: &str| api(&format!("STREAM.MSG.GET.{s}"));
         if access.reads() {
             match self {
-                Target::AccountInfo => out.push(api("INFO")),
+                Target::AccountInfo {} => out.push(api("INFO")),
                 Target::StreamInfo { stream } => out.push(info(stream)),
                 Target::Keys { bucket, keys } | Target::DirectKeys { bucket, keys } => {
                     let s = format!("KV_{bucket}");
@@ -233,8 +248,8 @@ struct HubFile {
     #[serde(default)]
     request: Vec<RequestRow>,
     operator: Option<String>,
-    #[serde(default)]
-    stream: Vec<StreamRow>,
+    /// Required in the common file (`file.hub.v1`), absent from a unit's.
+    stream: Option<Vec<StreamRow>>,
 }
 
 /// One exception to the rights that follow the names.
@@ -348,19 +363,22 @@ impl Layout {
                 if file.identity.is_some() || file.per_host || !file.access.is_empty() {
                     return bad("the common file names no identity and no access".into());
                 }
+                let Some(streams) = file.stream else {
+                    return bad("the common file names the streams (`stream`)".into());
+                };
                 let kits = [REQUESTS, REPLIES];
-                if let Some(s) = file.stream.iter().find(|s| kits.contains(&s.name.as_str())) {
+                if let Some(s) = streams.iter().find(|s| kits.contains(&s.name.as_str())) {
                     return bad(format!(
                         "{} is the kit's stream of requests or replies",
                         s.name
                     ));
                 }
-                if common.replace((operator, file.stream)).is_some() {
+                if common.replace((operator, streams)).is_some() {
                     return bad("a second common file".into());
                 }
                 continue;
             };
-            if file.operator.is_some() || !file.stream.is_empty() {
+            if file.operator.is_some() || file.stream.is_some() {
                 return bad("a unit's file names no operator and no stream".into());
             }
             if !is_unit(&unit) || unit == "operator" || units.iter().any(|u| u.unit == unit) {
@@ -382,13 +400,19 @@ impl Layout {
             });
         }
         let (operator, streams) = common.ok_or("no common hub.toml")?;
-        let ids: Vec<&str> = units.iter().filter_map(|u| u.identity.as_deref()).collect();
-        if ids
-            .iter()
-            .enumerate()
-            .any(|(i, id)| ids[..i].contains(id) || *id == operator)
-        {
-            return Err("two units, or a unit and the operator, with one identity".into());
+        // Each identity, or range of one for each host, names one account only.
+        let mut ranges: Vec<(&str, bool)> = vec![(operator.as_str(), false)];
+        for u in &units {
+            let Some(id) = u.identity.as_deref() else {
+                continue;
+            };
+            if let Some(other) = ranges.iter().find(|r| overlap(**r, (id, u.per_host))) {
+                return Err(format!(
+                    "the identities of {} and {:?} overlap: one identity names one account",
+                    u.unit, other.0
+                ));
+            }
+            ranges.push((id, u.per_host));
         }
         Ok(Self {
             operator,
@@ -504,7 +528,10 @@ impl Layout {
             REPLY_READERS => own.as_str(),
             subject => subject,
         });
-        subjects.map(local_subject).collect()
+        let mut out: Vec<String> = subjects.map(local_subject).collect();
+        // Each identity asks the hub which identity its key is (`NatsHub::connect_with`).
+        out.push(USER_INFO.to_owned());
+        out
     }
 
     /// `nats.conf`'s accounts for `admins`, the public keys of the hub's administrators,
@@ -545,8 +572,11 @@ impl Layout {
             for (identity, nkey) in by_account.get(&account).into_iter().flatten() {
                 let publish = conf_list(&self.publish_allow(&account, nkey));
                 let subscribe = conf_list(&[format!("{}.>", inbox_of(nkey))]);
+                // The mark by which the hub names the identity of this key: denied, so it
+                // grants nothing.
+                let mark = conf_list(&[format!("{IDENTITY_MARK}.{identity}")]);
                 s += &format!(
-                    "      {{ nkey: {}, permissions: {{ publish: {{ allow: {publish} }}, subscribe: {{ allow: {subscribe} }} }} }}  # {identity}\n",
+                    "      {{ nkey: {}, permissions: {{ publish: {{ allow: {publish} }}, subscribe: {{ allow: {subscribe}, deny: {mark} }} }} }}  # {identity}\n",
                     conf_str(nkey),
                 );
             }
@@ -603,7 +633,10 @@ impl Layout {
         });
         for config in streams {
             let name = config.name.clone();
-            let absent = js.get_stream(&name).await.is_err();
+            let absent = match js.get_stream(&name).await {
+                Ok(_) => false,
+                Err(e) => stream_absent(&name, e.kind())?,
+            };
             let made = js.create_or_update_stream(config).await;
             made.map_err(|e| format!("making stream {name}: {e}"))?;
             if absent {
@@ -614,7 +647,7 @@ impl Layout {
             let config = kv::Config {
                 bucket: bucket(&unit.unit),
                 history: HISTORY,
-                max_value_size: MAX_MESSAGE_BYTES as i32,
+                max_value_size: MAX_DOC_BYTES as i32,
                 storage: stream::StorageType::File,
                 ..Default::default()
             };
@@ -625,6 +658,16 @@ impl Layout {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether a lookup of stream `name` found none; any other failure is the apply's, so
+/// a stream that the hub has is not reported as made.
+fn stream_absent(name: &str, kind: jetstream::context::GetStreamErrorKind) -> Result<bool, String> {
+    use jetstream::context::GetStreamErrorKind as K;
+    match kind {
+        K::JetStream(e) if e.error_code() == jetstream::ErrorCode::STREAM_NOT_FOUND => Ok(true),
+        kind => Err(format!("looking up stream {name}: {kind}")),
     }
 }
 
@@ -798,6 +841,12 @@ mod tests {
                  target = { kind = \"subjects\", subject = \"note.>\", extra = 1 }\n",
                 "extra",
             ),
+            // A target of no fields too (r18 P2-5).
+            (
+                "unit = \"x\"\nidentity = \"x\"\n[[access]]\naccess = \"r\"\n\
+                 target = { kind = \"account-info\", extra = 1 }\n",
+                "extra",
+            ),
         ] {
             let err = Layout::from_files(&[
                 (
@@ -898,9 +947,13 @@ mod tests {
             "{ service: { account: HUB, subject: \"$JS.API.CONSUMER.MSG.NEXT.REQ.req_rules\" }, to: \"JS.HUB.API.CONSUMER.MSG.NEXT.REQ.req_rules\" }"
         ), "{conf}");
         assert!(
-            conf.contains("subscribe: { allow: [\"_INBOX.URULES.>\"] }"),
+            conf.contains(
+                "subscribe: { allow: [\"_INBOX.URULES.>\"], deny: [\"_identity.rules\"] }"
+            ),
             "{conf}"
         );
+        // Each identity may ask the hub which identity its key is.
+        assert!(conf.contains("\"$SYS.REQ.USER.INFO\"]"), "{conf}");
         assert!(render_conf("::", 1, Path::new(r#"/a"b"#), "").contains(r#"store_dir: "/a\"b""#));
         let unknown = l.render_accounts(&[], &[("stranger".into(), "U1".into())]);
         assert!(unknown.is_err());
@@ -956,5 +1009,94 @@ mod tests {
             .output()
             .unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    fn read(files: &[(&str, &str)]) -> Result<Layout, String> {
+        let files: Vec<(String, String)> = files
+            .iter()
+            .map(|(n, t)| ((*n).to_owned(), (*t).to_owned()))
+            .collect();
+        Layout::from_files(&files)
+    }
+
+    /// One identity names one account: a fixed identity in a per-host range, two equal
+    /// ranges, or the operator in one, is refused; a range of a longer name is not one.
+    #[test]
+    fn identities_that_overlap_are_refused() {
+        let common = |operator: &str| format!("operator = \"{operator}\"\nstream = []\n");
+        let unit = |u: &str, id: &str, per_host: bool| {
+            format!("unit = \"{u}\"\nidentity = \"{id}\"\nper_host = {per_host}\n")
+        };
+        let cases = [
+            (
+                "operator",
+                unit("bridge", "bridge", true),
+                unit("h", "bridge.h", false),
+                false,
+            ),
+            (
+                "operator",
+                unit("a", "x", true),
+                unit("b", "x", true),
+                false,
+            ),
+            (
+                "bridge.h",
+                unit("bridge", "bridge", true),
+                unit("c", "c", false),
+                false,
+            ),
+            (
+                "operator",
+                unit("a", "x", false),
+                unit("b", "x", false),
+                false,
+            ),
+            (
+                "operator",
+                unit("bridge", "bridge", true),
+                unit("h", "bridge.h", true),
+                true,
+            ),
+            (
+                "operator",
+                unit("bridge", "bridge", true),
+                unit("h", "bridge.h.i", false),
+                true,
+            ),
+        ];
+        for (operator, a, b, ok) in cases {
+            let common = common(operator);
+            let got = read(&[("common", &common), ("a", &a), ("b", &b)]);
+            assert_eq!(got.is_ok(), ok, "{operator} {a} {b}: {got:?}");
+            if let Err(e) = got {
+                assert!(e.contains("overlap"), "{e}");
+            }
+        }
+    }
+
+    /// `file.hub.v1` requires the common file's `stream`, and a unit's has none.
+    #[test]
+    fn the_common_file_names_its_streams() {
+        let err = read(&[("common", "operator = \"operator\"\n")]).unwrap_err();
+        assert!(err.contains("common") && err.contains("stream"), "{err}");
+        let unit = "unit = \"x\"\nstream = []\n";
+        let err = read(&[("common", "operator = \"o\"\nstream = []\n"), ("x", unit)]).unwrap_err();
+        assert!(err.contains("x:") && err.contains("no stream"), "{err}");
+    }
+
+    /// Only a stream that the hub does not have is absent; any other failure of the
+    /// lookup is the apply's.
+    #[test]
+    fn only_a_missing_stream_is_absent() {
+        use jetstream::context::GetStreamErrorKind as K;
+        let api = |code: u64| {
+            let e = serde_json::json!({ "code": 404, "err_code": code, "description": "x" });
+            K::JetStream(serde_json::from_value(e).unwrap())
+        };
+        assert_eq!(stream_absent("EVT", api(10059)), Ok(true));
+        assert!(stream_absent("EVT", api(10039)).is_err());
+        let err = stream_absent("EVT", K::Request).unwrap_err();
+        assert!(err.contains("looking up stream EVT"), "{err}");
     }
 }

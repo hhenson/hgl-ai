@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
+use hgl_ai_kit::hub::cred::Credential;
+use hgl_ai_kit::hub::nats::{MAX_MESSAGE_BYTES, NatsHub, reply_subject};
 use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::hub_suite::{self, Fixture};
@@ -164,6 +166,12 @@ async fn deliveries_and_replies_as_the_hub_in_memory_has_them() {
         elsewhere.env.reply = Some(reply.replace("_reply.answerer.", "_reply.late."));
         let body = json!({ "id": "r-1", "state": "done" });
         assert!(unit.answer(&elsewhere, body.clone()).await.is_err());
+        // Nor on the reply subject of another request to it (r18 P2-3).
+        let key = f.hub.credential("asker").public_key();
+        let mut swapped = m.clone();
+        swapped.env.reply = Some(reply_subject("answerer", &key, "req.answerer.add", "r-2"));
+        let refused = unit.answer(&swapped, body.clone()).await;
+        assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
         unit.answer(&m, body).await.unwrap();
         got.ack().await.unwrap();
     };
@@ -172,6 +180,10 @@ async fn deliveries_and_replies_as_the_hub_in_memory_has_them() {
     // Answered and taken: asked again under its id, the reply is there.
     let again = asker.request(ask(), until).await.unwrap();
     assert!(matches!(again, Answer::Reply(r) if r.body["state"] == "done"));
+    // Asked again under its id with another body, it is not that reply (r18 P1-2).
+    let changed = Draft::new("req.answerer.add", json!({ "a": 2 })).id("r-1");
+    let changed = asker.request(changed, until).await;
+    assert!(matches!(changed, Err(HubError::Invalid(_))), "{changed:?}");
 }
 
 /// The tree's own layout on a real server: each unit publishes and writes its own names,
@@ -342,6 +354,17 @@ async fn a_reader_whose_consumer_the_hub_dropped_reads_on() {
         got.ack().await.unwrap();
     }
     assert_eq!(places.last(), Some(&p2.unwrap().place));
+
+    // Dropped before its first pull, a watch still gives each revision written after it
+    // began (r18 P2-8).
+    let hub = f.connect("watch").await;
+    let name = "doc.watch.early";
+    let mut w = hub.doc_watch(name).await.unwrap();
+    drop_consumers("KV_doc_watch").await;
+    let r1 = hub.doc_create(name, json!(1)).await.unwrap();
+    let r2 = hub.doc_update(name, json!(2), r1).await.unwrap();
+    assert_eq!(w.next().await.unwrap().unwrap().revision, r1);
+    assert_eq!(w.next().await.unwrap().unwrap().revision, r2);
 }
 
 /// What the hub in memory refuses or keeps open, on NATS: no key is at revision 0, a
@@ -376,6 +399,18 @@ async fn the_hub_on_nats_refuses_and_keeps_what_the_hub_in_memory_does() {
     let other = hub.settled("late", "x", &Place::new("REQ", 1)).await;
     assert!(matches!(other, Err(HubError::Denied { .. })), "{other:?}");
 
+    // An envelope that envelope.v1 refuses is not sent (r18 P2-12).
+    let v0 = hub.publish(Draft::new("evt.docs.v0", json!({})).v(0)).await;
+    assert!(matches!(v0, Err(HubError::Invalid(_))), "{v0:?}");
+    // A document holds a whole message and what is kept beside it (r18 P2-11).
+    let held = json!({ "message": "x".repeat(MAX_MESSAGE_BYTES), "why": "stuck" });
+    hub.doc_create("doc.docs.held", held).await.unwrap();
+    // A durable has one delivery out at a time, so its ack floor confirms each (P2-17).
+    let _one = hub.consume("one", &["evt.docs.>".into()]).await.unwrap();
+    let evt = f.hub.admin().get_stream("EVT").await.unwrap();
+    let info = evt.consumer_info("docs~one").await.unwrap();
+    assert_eq!(info.config.max_ack_pending, 1);
+
     let req = f.hub.admin().get_stream("REQ").await.unwrap();
     let config = req.cached_info().config.clone();
     assert_eq!(config.max_age, std::time::Duration::ZERO);
@@ -383,4 +418,22 @@ async fn the_hub_on_nats_refuses_and_keeps_what_the_hub_in_memory_does() {
         config.retention,
         async_nats::jetstream::stream::RetentionPolicy::WorkQueue
     );
+}
+
+/// The sender is the identity that the hub knows the key as: a credential whose `user`
+/// names another identity is refused, and the one it names is the hub's (r18 P1-1).
+#[tokio::test]
+async fn a_credential_is_the_identity_the_hub_knows_its_key_as() {
+    let f = Nats::start().await;
+    let own = f.hub.credential("stamp").render();
+    let mislabeled = Credential::parse(&own.replace("user = \"stamp\"", "user = \"once\""));
+    let clock: Arc<dyn Clock> = Arc::new(f.clock.clone());
+    let refused = NatsHub::connect_with(f.hub.url(), &mislabeled.unwrap(), clock.clone()).await;
+    let err = refused.unwrap_err();
+    assert!(
+        matches!(&err, HubError::Invalid(why) if why.contains("knows this key as stamp")),
+        "{err:?}"
+    );
+    let hub = NatsHub::connect_with(f.hub.url(), f.hub.credential("stamp"), clock).await;
+    assert_eq!(hub.unwrap().identity(), "stamp");
 }

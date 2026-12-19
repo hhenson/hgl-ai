@@ -63,9 +63,22 @@ impl Credential {
         Self::new(identity, &seed)
     }
 
-    /// Read the credential file of one identity (`read_credential`). Never in the error:
-    /// the file's text.
-    pub fn load(path: &Path) -> Result<Self> {
+    /// Read the seed file of `identity` (#2383's form): its `user` line must name it.
+    pub fn load(identity: &str, seed_file: &Path) -> Result<Self> {
+        let cred = Self::read(seed_file)?;
+        match cred.identity == identity {
+            true => Ok(cred),
+            false => Err(HubError::Invalid(format!(
+                "{} is the credential of {}, not of {identity}",
+                seed_file.display(),
+                cred.identity
+            ))),
+        }
+    }
+
+    /// Read a credential file, of the identity that it names (`read_credential`). Never
+    /// in the error: the file's text.
+    pub fn read(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).map_err(|e| {
             HubError::Invalid(format!(
                 "reading the hub credential {}: {e}",
@@ -189,8 +202,12 @@ mod tests {
         let path = dir.join("hub.cred");
         let c = Credential::generate("lander").unwrap();
         std::fs::write(&path, c.render()).unwrap();
-        assert_eq!(Credential::load(&path).unwrap(), c);
-        let missing = Credential::load(&dir.join("none")).unwrap_err();
+        assert_eq!(Credential::read(&path).unwrap(), c);
+        assert_eq!(Credential::load("lander", &path).unwrap(), c);
+        // #2383's form names the identity: another's file is refused.
+        let other = Credential::load("rules", &path).unwrap_err();
+        assert!(other.to_string().contains("not of rules"), "{other}");
+        let missing = Credential::load("lander", &dir.join("none")).unwrap_err();
         assert!(missing.to_string().contains("none"));
         std::fs::remove_dir_all(dir).unwrap();
     }
