@@ -29,16 +29,13 @@
       }
     ],
     "errors_total": 0,
-    "warnings_total": 4,
-    "warnings": {
-      "unused_variables": 3,
-      "dead_code": 1
-    },
+    "warnings_total": 0,
+    "warnings": {},
     "log_dir": "",
     "started_at": "20261218T171500Z",
     "recipe_rev": 41,
     "arch": "x86_64",
-    "dirty": true,
+    "dirty": false,
     "purpose": "iterate",
     "unit": "builder",
     "notify": "seat-a",

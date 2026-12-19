@@ -39,7 +39,7 @@
     "started_at": "20261218T171000Z",
     "recipe_rev": 41,
     "arch": "x86_64",
-    "dirty": true,
+    "dirty": false,
     "purpose": "iterate",
     "unit": "builder",
     "notify": "seat-a",
