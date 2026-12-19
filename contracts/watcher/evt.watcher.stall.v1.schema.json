@@ -1573,7 +1573,17 @@
         },
         "platforms": {
           "type": "array",
-          "description": "The platforms of the attempt not run: doc.state.pr waits platforms, all of waits.main, the active attempt; doc.state.pr gate_held, work of another main, is never a source.",
+          "description": "The platforms of the attempt not run: doc.state.pr waits platforms, all of waits.main, the active attempt; doc.state.pr gate_held, work of another main, is never a source. Never empty (oneOf).",
+          "oneOf": [
+            {
+              "const": [],
+              "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf. A gate stall names at least one platform not run; one with none retries nothing."
+            },
+            {
+              "type": "array",
+              "description": "A list with at least one item."
+            }
+          ],
           "items": {
             "type": "string",
             "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
