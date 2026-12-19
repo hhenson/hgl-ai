@@ -66,17 +66,43 @@ where
     F: FnOnce(Arc<dyn Hub>) -> Fut,
     Fut: Future<Output = crate::hub::Result<Running>>,
 {
+    service_with(contracts, unit_toml, |_| {}, start).await
+}
+
+/// [`service`], with the player's hub first made ready by `prepare`: a test of the
+/// harness cuts what the player answers there.
+pub async fn service_with<F, Fut>(
+    contracts: &[PathBuf],
+    unit_toml: &Path,
+    prepare: impl FnOnce(&Player),
+    start: F,
+) -> Report
+where
+    F: FnOnce(Arc<dyn Hub>) -> Fut,
+    Fut: Future<Output = crate::hub::Result<Running>>,
+{
     let mut r = Report::default();
     let Some((unit, mut player)) = open(contracts, unit_toml, &mut r) else {
         return r;
     };
+    prepare(&player);
     // What it depends on: the documents it reads, and an answer to what it asks.
     r.findings.extend(player.supply_docs(&unit).await);
     let answering = player.answer_requests(&unit).await;
-    let mut running = match start(player.connect(&player.identity(&unit.name))).await {
-        Ok(running) => running,
-        Err(e) => {
+    let started = tokio::select! {
+        started = start(player.connect(&player.identity(&unit.name))) => Some(started),
+        // It waits on an answer that the player could not give: it never starts.
+        () = answering.failed() => None,
+    };
+    let mut running = match started {
+        Some(Ok(running)) => running,
+        Some(Err(e)) => {
             r.findings.push(format!("{} did not start: {e}", unit.name));
+            return r;
+        }
+        None => {
+            r.findings.push(format!("{} did not start", unit.name));
+            r.findings.extend(answering.findings());
             return r;
         }
     };
@@ -159,8 +185,11 @@ where
         }
         ask_examples(&mut player, &mut running, &answering, id, &mut r).await;
     }
-    // Stopped first, so that all it does is in what is checked.
-    if let Err(e) = running.stop().await {
+    // Stopped first, so that all it does is in what is checked; ended, where it may
+    // wait on an answer that the player could not give.
+    if !answering.findings().is_empty() {
+        running.abort().await;
+    } else if let Err(e) = running.stop().await {
         r.findings.push(format!("{name} stopped with {e}"));
     }
     r.findings.extend(answering.findings());

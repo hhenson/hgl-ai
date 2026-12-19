@@ -347,6 +347,12 @@ impl Running {
         self.join().await
     }
 
+    /// End the service now, its running unit of work too: where that work cannot finish.
+    pub async fn abort(self) {
+        self.task.abort();
+        drop(self.task.await);
+    }
+
     /// Run until the service ends: a hub error, a stop, or the hub's streams closing.
     pub async fn join(self) -> Result<()> {
         self.task
@@ -375,14 +381,14 @@ enum Hold {
     Past,
     /// A `skip` set it aside: the instance that has the delivery settles it.
     Aside,
-    /// Set aside and settled: terminated, or terminated where it comes again.
+    /// Set aside and terminated: where it comes again, terminated again.
     Termed,
 }
 
 /// `doc.<unit>.stuck.<id>`: a message that the unit could not get past, whole at its
 /// place, and where its delivery stands. Each step is put-if-revision, so a try of the
-/// message and a `skip` never both take it, and each is written before the delivery is
-/// acknowledged or terminated. The kit's own document.
+/// message and a `skip` never both take it: past is written before the delivery is
+/// acknowledged, and termed after it is terminated. The kit's own document.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Held {
     message: Value,
@@ -399,7 +405,8 @@ enum Begin {
     /// The unit has it; at the revision of its stuck document where it has one.
     Hand(Option<Revision>),
     Ack,
-    Term,
+    /// Terminated; then, at the revision where it is still aside, termed.
+    Term(Option<(Revision, Held)>),
 }
 
 struct Runner<U> {
@@ -487,8 +494,16 @@ impl<U: Unit> Runner<U> {
             Begin::Hand(at) => at,
             settled => {
                 let handled = match settled {
-                    Begin::Term => {
+                    Begin::Term(aside) => {
                         d.term().await?;
+                        // Termed once terminated, so a skip is done only once it is.
+                        if let Some((r, held)) = aside {
+                            let held = Held {
+                                hold: Hold::Termed,
+                                ..held
+                            };
+                            self.put_at(&self.held_name(&m.env.id), &held, r).await?;
+                        }
                         Handled::Refused("set aside".into())
                     }
                     _ => {
@@ -507,7 +522,10 @@ impl<U: Unit> Runner<U> {
         if let Handled::Stuck(why) = &handled {
             tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "cannot get past a message");
             d.in_progress().await?;
-            self.mark(&m, at, Hold::Stuck, why).await?;
+            if !self.mark(&m, at, Hold::Stuck, why).await? {
+                // Another instance took it, given again: it comes again, and is not held.
+                return self.lost(d).await;
+            }
             let stuck = (m.env.id.clone(), why.clone());
             self.note(|s| s.stuck = Some(stuck));
             self.stuck = Some(Stuck {
@@ -522,8 +540,12 @@ impl<U: Unit> Runner<U> {
             tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, %why, "refused");
         }
         // Past before it is acknowledged: given again, it is acknowledged, not handed again.
-        if at.is_some() {
-            self.mark(&m, at, Hold::Past, "got past it").await?;
+        if at.is_some() && !self.mark(&m, at, Hold::Past, "got past it").await? {
+            // Another instance took it: acknowledged only where it is past.
+            let held = self.read::<Held>(&self.held_name(&m.env.id)).await?;
+            if !held.is_some_and(|h| h.place == m.place && h.hold == Hold::Past) {
+                return self.lost(d).await;
+            }
         }
         d.ack().await?;
         self.note(|s| {
@@ -533,12 +555,18 @@ impl<U: Unit> Runner<U> {
         Ok(())
     }
 
+    /// A delivery whose stuck document another instance moved on: left to come again.
+    async fn lost(&self, d: Delivery) -> Result<()> {
+        self.note(|s| s.stuck = None);
+        d.nak(self.retry.to_std().unwrap_or_default()).await
+    }
+
     fn held_name(&self, id: &str) -> String {
         format!("doc.{}.stuck.{id}", self.ctx.unit)
     }
 
     /// Where this delivery stands, by the stuck document at its place; one stuck is
-    /// taken to try, and one set aside is settled, termed before it is terminated.
+    /// taken to try, and one set aside is terminated, then termed.
     async fn begin(&self, m: &Message) -> Result<Begin> {
         let (name, hub) = (self.held_name(&m.env.id), &self.ctx.hub);
         loop {
@@ -549,16 +577,18 @@ impl<U: Unit> Runner<U> {
                 Ok(held) if held.place == m.place => held,
                 _ => return Ok(Begin::Hand(None)),
             };
-            let hold = match held.hold {
+            match held.hold {
                 Hold::Past => return Ok(Begin::Ack),
-                Hold::Termed => return Ok(Begin::Term),
-                Hold::Aside => Hold::Termed,
-                Hold::Stuck | Hold::Trying => Hold::Trying,
-            };
-            let value = to_value(&Held { hold, ..held });
+                Hold::Termed => return Ok(Begin::Term(None)),
+                Hold::Aside => return Ok(Begin::Term(Some((doc.revision, held)))),
+                Hold::Stuck | Hold::Trying => {}
+            }
+            let value = to_value(&Held {
+                hold: Hold::Trying,
+                ..held
+            });
             match hub.doc_update(&name, value, doc.revision).await {
-                Ok(r) if hold == Hold::Trying => return Ok(Begin::Hand(Some(r))),
-                Ok(_) => return Ok(Begin::Term),
+                Ok(r) => return Ok(Begin::Hand(Some(r))),
                 Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e),
             }
@@ -567,8 +597,9 @@ impl<U: Unit> Runner<U> {
 
     /// Write where the message stands: at the revision that this instance took it at,
     /// or, first stuck, over any document of another place. A revision that moved on is
-    /// another instance's, which took the message given again: this one leaves it.
-    async fn mark(&self, m: &Message, at: Option<Revision>, hold: Hold, why: &str) -> Result<()> {
+    /// another instance's, which took the message given again: `false`, this one leaves
+    /// its delivery unsettled.
+    async fn mark(&self, m: &Message, at: Option<Revision>, hold: Hold, why: &str) -> Result<bool> {
         let held = to_value(&Held {
             message: m.to_json(),
             place: m.place.clone(),
@@ -583,7 +614,8 @@ impl<U: Unit> Runner<U> {
             (None, None) => hub.doc_create(&name, held).await,
         };
         match written {
-            Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+            Ok(_) => Ok(true),
+            Err(HubError::Conflict { .. }) => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -909,8 +941,9 @@ impl<U: Unit> Runner<U> {
     /// `skip`: set aside a message that the unit cannot get past. Its first write moves
     /// the stuck document from stuck to aside, by its revision, so that no try of the
     /// message runs meanwhile; then the aside document. The instance that has the
-    /// delivery settles it, termed before it is terminated; the skip is done once it is
-    /// termed, and until then asked again. Run again for one request, it finds its own
+    /// delivery terminates it, then terms it; the skip is done once it is termed, or once
+    /// the hub says the delivery is settled, where its settler stopped before it termed
+    /// it, and until then asked again. Run again for one request, it finds its own
     /// writes and goes on from them.
     async fn skip(&mut self, ov: &Override, request: &str) -> Result<Option<WayOutcome>> {
         let refused = |why: String| Ok(Some(WayOutcome::Refused(why)));
@@ -977,29 +1010,61 @@ impl<U: Unit> Runner<U> {
         {
             self.handle(stuck.delivery, stuck.message).await?;
         }
-        let settled = self.read::<Held>(&name).await.ok().flatten();
-        let termed = settled.is_some_and(|h| h.hold == Hold::Termed && h.place == held.place);
-        Ok(termed.then(|| {
-            WayOutcome::Done(Changed {
-                aside: Some(id),
-                ..Changed::default()
-            })
-        }))
+        let done = Some(WayOutcome::Done(Changed {
+            aside: Some(id),
+            ..Changed::default()
+        }));
+        let Some(doc) = hub.doc_get(&name).await? else {
+            return Ok(None);
+        };
+        let now = serde_json::from_value::<Held>(doc.value)
+            .map_err(|e| HubError::Invalid(format!("{name}: {e}")))?;
+        if now.place != held.place || now.skip != held.skip {
+            return Ok(None);
+        }
+        match now.hold {
+            Hold::Termed => Ok(done),
+            // Terminated, and its settler stopped before it termed it.
+            Hold::Aside if hub.settled(&self.ctx.unit, &now.place).await? => {
+                let termed = Held {
+                    hold: Hold::Termed,
+                    ..now
+                };
+                let written = self.put_at(&name, &termed, doc.revision).await?;
+                Ok(written.and(done))
+            }
+            _ => Ok(None),
+        }
     }
 
-    /// The `skip` that set a message aside is committed: its record is published, or no
-    /// claim of the kit's names it.
-    async fn committed(&self, skip: &str) -> Result<bool> {
-        let claim = self.read::<Claim>(&self.claim_name(skip)).await;
-        Ok(claim.ok().flatten().is_none_or(|c| c.published))
+    /// The `skip` that set a message aside is committed: its claim says its record is
+    /// published. `Err` of a reason: an aside that is not the kit's, or that it cannot read.
+    async fn committed(
+        &self,
+        id: &str,
+        aside: &Aside,
+    ) -> Result<std::result::Result<bool, String>> {
+        let not_kit = || format!("{id} was not set aside by a skip that the kit recorded");
+        let Some(skip) = aside.skip.as_deref().filter(|s| is_id(s)) else {
+            return Ok(Err(not_kit()));
+        };
+        match self.read::<Claim>(&self.claim_name(skip)).await {
+            Ok(Some(claim)) if claim.way.as_deref() == Some(SKIP) => Ok(Ok(claim.published)),
+            Ok(_) => Ok(Err(not_kit())),
+            Err(HubError::Invalid(why)) => Ok(Err(format!("cannot read {why}"))),
+            Err(e) => Err(e),
+        }
     }
 
     /// `unskip`: give the unit a message set aside, once its `skip` is committed. The
     /// request takes the aside by revision before the unit has it, under a lease of the
-    /// hub's clock for this attempt: another attempt of it waits out the lease and then
-    /// takes it over, and the one whose lease was taken over writes nothing more. How it
-    /// ended is written to the aside before its record: given; or refused, which the
-    /// record lets go. Asked again, it answers by what the aside says of it.
+    /// hub's clock that the attempt renews while the unit has the message: another
+    /// attempt of it waits out the lease and then takes it over, and the one whose lease
+    /// was taken over, or that cannot renew it, stops the unit's work and writes nothing
+    /// more. A unit stopped mid-work is given it again by the attempt that takes over: it
+    /// keeps a message idempotent by its id. How it ended is written to the aside before
+    /// its record: given; or refused, which the record lets go. Asked again, it answers by
+    /// what the aside says of it; one whose record is written answers that.
     async fn unskip(&mut self, ov: &Override, request: &str) -> Result<Option<WayOutcome>> {
         let refused = |why: String| Ok(Some(WayOutcome::Refused(why)));
         let Some(id) = ov.item.id.clone().filter(|id| is_id(id)) else {
@@ -1016,10 +1081,10 @@ impl<U: Unit> Runner<U> {
             Ok(both) => both,
             Err(e) => return refused(format!("{name}: {e}")),
         };
-        if let Some(skip) = &aside.skip
-            && !self.committed(skip).await?
-        {
-            return Ok(None);
+        match self.committed(&id, &aside).await? {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(why) => return refused(why),
         }
         let done = WayOutcome::Done(Changed {
             aside: Some(id.clone()),
@@ -1037,21 +1102,60 @@ impl<U: Unit> Runner<U> {
             Some(t) if t.given => return refused(format!("{id} is not set aside")),
             // Another request has it, until it is given or let go.
             Some(_) => return Ok(None),
-            None => Taken {
-                request: request.to_owned(),
-                attempt: String::new(),
-                until: now,
-                given: false,
-                refused: None,
-            },
+            None => {
+                // Let go by this request's refusal, whose record is written first: asked
+                // again, it answers that record.
+                if self
+                    .ctx
+                    .hub
+                    .doc_get(&self.record_name(request))
+                    .await?
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+                Taken {
+                    request: request.to_owned(),
+                    attempt: String::new(),
+                    until: now,
+                    given: false,
+                    refused: None,
+                }
+            }
         };
         taken.attempt = new_id();
-        taken.until = now + self.retry;
+        let lease = self.retry * 2;
+        taken.until = now + lease;
         aside.unskip = Some(taken.clone());
         let Some(revision) = self.put_at(&name, &aside, doc.revision).await? else {
             return Ok(None);
         };
-        let handled = self.unit.handle(&self.ctx, &message).await;
+        let this = &*self;
+        let keep = async {
+            let (clock, mut at, mut kept) = (this.ctx.hub.clock(), revision, aside.clone());
+            loop {
+                clock
+                    .until(kept.unskip.as_ref().expect("taken").until - this.retry)
+                    .await;
+                let until = clock.now() + lease;
+                if let Some(t) = kept.unskip.as_mut() {
+                    t.until = until;
+                }
+                match this.put_at(&name, &kept, at).await {
+                    Ok(Some(r)) => at = r,
+                    // Taken over: the unit's work stops here.
+                    Ok(None) => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        let handled = tokio::select! {
+            handled = this.unit.handle(&this.ctx, &message) => handled,
+            kept = keep => {
+                tracing::warn!(unit = %this.ctx.unit, %id, "unskip: its lease is taken over");
+                return kept.map(|()| None);
+            }
+        };
         let unit = &self.ctx.unit;
         match &handled {
             Handled::Done => taken.given = true,
@@ -1062,10 +1166,26 @@ impl<U: Unit> Runner<U> {
                 taken.refused = Some(format!("{unit} refuses it, so it stays aside: {why}"));
             }
         }
-        aside.unskip = Some(taken.clone());
-        // Taken over by a later attempt: its outcome is the one recorded.
-        if self.put_at(&name, &aside, revision).await?.is_none() {
-            return Ok(None);
+        // At the revision of this attempt's last renewal; one that another attempt took
+        // over has its outcome recorded instead.
+        loop {
+            let Some(doc) = self.ctx.hub.doc_get(&name).await? else {
+                return Ok(None);
+            };
+            let Ok(mut now) = serde_json::from_value::<Aside>(doc.value) else {
+                return Ok(None);
+            };
+            if now
+                .unskip
+                .as_ref()
+                .is_none_or(|t| t.attempt != taken.attempt)
+            {
+                return Ok(None);
+            }
+            now.unskip = Some(taken.clone());
+            if self.put_at(&name, &now, doc.revision).await?.is_some() {
+                break;
+            }
         }
         if let Some(why) = taken.refused {
             return refused(why);

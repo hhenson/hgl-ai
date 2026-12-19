@@ -455,6 +455,28 @@ impl Unit for Asker {
 
 const ASKER: &str = "name = \"asker\"\nconsumes = [\"evt.feed.say.v1\", \"doc.keeper.shelf.v1\", \"req.keeper.count.v1\"]\nprovides = [\"req.asker.ping.v1\"]\n";
 
+/// An answer that the player cannot give ends the run of a unit whose handler waits on
+/// it: a finding, not a wait without end.
+#[tokio::test]
+async fn a_dependency_that_cannot_be_answered_is_a_finding() {
+    let toml = unit_toml(ASKER);
+    let report = contract::service_with(
+        &contracts(),
+        &toml,
+        |player| player.hub.cut("reply.keeper.count", 0),
+        |hub| {
+            Service::new("asker", "v1", hub)
+                .boot(chrono::DateTime::UNIX_EPOCH, None)
+                .started(chrono::DateTime::UNIX_EPOCH)
+                .consume(&["evt.feed.>"])
+                .start(Asker { refuses: false })
+        },
+    )
+    .await;
+    let all = report.findings.join("\n");
+    assert!(all.contains("req.keeper.count"), "{all}");
+}
+
 /// What the unit reads and asks of others is supplied and answered, and its own
 /// requests are asked: each `ok` one answered, each `bad` one refused or unread.
 #[tokio::test]

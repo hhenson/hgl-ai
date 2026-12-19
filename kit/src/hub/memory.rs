@@ -120,6 +120,25 @@ struct State {
     units: Vec<(String, String, bool)>,
     /// The names whose write fails, after how many more of them: as where a reader stops.
     cuts: Vec<(String, usize)>,
+    gates: Vec<(String, Gate)>,
+}
+
+/// A point where the hub holds one call until a test opens it: `get:<doc>`, after the
+/// read and before it returns; `term:<stream>/<seq>`, before the delivery is settled.
+#[derive(Clone, Default)]
+pub struct Gate(Arc<(watch::Sender<bool>, tokio::sync::Notify)>);
+
+impl Gate {
+    /// Once a call is held at it.
+    pub async fn reached(&self) {
+        let mut rx = self.0.0.subscribe();
+        drop(rx.wait_for(|held| *held).await);
+    }
+
+    /// Let the call that it holds go on.
+    pub fn open(&self) {
+        self.0.1.notify_one();
+    }
 }
 
 impl State {
@@ -262,6 +281,25 @@ impl MemoryHub {
     /// the hub's going away would: where a test stops a unit between two of its writes.
     pub fn cut(&self, name: &str, after: usize) {
         self.lock().cuts.push((name.to_owned(), after));
+    }
+
+    /// Hold the next call at `point` (see [`Gate`]) until the gate is opened.
+    pub fn gate(&self, point: &str) -> Gate {
+        let gate = Gate::default();
+        self.lock().gates.push((point.to_owned(), gate.clone()));
+        gate
+    }
+
+    async fn pass(&self, point: &str) {
+        let gate = {
+            let mut state = self.lock();
+            let at = state.gates.iter().position(|(p, _)| p == point);
+            at.map(|i| state.gates.remove(i).1)
+        };
+        if let Some(gate) = gate {
+            gate.0.0.send_replace(true);
+            gate.0.1.notified().await;
+        }
     }
 
     fn take_cut(&self, name: &str) -> Result<()> {
@@ -520,6 +558,8 @@ impl Acker for MemoryAck {
     }
 
     async fn term(&self) -> Result<()> {
+        let point = format!("term:{}/{}", self.place.stream, self.place.seq);
+        self.hub.pass(&point).await;
         self.hub.record(&self.place, Ev::Term);
         if self.first() {
             self.hub.settle(&self.consumer, self.order, true);
@@ -853,6 +893,19 @@ impl Hub for MemoryClient {
         ))
     }
 
+    async fn settled(&self, durable: &str, place: &Place) -> Result<bool> {
+        let state = self.hub.lock();
+        let consumer = state
+            .consumers
+            .get(&format!("{}\0{durable}", self.identity));
+        let order = state
+            .messages
+            .iter()
+            .find(|m| m.place == *place)
+            .map(|m| m.order);
+        Ok(order.is_some_and(|o| consumer.is_some_and(|c| c.acked.contains(&o))))
+    }
+
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         let state = self.hub.lock();
         let found = [EVENTS, NOTES]
@@ -864,13 +917,19 @@ impl Hub for MemoryClient {
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
         check_doc(name)?;
-        let state = self.hub.lock();
-        Ok(state.docs.get(name).map(|(value, revision, created)| Doc {
-            name: name.to_owned(),
-            value: value.clone(),
-            revision: *revision,
-            created: *created,
-        }))
+        let doc = self
+            .hub
+            .lock()
+            .docs
+            .get(name)
+            .map(|(value, revision, created)| Doc {
+                name: name.to_owned(),
+                value: value.clone(),
+                revision: *revision,
+                created: *created,
+            });
+        self.hub.pass(&format!("get:{name}")).await;
+        Ok(doc)
     }
 
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
