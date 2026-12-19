@@ -7,12 +7,12 @@
 //! `check_head` and `parse_duration` are copied here (this unit links no crate of v2);
 //! the fields that `contracts/builder/file.builder.recipe.v1` and `step.v1` add are
 //! `unit`, `left_out`, and a step's `arch`, `target` and `package`; `release` (hgl-ai#2441)
-//! is v2's, with its checks; `tests.toml` is read
-//! as `file.tester.tests.v1`: the same, with `unit` and none of `inert`, `source`, `git`,
-//! `generated` and `left_out`. Not carried: what plans or runs a build (`plan`,
-//! `applies`, `run_for`, `time_limit`, `budget`, `memcap_bytes`, `job_bytes`,
-//! `named_patterns`, `unnamed_files_args`, `hgraph_repo`'s use by the builder): checks
-//! never builds a unit.
+//! is v2's, with its checks, and `Step::applies` is carried (private) for them;
+//! `tests.toml` is read as `file.tester.tests.v1`: the same, with `unit` and none of
+//! `inert`, `source`, `git`, `generated`, `release` and `left_out`. Not carried: what
+//! plans or runs a build (`plan`, `run_for`, `time_limit`, `budget`, `memcap_bytes`,
+//! `job_bytes`, `named_patterns`, `unnamed_files_args`, `hgraph_repo`'s use by the
+//! builder): checks never builds a unit.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -595,7 +595,8 @@ impl Recipe {
 
     /// A `tests.toml`, read as `file.tester.tests.v1`: a recipe with a `unit`, and none of
     /// the fields that name what a checkout and a build read (`inert`, `source`, `git`,
-    /// `generated`) or `left_out`: the tester compiles nothing.
+    /// `generated`), what gates a release (`release`) or `left_out`: the tester compiles
+    /// nothing and cuts no release.
     pub fn parse_tests(text: &str) -> Result<Recipe, RecipeError> {
         let r = Self::parse(text)?;
         let refused = [
@@ -953,16 +954,16 @@ time = "40m"
             (base.replace("[release]", "[nonsense]"), "unknown field"),
         ];
         for (text, why) in bad {
-            let msg = match Recipe::parse(&text) {
-                Err(e) => e.to_string(),
-                Ok(r) => r
-                    .validate()
-                    .err()
-                    .map(|e| e.to_string())
-                    .unwrap_or_default(),
-            };
-            assert!(msg.contains(why), "{why}: {msg}");
+            // `parse` itself refuses each: it reads, then validates.
+            let err = Recipe::parse(&text).unwrap_err().to_string();
+            assert!(err.contains(why), "{why}: {err}");
         }
+        // A tests recipe is no release cut, whatever else it says.
+        let err = Recipe::parse_tests(base).unwrap_err().to_string();
+        assert!(
+            err.contains("release is not a field of a tests recipe"),
+            "{err}"
+        );
     }
 
     #[test]
