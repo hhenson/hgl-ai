@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000025",
+    "kind": "req.builder.again",
+    "v": 2,
+    "time": "20261218T164107Z",
+    "sender": "deploy",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.deploy.25"
+  },
+  "body": {"id": "20261126-101500-6c3d1e"}
+}
