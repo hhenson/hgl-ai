@@ -23,7 +23,9 @@ fn a_missing_contract_tree_fails_the_gate() {
     assert!(caught.is_err());
     let empty = std::env::temp_dir().join(format!("kit-empty-{}", hgl_ai_kit::hub::new_id()));
     std::fs::create_dir_all(&empty).unwrap();
-    let caught = std::panic::catch_unwind(|| contract::examples(&[empty.clone()]).assert_clean());
+    let caught = std::panic::catch_unwind(|| {
+        contract::examples(std::slice::from_ref(&empty)).assert_clean()
+    });
     std::fs::remove_dir_all(&empty).unwrap();
     assert!(caught.is_err());
 }

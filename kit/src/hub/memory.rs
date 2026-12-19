@@ -1212,6 +1212,119 @@ mod tests {
         assert!(matches!(v2, Err(HubError::Invalid(_))));
     }
 
+    fn denied<T>(r: &Result<T>) -> bool {
+        matches!(r, Err(HubError::Denied { .. }))
+    }
+
+    /// A read limit lets an identity read what its filters cover and its own unit's
+    /// names, in every way that the hub reads; it keeps each read it refused, once.
+    #[tokio::test]
+    async fn a_read_limit_holds_every_way_of_reading() {
+        let (hub, _clock) = MemoryHub::scripted();
+        let keeper = hub.connect("keeper");
+        for said in ["x", "y"] {
+            let draft = Draft::new(format!("evt.keeper.{said}"), json!({})).id(said);
+            keeper.publish(draft).await.unwrap();
+        }
+        let shelf = keeper
+            .doc_create("doc.keeper.shelf.a", json!(1))
+            .await
+            .unwrap();
+        keeper
+            .doc_create("doc.keeper.mine.b", json!(2))
+            .await
+            .unwrap();
+        hub.reads(
+            "reader",
+            &["doc.keeper.shelf.>".into(), "evt.keeper.x".into()],
+        );
+        let reader = hub.connect("reader");
+        // Documents: by name, at a revision, watched and by prefix.
+        assert!(
+            reader
+                .doc_get("doc.keeper.shelf.a")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(reader.doc_get_at("doc.keeper.shelf.a", shelf).await.is_ok());
+        assert!(reader.doc_watch("doc.keeper.shelf.a").await.is_ok());
+        assert_eq!(
+            reader.doc_keys("doc.keeper.shelf.").await.unwrap(),
+            ["doc.keeper.shelf.a"]
+        );
+        assert!(denied(&reader.doc_get("doc.keeper.mine.b").await));
+        assert!(denied(&reader.doc_get_at("doc.keeper.mine.b", shelf).await));
+        assert!(denied(
+            &reader.doc_watch("doc.keeper.mine.b").await.map(drop)
+        ));
+        assert!(denied(&reader.doc_get("doc.keeper.shelfy.a").await));
+        assert!(denied(&reader.doc_keys("doc.keeper.").await));
+        assert!(denied(&reader.doc_keys("doc.keeper.sh").await));
+        // Events: by a filter that the limit covers, and by id.
+        assert!(reader.consume("d", &["evt.keeper.x".into()]).await.is_ok());
+        assert!(denied(
+            &reader
+                .consume("d", &["evt.keeper.>".into()])
+                .await
+                .map(drop)
+        ));
+        assert!(denied(
+            &reader.consume("d", &["evt.>".into()]).await.map(drop)
+        ));
+        assert!(reader.fetch("x").await.unwrap().is_some());
+        assert!(denied(&reader.fetch("y").await));
+        assert_eq!(reader.fetch("none").await.unwrap(), None);
+        // Its own unit's names are its own; the limit is of the one it names.
+        reader.doc_create("doc.reader.k", json!(3)).await.unwrap();
+        assert!(reader.doc_get("doc.reader.k").await.unwrap().is_some());
+        assert!(
+            reader
+                .consume("own", &["evt.reader.>".into()])
+                .await
+                .is_ok()
+        );
+        assert!(
+            hub.connect("other")
+                .doc_get("doc.keeper.mine.b")
+                .await
+                .is_ok()
+        );
+        let refused = hub.refused_reads();
+        assert!(
+            refused.iter().all(|(who, _)| who == "reader"),
+            "{refused:?}"
+        );
+        let names: Vec<&str> = refused.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "doc.keeper.mine.b",
+                "doc.keeper.shelfy.a",
+                "doc.keeper.>",
+                "doc.keeper.sh",
+                "evt.keeper.>",
+                "evt.>",
+                "evt.keeper.y"
+            ]
+        );
+    }
+
+    /// A limit that names a unit holds each identity of it, on each host.
+    #[tokio::test]
+    async fn a_read_limit_of_a_unit_holds_its_identities() {
+        let (hub, _clock) = MemoryHub::scripted();
+        hub.unit("keeper", "keeper-svc", true);
+        hub.reads("keeper", &[]);
+        let keeper = hub.connect("keeper-svc.host-a");
+        assert!(matches!(
+            keeper.doc_get("doc.other.k").await,
+            Err(HubError::Denied { .. })
+        ));
+        assert!(keeper.doc_get("doc.keeper.k").await.is_ok());
+        assert!(hub.connect("other").doc_get("doc.other.k").await.is_ok());
+    }
+
     #[tokio::test]
     async fn the_rights_of_a_hub_toml() {
         let (hub, clock) = MemoryHub::scripted();

@@ -1,7 +1,9 @@
 //! One call that makes the contract tests of page 5 (design/v3/5-build-and-change.md)
 //! from a `unit.toml`: for each contract the unit provides, all it publishes is checked
 //! against the schema; for each it consumes, it accepts every `ok` example, with fields
-//! it does not know, and refuses every `bad` one without failing.
+//! it does not know, and refuses every `bad` one without failing. The unit reads only what
+//! it consumes. [`documents`] and [`files`] give the documents and files it consumes to the
+//! unit's reader.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};

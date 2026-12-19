@@ -31,15 +31,27 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 | `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`). An `unskip` takes it by revision once the `skip` that set it down has a published `done` record of it, under an attempt and a lease that it renews while the unit has the message. An attempt whose lease is taken over or ends unrenewed stops the unit's work, whose hub refuses the effects that start from then on; another takes over a retry after the lease ends. An effect started in the lease that the hub applies more than a retry later may land after the takeover: a unit keys a message's work by its id. The aside must hold the message that its key names. It writes `given` or `refused` before its record. |
 | `doc.<unit>.stuck.<id>` | A message that the unit could not get past, whole at its place, and its delivery's state: `stuck`, `trying`, `past`, `aside`, `termed`. It names the consumer whose delivery it is; only that consumer's settlement moves it on. Each step is put-if-revision; `past` is written before the delivery is acknowledged, and `termed` after it is terminated. A `skip` is done once it is `termed`, or the hub says the delivery is settled. |
 
-The one-call harness writes the `ok` examples of each document that a unit reads, and
-answers each request that it sends to another unit `accepted`. A file that a unit
-reads is given by its own start, which knows its path and form.
+The one-call harness holds the unit to what its `unit.toml` consumes: it reads the events
+and documents named there, a note, and its own unit's names, and a read beyond that is
+refused and found, whatever the unit does with the refusal. It writes the `ok` examples
+of each document that a unit reads, under their file names, and answers each request that
+it sends to another unit `accepted`. `Fixtures` (`testing::player`), set in the `prepare`
+of `service_with`, give the documents under the keys that the unit reads and the replies,
+such as a `done` with its value, that a caller needs; each is checked against its contract.
+
+A file that a unit reads is given by its own start, which knows its path and form:
+`contract::files` gives each consumed `file.` example to the unit's reader, as the value
+it reads as, and expects it to accept each `ok` one and refuse each `bad` one.
+`contract::documents` does the same with each consumed document, good and bad, through
+the unit's reader on the hub as the unit connects. Live JetStream permissions are
+hgl-ai#2384's.
 
 A unit's contract tests are one call: `testing::contract::service` or
 `testing::contract::command`, from its `unit.toml`. `tests/sample_unit` shows both
-tiers. The test target `contracts` checks every example under `contracts/`.
+tiers. The test target `contracts` checks every example under `contracts/`, and fails
+where that tree is absent. A test lists `contract::common()`, the common contracts of
+the checkout, with its own.
 
 Copied, not linked, from v2 at `478ce0807`, as the "Source in v2" table of hgl-ai#2383
 gives it; each module's doc names its source. The shapes of `way` follow
-`contracts/common/` (hgl-ai#2382); `tests/fixtures/contracts/common` is a copy of it
-until that lands.
+`contracts/common/` (hgl-ai#2382).

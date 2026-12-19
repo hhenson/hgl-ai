@@ -952,3 +952,44 @@ impl Player {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a `unit.toml` consumes is what its unit may read: events by subject, documents
+    /// by their contract's names, notes of any seat; what it asks, or reads as a file, is
+    /// not a read of the hub.
+    #[test]
+    fn what_a_unit_consumes_is_what_it_reads() {
+        let unit = UnitToml {
+            name: "u".into(),
+            consumes: [
+                "evt.feed.say.v1",
+                "doc.rules.v1",
+                "doc.tester.run.v1",
+                "note.assign.v1",
+                "note.review.v1",
+                "up.v1",
+                "override-record.v1",
+                "req.keeper.count.v1",
+                "file.u.limits.v1",
+                "reply.v1",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..UnitToml::default()
+        };
+        assert_eq!(
+            reads_of(&unit),
+            [
+                "doc.rules.>",
+                "doc.tester.run.>",
+                "evt.*.override",
+                "evt.*.up",
+                "evt.feed.say",
+                "note.>",
+            ]
+        );
+    }
+}
