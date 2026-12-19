@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.watcher.stall: one thing past its limit. v2 has no such message (kind stall has no publisher); each watcher reports by note. The kinds are v2's fleet-health Finding (crates/build-client/src/fleet_health.rs, tag kind, snake_case; an absent Option is null), the disk watcher's level (crates/watchers/src/host_disk.rs), the Ready watchdog (crates/gh/src/routing/watchdog.rs), and the card's cases that v2 lacks, marked added. `limit` is added to each, and `since` to each but stuck_bridge and dispatch_idle, whose `since` is v2's. Timed kinds, each a wait past a limit, require `since` and `limit`: nightly, stale_bridge, stuck_bridge, queued_build, idle_priority_seat, priority_activity_unknown, dispatch_idle, ready_stalled, unread_inbox, schedule_missed, scheduler_stale, restart_hold, reboot_pending, not_run_wait, forge_aside; overdue_build requires `since`, its limit being the recipe's run time-out in timeout_secs. Kinds with no time keep both optional: missing_bridge, unreachable_builder, non_active_builder, builder_restarts, shutdown_requeues (a count in REQUEUE_WINDOW), priority_evidence_unavailable, disk (a level under min_free_gb). not_run_wait names the work to try again by `target` (added): a build (build_id), a test run (run_id) or a gate (repo, pr and head, with the attempt's main, platforms and the ids of the work not run), and carries no other target's fields; a build's or run's source is the seat's not-run wait in doc.state.seat, a gate's the pull request's in doc.state.pr.",
+  "description": "evt.watcher.stall: one thing past its limit. v2 has no such message (kind stall has no publisher); each watcher reports by note. The kinds are v2's fleet-health Finding (crates/build-client/src/fleet_health.rs, tag kind, snake_case; an absent Option is null), the disk watcher's level (crates/watchers/src/host_disk.rs), the Ready watchdog (crates/gh/src/routing/watchdog.rs), and the card's cases that v2 lacks, marked added. `limit` is added to each, and `since` to each but stuck_bridge and dispatch_idle, whose `since` is v2's. Timed kinds, each a wait past a limit, require `since` and `limit`: nightly, stale_bridge, stuck_bridge, queued_build, idle_priority_seat, priority_activity_unknown, dispatch_idle, ready_stalled, unread_inbox, schedule_missed, scheduler_stale, restart_hold, reboot_pending, not_run_wait, forge_aside; overdue_build requires `since`, its limit being the recipe's run time-out in timeout_secs. Kinds with no time keep both optional: missing_bridge, unreachable_builder, non_active_builder, builder_restarts, shutdown_requeues (a count in REQUEUE_WINDOW), priority_evidence_unavailable, disk (a level under min_free_gb). not_run_wait names the work to try again by `target` (added): a build (build_id), a test run (run_id) or a gate (repo, pr and head, with the attempt's main, platforms and the ids of the work not run), and carries no other target's fields; a build's or run's source is the seat's not-run wait in doc.state.seat, a gate's the pull request's in doc.state.pr. Added (#2445, hgl-ai#2448): unbound_work, bound_after_task, handover_open and round_end_owed, each timed (`since` and `limit`), each limit a row of doc.rules stall_limits (handover_open's is `handover`); a worker in each is its parts (seat-parts.v1).",
   "oneOf": [
     {
       "type": "object",
@@ -1667,6 +1667,252 @@
       "required": [
         "kind",
         "message",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the watcher card; #2445): ready work that has no worker though the count N and the limits have room: a task, or a step of one, that waits for a worker of a role.",
+      "properties": {
+        "kind": {
+          "const": "unbound_work"
+        },
+        "task": {
+          "type": "object",
+          "description": "A task: its repository and issue.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The task's issue."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ]
+        },
+        "role": {
+          "type": "string",
+          "pattern": "^(impl|review|debug|test|pin|review-[a-z][a-z0-9-]{0,30})$",
+          "description": "The worker's role that it waits for, as seat-parts.v1 names it."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "unbound_work",
+              "description": "The limit's row: doc.rules stall_limits unbound_work, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "task",
+        "role",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the watcher card; #2445): a worker that is still bound after its task is over, or whose clearing is not over: `pending` names the copies of its session still to release (doc.state.seat).",
+      "properties": {
+        "kind": {
+          "const": "bound_after_task"
+        },
+        "worker": {
+          "$ref": "../bridge/seat-parts.v1.schema.json",
+          "description": "The worker, by its parts."
+        },
+        "done_at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When its task was over: the hub's time."
+        },
+        "pending": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "number": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "host": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+              }
+            },
+            "required": [
+              "number",
+              "host"
+            ]
+          },
+          "description": "The bindings still to release, each with its host. Absent: it was never cleared."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "bound_after_task",
+              "description": "The limit's row: doc.rules stall_limits bound_after_task, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "worker",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the watcher card; #2445): a handover of a worker's state that is not over: the binding is written and the worker is not yet bound under it (evt.bridge.seat bound).",
+      "properties": {
+        "kind": {
+          "const": "handover_open"
+        },
+        "worker": {
+          "$ref": "../bridge/seat-parts.v1.schema.json",
+          "description": "The worker, by its parts."
+        },
+        "from": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The number of the binding before."
+        },
+        "to": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The number of the new binding."
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "The new binding's host."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "handover",
+              "description": "The limit's row: doc.rules stall_limits handover, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "worker",
+        "to",
+        "host",
+        "since",
+        "limit"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added (the watcher card; #2445): a round end that is owed (evt.bridge.turn): a turn's work that is not yet committed and pushed, on the host that owes it.",
+      "properties": {
+        "kind": {
+          "const": "round_end_owed"
+        },
+        "worker": {
+          "$ref": "../bridge/seat-parts.v1.schema.json",
+          "description": "The worker, by its parts."
+        },
+        "binding": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The number of the binding whose turn owes it."
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+          "description": "The host that owes it."
+        },
+        "turn": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The id of the turn that owes it."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (the card: since when)."
+        },
+        "limit": {
+          "type": "object",
+          "description": "Added (the card: which limit).",
+          "properties": {
+            "name": {
+              "const": "round_end_owed",
+              "description": "The limit's row: doc.rules stall_limits round_end_owed, the one row of this kind."
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "worker",
+        "binding",
+        "host",
         "since",
         "limit"
       ]

@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "record.v1: the counts of a record (usage card): what the work cost, the findings against it, its failures, and for each role and class of task the tasks done, with the time, the cost and the rounds of review of each. A part of doc.usage.model and doc.usage.host: an example is the value. Each figure is a sum from events and stays when the timelines it was counted from are gone. The record that design/ keeps for a seat (seats 2) is kept for the account and the model that did the work. v2 has no such record.",
+  "type": "object",
+  "properties": {
+    "cost": {
+      "$ref": "./figure.v1.schema.json",
+      "description": "What all its work cost."
+    },
+    "findings": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Findings against its work (evt.roles.receipt), and defects traced to it after a landing (evt.roles.escaped)."
+    },
+    "failures": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Its failed turns (evt.bridge.turn failed), a spent allowance among them."
+    },
+    "by": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "role": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "description": "A worker's role as seat-parts.v1 names it (`impl`, `review-final`), or a control role."
+          },
+          "class": {
+            "type": "string",
+            "enum": [
+              "simple",
+              "standard",
+              "complex"
+            ],
+            "description": "The task's class (evt.forge.issue)."
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "One task done.",
+              "properties": {
+                "task": {
+                  "type": "object",
+                  "description": "A task: its repository and issue.",
+                  "properties": {
+                    "repo": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                      "description": "A repository name: v2's check_repo."
+                    },
+                    "issue": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "The task's issue."
+                    }
+                  },
+                  "required": [
+                    "repo",
+                    "issue"
+                  ]
+                },
+                "done_at": {
+                  "type": "string",
+                  "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                  "description": "When it was over: the hub's time of its landing or closing."
+                },
+                "time_s": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Its time: between the hub's times of its start and its end."
+                },
+                "cost": {
+                  "$ref": "./figure.v1.schema.json",
+                  "description": "What its work cost."
+                },
+                "rounds": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Its rounds of review (evt.roles.receipt)."
+                },
+                "findings": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "The findings against its work."
+                }
+              },
+              "required": [
+                "task",
+                "time_s",
+                "cost",
+                "rounds"
+              ]
+            },
+            "description": "The tasks done in that role and class."
+          }
+        },
+        "required": [
+          "role",
+          "class",
+          "tasks"
+        ]
+      },
+      "description": "By role and class of task."
+    }
+  },
+  "required": [
+    "cost",
+    "findings",
+    "failures",
+    "by"
+  ]
+}

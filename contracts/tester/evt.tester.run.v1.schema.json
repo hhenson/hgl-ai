@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.tester.run: the start and the end of every test run (tester card; #2449): a release run, named tests and a custom run alike. `started` names what it runs and who asked; `ended` gives the counts. It is no verdict: a release run's verdict is evt.tester.verdict, and a custom run's summary goes to its asker as a `test` note only. So a reader of events shows a run while it runs and clears it when it ends. A run that cannot run ends in evt.tester.not_run, with no `ended`. v2 has no such event. Level: the task's, where it names a task.",
+  "type": "object",
+  "properties": {
+    "run": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+      "description": "The run's id: req.tester.run's id, or the tester's own for release tests that follow a build."
+    },
+    "event": {
+      "type": "string",
+      "enum": [
+        "started",
+        "ended"
+      ],
+      "description": "Its start or its end."
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "release",
+        "named",
+        "custom",
+        "rehearsal"
+      ],
+      "description": "What is run: the release recipe whole, named tests of it, a role's own tests, or the rehearsal of a release set."
+    },
+    "build": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+      "description": "The build whose artifacts it tests. None for a rehearsal, which names its set."
+    },
+    "tests": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      },
+      "description": "Named or custom: the tests run."
+    },
+    "times": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "How many times each test is run; 1 where absent."
+    },
+    "task": {
+      "type": "object",
+      "description": "The task it is for, where it has one.",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The task's issue."
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ]
+    },
+    "asker": {
+      "$ref": "../bridge/seat-parts.v1.schema.json",
+      "description": "A role's run: the seat that asked, by its parts."
+    },
+    "by": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+      "description": "Otherwise the unit or the operator that asked, by its hub identity: lander (a gate's release tests follow its build), deploy, release, operator."
+    },
+    "counts": {
+      "type": "object",
+      "description": "The counts of tests.",
+      "properties": {
+        "passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "passed",
+        "failed"
+      ]
+    },
+    "passed": {
+      "type": "boolean",
+      "description": "ended: whether every test passed. For a custom run it is no verdict."
+    }
+  },
+  "required": [
+    "run",
+    "event",
+    "kind"
+  ],
+  "oneOf": [
+    {
+      "description": "started: what it runs, and who asked.",
+      "properties": {
+        "event": {
+          "const": "started"
+        },
+        "counts": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "passed": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "asker"
+          ],
+          "properties": {
+            "by": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        },
+        {
+          "required": [
+            "by"
+          ],
+          "properties": {
+            "asker": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "description": "ended: the counts.",
+      "properties": {
+        "event": {
+          "const": "ended"
+        }
+      },
+      "required": [
+        "counts",
+        "passed"
+      ]
+    }
+  ]
+}

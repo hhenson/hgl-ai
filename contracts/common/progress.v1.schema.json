@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "progress.v1: progress in one shape (page 3, \"What holds for every contract\", point 7; page 2, the fleet seen by task, 4 and 5). A part: the body of every `evt.<unit>.progress`, which $refs it and may add its own parts beside it; an example is that body. The work, the task where it has one, and an open list of fields, each with a name, a value and, where it has them, a total and a unit of measure. A unit states it when the work starts and when a part of it, a step or a suite, starts or ends, and not more often. The work's end is the unit's result or its not-run, never progress. Progress is no result: nothing acts on it. state copies the latest list into the task's row and reads no field of it. v2 has no such shape. Level: the task's, where it names a task.",
+  "type": "object",
+  "properties": {
+    "work": {
+      "type": "object",
+      "description": "The work that this is the progress of.",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "description": "What the work is: `build`, `run`, a later unit's own."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The work's id: the build's or the run's, as its result names it."
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ]
+    },
+    "task": {
+      "type": "object",
+      "description": "The task the work is for, where it has one: a build of `main` has none.",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The task's issue."
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ]
+    },
+    "fields": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "One field of progress.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,31}$",
+            "description": "The field's name: the unit's own, such as `steps`, `step`, `elapsed_s`, `passed`. A reader shows it and need not know it."
+          },
+          "value": {
+            "type": [
+              "string",
+              "number"
+            ],
+            "description": "Its value: a count, a time or a name."
+          },
+          "total": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Where it has one: the value it counts up to, such as the steps of the recipe."
+          },
+          "unit": {
+            "type": "string",
+            "pattern": "^[A-Za-z%][A-Za-z0-9%/_-]{0,15}$",
+            "description": "Where it has one: the unit of measure, such as `s` or `tests`."
+          }
+        },
+        "required": [
+          "name",
+          "value"
+        ]
+      },
+      "description": "The fields, in the order to show them. Empty where the work has started and has nothing to count yet."
+    }
+  },
+  "required": [
+    "work",
+    "fields"
+  ]
+}

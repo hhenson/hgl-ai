@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "figure.v1: what some work cost, as usage counts it (usage card; page 2, the fleet seen by task, 6). A part, not a message: an example is the value. The tokens in and out, and the cost in a currency, each a sum from events (evt.roles.run). Only usage counts it; state and the console show what usage stated. v2 has the tokens only (ProviderTurnUsage), and no cost.",
+  "type": "object",
+  "properties": {
+    "input_tokens": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Tokens in, summed."
+    },
+    "output_tokens": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Tokens out, summed."
+    },
+    "cost": {
+      "type": "number",
+      "minimum": 0,
+      "description": "The cost, in `currency`."
+    },
+    "currency": {
+      "type": "string",
+      "pattern": "^[A-Z]{3}$",
+      "description": "ISO 4217, such as USD. Required with `cost`."
+    }
+  },
+  "required": [
+    "input_tokens",
+    "output_tokens"
+  ],
+  "oneOf": [
+    {
+      "description": "With a cost: its currency.",
+      "required": [
+        "cost",
+        "currency"
+      ]
+    },
+    {
+      "description": "Tokens only: no cost is known for the model.",
+      "properties": {
+        "cost": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "currency": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      }
+    }
+  ]
+}

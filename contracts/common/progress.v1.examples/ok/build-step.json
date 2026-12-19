@@ -1,0 +1,26 @@
+{
+  "work": {
+    "kind": "build",
+    "id": "20261219-150000-a1b2c3"
+  },
+  "task": {
+    "repo": "hgl-ai",
+    "issue": 2448
+  },
+  "fields": [
+    {
+      "name": "steps",
+      "value": 3,
+      "total": 7
+    },
+    {
+      "name": "step",
+      "value": "lint"
+    },
+    {
+      "name": "elapsed_s",
+      "value": 214,
+      "unit": "s"
+    }
+  ]
+}

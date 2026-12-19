@@ -1,0 +1,33 @@
+{
+  "env": {
+    "id": "run-20261219-153000-0d0e0f-s",
+    "kind": "evt.tester.run",
+    "v": 1,
+    "time": "20261219T150000Z",
+    "sender": "tester",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    }
+  },
+  "body": {
+    "run": "20261219-153000-0d0e0f",
+    "event": "started",
+    "kind": "smoke",
+    "build": "20261219-151200-a1b2c3",
+    "tests": [
+      "kit-flaky-1"
+    ],
+    "times": 20,
+    "task": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    },
+    "asker": {
+      "kind": "worker",
+      "role": "debug",
+      "repo": "hgl-ai",
+      "issue": 2448
+    }
+  }
+}
