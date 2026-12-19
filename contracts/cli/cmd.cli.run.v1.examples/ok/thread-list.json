@@ -1,0 +1,8 @@
+{
+  "args": ["thread", "list", "--open", "--json"],
+  "group": "thread",
+  "unit": "owner",
+  "program": "units/owner/bin/hgl-ai-owner",
+  "argv": ["thread", "list", "--open", "--json"],
+  "exit": 0
+}

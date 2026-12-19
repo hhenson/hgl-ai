@@ -1,0 +1,67 @@
+{
+  "running_version": "7e8f9a0b1c2d3e4f5061728394a5b6c7d8e9f0a1",
+  "running_commit": "0123456789abcdef0123456789abcdef01234567",
+  "pid": 4242,
+  "started_at": "20261218T020000Z",
+  "updated_at": "20261218T031000Z",
+  "active": {
+    "01JFH6F00000000000000000R1": "installing"
+  },
+  "blocked": null,
+  "units": {
+    "bridge": {
+      "installed": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      "last_round": "20261218T030000Z",
+      "state": "idle",
+      "work": null,
+      "prior": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432",
+      "failed": {},
+      "seconds": {
+        "install": 12,
+        "verify": 40
+      },
+      "since_us": 1797562800000000,
+      "pending": null,
+      "unconfirmed": [],
+      "reason": null,
+      "status": {
+        "installed": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "previous": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432",
+        "daemon": {
+          "running_version": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+          "pid": 5151,
+          "started_at": "20261218T030100Z",
+          "ready": true,
+          "work": []
+        }
+      },
+      "build": "20261218-021501-7f3a01",
+      "prior_build": "20261218-021509-7f3a09"
+    },
+    "builder": {
+      "installed": "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3",
+      "last_round": "20261218T030000Z",
+      "state": "verifying",
+      "work": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f",
+      "prior": "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3",
+      "failed": {
+        "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3": "health: hub check failed"
+      },
+      "seconds": {},
+      "since_us": 1797562800000000,
+      "pending": "0123456789abcdef0123456789abcdef01234567",
+      "reason": null,
+      "status": {
+        "installed": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f",
+        "previous": "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3",
+        "daemon": null
+      },
+      "build": "20261218-021505-7f3a05",
+      "without": [
+        "clippy"
+      ]
+    }
+  },
+  "platform": "linux-x86_64",
+  "boot": "20261218T015500Z"
+}

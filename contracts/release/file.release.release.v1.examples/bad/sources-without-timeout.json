@@ -1,0 +1,21 @@
+{
+  "release": [
+    {
+      "name": "tool",
+      "version": {
+        "source": "cargo-workspace",
+        "scheme": "semver",
+        "tag": "v{version}",
+        "sources": [
+          {
+            "kind": "cargo-workspace",
+            "path": "Cargo.toml"
+          }
+        ]
+      },
+      "trigger": {
+        "kind": "tag"
+      }
+    }
+  ]
+}

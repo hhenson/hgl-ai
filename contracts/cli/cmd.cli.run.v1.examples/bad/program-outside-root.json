@@ -1,0 +1,1 @@
+{ "args": ["thread", "list"], "group": "thread", "unit": "owner", "program": "/usr/local/bin/hgl-ai-owner", "exit": 0 }

@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "01JFH3Q8Z5X9K2M4N6P8R0T2X1",
+    "kind": "req.deploy.override",
+    "v": 1,
+    "time": "20261218T031000Z",
+    "sender": "operator",
+    "until": "20261218T031500Z"
+  },
+  "body": {
+    "way": "roll",
+    "item": {
+      "id": "builder@3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
+    },
+    "builds": {
+      "linux-x86_64": "20261218-021505-7f3a05"
+    },
+    "reason": "the rehearsal fails by a fault of its own (example-repo#2500)",
+    "thread": "q-0123abcd"
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.release.published: a release went out at the owner's tag. Extracted from v2's `ConfirmedRelease`, `History`, `Manifest` and `ManifestEntry` (crates/release/src/release_back.rs), wire names kept; v2 keeps it as the `confirmed` part of `ReleaseBackRecord` under the release-back key of the build bucket, and publishes no message. `fork_commit` is the commit of `main` released; `release_commit` the public commit. Added: `version` (v2's `VersionBinding`), `builds` (the release builds, platform to build: each builder result names one platform), `runs` (their test runs, platform to run), `packages` (each with its artifacts, unit and platform to build: the inputs, each another build than the release build of that platform, as `evt.builder.built`'s `packed`), and under the way `publish` the `override` and what was `missing`. `version` and `tag` are the public release's (`2026.12.12`), not a unit's version.",
+  "type": "object",
+  "required": ["release_commit", "fork_commit", "tree", "history"],
+  "properties": {
+    "release_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "fork_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "tree": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "history": { "type": "string", "enum": ["full", "squash"] },
+    "attempt_id": { "type": "string" },
+    "tag": { "type": "string" },
+    "manifest": {
+      "type": "object",
+      "required": ["from_fork_commit", "to_fork_commit", "entries"],
+      "properties": {
+        "from_fork_commit": { "type": "string" },
+        "to_fork_commit": { "type": "string" },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["merge_commit", "title"],
+            "properties": {
+              "merge_commit": { "type": "string" },
+              "pr": { "type": "integer", "minimum": 1 },
+              "title": { "type": "string" },
+              "author_seats": { "type": "array", "items": { "type": "string" } },
+              "fixes_public_issues": { "type": "array", "items": { "type": "integer", "minimum": 1 } }
+            }
+          }
+        },
+        "fixes_public_issues": { "type": "array", "items": { "type": "integer", "minimum": 1 } }
+      }
+    },
+    "confirmed_at": { "type": "string" },
+    "version": { "description": "Added.", "type": "string" },
+    "builds": { "description": "Added: platform to the release build on it.", "type": "object", "additionalProperties": { "type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$" } },
+    "runs": { "description": "Added: platform to the test run of that platform's release build.", "type": "object", "additionalProperties": { "type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$" } },
+    "packages": {
+      "description": "Added: package name to what it holds.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["artifacts"],
+        "properties": {
+          "url": { "type": "string" },
+          "artifacts": {
+            "description": "Unit to platform to the build of its complete artifact.",
+            "type": "object",
+            "additionalProperties": { "type": "object", "additionalProperties": { "type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$" } }
+          }
+        }
+      }
+    },
+    "override": { "description": "Added: the envelope id of the override (way publish).", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" },
+    "missing": { "description": "Added: under the override, each integration step that was missing or failed.", "type": "array", "items": { "type": "string" } }
+  }
+}

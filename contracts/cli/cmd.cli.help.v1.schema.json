@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "cmd.cli.help: `hgl-ai help [--json]` lists every group installed, with the unit that owns it, from the `commands` and `job` lines of each installed `unit.toml`. v2's nearest is the parser's help over its one `Command` list (crates/hgl-ai/src/main.rs). Exit 0; 1 where two units name one group, listed under `conflicts`. It reaches no hub.",
+  "type": "object",
+  "required": [
+    "args",
+    "exit"
+  ],
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "exit": {
+      "type": "integer",
+      "enum": [
+        0,
+        1
+      ]
+    },
+    "result": {
+      "description": "With `--json`, on standard output.",
+      "type": "object",
+      "required": [
+        "groups"
+      ],
+      "properties": {
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "group",
+              "unit"
+            ],
+            "properties": {
+              "group": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]*$"
+              },
+              "unit": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]*$"
+              },
+              "job": {
+                "type": "string"
+              },
+              "version": {
+                "description": "The installed unit's version, where its install records one.",
+                "type": "string"
+              }
+            }
+          }
+        },
+        "conflicts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "group",
+              "units"
+            ],
+            "properties": {
+              "group": {
+                "type": "string"
+              },
+              "units": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.owner.v1: the ways of req.owner.override, the body of the request: `override.v1` (contracts/common), by `$ref`, with what each way names. From v2's `close` (crates/console/src/threads.rs, the owner's close of a conversation) and `withdraw` (crates/owner/src/lib.rs, the asker's withdrawal of a question, with its `reason`), which v2 has as two commands of two parties. `close THREAD` (rewrite a record): the thread, question or conversation, is closed with no answer; the record's message has sender `operator` and the reason, and states no word of the owner. `skip` and `unskip` are the kit's. Command: `hgl-ai thread override WAY ITEM --reason R [--thread ID] [--id ID]`. Added: `way`, `item`, `thread` (page 3, the way out). `skip MESSAGE` and `unskip MESSAGE` name the message by its envelope id.",
+  "$ref": "../common/override.v1.schema.json",
+  "type": "object",
+  "properties": {
+    "way": {
+      "type": "string",
+      "enum": [
+        "close",
+        "skip",
+        "unskip"
+      ]
+    },
+    "item": {
+      "description": "close: `id`, the thread. skip, unskip: `id`, the message's envelope id.",
+      "type": "object"
+    },
+    "thread": {
+      "description": "The thread of the owner's direction, where there is one.",
+      "type": "string",
+      "pattern": "^[qc]-[0-9a-f]{8}$"
+    }
+  },
+  "oneOf": [
+    {
+      "description": "`close THREAD`.",
+      "properties": {
+        "way": {
+          "const": "close"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[qc]-[0-9a-f]{8}$"
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "`skip MESSAGE`, `unskip MESSAGE`: the kit's.",
+      "properties": {
+        "way": {
+          "enum": [
+            "skip",
+            "unskip"
+          ]
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

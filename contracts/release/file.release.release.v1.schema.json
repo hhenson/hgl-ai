@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "file.release.release: the release list, `units/release/release.toml`, read as JSON. Extracted from v2's `Config`, `Entry`, `Release`, `AdapterRelease`, `VersionConfig`, `Scheme`, `Source`, `Trigger`, `TriggerKind`, `Target`, `Checksums`, `Bottle` and `TapFlow` (crates/forge/src/forge/version_only.rs), with their wire names: v2's file is kept whole (how a version is published). Each `[[release]]` is one of v2's two `Entry` forms, told apart as `Entry::try_from` does: with `version.sources`, a `Release` (explicit version files); without, an `AdapterRelease` (an adapter declaration: `version.source` names the adapter, and the adapter's own inputs are checked when it runs). Added in each `[[release]]`, the card's lists: `[[release.platform]]` (the platforms it publishes for, the target and build options of each, and the units carried on each) and `[[release.package]]` (its packages, each with the platform it is made on; a `target` publishes the package of its name).",
+  "type": "object",
+  "required": ["release"],
+  "properties": {
+    "release": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["version", "trigger"],
+        "oneOf": [
+          {
+            "description": "v2's `Release`: `version.sources` is present. Its fields are typed as v2's `VersionConfig`, `Source`, `Trigger` and `Target` have them.",
+            "properties": {
+              "version": {
+                "required": ["sources"],
+                "properties": {
+                  "scheme": { "enum": ["year.month.count", "semver"] },
+                  "sources": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": ["kind", "path"],
+                      "properties": {
+                        "kind": { "type": "string", "enum": ["cargo-workspace", "cargo-lock", "toml-key", "file"] },
+                        "path": { "type": "string" },
+                        "packages": { "description": "cargo-lock.", "type": "array", "items": { "type": "string" } },
+                        "key": { "description": "toml-key.", "type": "string" }
+                      },
+                      "oneOf": [
+                        { "description": "v2 `Source::CargoWorkspace`.", "properties": { "kind": { "const": "cargo-workspace" } } },
+                        { "description": "v2 `Source::CargoLock`.", "properties": { "kind": { "const": "cargo-lock" } }, "required": ["packages"] },
+                        { "description": "v2 `Source::TomlKey`.", "properties": { "kind": { "const": "toml-key" } }, "required": ["key"] },
+                        { "description": "v2 `Source::File`.", "properties": { "kind": { "const": "file" } } }
+                      ]
+                    }
+                  }
+                }
+              },
+              "trigger": {
+                "required": ["timeout"],
+                "properties": {
+                  "workflow": { "type": "string" },
+                  "workflows": { "type": "array", "items": { "type": "string" } },
+                  "timeout": { "type": "string" }
+                }
+              },
+              "target": {
+                "items": {
+                  "properties": {
+                    "kind": { "enum": ["github-release", "homebrew-tap"] },
+                    "assets": { "description": "github-release.", "type": "array", "items": { "type": "string" } },
+                    "companions": { "type": "array", "items": { "type": "string" } },
+                    "targets": { "type": "array", "items": { "type": "string" } },
+                    "checksums": { "type": "string", "enum": ["sha256"] },
+                    "repo": { "description": "homebrew-tap.", "type": "string" },
+                    "formula": { "type": "string" },
+                    "flow": { "type": "string", "enum": ["workflow-pr", "bottle"] },
+                    "template": { "type": "string" },
+                    "branch": { "type": "string" },
+                    "bottle": {
+                      "type": "object",
+                      "required": ["workflow", "tag", "anchor"],
+                      "properties": { "workflow": { "type": "string" }, "tag": { "type": "string" }, "anchor": { "type": "string" } }
+                    },
+                    "checks": { "type": "array", "items": { "type": "string" } },
+                    "merge": { "type": "boolean" }
+                  },
+                  "oneOf": [
+                    { "properties": { "kind": { "const": "github-release" } }, "required": ["assets", "checksums"] },
+                    { "properties": { "kind": { "const": "homebrew-tap" } }, "required": ["repo", "formula", "flow"] }
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "description": "v2's `AdapterRelease` (`AdapterVersion`, `AdapterTrigger`, `AdapterTarget`): no `version.sources`. Every other key of `version`, `trigger` and a target is the adapter's input, of any type, checked when the adapter runs.",
+            "properties": {
+              "version": {
+                "required": ["source"],
+                "properties": {
+                  "source": { "enum": ["cargo-workspace", "gradle-properties", "plugin-xml", "file", "script"] }
+                },
+                "oneOf": [
+                  { "description": "With `sources` this branch fails both ways: the entry is a `Release`.", "required": ["sources"] },
+                  { "type": "object" }
+                ]
+              }
+            }
+          }
+        ],
+        "properties": {
+          "name": { "type": "string" },
+          "version": {
+            "type": "object",
+            "required": ["scheme", "tag"],
+            "properties": {
+              "source": { "description": "An `AdapterRelease` needs it (`AdapterSource`). A `Release` may carry it; landers that import adapter-only configurations read it.", "type": "string" },
+              "scheme": { "description": "`Scheme`; `script` only in an `AdapterRelease` (`AdapterScheme`).", "type": "string", "enum": ["year.month.count", "semver", "script"] },
+              "tag": { "type": "string" },
+              "sources": { "description": "A `Release`'s version files; present, the entry is a `Release`." }
+            }
+          },
+          "trigger": {
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["tag", "workflow-dispatch", "none"] },
+              "timeout": { "description": "A `Release` needs it, as a string." }
+            }
+          },
+          "target": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["kind", "name"],
+              "properties": {
+                "kind": { "description": "`Target`; `jetbrains-marketplace` and `script` only in an `AdapterRelease` (`AdapterTargetKind`).", "type": "string", "enum": ["github-release", "homebrew-tap", "jetbrains-marketplace", "script"] },
+                "name": { "type": "string" }
+              }
+            }
+          },
+          "platform": {
+            "description": "Added.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "target", "units"],
+              "properties": {
+                "name": { "type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$" },
+                "target": { "description": "The compiler target built for it.", "type": "string" },
+                "options": { "description": "The release's build options on it.", "type": "array", "items": { "type": "string" } },
+                "units": { "description": "The units carried on it.", "type": "array", "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" } }
+              }
+            }
+          },
+          "package": {
+            "description": "Added.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "made_on"],
+              "properties": {
+                "name": { "type": "string" },
+                "made_on": { "type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$" },
+                "platforms": { "description": "The platforms whose artifacts it holds; absent, every platform of the list.", "type": "array", "items": { "type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$" } }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

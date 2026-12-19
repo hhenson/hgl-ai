@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "01JFH3Q8Z5X9K2M4N6P8R0T2X5",
+    "kind": "req.deploy.override",
+    "v": 1,
+    "time": "20261218T031000Z",
+    "sender": "operator",
+    "until": "20261218T031500Z"
+  },
+  "body": {
+    "way": "skip",
+    "item": {
+      "id": "01JFH7000000000000000000E1"
+    },
+    "reason": "a roll-back of a host that is gone"
+  }
+}

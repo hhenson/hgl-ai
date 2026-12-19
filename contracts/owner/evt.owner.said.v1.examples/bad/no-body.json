@@ -1,0 +1,4 @@
+{
+  "env": { "id": "01JFH4B0000000000000000005", "kind": "evt.owner.said", "v": 1, "time": "20261127T110000Z", "sender": "owner" },
+  "body": { "id": "q-0123abcd", "type": "owner_message" }
+}
