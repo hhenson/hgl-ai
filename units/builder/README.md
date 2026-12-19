@@ -1,0 +1,48 @@
+# Builder
+
+Builds a pushed unit head or a gate merge. A passing build includes the
+programs and release test files. The tester runs them.
+
+Ported from v2 at `d7c9aae8c2aa433fae99d4eed35cde1fc1e745fd`.
+The matching source map and the reasons for adapting the service, CLI
+and launch boundaries are on #2406.
+
+| v2 source | Builder |
+| --- | --- |
+| build service, publication, admit and jobs | service, service/fleet, lane, admit and the two-worker integration proof |
+| build driver, selection, exec, parse, summary, log, store, live and lock | same modules, including the scripted driver, executor and parser tests |
+| build-client recipe, request, summary and selection | recipe, request, client and service/fleet |
+| cap remote helper, LAN resolver and process records | cap, lan, procs and exec |
+| build and builder commands, build speed | cli |
+
+The kit owns delivery and override records. The build document holds the
+ask and result. A private admission document names the execution for a
+fingerprint. Read the original execution's replacement marker before
+using any answer. Only a builder's private log index contains log paths.
+
+## Running
+
+`hgl-ai-builder builder serve` reads the kit's hub settings and
+`[builder]`. Set `host`, `root`, `contracts`, `toolchain` (the installed
+compiler fingerprint), `tree` and `checks`. The last two are executable
+paths. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
+`resources`, `rust_default` and `remote` configure the executor.
+
+A builder with sccache on PATH or configured by `sccache` uses its shared
+Rust compiler cache. Run its server as the builder outside the step
+sandbox. Cold and measurement builds bypass the wrapper.
+
+The build group accepts `run --request FILE`, `again ID`, `status ID`,
+`list`, `log ID`, `speed`, `shell ID` and `recipe FILE`. Service controls
+are `drain`, `retire`, `resume` and `handover` in the builder group.
+A run returns the build id. There is no foreground build or wait command.
+
+## Proof
+
+Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
+and child programs, two workers and the kit's hub in memory. The cap,
+checks and tree programs are fixtures. No live JetStream is needed.
+The player exercises contract acceptance separately because unrelated
+examples use the same build ids. The executable tests cover the durable
+records, progress, one result, fetching a program, reuse, replacement
+and asking again. A failing test recipe is packed and never executed.

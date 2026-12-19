@@ -1,0 +1,1224 @@
+//! Executors: where a build's checkout lives and its steps run. [`local::Local`] runs on
+//! this host under `hgl-ai cap`; [`ssh::Ssh`] drives a remote over one owned ssh
+//! connection (a proxy builder, docs/build.md §2a). Both check out with the same git
+//! sequence ([`checkout`]) and leave nothing behind ([`Executor::cleanup`]).
+//!
+//! Everything here blocks; async callers use `spawn_blocking`.
+
+pub(crate) mod fetch;
+pub mod launch;
+pub mod local;
+pub use local::ccache::CxxStore;
+pub mod record;
+pub use crate::cap::remote_helper;
+pub(crate) mod remote_owner;
+pub mod route;
+pub(crate) mod source;
+pub mod ssh;
+pub(crate) mod toolchain;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::build::Platform;
+
+/// Native builder paths. Only the step executes the staged program.
+pub struct CxxTools {
+    pub launcher: PathBuf,
+    pub ccache: PathBuf,
+}
+
+/// A request to stop: hooks run once, at [`Cancel::cancel`] or at once when added after it.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<Mutex<CancelState>>, Option<Arc<Mutex<CancelState>>>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    next: u64,
+    hooks: Vec<(u64, Box<dyn Fn() + Send>)>,
+}
+
+/// Removes its hook when dropped.
+pub struct Hook {
+    cancel: Cancel,
+    id: u64,
+}
+
+impl Drop for Hook {
+    fn drop(&mut self) {
+        let mut s = self.cancel.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.hooks.retain(|(i, _)| *i != self.id);
+    }
+}
+
+impl Cancel {
+    pub fn cancel(&self) {
+        let run_hooks = self.begin_cancel();
+        run_hooks();
+    }
+
+    /// Close the launch gate before sending the verdict. Run hooks after
+    /// releasing the coordinator lock since a hook may block.
+    pub(crate) fn begin_cancel(&self) -> impl FnOnce() + use<> {
+        let hooks = {
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            s.cancelled = true;
+            std::mem::take(&mut s.hooks)
+        };
+        move || {
+            for (_, h) in hooks {
+                h();
+            }
+        }
+    }
+
+    /// The same request (a clone of it).
+    pub fn same(&self, other: &Cancel) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.1
+            .as_ref()
+            .is_some_and(|build| build.lock().unwrap_or_else(|e| e.into_inner()).cancelled)
+            || self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
+    }
+
+    /// The scheduler forwards build stops to the child, but an earlier hook
+    /// may still be running. Consult the original decision at launch, too.
+    pub(crate) fn for_worker(&self, build: &Cancel) -> Self {
+        if self.same(build) {
+            self.clone()
+        } else {
+            Self(self.0.clone(), Some(build.0.clone()))
+        }
+    }
+
+    /// Serialize the final spawn and stop-hook registration with cancellation.
+    /// Do setup before this call and wait for the child only after it returns.
+    pub(crate) fn launch<T, E, F: Fn() + Send + 'static>(
+        &self,
+        start: impl FnOnce() -> Result<(T, F), E>,
+    ) -> Result<Option<(T, Hook)>, E> {
+        // Always take the build lock first. Both decisions stay fenced until
+        // the child is registered, even before the forwarding hook fires.
+        let build = self
+            .1
+            .as_ref()
+            .map(|b| b.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if s.cancelled || build.as_ref().is_some_and(|b| b.cancelled) {
+            return Ok(None);
+        }
+        let (child, stop) = start()?;
+        let id = s.next;
+        s.next += 1;
+        s.hooks.push((id, Box::new(stop)));
+        Ok(Some((
+            child,
+            Hook {
+                cancel: self.clone(),
+                id,
+            },
+        )))
+    }
+
+    pub fn hook(&self, f: impl Fn() + Send + 'static) -> Hook {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let id = s.next;
+        s.next += 1;
+        if s.cancelled {
+            drop(s);
+            f();
+        } else {
+            s.hooks.push((id, Box::new(f)));
+        }
+        Hook {
+            cancel: self.clone(),
+            id,
+        }
+    }
+}
+
+/// One bounded wait across cross-process file locks and step reservations.
+/// In-process releases and cancellation wake it immediately. An external
+/// holder has no channel here, so retry as for the scheduler's shared ledger.
+pub(crate) struct ResourceWait {
+    cancel: Cancel,
+    _hook: Hook,
+    tx: std::sync::mpsc::SyncSender<()>,
+    rx: std::sync::mpsc::Receiver<()>,
+    deadline: std::time::Instant,
+}
+
+impl ResourceWait {
+    pub fn new(cancel: &Cancel) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let wake = tx.clone();
+        let hook = cancel.hook(move || {
+            let _ = wake.try_send(());
+        });
+        Self {
+            cancel: cancel.clone(),
+            _hook: hook,
+            tx,
+            rx,
+            deadline: std::time::Instant::now() + crate::driver::SDK_WAIT,
+        }
+    }
+
+    pub fn wake(&self) -> std::sync::mpsc::SyncSender<()> {
+        self.tx.clone()
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        self.remaining().map(drop)
+    }
+
+    pub fn remaining(&self) -> Result<Duration, String> {
+        if self.cancel.is_cancelled() {
+            return Err("stopped".into());
+        }
+        self.deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| "SDK preparation exceeded its wait budget".into())
+    }
+
+    pub fn again(&self) -> Result<(), String> {
+        let _ = self.rx.recv_timeout(Duration::from_millis(250));
+        self.check()
+    }
+
+    pub fn lock(&self, path: &Path) -> Result<crate::lock::FileLock, String> {
+        loop {
+            self.check()?;
+            if let Some(guard) =
+                crate::lock::FileLock::try_lock(path).map_err(|e| format!("SDK lock: {e}"))?
+            {
+                return Ok(guard);
+            }
+            self.again()?;
+        }
+    }
+}
+
+/// What to check out.
+#[derive(Debug, Clone)]
+pub struct Checkout {
+    pub train_base: Vec<String>,
+    pub author: crate::config::CommitIdentity,
+    pub id: String,
+    pub repo: String,
+    pub url: String,
+    pub head: String,
+    pub base: Option<String>,
+    pub issue: u64,
+    /// A `build shell` checkout: under `shells/`, which a builder's startup cleanup of
+    /// `jobs/` leaves alone.
+    pub shell: bool,
+    /// The build slot to check out in (hgl-ai#1064): its directory, whose checkout is
+    /// updated in place, so that only the files that differ get a new time.
+    pub slot: Option<String>,
+    /// A worktree build (hgl-ai#1321): where `head`, a commit object that is on no branch
+    /// and not on `origin`, is read from on this host (a git directory or a bundle).
+    pub worktree: Option<String>,
+}
+
+/// Where a build runs: paths on the executor's host (`/`-separated).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Workspace {
+    pub src: String,
+    pub build: String,
+    pub tmp: String,
+    /// The job directory [`Executor::cleanup`] removes; `None` for a tree that is not ours.
+    pub job: Option<String>,
+    /// The clone the checkout is a worktree of.
+    pub clone: Option<String>,
+    /// The commit the checkout merged `head` onto, where it had a base.
+    pub base_sha: Option<String>,
+    /// `job` is a build slot: [`Executor::cleanup`] removes its `build` and `tmp` and
+    /// keeps its checkout and Cargo outputs for the change's next build.
+    pub slot: bool,
+}
+
+impl Workspace {
+    fn git_dependency_dir(&self) -> String {
+        format!("{}/git-dependencies", self.tmp)
+    }
+}
+
+/// Short, unique within this plan, including on case-insensitive hosts.
+pub(crate) fn step_tmp(root: &str, index: usize) -> String {
+    format!("{root}/s{index}")
+}
+
+/// Why a checkout did not happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prep {
+    /// A prerequisite is missing (the head, a merge): the build is not run.
+    NotRun(String),
+    /// The remote did not answer.
+    Unreachable(String),
+}
+
+/// One step to run.
+#[derive(Debug, Clone)]
+pub struct StepSpec {
+    /// Read-only grant selected by the supervisor, independent of recipe variables.
+    pub cxx_seed: Option<PathBuf>,
+    /// Apply the kill limit to the recorded step slice and its nested scopes.
+    pub limit_slice: bool,
+    /// Verify and drain the per-step macOS profile before releasing the permit.
+    pub track_profile: bool,
+    /// The native executor publishes the slice name here for live RSS accounting.
+    pub slice: Option<crate::driver::SliceRegistration>,
+    /// A supervisor-prepared directory on the execution host. Internal preflight
+    /// commands keep their executor's own temporary directory.
+    pub scratch: Option<String>,
+    /// Cargo paths assigned by the supervisor.
+    pub cargo: Option<CargoPaths>,
+    pub name: String,
+    pub script: String,
+    /// Relative to the checkout.
+    pub cwd: String,
+    pub env: Vec<(String, String)>,
+    pub mem_bytes: u64,
+    pub time: Duration,
+    /// A per-process address-space limit where the cap uses one (off for sanitizers).
+    pub address_limit: bool,
+    /// Allow debugging within the same sandbox for a profiled macOS step.
+    pub macos_debug: bool,
+}
+
+/// Writable Cargo paths come from the task or the builder's cache lease.
+#[derive(Debug, Clone)]
+pub enum CargoPaths {
+    Task { home: PathBuf },
+    BuilderLease(PathBuf),
+}
+
+/// How a step ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StepRun {
+    /// Set only when the process launch succeeds.
+    pub launched: Option<std::time::Instant>,
+    pub exit: Option<i32>,
+    pub wall: Duration,
+    pub cpu: Option<Duration>,
+    pub peak: Option<u64>,
+    pub cap: Option<u64>,
+    /// `memory` or `time`.
+    pub limit: Option<&'static str>,
+    pub stopped: bool,
+    /// The connection dropped or step supervision failed. The lane must recover.
+    pub unreachable: bool,
+    /// It could not start.
+    pub error: Option<String>,
+}
+
+/// One observation of the verified installations and the ability to add more.
+#[derive(Debug, Clone)]
+pub struct HgraphInventory {
+    pub commits: std::collections::BTreeMap<String, String>,
+    pub can_provision: bool,
+}
+
+/// Health of an executor's host, for its builder record.
+#[derive(Debug, Clone, Default)]
+pub struct Probe {
+    pub hgraph_sdks: Option<HgraphInventory>,
+    pub free_gb: Option<u64>,
+    pub toolchains: std::collections::BTreeMap<String, String>,
+    pub missing_toolchains: std::collections::BTreeSet<String>,
+}
+
+/// What an executor's takeover did (docs/build.md §2b, BUILD-19).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Takeover {
+    /// Every writable root was replaced: a new generation of job directories and clones,
+    /// and every build slot no live process holds is to be discarded.
+    pub replaced: bool,
+    /// The generation of roots the lane uses now.
+    pub generation: Option<u64>,
+    /// Records of former holders found.
+    pub records: usize,
+    /// Processes of former holders signalled.
+    pub killed: usize,
+    /// Records live processes hold (an outgoing builder's, hgl-ai#1122).
+    pub live: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostError {
+    Unreachable(String),
+    Failed(String),
+}
+
+/// What one cleanup pass could not do: each step is tried, then all are reported, one
+/// failure a line.
+#[derive(Default)]
+pub(crate) struct Unremoved(Vec<String>);
+
+impl Unremoved {
+    /// Keep a failed step's reason: `None` then. An unreachable host ends the pass.
+    pub(crate) fn take<T>(&mut self, done: Result<T, HostError>) -> Result<Option<T>, HostError> {
+        match done {
+            Ok(v) => Ok(Some(v)),
+            Err(HostError::Failed(why)) => {
+                self.0.push(why);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Self::take`] of a removal: `false` where it failed.
+    pub(crate) fn note(&mut self, removed: Result<(), HostError>) -> Result<bool, HostError> {
+        Ok(self.take(removed)?.is_some())
+    }
+
+    pub(crate) fn into_result(self) -> Result<(), HostError> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(HostError::Failed(self.0.join("\n")))
+        }
+    }
+}
+
+impl From<HostError> for Prep {
+    fn from(e: HostError) -> Prep {
+        match e {
+            HostError::Unreachable(r) => Prep::Unreachable(r),
+            HostError::Failed(r) => Prep::NotRun(r),
+        }
+    }
+}
+
+/// Keep the source versions across attempts, while saving each attempt's
+/// copies separately. Never unlink a recipe's files in the checkout.
+pub struct ArtifactTarget<'a> {
+    pub dir: &'a Path,
+    pub seen: &'a mut std::collections::BTreeSet<(PathBuf, String)>,
+}
+
+pub trait Executor: Send + Sync {
+    /// `local`, `container` or `ssh`.
+    fn kind(&self) -> &'static str;
+    fn image_digest(&self) -> Option<&str> {
+        None
+    }
+    fn platform(&self) -> Platform;
+    /// The prefix of SDK `name` on the executor's host, if configured.
+    fn sdk(&self, name: &str) -> Option<String>;
+    /// Every SDK configured on the executor's host, by name: steps see them all
+    /// (`HGL_SDK_<NAME>`); `needs` only requires one.
+    fn sdk_names(&self) -> Vec<String>;
+    fn hgraph_sdks(&self) -> Option<HgraphInventory> {
+        None
+    }
+    /// Verified tag -> commit, including installations served read-only.
+    fn hgraph_inventory(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        self.hgraph_sdks().map(|sdk| sdk.commits)
+    }
+    /// Return the selected (tag, commit) for revalidation before each use.
+    fn provision_hgraph_sdk(
+        &self,
+        _ws: &Workspace,
+        _recipe: &crate::Recipe,
+        _opts: &crate::driver::Options,
+        _compiler: Option<&str>,
+        _cancel: &Cancel,
+    ) -> Result<Option<(String, String)>, String> {
+        Ok(None)
+    }
+    fn has_tool(&self, tool: &str) -> Result<bool, HostError>;
+    /// Why an installed `tool:` cannot run where steps do, such as a sandbox that denies
+    /// what it writes (hgl-ai#1842). Its step is not run; the other steps still are.
+    /// A probe writes to `log`, is bounded in time and ends when `cancel` fires.
+    fn tool_blocked(&self, _tool: &str, _log: &Path, _cancel: &Cancel) -> Option<String> {
+        None
+    }
+    /// Run Git on this executor's host.
+    fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
+    /// Check out `c` in a job directory of its own.
+    fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep>;
+    /// Fetch a declared pin into this job's scratch using the checkout's Git transport.
+    fn stage_git(
+        &self,
+        _ws: &Workspace,
+        _dep: &crate::recipe::GitDependency,
+        _url: &str,
+    ) -> Result<String, HostError> {
+        Err(HostError::Failed(
+            "this executor does not stage Git dependencies".into(),
+        ))
+    }
+    /// On a network-isolated executor, fill the cache the step's Cargo will use.
+    fn fetch_git_cargo(
+        &self,
+        _ws: &Workspace,
+        _mirror: &str,
+        _cargo: Option<&CargoPaths>,
+        _log_dir: &Path,
+        _cancel: &Cancel,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Fill the dependency caches the steps then read offline, before the first step:
+    /// never inside a step's profile, with network, and running no project code (no
+    /// build scripts, no package scripts, no checkout configuration). Its logs go into
+    /// `log_dir`. `Err` says why; the build is then not run, never failed (hgl-ai#555).
+    /// It also stages `sources` (hgl-ai#636) and returns each one's variable and
+    /// directory; an executor that does not stage them returns none, and a step that
+    /// needs one is not run.
+    fn fetch_dependencies(
+        &self,
+        _ws: &Workspace,
+        _cargo: Option<&CargoPaths>,
+        _sources: &[crate::recipe::Source],
+        _log_dir: &Path,
+        _cancel: &Cancel,
+    ) -> Result<Vec<(String, String)>, String> {
+        Ok(Vec::new())
+    }
+    /// Only a native builder lane has a supervisor-owned cache store.
+    fn cxx_store(
+        &self,
+        _ws: &Workspace,
+        _repo: &str,
+        _url: &str,
+        _cancel: &Cancel,
+    ) -> Option<CxxStore> {
+        None
+    }
+    /// Optional compiler cache. Foreground and remote executors default to off.
+    fn stage_ccache(
+        &self,
+        _ws: &Workspace,
+        _source: &crate::recipe::Source,
+        _log_dir: &Path,
+        _cancel: &Cancel,
+    ) -> Option<CxxTools> {
+        None
+    }
+    /// Check a gate checkout for executor-specific prerequisites before its recipe starts.
+    fn gate_preflight(&self, _ws: &Workspace, _log: &Path, _cancel: &Cancel) -> Option<String> {
+        None
+    }
+    /// Prepare the selected step directories and return their parent on this
+    /// executor's host. In-memory executors do not need filesystem backing.
+    fn prepare_step_dirs(&self, ws: &Workspace, _indices: &[usize]) -> Result<String, HostError> {
+        Ok(ws.tmp.clone())
+    }
+    fn step_dialect(&self) -> ssh::Dialect {
+        ssh::Dialect::Posix
+    }
+    /// Run one step, its stdout and stderr together in `log` (a local file).
+    fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun;
+    /// Copy the files matching `patterns` (relative to the step's `cwd`; `$VAR` from
+    /// `env`) into `dest`, stopping at `cancel`; returns the copies.
+    fn collect(
+        &self,
+        ws: &Workspace,
+        cwd: &str,
+        patterns: &[String],
+        env: &[(String, String)],
+        target: ArtifactTarget<'_>,
+        cancel: &Cancel,
+    ) -> Vec<PathBuf>;
+    /// Remove the job directory and its worktree. Always called after `prepare` succeeded.
+    fn cleanup(&self, ws: &Workspace) -> Result<(), HostError>;
+    /// Bind the lane's hub lease `(locks, generation)` to this executor before its takeover
+    /// (BUILD-19: `owner/<locks>.<generation>` on a remote). No-op for executors that do
+    /// not use remote owner markers.
+    fn set_owner(&self, _locks: i128, _generation: u64) -> Result<(), HostError> {
+        Ok(())
+    }
+    /// During a cooperative same-host handover (hgl-ai#1122), temporarily adopt the live
+    /// outgoing builder's active remote owner marker and root generation while it finishes
+    /// its in-flight builds, verifying that marker is still the highest on the remote.
+    fn adopt_owner(
+        &self,
+        _locks: i128,
+        _generation: u64,
+        _root_generation: u64,
+    ) -> Result<(), HostError> {
+        Ok(())
+    }
+    /// Take over what former holders of the executor left running, before anything is
+    /// cleaned (BUILD-19): kill each recorded command, and replace the roots no
+    /// container proves free of a writer. An executor that records nothing takes nothing
+    /// over.
+    /// `cancel` stops it where it waits or runs a child (a provisioning), at a shutdown.
+    fn take_over(&self, _cancel: &Cancel) -> Result<Takeover, HostError> {
+        Ok(Takeover::default())
+    }
+    /// Remove every job directory left by an earlier run of this builder, but those named
+    /// in `keep` (an outgoing builder's, hgl-ai#1122).
+    fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError>;
+    /// Existing Cargo slot directory names in the executor's platform directory.
+    fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError>;
+    /// Absolute directory for a slot's Cargo intermediates on this executor's host.
+    fn cargo_cache_path(&self, slot: &str) -> String;
+    /// Size of a slot in bytes, or zero when Cargo did not create it.
+    fn cargo_cache_size(&self, path: &str) -> Result<u64, HostError>;
+    fn remove_cargo_cache(&self, path: &str) -> Result<(), HostError>;
+    fn probe(&self, tools: &[String]) -> Result<Probe, HostError>;
+    /// An interactive shell in the checkout, with the build's environment.
+    fn shell(&self, ws: &Workspace, env: &[(String, String)]) -> std::io::Result<i32>;
+}
+
+/// What a finished command printed.
+#[derive(Debug, Clone, Default)]
+pub struct Out {
+    pub ok: bool,
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Held while git works on a shared clone; released when dropped.
+pub(crate) type CloneGuard = Box<dyn std::any::Any + Send>;
+
+#[derive(Default)]
+pub(crate) struct CheckoutSource {
+    base: Option<String>,
+    submodules: Option<ssh::ProxySubmodules>,
+}
+
+/// File and git operations on an executor's host, for [`checkout`] and [`remove_job`].
+pub(crate) trait HostOps: Executor {
+    /// The directory of the shared clones under `root`.
+    fn clones_dir(&self, root: &str) -> String {
+        format!("{root}/clones")
+    }
+    /// The directory of the job directories under `root`.
+    fn jobs_dir(&self, root: &str) -> String {
+        format!("{root}/jobs")
+    }
+    /// Exclusive use of the shared clone `clone` (its config, refs and worktrees) for a
+    /// checkout or a removal.
+    fn lock_clone(&self, clone: &str) -> Result<CloneGuard, HostError>;
+    /// [`Self::lock_clone`] without waiting: `None` while another holds it.
+    fn try_lock_clone(&self, clone: &str) -> Result<Option<CloneGuard>, HostError>;
+    fn exists(&self, path: &str) -> Result<bool, HostError>;
+    /// `path` is a directory itself, not a link to one.
+    fn is_dir(&self, path: &str) -> Result<bool, HostError>;
+    fn mkdirs(&self, path: &str) -> Result<(), HostError>;
+    fn remove(&self, path: &str) -> Result<(), HostError>;
+    /// Make the requested origin objects available in the bare checkout. A
+    /// staged source returns the resolved base of a non-train merge.
+    fn fetch_source(&self, clone: &str, _job: &str, c: &Checkout) -> Result<CheckoutSource, Prep> {
+        fetch_origin(self, clone, c)?;
+        Ok(CheckoutSource::default())
+    }
+    fn prepare_submodules(
+        &self,
+        ws: &Workspace,
+        _source: Option<ssh::ProxySubmodules>,
+    ) -> Result<(), Prep> {
+        prepare_submodules(self, ws)
+    }
+    /// Check a worktree job's host-local `source` and return what git is handed to read the
+    /// commit object from. Only a local executor has one.
+    fn worktree_source(&self, _source: &str) -> Result<String, HostError> {
+        Err(HostError::Failed(
+            "a worktree build reads a host-local source; this executor has none".into(),
+        ))
+    }
+}
+
+/// Only the objects and a pinned branch enter the workspace. In particular, Git
+/// configuration, templates, fetch diagnostics and the remote URL stay private to
+/// the checkout transport. The mirror is new for each run and cleaned with its scratch.
+pub(crate) fn stage_git(
+    h: &dyn HostOps,
+    ws: &Workspace,
+    dep: &crate::recipe::GitDependency,
+    url: &str,
+) -> Result<String, HostError> {
+    let mirror = format!("{}/{}", ws.git_dependency_dir(), dep.name);
+    h.mkdirs(&mirror)?;
+    let branch = "refs/heads/pinned";
+    let refspec = format!("+{}:{branch}", dep.rev);
+    for (action, args) in [
+        (
+            "initializing mirror",
+            vec!["init", "--quiet", "--bare", "--template="],
+        ),
+        (
+            "fetching pinned commit",
+            vec![
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--no-recurse-submodules",
+                "--depth=1",
+                "--",
+                url,
+                &refspec,
+            ],
+        ),
+        ("setting mirror HEAD", vec!["symbolic-ref", "HEAD", branch]),
+    ] {
+        match h.git(&mirror, &args) {
+            Ok(out) if out.ok => {}
+            Err(HostError::Unreachable(_)) => return Err(HostError::Unreachable(action.into())),
+            _ => return Err(HostError::Failed(action.into())),
+        }
+    }
+    Ok(mirror)
+}
+
+fn first_line(s: &str) -> &str {
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("no message")
+}
+
+/// The job directory of build `id` under `root`.
+pub fn job_dir(root: &str, id: &str) -> String {
+    format!("{root}/jobs/{id}")
+}
+
+/// Require Git to report the commit it resolved. An empty successful exit is
+/// insufficient to establish that a remote fetch or worktree has the object.
+fn resolve_commit(
+    h: &(impl Executor + ?Sized),
+    cwd: &str,
+    rev: &str,
+) -> Result<Option<String>, HostError> {
+    let out = h.git(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )?;
+    let sha = out.stdout.trim_start_matches('\u{feff}').trim();
+    Ok((out.ok && crate::check_head(sha).is_ok()).then(|| sha.to_owned()))
+}
+
+fn resolve_origin_base(h: &dyn HostOps, clone: &str, base: &str) -> Result<String, Prep> {
+    if let Some(sha) = resolve_commit(h, clone, &format!("refs/remotes/origin/{base}"))? {
+        return Ok(sha);
+    }
+    resolve_commit(h, clone, base)?.ok_or_else(|| {
+        Prep::NotRun(format!(
+            "base {base:?} is neither a branch of origin nor a commit"
+        ))
+    })
+}
+
+fn fetch_checkout(
+    h: &(impl HostOps + ?Sized),
+    clone: &str,
+    repo: &str,
+    args: &[&str],
+) -> Result<(), Prep> {
+    let out = h.git(clone, args)?;
+    if out.ok {
+        return Ok(());
+    }
+    let detail = out
+        .stderr
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or("no message");
+    let status = out
+        .code
+        .map_or_else(|| "no exit code".into(), |code| format!("exit {code}"));
+    let detail = crate::redact::single_line(detail, 220);
+    Err(Prep::NotRun(format!(
+        "fetching {repo} ({status}): {detail}"
+    )))
+}
+
+/// Fetch through the host's configured Git transport, including PR and train pins.
+fn fetch_origin(h: &(impl HostOps + ?Sized), clone: &str, c: &Checkout) -> Result<(), Prep> {
+    let origin = h.git(clone, &["remote", "get-url", "origin"])?;
+    let set = if origin.ok && origin.stdout.trim() == c.url {
+        Out {
+            ok: true,
+            ..Out::default()
+        }
+    } else if origin.ok {
+        h.git(clone, &["remote", "set-url", "origin", &c.url])?
+    } else {
+        h.git(clone, &["remote", "add", "origin", &c.url])?
+    };
+    if !set.ok {
+        return Err(Prep::NotRun(format!(
+            "git remote: {}",
+            first_line(&set.stderr)
+        )));
+    }
+    fetch_checkout(h, clone, &c.repo, &["fetch", "--quiet", "origin"])?;
+    let has = |rev: &str| -> Result<bool, HostError> {
+        Ok(resolve_commit(h, clone, rev)?.as_deref() == Some(rev))
+    };
+    if !has(&c.head)?
+        && let Some(source) = &c.worktree
+    {
+        fetch_worktree(h, clone, source, &c.head)?;
+    }
+    if !has(&c.head)? && c.issue > 0 {
+        let r = format!("+refs/pull/{0}/head:refs/remotes/origin/pr/{0}", c.issue);
+        h.git(clone, &["fetch", "--quiet", "origin", &r])?;
+    }
+    if !has(&c.head)? {
+        fetch_checkout(h, clone, &c.repo, &["fetch", "--quiet", "origin", &c.head])?;
+        if !has(&c.head)? {
+            return Err(Prep::NotRun(format!(
+                "head {} is missing from the {} clone after fetch",
+                &c.head[..c.head.len().min(12)],
+                c.repo
+            )));
+        }
+    }
+    for sha in &c.train_base {
+        if !has(sha)? {
+            fetch_checkout(h, clone, &c.repo, &["fetch", "--quiet", "origin", sha])?;
+        }
+    }
+    Ok(())
+}
+
+/// Reconstruct the coordinator's clean merges using only commits from origin.
+fn project_base(
+    h: &dyn HostOps,
+    clone: &str,
+    parts: &[String],
+    expected: &str,
+) -> Result<String, Prep> {
+    let mut ahead = parts[0].clone();
+    for head in &parts[1..] {
+        let merged = h.git(
+            clone,
+            &[
+                &format!("--attr-source={head}"),
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                head,
+                &ahead,
+            ],
+        )?;
+        let tree = merged.stdout.trim();
+        if !merged.ok || crate::check_head(tree).is_err() {
+            return Err(Prep::NotRun(
+                "could not reproduce projected train merge".into(),
+            ));
+        }
+        let commit = h.git(clone, &crate::build::train_commit_args(tree, head, &ahead))?;
+        ahead = commit.stdout.trim().to_string();
+        if !commit.ok || crate::check_head(&ahead).is_err() {
+            return Err(Prep::NotRun(
+                "could not reproduce projected train commit".into(),
+            ));
+        }
+    }
+    if ahead != expected {
+        return Err(Prep::NotRun(
+            "projected train base differs from request".into(),
+        ));
+    }
+    Ok(ahead)
+}
+
+/// Check out `c` under `root`: a bare clone per repository (`clones/<repo>`, fetched),
+/// and `jobs/<id>/src` (or the slot's `src`) a detached worktree at `head`, or at `base`
+/// with `head` merged.
+pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Workspace, Prep> {
+    let clone = format!("{}/{}", h.clones_dir(root), c.repo);
+    let job = match &c.slot {
+        Some(slot) => slot.clone(),
+        None if c.shell => format!("{root}/shells/{}", c.id),
+        None => format!("{}/{}", h.jobs_dir(root), c.id),
+    };
+    let src = format!("{job}/src");
+    // One checkout or removal at a time on the shared clone: git locks its config and
+    // refs and fails a second writer at once.
+    let _guard = h.lock_clone(&clone)?;
+    if !h.exists(&format!("{clone}/HEAD"))? {
+        h.mkdirs(&clone)?;
+        let o = h.git(&clone, &["init", "--quiet", "--bare"])?;
+        if !o.ok {
+            return Err(Prep::NotRun(format!("git init: {}", first_line(&o.stderr))));
+        }
+    }
+    // A shared clone whose `core.bare` is not a boolean (hgl-ai#1078) is refused before
+    // any use: git would read its working tree from the wrong place.
+    let bare = h
+        .git(&clone, &["config", "--type=bool", "--get", "core.bare"])
+        .map_err(|err| match err {
+            HostError::Failed(why) => Prep::NotRun(format!(
+                "checking whether the {} clone is bare: {why}",
+                c.repo
+            )),
+            HostError::Unreachable(why) => Prep::Unreachable(format!(
+                "checking whether the {} clone is bare: {why}",
+                c.repo
+            )),
+        })?;
+    if !bare.ok || bare.stdout.trim() != "true" {
+        return Err(Prep::NotRun(format!(
+            "clone of {} is not a bare repository: core.bare is not the boolean true",
+            c.repo
+        )));
+    }
+    let CheckoutSource {
+        base: staged_base,
+        submodules,
+    } = h.fetch_source(&clone, &job, c)?;
+    if resolve_commit(h, &clone, &c.head)?.as_deref() != Some(c.head.as_str()) {
+        return Err(Prep::NotRun(format!(
+            "head {} is missing from the {} clone after fetch",
+            &c.head[..c.head.len().min(12)],
+            c.repo
+        )));
+    }
+    let start = match &c.base {
+        None => c.head.clone(),
+        Some(b) if !c.train_base.is_empty() => {
+            for sha in &c.train_base {
+                if resolve_commit(h, &clone, sha)?.as_deref() != Some(sha.as_str()) {
+                    return Err(Prep::NotRun(
+                        "a projected train commit is missing after fetch".into(),
+                    ));
+                }
+            }
+            project_base(h, &clone, &c.train_base, b)?
+        }
+        Some(b) => match staged_base {
+            Some(sha) => {
+                if resolve_commit(h, &clone, &sha)?.as_deref() != Some(sha.as_str()) {
+                    return Err(Prep::NotRun(
+                        "the staged base commit is missing after fetch".into(),
+                    ));
+                }
+                sha
+            }
+            None => resolve_origin_base(h, &clone, b)?,
+        },
+    };
+    let ws = Workspace {
+        src: src.clone(),
+        build: format!("{job}/build"),
+        tmp: format!("{job}/tmp"),
+        job: Some(job.clone()),
+        clone: Some(clone.clone()),
+        base_sha: c.base.as_ref().map(|_| start.clone()),
+        slot: c.slot.is_some(),
+    };
+    let in_place = if ws.slot {
+        h.remove(&ws.build)?;
+        h.remove(&ws.tmp)?;
+        let updated = update_in_place(h, &clone, &src, &[&start, &c.head])?;
+        if !updated {
+            h.remove(&src)?;
+        }
+        updated
+    } else {
+        h.remove(&job)?;
+        false
+    };
+    h.mkdirs(&ws.build)?;
+    h.mkdirs(&ws.tmp)?;
+    let _ = h.git(&clone, &["worktree", "prune"])?;
+    if !in_place {
+        let add = h.git(
+            &clone,
+            &["worktree", "add", "--quiet", "--detach", &src, &start],
+        )?;
+        if !add.ok {
+            let _ = remove_job_locked(h, &ws);
+            return Err(Prep::NotRun(format!(
+                "git worktree add: {}",
+                first_line(&add.stderr)
+            )));
+        }
+    }
+    let checked_out = resolve_commit(h, &src, "HEAD");
+    if !matches!(&checked_out, Ok(Some(sha)) if sha == &start) {
+        let _ = remove_job_locked(h, &ws);
+        checked_out?;
+        return Err(Prep::NotRun(format!(
+            "the {} worktree did not resolve to {} after checkout",
+            c.repo,
+            &start[..start.len().min(12)]
+        )));
+    }
+    if c.base.is_some() {
+        let msg = format!(
+            "Build merge of {} onto {}",
+            &c.head[..12],
+            &start[..start.len().min(12)]
+        );
+        let identity = c.author.git_commit_config();
+        let mut args: Vec<&str> = identity.iter().map(String::as_str).collect();
+        args.extend(["merge", "--quiet", "--no-edit", "-m", &msg, &c.head]);
+        let m = h.git(&src, &args)?;
+        if !m.ok {
+            let _ = h.git(&src, &["merge", "--abort"]);
+            let _ = remove_job_locked(h, &ws);
+            return Err(Prep::NotRun(format!(
+                "head {} does not merge onto {}",
+                &c.head[..12],
+                c.base.as_deref().unwrap_or("base")
+            )));
+        }
+    }
+    if let Err(e) = h.prepare_submodules(&ws, submodules) {
+        let _ = remove_job_locked(h, &ws);
+        return Err(e);
+    }
+    Ok(ws)
+}
+
+fn prepare_submodules(h: &(impl HostOps + ?Sized), ws: &Workspace) -> Result<(), Prep> {
+    if h.exists(&format!("{}/.gitmodules", ws.src))? {
+        let s = h.git(
+            &ws.src,
+            &["submodule", "update", "--init", "--recursive", "--quiet"],
+        )?;
+        if !s.ok {
+            return Err(Prep::NotRun(format!(
+                "submodules: {}",
+                first_line(&s.stderr)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Fetch the worktree job's commit object `head` into the shared `clone` from the host-local
+/// `source` (a git directory or a bundle, checked by [`HostOps::worktree_source`]). Git only
+/// reads the source: it writes no ref, no `FETCH_HEAD` and nothing in the requester's
+/// worktree, index or branches, and takes no option from the path (it follows `--`). Only
+/// the `file` transport is allowed, so no path is read as a remote or a helper. A builder of
+/// another OS user needs only read access to the source, a git directory or a bundle: the
+/// fetch runs `upload-pack`, which does not apply the ownership check of `safe.directory`
+/// (tested with a simulated foreign owner).
+fn fetch_worktree(
+    h: &(impl HostOps + ?Sized),
+    clone: &str,
+    source: &str,
+    head: &str,
+) -> Result<(), Prep> {
+    let path = h.worktree_source(source)?;
+    let o = h.git(
+        clone,
+        &[
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.file.allow=always",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--",
+            &path,
+            head,
+        ],
+    )?;
+    let has = resolve_commit(h, clone, head)?.as_deref() == Some(head);
+    if !o.ok || !has {
+        return Err(Prep::NotRun(format!(
+            "worktree commit {} is not in its source: {}",
+            &head[..head.len().min(12)],
+            first_line(&o.stderr)
+        )));
+    }
+    Ok(())
+}
+
+/// Move a slot's existing checkout to `start` (the first of `next`, the commits the
+/// job checks out), discarding what the last build left: git writes only the files
+/// that differ. `false` when there is no usable checkout.
+///
+/// The last build's steps could write the checkout, so no git runs in it before its
+/// `.git` is written again from the clone, which steps cannot write (a planted
+/// repository's configuration would run commands outside the step's profile). A
+/// checkout that is not a directory of the slot's own (a link elsewhere) is made
+/// again. So is one where the last checkout or a commit of this job has submodules:
+/// git trusts a submodule's `.git` in the same way, and `clean` never removes a
+/// `.git` a step left in a tracked directory, which a later commit can make a
+/// submodule.
+fn update_in_place(
+    h: &dyn HostOps,
+    clone: &str,
+    src: &str,
+    next: &[&str],
+) -> Result<bool, HostError> {
+    let dot_git = format!("{src}/.git");
+    if !h.is_dir(src)? || !h.exists(&dot_git)? {
+        return Ok(false);
+    }
+    h.remove(&dot_git)?;
+    // Its status says nothing: it also reports the `.git` it has just written.
+    let _ = h.git(clone, &["worktree", "repair", src])?;
+    if !h.exists(&dot_git)? {
+        return Ok(false);
+    }
+    let Some(head) = resolve_commit(h, src, "HEAD")? else {
+        return Ok(false);
+    };
+    for commit in std::iter::once(head.as_str()).chain(next.iter().copied()) {
+        let modules = format!("{commit}:.gitmodules");
+        if h.git(clone, &["cat-file", "-e", &modules])?.ok {
+            return Ok(false);
+        }
+    }
+    let start = next[0];
+    for args in [
+        &["reset", "--hard", "--quiet"][..],
+        &["checkout", "--force", "--detach", "--quiet", start],
+        &["clean", "-ffdxq"],
+    ] {
+        if !h.git(src, args)?.ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Remove a job's worktree and directory; of a slot, only its `build` and `tmp`.
+pub(crate) fn remove_job(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostError> {
+    let _guard = match &ws.clone {
+        Some(c) => Some(h.lock_clone(c)?),
+        None => None,
+    };
+    remove_job_locked(h, ws)
+}
+
+/// [`remove_job`] with the clone already locked (inside [`checkout`]).
+fn remove_job_locked(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostError> {
+    let Some(job) = &ws.job else { return Ok(()) };
+    if ws.slot {
+        h.remove(&ws.build)?;
+        return h.remove(&ws.tmp);
+    }
+    if let Some(clone) = &ws.clone
+        && h.exists(&format!("{clone}/HEAD"))?
+    {
+        let _ = h.git(clone, &["worktree", "remove", "--force", &ws.src])?;
+    }
+    h.remove(job)?;
+    if let Some(clone) = &ws.clone
+        && h.exists(&format!("{clone}/HEAD"))?
+    {
+        let _ = h.git(clone, &["worktree", "prune"])?;
+    }
+    Ok(())
+}
+
+/// Expand `$VAR` and `${VAR}` from `env` (others are left as written).
+pub fn expand_vars(s: &str, env: &[(String, String)]) -> String {
+    let get = |k: &str| {
+        env.iter()
+            .rev()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.clone())
+    };
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let (name, used) = if let Some(b) = after.strip_prefix('{') {
+            match b.find('}') {
+                Some(e) => (&b[..e], e + 2),
+                None => ("", 0),
+            }
+        } else {
+            let e = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            (&after[..e], e)
+        };
+        match (name.is_empty(), get(name)) {
+            (false, Some(v)) => {
+                out.push_str(&v);
+                rest = &after[used..];
+            }
+            _ => {
+                out.push('$');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `*` and `?` within one path segment.
+pub fn wildcard(pattern: &str, name: &str) -> bool {
+    fn go(p: &[u8], n: &[u8]) -> bool {
+        match (p.first(), n.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
+            (Some(b'?'), Some(_)) => go(&p[1..], &n[1..]),
+            (Some(a), Some(b)) if a == b => go(&p[1..], &n[1..]),
+            _ => false,
+        }
+    }
+    go(pattern.as_bytes(), name.as_bytes())
+}
+
+/// Bound on the artifacts kept of one step.
+pub const ARTIFACT_LIMIT: u64 = 256 << 20;
+pub const ARTIFACT_FILES: usize = 100;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vars_and_wildcards() {
+        let env = vec![("B".to_string(), "/b".to_string())];
+        assert_eq!(expand_vars("$B/x.xml", &env), "/b/x.xml");
+        assert_eq!(expand_vars("${B}x/$NONE", &env), "/bx/$NONE");
+        assert_eq!(expand_vars("a$", &env), "a$");
+        assert!(wildcard("*.xml", "ctest.xml"));
+        assert!(wildcard("t?st-*.xml", "test-1.xml"));
+        assert!(!wildcard("*.xml", "ctest.xml.bak"));
+    }
+
+    #[test]
+    fn cancel_hooks() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let c = Cancel::default();
+        let n = Arc::new(AtomicU32::new(0));
+        let n2 = n.clone();
+        let h = c.hook(move || {
+            n2.fetch_add(1, Ordering::SeqCst);
+        });
+        let n3 = n.clone();
+        let gone = c.hook(move || {
+            n3.fetch_add(10, Ordering::SeqCst);
+        });
+        drop(gone);
+        c.cancel();
+        c.cancel();
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        let n4 = n.clone();
+        let _late = c.hook(move || {
+            n4.fetch_add(100, Ordering::SeqCst);
+        });
+        assert_eq!(n.load(Ordering::SeqCst), 101);
+        drop(h);
+    }
+}

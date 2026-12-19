@@ -1,0 +1,2995 @@
+//! This host: steps run as `sh -c RUN` under `hgl-ai cap` (memory and time), checkouts
+//! under `<work_root>/builder/`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::build::Platform;
+use crate::cap::{CapSpec, Method};
+use crate::git::Git;
+
+pub(crate) mod ccache;
+mod hgraph_sdk;
+
+use super::launch::Launcher;
+use super::{
+    ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, CargoPaths, Checkout, Executor, HostError, HostOps,
+    Out, Prep, Probe, StepRun, StepSpec, Takeover, Unremoved, Workspace, checkout, expand_vars,
+    remove_job, wildcard,
+};
+
+pub struct Local {
+    platform: Platform,
+    /// `<work_root>/builder`: clones and job directories.
+    root: PathBuf,
+    cxx_cache_bytes: u64,
+    sdk: BTreeMap<String, String>,
+    sdk_adoption: hgraph_sdk::Adoption,
+    git: Git,
+    require_seatbelt: bool,
+    proxy_port: u16,
+    /// The source directories claimed for live builds, by build directory
+    /// (hgl-ai#636): each lock is held until the build's cleanup, or its process ends.
+    source_holds: std::sync::Mutex<Vec<(String, super::source::Hold)>>,
+    /// Starts every child that can change the executor (BUILD-19).
+    launcher: Launcher,
+    /// A recorded lane's generation of replaceable roots: `jobs.<n>` and `clone.<n>`.
+    /// `None`: `jobs/` and `clones/`, as a foreground build and `build shell` use them.
+    generation: Option<AtomicU64>,
+    /// A shared hold on the current generation (`generation.<n>.lock`) for this process's
+    /// life: cleanup deletes a generation's roots only when no process holds it, so an
+    /// outgoing builder's clone outlives a replacing takeover (hgl-ai#1122, #778 r3 F2).
+    generation_hold: std::sync::Mutex<Option<crate::lock::FileLock>>,
+    /// `[builder] rust_default`: the default of each toolchain root the lane owns.
+    rust_default: Option<String>,
+    /// `[builder] rust`: `false`, the lane's own rustup home is left unprovisioned.
+    rust: bool,
+    /// Where the lane finds `cargo` and `rustup`, and the host's own rustup home, to
+    /// provision its own; `None`: this process's `PATH` and `RUSTUP_HOME` (else
+    /// the home's rustup home).
+    toolchain_host: Option<(std::ffi::OsString, Option<PathBuf>)>,
+    /// The `hgl-ai` the Seatbelt fetch probe's observer runs as; `None`: this process,
+    /// the builder service itself.
+    probe_observer: Option<PathBuf>,
+}
+
+/// The file naming a recorded lane's generation of roots.
+const GENERATION: &str = "generation";
+/// How long `podman info` may take before its step is not run (hgl-ai#1842), and its cap.
+const PODMAN_PROBE_LIMIT: Duration = Duration::from_secs(60);
+const PODMAN_PROBE_MEM: u64 = 2 << 30;
+
+impl Local {
+    pub fn new(root: PathBuf, sdk: BTreeMap<String, String>, git: Git) -> Local {
+        Local {
+            platform: Platform::current().unwrap_or(Platform::Linux),
+            root,
+            cxx_cache_bytes: 0,
+            sdk,
+            sdk_adoption: Default::default(),
+            git,
+            require_seatbelt: false,
+            proxy_port: 0,
+            source_holds: Default::default(),
+            launcher: Launcher::unrecorded(),
+            generation: None,
+            generation_hold: Default::default(),
+            rust_default: None,
+            rust: true,
+            toolchain_host: None,
+            probe_observer: None,
+        }
+    }
+
+    pub(crate) fn cxx_cache_gib(mut self, gib: u32) -> Self {
+        self.cxx_cache_bytes = u64::from(gib) << 30;
+        self
+    }
+
+    pub fn proxy_port(mut self, port: std::num::NonZeroU16) -> Self {
+        self.proxy_port = port.get();
+        self
+    }
+
+    pub fn require_seatbelt(mut self, required: bool) -> Self {
+        self.require_seatbelt = required;
+        self
+    }
+
+    /// A builder service's lane (docs/build.md §2b, BUILD-19): every child recorded in
+    /// `<root>/records`, its container a slice where cgroups prove it empty, else a
+    /// session; job directories and clones in the lane's current generation of roots.
+    pub fn recorded(self) -> std::io::Result<Self> {
+        self.recorded_with(Method::Rlimit)
+    }
+
+    /// [`Local::recorded`] with the containers of `method`.
+    pub fn recorded_with(mut self, method: Method) -> std::io::Result<Self> {
+        let n = read_generation(&self.root)?;
+        self.launcher = Launcher::recorded(self.root.join("records"), method);
+        self.generation = Some(AtomicU64::new(n));
+        self.hold_generation(n)?;
+        Ok(self)
+    }
+
+    /// `[builder] rust_default`: the toolchain provisioned as the default of each
+    /// toolchain root the lane owns (BUILD-19).
+    pub fn rust_default(mut self, channel: Option<String>) -> Self {
+        self.rust_default = channel;
+        self
+    }
+
+    /// `[builder] rust`: `false` for a builder that builds no Rust: its own rustup home
+    /// is owned and replaced but not provisioned (no toolchain is seeded or installed).
+    pub fn rust(mut self, rust: bool) -> Self {
+        self.rust = rust;
+        self
+    }
+
+    /// The `PATH` where the lane finds `cargo` and `rustup` to provision its rustup
+    /// home, and the host's own rustup home it may copy the default from (read only).
+    pub fn toolchain_host(
+        mut self,
+        path: std::ffi::OsString,
+        rustup_home: Option<PathBuf>,
+    ) -> Self {
+        self.toolchain_host = Some((path, rustup_home));
+        self
+    }
+
+    /// The `hgl-ai` executable the Seatbelt fetch probe's observer runs as, for a process
+    /// that is not `hgl-ai` itself (a test binary).
+    pub fn probe_observer(mut self, hgl_ai: PathBuf) -> Self {
+        self.probe_observer = Some(hgl_ai);
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Hold generation `n` (shared) in place of the one held.
+    fn hold_generation(&self, n: u64) -> std::io::Result<()> {
+        let hold = crate::lock::FileLock::shared(&generation_lock(&self.root, n))?;
+        *self
+            .generation_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hold);
+        Ok(())
+    }
+
+    /// The lane's root `<kind>.<n>` of its current generation, when recorded.
+    fn generation_dir(&self, kind: &str) -> Option<PathBuf> {
+        self.generation()
+            .map(|n| self.root.join(format!("{kind}.{n}")))
+    }
+
+    /// The lane's own rustup home, `toolchain.<n>`, when it owns one: a recorded lane
+    /// whose containers prove nothing. A descendant of a step or an install may outlive
+    /// it there, so the lane replaces the rustup home with its other roots, and never
+    /// lets its children write one it does not own (BUILD-19). A proving lane uses the
+    /// account's: no writer of a former holder is left at its takeover.
+    pub fn toolchain_dir(&self) -> Option<PathBuf> {
+        (self.launcher.proves_empty() == Some(false))
+            .then(|| self.generation_dir("toolchain"))
+            .flatten()
+    }
+
+    /// The lane's own fetch cache, `fetch.<n>`, when recorded.
+    pub fn fetch_dir(&self) -> Option<PathBuf> {
+        self.generation_dir("fetch")
+    }
+
+    /// The rustup home this lane's children use: its own, canonical (as the profiles
+    /// grant it), else the account's (`RUSTUP_HOME`, else the home's).
+    fn children_rustup_home(&self, home: &Path) -> Option<PathBuf> {
+        match self.toolchain_dir() {
+            Some(dir) => dir.canonicalize().ok(),
+            None => crate::cache::fetch_env::rustup_home(home),
+        }
+    }
+
+    /// The roots a profiled step and fetch are composed on: the lane's own generation
+    /// when recorded, else the builder account's.
+    fn seatbelt_roots(&self, home: &Path) -> crate::cache::StepRoots {
+        match (self.generation_dir("stepcache"), self.fetch_dir()) {
+            (Some(cache), Some(fetch)) => crate::cache::StepRoots {
+                cache,
+                fetch,
+                rustup_home: self.children_rustup_home(home),
+            },
+            _ => crate::cache::StepRoots {
+                cache: crate::cache::builder_cache(home),
+                fetch: crate::cache::fetch_cache(home),
+                rustup_home: crate::cache::fetch_env::rustup_home(home),
+            },
+        }
+    }
+
+    /// Where verified recipe source archives are kept: `sources.<n>`, or `sources`.
+    fn sources_dir(&self) -> PathBuf {
+        self.generation_dir("sources")
+            .unwrap_or_else(|| self.root.join("sources"))
+    }
+
+    /// The lane's writable roots of its current generation: the lane's directory, its
+    /// records, job directories, clones, build slots, fetch cache, step cache, source
+    /// archives and, where it owns one, rustup home. Each is made where missing, one
+    /// level at a time below the lane's directory, and must be a directory, not a link,
+    /// of this process's user: else the lane does not serve.
+    fn own_roots(&self) -> Result<(), HostError> {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        let refuse = |p: &Path, why: &str| {
+            HostError::Failed(format!("this lane does not serve: {} {why}", p.display()))
+        };
+        let own = |p: &Path, make: bool| -> Result<(), HostError> {
+            match std::fs::symlink_metadata(p) {
+                Ok(m) if m.file_type().is_symlink() => Err(refuse(p, "is a link")),
+                Ok(m) if !m.is_dir() => Err(refuse(p, "is not a directory")),
+                Ok(m) if m.uid() != me => Err(refuse(p, "belongs to another user")),
+                Ok(_) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && make => {
+                    match std::fs::create_dir(p) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                        Err(e) => Err(refuse(p, &format!("cannot be made: {e}"))),
+                    }
+                    .and_then(|()| match std::fs::symlink_metadata(p) {
+                        Ok(m) if m.is_dir() && !m.file_type().is_symlink() && m.uid() == me => {
+                            Ok(())
+                        }
+                        _ => Err(refuse(p, "is not a directory of its own")),
+                    })
+                }
+                Err(e) => Err(refuse(p, &format!("cannot be read: {e}"))),
+            }
+        };
+        std::fs::create_dir_all(&self.root)
+            .map_err(|e| refuse(&self.root, &format!("cannot be made: {e}")))?;
+        own(&self.root, false)?;
+        let mut roots = vec![
+            self.root.join("records"),
+            self.jobs_dir(),
+            self.clones_dir(),
+            self.cargo_cache_dir(),
+        ];
+        roots.extend(
+            ["fetch", "stepcache", "sources"]
+                .iter()
+                .filter_map(|k| self.generation_dir(k)),
+        );
+        roots.extend(self.toolchain_dir());
+        for r in &roots {
+            let rel = r
+                .strip_prefix(&self.root)
+                .map_err(|_| refuse(r, "is outside the lane"))?;
+            let mut p = self.root.clone();
+            for part in rel.components() {
+                p.push(part);
+                own(&p, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Provision the lane's own rustup home before it takes a job (BUILD-19): refused
+    /// when the root is not the lane's (a link, another user's), or when there is no
+    /// default to give it.
+    fn provision(&self, cancel: &Cancel) -> Result<Option<String>, HostError> {
+        let Some(dir) = self.toolchain_dir() else {
+            return Ok(None);
+        };
+        if !self.rust {
+            // Owned, replaced and named to its children (own_roots made it): nothing to
+            // seed for a builder that builds no Rust (hgl-ai#778 r3 7203).
+            return Ok(None);
+        }
+        let refuse = |why: String| HostError::Failed(format!("this lane does not serve: {why}"));
+        let home = crate::cache::service_home().map_err(|e| refuse(e.to_string()))?;
+        let (path, host) = match &self.toolchain_host {
+            Some((path, host)) => (path.clone(), host.clone()),
+            None => (
+                std::env::var_os("PATH").unwrap_or_default(),
+                crate::cache::fetch_env::rustup_home(&home),
+            ),
+        };
+        let Some(rustup) = crate::cache::fetch_env::find_on_path(&path, "cargo")
+            .and_then(|cargo| crate::cache::fetch_env::rustup_proxy(&cargo, &path))
+        else {
+            // No rustup: no child writes a rustup home.
+            return Ok(None);
+        };
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) => {
+                use std::os::unix::fs::MetadataExt as _;
+                // SAFETY: geteuid has no preconditions.
+                let me = unsafe { libc::geteuid() };
+                if !m.is_dir() || m.file_type().is_symlink() || m.uid() != me {
+                    return Err(refuse(format!(
+                        "its rustup home {} is not a directory of its own",
+                        dir.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| refuse(format!("{}: {e}", dir.display())))?;
+            }
+            Err(e) => return Err(refuse(format!("{}: {e}", dir.display()))),
+        }
+        if host
+            .as_deref()
+            .is_some_and(|h| dir.canonicalize().is_ok_and(|d| d == h))
+        {
+            return Err(refuse(format!(
+                "its rustup home {} is the host's own",
+                dir.display()
+            )));
+        }
+        let channel = match &self.rust_default {
+            Some(c) if super::toolchain::default_channel_ok(c) => c.clone(),
+            Some(c) => {
+                return Err(refuse(format!(
+                    "[builder] rust_default {:?} is not a channel",
+                    crate::redact::single_line(c, 64)
+                )));
+            }
+            None => {
+                // The host's own default, read and never written: `RUSTUP_TOOLCHAIN` of
+                // this process (where the host is its own), else what its rustup home's
+                // settings name.
+                let env = self
+                    .toolchain_host
+                    .is_none()
+                    .then(|| std::env::var("RUSTUP_TOOLCHAIN").ok())
+                    .flatten()
+                    .filter(|t| super::toolchain::toolchain_name_ok(t));
+                match (env, host.as_deref()) {
+                    (Some(t), _) => t,
+                    (None, Some(h)) => super::toolchain::host_default(h).map_err(|why| {
+                        refuse(format!(
+                            "no toolchain to provision: [builder] rust_default is not set, RUSTUP_TOOLCHAIN is not set, and the host's rustup home {why}"
+                        ))
+                    })?,
+                    (None, None) => {
+                        return Err(refuse(
+                            "no toolchain to provision: [builder] rust_default is not set, RUSTUP_TOOLCHAIN is not set, and no host rustup home resolves (RUSTUP_HOME, else the home's)"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+        };
+        let p = super::toolchain::Provision {
+            rustup: &rustup,
+            home: &home,
+            rustup_home: &dir,
+            channel: &channel,
+            host: host.as_deref(),
+            launcher: &self.launcher,
+        };
+        super::toolchain::provision_default(&p, cancel)
+            .map(Some)
+            .map_err(refuse)
+    }
+
+    /// The lane's current generation of roots, when recorded.
+    pub fn generation(&self) -> Option<u64> {
+        self.generation.as_ref().map(|g| g.load(Ordering::SeqCst))
+    }
+
+    /// Where job directories are made: `jobs.<n>`, or `jobs` unrecorded.
+    pub fn jobs_dir(&self) -> PathBuf {
+        match self.generation() {
+            Some(n) => self.root.join(format!("jobs.{n}")),
+            None => self.root.join("jobs"),
+        }
+    }
+
+    /// Where the shared clones are: `clone.<n>`, or `clones` unrecorded.
+    pub fn clones_dir(&self) -> PathBuf {
+        match self.generation() {
+            Some(n) => self.root.join(format!("clone.{n}")),
+            None => self.root.join("clones"),
+        }
+    }
+
+    /// The root directories of generations older than the current one, and of the layout
+    /// before them: `jobs.<k>`, `clone.<k>`, `fetch.<k>`, `toolchain.<k>`,
+    /// `stepcache.<k>`, `sources.<k>` and `jobs` (not `clones`, which `build shell` uses). Never a newer one: a former holder that survives its takeover never reaches
+    /// its successor's roots.
+    fn older_generations(&self) -> Result<Vec<(String, u64, PathBuf)>, HostError> {
+        let Some(current) = self.generation() else {
+            return Ok(Vec::new());
+        };
+        let rd = match std::fs::read_dir(&self.root) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(HostError::Failed(format!(
+                    "listing {}: {e}",
+                    self.root.display()
+                )));
+            }
+        };
+        let older = |name: &str, prefix: &str| {
+            name.strip_prefix(prefix)
+                .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|n| n.parse::<u64>().ok())
+                .filter(|k| *k < current)
+        };
+        Ok(rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let lane_root = [
+                    "jobs.",
+                    "clone.",
+                    "fetch.",
+                    "toolchain.",
+                    "stepcache.",
+                    "sources.",
+                ]
+                .iter()
+                .find_map(|kind| older(&name, kind));
+                // `jobs/`, from before generations, is generation 0.
+                let k = if name == "jobs" { Some(0) } else { lane_root };
+                k.map(|k| (name, k, e.path()))
+            })
+            .collect())
+    }
+
+    /// What a Git command may write: the clones, and the job directories and build slots
+    /// its worktrees are in.
+    fn git_roots(&self) -> [PathBuf; 3] {
+        [self.clones_dir(), self.jobs_dir(), self.cargo_cache_dir()]
+    }
+
+    /// Podman writes under `XDG_RUNTIME_DIR` before any command, which a seat's turn
+    /// sandbox holds read-only: ask it for anything, and report its last error line.
+    /// Scheduling waits for the answer, so it has `limit` and ends with the build.
+    fn podman_blocked(
+        &self,
+        podman: &Path,
+        limit: Duration,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> Option<String> {
+        let mut cmd = Command::new(podman);
+        cmd.args(["info", "--format", "{{.Host.Arch}}"]);
+        let spec = CapSpec::new(PODMAN_PROBE_MEM)
+            .with_time(limit)
+            .with_address_limit(false);
+        let run = match self.launcher.start("tool", &[]) {
+            Ok(launch) => launch.run(&cmd, spec, log, cancel),
+            Err(e) => StepRun {
+                error: Some(e.to_string()),
+                ..StepRun::default()
+            },
+        };
+        let why = if let Some(limit_reached) = run.limit {
+            format!(
+                "reached its {limit_reached} limit ({} allowed)",
+                crate::cap::format_duration(limit)
+            )
+        } else if let Some(error) = run.error {
+            error
+        } else if run.exit == Some(0) && !run.stopped {
+            return None;
+        } else {
+            std::fs::read(log)
+                .ok()
+                .and_then(|bytes| {
+                    String::from_utf8_lossy(&bytes)
+                        .lines()
+                        .rfind(|l| !l.trim().is_empty())
+                        .map(|l| l.trim().to_string())
+                })
+                .unwrap_or_else(|| format!("exit {:?}", run.exit))
+        };
+        Some(format!(
+            "`podman info` failed here ({why}); run this step on a builder \
+             (`build run --platform linux`)"
+        ))
+    }
+
+    /// As `crate::git::Git` runs it: its program and environment, none of the
+    /// caller's repository variables, no prompt, the C locale.
+    fn git_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(&self.git.program);
+        cmd.args(args)
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .envs(self.git.env.iter().map(|(k, v)| (k, v)))
+            .env_remove("GIT_AUTHOR_NAME")
+            .env_remove("GIT_AUTHOR_EMAIL")
+            .env_remove("GIT_COMMITTER_NAME")
+            .env_remove("GIT_COMMITTER_EMAIL")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C");
+        cmd
+    }
+
+    fn capture_git(&self, cmd: &Command) -> std::io::Result<std::process::Output> {
+        let roots = self.git_roots();
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        self.launcher.start("git", &roots)?.capture(cmd)
+    }
+
+    /// Never grant a step its logs or the rest of the task place.
+    fn step_roots(ws: &Workspace, cargo: Option<&CargoPaths>) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = [&ws.src, &ws.build, &ws.tmp]
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        match cargo {
+            Some(CargoPaths::BuilderLease(slot)) => roots.push(slot.clone()),
+            Some(CargoPaths::Task { home }) => roots.push(home.clone()),
+            None => {}
+        }
+        roots
+    }
+
+    /// Run a step's `cmd`, recorded, with its log as stdout and stderr.
+    fn run_step_cmd(
+        &self,
+        ws: &Workspace,
+        step: &StepSpec,
+        cmd: impl FnOnce(&mut super::launch::Launch) -> std::io::Result<Command>,
+        spec: CapSpec,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> std::io::Result<StepRun> {
+        let roots = Self::step_roots(ws, step.cargo.as_ref());
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        let mut launch = self.launcher.start("step", &roots)?;
+        let cmd = cmd(&mut launch)?;
+        Ok(launch.run(&cmd, spec, log, cancel))
+    }
+
+    fn profiled_step(
+        &self,
+        ws: &Workspace,
+        step: &StepSpec,
+        log: &Path,
+        cancel: &Cancel,
+        cap: CapSpec,
+    ) -> std::io::Result<StepRun> {
+        let work = Path::new(ws.job.as_ref().unwrap_or(&ws.src));
+        let mut paths = vec![];
+        if let Some(tmp) = &step.scratch {
+            paths.push(("TMPDIR".into(), tmp.into()));
+        }
+        let src = Path::new(&ws.src).canonicalize()?;
+        let cwd = src.join(&step.cwd).canonicalize()?;
+        if !cwd.starts_with(&src) || !src.starts_with(work.canonicalize()?) {
+            return Err(std::io::Error::other("step cwd outside checkout"));
+        }
+        // Recipe variables reach only env inside the sandbox, never the launcher
+        // or dynamic loader. Drop the daemon's credentials before starting sh.
+        let command = |launch: &mut super::launch::Launch| {
+            let mut cmd = Command::new("/usr/bin/env");
+            step_environment(&mut cmd, step, &paths, launch.nonce())?;
+            cmd.current_dir(cwd);
+            Ok(cmd)
+        };
+        let mut result = self.run_step_cmd(ws, step, command, cap, log, cancel)?;
+        if result.exit != Some(0)
+            && result.error.is_none()
+            && result.limit.is_none()
+            && !result.stopped
+        {
+            let tail = diagnostic_tail(log);
+            result.error = Some(if cargo_fetch_unavailable(&tail) {
+                crate::store::CARGO_CACHE_MISS.to_owned()
+            } else {
+                step_diagnostic(&tail)
+            });
+        }
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    fn grant_step_paths(
+        &self,
+        ws: &Workspace,
+        cargo: Option<&CargoPaths>,
+        mut grant: impl FnMut(&Path, bool) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if ws.job.is_none() {
+            std::fs::create_dir_all(&ws.build)?;
+            grant(Path::new(&ws.build), true)?;
+            // Foreground steps each get fresh scratch below ws.tmp. The mirrors
+            // live beside that scratch, so grant just their directory read-only.
+            let mirrors = PathBuf::from(ws.git_dependency_dir());
+            if mirrors.try_exists()? {
+                grant(&mirrors, false)?;
+            }
+        }
+        if let Some(clone) = &ws.clone {
+            grant(Path::new(clone), false)?;
+        }
+        match cargo {
+            Some(CargoPaths::BuilderLease(slot)) => {
+                if slot.parent() != Some(self.cargo_cache_dir().as_path()) {
+                    return Err(std::io::Error::other("unexpected Cargo lease directory"));
+                }
+                std::fs::create_dir_all(slot)?;
+                grant(slot, true)?;
+            }
+            Some(CargoPaths::Task { home }) => grant(home, true)?,
+            None => {}
+        }
+        if let Some(cache) = hgraph_sdk::Cache::configured(self)
+            && let Some(inventory) = cache.inventory()
+        {
+            if !inventory.is_empty() || cache.deps_ready() {
+                grant(&cache.deps, false)?;
+            }
+            for tag in inventory.keys() {
+                grant(&cache.sdk(tag), false)?;
+            }
+        }
+        for sdk in self
+            .sdk
+            .keys()
+            .filter(|key| {
+                key.as_str() != "hgraph-sdks"
+                    && (!self.sdk.contains_key("hgraph-sdks") || key.as_str() != "hgraph-deps")
+            })
+            .filter_map(|k| self.sdk(k))
+        {
+            if Path::new(&sdk).try_exists()? {
+                grant(Path::new(&sdk), false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn cargo_cache_dir(&self) -> PathBuf {
+        self.root.join("cargo-cache").join(self.platform.as_str())
+    }
+
+    /// How this host's macOS steps for `ws` run.
+    fn mac_mode(&self, ws: &Workspace) -> std::io::Result<MacStepMode> {
+        let foreground = ws.job.is_none() && !self.require_seatbelt;
+        let needs_profile = crate::cache::needs_profile(self.require_seatbelt)?;
+        MacStepMode::select(needs_profile, foreground, || Ok(false))
+    }
+
+    /// The fetch phase of profiled steps (hgl-ai#555, #559 invariants A): every fetcher
+    /// a child under the fetch profile in a fresh run directory, the directories steps
+    /// link to made the same way, then the steps' Cargo home linked to them. Other modes
+    /// have the network they need.
+    fn profiled_fetch(
+        &self,
+        ws: &Workspace,
+        cargo: Option<&CargoPaths>,
+        sources: &[crate::recipe::Source],
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<Vec<(String, String)>, String> {
+        let home = crate::cache::service_home().map_err(|e| e.to_string())?;
+        let roots = self.seatbelt_roots(&home);
+        let layout = self.fetch_layout()?;
+        // The fetch profile grants the resolved checkout. Cargo's manifest path
+        // must name the same tree without traversing an alias such as /tmp.
+        let src = Path::new(&ws.src)
+            .canonicalize()
+            .map_err(|e| format!("resolving the fetch checkout: {e}"))?;
+        let tools = super::fetch::Tools {
+            cargo: find_on_path("cargo"),
+            npm: find_on_path("npm"),
+        };
+        // The checkout's pinned toolchain, installed here, unconfined and as the builder
+        // user, so that no step's profile needs to write the rustup home (hgl-ai#703).
+        let rustup_home = roots.rustup_home.clone();
+        // A lane's own rustup home holds its lock: a new root, a new lock (BUILD-19).
+        let lock = match self.toolchain_dir() {
+            Some(dir) => dir.join(super::toolchain::INSTALL_LOCK),
+            None => layout.root.join("rustup-toolchain.lock"),
+        };
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let ensure = super::toolchain::Ensure {
+            src: &src,
+            cargo: tools.cargo.as_deref(),
+            home: &home,
+            rustup_home: rustup_home.as_deref(),
+            path: &path,
+            root: &layout.root,
+            lock: &lock,
+            log_dir,
+            launcher: &self.launcher,
+        };
+        super::toolchain::ensure(&ensure, cancel)?;
+        // Resolved once, outside the profile, from a directory with no toolchain file
+        // (hgl-ai#611), where a Cargo fetch is planned; a rustup proxy without a default
+        // stops here, named. Every fetch launch grants this one rustup home and its
+        // children name it (hgl-ai#617).
+        let cargo_fetch = std::fs::symlink_metadata(src.join("Cargo.lock")).is_ok();
+        let rust = match tools.cargo.as_ref().filter(|_| cargo_fetch) {
+            Some(cargo) => crate::cache::fetch_env::resolve_rust(
+                &home,
+                rustup_home,
+                cargo,
+                &std::env::var_os("PATH").unwrap_or_default(),
+                &layout.root,
+                crate::cache::fetch_env::RESOLVE_LIMIT,
+            )
+            .map_err(|e| format!("cargo: {e}"))?,
+            None => crate::cache::fetch_env::Rust {
+                rustup_home,
+                toolchain: None,
+            },
+        };
+        let paths = super::fetch::Paths {
+            src: src.clone(),
+            layout: layout.clone(),
+            rust,
+        };
+        let fetches = super::fetch::plan(&paths, &tools)?;
+        // A fresh fetch profile for every child, scoped to its run directory; its
+        // scratch is kept and goes with the run directory (A3).
+        let mut runner = |cmd: &Command, log: &Path, run: &Path| {
+            let fetch = FetchChild {
+                home: &home,
+                src: &src,
+                layout: &layout,
+                run,
+                rustup_home: paths.rust.rustup_home.as_deref(),
+            };
+            self.fetch_child(&fetch, cmd, log, cancel)
+        };
+        let mut runs = super::fetch::LayoutRuns(&layout);
+        if !fetches.is_empty() {
+            tracing::info!(
+                what = ?fetches.iter().map(|f| f.what.as_str()).collect::<Vec<_>>(),
+                "fetching dependencies under the fetch profile"
+            );
+            super::fetch::run(fetches, &paths, &mut runs, log_dir, cancel, &mut runner)?;
+        }
+        super::fetch::prepare_shared(&paths, &mut runs, log_dir, &mut runner)?;
+        let step_home = step_cargo_home(&roots.cache, cargo);
+        super::fetch::link_step_cargo_home(&step_home, &layout.cargo)?;
+        self.profiled_sources(&layout, sources, log_dir, cancel)
+    }
+
+    fn profiled_sources(
+        &self,
+        layout: &crate::cache::FetchLayout,
+        sources: &[crate::recipe::Source],
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<Vec<(String, String)>, String> {
+        let mut runs = super::fetch::LayoutRuns(layout);
+        // Recipe sources (hgl-ai#636): each child under a fetch profile that grants
+        // only its run directory, the download with network and the extraction without.
+        let tools = super::source::Tools {
+            curl: "/usr/bin/curl".into(),
+            tar: "/usr/bin/tar".into(),
+            profiled: true,
+            limits: super::source::LIMITS,
+        };
+        let mut source_runner = |cmd: &Command, log: &Path, run: &Path, phase| {
+            let network = phase == super::source::Phase::Download;
+            match self
+                .launcher
+                .start(if network { "fetch" } else { "source" }, &[run])
+            {
+                Ok(recorded) => recorded.run_piped(cmd, fetch_cap(), log, cancel),
+                Err(e) => StepRun {
+                    error: Some(format!("Seatbelt fetch: {e}")),
+                    ..StepRun::default()
+                },
+            }
+        };
+        super::source::stage(
+            sources,
+            &super::source::Store::Shared(&layout.sources),
+            &tools,
+            &mut runs,
+            log_dir,
+            cancel,
+            &mut source_runner,
+        )
+    }
+
+    /// One fetch child (`cmd`, a fetcher) under a fresh fetch profile scoped to its run
+    /// directory, recorded with what it writes: the fetch cache's `cargo/` and `npm/`, and
+    /// its run directory. Its scratch is kept and goes with the run directory (A3).
+    pub(crate) fn fetch_child(
+        &self,
+        f: &FetchChild<'_>,
+        cmd: &Command,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> StepRun {
+        let roots = [f.layout.cargo.as_path(), f.layout.npm.as_path(), f.run];
+        match self.launcher.start("fetch", &roots) {
+            Ok(recorded) => recorded.run_piped(cmd, fetch_cap(), log, cancel),
+            Err(e) => StepRun {
+                error: Some(format!("Seatbelt fetch: {e}")),
+                ..StepRun::default()
+            },
+        }
+    }
+
+    /// The lane's fetch layout: its own `fetch.<n>`, else the account's.
+    pub(crate) fn fetch_layout(&self) -> Result<crate::cache::FetchLayout, String> {
+        let home = crate::cache::service_home().map_err(|e| e.to_string())?;
+        crate::cache::fetch_layout_at(&self.seatbelt_roots(&home).fetch)
+            .map_err(|e| format!("the fetch cache: {e}"))
+    }
+
+    /// Recipe sources (hgl-ai#636) where steps run unconfined: the same staging, its
+    /// children unconfined. A step could change a shared tree, so the verified archives
+    /// are cached under `<root>/sources/` and each build extracts its own copy into a
+    /// directory it claims in `<build>/hgl-ai-sources/`, kept until its cleanup.
+    fn plain_sources(
+        &self,
+        ws: &Workspace,
+        sources: &[crate::recipe::Source],
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<Vec<(String, String)>, String> {
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tools = super::source::Tools {
+            curl: find_on_path("curl").ok_or("sources: curl is not on PATH")?,
+            tar: find_on_path("tar").ok_or("sources: tar is not on PATH")?,
+            profiled: false,
+            limits: super::source::LIMITS,
+        };
+        let archives = super::source::archive_dir(&self.sources_dir())?;
+        // This build's own directory, beside any other build sharing the build directory.
+        let claim = super::source::claim(&Path::new(&ws.build).join("hgl-ai-sources"))?;
+        let mut runner = |cmd: &Command, log: &Path, run: &Path, _| match self
+            .launcher
+            .start("source", &[run])
+        {
+            Ok(recorded) => recorded.run_piped(cmd, fetch_cap(), log, cancel),
+            Err(e) => StepRun {
+                error: Some(format!("recording a source command: {e}")),
+                ..StepRun::default()
+            },
+        };
+        let staged = super::source::stage(
+            sources,
+            &super::source::Store::PerBuild {
+                archives: &archives,
+                out: &claim.dir,
+            },
+            &tools,
+            &mut super::source::PlainRuns(claim.runs.clone()),
+            log_dir,
+            cancel,
+            &mut runner,
+        )?;
+        self.source_holds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((ws.build.clone(), claim.hold));
+        Ok(staged)
+    }
+}
+
+/// What a profiled fetch child runs in: the builder's home, the checkout, the fetch
+/// layout, the child's run directory, and the rustup home it names.
+pub struct FetchChild<'a> {
+    pub home: &'a Path,
+    pub src: &'a Path,
+    pub layout: &'a crate::cache::FetchLayout,
+    pub run: &'a Path,
+    pub rustup_home: Option<&'a Path>,
+}
+
+/// The Cargo home a profiled step uses: the task's, else the builder cache's.
+fn step_cargo_home(cache: &Path, cargo: Option<&CargoPaths>) -> PathBuf {
+    match cargo {
+        Some(CargoPaths::Task { home, .. }) => home.clone(),
+        _ => cache.join("cargo"),
+    }
+}
+
+/// A fetch's memory and time.
+fn fetch_cap() -> CapSpec {
+    CapSpec::new(8 << 30).with_time(Duration::from_secs(30 * 60))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MacStepMode {
+    MultiUser,
+    Inherited,
+    ConsoleUser,
+}
+
+impl MacStepMode {
+    fn select(
+        needs_profile: bool,
+        foreground: bool,
+        is_console_developer: impl FnOnce() -> std::io::Result<bool>,
+    ) -> std::io::Result<Self> {
+        if !needs_profile {
+            return Ok(Self::Inherited);
+        }
+        if foreground && is_console_developer()? {
+            return Ok(Self::ConsoleUser);
+        }
+        Ok(Self::MultiUser)
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::MultiUser => "multi-user builder-step profile",
+            Self::Inherited => "inherited Seatbelt profile",
+            Self::ConsoleUser => "unconfined console-user foreground build",
+        }
+    }
+}
+
+fn task_environment(step: &StepSpec) -> Vec<(String, String)> {
+    match &step.cargo {
+        Some(CargoPaths::Task { home }) => vec![("CARGO_HOME".into(), home.display().to_string())],
+        _ => Vec::new(),
+    }
+}
+
+/// Recipe variables are passed after env -i, never to sandbox-exec or its loader.
+fn step_environment(
+    cmd: &mut Command,
+    step: &StepSpec,
+    paths: &[(std::ffi::OsString, std::ffi::OsString)],
+    nonce: Option<&str>,
+) -> std::io::Result<()> {
+    cmd.arg("-i");
+    // The recorded command's nonce reaches the step's processes (BUILD-19).
+    if let Some(nonce) = nonce {
+        cmd.arg(format!("{}={nonce}", crate::container::NONCE_ENV));
+    }
+    for name in ["PATH", "LANG", "LC_ALL", "DEVELOPER_DIR"] {
+        if let Some(val) = std::env::var_os(name) {
+            let mut pair = std::ffi::OsString::from(format!("{name}="));
+            pair.push(val);
+            cmd.arg(pair);
+        }
+    }
+    for (key, value) in &step.env {
+        if key.is_empty() || key.starts_with('-') || key.contains('=') {
+            return Err(std::io::Error::other("invalid recipe environment name"));
+        }
+        cmd.arg(format!("{key}={value}"));
+    }
+    for (key, val) in paths {
+        let mut pair = key.clone();
+        pair.push("=");
+        pair.push(val);
+        cmd.arg(pair);
+    }
+    // Task paths were selected by the supervisor and are shared across step modes.
+    for (key, value) in task_environment(step) {
+        cmd.arg(format!("{key}={value}"));
+    }
+    cmd.args(["/bin/sh", "-c", &step.script]);
+    Ok(())
+}
+
+fn inherited_step(
+    step: &StepSpec,
+    cwd: &Path,
+    tmp: &Path,
+    nonce: Option<&str>,
+    rustup_home: Option<&Path>,
+) -> std::io::Result<Command> {
+    let mut paths = ["HOME", "CARGO_HOME", "RUSTUP_HOME"]
+        .into_iter()
+        .filter_map(|key| std::env::var_os(key).map(|val| (key.into(), val)))
+        .collect::<Vec<_>>();
+    if let Some(dir) = rustup_home {
+        // The lane's own (BUILD-19), never the account's.
+        paths.retain(|(k, _)| k != "RUSTUP_HOME");
+        paths.push(("RUSTUP_HOME".into(), dir.as_os_str().to_owned()));
+    }
+    paths.push(("TMPDIR".into(), tmp.as_os_str().to_owned()));
+    let mut cmd = Command::new("/usr/bin/env");
+    step_environment(&mut cmd, step, &paths, nonce)?;
+    cmd.current_dir(cwd);
+    Ok(cmd)
+}
+
+fn direct_step(ws: &Workspace, step: &StepSpec) -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    if step.env.iter().any(|(k, _)| k == ccache::TOOL_ENV) {
+        ccache::clear_inherited(&mut cmd);
+    }
+    if ws.job.is_some() {
+        // An old service drop-in can pin a different release. Match the
+        // env -i launchers and accept only the job's explicit values.
+        cmd.env_remove("HGL_HGRAPH_SDK")
+            .env_remove("HGL_HGRAPH_DEPS")
+            .env_remove("HGL_AI_HGRAPH_TAG");
+    }
+    cmd.arg("-c")
+        .arg(&step.script)
+        .current_dir(Path::new(&ws.src).join(&step.cwd))
+        .envs(step.env.iter().map(|(key, value)| (key, value)))
+        .envs(task_environment(step));
+    cmd
+}
+
+/// Pin the root and each directory before enumerating or opening an artifact.
+fn artifact_directory(ws: &Workspace, dir: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let roots = [&ws.src, &ws.build, &ws.tmp];
+    let (root, rel) = if let Some(job) = &ws.job {
+        dir.strip_prefix(job).ok().map(|rel| (job, rel))
+    } else {
+        roots
+            .into_iter()
+            .filter(|r| !r.is_empty())
+            .find_map(|root| dir.strip_prefix(root).ok().map(|rel| (root, rel)))
+    }
+    .ok_or_else(|| std::io::Error::other("artifact directory outside workspace"))?;
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut fd = open(root.as_str(), flags, Mode::empty())?;
+    for part in rel.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(std::io::Error::other("invalid artifact path"));
+        };
+        fd = openat(&fd, name, flags, Mode::empty())?;
+    }
+    Ok(fd)
+}
+
+impl HostOps for Local {
+    fn clones_dir(&self, _root: &str) -> String {
+        Local::clones_dir(self).display().to_string()
+    }
+
+    fn jobs_dir(&self, _root: &str) -> String {
+        Local::jobs_dir(self).display().to_string()
+    }
+
+    fn lock_clone(&self, clone: &str) -> Result<super::CloneGuard, HostError> {
+        // A file beside the clone: across processes (a builder and `build shell`).
+        let l = crate::lock::FileLock::lock(Path::new(&format!("{clone}.lock")))
+            .map_err(|e| HostError::Failed(format!("locking {clone}: {e}")))?;
+        Ok(Box::new(l))
+    }
+    fn try_lock_clone(&self, clone: &str) -> Result<Option<super::CloneGuard>, HostError> {
+        let l = crate::lock::FileLock::try_lock(Path::new(&format!("{clone}.lock")))
+            .map_err(|e| HostError::Failed(format!("locking {clone}: {e}")))?;
+        Ok(l.map(|l| Box::new(l) as super::CloneGuard))
+    }
+
+    fn exists(&self, path: &str) -> Result<bool, HostError> {
+        Ok(std::fs::symlink_metadata(path).is_ok())
+    }
+    fn is_dir(&self, path: &str) -> Result<bool, HostError> {
+        // A directory itself, not a link (or junction) to one, as
+        // `crate::exec::ssh` and `crates/bridge/src/reclaim.rs` read it.
+        Ok(
+            std::fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()),
+        )
+    }
+    fn mkdirs(&self, path: &str) -> Result<(), HostError> {
+        std::fs::create_dir_all(path).map_err(|e| HostError::Failed(format!("{path}: {e}")))
+    }
+    fn worktree_source(&self, source: &str) -> Result<String, HostError> {
+        worktree_source(source).map_err(HostError::Failed)
+    }
+    fn remove(&self, path: &str) -> Result<(), HostError> {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(HostError::Failed(format!("reading {path}: {e}"))),
+            Ok(m) if m.is_dir() => remove_dir(Path::new(path)),
+            Ok(_) => std::fs::remove_file(path)
+                .map_err(|e| HostError::Failed(format!("removing {path}: {e}"))),
+        }
+    }
+}
+
+/// Remove the directory `path` and everything below it. A test can leave directories
+/// their owner cannot change (hgl-ai#1594, hgl-ai#1707): this user's directories get
+/// those rights first, and no link is followed.
+fn remove_dir(path: &Path) -> Result<(), HostError> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let failed =
+        |e: &dyn std::fmt::Display| HostError::Failed(format!("removing {}: {e}", path.display()));
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(failed(&"not a directory that can be removed"));
+    };
+    let dir = std::fs::File::open(parent).map_err(|e| failed(&e))?;
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(|e| failed(&e))?;
+    removal(path, crate::cache::remove_at_detailed(&dir, &name))
+}
+
+/// The outcome of removing `path`. `ENOENT` also means an entry that went during the walk,
+/// which leaves the rest: it is success only where `path` itself is gone.
+fn removal(path: &Path, done: Result<(), crate::cache::RemoveError>) -> Result<(), HostError> {
+    match done {
+        Ok(()) => Ok(()),
+        Err(e) if e.errno == rustix::io::Errno::NOENT && gone(path) => Ok(()),
+        Err(e) => {
+            let at = if e.parent {
+                Path::new("..")
+            } else if e.path.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                &e.path
+            };
+            Err(HostError::Failed(format!(
+                "removing {}: {} at {} (uid {})",
+                path.display(),
+                std::io::Error::from(e.errno),
+                at.display(),
+                e.uid
+            )))
+        }
+    }
+}
+
+fn gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Largest bundle a worktree job may name.
+const MAX_BUNDLE_BYTES: u64 = 4 << 30;
+
+/// A worktree job's host-local source (hgl-ai#1321), checked before git reads it: no
+/// component of the path is a link (a link could lead where the requester did not mean to
+/// read), and it is a git directory (itself, or the `.git` of a worktree root) or a
+/// `.bundle` file of git's own format. Returns the path git is handed. It reads nothing from
+/// the source, and the later fetch writes nothing in it.
+pub(crate) fn worktree_source(source: &str) -> Result<String, String> {
+    crate::build::check_worktree_source(source).map_err(|e| e.to_string())?;
+    let bad = |why: &str| format!("worktree source {source}: {why}");
+    let mut walked = PathBuf::new();
+    for part in Path::new(source).components() {
+        walked.push(part);
+        if matches!(part, std::path::Component::Normal(_)) {
+            let m = std::fs::symlink_metadata(&walked).map_err(|e| bad(&e.to_string()))?;
+            if m.file_type().is_symlink() {
+                return Err(bad("the path passes through a link"));
+            }
+        }
+    }
+    let plain = |p: &Path, dir: bool| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| {
+            !m.file_type().is_symlink() && if dir { m.is_dir() } else { m.is_file() }
+        })
+    };
+    let git_dir = |p: &Path| plain(&p.join("HEAD"), false) && plain(&p.join("objects"), true);
+    let path = Path::new(source);
+    if plain(path, true) {
+        let dot_git = path.join(".git");
+        let dir = if git_dir(path) {
+            path.to_path_buf()
+        } else if plain(&dot_git, true) && git_dir(&dot_git) {
+            dot_git
+        } else {
+            return Err(bad("not a git directory"));
+        };
+        return Ok(dir.display().to_string());
+    }
+    if plain(path, false) && source.ends_with(".bundle") {
+        use std::io::Read;
+        let len = std::fs::metadata(path)
+            .map_err(|e| bad(&e.to_string()))?
+            .len();
+        if len > MAX_BUNDLE_BYTES {
+            return Err(bad("the bundle is too large"));
+        }
+        let mut magic = [0u8; 16];
+        let read = std::fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok();
+        if !read
+            || !(magic.starts_with(b"# v2 git bundle") || magic.starts_with(b"# v3 git bundle"))
+        {
+            return Err(bad("not a git bundle"));
+        }
+        return Ok(source.to_string());
+    }
+    Err(bad("not a git directory or a bundle file"))
+}
+
+/// Inspect only complete lines at the end of a failed profiled step.
+fn diagnostic_tail(log: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let tail = || -> std::io::Result<String> {
+        let mut file = std::fs::File::open(log)?;
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(8192)))?;
+        let mut bytes = Vec::new();
+        file.take(8192).read_to_end(&mut bytes)?;
+        let text = String::from_utf8_lossy(&bytes);
+        Ok(if len > 8192 {
+            text.split_once('\n').map_or("", |(_, rest)| rest)
+        } else {
+            &text
+        }
+        .to_owned())
+    };
+    tail().unwrap_or_default()
+}
+
+fn cargo_fetch_unavailable(tail: &str) -> bool {
+    let cargo = [
+        "failed to download",
+        "download of ",
+        "failed to get ",
+        "failed to fetch",
+        "unable to update",
+        "no matching package named",
+    ]
+    .iter()
+    .any(|s| tail.contains(s));
+    cargo
+        && [
+            "--offline",
+            "Could not resolve host",
+            "Could not resolve hostname",
+            "Operation not permitted",
+            "Permission denied",
+            "Network is unreachable",
+        ]
+        .iter()
+        .any(|s| tail.contains(s))
+}
+
+/// The last non-blank line of `log`, redacted, escaped and bounded for fetch diagnostics.
+pub(crate) fn log_tail(log: &Path) -> String {
+    diagnostic_line(&diagnostic_tail(log))
+}
+
+fn diagnostic_line(tail: &str) -> String {
+    let line = tail
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("see step log");
+    crate::redact::single_line(line.trim(), 384)
+}
+
+fn step_diagnostic(tail: &str) -> String {
+    format!("Seatbelt builder-step: {}", diagnostic_line(tail))
+}
+
+/// Run `cmd` under `spec` with stdout and stderr into `log`, unrecorded: a foreground
+/// build's and `build shell`'s runner ([`Launcher::unrecorded`]).
+pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
+    match Launcher::unrecorded().start("step", &[]) {
+        Ok(launch) => launch.run(cmd, spec, log, cancel),
+        Err(e) => StepRun {
+            error: Some(format!("starting the step: {e}")),
+            ..StepRun::default()
+        },
+    }
+}
+
+/// [`run_capped`] for a child that must not hold the supervisor's log (hgl-ai#559 A5):
+/// see [`super::launch::Launch::run_piped`].
+pub fn run_capped_piped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
+    match Launcher::unrecorded().start("fetch", &[]) {
+        Ok(launch) => launch.run_piped(cmd, spec, log, cancel),
+        Err(e) => StepRun {
+            error: Some(format!("starting the step: {e}")),
+            ..StepRun::default()
+        },
+    }
+}
+
+impl Executor for Local {
+    fn kind(&self) -> &'static str {
+        "local"
+    }
+
+    fn platform(&self) -> Platform {
+        self.platform
+    }
+
+    fn sdk(&self, name: &str) -> Option<String> {
+        // A step must name the exact prefixes used for stamps and read grants,
+        // without traversing a configured alias outside its profile.
+        if matches!(name, "hgraph-sdks" | "hgraph-deps")
+            && let Some(cache) = hgraph_sdk::Cache::configured(self)
+        {
+            let path = if name == "hgraph-sdks" {
+                cache.root
+            } else {
+                cache.deps
+            };
+            return Some(path.display().to_string());
+        }
+        self.sdk.get(name).map(|p| {
+            crate::config::expand(p)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| p.clone())
+        })
+    }
+
+    fn sdk_names(&self) -> Vec<String> {
+        self.sdk.keys().cloned().collect()
+    }
+
+    fn hgraph_sdks(&self) -> Option<super::HgraphInventory> {
+        hgraph_sdk::Cache::configured(self)?.inspect()
+    }
+
+    fn provision_hgraph_sdk(
+        &self,
+        ws: &Workspace,
+        recipe: &crate::Recipe,
+        opts: &crate::driver::Options,
+        compiler: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<Option<(String, String)>, String> {
+        hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel)
+    }
+
+    fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
+        Ok(find_on_path(tool).is_some())
+    }
+
+    fn tool_blocked(&self, tool: &str, log: &Path, cancel: &Cancel) -> Option<String> {
+        if tool != "podman" || self.platform != Platform::Linux {
+            return None;
+        }
+        self.podman_blocked(&find_on_path(tool)?, PODMAN_PROBE_LIMIT, log, cancel)
+    }
+
+    fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
+        let cmd = self.git_command(Path::new(cwd), args);
+        let fail =
+            |e: std::io::Error| HostError::Failed(format!("{}: {e}", self.git.program.display()));
+        let o = self.capture_git(&cmd).map_err(fail)?;
+        Ok(Out {
+            ok: o.status.success(),
+            code: o.status.code(),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        })
+    }
+
+    fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep> {
+        checkout(self, &self.root.display().to_string(), c)
+    }
+
+    fn stage_git(
+        &self,
+        ws: &Workspace,
+        dep: &crate::recipe::GitDependency,
+        url: &str,
+    ) -> Result<String, HostError> {
+        super::stage_git(self, ws, dep, url)
+    }
+
+    fn fetch_git_cargo(
+        &self,
+        ws: &Workspace,
+        mirror: &str,
+        cargo: Option<&CargoPaths>,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<(), String> {
+        if self.platform != Platform::Macos
+            || self.mac_mode(ws).map_err(|e| e.to_string())? != MacStepMode::MultiUser
+        {
+            return Ok(());
+        }
+        let scratch =
+            tempfile::tempdir_in(&ws.tmp).map_err(|e| format!("Cargo fetch scratch: {e}"))?;
+        let src = scratch.path().join("src");
+        // Materialize only the local pin, with no host Git configuration, hooks, or
+        // network. The existing profiled fetch runs Cargo from its own clean directory.
+        let mut cmd = Command::new(&self.git.program);
+        cmd.current_dir(scratch.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.file.allow=always",
+            ])
+            .args([
+                "clone",
+                "--quiet",
+                "--no-local",
+                "--template=",
+                "--",
+                mirror,
+            ])
+            .arg(&src);
+        if !self.capture_git(&cmd).is_ok_and(|out| out.status.success()) {
+            return Err("could not materialize the pinned checkout for Cargo fetch".into());
+        }
+        let mut dependency = ws.clone();
+        dependency.src = src.to_string_lossy().into_owned();
+        std::fs::create_dir_all(log_dir).map_err(|e| format!("Cargo fetch logs: {e}"))?;
+        self.profiled_fetch(&dependency, cargo, &[], log_dir, cancel)
+            .map(|_| ())
+    }
+
+    fn gate_preflight(&self, ws: &Workspace, log: &Path, cancel: &Cancel) -> Option<String> {
+        if self.platform != Platform::Macos || !Path::new(&ws.src).join("Cargo.lock").is_file() {
+            return None;
+        }
+        match crate::cache::needs_profile(self.require_seatbelt) {
+            Ok(false) => return None,
+            Err(_) => return Some("could not determine the builder profile".into()),
+            Ok(true) => {}
+        }
+        // Fetch for this host using the same Cargo home and profile as the recipe.
+        let script = r#"host=$(rustc -vV | sed -n 's/^host: //p')
+cargo fetch --offline --locked --target "$host""#;
+        let step = StepSpec {
+            cxx_seed: None,
+            limit_slice: false,
+            track_profile: false,
+            slice: Default::default(),
+            scratch: None,
+            name: "cargo-preflight".into(),
+            cwd: ".".into(),
+            cargo: None,
+            script: script.into(),
+            env: Vec::new(),
+            mem_bytes: 1 << 30,
+            time: Duration::from_secs(120),
+            address_limit: false,
+            macos_debug: false,
+        };
+        let cap = CapSpec::new(step.mem_bytes)
+            .with_time(step.time)
+            .with_address_limit(false);
+        match self.profiled_step(ws, &step, log, cancel, cap) {
+            Ok(r) if r.error.as_deref() == Some(crate::store::CARGO_CACHE_MISS) => r.error,
+            // An invalid manifest or lockfile is for the recipe to diagnose.
+            Ok(_) => None,
+            Err(_) => Some("could not start the offline Cargo preflight".into()),
+        }
+    }
+
+    fn fetch_dependencies(
+        &self,
+        ws: &Workspace,
+        cargo: Option<&CargoPaths>,
+        sources: &[crate::recipe::Source],
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<Vec<(String, String)>, String> {
+        if self.platform == Platform::Macos {
+            match self.mac_mode(ws) {
+                Ok(MacStepMode::MultiUser) => {
+                    return self.profiled_fetch(ws, cargo, sources, log_dir, cancel);
+                }
+                Ok(_) => {}
+                Err(e) => return Err(format!("Seatbelt builder-step: {e}")),
+            }
+        }
+        self.plain_sources(ws, sources, log_dir, cancel)
+    }
+
+    fn cxx_store(
+        &self,
+        ws: &Workspace,
+        repo: &str,
+        url: &str,
+        cancel: &Cancel,
+    ) -> Option<super::CxxStore> {
+        self.open_store(ws, repo, url, cancel)
+    }
+
+    fn stage_ccache(
+        &self,
+        ws: &Workspace,
+        source: &crate::recipe::Source,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Option<super::CxxTools> {
+        match self.ccache_tools(ws, source, log_dir, cancel) {
+            Ok(tools) => Some(tools),
+            Err(error) => {
+                tracing::warn!(%error, "ccache unavailable, compiling normally");
+                None
+            }
+        }
+    }
+
+    fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
+        let create = || -> std::io::Result<String> {
+            let root = Path::new(&ws.tmp).canonicalize()?;
+            for index in indices {
+                let dir = root.join(format!("s{index}"));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => {}
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::AlreadyExists
+                            && dir.symlink_metadata()?.is_dir() => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(root.display().to_string())
+        };
+        create().map_err(|e| HostError::Failed(e.to_string()))
+    }
+
+    fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
+        let spec = CapSpec::new(step.mem_bytes)
+            .with_time(step.time)
+            .with_address_limit(step.address_limit);
+        // A lane that owns its rustup home names it to every step (BUILD-19).
+        let rustup = self.toolchain_dir();
+        let direct = |_: &mut super::launch::Launch| {
+            let mut cmd = direct_step(ws, step);
+            if let Some(dir) = &rustup {
+                cmd.env("RUSTUP_HOME", dir);
+            }
+            Ok(cmd)
+        };
+        if self.platform != Platform::Macos {
+            return self
+                .run_step_cmd(ws, step, direct, spec, log, cancel)
+                .unwrap_or_else(|e| StepRun {
+                    error: Some(format!("starting the step: {e}")),
+                    ..Default::default()
+                });
+        }
+
+        self.mac_mode(ws)
+            .and_then(|mode| {
+                if step.track_profile && mode != MacStepMode::MultiUser {
+                    return Err(std::io::Error::other(
+                        "concurrent steps require fresh profiles",
+                    ));
+                }
+                tracing::info!(mode = mode.label(), "macOS local build step");
+                match mode {
+                    MacStepMode::MultiUser => self.profiled_step(ws, step, log, cancel, spec),
+                    MacStepMode::Inherited => {
+                        let inherited = |launch: &mut super::launch::Launch| {
+                            inherited_step(
+                                step,
+                                &Path::new(&ws.src).join(&step.cwd),
+                                Path::new(step.scratch.as_deref().unwrap_or(&ws.tmp)),
+                                launch.nonce(),
+                                rustup.as_deref(),
+                            )
+                        };
+                        self.run_step_cmd(ws, step, inherited, spec, log, cancel)
+                    }
+                    MacStepMode::ConsoleUser => {
+                        self.run_step_cmd(ws, step, direct, spec, log, cancel)
+                    }
+                }
+            })
+            .unwrap_or_else(|e| StepRun {
+                error: Some(format!("Seatbelt builder-step: {e}")),
+                ..Default::default()
+            })
+    }
+
+    fn collect(
+        &self,
+        ws: &Workspace,
+        cwd: &str,
+        patterns: &[String],
+        env: &[(String, String)],
+        target: super::ArtifactTarget<'_>,
+        cancel: &Cancel,
+    ) -> Vec<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        let dest = target.dir;
+        let base = Path::new(&ws.src).join(cwd);
+        let mut out = Vec::new();
+        let mut total = 0u64;
+        for p in patterns {
+            let p = expand_vars(p, env);
+            let full = if Path::new(&p).is_absolute() {
+                PathBuf::from(&p)
+            } else {
+                base.join(&p)
+            };
+            let (dir, pat) = match (full.parent(), full.file_name()) {
+                (Some(d), Some(f)) => (d.to_path_buf(), f.to_string_lossy().into_owned()),
+                _ => continue,
+            };
+            let Ok(directory) = artifact_directory(ws, &dir) else {
+                continue;
+            };
+            let Ok(entries) = rustix::fs::Dir::read_from(&directory) else {
+                continue;
+            };
+            let mut names: Vec<_> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_str().ok()?;
+                    (name != "." && name != ".." && wildcard(&pat, name)).then(|| name.to_owned())
+                })
+                .collect();
+            names.sort();
+            for n in names {
+                if cancel.is_cancelled() {
+                    return out;
+                }
+                use rustix::fs::{Mode, OFlags, openat};
+                use std::io::Read as _;
+                let Ok(fd) = openat(
+                    &directory,
+                    n.as_str(),
+                    OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) else {
+                    continue;
+                };
+                let file = std::fs::File::from(fd);
+                let Ok(meta) = file.metadata() else { continue };
+                let version = format!(
+                    "{}:{}:{}:{}:{}",
+                    meta.dev(),
+                    meta.ino(),
+                    meta.len(),
+                    meta.mtime(),
+                    meta.mtime_nsec()
+                );
+                if !target.seen.insert((dir.join(&n), version)) {
+                    continue;
+                }
+                let budget = ARTIFACT_LIMIT - total;
+                // The copy limit must not truncate the first attempt's inventory.
+                if out.len() >= ARTIFACT_FILES || !meta.is_file() || meta.len() > budget {
+                    continue;
+                }
+                if std::fs::create_dir_all(dest).is_err() {
+                    continue;
+                }
+                // Publish only a complete regular file. Replacing a destination name
+                // atomically also avoids following a pre-existing destination symlink.
+                let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dest) else {
+                    continue;
+                };
+                let Ok(bytes) = std::io::copy(&mut file.take(budget + 1), &mut tmp) else {
+                    continue;
+                };
+                let to = dest.join(&n);
+                use std::os::unix::fs::PermissionsExt;
+                let permissions =
+                    std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777);
+                if bytes <= budget
+                    && tmp.as_file().set_permissions(permissions).is_ok()
+                    && tmp.persist(&to).is_ok()
+                {
+                    total += bytes;
+                    out.push(to);
+                }
+            }
+        }
+        out
+    }
+
+    fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
+        self.source_holds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(build, _)| *build != ws.build);
+        remove_job(self, ws)
+    }
+
+    fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError> {
+        let current = self.jobs_dir();
+        let older = self.older_generations()?;
+        // An older generation another process holds (an outgoing builder's, hgl-ai#1122)
+        // is left whole until it ends: its slot-backed builds use its clones between their
+        // commands (#778 r3 F2). The cleanup is then retried.
+        let mut busy = std::collections::BTreeSet::new();
+        let mut held = Vec::new();
+        for k in older.iter().map(|(_, k, _)| *k).filter(|k| *k > 0) {
+            if held.iter().any(|(h, _)| *h == k) || busy.contains(&k) {
+                continue;
+            }
+            let path = generation_lock(&self.root, k);
+            match crate::lock::FileLock::try_lock_existing(&path) {
+                Ok(Some(l)) => held.push((k, l)),
+                Ok(None) if path.exists() => {
+                    busy.insert(k);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(HostError::Failed(format!("{}: {e}", path.display())));
+                }
+            }
+        }
+        // The job directories of this generation and older ones but those `keep` names;
+        // older generations (and `jobs/` from before them) go as a whole once emptied,
+        // and their other roots with them when no older job directory is kept.
+        let mut jobs_dirs = vec![current.clone()];
+        let mut old_roots = Vec::new();
+        for (name, k, path) in older {
+            if busy.contains(&k) {
+                continue;
+            }
+            if name == "jobs" || name.starts_with("jobs.") {
+                jobs_dirs.push(path);
+            } else {
+                old_roots.push(name);
+            }
+        }
+        // What cannot be listed or removed stops none of the rest; all are reported.
+        let mut unremoved = Unremoved::default();
+        let mut kept_old = false;
+        for jobs in &jobs_dirs {
+            let rd = match std::fs::read_dir(jobs) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    let why = format!("listing {}: {e}", jobs.display());
+                    unremoved.note(Err(HostError::Failed(why)))?;
+                    // With nothing to keep, an older one goes whole.
+                    if *jobs != current {
+                        if keep.is_empty() {
+                            unremoved.note(self.remove(&jobs.display().to_string()))?;
+                        } else {
+                            kept_old = true;
+                        }
+                    }
+                    continue;
+                }
+            };
+            let (mut kept, mut stuck) = (false, false);
+            for e in rd.flatten() {
+                if keep.contains(&*e.file_name().to_string_lossy()) {
+                    kept = true;
+                    continue;
+                }
+                stuck |= !unremoved.note(self.remove(&e.path().display().to_string()))?;
+            }
+            if *jobs != current {
+                if kept {
+                    kept_old = true;
+                } else if !stuck {
+                    unremoved.note(self.remove(&jobs.display().to_string()))?;
+                }
+            }
+        }
+        if !kept_old {
+            // Through directory handles: a fetch's or an install's files may have left
+            // their modes as they made them (hgl-ai#863).
+            for name in &old_roots {
+                unremoved.note(remove_root(&self.root, name))?;
+            }
+            for (k, hold) in held {
+                // Still held: nobody else has it open.
+                let _ = std::fs::remove_file(generation_lock(&self.root, k));
+                drop(hold);
+            }
+        }
+        // Worktrees of removed job directories, under each clone's lock: a cleanup retried
+        // beside this process's builds (hgl-ai#1250) must not prune while a checkout adds a
+        // worktree, or the prune removes the empty `worktrees` directory under the add
+        // (hgl-ai#1530: "git worktree add: fatal: Invalid path '<clone>/worktrees'"). A clone
+        // in use is skipped; its checkout or removal prunes under the lock.
+        if let Ok(rd) = std::fs::read_dir(self.clones_dir()) {
+            for e in rd
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            {
+                let clone = e.path().display().to_string();
+                if let Some(_guard) = unremoved.take(self.try_lock_clone(&clone))?.flatten() {
+                    let _ = self.git(&clone, &["worktree", "prune"]);
+                }
+            }
+        }
+        if let Some(k) = busy.first() {
+            unremoved.note(Err(HostError::Failed(format!(
+                "generation {k} of this builder's roots is still used by another builder process; it is removed once that ends"
+            ))))?;
+        }
+        unremoved.into_result()
+    }
+
+    fn take_over(&self, cancel: &Cancel) -> Result<Takeover, HostError> {
+        let Some(generation) = &self.generation else {
+            return Ok(Takeover::default());
+        };
+        let failed =
+            |e: std::io::Error| HostError::Failed(format!("taking the executor over: {e}"));
+        let survey = self.launcher.take_over().map_err(failed)?;
+        let proves = self.launcher.proves_empty() == Some(true);
+        let n = generation.load(Ordering::SeqCst);
+        let mut current = vec![self.jobs_dir(), self.clones_dir(), self.cargo_cache_dir()];
+        current.extend(
+            ["fetch", "toolchain", "stepcache", "sources"]
+                .iter()
+                .filter_map(|k| self.generation_dir(k)),
+        );
+        let touches = |roots: &Option<Vec<String>>| match roots {
+            None => true,
+            Some(roots) => roots.iter().any(|r| {
+                let r = Path::new(r);
+                current.iter().any(|c| r.starts_with(c) || c.starts_with(r))
+            }),
+        };
+        // A session proves nothing, for a command cut off and for one that ended by
+        // itself alike: every root is replaced at each start. A cgroup's roots are kept
+        // unless a container that holds one does not empty.
+        let replaced = !proves || survey.unproven.iter().any(touches);
+        if replaced {
+            write_generation(&self.root, n + 1).map_err(failed)?;
+            generation.store(n + 1, Ordering::SeqCst);
+            self.hold_generation(n + 1).map_err(failed)?;
+        }
+        // Every writable root of this generation is a directory of the lane's own before
+        // anything is made in it (hgl-ai#778 r3 7180 F4).
+        self.own_roots()?;
+        if let Some(cache) = hgraph_sdk::Cache::configured(self)
+            && let Err(e) = cache.startup()
+        {
+            tracing::warn!("preparing SDK inventory: {e}");
+        }
+        // A new toolchain root gets its default before the lane takes a job.
+        if let Some(default) = self.provision(cancel)? {
+            tracing::info!(toolchain = %default, root = ?self.toolchain_dir(), "the lane's rustup home");
+        }
+        Ok(Takeover {
+            replaced,
+            generation: Some(if replaced { n + 1 } else { n }),
+            records: survey.dead,
+            killed: survey.killed,
+            live: survey.live,
+        })
+    }
+
+    fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError> {
+        let dir = self.cargo_cache_dir();
+        let error = |e| HostError::Failed(format!("listing Cargo cache {}: {e}", dir.display()));
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(error(e)),
+        };
+        let mut slots = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(error)?;
+            if entry.file_type().map_err(error)?.is_dir()
+                && let Ok(name) = entry.file_name().into_string()
+            {
+                slots.push(name);
+            }
+        }
+        Ok(slots)
+    }
+
+    fn cargo_cache_path(&self, slot: &str) -> String {
+        self.cargo_cache_dir().join(slot).display().to_string()
+    }
+
+    fn cargo_cache_size(&self, path: &str) -> Result<u64, HostError> {
+        Ok(crate::git::dir_size(Path::new(path)))
+    }
+
+    fn remove_cargo_cache(&self, path: &str) -> Result<(), HostError> {
+        self.remove(path)
+    }
+
+    fn probe(&self, tools: &[String]) -> Result<Probe, HostError> {
+        let mut p = Probe {
+            hgraph_sdks: self.hgraph_sdks(),
+            free_gb: free_gb(&self.root),
+            ..Probe::default()
+        };
+        // The tools of the lane's own rustup home, never installing (BUILD-19).
+        let rustup = self.toolchain_dir();
+        for t in tools {
+            if let Some(v) = version(t, rustup.as_deref()) {
+                p.toolchains.insert(t.clone(), v);
+            }
+        }
+        Ok(p)
+    }
+
+    fn shell(&self, ws: &Workspace, env: &[(String, String)]) -> std::io::Result<i32> {
+        let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        let mut c = Command::new(sh);
+        c.arg("-i").current_dir(&ws.src);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        Ok(c.status()?.code().unwrap_or(1))
+    }
+}
+
+/// Remove `root/name` and everything below it, through directory handles.
+fn remove_root(root: &Path, name: &str) -> Result<(), HostError> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    let failed = |e: &dyn std::fmt::Display| {
+        HostError::Failed(format!("removing {}: {e}", root.join(name).display()))
+    };
+    let dir = openat(
+        CWD,
+        root,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| failed(&e))?;
+    let entry = std::ffi::CString::new(name).map_err(|e| failed(&e))?;
+    match crate::cache::remove_at(&dir, &entry) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::NOENT) if gone(&root.join(name)) => Ok(()),
+        Err(e) => Err(failed(&e)),
+    }
+}
+
+/// The roots `seatbelt-probe fetch` (and so `doctor`) checks for the builder whose lane
+/// directory is `builder`: its current generation's fetch cache, step cache and rustup
+/// home (its own where provisioned, else the account's); `None` before a lane has one.
+pub fn lane_probe_roots(builder: &Path) -> Option<crate::cache::StepRoots> {
+    let text = std::fs::read_to_string(builder.join(GENERATION)).ok()?;
+    let n: u64 = text.trim().parse().ok()?;
+    let home = crate::cache::service_home().ok()?;
+    let toolchain = builder.join(format!("toolchain.{n}"));
+    Some(crate::cache::StepRoots {
+        cache: builder.join(format!("stepcache.{n}")),
+        fetch: builder.join(format!("fetch.{n}")),
+        rustup_home: match toolchain.canonicalize() {
+            Ok(dir) if dir.is_dir() => Some(dir),
+            _ => crate::cache::fetch_env::rustup_home(&home),
+        },
+    })
+}
+
+/// A recorded lane's generation of roots under `root`: 1 when none was written.
+fn read_generation(root: &Path) -> std::io::Result<u64> {
+    match std::fs::read_to_string(root.join(GENERATION)) {
+        Ok(text) => text.trim().parse().ok().filter(|n| *n > 0).ok_or_else(|| {
+            std::io::Error::other(format!(
+                "{} is not a generation",
+                root.join(GENERATION).display()
+            ))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(1),
+        Err(e) => Err(e),
+    }
+}
+
+/// The lock a process holds shared while it uses generation `n` of `root`.
+fn generation_lock(root: &Path, n: u64) -> PathBuf {
+    root.join(format!("{GENERATION}.{n}.lock"))
+}
+
+/// Write generation `n` under `root`, whole.
+fn write_generation(root: &Path, n: u64) -> std::io::Result<()> {
+    std::fs::create_dir_all(root)?;
+    let part = root.join(format!("{GENERATION}.part"));
+    std::fs::write(&part, format!("{n}\n"))?;
+    std::fs::rename(part, root.join(GENERATION))
+}
+
+pub fn find_on_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+/// The first line of `tool --version`.
+fn version(tool: &str, rustup_home: Option<&Path>) -> Option<String> {
+    find_on_path(tool)?;
+    let mut cmd = Command::new(tool);
+    cmd.arg("--version").stdin(Stdio::null());
+    if let Some(dir) = rustup_home {
+        cmd.env("RUSTUP_HOME", dir).env("RUSTUP_AUTO_INSTALL", "0");
+    }
+    let o = cmd.output().ok()?;
+    let text = if o.stdout.is_empty() {
+        o.stderr
+    } else {
+        o.stdout
+    };
+    String::from_utf8_lossy(&text)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(120).collect())
+}
+
+/// Free space of the file system holding `p` (or its nearest existing parent), in GB
+/// (10^9 bytes, as `doctor` and the bridge count it).
+pub fn free_gb(p: &Path) -> Option<u64> {
+    let mut p = p.to_path_buf();
+    while !p.exists() {
+        p = p.parent()?.to_path_buf();
+    }
+    let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: `c` is a valid C string and `s` a valid statvfs to write into.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let bytes = (s.f_bavail as u64).saturating_mul(s.f_frsize as u64);
+    Some(bytes / 1_000_000_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory itself, not a link to one (hgl-ai#1160), as the remote dialects read
+    /// it: on Windows a junction's `symlink_metadata` reports a directory too, and only
+    /// `is_symlink` tells it apart.
+    #[test]
+    fn is_dir_is_the_directory_itself_not_a_link_to_one() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let link = fixture.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let local = Local::new(fixture.path().into(), BTreeMap::new(), Git::default());
+        let is_dir = |p: &Path| local.is_dir(p.to_str().unwrap()).unwrap();
+        assert!(is_dir(&dir));
+        assert!(!is_dir(&link));
+        assert!(!is_dir(&fixture.path().join("absent")));
+    }
+
+    /// hgl-ai#1842: a podman that cannot start is reported with its error and the builder
+    /// route; one that answers blocks nothing. A hung one ends at the probe's limit, and a
+    /// stopped build does not wait for it.
+    #[test]
+    fn clean_all_removes_read_only_trees_and_reports_what_it_cannot() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        let read_only_tree = |job: &Path| {
+            let layer = job.join("tmp/s01/storage/overlay/layer");
+            std::fs::create_dir_all(&layer).unwrap();
+            std::fs::write(layer.join("file"), "").unwrap();
+            mode(&layer, 0o555);
+            mode(layer.parent().unwrap(), 0o500);
+        };
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("builder");
+        write_generation(&root, 2).unwrap();
+        let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Rlimit)
+            .unwrap();
+        let (older, current) = (root.join("jobs.1"), local.jobs_dir());
+        for job in [older.join("old"), current.join("a"), current.join("b")] {
+            read_only_tree(&job);
+        }
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        // Outside a job directory nothing is changed: these two cannot be unlinked.
+        mode(&current, 0o555);
+        let restore = RestoreMode(current.clone());
+        let err = local.clean_all(&Default::default()).unwrap_err();
+        drop(restore);
+        let HostError::Failed(why) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(why.lines().count(), 2, "{why}");
+        for job in ["a", "b"] {
+            let path = current.join(job);
+            assert!(
+                why.contains(&format!("removing {}: ", path.display())),
+                "{why}"
+            );
+        }
+        assert!(
+            !older.exists(),
+            "the older generation is removed all the same"
+        );
+        local.clean_all(&Default::default()).unwrap();
+        assert_eq!(std::fs::read_dir(&current).unwrap().count(), 0);
+    }
+
+    /// hgl-ai#1991: a read-only `two-uid-test/storage/overlay/layer` (`chmod 555`) left
+    /// inside a job's temp dir does not pin either `Local::cleanup` or `Local::clean_all`,
+    /// and a symlink to a read-only directory outside is never followed.
+    #[test]
+    fn cleanup_and_clean_all_remove_read_only_two_uid_layer() {
+        use std::os::unix::fs::PermissionsExt as _;
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        let fixture = tempfile::tempdir().unwrap();
+        let outside = fixture.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "yes").unwrap();
+        mode(&outside, 0o555);
+        let _restore_outside = RestoreMode(outside.clone());
+
+        let plant = |job: &Path| {
+            let layer = job.join("tmp/.tmp-two-uid/two-uid-test/storage/overlay/layer");
+            std::fs::create_dir_all(&layer).unwrap();
+            std::fs::write(layer.join("file"), "").unwrap();
+            std::os::unix::fs::symlink(&outside, layer.join("link")).unwrap();
+            mode(&layer, 0o555);
+        };
+
+        let root = fixture.path().join("builder");
+        write_generation(&root, 10).unwrap();
+        let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Rlimit)
+            .unwrap();
+
+        let leftover_gen = root.join("jobs.9");
+        let leftover_job = leftover_gen.join("20261213-030704-cb394b");
+        plant(&leftover_job);
+        local.clean_all(&Default::default()).unwrap();
+        assert!(!leftover_job.exists());
+        assert!(!leftover_gen.exists());
+
+        let active_job = local.jobs_dir().join("20261213-030705-aaaaaa");
+        let ws = Workspace {
+            build: active_job.join("build").display().to_string(),
+            src: active_job.join("src").display().to_string(),
+            tmp: active_job.join("tmp").display().to_string(),
+            job: Some(active_job.display().to_string()),
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        plant(&active_job);
+        local.cleanup(&ws).unwrap();
+        assert!(!active_job.exists());
+        assert_eq!(
+            std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("kept")).unwrap(),
+            "yes"
+        );
+    }
+
+    /// r25 on #1851: an entry gone during the walk leaves the rest of the directory.
+    #[test]
+    fn a_vanished_entry_is_not_a_removed_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let vanished = |path: &Path| {
+            let error = crate::cache::RemoveError {
+                errno: rustix::io::Errno::NOENT,
+                path: "inner".into(),
+                uid: 0,
+                parent: false,
+            };
+            removal(path, Err(error))
+        };
+        assert!(matches!(
+            vanished(fixture.path()),
+            Err(HostError::Failed(_))
+        ));
+        vanished(&fixture.path().join("absent")).unwrap();
+    }
+
+    fn record(nonce: &str, roots: &[&Path]) -> crate::exec::record::Record {
+        crate::exec::record::Record {
+            nonce: nonce.into(),
+            what: "step".into(),
+            owner: 1,
+            container: crate::exec::record::Container::Session {
+                sid: None,
+                leader: None,
+            },
+            roots: roots.iter().map(|r| r.display().to_string()).collect(),
+        }
+    }
+
+    /// BUILD-19: a session proves nothing, so every start replaces every root: the job
+    /// directories, clones, caches, and toolchain root of the next generation, which a
+    /// new process reads back without reading the host account's Rust default (hgl-ai#1373).
+    #[test]
+    fn a_session_executor_replaces_its_roots_at_each_start() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("builder");
+        let no_tools = root.join("no-tools");
+        let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .toolchain_host(no_tools.clone().into_os_string(), None)
+            .recorded_with(Method::Rlimit)
+            .unwrap();
+        assert_eq!(local.generation(), Some(1));
+        assert_eq!(local.jobs_dir(), root.join("jobs.1"));
+        assert_eq!(local.clones_dir(), root.join("clone.1"));
+        assert_eq!(local.fetch_dir(), Some(root.join("fetch.1")));
+        assert_eq!(local.toolchain_dir(), Some(root.join("toolchain.1")));
+        let t = local.take_over(&Cancel::default()).unwrap();
+        assert!(t.replaced && t.records == 0, "{t:?}");
+        assert_eq!(t.generation, Some(2));
+        assert_eq!(local.jobs_dir(), root.join("jobs.2"));
+        assert_eq!(local.clones_dir(), root.join("clone.2"));
+        assert_eq!(local.fetch_dir(), Some(root.join("fetch.2")));
+        assert_eq!(local.toolchain_dir(), Some(root.join("toolchain.2")));
+        for dir in [
+            "jobs.2",
+            "clone.2",
+            "fetch.2",
+            "stepcache.2",
+            "sources.2",
+            "toolchain.2",
+        ] {
+            assert!(root.join(dir).is_dir(), "missing {dir}");
+        }
+        let next = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .toolchain_host(no_tools.into_os_string(), None)
+            .recorded_with(Method::Rlimit)
+            .unwrap();
+        assert_eq!(next.generation(), Some(2));
+        assert_eq!(
+            next.take_over(&Cancel::default()).unwrap().generation,
+            Some(3)
+        );
+        assert_eq!(next.jobs_dir(), root.join("jobs.3"));
+        assert_eq!(next.toolchain_dir(), Some(root.join("toolchain.3")));
+        assert!(root.join("toolchain.3").is_dir());
+        // Unrecorded: the layout a foreground build and `build shell` use.
+        let plain = Local::new(root.clone(), BTreeMap::new(), Git::default());
+        assert_eq!(plain.generation(), None);
+        assert_eq!(plain.jobs_dir(), root.join("jobs"));
+        assert_eq!(plain.clones_dir(), root.join("clones"));
+        assert_eq!(plain.fetch_dir(), None);
+        assert_eq!(plain.toolchain_dir(), None);
+        assert_eq!(
+            plain.take_over(&Cancel::default()).unwrap(),
+            Takeover::default()
+        );
+    }
+
+    /// hgl-ai#1373: an injected `toolchain_host` isolates session takeover from the
+    /// builder account's `RUSTUP_TOOLCHAIN` and rustup home, so a host with no default
+    /// refuses when Rust provisioning is active and serves when `rust = false`.
+    #[test]
+    fn a_session_takeover_without_host_rust_default_is_isolated_from_host_env() {
+        let fixture = tempfile::tempdir().unwrap();
+        let bin = fixture.path().join("tools");
+        let empty_host = fixture.path().join("empty-rustup");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&empty_host).unwrap();
+        std::fs::write(bin.join("rustup"), b"").unwrap();
+        std::os::unix::fs::symlink("rustup", bin.join("cargo")).unwrap();
+
+        let refusing = Local::new(
+            fixture.path().join("refusing"),
+            BTreeMap::new(),
+            Git::default(),
+        )
+        .toolchain_host(bin.clone().into_os_string(), Some(empty_host.clone()))
+        .recorded_with(Method::Rlimit)
+        .unwrap();
+        let err = refusing.take_over(&Cancel::default()).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("no toolchain to provision") && msg.contains("rust_default is not set"),
+            "{msg}"
+        );
+
+        let no_rust_root = fixture.path().join("no-rust");
+        let no_rust = Local::new(no_rust_root.clone(), BTreeMap::new(), Git::default())
+            .toolchain_host(bin.into_os_string(), Some(empty_host))
+            .rust(false)
+            .recorded_with(Method::Rlimit)
+            .unwrap();
+        let t = no_rust.take_over(&Cancel::default()).unwrap();
+        assert!(t.replaced && t.generation == Some(2), "{t:?}");
+        let toolchain = no_rust.toolchain_dir().unwrap();
+        assert_eq!(toolchain, no_rust_root.join("toolchain.2"));
+        assert!(toolchain.is_dir());
+        assert_eq!(std::fs::read_dir(&toolchain).unwrap().count(), 0);
+    }
+
+    /// BUILD-19: a proving executor keeps its roots unless a record it cannot prove
+    /// empty names one of them; a record whose roots are of an older generation, already
+    /// replaced, changes nothing. A record the takeover handled is gone.
+    #[test]
+    fn a_proving_executor_replaces_only_roots_an_unproven_record_names() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("builder");
+        let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Scope)
+            .unwrap();
+        let t = local.take_over(&Cancel::default()).unwrap();
+        assert!(!t.replaced, "{t:?}");
+        assert_eq!(t.generation, Some(1));
+        let records = crate::exec::record::Records::new(root.join("records"));
+        // A record its owner left (dropped, not removed) that proves nothing, naming
+        // this generation's job directories.
+        drop(
+            records
+                .create(record(
+                    "0123456789abcdef0123456789abcdef",
+                    &[&local.jobs_dir().join("j1")],
+                ))
+                .unwrap(),
+        );
+        let t = local.take_over(&Cancel::default()).unwrap();
+        assert!(t.replaced && t.records == 1, "{t:?}");
+        assert_eq!(local.generation(), Some(2));
+        assert!(records.dead().unwrap().is_empty(), "the record is handled");
+        // One naming only the replaced generation's roots.
+        drop(
+            records
+                .create(record(
+                    "fedcba9876543210fedcba9876543210",
+                    &[&root.join("jobs.1/j1")],
+                ))
+                .unwrap(),
+        );
+        let t = local.take_over(&Cancel::default()).unwrap();
+        assert!(!t.replaced && t.records == 1, "{t:?}");
+        // A record of a live process (an outgoing builder's) is left alone.
+        let live = records
+            .create(record(
+                "00112233445566778899aabbccddeeff",
+                &[&local.jobs_dir()],
+            ))
+            .unwrap();
+        let t = local.take_over(&Cancel::default()).unwrap();
+        assert!(!t.replaced && t.records == 0 && t.live == 1, "{t:?}");
+        live.remove().unwrap();
+        // A record that cannot be read names unknown roots: replaced.
+        std::fs::write(
+            root.join("records/0123456789abcdef0123456789abcdef.json"),
+            b"not a record",
+        )
+        .unwrap();
+        assert!(local.take_over(&Cancel::default()).unwrap().replaced);
+        assert_eq!(local.generation(), Some(3));
+    }
+
+    /// BUILD-19: cleanup removes this generation's job directories and older generations
+    /// as a whole, but what an outgoing builder keeps (hgl-ai#1122), and never a newer
+    /// generation: a former holder's cleanup that survives cannot reach its successor's
+    /// job directories. `clones/` is `build shell`'s and stays.
+    #[test]
+    fn cleanup_removes_older_generations_and_never_a_newer_one() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("builder");
+        let older = [
+            "fetch.1/cargo",
+            "toolchain.1/toolchains",
+            "stepcache.1/cargo",
+            "sources.1/archives",
+        ];
+        let newer = [
+            "jobs.3/next",
+            "clone.3/demo",
+            "fetch.3/cargo",
+            "toolchain.3",
+            "sources.3",
+        ];
+        for dir in [
+            "jobs/old",
+            "jobs.1/a",
+            "jobs.1/b",
+            "clone.1/demo",
+            "jobs.2/c",
+            "clones/demo",
+            "sources/archives",
+        ]
+        .iter()
+        .chain(&older)
+        .chain(&newer)
+        {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        // A fetched file its fetcher left without write permission (hgl-ai#863).
+        let locked = root.join("fetch.1/cargo/registry");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("crate"), "x").unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        write_generation(&root, 2).unwrap();
+        let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Scope)
+            .unwrap();
+        assert_eq!(local.sources_dir(), root.join("sources.2"));
+        assert_eq!(local.fetch_dir(), Some(root.join("fetch.2")));
+        assert_eq!(
+            local.toolchain_dir(),
+            None,
+            "a proving lane uses the account's rustup home"
+        );
+        let keep = std::collections::BTreeSet::from(["b".to_owned()]);
+        local.clean_all(&keep).unwrap();
+        let exists = |p: &str| root.join(p).exists();
+        assert!(!exists("jobs") && !exists("jobs.1/a") && !exists("jobs.2/c"));
+        assert!(
+            exists("jobs.1/b") && exists("clone.1/demo") && exists("fetch.1/cargo"),
+            "kept for the outgoing builder"
+        );
+        assert!(exists("jobs.2") && exists("clones/demo") && exists("sources/archives"));
+        assert!(
+            newer.iter().all(|d| exists(d)),
+            "a newer generation is not reached"
+        );
+        local.clean_all(&Default::default()).unwrap();
+        assert!(!exists("jobs.1") && !exists("clone.1"));
+        assert!(older.iter().all(|d| !exists(d)), "older lane roots go");
+        assert!(newer.iter().all(|d| exists(d)) && exists("clones/demo"));
+    }
+
+    /// hgl-ai#1963: `sources_dir` already selects `sources` or `sources.<n>`, so
+    /// `archive_dir(&self.sources_dir())` must not append a second `sources` segment.
+    #[test]
+    fn sources_archive_dir_does_not_double_sources_segment() {
+        let fixture = tempfile::tempdir().unwrap();
+        let plain_root = fixture.path().join("plain");
+        let plain = Local::new(plain_root.clone(), BTreeMap::new(), Git::default());
+        let plain_archives = super::super::source::archive_dir(&plain.sources_dir()).unwrap();
+        assert_eq!(plain_archives, plain_root.join("sources/archives"));
+        assert!(!plain_root.join("sources/sources").exists());
+
+        let lane_root = fixture.path().join("lane");
+        write_generation(&lane_root, 2).unwrap();
+        let lane = Local::new(lane_root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Scope)
+            .unwrap();
+        let lane_archives = super::super::source::archive_dir(&lane.sources_dir()).unwrap();
+        assert_eq!(lane_archives, lane_root.join("sources.2/archives"));
+        assert!(!lane_root.join("sources.2/sources").exists());
+    }
+
+    /// hgl-ai#1530 (macOS run 20261210-152025-29c7dc): a cleanup retried beside builds
+    /// pruned a clone while a checkout added a worktree to it, removing the empty
+    /// `worktrees` directory under the add. The cleanup prunes a clone only under its lock,
+    /// and skips one a checkout holds.
+    #[test]
+    #[cfg(feature = "integration")]
+    fn a_cleanup_prunes_no_clone_a_checkout_holds() {
+        let fixture = tempfile::tempdir().unwrap();
+        let local = Local::new(
+            fixture.path().join("builder"),
+            BTreeMap::new(),
+            Git::default(),
+        )
+        .recorded_with(Method::Rlimit)
+        .unwrap();
+        let clone = local.clones_dir().join("demo");
+        std::fs::create_dir_all(&clone).unwrap();
+        let path = clone.display().to_string();
+        assert!(local.git(&path, &["init", "--quiet", "--bare"]).unwrap().ok);
+        // A worktree whose directory is gone: what a prune removes.
+        let stale = clone.join("worktrees/gone");
+        std::fs::create_dir_all(&stale).unwrap();
+        let gone = fixture.path().join("gone/.git");
+        std::fs::write(stale.join("gitdir"), format!("{}\n", gone.display())).unwrap();
+
+        let checkout = local.lock_clone(&path).unwrap();
+        local.clean_all(&Default::default()).unwrap();
+        assert!(stale.is_dir(), "pruned under a checkout's lock");
+        drop(checkout);
+        local.clean_all(&Default::default()).unwrap();
+        assert!(!clone.join("worktrees").exists(), "pruned once free");
+    }
+
+    /// hgl-ai#778 r3 F2: a replacing takeover beside an outgoing builder: the outgoing
+    /// generation's roots (its clone, used by its slot-backed build between commands)
+    /// stay while that process holds the generation, and go at the next cleanup after.
+    #[test]
+    fn an_older_generation_in_use_is_kept_until_its_process_ends() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("builder");
+        let outgoing = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Rlimit)
+            .unwrap();
+        std::fs::create_dir_all(outgoing.clones_dir().join("demo")).unwrap();
+        let old_clone = outgoing.clones_dir();
+        let successor = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .toolchain_host(root.join("no-tools").into_os_string(), None)
+            .recorded_with(Method::Rlimit)
+            .unwrap();
+        assert!(successor.take_over(&Cancel::default()).unwrap().replaced);
+        let e = successor.clean_all(&Default::default()).unwrap_err();
+        assert!(format!("{e:?}").contains("generation 1"), "{e:?}");
+        assert!(
+            old_clone.join("demo").is_dir(),
+            "the outgoing builder's clone stays"
+        );
+        drop(outgoing);
+        successor.clean_all(&Default::default()).unwrap();
+        assert!(!old_clone.exists());
+        assert!(!root.join("generation.1.lock").exists());
+    }
+
+    /// hgl-ai#778 r3 7180 F2: `seatbelt-probe fetch` (doctor) probes the lane's current
+    /// generation: its fetch cache and step cache, and its own rustup home once there.
+    #[test]
+    fn the_probe_reads_the_lanes_current_roots() {
+        let fixture = tempfile::tempdir().unwrap();
+        let builder = fixture.path().join("builder");
+        assert!(lane_probe_roots(&builder).is_none(), "no lane yet");
+        write_generation(&builder, 3).unwrap();
+        let roots = lane_probe_roots(&builder).unwrap();
+        assert_eq!(roots.fetch, builder.join("fetch.3"));
+        assert_eq!(roots.cache, builder.join("stepcache.3"));
+        std::fs::create_dir_all(builder.join("toolchain.3")).unwrap();
+        let roots = lane_probe_roots(&builder).unwrap();
+        assert_eq!(
+            roots.rustup_home,
+            Some(builder.join("toolchain.3").canonicalize().unwrap())
+        );
+    }
+
+    #[test]
+    fn console_foreground_keeps_host_execution_and_service_steps_require_the_profile() {
+        assert_eq!(
+            MacStepMode::select(true, true, || Ok(true)).unwrap(),
+            MacStepMode::ConsoleUser
+        );
+        assert_eq!(
+            MacStepMode::select(true, true, || Ok(false)).unwrap(),
+            MacStepMode::MultiUser
+        );
+        assert_eq!(
+            MacStepMode::select(true, false, || panic!("daemon job")).unwrap(),
+            MacStepMode::MultiUser
+        );
+        assert_eq!(
+            MacStepMode::select(false, true, || panic!(
+                "confined seat cannot stat the console"
+            ))
+            .unwrap(),
+            MacStepMode::Inherited
+        );
+        assert!(
+            MacStepMode::select(true, true, || Err(std::io::Error::other(
+                "unknown console owner"
+            )))
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "integration")]
+    fn confined_steps_drop_credentials_and_preserve_explicit_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let tmp = cwd.join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let step = StepSpec {
+            cxx_seed: None,
+            limit_slice: false,
+            track_profile: false,
+            slice: Default::default(),
+            scratch: None,
+            name: "env".into(),
+            cwd: ".".into(),
+            env: vec![
+                ("RECIPE_VAR".into(), "kept".into()),
+                ("TMPDIR".into(), "wrong".into()),
+            ],
+            script: r#"set -e
+test -z "${HGL_AI_HUB_CREDENTIAL+x}"
+test -z "${CODEX_HOME+x}"
+test "$RECIPE_VAR" = kept
+test -n "$HOME"
+test "$TMPDIR" = "$PWD/tmp"
+test "$HGL_AI_RECORD" = 0123456789abcdef0123456789abcdef
+touch "$TMPDIR/proof""#
+                .into(),
+            mem_bytes: 1 << 30,
+            time: Duration::from_secs(10),
+            address_limit: true,
+            macos_debug: false,
+            cargo: None,
+        };
+        // The recorded command's nonce reaches the step through `env -i` (BUILD-19).
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let mut cmd = inherited_step(&step, &cwd, &tmp, Some(nonce), None).unwrap();
+        cmd.env("HGL_AI_HUB_CREDENTIAL", "fixture")
+            .env("CODEX_HOME", "fixture");
+        assert!(cmd.status().unwrap().success());
+        assert!(tmp.join("proof").is_file());
+    }
+
+    #[test]
+    fn foreground_steps_read_git_mirrors_without_a_grant_to_job_scratch() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let ws = Workspace {
+            src: root.join("src").display().to_string(),
+            build: root.join("build").display().to_string(),
+            tmp: root.join("tmp").display().to_string(),
+            job: None,
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        let mirrors = PathBuf::from(ws.git_dependency_dir());
+        std::fs::create_dir_all(&mirrors).unwrap();
+        let local = Local::new(root.join("builder"), BTreeMap::new(), Git::default());
+        let mut grants = Vec::new();
+        local
+            .grant_step_paths(&ws, None, |path, write| {
+                grants.push((path.to_path_buf(), write));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(grants, [(PathBuf::from(ws.build), true), (mirrors, false)]);
+    }
+
+    #[test]
+    fn builder_steps_drop_service_sdk_defaults_and_keep_explicit_paths() {
+        let ws = Workspace {
+            src: ".".into(),
+            build: "build".into(),
+            tmp: "scratch".into(),
+            job: Some("job".into()),
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        let mut step = StepSpec {
+            cxx_seed: None,
+            name: "sdk".into(),
+            cwd: ".".into(),
+            script: "true".into(),
+            env: Vec::new(),
+            mem_bytes: 1 << 30,
+            time: Duration::from_secs(10),
+            address_limit: true,
+            macos_debug: false,
+            limit_slice: false,
+            track_profile: false,
+            slice: Default::default(),
+            scratch: None,
+            cargo: None,
+        };
+        for key in ["HGL_HGRAPH_SDK", "HGL_HGRAPH_DEPS", "HGL_AI_HGRAPH_TAG"] {
+            let cmd = direct_step(&ws, &step);
+            assert!(
+                cmd.get_envs()
+                    .any(|(name, value)| name == key && value.is_none())
+            );
+            step.env.push((key.to_owned(), "selected".into()));
+            let explicit = direct_step(&ws, &step);
+            assert!(explicit.get_envs().any(
+                |(name, value)| name == key && value == Some(std::ffi::OsStr::new("selected"))
+            ));
+        }
+        step.env.push(("CCACHE_MAXSIZE".into(), "32G".into()));
+        assert!(
+            !direct_step(&ws, &step)
+                .get_envs()
+                .any(|(k, v)| { k.as_encoded_bytes().starts_with(b"CCACHE_") && v.is_none() })
+        );
+        step.env.push((ccache::TOOL_ENV.into(), "ccache".into()));
+        let cmd = direct_step(&ws, &step);
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"CCACHE_") && key != "CCACHE_MAXSIZE" {
+                assert!(cmd.get_envs().any(|(k, v)| k == key && v.is_none()));
+            }
+        }
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "CCACHE_MAXSIZE" && v == Some(std::ffi::OsStr::new("32G")))
+        );
+    }
+
+    #[test]
+    fn supervisor_task_cargo_paths_win_in_each_macos_step_mode() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let ws = Workspace {
+            src: root.display().to_string(),
+            build: root.join("build").display().to_string(),
+            tmp: root.display().to_string(),
+            job: None,
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        let step = StepSpec {
+            cxx_seed: None,
+            limit_slice: false,
+            track_profile: false,
+            slice: Default::default(),
+            scratch: None,
+            cargo: Some(CargoPaths::Task {
+                home: root.join("cargo-home"),
+            }),
+            name: "task-cargo".into(),
+            cwd: ".".into(),
+            env: vec![
+                ("CARGO_HOME".into(), "recipe-cargo-home".into()),
+                (
+                    "CARGO_BUILD_BUILD_DIR".into(),
+                    root.join("build/intermediates").display().to_string(),
+                ),
+            ],
+            script: "true".into(),
+            mem_bytes: 1 << 30,
+            time: Duration::from_secs(10),
+            address_limit: true,
+            macos_debug: false,
+        };
+        for mode in [
+            MacStepMode::MultiUser,
+            MacStepMode::Inherited,
+            MacStepMode::ConsoleUser,
+        ] {
+            let cmd = match mode {
+                MacStepMode::MultiUser => {
+                    let mut cmd = Command::new("/usr/bin/env");
+                    let launcher_paths = [("CARGO_HOME".into(), "builder-cargo-home".into())];
+                    step_environment(&mut cmd, &step, &launcher_paths, None).unwrap();
+                    cmd.current_dir(&root);
+                    cmd
+                }
+                MacStepMode::Inherited => inherited_step(&step, &root, &root, None, None).unwrap(),
+                MacStepMode::ConsoleUser => direct_step(&ws, &step),
+            };
+            for (name, expected) in [
+                ("CARGO_HOME", root.join("cargo-home")),
+                ("CARGO_BUILD_BUILD_DIR", root.join("build/intermediates")),
+            ] {
+                let actual = if mode == MacStepMode::ConsoleUser {
+                    cmd.get_envs()
+                        .find_map(|(key, value)| if key == name { value } else { None })
+                } else {
+                    let prefix = format!("{name}=");
+                    cmd.get_args()
+                        .filter_map(|arg| arg.to_str()?.strip_prefix(&prefix))
+                        .last()
+                        .map(std::ffi::OsStr::new)
+                };
+                assert_eq!(
+                    actual,
+                    Some(expected.as_os_str()),
+                    "{}: {name}",
+                    mode.label()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multi_user_task_cargo_grants_are_separate_from_builder_leases() {
+        let fixture = tempfile::tempdir().unwrap();
+        let task = fixture.path().join("task");
+        let home = task.join("cargo-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let build = task.join("build");
+        let output = fixture.path().join("custom-build-dir");
+        let ws = Workspace {
+            src: task.display().to_string(),
+            build: output.display().to_string(),
+            tmp: task.display().to_string(),
+            job: None,
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        let local = Local::new(fixture.path().into(), BTreeMap::new(), Git::default());
+        let mut grants = Vec::new();
+        local
+            .grant_step_paths(
+                &ws,
+                Some(&CargoPaths::Task { home: home.clone() }),
+                |path, write| {
+                    assert!(path.is_dir());
+                    grants.push((path.to_owned(), write));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(grants, [(output, true), (home, true)]);
+        let mut lease_grant = None;
+        let slot = local.cargo_cache_dir().join("slot");
+        let job = Workspace {
+            job: Some(task.display().to_string()),
+            ..ws
+        };
+        local
+            .grant_step_paths(
+                &job,
+                Some(&CargoPaths::BuilderLease(slot.clone())),
+                |path, write| {
+                    lease_grant = Some((path.to_owned(), write));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(lease_grant, Some((slot, true)));
+        let error = local
+            .grant_step_paths(&job, Some(&CargoPaths::BuilderLease(build)), |_, _| {
+                panic!("a task directory is not a builder lease")
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "unexpected Cargo lease directory");
+    }
+
+    #[test]
+    fn foreground_grants_create_the_build_dir_and_skip_absent_sdk_prefixes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let sdk = fixture.path().join("installed");
+        std::fs::create_dir(&sdk).unwrap();
+        let build = fixture.path().join("build");
+        let ws = Workspace {
+            src: fixture.path().display().to_string(),
+            build: build.display().to_string(),
+            tmp: fixture.path().display().to_string(),
+            job: None,
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        let local = Local::new(
+            fixture.path().into(),
+            BTreeMap::from([
+                (
+                    "absent".into(),
+                    fixture.path().join("absent").display().to_string(),
+                ),
+                ("installed".into(), sdk.display().to_string()),
+            ]),
+            Git::default(),
+        );
+        let mut grants = Vec::new();
+        local
+            .grant_step_paths(&ws, None, |p, write| {
+                assert!(p.is_dir());
+                grants.push((p.to_owned(), write));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(grants, [(build, true), (sdk, false)]);
+    }
+
+    #[test]
+    fn profiled_dependency_fetch_is_an_infrastructure_refusal() {
+        for tail in [
+            "error: failed to download `dep v1.2.3`\nCaused by: attempting to make an HTTP request, but --offline was specified",
+            "error: failed to get dep as a dependency\nCaused by: Could not resolve host: index.crates.io",
+            "error: no matching package named dep found\nAs a reminder, you are using offline mode (--offline)",
+        ] {
+            assert!(cargo_fetch_unavailable(tail));
+        }
+        for tail in [
+            "error: expected a semicolon",
+            "a network unit test: Permission denied",
+            "download of dep failed checksum verification",
+        ] {
+            assert!(!cargo_fetch_unavailable(tail));
+        }
+    }
+
+    #[test]
+    fn builder_step_reason_bounds_and_redacts_the_command_error() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let secret = format!("ghp_{}", "a".repeat(36));
+        std::fs::write(
+            log.path(),
+            format!(
+                "{}\ntool denied {secret}\x1b {}",
+                "x".repeat(5100),
+                "z".repeat(800)
+            ),
+        )
+        .unwrap();
+        let message = step_diagnostic(&diagnostic_tail(log.path()));
+        assert!(message.starts_with("Seatbelt builder-step: tool denied [redacted]"));
+        assert!(!message.contains(&secret) && !message.contains('\x1b'));
+        assert!(message.len() < 420);
+    }
+
+    /// hgl-ai#1321: a worktree job reads a git directory (itself, or a worktree root's
+    /// `.git`) or a git bundle; never a path through a link, a file of another kind, a
+    /// path that is no host path, or a bundle of another format.
+    #[test]
+    fn a_worktree_source_is_a_plain_git_directory_or_bundle() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let at = |rel: &str| root.join(rel).display().to_string();
+        let git_dir = |rel: &str| {
+            let d = root.join(rel);
+            std::fs::create_dir_all(d.join("objects")).unwrap();
+            std::fs::write(d.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            d
+        };
+        // A bare git directory, and the  of a worktree root named by the root.
+        let bare = git_dir("snap.git");
+        assert_eq!(
+            worktree_source(&at("snap.git")).unwrap(),
+            bare.display().to_string()
+        );
+        let dot_git = git_dir("tree/.git");
+        assert_eq!(
+            worktree_source(&at("tree")).unwrap(),
+            dot_git.display().to_string()
+        );
+        // A bundle file of git's own format, whatever its size within the bound.
+        std::fs::write(root.join("s.bundle"), "# v3 git bundle\n\n").unwrap();
+        std::fs::write(root.join("v2.bundle"), "# v2 git bundle\n\n").unwrap();
+        assert_eq!(worktree_source(&at("s.bundle")).unwrap(), at("s.bundle"));
+        worktree_source(&at("v2.bundle")).unwrap();
+        // Not a bundle: another format, a short file, another name.
+        std::fs::write(root.join("x.bundle"), "#!/bin/sh\nid\n").unwrap();
+        std::fs::write(root.join("short.bundle"), "# v2").unwrap();
+        std::fs::write(root.join("s.txt"), "# v3 git bundle\n\n").unwrap();
+        for bad in ["x.bundle", "short.bundle", "s.txt"] {
+            assert!(worktree_source(&at(bad)).is_err(), "{bad}");
+        }
+        // A directory that is no git directory, a missing path, a refused form.
+        std::fs::create_dir(root.join("plain")).unwrap();
+        for bad in [
+            at("plain"),
+            at("missing"),
+            "relative".into(),
+            "/a/../b".into(),
+        ] {
+            assert!(worktree_source(&bad).is_err(), "{bad}");
+        }
+        // A git directory missing its objects, or whose  is a directory.
+        std::fs::create_dir_all(root.join("half.git")).unwrap();
+        std::fs::write(root.join("half.git/HEAD"), "x").unwrap();
+        std::fs::create_dir_all(root.join("odd.git/HEAD")).unwrap();
+        std::fs::create_dir_all(root.join("odd.git/objects")).unwrap();
+        for bad in ["half.git", "odd.git"] {
+            assert!(worktree_source(&at(bad)).is_err(), "{bad}");
+        }
+    }
+
+    /// hgl-ai#1321: no link on the way to a worktree source is followed (a link could lead
+    /// to a repository the requester may not name), at any component and at the end.
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_source_through_a_link_is_refused() {
+        use std::os::unix::fs::symlink;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let real = root.join("real.git");
+        std::fs::create_dir_all(real.join("objects")).unwrap();
+        std::fs::write(real.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(root.join("r.bundle"), "# v2 git bundle\n\n").unwrap();
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        worktree_source(&real.display().to_string()).unwrap();
+        // The end of the path is a link, to a directory or a file.
+        symlink(&real, root.join("to-dir.git")).unwrap();
+        symlink(root.join("r.bundle"), root.join("to-file.bundle")).unwrap();
+        // A middle component is a link.
+        symlink(&root, other.join("up")).unwrap();
+        // The parts of a git directory are links.
+        let hollow = root.join("hollow.git");
+        std::fs::create_dir(&hollow).unwrap();
+        symlink(real.join("HEAD"), hollow.join("HEAD")).unwrap();
+        symlink(real.join("objects"), hollow.join("objects")).unwrap();
+        for bad in [
+            root.join("to-dir.git"),
+            root.join("to-file.bundle"),
+            other.join("up/real.git"),
+            hollow,
+        ] {
+            let e = worktree_source(&bad.display().to_string()).unwrap_err();
+            assert!(e.contains("worktree source"), "{e}");
+        }
+        // A worktree root whose  is a link to a repository elsewhere.
+        let tree = root.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        symlink(&real, tree.join(".git")).unwrap();
+        assert!(worktree_source(&tree.display().to_string()).is_err());
+    }
+}
