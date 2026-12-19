@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.deploy.host.<host>: what is installed on one host, for each unit. Each unit's value is v2's `DeployRecord` and `DeployState` (crates/proto/src/host.rs) with its wire names, and that unit's `Status` and `Daemon` (crates/install/src/host/agent.rs). Beside them, the running facts of v2's host report, `report_body` and `put` (crates/install/src/host.rs) under `record`: `running_version`, `running_commit`, `pid`, `started_at`, `updated_at`, `active` and `blocked`. In v2 these are the deploy agent's own process, so they stay at the top. Added: `platform`, `boot`, and `build`, `prior_build` and `without` for each unit. Left out: none. Key: the host.",
+  "description": "doc.deploy.host.<host>: what is installed on one host, for each unit. Each unit's value is v2's `DeployRecord` and `DeployState` (crates/proto/src/host.rs) with its wire names, and that unit's `Status` and `Daemon` (crates/install/src/host/agent.rs). Beside them, the running facts of v2's host report, `report_body` and `put` (crates/install/src/host.rs) under `record`: `running_version`, `running_commit`, `pid`, `started_at`, `updated_at`, `active` and `blocked`. In v2 these are the deploy agent's own process, so they stay at the top. Added: `platform`, `boot`, and `build`, `prior_build` and `without` for each unit. Left out: none. A unit's version (`installed`, `prior`, `work`, the keys of `failed`, `status.installed` and `previous`) is the commit of `main` that last changed it (page 5); v2's were release versions. A unit's record requires what v2's `DeployRecord` decodes without a default: `last_round`, `state`, `failed`, `seconds`, `since_us`. Key: the host.",
   "type": "object",
   "required": [
     "running_version",
@@ -9,19 +9,21 @@
   ],
   "properties": {
     "running_version": {
-      "description": "The deploy agent's own version.",
+      "description": "The deploy agent's own version, as `up.v1`'s `running_version`.",
       "type": "string"
     },
     "running_commit": {
       "type": "string",
-      "pattern": "^[0-9a-f]{40}$"
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "The full commit of the agent's stamped build, lower-case as `up.v1` has it. v2's `BUILD_COMMIT` passes `turns::is_head`, which takes either case; the agent lower-cases it on the way here."
     },
     "pid": {
       "type": "integer",
       "minimum": 0
     },
     "started_at": {
-      "type": "string"
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
     },
     "updated_at": {
       "type": "string",
@@ -47,14 +49,18 @@
         "type": "object",
         "required": [
           "last_round",
-          "state"
+          "state",
+          "failed",
+          "seconds",
+          "since_us"
         ],
         "properties": {
           "installed": {
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "pattern": "^[0-9a-f]{40}$"
           },
           "last_round": {
             "description": "The last round, a protocol UTC stamp.",
@@ -77,16 +83,19 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "The version being worked on.",
+            "pattern": "^[0-9a-f]{40}$"
           },
           "prior": {
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "pattern": "^[0-9a-f]{40}$"
           },
           "failed": {
-            "description": "Version to the reason it failed.",
+            "description": "Version (a commit) to the reason it failed. v2 reads it so as not to try that version again.",
             "type": "object",
             "additionalProperties": {
               "type": "string"
@@ -101,7 +110,7 @@
             }
           },
           "since_us": {
-            "description": "The current stage's start, Unix microseconds.",
+            "description": "The current stage's start, Unix microseconds. v2's recovery reads it for the verification time left.",
             "type": "integer"
           },
           "pending": {
@@ -134,13 +143,15 @@
             ],
             "properties": {
               "installed": {
-                "type": "string"
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$"
               },
               "previous": {
                 "type": [
                   "string",
                   "null"
-                ]
+                ],
+                "pattern": "^[0-9a-f]{40}$"
               },
               "daemon": {
                 "description": "`Daemon` (crates/install/src/host/agent.rs): the unit's service as the agent reads it.",
@@ -180,17 +191,20 @@
           },
           "build": {
             "description": "Added: the build whose artifact is installed.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
           },
           "prior_build": {
             "description": "Added: the build of `prior`.",
-            "type": "string"
+            "type": "string",
+            "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
           },
           "without": {
             "description": "Added: steps that artifact was made without; absent for a complete artifact.",
             "type": "array",
             "items": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
             }
           }
         }
@@ -202,8 +216,9 @@
       "pattern": "^(linux|macos|windows)-(x86_64|arm64)$"
     },
     "boot": {
-      "description": "Added: the host's boot, as its services' up name it.",
-      "type": "string"
+      "description": "Added: when the host last started, UTC, as `up.v1`'s `boot` (#2420).",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
     }
   }
 }

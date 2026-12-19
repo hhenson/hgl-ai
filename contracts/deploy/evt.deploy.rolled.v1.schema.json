@@ -1,16 +1,16 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.deploy.rolled: a version of a unit was installed on a host and its health passed. v2 has no such message: the outcome is the deploy record (crates/proto/src/host.rs, `DeployRecord`) going idle with `installed` and `prior`, after an `Install { version, prior }` order. Fields are those: `version` (installed) and `prior`. Added: `host`, `unit`, `build`, `platform`, `without`, `override`.",
+  "description": "evt.deploy.rolled: a version of a unit was installed on a host and its health passed. v2 has no such message: the outcome is the deploy record (crates/proto/src/host.rs, `DeployRecord`) going idle with `installed` and `prior`, after an `Install { version, prior }` order. Fields are those: `version` (installed) and `prior`, each a unit's version, the commit of `main` that last changed it (page 5). Added: `host`, `unit`, `build`, `platform`, `without`, `override`.",
   "type": "object",
   "required": ["host", "unit", "version", "build"],
   "properties": {
-    "host": { "type": "string" },
-    "unit": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
-    "version": { "type": "string" },
-    "prior": { "type": ["string", "null"] },
-    "build": { "type": "string" },
+    "host": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "unit": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
+    "version": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "prior": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" },
+    "build": { "description": "The build whose artifact was installed.", "type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$" },
     "platform": { "type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$" },
-    "without": { "type": "array", "items": { "type": "string" } },
-    "override": { "description": "The id of the override (way roll) it was rolled under.", "type": "string" }
+    "without": { "description": "The steps that artifact was made without; absent for a complete artifact.", "type": "array", "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$" } },
+    "override": { "description": "The envelope id of the override (way roll) it was rolled under.", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" }
   }
 }

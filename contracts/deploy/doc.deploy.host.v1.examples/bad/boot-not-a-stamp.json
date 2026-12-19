@@ -1,0 +1,14 @@
+{
+  "running_version": "7e8f9a0b1c2d3e4f5061728394a5b6c7d8e9f0a1",
+  "updated_at": "20261218T031000Z",
+  "units": {
+    "bridge": {
+      "last_round": "20261218T030000Z",
+      "state": "idle",
+      "failed": {},
+      "seconds": {},
+      "since_us": 1797562800000000
+    }
+  },
+  "boot": "3c1f0e2a-9b7d-4c55-8e21-6d4a0b9f1c22"
+}

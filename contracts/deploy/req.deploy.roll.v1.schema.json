@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "req.deploy.roll: roll a version of a unit. Extracted from v2's `Order` and `Operation::Install` (`version`, `prior`) (crates/proto/src/host.rs), wire names kept; `Order.id` is the envelope's `id`. A roll back is a roll that names the version before: `version` is the version to put back (`hgl-ai deploy rollback` sends it so). With no `host`, deploy rolls by the rules to every host that runs the unit, one at a time, once every proof is there (console, slack, the operator). With a `host` and a `build`, deploy's own agent on that host installs that artifact, as v2's agent takes an order: `prior` must be what is installed, health is checked, and the version before is put back when it fails. Added: `unit`, `host`, `build`. Left out: `verb` and `Operation::Rollback`, since a roll back is a roll to the version before; `Operation::Restart` (`service`, `pid`, `sent_at`, `reason`), since a roll restarts only its unit and a host's restart is `hgl-ai restart HOST` under the rules' hold (workflow 7); `SignedOrder`'s `signer` and `signature` and `Authority`, since the hub checks the sender (page 3, every contract, 3 and 4). Looser than it reads: a roll with a `host` and no `build` passes the schema, and deploy's agent refuses it.",
+  "description": "req.deploy.roll: roll a version of a unit. Extracted from v2's `SignedOrder`, `Order` and `Operation::Install` (`version`, `prior`) (crates/proto/src/host.rs), wire names kept; `Order.id` is the envelope's `id`. A version is the unit's: the commit of `main` that last changed it (page 5; as #2428's `evt.builder.built` names it). v2's were release versions (`2026.12.5`). Two forms, told apart by `host`. **To the service** (no `host`; console, slack, the operator): deploy rolls by the rules to every host that runs the unit, one at a time, once every proof is there. `prior`, where given, is what the sender read as installed. **To a host's agent** (`host`; deploy only): v2's signed order, which the agent on that host takes. `prior`, `build`, `signer` and `signature` are required. The orders stay signed (#2411's answer): the agent checks the signature and that `signer` is an install key of the host (`HostKeys.install`; v2's `SignedOrder::verify` in `Journal::accept`, crates/install/src/host/agent.rs) before it acts, beside the hub's check of the sender. `signature` is v2's: lowercase hex of the ed25519 signature by `signer` over the compact JSON `[\"hgl-ai/host/v1\", \"req.deploy.roll\", ORDER]`, ORDER being `{\"id\", \"unit\", \"host\", \"version\", \"prior\", \"build\"}` in that order, `id` the envelope's (v2 binds an order to its host by the subject `hgl.host.<host>.order`; here `host` is inside ORDER). Then `prior` must be what is installed (v2's compare-and-set), the artifact of `build` is installed, health is checked, and the version before is put back when it fails. A roll back is a roll that names the version before: `version` is the version to put back (`hgl-ai deploy rollback` sends it so). Added: `unit`, `host`, `build`. Left out: `verb` and `Operation::Rollback`, since a roll back is a roll to the version before (v2's install key covers both); v2's check that a version increases, since a commit is not ordered; `Operation::Restart` (`service`, `pid`, `sent_at`, `reason`), since a roll restarts only its unit and a host's restart is `hgl-ai restart HOST` under the rules' hold (workflow 7).",
   "type": "object",
   "required": [
     "unit",
@@ -10,23 +10,64 @@
     "unit": {
       "description": "Added.",
       "type": "string",
-      "pattern": "^[a-z][a-z0-9-]*$"
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
     },
     "version": {
+      "description": "The version to install: a commit.",
       "type": "string",
-      "minLength": 1
+      "pattern": "^[0-9a-f]{40}$"
     },
     "prior": {
       "description": "What is installed, as the sender read it (v2's compare-and-set).",
-      "type": "string"
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
     },
     "host": {
-      "description": "Added: one host's agent.",
-      "type": "string"
+      "description": "Added: one host's agent, as `up.v1` names a host.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
     },
     "build": {
-      "description": "Added: with a host, the build whose artifact to install.",
-      "type": "string"
+      "description": "Added: the build whose artifact to install.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "signer": {
+      "description": "v2 `SignedOrder.signer`: the NKey public user key that signed (`U…`).",
+      "type": "string",
+      "pattern": "^U[A-Z2-7]{55}$"
+    },
+    "signature": {
+      "description": "v2 `SignedOrder.signature`: ed25519, lowercase hex.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{128}$"
     }
-  }
+  },
+  "oneOf": [
+    {
+      "description": "To the service: no `host`.",
+      "oneOf": [
+        {
+          "description": "With `host` this branch fails both ways: the order is to an agent.",
+          "required": [
+            "host"
+          ]
+        },
+        {
+          "type": "object"
+        }
+      ]
+    },
+    {
+      "description": "To a host's agent: a signed order.",
+      "required": [
+        "host",
+        "prior",
+        "build",
+        "signer",
+        "signature"
+      ]
+    }
+  ]
 }

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.deploy.set: the release set, the version of each unit that deploy rolls, named by its commit and its builds, with the runs that prove it. New in v3: v2 deploys one version of one program (`DeployRecord.installed`, `prior`, crates/proto/src/host.rs). It names the work and restates no verdict: the tester's `doc.tester.run.<id>` holds each run's verdict, and deploy reads it in the step in which it acts.",
+  "description": "doc.deploy.set: the release set, the version of each unit that deploy rolls, named by its commit and its builds, with the runs that prove it. New in v3: v2 deploys one version of one program (`DeployRecord.installed`, `prior`, crates/proto/src/host.rs). It names the work and restates no verdict: the tester's `doc.tester.run.<id>` holds each run's verdict, and deploy reads it in the step in which it acts. Each unit's `version` is the commit of `main` that last changed it, and each build and run is a builder's or a tester's id (#2428). A platform key is `OS-ARCH` as `file.unit.v1` names it; the tester's `set` (`req.tester.run`) names the same by `platform` and `arch`, `arm64` there `aarch64`. Deploy also refuses what the schema cannot say, as the tester refuses a set its verdict could not state: a unit without a build for every platform that any unit of the set has (every unit covers the same platforms), and a `rehearsal.deploy_build` that is not one of the builds of the unit `deploy` in `units`.",
   "type": "object",
   "required": [
     "units"
@@ -16,10 +16,12 @@
         ],
         "properties": {
           "version": {
-            "type": "string"
+            "description": "The unit's version: the commit of `main` that last changed it.",
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
           },
           "commit": {
-            "description": "The landed commit it was built at.",
+            "description": "The commit of `main` it was built at (the builder's `head`).",
             "type": "string",
             "pattern": "^[0-9a-f]{40}$"
           },
@@ -27,14 +29,16 @@
             "description": "Platform to the build of its artifact.",
             "type": "object",
             "additionalProperties": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
             }
           },
           "runs": {
             "description": "Platform to the run of its release tests.",
             "type": "object",
             "additionalProperties": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
             }
           }
         }
@@ -48,11 +52,14 @@
       ],
       "properties": {
         "run": {
-          "type": "string"
+          "type": "string",
+          "description": "The tester's run of the rehearsal.",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
         },
         "deploy_build": {
-          "description": "The build of deploy that carried the recipe.",
-          "type": "string"
+          "description": "The build of deploy that carried the recipe: one of the builds of the unit `deploy` in `units` (the tester's `set.deploy`).",
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
         }
       }
     }

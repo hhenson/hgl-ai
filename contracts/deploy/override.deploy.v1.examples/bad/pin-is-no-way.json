@@ -10,7 +10,7 @@
   "body": {
     "way": "pin",
     "item": {
-      "id": "owner@2026.12.2"
+      "id": "owner@0d1e2f30415263748596a7b8c9d0e1f203142536"
     },
     "reason": "a pin is a row of the rules, not a way"
   }

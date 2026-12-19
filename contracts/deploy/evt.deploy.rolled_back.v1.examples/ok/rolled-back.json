@@ -1,4 +1,4 @@
 {
   "env": { "id": "01JFH7000000000000000000E1", "kind": "evt.deploy.rolled_back", "v": 1, "time": "20261218T031000Z", "sender": "deploy" },
-  "body": { "host": "host-a", "unit": "bridge", "version": "2026.12.5", "prior": "2026.12.4", "reason": "health: hub check failed", "build": "b-7f3a01", "prior_build": "b-6e2901", "platform": "linux-x86_64" }
+  "body": { "host": "host-a", "unit": "bridge", "version": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678", "prior": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432", "reason": "health: hub check failed", "build": "20261218-021501-7f3a01", "prior_build": "20261218-021509-7f3a09", "platform": "linux-x86_64" }
 }

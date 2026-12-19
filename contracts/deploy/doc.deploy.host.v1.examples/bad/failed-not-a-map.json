@@ -1,13 +1,15 @@
 {
-  "running_version": "2026.12.5",
+  "running_version": "7e8f9a0b1c2d3e4f5061728394a5b6c7d8e9f0a1",
   "updated_at": "20261218T031000Z",
   "units": {
     "bridge": {
-      "last_round": "x",
+      "last_round": "20261218T030000Z",
       "state": "idle",
       "failed": [
-        "2026.12.2"
-      ]
+        "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3"
+      ],
+      "seconds": {},
+      "since_us": 1797562800000000
     }
   }
 }
