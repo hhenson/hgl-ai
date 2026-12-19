@@ -120,11 +120,11 @@ async fn an_ask_is_answered_once_and_both_keys_are_swept_after_the_seat_reads() 
     let ports = Scripted::saying(Ok(round()));
     seat::look(&coordinator, &ports, now()).await.unwrap();
     task.await.unwrap().unwrap();
-    // The seat deleted its ask; the answer is still there until a look finds the ask gone.
+    // The seat deleted its ask. The first look may already have swept the answer (it
+    // read it first), so only the end state is fixed.
     assert!(coordinator.state_get(&ask_key).await.unwrap().is_none());
-    assert!(coordinator.state_get(&answer_key).await.unwrap().is_some());
     // A restart or a second coordinator looks again: nothing is asked of the gate twice,
-    // and the answer nobody waits for is removed.
+    // and the answer nobody waits for is gone.
     assert_eq!(seat::look(&coordinator, &ports, now()).await.unwrap(), 0);
     assert_eq!(ports.asked.load(Ordering::SeqCst), 1);
     assert!(coordinator.state_get(&answer_key).await.unwrap().is_none());

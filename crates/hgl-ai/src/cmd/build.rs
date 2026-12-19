@@ -2362,7 +2362,7 @@ async fn gate(
             .await
             .map_err(super::gh::lift)?,
             (_, Some((gh, builds)), _) => {
-                hgl_ai_gh::builds::seat::round(gh, &s, &bus, builds, repo, pr, ahead, &mut queue)
+                gate_round(gh, &s, &bus, builds, repo, pr, ahead, &mut queue)
                     .await
                     .map_err(super::gh::lift)?
             }
@@ -2421,6 +2421,62 @@ async fn gate(
         }
         tokio::time::sleep(Duration::from_secs(30)).await;
     }
+}
+
+/// One look at the gate of `repo#pr` (or of the `ahead` targets), as `hgl-ai build gate`
+/// reads it. The same for a command with the forge's credential and for the coordinator
+/// answering a seat (hgl-ai#2471); `queue` is the command's across its `--wait` rounds.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+pub(super) async fn gate_round(
+    gh: &hgl_ai_gh::exec::GhCli,
+    s: &hgl_ai_gh::Settings,
+    bus: &Bus,
+    builds: &hgl_ai_gh::gate::GateBuilds,
+    repo: &str,
+    pr: Option<u64>,
+    targets: &[ahead::Target],
+    queue: &mut ahead::Queue,
+) -> hgl_ai_gh::Result<hgl_ai_gh::builds::seat::Round> {
+    use hgl_ai_gh::builds::seat::{Round, Row};
+    let subject = pr.map_or_else(|| format!("{repo} --ahead"), |n| format!("{repo} #{n}"));
+    let mut round = Round::default();
+    if let Some(pr) = pr.filter(|_| !s.gate_ahead(repo)) {
+        let (head, main, states) =
+            hgl_ai_gh::builds::gate(gh, s, bus, builds, repo, pr, None).await?;
+        round.rows.push(Row {
+            title: format!("{subject} head {} on main {}", &head[..12], &main[..12]),
+            states,
+        });
+        return Ok(round);
+    }
+    let forge = hgl_ai_gh::forge::for_repo(gh, s, repo)?;
+    let single = pr.map(ahead::Target::from);
+    let targets = single.as_ref().map_or(targets, std::slice::from_ref);
+    let report = Box::pin(queue.poll(&forge, s, bus, builds, repo, targets)).await?;
+    round.stopped = report.stopped;
+    round.awaiting_refill = report.awaiting_refill;
+    for message in report.messages {
+        round.lines.push_str(&message);
+        round.lines.push('\n');
+    }
+    for id in report.still_running {
+        round.lines.push_str(&format!(
+            "{repo} superseded build {id} is running and will finish\n"
+        ));
+    }
+    let base = if s.gate_ahead(repo) { "base" } else { "main" };
+    round.rows = report
+        .positions
+        .into_iter()
+        .map(|p| Row {
+            title: format!(
+                "{repo} #{} head {} on {base} {} tree {}",
+                p.pr, p.head, p.base, p.tree
+            ),
+            states: p.states,
+        })
+        .collect();
+    Ok(round)
 }
 
 /// The seat that asks the coordinator for its gate (hgl-ai#2471): `HGL_AI_SEAT` names it,

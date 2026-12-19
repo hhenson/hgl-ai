@@ -3,7 +3,7 @@
 //! A seat holds no forge credential (the owner, 2026-12-19, hgl-ai#2471): on a Seatbelt
 //! host the profile does not let it read one, and none is put where it can. `hgl-ai build
 //! gate` in a seat is a request to the coordinator, which reads the forge with its own
-//! credential, starts the gate's builds as `build gate` does ([`round`]) and answers with
+//! credential, starts the gate's builds as `build gate` does and answers with
 //! the build ids and verdicts as they stand.
 //!
 //! The request has the shape v3 gives one (contracts/README.md, `req.<unit>.<name>`): an
@@ -30,8 +30,8 @@ use hgl_ai_proto::build::{check_build_id, check_repo, new_build_id};
 use hgl_ai_proto::{GATE_ANSWER_PREFIX, GATE_ASK_PREFIX, Seat};
 use serde::{Deserialize, Serialize};
 
-use super::{GateBuilds, VerdictState, ahead, gate};
-use crate::{Error, Result, Settings, invalid};
+use super::VerdictState;
+use crate::{Error, Result, invalid};
 
 /// The version of [`Ask`] and [`Answer`].
 pub const VERSION: u32 = 1;
@@ -120,60 +120,6 @@ fn parsed(key: &str) -> Option<(Seat, String)> {
     let (seat, id) = rest.split_once('.')?;
     check_build_id(id).ok()?;
     Some((Seat::new(seat).ok()?, id.to_owned()))
-}
-
-/// One look at the gate of `repo#pr` (or of the `ahead` targets), as `hgl-ai build gate`
-/// reads it. The same for a command with the forge's credential and for the coordinator
-/// answering a seat; `queue` is the command's across its `--wait` rounds.
-#[allow(clippy::too_many_arguments)]
-pub async fn round<G: crate::exec::Gh>(
-    gh: &G,
-    s: &Settings,
-    bus: &Bus,
-    builds: &GateBuilds,
-    repo: &str,
-    pr: Option<u64>,
-    targets: &[ahead::Target],
-    queue: &mut ahead::Queue,
-) -> Result<Round> {
-    let subject = pr.map_or_else(|| format!("{repo} --ahead"), |n| format!("{repo} #{n}"));
-    let mut round = Round::default();
-    if let Some(pr) = pr.filter(|_| !s.gate_ahead(repo)) {
-        let (head, main, states) = gate(gh, s, bus, builds, repo, pr, None).await?;
-        round.rows.push(Row {
-            title: format!("{subject} head {} on main {}", &head[..12], &main[..12]),
-            states,
-        });
-        return Ok(round);
-    }
-    let forge = crate::forge::for_repo(gh, s, repo)?;
-    let single = pr.map(ahead::Target::from);
-    let targets = single.as_ref().map_or(targets, std::slice::from_ref);
-    let report = Box::pin(queue.poll(&forge, s, bus, builds, repo, targets)).await?;
-    round.stopped = report.stopped;
-    round.awaiting_refill = report.awaiting_refill;
-    for message in report.messages {
-        round.lines.push_str(&message);
-        round.lines.push('\n');
-    }
-    for id in report.still_running {
-        round.lines.push_str(&format!(
-            "{repo} superseded build {id} is running and will finish\n"
-        ));
-    }
-    let base = if s.gate_ahead(repo) { "base" } else { "main" };
-    round.rows = report
-        .positions
-        .into_iter()
-        .map(|p| Row {
-            title: format!(
-                "{repo} #{} head {} on {base} {} tree {}",
-                p.pr, p.head, p.base, p.tree
-            ),
-            states: p.states,
-        })
-        .collect();
-    Ok(round)
 }
 
 /// Ask the coordinator for the gate of `repo#pr` and read its answer. `watchdog` bounds

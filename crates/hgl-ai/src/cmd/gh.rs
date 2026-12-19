@@ -791,7 +791,7 @@ impl seat_gate::Gate for SeatGates<'_> {
         ask: &seat_gate::Ask,
     ) -> hgl_ai_gh::Result<seat_gate::Round> {
         let builds = self.builds_of(seat);
-        seat_gate::round(
+        super::build::gate_round(
             self.gh,
             self.s,
             bus,
