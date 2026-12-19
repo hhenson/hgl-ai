@@ -254,7 +254,17 @@ impl Run {
         diagnostic: Option<String>,
     ) -> Result<i32> {
         let code = status.context("cap killed")?;
-        if cap.is_null() && matches!(code, 1 | 2 | 126 | 127) {
+        // Cap itself can fail while supervising an already running command.
+        // Exit 1 alone cannot rule out writes, even with empty stdout.
+        if cap.is_null() && code == 1 {
+            bail!(
+                "{}",
+                diagnostic
+                    .as_deref()
+                    .unwrap_or("cap failed without a result")
+            );
+        }
+        if cap.is_null() && matches!(code, 2 | 126 | 127) {
             self.launched = false;
             let why = diagnostic.unwrap_or_else(|| format!("cap failed to start (exit {code})"));
             self.ending = Some(json!({"kind":"start-failed","why":why}));

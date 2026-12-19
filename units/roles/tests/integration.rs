@@ -91,6 +91,10 @@ cap)
     shift
     code=0
     "$@" || code=$?
+    if [ -f supervisor-error ]; then
+        echo "cap supervisor failed" >&2
+        exit 1
+    fi
     # A normal cap exit reports the wrapped command's actual status.
     if [ -f mismatch ]; then cat cap-record >&2
     else sed "s/\"status\":0/\"status\":$code/;s/\"command_status\":0/\"command_status\":$code/" cap-record >&2
@@ -1047,6 +1051,25 @@ fn a_crash_before_any_valid_line_keeps_the_writer_without_usage_or_proof() {
         assert!(find(&r, "evt.roles.run").is_none());
         assert!(r.get("run").is_none());
     }
+}
+
+#[test]
+fn a_cap_supervisor_error_after_edits_keeps_the_writer() {
+    let f = Fixture::new();
+    let start = f.head();
+    f.adaptor("exit 1");
+    fs::write(f.root.join("supervisor-error"), "").unwrap();
+    let j = assign();
+    let r = f.turn(&j);
+    f.pushed(&r);
+    assert_ne!(f.head(), start);
+    assert_eq!(r["failure"]["ending"]["kind"], "crashed");
+    assert_eq!(r["failure"]["why"], "cap supervisor failed");
+    assert_eq!(r["record"]["can_write"], true);
+    assert_eq!(r["record"]["family"], j["binding"]["family"]);
+    assert_eq!(r["record"]["start_head"], start);
+    assert!(find(&r, "evt.roles.run").is_none());
+    assert!(r.get("run").is_none());
 }
 
 #[test]
