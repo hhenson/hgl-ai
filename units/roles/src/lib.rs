@@ -199,11 +199,14 @@ pub mod testing {
 type Env = std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>;
 
 #[derive(Default)]
-pub struct Roles {
+pub struct Roles<'a> {
     pub env: Env,
+    /// Supply the descriptor of a live control pipe. In-memory readers
+    /// and regular files need no readiness notification.
+    pub input_fd: Option<std::os::fd::BorrowedFd<'a>>,
 }
 
-impl hgl_ai_kit::command::Command for Roles {
+impl hgl_ai_kit::command::Command for Roles<'_> {
     fn unit(&self) -> &str {
         "roles"
     }
@@ -223,7 +226,7 @@ impl hgl_ai_kit::command::Command for Roles {
     fn run_with_io(
         &self,
         ctx: &hgl_ai_kit::command::Ctx,
-        _input: &mut dyn std::io::BufRead,
+        input: &mut dyn std::io::BufRead,
         out: &mut dyn std::io::Write,
     ) -> anyhow::Result<hgl_ai_kit::command::Done> {
         let env = if ctx.env.is_empty() {
@@ -238,7 +241,15 @@ impl hgl_ai_kit::command::Command for Roles {
         let args = ctx.args.as_slice();
         if args == ["roles", "turn"] || args == ["turn"] {
             let j = job::Job::parse(ctx.request.as_ref().context("missing request")?)?;
-            let result = rt.block_on(turn::turn(env, &j, out));
+            let result = rt.block_on(async {
+                let (tx, rx) = tokio::sync::mpsc::channel(8);
+                let turn = turn::turn(env, &j, out, rx);
+                tokio::pin!(turn);
+                tokio::select! {
+                    done = &mut turn => done,
+                    () = soft_limit::input(input, self.input_fd, tx) => turn.await,
+                }
+            });
             Ok(hgl_ai_kit::command::Done::new(result, ""))
         } else if args.starts_with(&["note".into(), "send".into()]) {
             rt.block_on(note_send::send_in_turn(env, &args[2..]))

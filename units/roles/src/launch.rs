@@ -143,7 +143,6 @@ impl Run {
                 self.usage[key] = json!(n);
             }
         }
-        self.quota |= line["quota"] == true;
         match line["line"].as_str() {
             Some("result") => self.result = line,
             Some("started" | "usage" | "limit") => {}
@@ -151,9 +150,39 @@ impl Run {
         }
         Ok(())
     }
-    fn complete(&mut self, status: Option<i32>, cap: Value) -> Result<()> {
-        let r = &self.result;
+    fn seat_line(&mut self, bytes: Option<&[u8]>) -> Result<()> {
+        let bytes = bytes.context("oversized adaptor line")?;
+        self.observe(serde_json::from_slice(bytes).context("invalid adaptor JSON")?)
+    }
+
+    pub fn failed(&mut self, e: anyhow::Error) {
+        let why = single_line(&e.to_string(), 512);
+        if self.ending.is_none() {
+            let mut ending =
+                json!({"kind":if self.launched {"crashed"}else{"start-failed"},"why":why});
+            let ended = &self.result["ended"];
+            if ended["kind"] == "exited"
+                && let Some(exit) = ended["status"].as_i64()
+            {
+                ending["exit"] = json!(exit);
+            }
+            self.ending = Some(ending);
+        }
+        self.error = Some(why);
+    }
+
+    fn complete_cap(
+        &mut self,
+        status: Option<i32>,
+        cap: Value,
+        diagnostic: Option<String>,
+    ) -> Result<i32> {
         let code = status.context("cap killed")?;
+        if cap.is_null() && matches!(code, 1 | 2 | 126 | 127) {
+            let why = diagnostic.unwrap_or_else(|| format!("cap failed to start (exit {code})"));
+            self.ending = Some(json!({"kind":"start-failed","why":why}));
+            bail!("{why}");
+        }
         ensure!(cap["status"] == code, "missing or mismatched cap status");
         for limit in ["memory", "time"] {
             if cap[format!("{limit}_limit")] == true {
@@ -168,6 +197,11 @@ impl Run {
                 && cap["time_limit"] == false,
             "cap stopped or inconsistent"
         );
+        Ok(code)
+    }
+    fn complete_adaptor(&mut self, code: i32) -> Result<()> {
+        let r = &self.result;
+        ensure!(r["line"] == "result", "missing adaptor result");
         if let Some("cannot-start" | "spawn-failed") = r["ended"]["kind"].as_str() {
             let why = single_line(
                 r["ended"]["why"]
@@ -179,7 +213,14 @@ impl Run {
             self.ending = Some(json!({"kind":"start-failed","why":why}));
             bail!("{why}");
         }
-        ensure!(!self.quota, "allowance spent");
+        if r["quota"] == true {
+            ensure!(
+                code == 1 && r["ended"]["kind"] == "exited" && r["result_ok"] == false,
+                "inconsistent quota result"
+            );
+            self.quota = true;
+            return Ok(());
+        }
         ensure!(r["refused"] != true, "model refused the turn");
         ensure!(
             code == 0
@@ -204,7 +245,7 @@ impl Run {
 // the child from exiting or hide its final record.
 async fn lines(
     stream: impl AsyncRead + Unpin,
-    mut take: impl FnMut(Value) -> Result<()>,
+    mut take: impl FnMut(Option<&[u8]>) -> Result<()>,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
     let mut buf = Vec::new();
@@ -224,10 +265,7 @@ async fn lines(
             buf.extend_from_slice(&bytes[..n]);
         }
         if bytes[n - 1] == b'\n' {
-            if !oversized
-                && let Ok(v) = serde_json::from_slice(&buf)
-                && let Err(e) = take(v)
-            {
+            if let Err(e) = take((!oversized).then_some(buf.as_slice())) {
                 error = Err(e);
             }
             oversized = false;
@@ -235,8 +273,8 @@ async fn lines(
         }
         reader.consume(n);
     }
-    if !oversized && let Ok(v) = serde_json::from_slice(&buf) {
-        take(v)?;
+    if oversized || !buf.is_empty() {
+        take((!oversized).then_some(buf.as_slice()))?;
     }
     error
 }
@@ -247,6 +285,7 @@ pub async fn launch(
     dir: &Path,
     prompt: String,
     out: &mut dyn Write,
+    replies: soft_limit::Replies,
     run: &mut Run,
 ) -> Result<()> {
     let j = handler.job;
@@ -285,11 +324,20 @@ pub async fn launch(
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let mut cap_result = Value::Null;
+    let mut diagnostic = None;
     let (tx, limits) = mpsc::channel(8);
     let turn = async {
         let write = async move { stdin.write_all(prompt.as_bytes()).await };
-        let seat = lines(stdout, |v| run.observe(v));
-        let cap = lines(stderr, |v| {
+        let seat = lines(stdout, |line| run.seat_line(line));
+        let cap = lines(stderr, |line| {
+            let Some(bytes) = line else { return Ok(()) };
+            let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
+                let text = String::from_utf8_lossy(bytes);
+                if !text.trim().is_empty() {
+                    diagnostic = Some(single_line(text.trim(), 512));
+                }
+                return Ok(());
+            };
             if v["cap"] == "soft" {
                 let _ = tx.try_send(format!("soft {} limit {} passed", v["limit"], v["soft"]));
             } else if v["cap"] == "result" {
@@ -308,17 +356,20 @@ pub async fn launch(
         }
     };
     let ((status, written, seat, cap), end) = tokio::select! {
-        done=soft_limit::beside(turn,j,soft_limit::input(),limits,out,stop)=>done,
+        done=soft_limit::beside(turn,j,replies,limits,out,stop)=>done,
         err=endpoint.serve(handler)=>{stop();child.wait().await?;err?;bail!("listener stopped");}
     };
     if let Some(reason) = end {
         run.ending = Some(json!({"kind":"controller-ended","reason":reason}));
         bail!("controller ended: {reason}");
     }
-    seat?;
+    // A hard kill can leave both adaptor pipes truncated. Cap's own
+    // ending takes priority over all secondary stream errors.
+    let code = run.complete_cap(status?.code(), cap_result, diagnostic)?;
     cap?;
+    seat?;
     run.capture = crate::record::capture(&session, &run.result);
-    run.complete(status?.code(), cap_result)?;
+    run.complete_adaptor(code)?;
     written?;
     Ok(())
 }
@@ -327,20 +378,40 @@ pub async fn launch(
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn an_oversized_line_is_skipped_and_the_next_line_is_parsed() {
+    async fn an_oversized_line_fails_but_the_pipe_is_drained() {
         let s = format!(
             "{}\n{{\"line\":\"usage\",\"input_tokens\":8}}\n",
             "x".repeat(1 << 20)
         );
         let mut run = Run::default();
-        lines(s.as_bytes(), |v| run.observe(v)).await.unwrap();
+        lines(s.as_bytes(), |line| run.seat_line(line))
+            .await
+            .unwrap_err();
         assert_eq!(run.usage["input_tokens"], 8);
+    }
+    #[tokio::test]
+    async fn no_output_after_the_result_even_without_a_newline() {
+        for suffix in [
+            "garbage",
+            "null\n",
+            "\n",
+            "{\"line\":\"result\"}\n",
+            &"x".repeat((1 << 20) + 1),
+        ] {
+            let data = format!("{{\"line\":\"result\"}}\n{suffix}");
+            let mut run = Run::default();
+            assert!(
+                lines(data.as_bytes(), |line| run.seat_line(line))
+                    .await
+                    .is_err()
+            );
+        }
     }
     #[test]
     fn a_stop_at_the_time_limit_is_not_success() {
         let mut run = Run::default();
         assert!(
-            run.complete(Some(143), json!({"status":143,"time_limit":true}))
+            run.complete_cap(Some(143), json!({"status":143,"time_limit":true}), None)
                 .is_err()
         );
         assert_eq!(run.ending.unwrap()["limit"], "time");

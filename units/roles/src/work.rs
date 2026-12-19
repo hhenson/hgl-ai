@@ -979,7 +979,7 @@ impl Trees {
     }
 
     /// Why HEAD is not on the tree's own branch, if it is not.
-    fn off_branch(&self, src: &Path, local: &str) -> Result<Option<String>> {
+    pub(crate) fn off_branch(&self, src: &Path, local: &str) -> Result<Option<String>> {
         let on = self.git.output(src, ["symbolic-ref", "--quiet", "HEAD"])?;
         let label = |b: &str| single_line(b, MAX_LABEL);
         Ok(match on.stdout.trim().strip_prefix("refs/heads/") {

@@ -79,10 +79,23 @@ case "$1" in
 tree) exec tree/program "$@" ;;
 note) exec roles "$@" ;;
 cap)
-    cap/program "$@" </dev/null >&2
+    # Play cap's own failures and kills, including a truncated stream.
+    cap/program "$@" </dev/null >cap-record || {
+        code=$?
+        cat cap-record >&2
+        if [ -f cap-error ]; then cat cap-error >&2; fi
+        if [ -f truncated ]; then printf '{"line":'; fi
+        exit "$code"
+    }
     while [ "$1" != -- ]; do shift; done
     shift
-    exec "$@" ;;
+    code=0
+    "$@" || code=$?
+    # A normal cap exit reports the wrapped command's actual status.
+    if [ -f mismatch ]; then cat cap-record >&2
+    else sed "s/\"status\":0/\"status\":$code/;s/\"command_status\":0/\"command_status\":$code/" cap-record >&2
+    fi
+    exit "$code" ;;
 *) exit 2 ;;
 esac"#,
         );
@@ -269,7 +282,8 @@ fn assist_mode_commits_and_pushes_what_a_turn_leaves() {
     let build = find(&r, "req.builder.run").unwrap();
     assert_eq!(build["body"]["purpose"], "ready");
     assert_eq!(build["body"]["head"], f.head());
-    assert_eq!(r["handoff"]["role"]["asked"], json!([build["id"]]));
+    assert!(build.get("id").is_none());
+    assert_eq!(r["handoff"]["role"]["asked"], json!([build["body"]["id"]]));
     let usage = find(&r, "evt.roles.run").unwrap();
     assert_eq!(usage["body"]["seat"], req["seat"]);
     assert_eq!(usage["body"]["binding"], 1);
@@ -280,6 +294,11 @@ fn a_crash_publishes_one_failed_event_with_its_task_and_no_second_run() {
     let f = Fixture::new();
     f.run.answer("cannot-start.json").unwrap();
     let r = f.turn(&assign());
+    assert_eq!(
+        r["failure"]["ending"],
+        json!({"kind":"start-failed","why":"no such program"}),
+        "{r}"
+    );
     assert_eq!(r["outcome"], "failed", "{r}");
     f.pushed(&r);
     assert_eq!(f.run.runs().len(), 1);
@@ -300,13 +319,22 @@ fn a_restarted_bridge_pushes_the_owed_commit_once() {
     assert_eq!(r["handoff"]["role"]["owed"], true);
     assert!(find(&r, "req.builder.run").is_none());
     let first = f.head();
-    fs::remove_file(hook).unwrap();
     let mut retry = read(
         roots()[0].join("roles/cmd.roles.turn.v2.examples/ok/round-end-alone.json"),
     )["request"]
         .take();
     retry["owed"]["turn"] = req["turn_id"].clone();
+    let blocked = f.turn(&retry);
+    assert_eq!(blocked["record"]["from_turn"], req["turn_id"]);
+    assert_eq!(blocked["record"]["end_head"], first);
+    assert_eq!(blocked["record"]["forge_has"], false);
+    assert_eq!(blocked["record"]["owed_host"], req["binding"]["host"]);
+    fs::remove_file(hook).unwrap();
     let result = f.turn(&retry);
+    assert_eq!(result["record"]["from_turn"], req["turn_id"]);
+    assert_eq!(result["record"]["end_head"], first);
+    assert_eq!(result["record"]["forge_has"], true);
+    assert!(result["record"].get("owed_host").is_none());
     assert_eq!(result["outcome"], "clean", "{result}");
     assert_eq!(result["owed_end"]["turn"], req["turn_id"]);
     assert_eq!(result["owed_end"]["head"], first);
@@ -364,11 +392,24 @@ fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
     let mut pass = read(roots()[0].join("roles/note.test.v1.examples/ok/ready-pass.json"));
     pass["body"]["head"] = json!(f.head());
     pass["env"]["about"]["head"] = json!(f.head());
-    pass["env"]["about"]["ask"] = first["handoff"]["role"]["asked"][0].clone();
+    // Keep the independent bridge envelope id from the tester example.
+    let build = find(&first, "req.builder.run").unwrap();
+    pass["body"]["build"] = build["body"]["id"].clone();
+    assert_ne!(pass["body"]["build"], pass["env"]["about"]["ask"]);
     j["turn_id"] = "20261219T093000Z-impl-demo-12-2".into();
     j["handoff"] = json!({"revision":1,"record":first["handoff"]});
     j["notes"][0]["note"] = pass;
+    let mut wrong = j.clone();
+    wrong["notes"][0]["note"]["body"]["build"] = "20261218-170500-9c2e41".into();
+    let rejected = f.turn(&wrong);
+    assert!(find(&rejected, "evt.roles.ready").is_none());
+    assert_eq!(
+        rejected["handoff"]["role"]["asked"],
+        first["handoff"]["role"]["asked"]
+    );
+    j["handoff"]["record"] = rejected["handoff"].clone();
     let ready = f.turn(&j);
+    assert_eq!(ready["handoff"]["role"]["asked"], json!([]));
     assert_eq!(ready["outcome"], "clean", "{ready}");
     assert_eq!(
         find(&ready, "evt.roles.ready").unwrap()["about"]["head"],
@@ -376,9 +417,7 @@ fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
     );
     assert!(ready.get("run").is_none());
     assert_eq!(f.run.runs().len(), 1);
-    let mut wrong = j.clone();
-    wrong["notes"][0]["note"]["env"]["about"]["ask"] = "another".into();
-    assert!(find(&f.turn(&wrong), "evt.roles.ready").is_none());
+
     let head = f.head();
     let old = f.git.run(&f.src, ["rev-parse", "HEAD^"]).unwrap();
     f.git
@@ -433,7 +472,8 @@ exec cat wait"#,
         }
     };
     let end = json!({"turn":j["turn_id"],"warning":warning["warning"]["id"],"decision":{"action":"end"},"reason":"finish"});
-    writeln!(child.stdin.take().unwrap(), "{end}").unwrap();
+    // Keep the bridge pipe open through completion.
+    writeln!(child.stdin.as_mut().unwrap(), "{end}").unwrap();
     let r = lines.next().unwrap();
     assert!(child.wait().unwrap().success());
     assert_eq!(r["failure"]["ending"]["kind"], "controller-ended", "{r}");
@@ -532,5 +572,208 @@ fn a_refusal_at_the_start_is_in_the_prompt_and_paid_by_the_followup() {
         fs::read_to_string(f.root.join("prompt"))
             .unwrap()
             .contains("push refused")
+    );
+}
+
+#[test]
+fn a_followup_can_repair_an_uncommitted_round_end() {
+    for (break_it, repair, reason) in [
+        (
+            "git -C \"$9\" checkout -q --detach",
+            "git -C \"$9\" checkout -q q12-fix",
+            "detached",
+        ),
+        (
+            "git -C \"$9\" checkout -q -b side",
+            "git -C \"$9\" checkout -q q12-fix",
+            "branch side",
+        ),
+        ("touch \"$9/reject.rej\"", "rm \"$9/reject.rej\"", "hygiene"),
+    ] {
+        let f = Fixture::new();
+        f.adaptor(&format!("{break_it}\nexec run/program \"$@\""));
+        let mut j = assign();
+        let first = f.turn(&j);
+        assert_eq!(first["round_end"]["pushed"], false, "{first}");
+        let original = j["turn_id"].clone();
+        j["owed"] = json!({"turn":original,"refusal":first["round_end"]["refusal"]});
+        j["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+        let mut alone = j.clone();
+        alone.as_object_mut().unwrap().remove("notes");
+        let held = f.turn(&alone);
+        assert_eq!(held["owed_end"]["turn"], original, "{held}");
+        assert_eq!(held["owed_end"]["pushed"], false);
+        assert_eq!(held["record"]["from_turn"], original);
+        assert_eq!(f.run.runs().len(), 1);
+        // The seat may be rebound on this host before the repair.
+        j["binding"]["number"] = json!(2);
+        j["binding"]["model"] = json!("replacement");
+        f.adaptor(&format!("{repair}\nexec run/program \"$@\""));
+        let r = f.turn(&j);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        assert_eq!(r["owed_end"]["turn"], original);
+        assert_eq!(r["owed_end"]["pushed"], true);
+        assert_eq!(r["owed_end"]["commits"], json!([f.head()]));
+        assert_eq!(r["round_end"]["commits"], json!([]));
+        assert_eq!(r["record"]["start_head"], r["owed_end"]["head"]);
+        let message = f.git.run(&f.src, ["log", "-1", "--format=%B"]).unwrap();
+        assert!(message.contains("claude/claude-opus-5-5"), "{message}");
+        assert_eq!(r["record"]["model"], "replacement");
+        assert!(
+            fs::read_to_string(f.root.join("prompt"))
+                .unwrap()
+                .contains(reason)
+        );
+        f.pushed(&r);
+    }
+}
+
+#[test]
+fn a_direct_checkout_keeps_its_state_outside_git_and_the_working_tree() {
+    let mut f = Fixture::new();
+    let root = f.src.parent().unwrap().to_owned();
+    fs::rename(&f.src, f.root.join("moved")).unwrap();
+    fs::rename(f.root.join("moved"), &root).unwrap();
+    f.src = root;
+    f.adaptor("echo \"$HGL_AI_TASK_DIR\" >task-dir\nexec run/program \"$@\"");
+    let r = f.turn(&assign());
+    f.pushed(&r);
+    let dir = PathBuf::from(fs::read_to_string(f.root.join("task-dir")).unwrap().trim());
+    assert!(!dir.starts_with(&f.src));
+    for file in ["roles-turn.lock", "work.json"] {
+        assert!(dir.join(file).is_file());
+        assert!(!f.src.join(".git").join(file).exists());
+    }
+}
+
+#[test]
+fn hard_limits_win_over_truncated_stdout() {
+    for limit in ["memory", "time"] {
+        let f = Fixture::new();
+        f.cap.answer(&format!("{limit}.json")).unwrap();
+        fs::write(f.root.join("truncated"), "").unwrap();
+        let r = f.turn(&assign());
+        assert_eq!(
+            r["failure"]["ending"],
+            json!({"kind":"limit","limit":limit}),
+            "{r}"
+        );
+        f.pushed(&r);
+    }
+}
+
+#[test]
+fn cap_and_pre_spawn_failures_name_the_start_error() {
+    let f = Fixture::new();
+    f.cap.answer("not-found.json").unwrap();
+    let why =
+        read(roots()[0].join("cap/cmd.cap.run.v1.examples/ok/not-found.json"))["error"].clone();
+    fs::write(f.root.join("cap-error"), why.as_str().unwrap()).unwrap();
+    let r = f.turn(&assign());
+    assert_eq!(
+        r["failure"]["ending"],
+        json!({"kind":"start-failed","why":why}),
+        "{r}"
+    );
+    f.pushed(&r);
+    script(
+        &f.root.join("bin/seat-claude"),
+        r#"echo '{"error":"where failed"}'; exit 1"#,
+    );
+    let r = f.turn(&assign());
+    assert_eq!(
+        r["failure"]["ending"],
+        json!({"kind":"start-failed","why":"where failed"}),
+        "{r}"
+    );
+    assert_eq!(r["record"]["forge_has"], true);
+    assert_eq!(r["record"]["end_head"], f.head());
+    assert!(f.run.runs().is_empty());
+}
+
+#[test]
+fn quota_cannot_mask_a_status_mismatch_or_bad_stdout() {
+    let f = Fixture::new();
+    f.run.answer("claude-quota.json").unwrap();
+    let mismatch = f.root.join("mismatch");
+    fs::write(&mismatch, "").unwrap();
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert!(r["failure"]["why"].as_str().unwrap().contains("cap status"));
+    fs::remove_file(mismatch).unwrap();
+    f.adaptor(
+        r#"run/program "$@" || code=$?
+echo invalid
+exit "$code""#,
+    );
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert!(
+        r["failure"]["why"]
+            .as_str()
+            .unwrap()
+            .contains("invalid adaptor JSON")
+    );
+    assert_eq!(r["failure"]["ending"]["kind"], "crashed");
+    assert_eq!(r["failure"]["ending"]["exit"], 1);
+    f.pushed(&r);
+}
+
+#[test]
+fn an_exited_model_reports_its_own_exit_code() {
+    let f = Fixture::new();
+    f.adaptor(r#"echo '{"line":"result","result_ok":false,"error":"model stopped","ended":{"kind":"exited","status":42}}'
+exit 1"#);
+    let r = f.turn(&assign());
+    assert_eq!(
+        r["failure"]["ending"],
+        json!({"kind":"crashed","exit":42,"why":"model stopped"}),
+        "{r}"
+    );
+    f.pushed(&r);
+}
+
+#[test]
+fn the_kit_caller_supplies_the_live_turns_input() {
+    use hgl_ai_kit::command::{Command as _, Ctx};
+    let f = Fixture::new();
+    // Run the players from their fixture without changing the process cwd.
+    script(
+        &f.root.join("bin/hgl-ai"),
+        r#"
+cd "$(dirname "$0")/.."
+case "$1" in
+tree) tree/program "$@" | sed "s|work/demo-12|$PWD/work/demo-12|" ;;
+cap) exec cap/program "$@" </dev/null >&2 ;;
+esac"#,
+    );
+    script(
+        &f.root.join("bin/seat-claude"),
+        r#"
+cd "$(dirname "$0")/.."
+exec location/program "$@""#,
+    );
+    let request = assign();
+    let decision =
+        json!({"turn":request["turn_id"],"reason":"in-process stop","decision":{"action":"end"}});
+    let ctx = Ctx {
+        args: vec!["roles".into(), "turn".into()],
+        request: Some(request),
+        env: f
+            .command(&assign())
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_owned(), v?.to_owned())))
+            .collect(),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let response = hgl_ai_roles::Roles::default()
+        .run_with_io(&ctx, &mut decision.to_string().as_bytes(), &mut out)
+        .unwrap()
+        .value;
+    assert_eq!(
+        response["failure"]["ending"],
+        json!({"kind":"controller-ended","reason":"in-process stop"}),
+        "{response}"
     );
 }

@@ -51,9 +51,15 @@ pub fn passing_head(job: &Job) -> anyhow::Result<&str> {
         anyhow::ensure!(
             role["head"] == head
                 && role["owed"] != true
-                && role["asked"]
-                    .as_array()
-                    .is_some_and(|ids| ids.contains(&about["ask"])),
+                // Only the bridge knows the envelope id it assigns. A role
+                // can correlate its own build via req.builder.run.body.id.
+                && role["asked"].as_array().is_some_and(|ids| {
+                    if ids.iter().any(|i| i.as_str().is_some_and(build_id)) {
+                        ids.contains(&b["build"])
+                    } else {
+                        ids.contains(&about["ask"])
+                    }
+                }),
             "test is not for this request and head"
         );
     }

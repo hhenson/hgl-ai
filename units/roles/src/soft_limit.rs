@@ -1,31 +1,81 @@
 //! v2 soft_limit::beside. The bridge now takes the warning over stdout
 //! and authenticates the reply. Only cap owns the hard deadline.
 use crate::job::Job;
+use rustix::fs::{FileType, OFlags, fcntl_getfl, fcntl_setfl, fstat};
 use serde_json::{Value, json};
+use std::os::fd::BorrowedFd;
 use std::{
     future::Future,
     io::{BufRead, Write},
     time::Duration,
 };
+use tokio::io::unix::AsyncFd;
 use tokio::{sync::mpsc, time::Instant};
 
 pub const HARD_SECS: u64 = 7200;
 pub type Replies = mpsc::Receiver<Value>;
 
-// Reading stdin cannot hold up a finished turn. The program serves one
-// turn and exits even if the bridge keeps the input pipe open.
-pub fn input() -> Replies {
-    let (tx, rx) = mpsc::channel(8);
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            if let Ok(v) = serde_json::from_str(&line)
-                && tx.blocking_send(v).is_err()
-            {
-                break;
+// A scoped reader on the kit's input. Never block the current-thread
+// runtime on a live pipe, or leave a reader behind when the turn wins.
+struct Pipe<'a> {
+    fd: AsyncFd<BorrowedFd<'a>>,
+    flags: OFlags,
+}
+impl Drop for Pipe<'_> {
+    fn drop(&mut self) {
+        let _ = fcntl_setfl(self.fd.get_ref(), self.flags);
+    }
+}
+
+pub async fn input(reader: &mut dyn BufRead, fd: Option<BorrowedFd<'_>>, tx: mpsc::Sender<Value>) {
+    let pipe = if let Some(fd) = fd {
+        let Ok(stat) = fstat(fd) else { return };
+        if matches!(
+            FileType::from_raw_mode(stat.st_mode),
+            FileType::Fifo | FileType::Socket
+        ) || std::io::IsTerminal::is_terminal(&fd)
+        {
+            let Ok(flags) = fcntl_getfl(fd) else { return };
+            // SAFETY: BorrowedFd fixes the descriptor and keeps it open
+            // through deregistration when this future is dropped.
+            let Ok(fd) =
+                (unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) })
+            else {
+                return;
+            };
+            if fcntl_setfl(fd.get_ref(), flags | OFlags::NONBLOCK).is_err() {
+                return;
             }
+            Some(Pipe { fd, flags })
+        } else {
+            None
         }
-    });
-    rx
+    } else {
+        None
+    };
+    let mut line = Vec::new();
+    loop {
+        // read_until retains partial lines across WouldBlock.
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => return,
+            Ok(_) => {
+                if let Ok(v) = serde_json::from_slice(&line)
+                    && tx.send(v).await.is_err()
+                {
+                    return;
+                }
+                line.clear();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let Some(pipe) = &pipe else { return };
+                let Ok(mut ready) = pipe.fd.readable().await else {
+                    return;
+                };
+                ready.clear_ready();
+            }
+            Err(_) => return,
+        }
+    }
 }
 
 struct Control<'a> {

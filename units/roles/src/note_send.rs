@@ -200,7 +200,7 @@ impl TurnHandler<'_> {
         let id = new_id("evt");
         if !deferred {
             out.messages
-                .push(json!({"id":id,"kind":kind,"body":body,"about":about}));
+                .push(json!({"kind":kind,"body":body,"about":about}));
         }
         // A local acknowledgement of the draft. No stream sequence or Ready
         // comment is available before the bridge publishes.
@@ -230,7 +230,7 @@ pub fn ready_build(job: &Job, head: &str, unit: &str) -> Value {
     body["unit"] = json!(unit);
     body["purpose"] = json!("ready");
     body["test"] = json!({"release":true});
-    json!({"id":new_id("req"),"kind":"req.builder.run","about":about,"body":body})
+    json!({"kind":"req.builder.run","about":about,"body":body})
 }
 
 pub fn stamp_ready(job: &Job, head: &str) -> Value {

@@ -11,10 +11,14 @@ the adaptor's `where`. Only those directories are writable under cap.
 A journal beside the checkout records the writer and starting head before
 launch. The next turn finishes an interrupted round first. A refused push
 leaves the local commit pending and the last pushed head in the handoff.
+If the commit itself is blocked, the next writer gets the refusal and
+repairs that round under the earlier stamp. A round end alone runs no model.
 
 Inside the turn, `note send --kind ready --body-file FILE [--unit UNIT]`
 requests a release build at the pushed head. The unit defaults to the
-repository name. A local acknowledgement has sequence zero. Only a matching
+repository name. A local acknowledgement has sequence zero. The role
+records the requested build ID in `asked` and checks the tester's `build`.
+The bridge assigns the envelope ID separately. Only a matching
 tester pass on a clean, pushed head yields Ready, without running a model.
 
 ## Source

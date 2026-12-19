@@ -65,11 +65,11 @@ impl Draft {
                 audit = actions;
             }
             r["actions"] = json!(audit);
-            if let Some(turn) = result["owed_end"].get("turn") {
-                r["from_turn"] = turn.clone();
-            }
         }
-        if let Some(end) = result.get("round_end") {
+        if let Some(turn) = result["owed_end"].get("turn") {
+            r["from_turn"] = turn.clone();
+        }
+        if let Some(end) = result.get("round_end").or_else(|| result.get("owed_end")) {
             r["forge_has"] = end["pushed"].clone();
             r["end_head"] = end["head"].clone();
             if end["pushed"] == false {
@@ -156,17 +156,17 @@ pub fn model(turn: &str, result: &Value) -> Option<Value> {
     let mut part = json!({});
     for key in ["done", "next", "open", "found"] {
         if let Some(v) = fields.get(key) {
-            let text = v.as_str()?;
+            let text = crate::redact::redact(v.as_str()?);
             if text.chars().count() > 4000 {
                 return None;
             }
-            part[key] = json!(crate::redact::redact(text));
+            part[key] = json!(text);
         }
     }
     if let Some(lines) = fields.get("layer") {
         let mut layer = vec![];
         for l in lines.as_array()? {
-            let line = l["line"].as_str()?;
+            let line = crate::redact::redact(l["line"].as_str()?);
             let rests = l["rests_on"].as_str()?;
             if !matches!(l["layer"].as_str()?, "core" | "project" | "role")
                 || !(1..=400).contains(&line.chars().count())
@@ -174,7 +174,9 @@ pub fn model(turn: &str, result: &Value) -> Option<Value> {
             {
                 return None;
             }
-            layer.push(json!({"layer":l["layer"],"line":crate::redact::redact(line),"rests_on":crate::redact::redact(rests)}));
+            layer.push(
+                json!({"layer":l["layer"],"line":line,"rests_on":crate::redact::redact(rests)}),
+            );
         }
         part["layer"] = json!(layer);
     }
@@ -292,6 +294,15 @@ mod tests {
             json!({"turn":"a","done":"work"})
         );
     }
+    #[test]
+    fn redaction_must_still_fit_the_handoff() {
+        let expanded = |n: usize| format!("{} token=x", "a".repeat(n - 8));
+        assert!(model("a", &json!({"summary":expanded(4000)})).is_none());
+        let layer = json!({"layer":"core","rests_on":"demo#1","line":expanded(400)});
+        assert!(model("a", &json!({"handoff":{"layer":[layer]}})).is_none());
+        assert!(model("a", &json!({"summary":expanded(3997)})).is_some());
+    }
+
     #[test]
     fn capture_stays_in_the_binding_and_ignores_links() {
         let temp = tempfile::tempdir().unwrap();
