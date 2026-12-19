@@ -13,8 +13,10 @@
 //! publishes `evt.<unit>.>`, writes `doc.<unit>.>`, takes and answers `req.<unit>.>`,
 //! and nothing else but what [`MemoryHub::grant`] adds, such as `note.>` for a unit that
 //! writes a note. A request is sent only by those that a [`MemoryHub::only`] row names
-//! for it; [`MemoryHub::rights`] reads both from a `hub.toml`. Reading is open: a unit's
-//! `unit.toml` says what it reads, and the player does not hold it to that.
+//! for it; [`MemoryHub::rights`] reads both from a `hub.toml`. Reading is open until
+//! [`MemoryHub::reads`] limits an identity to what its `unit.toml` consumes, and what
+//! it names of its own: the player does that for the unit under test, and records each
+//! read refused ([`MemoryHub::refused_reads`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,8 +31,8 @@ use tokio::sync::watch;
 use crate::clock::{Clock, ScriptedClock, Time};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, Hub, HubError, Malformed, Message,
-    NOTES, Place, Result, Revision, Revisions, SendReceipt, check_kv_key, check_name, is_seat,
-    matches, reply_kind, unit_of,
+    NOTES, Place, Result, Revision, Revisions, SendReceipt, check_kv_key, check_name, covers,
+    is_seat, matches, reply_kind, unit_of,
 };
 
 /// The stream that keeps requests until their unit takes them.
@@ -121,6 +123,10 @@ struct State {
     /// The names whose write fails, after how many more of them: as where a reader stops.
     cuts: Vec<(String, usize)>,
     gates: Vec<(String, Gate)>,
+    /// The filters that an identity or unit is limited to read, beyond its own names.
+    reads: Vec<(String, Vec<String>)>,
+    /// Each read refused: the identity and the name or filter.
+    refused: Vec<(String, String)>,
 }
 
 /// A point where the hub holds one call until a test opens it: `get:<doc>`, after the
@@ -218,6 +224,26 @@ impl State {
             })
     }
 
+    /// A read of `wanted`, a name or a filter: open to an identity that no limit names;
+    /// else to its own unit's names and what its limits cover. A refusal is kept.
+    fn may_read(&mut self, identity: &str, wanted: &str) -> bool {
+        let mut limits = self
+            .reads
+            .iter()
+            .filter(|(who, _)| self.names(who, identity))
+            .peekable();
+        let open = limits.peek().is_none()
+            || unit_of(wanted).is_some_and(|u| self.unit(identity).as_deref() == Some(u))
+            || limits.any(|(_, filters)| filters.iter().any(|f| covers(f, wanted)));
+        if !open {
+            let refusal = (identity.to_owned(), wanted.to_owned());
+            if !self.refused.contains(&refusal) {
+                self.refused.push(refusal);
+            }
+        }
+        open
+    }
+
     fn denied(identity: &str, subject: &str) -> HubError {
         HubError::Denied {
             subject: subject.to_owned(),
@@ -270,6 +296,19 @@ impl MemoryHub {
     pub fn only(&self, filter: &str, senders: &[&str]) {
         let senders = senders.iter().map(|s| (*s).to_owned()).collect();
         self.lock().only.push((filter.to_owned(), senders, None));
+    }
+
+    /// Limit what `who`, an identity or a unit, reads to what `filters` cover: event
+    /// subjects, notes, and documents as `doc.<unit>.<contract>.>`; and what its own unit
+    /// names (`evt.<unit>.>`, `doc.<unit>.>`). Another read is refused and kept
+    /// ([`Self::refused_reads`]). One that no limit names reads anything.
+    pub fn reads(&self, who: &str, filters: &[String]) {
+        self.lock().reads.push((who.to_owned(), filters.to_vec()));
+    }
+
+    /// Each read that a limit refused: the identity and the name or filter, once each.
+    pub fn refused_reads(&self) -> Vec<(String, String)> {
+        self.lock().refused.clone()
     }
 
     /// Declare `unit`'s hub identity, one for each host where `per_host`.
@@ -596,6 +635,14 @@ impl MemoryClient {
         &self.hub
     }
 
+    /// Refuse a read of `wanted` that this identity's limits do not cover.
+    fn check_read(&self, wanted: &str) -> Result<()> {
+        match self.hub.lock().may_read(&self.identity, wanted) {
+            true => Ok(()),
+            false => Err(State::denied(&self.identity, wanted)),
+        }
+    }
+
     /// Store a stamped message once for its id in its stream; a request once for its
     /// id at its subject while it waits, asked again only as it was first asked, and
     /// given the inbox of the request stored: a bounded token of this identity's.
@@ -887,6 +934,7 @@ impl Hub for MemoryClient {
                     "{f:?} is not a filter of evt. or note."
                 )));
             }
+            self.check_read(f)?;
         }
         Ok(self.hub.deliveries(
             format!("{}\0{durable}", self.identity),
@@ -911,12 +959,19 @@ impl Hub for MemoryClient {
         let found = [EVENTS, NOTES]
             .into_iter()
             .find_map(|s| state.ids.get(&(s, id.to_owned())))
-            .and_then(|(_, order)| state.messages.iter().find(|m| m.order == *order));
-        Ok(found.and_then(|m| m.decode().ok()))
+            .and_then(|(_, order)| state.messages.iter().find(|m| m.order == *order))
+            .map(|m| (m.subject.clone(), m.decode().ok()));
+        drop(state);
+        let Some((subject, message)) = found else {
+            return Ok(None);
+        };
+        self.check_read(&subject)?;
+        Ok(message)
     }
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
         check_doc(name)?;
+        self.check_read(name)?;
         let doc = self
             .hub
             .lock()
@@ -934,6 +989,7 @@ impl Hub for MemoryClient {
 
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
         check_doc(name)?;
+        self.check_read(name)?;
         let state = self.hub.lock();
         let at = |w: &&Write| w.name == name && w.revision == revision;
         Ok(state.writes.iter().find(at).map(doc_of))
@@ -952,6 +1008,7 @@ impl Hub for MemoryClient {
 
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
         check_doc(name)?;
+        self.check_read(name)?;
         let rx = self.hub.changed.subscribe();
         let name = name.to_owned();
         // The current value first, then each write after it: a position in the writes.
@@ -989,6 +1046,11 @@ impl Hub for MemoryClient {
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        // What is listed is `prefix` and more: the names under it, as a filter.
+        match prefix.ends_with('.') {
+            true => self.check_read(&format!("{prefix}>"))?,
+            false => self.check_read(prefix)?,
+        }
         let state = self.hub.lock();
         Ok(state
             .docs

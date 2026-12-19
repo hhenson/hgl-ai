@@ -104,7 +104,7 @@ async fn slow(player: &Player, unit: Slow) -> Running {
     Service::new("sample", "v1", player.connect("sample"))
         .boot(chrono::DateTime::UNIX_EPOCH, None)
         .started(chrono::DateTime::UNIX_EPOCH)
-        .consume(&["evt.feed.>"])
+        .consume(&["evt.feed.say"])
         .start(unit)
         .await
         .unwrap()

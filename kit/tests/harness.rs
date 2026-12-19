@@ -68,7 +68,7 @@ async fn a_unit_that_breaks_its_contracts_is_found() {
         Service::new("careless", "v1", hub)
             .boot(chrono::DateTime::UNIX_EPOCH, None)
             .started(chrono::DateTime::UNIX_EPOCH)
-            .consume(&["evt.feed.>"])
+            .consume(&["evt.feed.say"])
             .start(Careless)
     })
     .await;
@@ -115,7 +115,7 @@ async fn a_record_of_its_own_needs_no_contract() {
         Service::new("keeper", "v1", hub)
             .boot(chrono::DateTime::UNIX_EPOCH, None)
             .started(chrono::DateTime::UNIX_EPOCH)
-            .consume(&["evt.feed.>"])
+            .consume(&["evt.feed.say"])
             .start(Keeper)
     };
     let report = contract::service(&contracts(), &toml, start).await;
@@ -471,7 +471,7 @@ async fn a_dependency_that_cannot_be_answered_is_a_finding() {
             Service::new("asker", "v1", hub)
                 .boot(chrono::DateTime::UNIX_EPOCH, None)
                 .started(chrono::DateTime::UNIX_EPOCH)
-                .consume(&["evt.feed.>"])
+                .consume(&["evt.feed.say"])
                 .start(Asker { refuses: false })
         },
     )
@@ -490,7 +490,7 @@ async fn a_unit_with_dependencies_is_supplied_and_answered() {
             Service::new("asker", "v1", hub)
                 .boot(chrono::DateTime::UNIX_EPOCH, None)
                 .started(chrono::DateTime::UNIX_EPOCH)
-                .consume(&["evt.feed.>"])
+                .consume(&["evt.feed.say"])
                 .start(Asker { refuses })
         })
         .await;
